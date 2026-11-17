@@ -24,6 +24,10 @@ impl EngineInner {
         if !lsm.is_empty() {
             progress |= self.checkpoint_step() == Step::Progress;
         }
+        // Phase 23: one step of each ordered-index build.
+        for i in self.build_ids() {
+            progress |= self.build_step(i) == Step::Progress;
+        }
         if progress { Step::Progress } else { Step::Idle }
     }
 

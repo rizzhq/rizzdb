@@ -396,6 +396,13 @@ pub trait ApplySink: Send + Sync {
         let _ = (index, ts);
     }
 
+    /// Phase 23 (ADR 0030 decision 3): ordered index `index`'s entries are complete (created
+    /// so, its backfill done, or recovered `Ready`). Default: nothing (a storage whose indexes
+    /// are complete when added).
+    fn index_backfilled(&self, index: IndexId) {
+        let _ = index;
+    }
+
     /// Phase 23 (ADR 0030 decision 4): whether ordered index `index` holds every row's entry
     /// (its backfill is installed). Default: `true` (an index created complete).
     fn index_complete(&self, index: IndexId) -> bool {
@@ -595,6 +602,9 @@ pub trait LsmProbe: Send + Sync {
     fn set_flush_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>);
 }
 
+/// Phase 23: a backfill's sorted entries (entry key, owner), as a merge yields them.
+pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64)>> + Send>;
+
 /// The background storage of an LSM table (ADR 0024 decision 1; replaces the engine's typed
 /// registry of LSM handles). The methods are the LSM table's inherent methods of the same
 /// names, except `freeze`, which takes its timestamp.
@@ -608,6 +618,33 @@ pub(crate) trait TableStorage: Send + Sync {
     fn trees(&self) -> Vec<Tree>;
     /// Level-0 runs of `tree` in the published root.
     fn level0_runs(&self, tree: Tree) -> usize;
+    /// Phase 23: writes a backfill's sorted entries as runs at `t0` (`LsmAuthority`).
+    #[allow(clippy::too_many_arguments)]
+    fn backfill_write(
+        &self,
+        index: IndexId,
+        t0: Timestamp,
+        entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
+        split: bool,
+        manifest: &Mutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<Vec<nexdb_log::manifest::RunRef>>;
+    /// Phase 23: merges a backfill's temporary runs.
+    fn backfill_merge(
+        &self,
+        index: IndexId,
+        spills: &[nexdb_log::manifest::RunRef],
+    ) -> Result<crate::table::BackfillEntries>;
+    /// Phase 23: installs a backfill's runs as the index tree's last level.
+    fn install_backfill(
+        &self,
+        index: IndexId,
+        t0: Timestamp,
+        runs: &[nexdb_log::manifest::RunRef],
+        manifest: &Mutex<Checkpointer>,
+    ) -> Result<bool>;
+    /// Phase 23: retires backfill files.
+    fn retire_files(&self, ids: &[FileId]);
     fn corruption(&self) -> Option<nexdb_core::Error>;
     fn task_dead(&self) -> bool;
     fn mark_task_dead(&self);

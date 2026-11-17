@@ -293,12 +293,17 @@ impl LsmEntry {
     }
 
     /// Merges `indexes` into the entry's index trees (by id): a listed tree the entry lacks is
-    /// added empty, and each listed state is set. Trees not listed stay (an edit made before
+    /// added empty, and a listed `Backfilled` state is set (states only advance). Trees not listed stay (an edit made before
     /// an index was added does not list it).
     pub fn merge_indexes(&mut self, indexes: &[(IndexId, IndexTreeState)]) {
         for (id, state) in indexes {
             match self.indexes.iter_mut().find(|i| i.index == *id) {
-                Some(i) => i.state = *state,
+                // States only advance (an edit made before an install may list `Building`).
+                Some(i) => {
+                    if *state == IndexTreeState::Backfilled {
+                        i.state = *state;
+                    }
+                }
                 None => self.indexes.push(IndexTreeEntry {
                     index: *id,
                     state: *state,
@@ -1220,6 +1225,16 @@ pub enum ComponentEdit {
         /// The authority's live bytes at `ts`.
         live_bytes: u64,
     },
+    /// Phase 23 (ADR 0030 decision 3): an existing LSM entry only; index `index`'s backfill
+    /// runs become its tree's last level, and its state `Backfilled`. The tree must exist in
+    /// the entry with an empty last level, the runs must be sorted and disjoint, and their
+    /// timestamps at or below `replay_from` (the component rules).
+    InstallBackfill {
+        /// The index.
+        index: IndexId,
+        /// The runs, sorted by key.
+        runs: Vec<RunRef>,
+    },
     /// An existing LSM entry only (13b compactions and trivial moves, item 5): in tree `tree`,
     /// the `removed` runs (with their levels) are taken out and `added` is put into `level` (by
     /// key for levels ≥ 1; for level 0 at the place of the first removed level-0 run, the front
@@ -1415,6 +1430,39 @@ impl ComponentEdit {
                     e.next_sequence = e.next_sequence.max(*next_sequence);
                     e.live_bytes = *live_bytes;
                 }
+                TableComponent::Lsm(e)
+            }
+            ComponentEdit::InstallBackfill { index, runs } => {
+                let mut e = match current {
+                    Some(TableComponent::Lsm(e)) => e.clone(),
+                    _ => {
+                        return Err(format!(
+                            "backfill install of table {table} without an LSM entry"
+                        ));
+                    }
+                };
+                let entry = e
+                    .indexes
+                    .iter_mut()
+                    .find(|i| i.index == *index)
+                    .ok_or_else(|| {
+                        format!("backfill install of table {table}: no index {index} tree")
+                    })?;
+                entry.tree.levels.resize_with(MAX_LSM_LEVELS, Vec::new);
+                if !entry.tree.levels[MAX_LSM_LEVELS - 1].is_empty() {
+                    return Err(format!(
+                        "backfill install of table {table} index {index}: the last level is not empty"
+                    ));
+                }
+                entry.tree.levels[MAX_LSM_LEVELS - 1] = runs.clone();
+                let depth = entry
+                    .tree
+                    .levels
+                    .iter()
+                    .rposition(|l| !l.is_empty())
+                    .map_or(1, |d| d + 1);
+                entry.tree.levels.truncate(depth);
+                entry.state = IndexTreeState::Backfilled;
                 TableComponent::Lsm(e)
             }
             ComponentEdit::ApplyLevelEdit {

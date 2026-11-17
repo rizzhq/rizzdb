@@ -444,12 +444,42 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Phase 23 item 4 (test support until the online build of items 7a–7b): creates ordered
-    /// index `name` on `columns` of an **empty** table, ready at once. In one drained section it
-    /// checks the table's row sequence was never allocated (one atomic load, ADR 0019: no
-    /// scan), attaches the index to the table's storage (`ApplySink::index_added`, which
-    /// refuses a storage without ordered indexes before anything is written), then commits
-    /// `CreateIndex` at `T0` and `IndexReady` at `T0 + 1`. Returns the index and `T0`.
+    /// Phase 23 (ADR 0030 decisions 1–2): creates ordered index `name` on `columns` of
+    /// `table` and returns its id and `T0` without waiting for the build. In one drained
+    /// section it attaches the index to the table's storage (`ApplySink::index_added`, which
+    /// refuses a storage without ordered indexes before anything is written) and commits
+    /// `CreateIndex` at `T0`; every later commit of the table writes its entries. The backfill
+    /// runs as maintenance (`crate::build`); [`EngineInner::wait_index_ready`] waits for
+    /// `IndexReady`. Item 7a: a unique index is `Unsupported` (item 7b adds its validation).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` (the index rules), `TableExists` for a taken name, `UnknownTable`,
+    /// `Unsupported` for a unique index or a storage without ordered indexes, `Poisoned`,
+    /// `CommitOutcomeUnknown`.
+    pub fn create_ordered_index(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+    ) -> Result<(IndexId, Timestamp)> {
+        if unique {
+            return Err(Error::Unsupported {
+                message: format!("unique index {name:?}: unique builds arrive in item 7b"),
+            });
+        }
+        let (def, table_def, commit_ts) =
+            self.ordered_index_section(name, table, columns, unique, false)?;
+        self.register_build(&def, &table_def, commit_ts);
+        Ok((def.id, commit_ts))
+    }
+
+    /// Phase 23 item 4 (test support): creates ordered index `name` on `columns` of an
+    /// **empty** table, ready at once. In one drained section it checks the table's row
+    /// sequence was never allocated (one atomic load, ADR 0019: no scan), attaches the index
+    /// (`ApplySink::index_added`, then `index_backfilled`: complete), commits `CreateIndex` at
+    /// `T0`, then `IndexReady` at `T0 + 1`. Returns the index and `T0`.
     ///
     /// # Errors
     ///
@@ -464,6 +494,22 @@ impl EngineInner {
         columns: Vec<ColumnId>,
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
+        let (def, _, commit_ts) = self.ordered_index_section(name, table, columns, unique, true)?;
+        self.index_ready(def.id)?;
+        Ok((def.id, commit_ts))
+    }
+
+    /// The drained section of an ordered `CreateIndex` (`empty`: the test-only create, which
+    /// requires a table that never allocated a row sequence and attaches the index complete).
+    /// Returns the index, the table's definition at `T0` and `T0`.
+    fn ordered_index_section(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+        empty: bool,
+    ) -> Result<(IndexDef, TableDef, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -496,7 +542,7 @@ impl EngineInner {
                     return Err(Error::TableExists { name: def.name });
                 }
                 let handle = store.table(table).clone();
-                if handle.sink.sequence_allocated() {
+                if empty && handle.sink.sequence_allocated() {
                     return Err(Error::InvalidSchema {
                         message: format!(
                             "create_ordered_index_empty on table {:?}, which is not empty",
@@ -508,6 +554,9 @@ impl EngineInner {
             };
         // Before anything is written: a storage without ordered indexes refuses here.
         handle.sink.index_added(&def, &table_def, commit_ts)?;
+        if empty {
+            handle.sink.index_backfilled(def.id);
+        }
         let id = def.id;
         let create = Record::Catalog(CatalogRecord {
             commit_ts,
@@ -515,12 +564,13 @@ impl EngineInner {
             change: CatalogChange::CreateIndex(def.clone()),
         });
         // Review of items 1–5, L4: a failed append leaves no index attached.
-        if let Err(e) = self.ddl_append(&mut section, &create, "create_ordered_index_empty") {
+        if let Err(e) = self.ddl_append(&mut section, &create, "create_ordered_index") {
             handle.sink.index_dropped(id, commit_ts);
             return Err(e);
         }
         section.push_history(&create);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let entry_def = def.clone();
         let previous = self.publish_ddl(
             &mut section,
             commit_ts,
@@ -528,35 +578,66 @@ impl EngineInner {
                 next.catalog.add_index(IndexEntry {
                     commit_ts,
                     version,
-                    def,
+                    def: entry_def,
                 });
             },
             |section| section.publish(&create, &[]),
         );
+        drop(section);
         drop(previous);
-        let ready_ts = commit_ts.next();
-        let ready_version = version.next();
+        Ok((def, table_def, commit_ts))
+    }
+
+    /// Phase 23 (ADR 0030 decision 6): commits `IndexReady` for ordered index `i` in a drained
+    /// section (the builder's last step). From its catalog version on, snapshots read the
+    /// index. Returns its `T1`.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` (also once dropped), `Poisoned`, `CommitOutcomeUnknown`.
+    pub(crate) fn index_ready(&self, i: IndexId) -> Result<Timestamp> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let version = {
+            let store = &section.catalog;
+            let latest = store.catalog.latest_catalog_version();
+            store.catalog.index_def(latest, i)?;
+            if store.catalog.index_dropped(latest, i) {
+                return Err(Error::UnknownIndex { index: i });
+            }
+            if let Some(t1) = store.catalog.index_ready(latest, i) {
+                return Ok(t1);
+            }
+            latest.next()
+        };
+        let ready_ts = section.durable.meta().visible_ts.next();
         let ready = Record::Catalog(CatalogRecord {
             commit_ts: ready_ts,
-            catalog_version: ready_version,
-            change: CatalogChange::IndexReady { index: id },
+            catalog_version: version,
+            change: CatalogChange::IndexReady { index: i },
         });
         self.ddl_append(&mut section, &ready, "index_ready")?;
         section.push_history(&ready);
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         let previous = self.publish_ddl(
             &mut section,
             ready_ts,
             |next| {
                 next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
                     commit_ts: ready_ts,
-                    version: ready_version,
-                    change: crate::catalog::Lifecycle::IndexReady(id),
+                    version,
+                    change: crate::catalog::Lifecycle::IndexReady(i),
                 });
             },
             |section| section.publish(&ready, &[]),
         );
         drop(section);
         drop(previous);
-        Ok((id, commit_ts))
+        Ok(ready_ts)
     }
 }
