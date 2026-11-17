@@ -197,14 +197,13 @@ impl EngineInner {
                 CapturedTable { id, table, ticket }
             })
             .collect::<Vec<_>>();
+        // Phase 23: representations only (live projections and bitmap indexes).
         let reps = header
-            .projections
-            .iter()
+            .live_projections()
             .map(|(&p, (def, _))| (RepId::Projection(p), def.table))
             .chain(
                 header
-                    .indexes
-                    .iter()
+                    .bitmap_indexes()
                     .map(|(&i, (def, _))| (RepId::Index(i), def.table)),
             )
             .map(|(rep, table)| {

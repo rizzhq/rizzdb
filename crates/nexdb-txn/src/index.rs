@@ -1911,6 +1911,15 @@ impl Txn<'_> {
             .catalog
             .index_def(self.snapshot.catalog_version, i)?
             .clone();
+        // Phase 23: the bitmap reads refuse an ordered index (its reads are `index_range`).
+        if def.is_ordered() {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "index {:?} is an ordered index, not a bitmap index",
+                    def.name
+                ),
+            });
+        }
         if let Some(value) = value {
             let table = store
                 .catalog

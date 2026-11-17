@@ -515,10 +515,9 @@ impl FixtureBuilder {
 
         let catalog = history.meta_at(ts(self.system_at));
         let mut derived: BTreeMap<RepKey, DerivedState> = catalog
-            .projections
-            .keys()
-            .map(|&id| RepKey::Projection(id))
-            .chain(catalog.indexes.keys().map(|&id| RepKey::Index(id)))
+            .live_projections()
+            .map(|(&id, _)| RepKey::Projection(id))
+            .chain(catalog.bitmap_indexes().map(|(&id, _)| RepKey::Index(id)))
             .map(|k| (k, DerivedState::RebuildRequired))
             .collect();
         for (&key, &(written_at, replay_from)) in &self.derived {

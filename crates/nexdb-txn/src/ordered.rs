@@ -1,0 +1,281 @@
+//! Ordered secondary indexes on the write path (Phase 23, ADR 0029 decisions 4–5): a
+//! transaction's index bookkeeping, the uniqueness probe's inputs, and the deltas and tuples a
+//! commit carries.
+//!
+//! - **Old entries** are recorded once per row, at its first touch, from the committed version
+//!   `overlaid_with_prev` read (review round 2, finding 1): later writes of the row see the
+//!   transaction's own image, which is never an old entry.
+//! - **Own tuples** map each unique-index tuple the write set holds to its row, so the
+//!   own-row uniqueness check is a hash lookup (review round 1, finding 10).
+//! - **Probes** record, per written row and unique index, whether the uniqueness probe ran
+//!   with the index complete (ADR 0030 decision 4).
+
+use std::collections::{BTreeMap, HashMap};
+
+use nexdb_core::{
+    CatalogVersion, ColumnId, IndexColumn, IndexDef, IndexId, IndexKind, Key, Row, RowId, TableDef,
+    TableId, Value,
+};
+
+use crate::authority::IndexDelta;
+use crate::catalog::Catalog;
+
+/// An ordered index of a written table, as the write path encodes it.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderedIx {
+    pub id: IndexId,
+    pub unique: bool,
+    columns: Vec<ColumnId>,
+    cols: Vec<IndexColumn>,
+}
+
+impl OrderedIx {
+    /// The table's ordered indexes at `version` that are not dropped there (id order), with
+    /// their columns as `def` (the table at `version`) encodes them.
+    pub fn of_table(catalog: &Catalog, version: CatalogVersion, def: &TableDef) -> Vec<Self> {
+        catalog
+            .ordered_indexes_of(version, def.id)
+            .into_iter()
+            .map(|i| Self::new(i, def))
+            .collect()
+    }
+
+    /// Index `def` over `table`.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a bitmap index.
+    pub fn new(def: &IndexDef, table: &TableDef) -> Self {
+        let IndexKind::Ordered { columns, unique } = &def.kind else {
+            panic!("engine bug: index {} is not ordered", def.id)
+        };
+        Self {
+            id: def.id,
+            unique: *unique,
+            columns: columns.clone(),
+            cols: columns.iter().map(|c| IndexColumn::of(table, *c)).collect(),
+        }
+    }
+
+    /// The tuple `row` holds (`def`: the table's definition `row` is conformed to).
+    fn tuple(&self, def: &TableDef, row: &Row) -> Vec<Value> {
+        self.columns
+            .iter()
+            .map(|c| row.slot(def, *c).clone())
+            .collect()
+    }
+
+    /// The tuple's prefix, and whether it has a NULL component (never a duplicate).
+    pub fn prefix(&self, def: &TableDef, row: &Row) -> (Key, bool) {
+        let tuple = self.tuple(def, row);
+        let null = tuple.iter().any(|v| matches!(v, Value::Null));
+        let key = Key::encode_index_prefix(&self.cols, &tuple).expect("a checked row encodes");
+        (key, null)
+    }
+
+    /// The entry of `row` for row id `id`.
+    pub fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
+        Key::encode_index(&self.cols, &self.tuple(def, row), id).expect("a checked row encodes")
+    }
+}
+
+/// A superseded committed version's entry of one ordered index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OldEntry {
+    pub index: IndexId,
+    pub entry: Key,
+    /// Whether its tuple has a NULL component.
+    pub null: bool,
+}
+
+impl OldEntry {
+    /// The entry's tuple prefix.
+    fn prefix(&self) -> Key {
+        Key::from_bytes(self.entry.index_prefix())
+    }
+}
+
+/// What a write's index check found, applied to the bookkeeping once the write is buffered.
+#[derive(Debug, Default)]
+pub(crate) struct IndexWrite {
+    /// The committed version's entries (first touch of a committed row only).
+    pub old: Option<Vec<OldEntry>>,
+    /// Per unique index probed, whether the index was complete when the probe ran.
+    pub probes: Vec<(IndexId, bool)>,
+    /// The after-image's non-NULL unique tuples (empty for a delete).
+    pub tuples: Vec<(IndexId, Key)>,
+}
+
+/// A unique-index tuple a write takes (ADR 0029 decision 4): checked against the
+/// recent-change table at commit.
+#[derive(Clone, Debug)]
+pub(crate) struct Taken {
+    pub table: TableId,
+    pub row: RowId,
+    pub index: IndexId,
+    pub prefix: Key,
+}
+
+/// A transaction's ordered-index bookkeeping (empty for transactions that write no table with
+/// ordered indexes).
+#[derive(Debug, Default)]
+pub(crate) struct TxnIndexes {
+    old: BTreeMap<(TableId, RowId), Vec<OldEntry>>,
+    own: HashMap<(TableId, IndexId, Key), RowId>,
+    tuples_of: HashMap<(TableId, RowId), Vec<(IndexId, Key)>>,
+    probes: HashMap<(TableId, RowId), Vec<(IndexId, bool)>>,
+}
+
+impl TxnIndexes {
+    /// The own row other than `except` holding unique tuple `prefix` of `index`.
+    pub fn own_holder(
+        &self,
+        table: TableId,
+        index: IndexId,
+        prefix: &Key,
+        except: Option<RowId>,
+    ) -> Option<RowId> {
+        self.own
+            .get(&(table, index, prefix.clone()))
+            .copied()
+            .filter(|r| Some(*r) != except)
+    }
+
+    /// Applies a buffered write's check: old entries at first touch (never overwritten), the
+    /// row's own tuples replaced, its probes replaced.
+    pub fn record(&mut self, table: TableId, id: RowId, w: IndexWrite) {
+        if let Some(old) = w.old {
+            self.old.entry((table, id)).or_insert(old);
+        }
+        for (index, key) in self.tuples_of.remove(&(table, id)).unwrap_or_default() {
+            self.own.remove(&(table, index, key));
+        }
+        for (index, key) in &w.tuples {
+            self.own.insert((table, *index, key.clone()), id);
+        }
+        if !w.tuples.is_empty() {
+            self.tuples_of.insert((table, id), w.tuples);
+        }
+        if w.probes.is_empty() {
+            self.probes.remove(&(table, id));
+        } else {
+            self.probes.insert((table, id), w.probes);
+        }
+    }
+
+    /// Forgets a write dropped from the write set (the delete of an own insert): its tuples
+    /// and probes. An own insert has no old entries.
+    pub fn forget(&mut self, table: TableId, id: RowId) {
+        self.record(table, id, IndexWrite::default());
+        self.old.remove(&(table, id));
+    }
+
+    /// Whether the probe of `(table, row)`'s write on `index` ran with the index complete
+    /// (`false` if none ran).
+    pub fn probed_complete(&self, table: TableId, row: RowId, index: IndexId) -> bool {
+        self.probe_flag(table, row, index).unwrap_or(false)
+    }
+
+    /// The recorded probe of `(table, row)`'s write on `index`, if one ran.
+    pub fn probe_flag(&self, table: TableId, row: RowId, index: IndexId) -> Option<bool> {
+        self.probes
+            .get(&(table, row))
+            .and_then(|p| p.iter().find(|(i, _)| *i == index))
+            .map(|(_, complete)| *complete)
+    }
+
+    /// The deltas, taken and freed tuples of write `(table, id)` whose after-image is `after`
+    /// (`None`: a delete), over the table's ordered indexes `ixs` (`def`: the table's
+    /// definition at the snapshot).
+    pub fn deltas(
+        &self,
+        ixs: &[OrderedIx],
+        def: &TableDef,
+        id: RowId,
+        after: Option<&Row>,
+        out: &mut WriteIndexes,
+    ) -> Vec<IndexDelta> {
+        let old = self.old.get(&(def.id, id));
+        let mut deltas = Vec::new();
+        for ix in ixs {
+            let old = old.and_then(|o| o.iter().find(|e| e.index == ix.id));
+            let new = after.map(|row| (ix.entry(def, row, id), ix.prefix(def, row)));
+            if old.map(|o| &o.entry) == new.as_ref().map(|(e, _)| e) {
+                continue;
+            }
+            if ix.unique {
+                let old_prefix = old.filter(|o| !o.null).map(OldEntry::prefix);
+                let new_prefix = new
+                    .as_ref()
+                    .filter(|(_, (_, null))| !null)
+                    .map(|(_, (p, _))| p.clone());
+                if old_prefix != new_prefix {
+                    if let Some(p) = &old_prefix {
+                        out.freed.push((def.id, ix.id, p.clone()));
+                    }
+                    if let Some(p) = new_prefix {
+                        out.taken.push(Taken {
+                            table: def.id,
+                            row: id,
+                            index: ix.id,
+                            prefix: p,
+                        });
+                    }
+                }
+            }
+            deltas.push(IndexDelta {
+                index: ix.id,
+                old: old.map(|o| o.entry.clone()),
+                new: new.map(|(e, _)| e),
+            });
+        }
+        deltas
+    }
+}
+
+/// A commit's unique-index tuples.
+#[derive(Debug, Default)]
+pub(crate) struct WriteIndexes {
+    pub taken: Vec<Taken>,
+    pub freed: Vec<(TableId, IndexId, Key)>,
+}
+
+/// The old entries of committed version `row` (first touch).
+pub(crate) fn old_entries(
+    ixs: &[OrderedIx],
+    def: &TableDef,
+    row: &Row,
+    id: RowId,
+) -> Vec<OldEntry> {
+    ixs.iter()
+        .map(|ix| OldEntry {
+            index: ix.id,
+            entry: ix.entry(def, row, id),
+            null: ix.prefix(def, row).1,
+        })
+        .collect()
+}
+
+/// Replay's deltas (ADR 0029 decision 5): from the superseded version `before` and the
+/// after-image `after` over the indexes `ixs` live at the record's timestamp. Equal to the live
+/// commit's, because a commit's index set is the one current at its timestamp (the
+/// `index_version` rule).
+pub(crate) fn replay_deltas(
+    ixs: &[OrderedIx],
+    def: &TableDef,
+    id: RowId,
+    before: Option<&Row>,
+    after: Option<&Row>,
+) -> Vec<IndexDelta> {
+    ixs.iter()
+        .filter_map(|ix| {
+            let old = before.map(|row| ix.entry(def, row, id));
+            let new = after.map(|row| ix.entry(def, row, id));
+            (old != new).then_some(IndexDelta {
+                index: ix.id,
+                old,
+                new,
+            })
+        })
+        .collect()
+}

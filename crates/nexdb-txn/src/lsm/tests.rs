@@ -210,6 +210,7 @@ fn commit(
             mutation: m,
             row: crate::authority::put_row(m),
             prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
+            index: &[],
         })
         .collect();
     for a in authorities {
@@ -769,6 +770,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
                 len: 3,
                 key: &other,
             }),
+            index: &[],
         }],
     );
     let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.get_by_key(ts(4), &key) else {

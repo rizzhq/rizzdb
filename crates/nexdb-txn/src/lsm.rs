@@ -2590,6 +2590,10 @@ impl crate::chunked::ChunkSource for LsmAuthority {
 }
 
 impl ApplySink for LsmAuthority {
+    fn sequence_allocated(&self) -> bool {
+        self.next_sequence.load(Ordering::Relaxed) != 0
+    }
+
     fn allocate_sequence(&self) -> u64 {
         self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }

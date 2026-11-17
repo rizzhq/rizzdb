@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use nexdb_core::{Key, RowId, TableId, Timestamp};
+use nexdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 
 /// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
 /// as many as it records ([`prune_budget`]).
@@ -17,11 +17,21 @@ pub(crate) fn prune_budget(batch: usize, writes: usize) -> usize {
     batch.max(writes.saturating_mul(2))
 }
 
+/// Which keys of a table a recorded key belongs to (Phase 23: the primary key, or the tuples
+/// of a unique ordered index, ADR 0029 decision 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum KeySpace {
+    /// The encoded primary key.
+    Primary,
+    /// A unique ordered index's tuple prefixes.
+    Index(IndexId),
+}
+
 /// One recorded change, kept in `by_ts` for pruning.
 #[derive(Debug)]
 enum Entry {
     Row(TableId, RowId),
-    Key(TableId, Key),
+    Key((TableId, KeySpace), Key),
 }
 
 /// Last commit timestamp per row and per key since the conflict horizon. Owned by the commit
@@ -30,20 +40,23 @@ enum Entry {
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
     rows: HashMap<(TableId, RowId), Timestamp>,
-    /// Last `commit_ts` per encoded primary key, per table (looked up by reference; a recorded
-    /// key shares the commit's allocation, ADR 0025).
-    keys: HashMap<TableId, HashMap<Key, Timestamp>>,
+    /// Last `commit_ts` per encoded primary key (and, Phase 23, per unique-index tuple), per
+    /// table and key space (looked up by reference; a recorded key shares the commit's
+    /// allocation, ADR 0025).
+    keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
 }
 
 impl ConflictTable {
     /// Records one commit: for each write, the row and the key it held (for a put the new
-    /// row's key, for a delete the key of the row deleted). Commits are recorded in order.
+    /// row's key, for a delete the key of the row deleted), and (Phase 23) every unique-index
+    /// tuple a write took or freed. Commits are recorded in order.
     pub fn record(
         &mut self,
         commit_ts: Timestamp,
         writes: impl IntoIterator<Item = (TableId, RowId, Key)>,
+        tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
     ) {
         debug_assert!(
             self.by_ts.back().is_none_or(|(ts, _)| *ts < commit_ts),
@@ -52,12 +65,21 @@ impl ConflictTable {
         let mut entries = Vec::new();
         for (table, row, key) in writes {
             self.rows.insert((table, row), commit_ts);
+            let space = (table, KeySpace::Primary);
             self.keys
-                .entry(table)
+                .entry(space)
                 .or_default()
                 .insert(key.clone(), commit_ts);
             entries.push(Entry::Row(table, row));
-            entries.push(Entry::Key(table, key));
+            entries.push(Entry::Key(space, key));
+        }
+        for (table, index, key) in tuples {
+            let space = (table, KeySpace::Index(index));
+            self.keys
+                .entry(space)
+                .or_default()
+                .insert(key.clone(), commit_ts);
+            entries.push(Entry::Key(space, key));
         }
         if !entries.is_empty() {
             self.by_ts.push_back((commit_ts, entries));
@@ -73,8 +95,29 @@ impl ConflictTable {
 
     /// Whether any row holding `key` changed after `read_ts` (an insert of it conflicts).
     pub fn key_changed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
+        self.space_changed_after((table, KeySpace::Primary), key, read_ts)
+    }
+
+    /// Phase 23: whether any row holding tuple `key` (an encoded prefix) of unique index
+    /// `index` took or freed it after `read_ts` (a write taking it conflicts).
+    pub fn index_changed_after(
+        &self,
+        table: TableId,
+        index: IndexId,
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
+        self.space_changed_after((table, KeySpace::Index(index)), key, read_ts)
+    }
+
+    fn space_changed_after(
+        &self,
+        space: (TableId, KeySpace),
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
         self.keys
-            .get(&table)
+            .get(&space)
             .and_then(|keys| keys.get(key))
             .is_some_and(|ts| *ts > read_ts)
     }
@@ -109,13 +152,13 @@ impl ConflictTable {
                             self.rows.remove(&(t, r));
                         }
                     }
-                    Entry::Key(t, k) => {
-                        if let Some(keys) = self.keys.get_mut(&t)
+                    Entry::Key(space, k) => {
+                        if let Some(keys) = self.keys.get_mut(&space)
                             && keys.get(&k) == Some(&ts)
                         {
                             keys.remove(&k);
                             if keys.is_empty() {
-                                self.keys.remove(&t);
+                                self.keys.remove(&space);
                             }
                         }
                     }
@@ -157,7 +200,7 @@ mod tests {
     fn rows_and_keys_conflict_only_after_read_ts() {
         let mut c = ConflictTable::default();
         let k = key(7);
-        c.record(ts(3), [(T, r(0), k.clone())]);
+        c.record(ts(3), [(T, r(0), k.clone())], []);
         assert!(c.row_changed_after(T, r(0), ts(2)));
         assert!(!c.row_changed_after(T, r(0), ts(3)));
         assert!(c.key_changed_after(T, &k, ts(2)));
@@ -166,14 +209,33 @@ mod tests {
         assert!(!c.row_changed_after(T, r(1), ts(0)));
     }
 
+    /// Phase 23: unique-index tuples are their own key space (not the primary key's, not
+    /// another index's) and prune like keys.
+    #[test]
+    fn index_tuples_are_a_key_space_of_their_own() {
+        let _section = crate::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let (i, j) = (IndexId::new(1), IndexId::new(2));
+        let k = key(7);
+        c.record(ts(3), [], [(T, i, k.clone())]);
+        assert!(c.index_changed_after(T, i, &k, ts(2)));
+        assert!(!c.index_changed_after(T, i, &k, ts(3)));
+        assert!(!c.index_changed_after(T, j, &k, ts(0)));
+        assert!(!c.index_changed_after(TableId::new(1), i, &k, ts(0)));
+        assert!(!c.key_changed_after(T, &k, ts(0)), "not a primary key");
+        assert_eq!(c.len(), (0, 1));
+        assert_eq!(c.prune(ts(3), PRUNE_BATCH), 1);
+        assert_eq!(c.len(), (0, 0));
+    }
+
     /// Pruning removes an entry only if no newer write replaced it (spec review B2).
     #[test]
     fn prune_keeps_newer_writes() {
         let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let k = key(1);
-        c.record(ts(2), [(T, r(0), k.clone())]);
-        c.record(ts(4), [(T, r(0), k.clone())]);
+        c.record(ts(2), [(T, r(0), k.clone())], []);
+        c.record(ts(4), [(T, r(0), k.clone())], []);
         assert_eq!(c.prune(ts(3), PRUNE_BATCH), 2);
         assert!(c.row_changed_after(T, r(0), ts(3)), "the write at 4 stays");
         assert!(c.key_changed_after(T, &k, ts(3)));
@@ -187,7 +249,11 @@ mod tests {
         let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let keys: Vec<Key> = (0..5).map(key).collect();
-        c.record(ts(2), (0..5).map(|i| (T, r(i), keys[i as usize].clone())));
+        c.record(
+            ts(2),
+            (0..5).map(|i| (T, r(i), keys[i as usize].clone())),
+            [],
+        );
         assert_eq!(c.prune(ts(2), 3), 3);
         assert_eq!(c.prune(ts(2), 3), 3);
         assert_eq!(c.prune(ts(2), 100), 4);
@@ -211,6 +277,7 @@ mod tests {
                     let n = i * per_commit + j;
                     (T, r(n), key(n.cast_signed()))
                 }),
+                [],
             );
             let (rows, keys) = c.len();
             assert!(rows <= 10_000 && keys <= 10_000, "{rows} {keys}");
