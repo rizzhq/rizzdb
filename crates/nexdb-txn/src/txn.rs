@@ -1694,19 +1694,6 @@ impl<'e> Txn<'e> {
                 },
             });
         }
-        // Phase 23 (ADR 0030 decision 4; review round 1, finding 9): on every commit, a tuple
-        // taken by a probe that ran before its index completed is refused once it has.
-        for t in taken {
-            let table = tables
-                .iter()
-                .find(|h| h.id == t.table)
-                .expect("a written table has a handle");
-            if table.sink.index_complete(t.index)
-                && !self.indexes.probed_complete(t.table, t.row, t.index)
-            {
-                return Err(Error::SchemaChanged { table: t.table });
-            }
-        }
         let catalog_version = {
             // Review finding 1: the section's snapshot, never the transaction's own (the check
             // exists to see DDL committed after the transaction began).
@@ -1743,6 +1730,20 @@ impl<'e> Txn<'e> {
             }
             latest
         };
+        // Phase 23 (ADR 0030 decision 4; review round 1, finding 9): on every commit, after the
+        // `index_version` rule (spec "Write path" 3.4–3.5; review of items 1–5, L5), a tuple
+        // taken by a probe that ran before its index completed is refused once it has.
+        for t in taken {
+            let table = tables
+                .iter()
+                .find(|h| h.id == t.table)
+                .expect("a written table has a handle");
+            if table.sink.index_complete(t.index)
+                && !self.indexes.probed_complete(t.table, t.row, t.index)
+            {
+                return Err(Error::SchemaChanged { table: t.table });
+            }
+        }
         let commit_ts = section.durable.meta().visible_ts.next();
         assert_eq!(
             commit_ts,

@@ -514,7 +514,11 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateIndex(def.clone()),
         });
-        self.ddl_append(&mut section, &create, "create_ordered_index_empty")?;
+        // Review of items 1–5, L4: a failed append leaves no index attached.
+        if let Err(e) = self.ddl_append(&mut section, &create, "create_ordered_index_empty") {
+            handle.sink.index_dropped(id, commit_ts);
+            return Err(e);
+        }
         section.push_history(&create);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         let previous = self.publish_ddl(

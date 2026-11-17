@@ -744,7 +744,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | `852ae23` |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | `13014e5` |
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | `7cdae20` |
-| 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6) | |
+| 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6; review fixes note 7) | `83b08c8`; review fixes `phase-23/review-1-5` |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
@@ -897,6 +897,19 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    (inserts, updates, deletes, NULLs, inside the transaction and after commits or aborts,
    with limits, key-only entries), plus `get_by_unique` with own rows, the bitmap/ordered
    refusals both ways, and a reopen.
+7. **Review of items 1–5.** `RowLookup::keep_row(table)` (default `false`) makes
+   `validate_commit_rows` keep the superseded row of a put or delete, not only of a patch; the
+   engine's replay target answers `true` for a table with attached or pending ordered indexes,
+   so replayed updates and deletes carry their old entries. Open no longer attaches every
+   index of the checkpoint's catalog: one with `T0 > replay_from` is pending and attaches
+   before the first replayed record of its table above `T0`, or at the end of replay
+   (`RecoveredTable::pending`, "Recovery"'s attachment rule; a replayed `DropIndex` removes a
+   pending one). The reference storage asserts in debug builds that every applied delta
+   (live and replayed) equals the one its chain implies (`Versions::check_index_deltas`). The
+   completion-flag rule now runs after the `index_version` rule, a failed `CreateIndex`
+   append of the empty create detaches the index again, an undecodable entry in
+   `index_entries` is `StorageCorrupted`, and an index the storage no longer holds during a
+   read is `NotCovered`.
 
 ## Review log
 
@@ -919,7 +932,12 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | spec | agent review round 2 (4, low) | Attachment depended on meeting the `CreateIndex` record, which can lie below the table's `replay_from` | Attachment by the catalog's `T0` against `replay_from` ("Recovery") |
 | spec | agent review round 2 (5, low) | The planner text did not say fetched rows are re-sorted by `RowId` before `order_rows` | Stated ("Planner" 3; `exec.rs:43`) |
 | spec | agent review round 2 (6, low) | The paced scheduled-start p99 includes a client's earlier operations; sample size unchecked | Item 0 records the service time from execution start, pre and post; the gate is its p99 ≤ 0.5 ×; scheduled-start p99 and sample count reported; ≥ 2 000 samples per run (≈ 4 300 expected), else a longer run; cost unchanged |
-
+| 1–5 | review of items 1–5 (H1, high) | `validate_commit_rows` clears `old.row` for every non-patch mutation (`nexdb-log/src/recovery.rs:314`) and `EngineReplay::apply` takes the old image from it (`nexdb-txn/src/recovery.rs:382`), so replayed updates had only the new entry and deletes no delta; hidden on reference storage, stale entries on LSM | `RowLookup::keep_row`, true for tables with ordered indexes (note 7); also attachment of indexes above `replay_from` at their `T0` (commit `phase-23/review-1-5`) |
+| 1–5 | review of items 1–5 (M2, medium) | No test compared applied deltas with the versions they replace, which hid H1 | `RefAuthority::apply` debug check of every delta against the chain; first-touch test with a delete of an own insert and kept tuples, replayed after a reopen (fails without the H1 fix) (commit `phase-23/review-1-5`) |
+| 1–5 | review of items 1–5 (L3, low) | `Txn::index_entries` panicked on an undecodable entry | `StorageCorrupted` (commit `phase-23/review-1-5`) |
+| 1–5 | review of items 1–5 (L4, low) | `create_ordered_index_empty` attached the index before `ddl_append` (`ddl.rs:510`): a failed append left it attached | A failed append calls `index_dropped` (commit `phase-23/review-1-5`) |
+| 1–5 | review of items 1–5 (L5, low) | The completion-flag rule ran before the `index_version` rule (spec steps 3.4/3.5) | Reordered (commit `phase-23/review-1-5`) |
+| 1–5 | review of items 1–5 (L6, low) | `index_read` checked availability, then read: a racing drop could answer `UnknownIndex` | The storage's `UnknownIndex` maps to `NotCovered` (commit `phase-23/review-1-5`) |
 
 ## Retro
 

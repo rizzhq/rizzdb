@@ -17,8 +17,9 @@ use nexdb_log::RowMutation;
 use crate::authority::Prev;
 
 use crate::authority::{
-    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, RetainedBatch,
-    RetainedValues, TableComponent, assert_outside_commit_section, retained_cost, write_full_state,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, IndexDelta,
+    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
+    write_full_state,
 };
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
@@ -72,6 +73,8 @@ struct RefIndex {
     columns: Vec<ColumnId>,
     cols: Vec<IndexColumn>,
     entries: BTreeSet<Key>,
+    /// Its `T0`: commits above it carry its deltas.
+    created: Timestamp,
 }
 
 impl RefIndex {
@@ -83,6 +86,13 @@ impl RefIndex {
             .map(|c| row.slot(&self.def, *c).clone())
             .collect();
         Key::encode_index_prefix(&self.cols, &tuple).expect("a checked row encodes")
+    }
+
+    /// The entry row `row` holds as row `id`.
+    fn entry_of(&self, row: &Row, id: RowId) -> Key {
+        let mut key = self.prefix_of(row).as_bytes().to_vec();
+        key.extend_from_slice(&id.sequence.to_be_bytes());
+        Key::from_bytes(&key)
     }
 }
 
@@ -191,6 +201,41 @@ impl Versions {
 
     /// The row of `key` visible at `ts` among the rows that held it, with the number of
     /// `RowId`s walked (the work items).
+    /// Phase 23 (review of items 1–5, M2; debug builds): the deltas of `a` for the attached
+    /// indexes created before `commit_ts` are exactly those of the superseded live version and
+    /// the after-image: `old` the live version's entry (`None` for an insert), `new` the
+    /// after-image's (`None` for a delete), and no delta where the two are equal. Live commits
+    /// and replay both apply here, so a replay that builds other deltas than the commit fails.
+    fn check_index_deltas(&self, def: &TableDef, commit_ts: Timestamp, a: &Applied<'_>) {
+        let id = a.mutation.row_id;
+        let live = self
+            .rows
+            .get(&id)
+            .and_then(VecDeque::back)
+            .and_then(|v| v.row.as_ref());
+        let expected: Vec<IndexDelta> = self
+            .indexes
+            .iter()
+            .filter(|(_, idx)| idx.created < commit_ts)
+            .filter_map(|(&index, idx)| {
+                let old = live.map(|r| idx.entry_of(r, id));
+                let new = a.row.map(|r| idx.entry_of(r, id));
+                (old != new).then_some(IndexDelta { index, old, new })
+            })
+            .collect();
+        let got: Vec<IndexDelta> = a
+            .index
+            .iter()
+            .filter(|d| self.indexes.contains_key(&d.index))
+            .cloned()
+            .collect();
+        assert_eq!(
+            got, expected,
+            "engine bug: table {} {:?} at {commit_ts}: index deltas differ from the chain",
+            def.id, id
+        );
+    }
+
     /// The row-level record rules the durable layer no longer checks at runtime (ADR 0017
     /// amendment 8; debug builds): a delete or update finds a live row, an update keeps the
     /// key, and an inserted key has no live owner; a patch (Phase 22) finds a live row.
@@ -691,7 +736,6 @@ impl ApplySink for RefAuthority {
     /// Phase 23: the oracle builds the index from every stored version at once (an entry per
     /// version: stale ones are harmless, [`RefIndex`]).
     fn index_added(&self, def: &IndexDef, table: &TableDef, ts: Timestamp) -> Result<()> {
-        let _ = ts;
         let nexdb_core::IndexKind::Ordered { columns, .. } = &def.kind else {
             return Err(Error::Unsupported {
                 message: format!("index {:?} is not an ordered index", def.name),
@@ -702,13 +746,12 @@ impl ApplySink for RefAuthority {
             columns: columns.clone(),
             cols: columns.iter().map(|c| IndexColumn::of(table, *c)).collect(),
             entries: BTreeSet::new(),
+            created: ts,
         };
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         for (id, chain) in &v.rows {
             for row in chain.iter().filter_map(|version| version.row.as_ref()) {
-                let mut key = idx.prefix_of(row).as_bytes().to_vec();
-                key.extend_from_slice(&id.sequence.to_be_bytes());
-                idx.entries.insert(Key::from_bytes(&key));
+                idx.entries.insert(idx.entry_of(row, *id));
             }
         }
         v.indexes.insert(def.id, idx);
@@ -757,6 +800,9 @@ impl ApplySink for RefAuthority {
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
             if cfg!(debug_assertions) && self.apply_checks {
                 v.check_record_rules(&self.def, applied);
+            }
+            if cfg!(debug_assertions) {
+                v.check_index_deltas(&self.def, commit_ts, applied);
             }
             // Phase 22: the after-image (a put's row or a patch's image); a patch keeps its key.
             debug_assert!(
