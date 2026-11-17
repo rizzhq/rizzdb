@@ -1469,11 +1469,18 @@ impl LsmAuthority {
         spills: &[RunRef],
     ) -> Result<crate::table::BackfillEntries> {
         let tree = Tree::Index(index);
+        // Without the environment's retire hook: the builder retires the temporary runs once.
         let handles = spills
             .iter()
             .map(|r| {
-                self.env
-                    .open_run(r, tree, self.def.id, &BlockFormat::Entries)
+                nexdb_lsm::RunHandle::open_format(
+                    &*self.env.vfs,
+                    r,
+                    tree,
+                    self.def.id,
+                    &BlockFormat::Entries,
+                )
+                .map(std::sync::Arc::new)
             })
             .collect::<Result<Vec<_>>>()?;
         let mut cursor = MergeCursor::over_runs(&handles, &[])?;
@@ -1522,13 +1529,26 @@ impl LsmAuthority {
         if !ready(&lock_manifest(manifest).0) {
             return Ok(false);
         }
-        let handles = runs
-            .iter()
-            .map(|r| {
-                self.env
-                    .open_run(r, tree, self.def.id, &BlockFormat::Entries)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // On an error every run is retired here, once: an opened one by its handle's drop, the
+        // others explicitly (as `install_flush`; review of 6b/7a, 5).
+        let mut handles = Vec::new();
+        for r in runs {
+            match self
+                .env
+                .open_run(r, tree, self.def.id, &BlockFormat::Entries)
+            {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                    self.retire(
+                        runs.iter()
+                            .map(|r| r.file.id)
+                            .filter(|f| !opened.contains(f)),
+                    );
+                    return Err(e);
+                }
+            }
+        }
         let (mut m, _rank) = lock_manifest(manifest);
         debug_assert!(ready(&m), "an install's preconditions stay true");
         let edit = ComponentEdit::InstallBackfill {
@@ -1633,7 +1653,7 @@ impl LsmAuthority {
                 c.keys().filter(|t| matches!(t, Tree::Index(_))).count(),
             )
         };
-        let index_levels = root.version.trees().get(2..).unwrap_or(&[]);
+        let index_levels = root.version.index_trees();
         LsmStatus {
             frozen: root.frozen.len(),
             uninstalled: root.uninstalled,
@@ -2200,7 +2220,7 @@ impl LsmAuthority {
                 kinds.push(tree);
             }
         }
-        kinds[2..].sort();
+        kinds[nexdb_lsm::version::PRIMARY_TREES..].sort();
         let version = Version::from_trees(kinds.into_iter().map(build).collect());
         drop(cur);
         let hook = std_lock(&self.install_hook).clone();
@@ -3009,11 +3029,6 @@ impl ApplySink for LsmAuthority {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }
 
-    /// Phase 23 (ADR 0029 decision 1): the index's tree joins the table. A tree the version
-    /// has already (opened from the manifest entry) is kept, with its state; else an empty
-    /// one is added (`Building`) with a key log in the active memtable, published in one
-    /// root. Later commits write its entries (`apply`); the next install or checkpoint lists
-    /// it in the entry.
     /// Phase 23: the index's entries are complete (created so, or recovered `Ready`): its
     /// state becomes `Backfilled` (persisted by the next install or checkpoint).
     fn index_backfilled(&self, index: nexdb_core::IndexId) {
@@ -3050,6 +3065,11 @@ impl ApplySink for LsmAuthority {
         std_lock(&self.index_states).get(&index) == Some(&IndexTreeState::Backfilled)
     }
 
+    /// Phase 23 (ADR 0029 decision 1): the index's tree joins the table. A tree the version
+    /// has already (opened from the manifest entry) is kept, with its state; else an empty
+    /// one is added (`Building`) with a key log in the active memtable, published in one
+    /// root. Later commits write its entries (`apply`); the next install or checkpoint lists
+    /// it in the entry.
     fn index_added(
         &self,
         def: &nexdb_core::IndexDef,

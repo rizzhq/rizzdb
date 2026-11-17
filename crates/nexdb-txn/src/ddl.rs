@@ -640,6 +640,8 @@ impl EngineInner {
         );
         drop(section);
         drop(previous);
+        // `wait_index_ready` sleeps on the progress generation.
+        self.lsm_env.progress.bump();
         Ok(ready_ts)
     }
 
@@ -768,6 +770,7 @@ impl EngineInner {
         if let RepId::Index(i) = rep {
             self.end_dropped_build(i);
         }
+        self.lsm_env.progress.bump();
         Ok(commit_ts)
     }
 }
