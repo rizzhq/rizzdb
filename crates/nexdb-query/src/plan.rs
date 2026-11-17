@@ -294,7 +294,18 @@ fn ordered_scan(
             .iter()
             .map(|c| nexdb_core::IndexColumn::of(def, *c))
             .collect();
-        let range = KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?;
+        // Review of 8, 7b, 9 (H2): an equality prefix alone is the plain prefix range, NULLs
+        // of the next columns included (`KeyRange::index` starts an unbounded lower side above
+        // a nullable column's NULLs, which only a range conjunct may exclude).
+        let range = if ranged {
+            KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?
+        } else {
+            let prefix = nexdb_core::Key::encode_index_prefix(&index_cols[..m], &eq)?;
+            KeyRange {
+                upper: prefix.succ().map_or(Bound::Unbounded, Bound::Excluded),
+                lower: Bound::Included(prefix),
+            }
+        };
         let keep = keep_of(def, bound, cols, m, ranged, conjuncts);
         let score = (
             index.is_unique() && m == cols.len(),

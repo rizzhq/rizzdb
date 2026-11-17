@@ -1110,8 +1110,12 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       the index's order) and exactly one equality per prefix column.
     - `explain`: `OrderedIndex {name} eq=(…) range=…, … keep=all|first(n)|last(n)`.
       `Trace::rows_fetched` counts the rows an ordered read materialized.
-    - `try_index_range` is not added: ordered reads never wait (they answer `NotCovered` at
-      once), so `index_range_keep` serves forced and automatic plans.
+    - `try_index_range` is not added (agreed): ordered reads never wait (they answer
+      `NotCovered` at once), so `index_range_keep` serves forced and automatic plans.
+    - **Errors** (agreed): a forced `Index` query whose only candidate is an ordered index the
+      snapshot cannot read (not ready, or dropped since) is `AccessPathUnavailable`, since the
+      planner skips unreadable indexes; a plan made while the index was readable and run after
+      its drop answers `NotCovered` (and an automatic run falls back to the row store).
     - Tests (`nexdb-query/tests/ordered_planner.rs`): the choices and `explain` on three
       storages; 300 random queries per storage (equality prefix, ranges, `ORDER BY` of one or
       two later index columns in either direction, limits 0–11, ties at the cut that differ in
@@ -1157,6 +1161,12 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | 6b, 7a | review (5) | Backfill files retired twice (spill handles' retire hook plus `retire_files`; install errors plus the builder's) | The merge opens spills without the retire hook; `install_backfill` retires its runs on every error and the builder forgets them (commit `phase-23/review-6b-7a`) |
 | 6b, 7a | review (6, 7) | A misplaced doc comment; magic `2..` slices | Moved; `nexdb_lsm::version::PRIMARY_TREES` and `Version::index_trees` (commit `phase-23/review-6b-7a`) |
 | 6b, 7a | review (question) | Can `DROP COLUMN` of an indexed column land between `T0` and the scan? | No: `ColumnInUse` counts every index not dropped, `Building` ones included, in the drained section; test `a_building_index_keeps_its_columns` (commit `phase-23/review-6b-7a`) |
+| 8, 7b, 9 | review of fd7b7d3..f4fbdbc (H1, high) | After item 8 a plain flush after a drop leaves the tree out of the entry and raises `replay_from`; both recovery checks ("no tree in the entry": open-time and replayed `CreateIndex`) refused the valid database | The checks are deferred to the end of replay (`RecoveredTable::missing_trees`), and a replayed `DropIndex` clears them; test `a_flush_after_a_drop_reopens` (created below and above the checkpoint, LSM and column-primary; fails without the fix) (commit `phase-23/review-8-7b-9`) |
+| 8, 7b, 9 | review (H2, high) | An equality prefix alone used `KeyRange::index` with unbounded sides, which starts above a nullable next column's NULLs: `customer = 1` missed `(1, NULL)` | The prefix alone is the plain prefix range; ranges keep `KeyRange::index` (a range conjunct excludes NULL, as SQL). The random planner test has nullable non-leading columns with 30 % NULLs (fails without the fix) (commit `phase-23/review-8-7b-9`) |
+| 8, 7b, 9 | review (M1, medium) | A drop racing `install_backfill` re-attached the tree (`index_states.insert`) | Under the manifest mutex an unattached index installs nothing (`UnknownIndex`, runs retired by their handles); the state is set with `get_mut`. A drop after that check leaves the tree in the entry until the next edit; versions keep only attached trees. Unit test `a_backfill_install_after_the_drop_installs_nothing` (commit `phase-23/review-8-7b-9`) |
+| 8, 7b, 9 | review (L1, low) | An undone empty create could have `(id, Backfilled)` persisted by a concurrent flush, and the next create (same id) would inherit it | The empty create marks the index backfilled and complete only after its `CreateIndex` append succeeded, so no undone create was ever `Backfilled`; ids stay dense (the catalog's rule). No test: the window needs a flush inside the drained section (commit `phase-23/review-8-7b-9`) |
+| 8, 7b, 9 | review (L2, low) | `set_index_complete` could re-add a dropped index's flag | The LSM sets it only for an attached index; the builder re-checks the drop inside the flag's section hold; tested in the M1 unit test (commit `phase-23/review-8-7b-9`) |
+| 6b, 7a | review (4), follow-up | A fault hook for a permanent build error | Not added: no cheap hook point (the errors come from storage reads and installs); remains documented |
 
 ## Retro
 

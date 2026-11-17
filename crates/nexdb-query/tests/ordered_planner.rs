@@ -17,9 +17,12 @@ const WAIT: Duration = Duration::from_secs(30);
 
 /// `o(id key, customer, created, amount, code Text NULL)`, indexes `o_cca (customer, created,
 /// amount)` and the unique `o_code (code)`.
+/// Review of 8, 7b, 9 (H2): `created` and `amount` are nullable (NULLs of non-leading index
+/// columns must be read by an equality prefix and sort first).
+#[allow(clippy::type_complexity)]
 fn engine(
     storage: RowStorage,
-    rows: &[(i64, i64, i64, i64)],
+    rows: &[(i64, i64, Option<i64>, Option<i64>)],
 ) -> (Engine, TableId, IndexId, IndexId) {
     let e = Engine::create(
         Arc::new(SimVfs::new(1)),
@@ -40,8 +43,8 @@ fn engine(
             columns: vec![
                 c("id", DataType::Int64, false),
                 c("customer", DataType::Int64, false),
-                c("created", DataType::Int64, false),
-                c("amount", DataType::Int64, false),
+                c("created", DataType::Int64, true),
+                c("amount", DataType::Int64, true),
                 c("code", DataType::Text, true),
             ],
             primary_key: vec![ColumnId::ZERO],
@@ -55,8 +58,8 @@ fn engine(
             Row::new(vec![
                 Value::Int64(id),
                 Value::Int64(customer),
-                Value::Int64(created),
-                Value::Int64(amount),
+                created.map_or(Value::Null, Value::Int64),
+                amount.map_or(Value::Null, Value::Int64),
                 code.unwrap_or(Value::Null),
             ]),
         )
@@ -84,8 +87,10 @@ fn plan_line(e: &Engine, q: &Query) -> String {
     text.lines().last().unwrap().trim().to_owned()
 }
 
-fn small() -> Vec<(i64, i64, i64, i64)> {
-    (0..60).map(|i| (i, i % 4, i % 5, i % 7)).collect()
+fn small() -> Vec<(i64, i64, Option<i64>, Option<i64>)> {
+    (0..60)
+        .map(|i| (i, i % 4, (i % 6 != 0).then_some(i % 5), Some(i % 7)))
+        .collect()
 }
 
 /// The choice rule and `explain`: the primary key keeps priority; a unique index with every
@@ -148,12 +153,10 @@ fn index_plans_equal_the_row_store() {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(23);
         let rows: Vec<_> = (0..400)
             .map(|i| {
-                (
-                    i,
-                    rng.random_range(0..5),
-                    rng.random_range(0..6),
-                    rng.random_range(0..4),
-                )
+                // NULL-heavy non-leading columns.
+                let created = (!rng.random_bool(0.3)).then(|| rng.random_range(0..6));
+                let amount = (!rng.random_bool(0.3)).then(|| rng.random_range(0..4));
+                (i, rng.random_range(0..5), created, amount)
             })
             .collect();
         let (e, _, _, _) = engine(storage, &rows);
