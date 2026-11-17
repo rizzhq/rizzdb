@@ -13,6 +13,7 @@ mod accessors;
 pub mod anatomy;
 pub mod authority;
 mod batch_stream;
+mod build;
 mod catalog;
 mod checked_vfs;
 mod checkpoint_capture;
@@ -58,6 +59,7 @@ mod txn;
 pub(crate) use accessors::EngineSource;
 pub use accessors::RepresentationBytes;
 pub use batch_stream::BatchStream;
+pub use build::IndexBuildState;
 pub use catalog::{GcStats, PruneStep};
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
 pub(crate) use checkpoint_capture::{
@@ -299,6 +301,8 @@ impl Engine {
         for storage in inner.storage_tables() {
             inner.spawn_storage_task(storage.table());
         }
+        // Phase 23: the builds of indexes recovery left neither ready nor dropped.
+        inner.start_index_builds();
         Self { inner }
     }
 
@@ -438,6 +442,18 @@ pub struct EngineInner {
     /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
     /// LSM table); emptied by `Engine::drop`.
     storage_tasks: std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>,
+    /// Phase 23: the ordered-index builds in progress (`crate::build`; a leaf map lock).
+    builds: std::sync::Mutex<
+        std::collections::BTreeMap<
+            nexdb_core::IndexId,
+            std::sync::Arc<std::sync::Mutex<build::BuildJob>>,
+        >,
+    >,
+    /// Phase 23: builds that failed, with the reason `wait_index_ready` returns.
+    build_failures:
+        std::sync::Mutex<std::collections::BTreeMap<nexdb_core::IndexId, nexdb_core::Error>>,
+    /// Phase 23, **test only:** run before every backfill scan chunk.
+    build_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
@@ -461,6 +477,8 @@ enum StorageTask {
     Checkpoint,
     /// Prepares preallocated WAL segments (Phase 20 item 4).
     WalSpare,
+    /// Phase 23: the online build of an ordered index (`crate::build`).
+    Build(nexdb_core::IndexId),
 }
 
 impl std::fmt::Debug for EngineInner {

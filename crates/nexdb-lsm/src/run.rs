@@ -150,6 +150,9 @@ pub enum Origin {
     Compaction,
     /// A replay spill (tag 3).
     Spill,
+    /// Phase 23 (ADR 0030 decision 3): an index backfill's run, temporary or installed
+    /// (tag 4).
+    Backfill,
 }
 
 impl Origin {
@@ -159,6 +162,7 @@ impl Origin {
             Origin::Flush => 1,
             Origin::Compaction => 2,
             Origin::Spill => 3,
+            Origin::Backfill => 4,
         }
     }
 
@@ -168,6 +172,7 @@ impl Origin {
             1 => Some(Origin::Flush),
             2 => Some(Origin::Compaction),
             3 => Some(Origin::Spill),
+            4 => Some(Origin::Backfill),
             _ => None,
         }
     }

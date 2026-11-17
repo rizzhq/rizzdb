@@ -179,6 +179,9 @@ pub struct CompactionPlan {
     older_levels: Vec<Vec<Arc<RunHandle>>>,
     /// [`Levels::deep_fingerprint`] when picked (the edit's staleness check).
     deep: u64,
+    /// Phase 23 (ADR 0030 decision 3): the tree is an index tree in `Building`: no key is at
+    /// its base level for the drop rule, so no tombstone is dropped (shadowed versions are).
+    pub keep_tombstones: bool,
 }
 
 impl CompactionPlan {
@@ -209,6 +212,7 @@ impl CompactionPlan {
                 .map(|d| levels.level(d).to_vec())
                 .collect(),
             deep: levels.deep_fingerprint(),
+            keep_tombstones: false,
         }
     }
 
@@ -253,6 +257,9 @@ impl CompactionPlan {
     /// Whether `key` is at its base level for this compaction's output: no older run's key
     /// range contains it.
     pub fn at_base(&self, key: &[u8]) -> bool {
+        if self.keep_tombstones {
+            return false;
+        }
         let contains =
             |r: &Arc<RunHandle>| *r.props().min_key <= *key && *key <= *r.props().max_key;
         if self.older_l0.iter().any(contains) {
@@ -331,9 +338,41 @@ impl Picker {
         config: &CompactionConfig,
         traffic: bool,
     ) -> Option<CompactionPlan> {
+        self.pick_rules(levels, horizon, config, traffic, false)
+    }
+
+    /// [`Picker::pick_with`] with Phase 23's rules for an index tree in `Building` (ADR 0030
+    /// decision 3) when `building`: the last level is reserved for the backfill, so level
+    /// `LEVELS − 2` (whose output it is) is never picked by score or pushed down; no run
+    /// counts tombstones as droppable, and the plan keeps every tombstone
+    /// ([`CompactionPlan::keep_tombstones`]). Shadowed versions are still dropped.
+    pub fn pick_rules(
+        &mut self,
+        levels: &Levels,
+        horizon: Timestamp,
+        config: &CompactionConfig,
+        traffic: bool,
+        building: bool,
+    ) -> Option<CompactionPlan> {
+        let mut plan = self.pick_inner(levels, horizon, config, traffic, building)?;
+        plan.keep_tombstones = building;
+        Some(plan)
+    }
+
+    fn pick_inner(
+        &mut self,
+        levels: &Levels,
+        horizon: Timestamp,
+        config: &CompactionConfig,
+        traffic: bool,
+        building: bool,
+    ) -> Option<CompactionPlan> {
         self.cursors.resize(LEVELS, None);
         let mut best: Option<(usize, Score)> = None;
         for l in 0..LEVELS {
+            if building && l + 2 == LEVELS {
+                continue; // its output is the reserved last level
+            }
             let Some((num, den)) = score(levels, l, config) else {
                 continue;
             };
@@ -371,7 +410,15 @@ impl Picker {
         for l in 0..LEVELS {
             for (i, run) in levels.level(l).iter().enumerate() {
                 let p = run.props();
-                let d = droppable(levels, l, i, horizon);
+                let d = if building {
+                    if p.max_shadow_ts <= horizon {
+                        p.shadowed
+                    } else {
+                        0
+                    }
+                } else {
+                    droppable(levels, l, i, horizon)
+                };
                 if d > 0 && d.saturating_mul(4) >= p.entries {
                     let older_l0 = if l == 0 {
                         levels.level(0)[i + 1..].to_vec()
@@ -389,6 +436,7 @@ impl Picker {
                     ));
                 }
                 let push = l + 1 < LEVELS
+                    && !(building && l + 2 >= LEVELS)
                     && p.tombstones > 0
                     && p.tombstones.saturating_mul(4) >= p.entries
                     && p.max_ts <= horizon

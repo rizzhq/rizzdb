@@ -747,7 +747,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6; review fixes note 7) | `83b08c8`; review fixes `phase-23/review-1-5` |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Implemented (note 8) | `phase-23/6a` |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Implemented (note 9) | `phase-23/6b` |
-| 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
+| 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Implemented (note 10) | `phase-23/7a` |
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Pending | |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Pending | |
@@ -990,6 +990,50 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
      `lsm/tests.rs` harness is unchanged. The 32-byte header moved the crash loop's halts:
      `SEED_LSM` is now 584 and `PIN_LSM` 72 (`release-checked` searches, recorded at the
      constants); tests that located data blocks from byte 24 read `RUN_HEADER_LEN`.
+10. **Item 7a.** Online builds of non-unique indexes:
+    - **The build is an engine-side state machine** (`crate::build`, `BuildJob`), not a
+      `TableStorage::build_step`: its steps (pin and scan chunk, spill, merge, install, ready)
+      are the same for every storage, and only the run writing is the storage's
+      (`TableStorage::backfill_write`, `backfill_merge`, `install_backfill`, `retire_files`).
+      It is driven by its own task (`StorageTask::Build`) with an executor, else by
+      `maintain` and `wait_index_ready`. `TableStorage::complete` is `ApplySink::index_complete`
+      (LSM: the tree is `Backfilled`), and `ApplySink::index_backfilled` marks an index
+      complete (the empty create, and recovery for every `Ready` index). The LSM
+      `index_added` now attaches a new tree as `Building`.
+    - **Reference storage:** the oracle's `index_added` already holds every version's entry
+      (note 5), so its build goes straight to `IndexReady`.
+    - **Install:** the backfill's runs carry `T0`, and a run's `max_ts` may not exceed the
+      entry's `replay_from` (the component rule), so while `replay_from < T0` (or the table
+      has no entry yet) the builder runs a flushing checkpoint, outside its job's lock and
+      the maintenance rank, and retries. `ComponentEdit::InstallBackfill { index, runs }` sets
+      the last level and `Backfilled`; `merge_indexes` only advances a state, so an older
+      edit installed later cannot reset it. The runs are opened only once the install can
+      happen: dropping the handle of an uninstalled run deletes its file (a bug the first
+      version had: a waiting install lost its runs and restarted).
+    - **Compaction rules** (`Picker::pick_rules`, `CompactionPlan::keep_tombstones`): a
+      `Building` tree never picks level `LEVELS − 2` by score or push-down, counts no
+      tombstones as droppable, and its plans (also `level0`) keep every tombstone. A test with
+      `keep_tombstones` disabled fails `tombstones_written_after_the_scan_snapshot_survive_compactions`.
+      The level `LEVELS − 2` rule has no test of its own (the engine tests do not reach level
+      5); item 7b's `index_build_state` upper bytes and the `NEXDB_LSM_TINY` build test of the
+      test plan will cover it.
+    - **Failure:** any step error retires the attempt's files, releases the pin and restarts
+      the build after the storage backoff. `wait_index_ready` answers `NotCovered` at its
+      timeout. `create_ordered_index` with `unique` is `Unsupported` until 7b. The empty create
+      now commits `CreateIndex` and `IndexReady` in two drained sections.
+    - **Recovery:** `Engine::start` (`start_index_builds`) marks `Ready` indexes complete and
+      registers a build for every index neither ready nor dropped; a `Backfilled` one commits
+      `IndexReady`, a `Building` one rescans at a new snapshot. The failed attempt's
+      temporary files are left to the existing orphan scan at open.
+    - **Tests** (`tests/index_build.rs`, every storage where it applies): writes and
+      compactions during the build; tombstones after the scan snapshot compacted before the
+      install; restart from `Building` (scan half done, tree flushed) and from `Backfilled`;
+      the refusals and the `index_version` rule; a backfill held by the build hook with a
+      thread executor while 1 000 writes commit (3 000 rows, not 100 000: debug-build time).
+      `nexdb-bench/tests/backfill_memory.rs`: the exit-4 bound with the counting allocator on
+      a real directory (the `SimVfs` would count file bytes as heap), block cache off, 4 MiB
+      buffer, 150 000 rows in debug and 1 M in release: a peak of about 4.8 MiB above the
+      level before the build at 200 000 rows, against the 12 MiB bound.
 
 ## Review log
 

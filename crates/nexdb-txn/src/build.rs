@@ -1,0 +1,464 @@
+//! Online builds of ordered indexes (Phase 23, ADR 0030 decisions 1–3 and 6): the backfill of
+//! an index created by [`EngineInner::create_ordered_index`], in bounded steps outside every
+//! engine lock.
+//!
+//! A build is a per-index state machine driven by [`EngineInner::build_step`]: by its task
+//! with an executor (`StorageTask::Build`), else by [`EngineInner::maintain`] and
+//! [`EngineInner::wait_index_ready`].
+//!
+//! 1. **Scan** at a maintenance pin `S ≥ T0`: one chunk of rows per step (`work_batch`
+//!    chains), each row's entry appended to a sort buffer of
+//!    `LsmConfig::backfill_buffer_bytes`.
+//! 2. **Spill:** a full buffer is sorted and written as a temporary run (all entries at `T0`).
+//! 3. **Merge:** after the scan, the temporary runs are merged into the tree's last-level runs
+//!    (with no spill the buffer is written directly), and the temporary runs retired.
+//! 4. **Install** in one manifest edit (state `Backfilled`). While the table's `replay_from`
+//!    is below `T0` (or it has no entry yet), a flushing checkpoint raises it first.
+//! 5. **Ready:** `IndexReady` in a drained section (non-unique indexes; the completion flag
+//!    and validation of unique ones are item 7b's).
+//!
+//! A step that fails retires the attempt's files, releases its pin and restarts the build
+//! after the storage backoff (the build is idempotent: entries at `T0` from any `S`). A
+//! storage whose indexes are complete when added (the reference storage) goes to step 5 at
+//! once. After a crash, recovery restarts a `Building` index here and a `Backfilled` one at
+//! step 5 (`EngineInner::start_index_builds`).
+
+use std::sync::Arc;
+
+use nexdb_core::{Error, IndexDef, IndexId, Result, RowId, TableDef, TableId, Timestamp};
+use nexdb_log::files::FileId;
+use nexdb_log::manifest::RunRef;
+
+use crate::clock::MonoTime;
+use crate::executor::Step;
+use crate::ordered::OrderedIx;
+use crate::registry::{MaintenancePurpose, PinKind, SnapshotPin, SnapshotRegistry};
+use crate::sync::Ordering;
+use crate::{EngineInner, locks};
+
+/// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
+const ENTRY_OVERHEAD: usize = 24;
+
+/// One index build (behind its mutex).
+pub(crate) struct BuildJob {
+    index: IndexId,
+    table: TableId,
+    t0: Timestamp,
+    ix: OrderedIx,
+    /// The table's definition at `T0` (the index's columns as it encodes them).
+    def: TableDef,
+    phase: Phase,
+    /// Files this attempt created (retired if it fails).
+    files: Vec<FileId>,
+    failures: u32,
+    retry_at: MonoTime,
+}
+
+/// What one step of [`EngineInner::build_advance`] did.
+enum Advance {
+    Stepped,
+    /// The install waits for a flushing checkpoint (run outside the job's lock).
+    NeedsCheckpoint,
+    /// `IndexReady` is committed.
+    Ready,
+}
+
+enum Phase {
+    Start,
+    Scan {
+        pin: SnapshotPin,
+        after: Option<RowId>,
+        buffer: Vec<(Box<[u8]>, u64)>,
+        bytes: usize,
+        spills: Vec<RunRef>,
+    },
+    Install {
+        runs: Vec<RunRef>,
+    },
+    Ready,
+}
+
+impl BuildJob {
+    pub(crate) fn new(def: &IndexDef, table: &TableDef, t0: Timestamp) -> Self {
+        Self {
+            index: def.id,
+            table: def.table,
+            t0,
+            ix: OrderedIx::new(def, table),
+            def: table.clone(),
+            phase: Phase::Start,
+            files: Vec::new(),
+            failures: 0,
+            retry_at: MonoTime::default(),
+        }
+    }
+}
+
+/// What a build reports (tests and measurements; `Engine::index_build_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct IndexBuildState {
+    /// The step the build is in: 0 start, 1 scan, 2 install, 3 ready.
+    pub phase: u8,
+    /// The scan's maintenance pin, while it scans.
+    pub pin_ts: Option<Timestamp>,
+    /// Failed attempts in a row.
+    pub failures: u32,
+}
+
+impl EngineInner {
+    /// Registers the build of index `def` (created at `t0` over `table`) and spawns its task.
+    pub(crate) fn register_build(&self, def: &IndexDef, table: &TableDef, t0: Timestamp) {
+        let job = Arc::new(std::sync::Mutex::new(BuildJob::new(def, table, t0)));
+        self.builds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(def.id, job);
+        self.spawn_build_task(def.id);
+    }
+
+    /// The registered builds (a leaf map lock).
+    pub(crate) fn build_ids(&self) -> Vec<IndexId> {
+        self.builds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    fn build_job(&self, i: IndexId) -> Option<Arc<std::sync::Mutex<BuildJob>>> {
+        self.builds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&i)
+            .cloned()
+    }
+
+    fn end_build(&self, i: IndexId) {
+        self.builds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&i);
+    }
+
+    /// **Test only:** a hook run before every scan chunk of a build (a held backfill).
+    #[doc(hidden)]
+    pub fn set_build_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .build_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// **Test only:** the state of index `i`'s build (`None`: no build runs).
+    #[doc(hidden)]
+    pub fn index_build_state(&self, i: IndexId) -> Option<IndexBuildState> {
+        let job = self.build_job(i)?;
+        let job = job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (phase, pin_ts) = match &job.phase {
+            Phase::Start => (0, None),
+            Phase::Scan { pin, .. } => (1, Some(pin.ts())),
+            Phase::Install { .. } => (2, None),
+            Phase::Ready => (3, None),
+        };
+        Some(IndexBuildState {
+            phase,
+            pin_ts,
+            failures: job.failures,
+        })
+    }
+
+    /// One step of index `i`'s build (see the module documentation): `Done` once it is ready
+    /// or no longer exists, `Idle` while another caller steps it or it backs off.
+    pub fn build_step(&self, i: IndexId) -> Step {
+        let Some(job) = self.build_job(i) else {
+            return Step::Done;
+        };
+        let _rank = locks::ranked(locks::rank::MAINTENANCE);
+        let mut job = match job.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Step::Idle,
+        };
+        if self.poisoned() {
+            return Step::Done;
+        }
+        let latest = self.catalog_snapshot();
+        let version = latest.catalog.latest_catalog_version();
+        if latest.catalog.index_ready(version, i).is_some()
+            || latest.catalog.index_dropped(version, i)
+        {
+            drop(job);
+            self.end_build(i);
+            return Step::Done;
+        }
+        drop(latest);
+        if job.failures > 0 && self.clock().now() < job.retry_at {
+            return Step::Idle;
+        }
+        match self.build_advance(&mut job) {
+            Ok(Advance::Ready) => {
+                drop(job);
+                self.end_build(i);
+                Step::Done
+            }
+            Ok(Advance::Stepped) => Step::Progress,
+            Ok(Advance::NeedsCheckpoint) => {
+                // Outside the job's mutex and the maintenance rank (a checkpoint ranks first).
+                drop(job);
+                drop(_rank);
+                match self.checkpoint_flushing() {
+                    Ok(()) => Step::Progress,
+                    Err(Error::Poisoned) => Step::Done,
+                    Err(_) => Step::Idle,
+                }
+            }
+            Err(Error::Poisoned) => Step::Done,
+            Err(_) => {
+                // Restart the whole build after the backoff (ADR 0030 consequences).
+                let files = std::mem::take(&mut job.files);
+                if let Some(lsm) = self.storage_of(job.table) {
+                    lsm.retire_files(&files);
+                }
+                job.phase = Phase::Start;
+                job.failures = job.failures.saturating_add(1);
+                job.retry_at =
+                    crate::lsm::retry_after(self.clock().now(), self.lsm_env.backoff, job.failures);
+                Step::Idle
+            }
+        }
+    }
+
+    /// Advances `job` by one step.
+    fn build_advance(&self, job: &mut BuildJob) -> Result<Advance> {
+        let storage = self.storage_of(job.table);
+        let complete = {
+            let store = self.catalog_snapshot();
+            store.table(job.table).sink.index_complete(job.index)
+        };
+        if complete && !matches!(job.phase, Phase::Ready) {
+            job.phase = Phase::Ready;
+        }
+        match std::mem::replace(&mut job.phase, Phase::Start) {
+            Phase::Start => {
+                let pin = SnapshotRegistry::pin_current(
+                    &self.registry,
+                    &self.visible_ts,
+                    PinKind::Maintenance(MaintenancePurpose::Build),
+                    self.clock(),
+                );
+                debug_assert!(pin.ts() >= job.t0, "a backfill snapshot at or above T0");
+                job.phase = Phase::Scan {
+                    pin,
+                    after: None,
+                    buffer: Vec::new(),
+                    bytes: 0,
+                    spills: Vec::new(),
+                };
+                Ok(Advance::Stepped)
+            }
+            Phase::Scan {
+                pin,
+                after,
+                mut buffer,
+                mut bytes,
+                mut spills,
+            } => {
+                let lsm = storage.ok_or_else(|| Error::Unsupported {
+                    message: "a backfill of a storage without index trees".to_owned(),
+                })?;
+                let hook = self
+                    .build_hook
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                let reader = self.catalog_snapshot().table(job.table).reader.clone();
+                let chunk = crate::table::scan_chunk(&*reader, pin.ts(), after, self.work_batch())?;
+                for (id, _, row) in &chunk.rows {
+                    let key = job.ix.entry(&job.def, row, *id);
+                    bytes += key.as_bytes().len() + ENTRY_OVERHEAD;
+                    buffer.push((key.as_bytes().into(), id.sequence));
+                }
+                let limit = lsm.config().backfill_buffer_bytes.max(1);
+                let done = chunk.resume_after.is_none();
+                if bytes >= limit || (done && !spills.is_empty() && !buffer.is_empty()) {
+                    buffer.sort_unstable();
+                    let mut it = std::mem::take(&mut buffer).into_iter().map(Ok);
+                    let runs = lsm.backfill_write(
+                        job.index,
+                        job.t0,
+                        &mut it,
+                        false,
+                        &self.manifest,
+                        &mut job.files,
+                    )?;
+                    spills.extend(runs);
+                    bytes = 0;
+                }
+                if !done {
+                    job.phase = Phase::Scan {
+                        pin,
+                        after: chunk.resume_after,
+                        buffer,
+                        bytes,
+                        spills,
+                    };
+                    return Ok(Advance::Stepped);
+                }
+                drop(pin);
+                // Step 3: the last level's runs, from the spills or the one buffer.
+                let runs = if spills.is_empty() {
+                    buffer.sort_unstable();
+                    let mut it = buffer.into_iter().map(Ok);
+                    lsm.backfill_write(
+                        job.index,
+                        job.t0,
+                        &mut it,
+                        true,
+                        &self.manifest,
+                        &mut job.files,
+                    )?
+                } else {
+                    let mut it = lsm.backfill_merge(job.index, &spills)?;
+                    let runs = lsm.backfill_write(
+                        job.index,
+                        job.t0,
+                        &mut *it,
+                        true,
+                        &self.manifest,
+                        &mut job.files,
+                    )?;
+                    let temporary: Vec<FileId> = spills.iter().map(|r| r.file.id).collect();
+                    job.files.retain(|f| !temporary.contains(f));
+                    lsm.retire_files(&temporary);
+                    runs
+                };
+                job.phase = Phase::Install { runs };
+                Ok(Advance::Stepped)
+            }
+            Phase::Install { runs } => {
+                let lsm = storage.ok_or_else(|| Error::Unsupported {
+                    message: "a backfill of a storage without index trees".to_owned(),
+                })?;
+                if lsm.install_backfill(job.index, job.t0, &runs, &self.manifest)? {
+                    // The runs are the manifest's now.
+                    job.files.clear();
+                    job.failures = 0;
+                    job.phase = Phase::Ready;
+                    Ok(Advance::Stepped)
+                } else {
+                    // No entry yet, or `replay_from` below `T0`: a flushing checkpoint names
+                    // the table's memtables, then the install is retried.
+                    job.phase = Phase::Install { runs };
+                    Ok(Advance::NeedsCheckpoint)
+                }
+            }
+            Phase::Ready => {
+                self.index_ready(job.index)?;
+                Ok(Advance::Ready)
+            }
+        }
+    }
+
+    /// Spawns index `i`'s build task if there is an executor and the engine is not being
+    /// dropped.
+    pub(crate) fn spawn_build_task(&self, i: IndexId) {
+        let Some(executor) = &self.executor else {
+            return;
+        };
+        let mut tasks = self
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else {
+            return; // stopped
+        };
+        let weak = self.weak.clone();
+        let handle = executor.spawn(Box::new(move || {
+            weak.upgrade().map_or(Step::Done, |e| e.build_step(i))
+        }));
+        tasks.insert(crate::StorageTask::Build(i), handle);
+    }
+
+    /// Phase 23 (recovery, ADR 0030 decision 6): at open, every ready ordered index is marked
+    /// complete in its storage, and every one neither ready nor dropped gets its build (a
+    /// `Backfilled` one goes straight to `IndexReady`).
+    pub(crate) fn start_index_builds(&self) {
+        let store = self.catalog_snapshot();
+        let catalog = &store.catalog;
+        let version = catalog.latest_catalog_version();
+        for entry in &catalog.indexes {
+            let def = &entry.def;
+            if !def.is_ordered() || catalog.index_dropped(version, def.id) {
+                continue;
+            }
+            let sink = &store.table(def.table).sink;
+            if catalog.index_ready(version, def.id).is_some() {
+                sink.index_backfilled(def.id);
+                continue;
+            }
+            let Ok(table) = catalog.table_def(entry.version, def.table) else {
+                continue;
+            };
+            let table = table.clone();
+            self.register_build(def, &table, entry.commit_ts);
+        }
+    }
+
+    /// Waits until ordered index `i` is ready and returns its `T1` (ADR 0030 decision 1).
+    /// Without an executor it runs the build itself.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` (also once dropped), `Unsupported` for a bitmap index, `Poisoned`, the
+    /// build's failure (item 7b: `UniqueViolation`), or `NotCovered` when `timeout` passes
+    /// first.
+    pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
+        let deadline = self.clock().now().saturating_add(timeout);
+        loop {
+            let store = self.catalog_snapshot();
+            let version = store.catalog.latest_catalog_version();
+            let def = store.catalog.index_def(version, i)?;
+            if !def.is_ordered() {
+                return Err(Error::Unsupported {
+                    message: format!("index {:?} is not an ordered index", def.name),
+                });
+            }
+            if let Some(t1) = store.catalog.index_ready(version, i) {
+                return Ok(t1);
+            }
+            if let Some(e) = self
+                .build_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&i)
+            {
+                return Err(e.clone());
+            }
+            if store.catalog.index_dropped(version, i) {
+                return Err(Error::UnknownIndex { index: i });
+            }
+            if self.poisoned() {
+                return Err(Error::Poisoned);
+            }
+            let table = def.table;
+            drop(store);
+            if self.clock().now() >= deadline {
+                return Err(Error::NotCovered {
+                    table,
+                    requested: self.visible_ts(),
+                    coverage: None,
+                });
+            }
+            if self.background.load(Ordering::Acquire) || self.build_step(i) == Step::Idle {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
