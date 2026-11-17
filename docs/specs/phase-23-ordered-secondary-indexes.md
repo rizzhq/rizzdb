@@ -750,7 +750,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Implemented (note 10) | `phase-23/7a` |
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Implemented (note 12; after item 8) | `phase-23/7b` |
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Implemented (note 11; done before 7b, which needs `drop_index` for a failed build) | `phase-23/8` |
-| 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Pending | |
+| 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Implemented (note 13) | `phase-23/9` |
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Pending | |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Pending | |
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Pending | |
@@ -1095,6 +1095,29 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       at the flag after a reopen. The test plan's `NEXDB_LSM_TINY` build across many
       compactions with a step counter is not separate: the picker rule has its direct test
       (item 8) and the CI job runs these tests with tiny settings.
+13. **Item 9.** `Scan::OrderedIndex { index, range, eq, lower, upper, keep }` (its
+    `AccessPath` is `Index`), chosen in `plan` after the primary-key point and range rules and
+    before the bitmap rule (a forced `Index` path tries the bitmap rule first). The planner
+    considers only indexes the snapshot can read (`Reader::index_readable`: ready at it, not
+    dropped since); the `NotCovered` fallback stays for a plan run after a drop. The residual
+    filter is the whole filter (an index read is a superset of the matches).
+    - **`keep`** is `nexdb_txn::IndexKeep::{All, First { n, tie }, Last { n, tie }}`, read by
+      `Txn::index_range_keep` (`Reader::index_range_keep`): the overlaid entries are walked
+      without rows, the cut and its tie group on the `ORDER BY` columns (`tie`, decoded from
+      the entries) are kept, and only their rows are fetched. `First` reads `n + 1` entries
+      and doubles while the entry after the cut ties; `Last` reads the range (decision 10).
+      The pushdown also requires no conjunct on a `Float64` column (its SQL equality is not
+      the index's order) and exactly one equality per prefix column.
+    - `explain`: `OrderedIndex {name} eq=(…) range=…, … keep=all|first(n)|last(n)`.
+      `Trace::rows_fetched` counts the rows an ordered read materialized.
+    - `try_index_range` is not added: ordered reads never wait (they answer `NotCovered` at
+      once), so `index_range_keep` serves forced and automatic plans.
+    - Tests (`nexdb-query/tests/ordered_planner.rs`): the choices and `explain` on three
+      storages; 300 random queries per storage (equality prefix, ranges, `ORDER BY` of one or
+      two later index columns in either direction, limits 0–11, ties at the cut that differ in
+      the later columns) equal to the forced row-store plan (a test with the tie extension
+      disabled fails it); a dropped index is not chosen, and an earlier plan run after the
+      drop answers `NotCovered`.
 
 ## Review log
 

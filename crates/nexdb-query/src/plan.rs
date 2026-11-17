@@ -47,6 +47,22 @@ pub enum Scan {
         /// The looked-up value.
         value: Value,
     },
+    /// Phase 23 (spec "Planner"): an ordered-index read of an equality prefix and at most one
+    /// range on the next column, with the `ORDER BY … LIMIT` pushdown `keep`.
+    OrderedIndex {
+        /// The index.
+        index: IndexDef,
+        /// The encoded range of entries.
+        range: KeyRange,
+        /// The equality prefix's values (for `explain`).
+        eq: Vec<Value>,
+        /// The next column's lower bound (for `explain`).
+        lower: Bound<Value>,
+        /// The next column's upper bound (for `explain`).
+        upper: Bound<Value>,
+        /// Which entries the read keeps.
+        keep: nexdb_txn::IndexKeep,
+    },
     /// Phase 15: the table authority's columnar scan of the needed columns, with an optional
     /// one-column pushdown (the residual filter stays).
     TableColumns {
@@ -61,7 +77,7 @@ impl Scan {
         match self {
             Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull => AccessPath::Row,
             Self::Column { .. } => AccessPath::Column,
-            Self::Index { .. } => AccessPath::Index,
+            Self::Index { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
             Self::TableColumns { .. } => AccessPath::TableColumns,
         }
     }
@@ -218,6 +234,151 @@ fn index_scan(indexes: &[IndexDef], conjuncts: &[(ColumnId, CmpOp, Value)]) -> O
         })
 }
 
+/// Phase 23 (spec "Planner" 1–3): the ordered index read, if a readable ordered index has an
+/// equality prefix `c1..cm` (`m ≥ 1`) or a range on `c1`. Choice: a unique index with every
+/// column equal first, then the longest prefix, then a range, then the lowest id. The
+/// `ORDER BY … LIMIT n` pushdown (`keep`) applies only if every conjunct of the filter is
+/// consumed by the range (none on a `Float64` column, whose SQL equality differs from the
+/// index's order), the query does not aggregate, and the `ORDER BY` columns are a non-empty
+/// prefix `c(m+1)…` of the remaining columns in one direction.
+///
+/// # Errors
+///
+/// As [`KeyRange::index`]; unreachable in practice (literals are admitted by their columns).
+fn ordered_scan(
+    reader: &impl Reader,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    bound: &BoundQuery,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Result<Option<Scan>> {
+    // (unique point read, equality prefix, a range, the lowest id): higher wins.
+    type Score = (bool, usize, bool, std::cmp::Reverse<u32>);
+    let mut best: Option<(Score, Scan)> = None;
+    for index in indexes
+        .iter()
+        .filter(|i| i.is_ordered() && reader.index_readable(i.id))
+    {
+        let cols = index.columns();
+        let mut eq = Vec::new();
+        for c in cols {
+            match conjuncts
+                .iter()
+                .find(|(x, op, _)| x == c && *op == CmpOp::Eq)
+            {
+                Some((_, _, v)) => eq.push(v.clone()),
+                None => break,
+            }
+        }
+        let m = eq.len();
+        let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+        let mut ranged = false;
+        if let Some(next) = cols.get(m) {
+            for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| c == next) {
+                let (l, u) = match op {
+                    CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+                    CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+                    CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+                    CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+                    CmpOp::Eq | CmpOp::Ne => continue,
+                };
+                ranged = true;
+                lower = tighter(lower, l, true);
+                upper = tighter(upper, u, false);
+            }
+        }
+        if m == 0 && !ranged {
+            continue;
+        }
+        let index_cols: Vec<nexdb_core::IndexColumn> = cols
+            .iter()
+            .map(|c| nexdb_core::IndexColumn::of(def, *c))
+            .collect();
+        let range = KeyRange::index(&index_cols, &eq, lower.as_ref(), upper.as_ref())?;
+        let keep = keep_of(def, bound, cols, m, ranged, conjuncts);
+        let score = (
+            index.is_unique() && m == cols.len(),
+            m,
+            ranged,
+            std::cmp::Reverse(index.id.get()),
+        );
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((
+                score,
+                Scan::OrderedIndex {
+                    index: index.clone(),
+                    range,
+                    eq,
+                    lower,
+                    upper,
+                    keep,
+                },
+            ));
+        }
+    }
+    Ok(best.map(|(_, scan)| scan))
+}
+
+/// The `ORDER BY … LIMIT` pushdown of an ordered read over `cols` with `m` equal columns and
+/// `ranged` (a range on column `m`): see [`ordered_scan`].
+fn keep_of(
+    def: &TableDef,
+    bound: &BoundQuery,
+    cols: &[ColumnId],
+    m: usize,
+    ranged: bool,
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> nexdb_txn::IndexKeep {
+    use nexdb_txn::IndexKeep;
+    let Some(n) = bound.limit else {
+        return IndexKeep::All;
+    };
+    if bound.is_aggregate() || bound.order_by.is_empty() {
+        return IndexKeep::All;
+    }
+    // Every conjunct of the filter is usable and consumed by the range.
+    let all = bound.filter.as_ref().map_or(0, |f| f.conjuncts().len());
+    let consumed = conjuncts.iter().all(|(c, op, _)| {
+        let at = cols.iter().position(|x| x == c);
+        let float = def.columns[c.index()].data_type == DataType::Float64;
+        !float
+            && match at {
+                Some(p) if p < m => *op == CmpOp::Eq,
+                Some(p) if p == m && ranged => *op != CmpOp::Eq,
+                _ => false,
+            }
+    });
+    if all != conjuncts.len() || !consumed {
+        return IndexKeep::All;
+    }
+    // A duplicate equality on one column would not be consumed by its first value.
+    let eq_count = conjuncts
+        .iter()
+        .filter(|(_, op, _)| *op == CmpOp::Eq)
+        .count();
+    if eq_count != m {
+        return IndexKeep::All;
+    }
+    let order: Vec<(ColumnId, Order)> = bound
+        .order_by
+        .iter()
+        .map(|(p, o)| (bound.select[*p], *o))
+        .collect();
+    let first = order[0].1;
+    let j = order.len();
+    let prefix = cols
+        .get(m..m + j)
+        .is_some_and(|tail| tail.iter().zip(&order).all(|(c, (o, _))| c == o));
+    if !prefix || order.iter().any(|(_, o)| *o != first) {
+        return IndexKeep::All;
+    }
+    if first == Order::Asc {
+        IndexKeep::First { n, tie: m..m + j }
+    } else {
+        IndexKeep::Last { n, tie: m..m + j }
+    }
+}
+
 fn column_scan(
     def: &TableDef,
     projections: &[ProjectionDef],
@@ -288,9 +449,11 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let unavailable = |path| Error::AccessPathUnavailable { path };
     let scan = match query.force {
         Some(AccessPath::Row) => row_scan(&def, &conjuncts)?,
-        Some(AccessPath::Index) => {
-            index_scan(&indexes, &conjuncts).ok_or_else(|| unavailable(AccessPath::Index))?
-        }
+        Some(AccessPath::Index) => match index_scan(&indexes, &conjuncts) {
+            Some(scan) => scan,
+            None => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
+                .ok_or_else(|| unavailable(AccessPath::Index))?,
+        },
         Some(AccessPath::Column) => column_scan(&def, &projections, &needed, &conjuncts)
             // Phase 15: a column-primary table answers without a projection.
             .or_else(|| full_scan(&def, &conjuncts))
@@ -301,7 +464,8 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, a covering projection, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
-            row => index_scan(&indexes, &conjuncts)
+            row => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
+                .or_else(|| index_scan(&indexes, &conjuncts))
                 .or_else(|| column_scan(&def, &projections, &needed, &conjuncts))
                 .or_else(|| full_scan(&def, &conjuncts))
                 .unwrap_or(row),
@@ -475,6 +639,28 @@ impl fmt::Display for Plan {
             },
             Scan::Index { index, value } => {
                 format!("IndexLookup {} value={}", index.name, literal(value))
+            }
+            Scan::OrderedIndex {
+                index,
+                eq,
+                lower,
+                upper,
+                keep,
+                ..
+            } => {
+                let eq: Vec<String> = eq.iter().map(literal).collect();
+                let keep = match keep {
+                    nexdb_txn::IndexKeep::All => "all".to_owned(),
+                    nexdb_txn::IndexKeep::First { n, .. } => format!("first({n})"),
+                    nexdb_txn::IndexKeep::Last { n, .. } => format!("last({n})"),
+                };
+                format!(
+                    "OrderedIndex {} eq=({}) range={}, {} keep={keep}",
+                    index.name,
+                    eq.join(", "),
+                    Self::bound(lower, true),
+                    Self::bound(upper, false)
+                )
             }
             Scan::TableColumns { pushdown } => match pushdown {
                 None => format!("TableColumnsScan {table}"),

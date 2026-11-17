@@ -71,6 +71,7 @@ pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
+pub use ordered::IndexKeep;
 pub use pipeline::Durability;
 pub use projection::ProjectionStats;
 pub use registry::{
