@@ -235,7 +235,7 @@ fn tombstones_written_after_the_scan_snapshot_survive_compactions() {
 #[test]
 fn a_build_restarts_from_each_persisted_state() {
     for storage in STORAGES {
-        for stop_phase in [1u8, 3] {
+        for stop_phase in [1u8, 5] {
             let vfs = SimVfs::new(3);
             let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
             let (t, _) = e.create_table(table()).unwrap();
@@ -264,16 +264,11 @@ fn a_build_restarts_from_each_persisted_state() {
     }
 }
 
-/// Item 7a: unique builds are item 7b's; the columnar test authority has no ordered indexes;
-/// a writer whose snapshot predates the create is refused (`index_version`).
+/// A writer whose snapshot predates the create is refused (`index_version`).
 #[test]
 fn refusals() {
     let e = Engine::create(Arc::new(SimVfs::new(4)), config(RowStorage::Lsm)).unwrap();
     let (t, _) = e.create_table(table()).unwrap();
-    assert!(matches!(
-        e.create_ordered_index("u", t, vec![TEAM], true),
-        Err(Error::Unsupported { .. })
-    ));
     let mut early = e.begin();
     let (i, _) = e
         .create_ordered_index("t_team", t, vec![TEAM], false)
@@ -415,4 +410,171 @@ fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
         matches!(err, Error::CheckpointCorrupted { ref reason, .. } if reason.contains("has no tree")),
         "{err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Item 7b: unique builds
+// ---------------------------------------------------------------------------------------------
+
+fn violation(e: &Error) -> bool {
+    matches!(e, Error::UniqueViolation { .. })
+}
+
+/// A unique build over rows without duplicates becomes ready and enforces uniqueness; one
+/// over existing duplicates fails with `UniqueViolation` from `wait_index_ready`, the index is
+/// dropped (`DropIndex` in the WAL: it stays dropped after a reopen), and the table's writes
+/// are unaffected. NULL tuples are never duplicates.
+#[test]
+fn unique_builds_succeed_or_fail_on_existing_duplicates() {
+    for storage in STORAGES {
+        for duplicates in [false, true] {
+            let vfs = SimVfs::new(9);
+            let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+            let (t, _) = e.create_table(table()).unwrap();
+            let mut tx = e.begin();
+            for k in 0..400 {
+                // Teams 0..400, NULL every 7th; one duplicate of team 250 when asked.
+                let team = (k % 7 != 0).then_some(k);
+                tx.insert(t, row(k, team, 0)).unwrap();
+            }
+            if duplicates {
+                tx.insert(t, row(10_000, Some(250), 0)).unwrap();
+            }
+            tx.insert(t, row(10_001, None, 0)).unwrap();
+            tx.commit().unwrap();
+            let (i, _) = e
+                .create_ordered_index("t_team", t, vec![TEAM], true)
+                .unwrap();
+            let got = e.wait_index_ready(i, WAIT);
+            if duplicates {
+                assert!(violation(&got.unwrap_err()), "{storage:?}");
+                assert!(not_ready(&e, i));
+                let mut tx = e.begin();
+                tx.insert(t, row(20_000, Some(250), 0)).unwrap();
+                tx.commit().unwrap();
+                drop(e);
+                let e = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+                assert!(not_ready(&e, i));
+                assert!(matches!(e.drop_index(i), Err(Error::UnknownIndex { .. })));
+            } else {
+                got.unwrap();
+                assert_fresh(&e, t, i);
+                let mut tx = e.begin();
+                assert!(violation(
+                    &tx.insert(t, row(20_000, Some(250), 0)).unwrap_err()
+                ));
+                tx.insert(t, row(20_001, None, 0)).unwrap();
+                tx.commit().unwrap();
+                assert_eq!(
+                    e.begin_read_only()
+                        .get_by_unique(i, &[Value::Int64(250)])
+                        .unwrap()
+                        .unwrap()
+                        .1
+                        .values()[0],
+                    Value::Int64(250)
+                );
+            }
+        }
+    }
+}
+
+fn not_ready(e: &Engine, i: IndexId) -> bool {
+    matches!(
+        e.begin_read_only().index_entries(i, &all_teams(), None),
+        Err(Error::NotCovered { .. })
+    )
+}
+
+/// ADR 0030 decisions 4–5: a duplicate committed during the build (its probe ran against the
+/// incomplete tree, which lacks the scanned row's entry) is found by the validation, and the
+/// build fails. LSM storages (the reference oracle's index is complete when added, so its
+/// probe refuses the insert at once).
+#[test]
+fn a_duplicate_committed_during_the_build_fails_it() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let e = Engine::create(Arc::new(SimVfs::new(10)), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        let mut tx = e.begin();
+        for k in 0..300 {
+            tx.insert(t, row(k, Some(k), 0)).unwrap();
+        }
+        tx.commit().unwrap();
+        let (i, _) = e
+            .create_ordered_index("t_team", t, vec![TEAM], true)
+            .unwrap();
+        e.build_step(i);
+        e.build_step(i);
+        assert_eq!(e.index_build_state(i).unwrap().phase, 1, "scanning");
+        // Team 299 is in a row the scan has not reached.
+        let mut tx = e.begin();
+        tx.insert(t, row(5_000, Some(299), 0)).unwrap();
+        tx.commit().unwrap();
+        assert!(violation(&e.wait_index_ready(i, WAIT).unwrap_err()));
+        assert!(not_ready(&e, i));
+    }
+}
+
+/// ADR 0030 decision 4: a writer whose uniqueness probe ran before the completion flag and
+/// that takes a tuple of the index commits with `SchemaChanged` once the flag is set; a
+/// writer that takes no tuple of it (a NULL tuple) commits.
+#[test]
+fn writers_probed_before_the_flag_retry() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let e = Engine::create(Arc::new(SimVfs::new(11)), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 100);
+        let mut tx = e.begin();
+        tx.update_columns(t, RowId::new(0), &[(TEAM, Value::Null)])
+            .unwrap();
+        tx.commit().unwrap();
+        // Teams of `load` repeat (k % 13): a non-unique column, so a unique index on `v`.
+        let (i, _) = e
+            .create_ordered_index("t_v", t, vec![ColumnId::new(2)], true)
+            .unwrap();
+        let mut taker = e.begin();
+        taker.insert(t, row(1_000, Some(1), 1_000)).unwrap();
+        let mut other = e.begin();
+        other
+            .update_columns(t, RowId::new(5), &[(TEAM, Value::Int64(77))])
+            .unwrap();
+        step_until(&e, i, |e| {
+            e.index_build_state(i).is_some_and(|s| s.phase >= 4)
+        });
+        assert_eq!(
+            taker.commit().unwrap_err(),
+            Error::SchemaChanged { table: t }
+        );
+        other.commit().unwrap();
+        e.wait_index_ready(i, WAIT).unwrap();
+        let mut tx = e.begin();
+        tx.insert(t, row(1_000, Some(1), 1_000)).unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+/// Recovery (ADR 0030 decision 6): a unique index whose tree was installed (`Backfilled`)
+/// but which had not passed its flag resumes at the flag after a crash, validates and becomes
+/// ready.
+#[test]
+fn a_backfilled_unique_index_resumes_at_the_flag() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(12);
+        let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 200);
+        let (i, _) = e
+            .create_ordered_index("t_v", t, vec![ColumnId::new(2)], true)
+            .unwrap();
+        step_until(&e, i, |e| {
+            e.index_build_state(i).is_some_and(|s| s.phase >= 3)
+        });
+        assert!(e.index_build_state(i).unwrap().upper_bytes.is_some());
+        e.checkpoint_flushing().unwrap();
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+        e.wait_index_ready(i, WAIT).unwrap();
+        let mut tx = e.begin();
+        assert!(violation(&tx.insert(t, row(9_000, None, 5)).unwrap_err()));
+    }
 }

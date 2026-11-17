@@ -403,6 +403,21 @@ pub trait ApplySink: Send + Sync {
         let _ = index;
     }
 
+    /// Phase 23 (ADR 0030 decision 3): whether ordered index `index`'s tree holds every row's
+    /// entry (its backfill is installed). Default: `true` (a storage whose indexes are complete
+    /// when added).
+    fn index_is_backfilled(&self, index: IndexId) -> bool {
+        let _ = index;
+        true
+    }
+
+    /// Phase 23 (ADR 0030 decision 4): sets ordered index `index`'s completion flag (in the
+    /// commit section; recovery for a `Ready` index; the empty create). Default: nothing (a
+    /// storage whose flag is always set).
+    fn set_index_complete(&self, index: IndexId) {
+        let _ = index;
+    }
+
     /// Phase 23 (ADR 0030 decision 4): whether ordered index `index` holds every row's entry
     /// (its backfill is installed). Default: `true` (an index created complete).
     fn index_complete(&self, index: IndexId) -> bool {
@@ -618,6 +633,8 @@ pub(crate) trait TableStorage: Send + Sync {
     fn trees(&self) -> Vec<Tree>;
     /// Level-0 runs of `tree` in the published root.
     fn level0_runs(&self, tree: Tree) -> usize;
+    /// Phase 23: bytes of index `index`'s tree above its last level (`None`: no such tree).
+    fn index_upper_bytes(&self, index: IndexId) -> Option<u64>;
     /// Phase 23: writes a backfill's sorted entries as runs at `t0` (`LsmAuthority`).
     #[allow(clippy::too_many_arguments)]
     fn backfill_write(

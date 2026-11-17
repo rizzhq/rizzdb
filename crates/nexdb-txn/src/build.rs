@@ -47,6 +47,8 @@ pub(crate) struct BuildJob {
     ix: OrderedIx,
     /// The table's definition at `T0` (the index's columns as it encodes them).
     def: TableDef,
+    /// Phase 23 item 7b: a unique index (the flag and the validation follow the install).
+    unique: bool,
     phase: Phase,
     /// Files this attempt created (retired if it fails).
     files: Vec<FileId>,
@@ -61,6 +63,10 @@ enum Advance {
     NeedsCheckpoint,
     /// `IndexReady` is committed.
     Ready,
+    /// Waits for `visible_ts` to reach the flag's `F` (item 7b).
+    Waiting,
+    /// The validation found a duplicate: the build fails and the index is dropped.
+    Failed(Error),
 }
 
 enum Phase {
@@ -75,6 +81,17 @@ enum Phase {
     Install {
         runs: Vec<RunRef>,
     },
+    /// Item 7b: set the completion flag in the commit section (ADR 0030 decision 4).
+    Flag,
+    /// Item 7b: one pass over the complete tree at a pin `V ≥ F` for two visible entries
+    /// with one non-NULL prefix (ADR 0030 decision 5).
+    Validate {
+        f: Timestamp,
+        pin: Option<SnapshotPin>,
+        after: Option<nexdb_core::Key>,
+        /// The last visible entry's prefix, if it had no NULL component.
+        prev: Option<Box<[u8]>>,
+    },
     Ready,
 }
 
@@ -86,6 +103,7 @@ impl BuildJob {
             t0,
             ix: OrderedIx::new(def, table),
             def: table.clone(),
+            unique: def.is_unique(),
             phase: Phase::Start,
             files: Vec::new(),
             failures: 0,
@@ -98,12 +116,15 @@ impl BuildJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct IndexBuildState {
-    /// The step the build is in: 0 start, 1 scan, 2 install, 3 ready.
+    /// The step the build is in: 0 start, 1 scan, 2 install, 3 flag, 4 validate, 5 ready.
     pub phase: u8,
     /// The scan's maintenance pin, while it scans.
     pub pin_ts: Option<Timestamp>,
     /// Failed attempts in a row.
     pub failures: u32,
+    /// Bytes of the index tree above its reserved last level (an LSM table's; the level above
+    /// it grows past its target while the tree builds, ADR 0030 decision 3).
+    pub upper_bytes: Option<u64>,
 }
 
 impl EngineInner {
@@ -189,12 +210,18 @@ impl EngineInner {
             Phase::Start => (0, None),
             Phase::Scan { pin, .. } => (1, Some(pin.ts())),
             Phase::Install { .. } => (2, None),
-            Phase::Ready => (3, None),
+            Phase::Flag => (3, None),
+            Phase::Validate { pin, .. } => (4, pin.as_ref().map(SnapshotPin::ts)),
+            Phase::Ready => (5, None),
         };
+        let upper_bytes = self
+            .storage_of(job.table)
+            .and_then(|lsm| lsm.index_upper_bytes(i));
         Some(IndexBuildState {
             phase,
             pin_ts,
             failures: job.failures,
+            upper_bytes,
         })
     }
 
@@ -240,6 +267,16 @@ impl EngineInner {
                 Step::Done
             }
             Ok(Advance::Stepped) => Step::Progress,
+            Ok(Advance::Waiting) => Step::Idle,
+            Ok(Advance::Failed(e)) => {
+                // ADR 0030 decision 5: the failure is recorded, then the index dropped
+                // (`DropIndex`), outside the job's mutex and the maintenance rank.
+                drop(job);
+                drop(_rank);
+                self.record_build_failure(i, e);
+                let _ = self.drop_index(i);
+                Step::Done
+            }
             Ok(Advance::NeedsCheckpoint) => {
                 // Outside the job's mutex and the maintenance rank (a checkpoint ranks first).
                 drop(job);
@@ -290,12 +327,18 @@ impl EngineInner {
     /// Advances `job` by one step.
     fn build_advance(&self, job: &mut BuildJob) -> Result<Advance> {
         let storage = self.storage_of(job.table);
-        let complete = {
+        // A backfilled tree (or a storage whose indexes are complete when added) goes on at
+        // the flag (unique) or `IndexReady`.
+        let backfilled = {
             let store = self.catalog_snapshot();
-            store.table(job.table).sink.index_complete(job.index)
+            store.table(job.table).sink.index_is_backfilled(job.index)
         };
-        if complete && !matches!(job.phase, Phase::Ready) {
-            job.phase = Phase::Ready;
+        if backfilled && matches!(job.phase, Phase::Start) {
+            job.phase = if job.unique {
+                Phase::Flag
+            } else {
+                Phase::Ready
+            };
         }
         match std::mem::replace(&mut job.phase, Phase::Start) {
             Phase::Start => {
@@ -417,7 +460,11 @@ impl EngineInner {
                     // The runs are the manifest's now.
                     job.files.clear();
                     job.failures = 0;
-                    job.phase = Phase::Ready;
+                    job.phase = if job.unique {
+                        Phase::Flag
+                    } else {
+                        Phase::Ready
+                    };
                     Ok(Advance::Stepped)
                 } else {
                     // No entry yet, or `replay_from` below `T0`: a flushing checkpoint names
@@ -425,6 +472,85 @@ impl EngineInner {
                     job.phase = Phase::Install { runs };
                     Ok(Advance::NeedsCheckpoint)
                 }
+            }
+            Phase::Flag => {
+                // ADR 0030 decision 4: an O(1) hold of the commit section sets the flag and
+                // notes `F`, the last assigned commit timestamp. Every commit validated after
+                // it sees the flag; every one up to `F` is in a snapshot at `F`.
+                let Some(section) = self.committer_section() else {
+                    return Err(Error::Poisoned);
+                };
+                self.catalog_snapshot()
+                    .table(job.table)
+                    .sink
+                    .set_index_complete(job.index);
+                let f = Timestamp::new(self.assigned_ts.load(Ordering::Acquire));
+                drop(section);
+                job.phase = Phase::Validate {
+                    f,
+                    pin: None,
+                    after: None,
+                    prev: None,
+                };
+                Ok(Advance::Stepped)
+            }
+            Phase::Validate {
+                f,
+                pin,
+                after,
+                mut prev,
+            } => {
+                let pin = match pin {
+                    Some(pin) => pin,
+                    None if self.visible_ts() < f => {
+                        job.phase = Phase::Validate {
+                            f,
+                            pin: None,
+                            after,
+                            prev,
+                        };
+                        return Ok(Advance::Waiting);
+                    }
+                    None => SnapshotRegistry::pin_current(
+                        &self.registry,
+                        &self.visible_ts,
+                        PinKind::Maintenance(MaintenancePurpose::Build),
+                        self.clock(),
+                    ),
+                };
+                let reader = self.catalog_snapshot().table(job.table).reader.clone();
+                let chunk = reader.index_entries(
+                    pin.ts(),
+                    job.index,
+                    &nexdb_core::KeyRange::all(),
+                    after.as_ref(),
+                    self.work_batch(),
+                )?;
+                for (key, _) in &chunk.entries {
+                    let prefix = key.index_prefix();
+                    if prev.as_deref() == Some(prefix) {
+                        job.phase = Phase::Start;
+                        return Ok(Advance::Failed(Error::UniqueViolation {
+                            table: job.table,
+                            index: job.index,
+                        }));
+                    }
+                    let null = job.ix.decode(key).is_none_or(|(tuple, _)| {
+                        tuple.iter().any(|v| matches!(v, nexdb_core::Value::Null))
+                    });
+                    prev = (!null).then(|| prefix.into());
+                }
+                job.phase = if chunk.more {
+                    Phase::Validate {
+                        f,
+                        pin: Some(pin),
+                        after: chunk.last,
+                        prev,
+                    }
+                } else {
+                    Phase::Ready
+                };
+                Ok(Advance::Stepped)
             }
             Phase::Ready => {
                 self.index_ready(job.index)?;
@@ -468,6 +594,7 @@ impl EngineInner {
             let sink = &store.table(def.table).sink;
             if catalog.index_ready(version, def.id).is_some() {
                 sink.index_backfilled(def.id);
+                sink.set_index_complete(def.id);
                 continue;
             }
             let Ok(table) = catalog.table_def(entry.version, def.table) else {
@@ -542,4 +669,68 @@ fn retryable(e: &Error) -> bool {
         e,
         Error::Io { .. } | Error::SnapshotTooOld { .. } | Error::WriteStalled { .. }
     )
+}
+
+/// Loom model of the completion flag (ADR 0030 decision 4; spec "Concurrency": a probe that
+/// loads the flag before or after the section's store). A writer loads the flag, probes, then
+/// validates and takes a commit timestamp in the section; the builder sets the flag and notes
+/// `F` (the last assigned timestamp) in one hold of the section. Every commit above `F` ran its
+/// probe with the flag set, or was refused. The must-fail twin notes `F` in one hold and sets
+/// the flag outside it, so a commit validated in between commits above `F` unchecked.
+#[cfg(all(test, loom))]
+mod loom_flag {
+    use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
+
+    fn model(flag_in_section: bool) {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(move || {
+            let section = Arc::new(Mutex::new(0u64));
+            let flag = Arc::new(AtomicBool::new(false));
+            let f = Arc::new(AtomicU64::new(u64::MAX));
+            let (ws, wf) = (section.clone(), flag.clone());
+            let writer = loom::thread::spawn(move || {
+                let probed = wf.load(Ordering::Acquire);
+                let mut ts = lock(&ws);
+                if wf.load(Ordering::Acquire) && !probed {
+                    return None; // SchemaChanged
+                }
+                *ts += 1;
+                Some((*ts, probed))
+            });
+            let (bs, bf, bff) = (section.clone(), flag.clone(), f.clone());
+            let build = loom::thread::spawn(move || {
+                if flag_in_section {
+                    let ts = lock(&bs);
+                    bf.store(true, Ordering::Release);
+                    bff.store(*ts, Ordering::Release);
+                } else {
+                    let noted = *lock(&bs);
+                    bff.store(noted, Ordering::Release);
+                    bf.store(true, Ordering::Release);
+                }
+            });
+            let committed = writer.join().unwrap();
+            build.join().unwrap();
+            let f = f.load(Ordering::Acquire);
+            if let Some((ts, probed)) = committed {
+                assert!(
+                    ts <= f || probed,
+                    "a commit above F ({ts} > {f}) probed without the flag"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn loom_completion_flag_covers_every_commit_above_f() {
+        model(true);
+    }
+
+    /// Must-fail check: the flag set outside the section that notes `F`.
+    #[test]
+    #[should_panic(expected = "probed without the flag")]
+    fn loom_completion_flag_covers_every_commit_above_f_must_fail() {
+        model(false);
+    }
 }

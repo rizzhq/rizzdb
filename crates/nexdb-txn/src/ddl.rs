@@ -466,11 +466,6 @@ impl EngineInner {
         columns: Vec<ColumnId>,
         unique: bool,
     ) -> Result<(IndexId, Timestamp)> {
-        if unique {
-            return Err(Error::Unsupported {
-                message: format!("unique index {name:?}: unique builds arrive in item 7b"),
-            });
-        }
         let (def, table_def, commit_ts) =
             self.ordered_index_section(name, table, columns, unique, false)?;
         self.register_build(&def, &table_def, commit_ts);
@@ -558,6 +553,7 @@ impl EngineInner {
         handle.sink.index_added(&def, &table_def, commit_ts)?;
         if empty {
             handle.sink.index_backfilled(def.id);
+            handle.sink.set_index_complete(def.id);
         }
         let id = def.id;
         let create = Record::Catalog(CatalogRecord {
