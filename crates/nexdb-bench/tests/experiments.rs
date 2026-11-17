@@ -159,6 +159,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             seed: 1,
             representations: false,
             storage: nexdb_txn::RowStorage::Lsm,
+            ordered: false,
         },
         &|| 0,
     );
@@ -167,7 +168,7 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert!(report.workload.0 > 0);
     let _ = std::fs::remove_dir_all(&dir);
     // Phase 14 item 7: with the projection and the index (build stage, third reader, a reopen
-    // that loads both, their full verification).
+    // that loads both, their full verification), and Phase 23's ordered index.
     let report = nexdb_bench::ltm::larger_than_memory(
         &nexdb_bench::ltm::LtmOptions {
             dir: dir.clone(),
@@ -178,6 +179,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             seed: 1,
             representations: true,
             storage: nexdb_txn::RowStorage::Lsm,
+            ordered: true,
         },
         &|| 0,
     );
@@ -187,6 +189,14 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert_eq!(report.verified_reps.2, report.verified.1, "index rows");
     assert_eq!(report.verified_reps.3, 0, "no build after the reopen");
     assert!(report.third_reader[0] > 0 && report.third_reader[1] > 0);
+    // Phase 23 item 12: the ordered index (built after the load, the index reader, ready at
+    // the reopen, its full verification).
+    assert_eq!(report.ordered.2, report.verified.1, "ordered-index entries");
+    assert!(
+        report.ordered.1[0] > 0,
+        "ordered-index reads: {:?}",
+        report.ordered
+    );
     let _ = std::fs::remove_dir_all(&dir);
     // Phase 15 item 4: a column-primary table (the fourth reader's columnar scans, the
     // columnar verification).
@@ -200,6 +210,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             seed: 1,
             representations: false,
             storage: nexdb_txn::RowStorage::Column,
+            ordered: false,
         },
         &|| 0,
     );

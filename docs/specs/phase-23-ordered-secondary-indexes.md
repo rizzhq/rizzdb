@@ -753,7 +753,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Implemented (note 13) | `phase-23/9` |
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Implemented (note 14) | `phase-23/10` |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Implemented (note 15) | `phase-23/11` |
-| 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Pending | |
+| 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Implemented (note 17; exit 7 met) | `phase-23/12` |
 | 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Pending | |
 | 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13 | Pending | |
 
@@ -1244,6 +1244,32 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       the planner for an equality prefix alone; documented against `index(eq, Unbounded,
       Unbounded)`, which starts above them.
     - M-2, L-a, L-b: note 14.
+
+17. **Item 12.** `nexdb-memory larger-than-memory --ordered` (`LtmOptions::ordered`):
+    - after the load (in the build stage, before the representations when both are on), the
+      ordered index `big_ver_k (ver, k)` is built by backfill to `IndexReady`. `(ver, k)` and
+      not `(ver)`: an entry then names its key, so the verification checks every entry
+      against the digest without reading rows;
+    - an **index reader** thread reads `ver = v` with `k` in a range of 100 keys through the
+      index (`Txn::index_range`) twice: the second read's rows are in key order, have
+      version `v`, the content of `(k, v)` and their key's digest bounds, and a key the first
+      read found at `v` whose digest state did not change must be found again (a writer
+      stores its new state before it commits; a single read cannot require presence, the
+      state may be one in flight);
+    - the reopen must find the index ready with no build (its tree is the table's authority);
+    - the **verification** walks the whole index per version in ranges of 65 536 keys: every
+      entry's `(ver, k)` equals its key's digest state, and the entries count the present
+      keys; the ceiling is `budget + 96 MiB`.
+    - **Exit 7, run 2026-11-17** in this container (the developer VM; Intel Xeon @ 2.10 GHz,
+      4 vCPUs, 15.7 GiB RAM, Linux 6.18), release build of `9238101` plus this item,
+      `--budget-mib 64 --seconds 300 --ordered`: load 1 186 000 rows (256 MiB of live rows)
+      in 35 s; backfill 2.9 s; heap maxima load / build / workload / reopen / verify 20.1 /
+      56.8 / 69.6 / 20.1 / 45.3 MiB against the 160 MiB ceiling, **0 of 421 samples above**;
+      run metadata 8.7 of 16 MiB; workload 599 960 commits, the index reader 657 132 range
+      reads with 11 048 397 rows checked; reopen 0.73 s, index ready without a build;
+      verification 1 213 794 index entries = the 1 213 794 present keys (1.2 s), 1 319 450
+      keys checked. Verdict "within bounds". The small-scale harness test runs it with the
+      representations too (`tests/experiments.rs`).
 
 ## Review log
 

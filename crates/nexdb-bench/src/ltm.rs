@@ -21,6 +21,14 @@
 //! ended, each checked against the digest like the key-range reader; the verification also
 //! scans `(k, ver)` columnarly with filters of 65 536-key ranges.
 //!
+//! With `ordered` (Phase 23 exit 7) the ordered index `big_ver_k (ver, k)` is built by backfill
+//! after the load (in the build stage, with the representations if both are on), an index
+//! reader issues ordered-index range reads (`ver = v`, `k` in a range of 100) checked against
+//! the digest, the reopen finds the index ready (its tree is the table's authority: no build),
+//! and the verification walks the whole index in ranges of 65 536 keys per version: every
+//! entry's `(ver, k)` equals its key's digest state, and the entries count the present keys.
+//! The ceiling is `budget + 96 MiB` (the build's sort buffer is counted, decision 15).
+//!
 //! The heap is measured by the caller's counting allocator (`live`), so this runs in the
 //! `nexdb-memory` binary, whose global allocator counts; `nexdb-experiment` keeps the system
 //! allocator so its latency figures stay comparable with earlier phases.
@@ -76,6 +84,9 @@ pub struct LtmOptions {
     /// The table's storage: `Lsm` (Phase 13b) or `Column` (Phase 15: the fourth reader and the
     /// columnar verification).
     pub storage: RowStorage,
+    /// Phase 23: build the ordered index `big_ver_k (ver, k)` after the load, run the index
+    /// reader and verify the whole index (ceiling `budget + 96 MiB`).
+    pub ordered: bool,
 }
 
 /// What the run measured.
@@ -126,6 +137,9 @@ pub struct LtmReport {
     /// The verification of the representations: projection rows checked in ranges of 65 536
     /// keys, index values and their rows compared exactly, builds at the end, time.
     pub verified_reps: (u64, u64, u64, usize, Duration),
+    /// Phase 23, the ordered index: its build (backfill to `IndexReady`) time, the index
+    /// reader's range reads and rows checked, and the verification's entries checked and time.
+    pub ordered: (Duration, [u64; 2], u64, Duration),
     /// Samples above the ceiling (expected 0), and samples taken.
     pub heap_violations: (u64, u64),
     /// Ceiling of the run metadata (`budget / 4`) and its highest sample.
@@ -700,6 +714,145 @@ fn verify_representations(
     (projection_rows, per_version.len() as u64, index_rows)
 }
 
+/// The ordered index's columns `(ver, k)` as `KeyRange::index` takes them.
+fn ordered_columns() -> [nexdb_core::IndexColumn; 2] {
+    let col = |data_type| nexdb_core::IndexColumn {
+        data_type,
+        nullable: false,
+    };
+    [col(DataType::Int64), col(DataType::Int64)]
+}
+
+/// The entries `(ver = v, k in lo..hi)` of the ordered index `big_ver_k`.
+fn ordered_range(v: u64, lo: u64, hi: u64) -> nexdb_core::KeyRange {
+    let int = |x: u64| Value::Int64(i64::try_from(x).expect("fits"));
+    nexdb_core::KeyRange::index(
+        &ordered_columns(),
+        &[int(v)],
+        std::ops::Bound::Included(&int(lo)),
+        std::ops::Bound::Excluded(&int(hi)),
+    )
+    .expect("index range")
+}
+
+/// Phase 23, the index reader: the rows of `ver = v` and `k` in a range of 100 keys from a
+/// random key, read through the ordered index (`Txn::index_range`) twice. The second read lies
+/// between two reads of the keys' digest states: each of its rows is in key order, has version
+/// `v`, the content of `(k, v)` and its key's version bounds. A key the first read found at
+/// `v` whose digest state did not change since must be found again (a writer stores the new
+/// state before it commits, so an unchanged state means no newer commit). Returns the rows
+/// checked.
+fn ordered_reader_range(
+    engine: &Engine,
+    digest: &Digest,
+    o: IndexId,
+    v: u64,
+    rng: &mut ChaCha8Rng,
+    next_key: &AtomicU64,
+) -> u64 {
+    let used = next_key.load(Ordering::Relaxed).max(1);
+    let key = rng.random_range(0..used);
+    let range = ordered_range(v, key, key + 100);
+    let first = engine
+        .begin_read_only()
+        .index_range(o, &range, None)
+        .expect("ordered-index range");
+    let before: Vec<(u64, u64)> = first
+        .iter()
+        .map(|(_, r)| {
+            let k = key_of(r);
+            (k, digest.get(k).0)
+        })
+        .collect();
+    drop(first);
+    let d1s = digest.states(key, 100);
+    let tx = engine.begin_read_only();
+    let rows = tx
+        .index_range(o, &range, None)
+        .expect("ordered-index range");
+    drop(tx);
+    let d2s = digest.states(key, 100);
+    let mut found = rows.iter().map(|(_, r)| (key_of(r), r)).peekable();
+    let mut seen = std::collections::HashSet::new();
+    let mut last = None;
+    for (i, k) in (key..key + 100).enumerate() {
+        let row = match found.peek() {
+            Some((rk, _)) if *rk == k => found.next().map(|(_, r)| r),
+            _ => None,
+        };
+        if let Some(row) = row {
+            assert!(last < Some(k), "ordered-index range: key order");
+            last = Some(k);
+            seen.insert(k);
+            assert_eq!(int(&row.values()[1]), v, "key {k}: the range of ver = {v}");
+            check_row(k, (d1s[i] & VERSION).saturating_sub(1), d2s[i], row)
+                .expect("ordered-index range row");
+        }
+    }
+    assert!(
+        found.next().is_none(),
+        "ordered-index rows outside the range or out of order"
+    );
+    for (k, d) in before {
+        if present(d) && d & VERSION == v && digest.get(k).0 == d {
+            assert!(
+                seen.contains(&k),
+                "key {k} at ver = {v} missing from the ordered-index range"
+            );
+        }
+    }
+    rows.len() as u64
+}
+
+/// Phase 23, the verification of the ordered index (no writers): for every version up to the
+/// highest a present key has, the index entries of `ver = v` in ranges of 65 536 keys equal
+/// the digest's present keys at `v` (entries `(v, k)` in key order). Returns the entries.
+fn verify_ordered(engine: &Engine, digest: &Digest, o: IndexId, keys: u64) -> u64 {
+    let mut top = 0;
+    let mut lo = 0;
+    while lo < keys {
+        let n = VERIFY_RANGE.min(keys - lo);
+        for d in digest.states(lo, n) {
+            if present(d) {
+                top = top.max(d & VERSION);
+            }
+        }
+        lo += n;
+    }
+    let mut entries = 0;
+    for v in 1..=top {
+        let mut lo = 0;
+        while lo < keys {
+            let hi = (lo + VERIFY_RANGE).min(keys);
+            let tx = engine.begin_read_only();
+            let got = tx
+                .index_entries(o, &ordered_range(v, lo, hi), None)
+                .expect("ordered-index entries");
+            drop(tx);
+            let mut at = got.iter();
+            for (k, d) in (lo..hi).zip(digest.states(lo, hi - lo)) {
+                if present(d) && d & VERSION == v {
+                    let (tuple, _) = at
+                        .next()
+                        .unwrap_or_else(|| panic!("ordered index: (ver {v}, key {k}) missing"));
+                    assert_eq!(
+                        (int(&tuple[0]), int(&tuple[1])),
+                        (v, k),
+                        "ordered index entry (digest {d:#x})"
+                    );
+                }
+            }
+            assert!(
+                at.next().is_none(),
+                "ordered index: entries of ver {v} the digest does not hold in {lo}..{hi}"
+            );
+            entries += got.len() as u64;
+            lo = hi;
+        }
+    }
+    entries
+}
+
 /// Runs the larger-than-memory run.
 ///
 /// # Panics
@@ -727,7 +880,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         live,
         base: live(),
         ceiling: opts.budget
-            + if opts.representations {
+            + if opts.representations || opts.ordered {
                 96 << 20
             } else {
                 64 << 20
@@ -748,7 +901,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     let next_key = AtomicU64::new(0);
     let done = AtomicBool::new(false);
     let metadata = |e: &Engine| e.lsm_status(T).map(|s| s.metadata_bytes as u64);
-    let reps = |e: &Engine| Some(e.representation_bytes().total() as u64);
+    let reps_of = |e: &Engine| Some(e.representation_bytes().total() as u64);
     let engine_ref = &engine;
     let (sampler_ref, done_ref) = (&sampler, &done);
 
@@ -758,7 +911,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         let _stop = SetOnDrop(&done);
         s.spawn(move || {
             while !done_ref.load(Ordering::Acquire) {
-                sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
+                sampler_ref.sample(metadata(engine_ref), reps_of(engine_ref));
                 engine_ref.gc();
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -793,40 +946,60 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     // Stage 1 (Phase 14): the projection and the index, created after the load so the
     // streaming handover builds run at full size, sampled every second.
     let mut ids = None;
-    if opts.representations {
+    let mut ordered = None;
+    if opts.representations || opts.ordered {
         sampler.stage.store(BUILD as u64, Ordering::Relaxed);
         done.store(false, Ordering::Release);
         let cache_before = engine.lsm_cache_stats().bytes;
         let started = Instant::now();
-        ids = Some(std::thread::scope(|s| {
+        ids = std::thread::scope(|s| {
             let _stop = SetOnDrop(&done);
             s.spawn(move || {
                 while !done_ref.load(Ordering::Acquire) {
-                    sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
+                    sampler_ref.sample(metadata(engine_ref), reps_of(engine_ref));
                     engine_ref.gc();
                     std::thread::sleep(Duration::from_secs(1));
                 }
             });
-            let (p, _) = engine
-                .create_projection("big_p", T, vec![ColumnId::ZERO, ColumnId::new(1)])
-                .expect("projection");
-            let (i, _) = engine
-                .create_index("big_ver", T, ColumnId::new(1))
-                .expect("index");
-            let ts = engine.visible_ts();
             let wait = Duration::from_secs(1_800);
-            assert!(engine.wait_for_coverage(p, ts, wait), "projection built");
-            assert!(engine.wait_for_index(i, ts, wait), "index built");
+            // Phase 23: the ordered index's backfill, alone first (its time is reported).
+            if opts.ordered {
+                let started = Instant::now();
+                let (o, _) = engine
+                    .create_ordered_index(
+                        "big_ver_k",
+                        T,
+                        vec![ColumnId::new(1), ColumnId::ZERO],
+                        false,
+                    )
+                    .expect("ordered index");
+                engine
+                    .wait_index_ready(o, wait)
+                    .expect("ordered index built");
+                ordered = Some((o, started.elapsed()));
+            }
+            let reps = opts.representations.then(|| {
+                let (p, _) = engine
+                    .create_projection("big_p", T, vec![ColumnId::ZERO, ColumnId::new(1)])
+                    .expect("projection");
+                let (i, _) = engine
+                    .create_index("big_ver", T, ColumnId::new(1))
+                    .expect("index");
+                let ts = engine.visible_ts();
+                assert!(engine.wait_for_coverage(p, ts, wait), "projection built");
+                assert!(engine.wait_for_index(i, ts, wait), "index built");
+                (p, i)
+            });
             // One checkpoint persists both (a short run's checkpoint task may not run before
             // the reopen, which then would find them "created in the tail").
             engine.checkpoint().expect("checkpoint after the build");
             // One sample with both attached, so the stage records their reported heap
             // (`representation_bytes` counts only attached representations; code review of
             // item 7).
-            sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
+            sampler_ref.sample(metadata(engine_ref), reps_of(engine_ref));
             done.store(true, Ordering::Release);
-            (p, i)
-        }));
+            reps
+        });
         report.build = started.elapsed();
         report.build_cache = (cache_before, engine.lsm_cache_stats().bytes);
         println!(
@@ -855,7 +1028,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 std::thread::sleep(Duration::from_millis(100));
                 engine_ref.gc();
                 if last.elapsed() >= Duration::from_secs(1) {
-                    sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
+                    sampler_ref.sample(metadata(engine_ref), reps_of(engine_ref));
                     last = Instant::now();
                 }
             }
@@ -1045,6 +1218,21 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 }
             });
         }
+        let ordered_reader = ordered.map(|(o, _)| {
+            let (next_key, max_version) = (&next_key, &max_version);
+            s.spawn(move || {
+                let mut rng = ChaCha8Rng::seed_from_u64(opts.seed * 47);
+                let mut counts = [0u64; 2];
+                while started.elapsed() < opts.workload {
+                    let top = max_version.load(Ordering::Relaxed).max(2);
+                    let v = rng.random_range(1..=top);
+                    counts[1] +=
+                        ordered_reader_range(engine_ref, digest_ref, o, v, &mut rng, next_key);
+                    counts[0] += 1;
+                }
+                counts
+            })
+        });
         let fourth = if opts.storage == RowStorage::Column {
             let next_key = &next_key;
             Some(s.spawn(move || {
@@ -1066,6 +1254,9 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         };
         while started.elapsed() < opts.workload {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(reader) = ordered_reader {
+            report.ordered.1 = reader.join().expect("ordered-index reader");
         }
         if let Some(fourth) = fourth {
             let (rows, bytes, took) = fourth.join().expect("fourth reader");
@@ -1153,6 +1344,14 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         );
     }
 
+    if let Some((o, _)) = ordered {
+        // Phase 23: an index tree is the table's authority: ready at open, no build.
+        assert!(
+            engine.begin_read_only().index_readable(o) && engine.index_build_state(o).is_none(),
+            "the reopen finds the ordered index ready"
+        );
+    }
+
     // Stage 4: full verification against the digest, and a full `RowId` scan.
     sampler.stage.store(VERIFY as u64, Ordering::Relaxed);
     done.store(false, Ordering::Release);
@@ -1163,7 +1362,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         let _stop = SetOnDrop(&done);
         s.spawn(move || {
             while !done_ref.load(Ordering::Acquire) {
-                sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
+                sampler_ref.sample(metadata(engine_ref), reps_of(engine_ref));
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
@@ -1212,6 +1411,17 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 "the columnar scans hold every present key"
             );
             report.verified_columns = (rows, started.elapsed());
+        }
+        if let Some((o, built)) = ordered {
+            let started = Instant::now();
+            let entries = verify_ordered(&engine, &digest, o, keys);
+            report.ordered.0 = built;
+            report.ordered.2 = entries;
+            report.ordered.3 = started.elapsed();
+            assert_eq!(
+                entries, present_rows,
+                "the ordered index holds every present key"
+            );
         }
         if let Some((p, i)) = ids {
             let started = Instant::now();
