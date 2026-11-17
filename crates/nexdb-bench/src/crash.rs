@@ -787,6 +787,7 @@ pub fn crash_loop_durability(
                     next_txn_id: v.next_txn_id,
                     projections: v.projections.clone(),
                     indexes: v.indexes.clone(),
+                    lifecycle: v.lifecycle.clone(),
                     ..DurableState::default()
                 };
                 let interleaved = Arc::new(std::sync::Mutex::new(Interleaved::default()));

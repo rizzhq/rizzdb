@@ -203,15 +203,19 @@ fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Sc
 }
 
 fn index_scan(indexes: &[IndexDef], conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
-    indexes.iter().find_map(|index| {
-        conjuncts
-            .iter()
-            .find(|(c, op, _)| *c == index.column && *op == CmpOp::Eq)
-            .map(|(_, _, v)| Scan::Index {
-                index: index.clone(),
-                value: v.clone(),
-            })
-    })
+    // Bitmap indexes only (Phase 23: ordered indexes have their own rule, item 9).
+    indexes
+        .iter()
+        .filter(|i| !i.is_ordered())
+        .find_map(|index| {
+            conjuncts
+                .iter()
+                .find(|(c, op, _)| *c == index.bitmap_column() && *op == CmpOp::Eq)
+                .map(|(_, _, v)| Scan::Index {
+                    index: index.clone(),
+                    value: v.clone(),
+                })
+        })
 }
 
 fn column_scan(
@@ -325,7 +329,7 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
         return Some(filter.clone());
     };
     if !matches!(
-        def.columns[index.column.index()].data_type,
+        def.columns[index.bitmap_column().index()].data_type,
         DataType::Int64 | DataType::Text | DataType::Bool
     ) {
         return Some(filter.clone());
@@ -336,8 +340,9 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
         .into_iter()
         .filter(|e| {
             let answered = !dropped
-                && e.as_column_cmp()
-                    .is_some_and(|(c, op, v)| c == index.column && op == CmpOp::Eq && v == value);
+                && e.as_column_cmp().is_some_and(|(c, op, v)| {
+                    c == index.bitmap_column() && op == CmpOp::Eq && v == value
+                });
             dropped |= answered;
             !answered
         })

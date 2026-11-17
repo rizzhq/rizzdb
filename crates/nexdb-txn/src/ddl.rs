@@ -328,16 +328,17 @@ impl EngineInner {
                 });
             }
             if let nexdb_core::SchemaChange::DropColumn { column } = &change {
-                let projected = store
-                    .catalog
-                    .projections
-                    .iter()
-                    .any(|e| e.def.table == table && e.def.columns.contains(column));
-                let indexed = store
-                    .catalog
-                    .indexes
-                    .iter()
-                    .any(|e| e.def.table == table && e.def.column == *column);
+                // Phase 23: dropped representations no longer reference the column.
+                let projected = store.catalog.projections.iter().any(|e| {
+                    e.def.table == table
+                        && e.def.columns.contains(column)
+                        && !store.catalog.projection_dropped(latest, e.def.id)
+                });
+                let indexed = store.catalog.indexes.iter().any(|e| {
+                    e.def.table == table
+                        && e.def.columns().contains(column)
+                        && !store.catalog.index_dropped(latest, e.def.id)
+                });
                 if projected || indexed {
                     return Err(Error::ColumnInUse {
                         table,
@@ -401,12 +402,7 @@ impl EngineInner {
                     message: "too many indexes".to_owned(),
                 }
             })?);
-            let def = IndexDef {
-                id,
-                name: name.to_owned(),
-                table,
-                column,
-            };
+            let def = IndexDef::bitmap(id, name, table, column);
             def.validate(table_def)?;
             if store.catalog.indexes.iter().any(|e| e.def.name == def.name) {
                 return Err(Error::TableExists { name: def.name });

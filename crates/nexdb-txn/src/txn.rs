@@ -314,11 +314,13 @@ impl<'e> Txn<'e> {
             .projections
             .iter()
             .filter(|e| e.version <= version && e.def.table == t)
+            // Phase 23: not dropped at the snapshot.
+            .filter(|e| !self.catalog.catalog.projection_dropped(version, e.def.id))
             .map(|e| e.def.clone())
             .collect()
     }
 
-    /// The table's indexes in the snapshot's catalog, in id order.
+    /// The table's indexes in the snapshot's catalog (not dropped there), in id order.
     pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
         let version = self.snapshot.catalog_version;
         self.catalog
@@ -326,6 +328,7 @@ impl<'e> Txn<'e> {
             .indexes
             .iter()
             .filter(|e| e.version <= version && e.def.table == t)
+            .filter(|e| !self.catalog.catalog.index_dropped(version, e.def.id))
             .map(|e| e.def.clone())
             .collect()
     }

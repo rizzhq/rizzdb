@@ -415,14 +415,16 @@ pub(crate) fn read_index_file(
     let column = u16::try_from(column)
         .ok()
         .map(ColumnId::new)
-        .filter(|c| *c == def.column);
+        .filter(|c| *c == def.bitmap_column());
     let data_type = get_data_type(&mut Reader::new(&type_bytes))
         .ok()
         .filter(|t| *t == expect.data_type);
     let (Some(column), Some(data_type)) = (column, data_type) else {
         return Err(body.fail(format!(
             "X3: column or type does not match index {} (column {:?} of type {:?})",
-            def.id, def.column, expect.data_type
+            def.id,
+            def.bitmap_column(),
+            expect.data_type
         )));
     };
     if index != def.id || table != def.table {

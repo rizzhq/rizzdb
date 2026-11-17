@@ -5,7 +5,8 @@
 //! catalog records against it and validates every replayed record against the catalog at
 //! `commit_ts − 1`. Objects are never removed, but a table's definition is versioned (Phase 16:
 //! `AlterTable`), so the catalog at `ts` is the objects created at or before `ts`, each table
-//! with its newest definition at or before `ts`.
+//! with its newest definition at or before `ts`. Phase 23 (ADR 0030): dropped indexes and
+//! projections stay (their drops and readiness are lifecycle records, at their timestamps).
 
 use std::collections::BTreeMap;
 
@@ -57,6 +58,9 @@ impl CatalogView for At<'_> {
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.meta.indexes
+    }
+    fn lifecycle(&self) -> &crate::meta::CatalogLifecycle {
+        &self.meta.lifecycle
     }
 }
 
@@ -201,6 +205,7 @@ impl CatalogHistory {
             tables,
             projections,
             indexes,
+            lifecycle: self.current.lifecycle.at(ts),
         }
     }
 
@@ -255,6 +260,71 @@ mod tests {
             storage: Default::default(),
             evolution: Default::default(),
         }
+    }
+
+    /// Phase 23: lifecycle records keep the dropped objects and answer "ready / dropped at
+    /// `ts`" through `meta_at`.
+    #[test]
+    fn lifecycle_records_are_versioned() {
+        let mut h = CatalogHistory::default();
+        let rec = |ts: u64, v: u64, change| CatalogRecord {
+            commit_ts: Timestamp::new(ts),
+            catalog_version: CatalogVersion::new(v),
+            change,
+        };
+        h.push(&rec(1, 1, CatalogChange::CreateTable(table_def(0))))
+            .unwrap();
+        h.push(&rec(
+            2,
+            2,
+            CatalogChange::CreateIndex(IndexDef {
+                id: IndexId::ZERO,
+                name: "o".to_owned(),
+                table: TableId::ZERO,
+                kind: nexdb_core::IndexKind::Ordered {
+                    columns: vec![ColumnId::new(1)],
+                    unique: false,
+                },
+            }),
+        ))
+        .unwrap();
+        h.push(&rec(
+            4,
+            3,
+            CatalogChange::IndexReady {
+                index: IndexId::ZERO,
+            },
+        ))
+        .unwrap();
+        h.push(&rec(
+            6,
+            4,
+            CatalogChange::DropIndex {
+                index: IndexId::ZERO,
+            },
+        ))
+        .unwrap();
+        assert!(
+            h.meta_at(Timestamp::new(3))
+                .lifecycle
+                .index_ready
+                .is_empty()
+        );
+        let at5 = h.meta_at(Timestamp::new(5));
+        assert_eq!(at5.lifecycle.index_ready[&IndexId::ZERO], Timestamp::new(4));
+        assert!(at5.lifecycle.index_dropped.is_empty());
+        let at6 = h.meta_at(Timestamp::new(6));
+        assert_eq!(
+            at6.lifecycle.index_dropped[&IndexId::ZERO],
+            Timestamp::new(6)
+        );
+        assert!(
+            at6.indexes.contains_key(&IndexId::ZERO),
+            "kept after the drop"
+        );
+        assert_eq!(h.version_at(Timestamp::new(6)), CatalogVersion::new(4));
+        // An ordered index is never a representation.
+        assert_eq!(at5.bitmap_indexes().count(), 0);
     }
 
     /// Phase 16: `AlterTable` versions a table's definition: `table_at` and `meta_at` return the
@@ -397,7 +467,9 @@ mod tests {
                     id: IndexId::new(indexes - 1),
                     name: format!("i{indexes}"),
                     table: TableId::new(target % tables),
-                    column: ColumnId::new(0),
+                    kind: nexdb_core::IndexKind::Bitmap {
+                        column: ColumnId::new(0),
+                    },
                 })
             };
             out.push(CatalogRecord {

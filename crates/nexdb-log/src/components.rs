@@ -699,7 +699,9 @@ mod tests {
                     id: IndexId::new(u32::try_from(i / 3).unwrap()),
                     name: format!("i{i}"),
                     table: TableId::new(0),
-                    column: ColumnId::new(0),
+                    kind: nexdb_core::IndexKind::Bitmap {
+                        column: ColumnId::new(0),
+                    },
                 })
             } else {
                 let tables = h.meta_at(Timestamp::new(u64::MAX)).tables.len();

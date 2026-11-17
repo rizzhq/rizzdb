@@ -268,8 +268,8 @@ pub(crate) fn write_rep_file(
                 index: i,
                 table: def.table,
                 next_sequence: table.next_sequence,
-                column: def.column,
-                data_type: table.def.columns[def.column.index()].data_type,
+                column: def.bitmap_column(),
+                data_type: table.def.columns[def.bitmap_column().index()].data_type,
                 schema_columns: u32::try_from(table.def.columns.len())
                     .expect("column slots fit a u32"),
             };

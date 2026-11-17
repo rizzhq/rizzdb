@@ -48,6 +48,11 @@ impl Record {
                     CatalogChange::AlterTable { table, change } => {
                         format!("alter table {table}: {change:?}")
                     }
+                    CatalogChange::DropIndex { index } => format!("drop index {index}"),
+                    CatalogChange::DropProjection { projection } => {
+                        format!("drop projection {projection}")
+                    }
+                    CatalogChange::IndexReady { index } => format!("index {index} ready"),
                 };
                 format!("catalog record at commit_ts {} ({change})", c.commit_ts)
             }
@@ -118,8 +123,23 @@ pub enum CatalogChange {
     CreateTable(TableDef),
     /// Create a column projection (ADR 0007).
     CreateProjection(ProjectionDef),
-    /// Create a bitmap index (ADR 0008).
+    /// Create an index: a bitmap index (ADR 0008) or an ordered index (ADR 0029).
     CreateIndex(IndexDef),
+    /// Phase 23 (ADR 0030): drop an index of either kind (change tag 6).
+    DropIndex {
+        /// The index.
+        index: nexdb_core::IndexId,
+    },
+    /// Phase 23 (ADR 0030): drop a column projection (change tag 7).
+    DropProjection {
+        /// The projection.
+        projection: nexdb_core::ProjectionId,
+    },
+    /// Phase 23 (ADR 0030 decision 6): an ordered index becomes readable (change tag 8).
+    IndexReady {
+        /// The index.
+        index: nexdb_core::IndexId,
+    },
     /// Phase 16 (ADR 0020): `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5).
     AlterTable {
         /// The table.

@@ -119,7 +119,9 @@ impl Log {
             id: IndexId::new(id),
             name: format!("i{id}"),
             table: t(table),
-            column: ColumnId::new(1),
+            kind: nexdb_core::IndexKind::Bitmap {
+                column: ColumnId::new(1),
+            },
         }));
     }
 

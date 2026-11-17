@@ -118,7 +118,9 @@ fn history() -> Vec<Record> {
                 id: IndexId::new(0),
                 name: "i0".to_owned(),
                 table: t(0),
-                column: ColumnId::new(1),
+                kind: nexdb_core::IndexKind::Bitmap {
+                    column: ColumnId::new(1),
+                },
             }),
         ),
         commit(8, 3, vec![put(0, 0, 0, 9)]),
@@ -1559,7 +1561,9 @@ fn two_rep_history() -> Vec<Record> {
                 id: IndexId::new(0),
                 name: "i0".to_owned(),
                 table: t(0),
-                column: ColumnId::new(1),
+                kind: nexdb_core::IndexKind::Bitmap {
+                    column: ColumnId::new(1),
+                },
             }),
         ),
         catalog(

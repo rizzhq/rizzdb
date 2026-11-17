@@ -116,19 +116,19 @@ pub(crate) fn load(
 ) -> (RepStates, BTreeMap<RepKey, LoadedRep>) {
     let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
     let mut states = RepStates::default();
-    for (&p, (def, _)) in &catalog.projections {
+    for (&p, (def, _)) in catalog.live_projections() {
         let table = &catalog.tables[&def.table].def;
         states.projections.insert(
             p,
             std::sync::Arc::new(ProjectionShared::new(def.clone(), table)),
         );
     }
-    for (&i, (def, _)) in &catalog.indexes {
+    for (&i, (def, _)) in catalog.bitmap_indexes() {
         states.indexes.insert(i, {
             let table = &catalog.tables[&def.table].def;
             Arc::new(IndexShared::new(
                 def.clone(),
-                table.default_of(def.column).clone(),
+                table.default_of(def.bitmap_column()).clone(),
             ))
         });
     }
@@ -238,7 +238,7 @@ fn load_one(
             let table = &catalog.tables[&def.table].def;
             let expect = IndexFileExpect {
                 def: def.clone(),
-                data_type: table.columns[def.column.index()].data_type,
+                data_type: table.columns[def.bitmap_column().index()].data_type,
                 column_slots: u32::try_from(table.columns.len()).unwrap_or(u32::MAX),
                 replay_from,
                 max_codes: config.test.max_index_codes,
@@ -399,10 +399,9 @@ pub(crate) fn end_replay(
 /// chosen manifest has no entry for, and sorts the rebuilt list by key.
 pub(crate) fn finish_report(plan: &RecoveryPlan, meta: &DurableMeta, report: &mut DerivedReport) {
     let keys = meta
-        .projections
-        .keys()
-        .map(|&p| RepKey::Projection(p))
-        .chain(meta.indexes.keys().map(|&i| RepKey::Index(i)));
+        .live_projections()
+        .map(|(&p, _)| RepKey::Projection(p))
+        .chain(meta.bitmap_indexes().map(|(&i, _)| RepKey::Index(i)));
     for key in keys {
         if !plan.manifest.derived.contains_key(&key) {
             report.rebuilt.push((key, "created in the tail".to_owned()));

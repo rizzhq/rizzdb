@@ -414,21 +414,91 @@ impl ProjectionDef {
     }
 }
 
-/// A bitmap index on one column of a table (ADR 0008).
+/// What kind of index an [`IndexDef`] defines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexKind {
+    /// A bitmap index on one `NOT NULL` column of an index type ([`DataType::is_index_type`];
+    /// ADR 0008).
+    Bitmap {
+        /// The indexed column.
+        column: ColumnId,
+    },
+    /// An ordered index (ADR 0029): 1 to 16 distinct live columns of an ordered-index type
+    /// ([`DataType::is_ordered_index_type`]), nullable allowed, in index order.
+    Ordered {
+        /// The indexed columns, in index order.
+        columns: Vec<ColumnId>,
+        /// Whether the index enforces uniqueness of its non-NULL tuples.
+        unique: bool,
+    },
+}
+
+/// Most columns of an ordered index (as of a composite primary key, ADR 0025).
+pub const MAX_INDEX_COLUMNS: usize = MAX_KEY_COLUMNS;
+
+/// An index of a table: a bitmap index (ADR 0008) or an ordered index (ADR 0029).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexDef {
-    /// Index identifier.
+    /// Index identifier (bitmap and ordered indexes share one id space; ids are never reused).
     pub id: IndexId,
     /// Name, unique among indexes.
     pub name: String,
     /// Indexed table.
     pub table: TableId,
-    /// Indexed column: `NOT NULL`, of an index type ([`DataType::is_index_type`]).
-    pub column: ColumnId,
+    /// The kind and its columns.
+    pub kind: IndexKind,
 }
 
 impl IndexDef {
+    /// A bitmap index on `column`.
+    pub fn bitmap(id: IndexId, name: &str, table: TableId, column: ColumnId) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            table,
+            kind: IndexKind::Bitmap { column },
+        }
+    }
+
+    /// The indexed columns, in index order (one for a bitmap index).
+    pub fn columns(&self) -> &[ColumnId] {
+        match &self.kind {
+            IndexKind::Bitmap { column } => std::slice::from_ref(column),
+            IndexKind::Ordered { columns, .. } => columns,
+        }
+    }
+
+    /// Whether this is an ordered index.
+    pub fn is_ordered(&self) -> bool {
+        matches!(self.kind, IndexKind::Ordered { .. })
+    }
+
+    /// Whether this is a unique ordered index.
+    pub fn is_unique(&self) -> bool {
+        matches!(self.kind, IndexKind::Ordered { unique: true, .. })
+    }
+
+    /// A bitmap index's column.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an ordered index: bitmap code paths receive bitmap indexes only (the
+    /// engine's entry points refuse an ordered index before they reach them).
+    pub fn bitmap_column(&self) -> ColumnId {
+        match &self.kind {
+            IndexKind::Bitmap { column } => *column,
+            IndexKind::Ordered { .. } => {
+                panic!("engine bug: index {} is not a bitmap index", self.id)
+            }
+        }
+    }
+
     /// Checks the index against its table.
+    ///
+    /// A bitmap index needs one live `NOT NULL` column of an index type. An ordered index
+    /// needs 1 to 16 distinct live columns of an ordered-index type, not equal to the primary
+    /// key; a unique one may not include every primary-key column (it would be unique by
+    /// construction: the key tree enforces it; Phase 23 spec, review round 1, finding 10).
     pub fn validate(&self, table: &TableDef) -> Result<()> {
         let invalid = |message: &str| {
             Err(Error::InvalidSchema {
@@ -438,19 +508,53 @@ impl IndexDef {
         if self.name.is_empty() {
             return invalid("empty index name");
         }
-        let Some(col) = table.columns.get(self.column.index()) else {
-            return invalid("index column out of range");
+        let live = |c: ColumnId| -> Result<&ColumnDef> {
+            let Some(col) = table.columns.get(c.index()) else {
+                return Err(Error::InvalidSchema {
+                    message: "index column out of range".to_owned(),
+                });
+            };
+            if table.is_dropped(c) {
+                return Err(Error::InvalidSchema {
+                    message: "index column is dropped".to_owned(),
+                });
+            }
+            Ok(col)
         };
-        if table.is_dropped(self.column) {
-            return invalid("index column is dropped");
-        }
-        if col.nullable {
-            return invalid("indexed column must be NOT NULL");
-        }
-        if !col.data_type.is_index_type() {
-            return invalid(
-                "indexed column must be of an index type (Int64, Bool, Text, Decimal, Date, Timestamp)",
-            );
+        match &self.kind {
+            IndexKind::Bitmap { column } => {
+                let col = live(*column)?;
+                if col.nullable {
+                    return invalid("indexed column must be NOT NULL");
+                }
+                if !col.data_type.is_index_type() {
+                    return invalid(
+                        "indexed column must be of an index type (Int64, Bool, Text, Decimal, Date, Timestamp)",
+                    );
+                }
+            }
+            IndexKind::Ordered { columns, unique } => {
+                if columns.is_empty() || columns.len() > MAX_INDEX_COLUMNS {
+                    return invalid("an ordered index has 1 to 16 columns");
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for c in columns {
+                    if !seen.insert(*c) {
+                        return invalid("an ordered index column is repeated");
+                    }
+                    if !live(*c)?.data_type.is_ordered_index_type() {
+                        return invalid("an ordered index column must be of a key type or Float64");
+                    }
+                }
+                if *columns == table.primary_key {
+                    return invalid("an ordered index on exactly the primary key");
+                }
+                if *unique && table.primary_key.iter().all(|k| columns.contains(k)) {
+                    return invalid(
+                        "a unique index including every primary-key column is unique by construction",
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -554,7 +658,9 @@ mod tests {
                 id: IndexId::ZERO,
                 name: "i".to_owned(),
                 table: d.id,
-                column: ColumnId::new(2),
+                kind: IndexKind::Bitmap {
+                    column: ColumnId::new(2),
+                },
             };
             assert_eq!(index.validate(&d), Ok(()), "{t:?} index");
             let projection = ProjectionDef {
@@ -949,8 +1055,70 @@ mod tests {
             id: IndexId::new(0),
             name: "i".to_owned(),
             table: TableId::ZERO,
-            column: ColumnId::new(1),
+            kind: IndexKind::Bitmap {
+                column: ColumnId::new(1),
+            },
         };
         assert!(i.validate(&d4).is_err());
+        let o = IndexDef {
+            kind: IndexKind::Ordered {
+                columns: vec![ColumnId::new(1)],
+                unique: false,
+            },
+            ..i
+        };
+        assert!(
+            o.validate(&d4).is_err(),
+            "an ordered index on a dropped slot"
+        );
+    }
+
+    /// Phase 23 (ADR 0029): ordered-index validation.
+    #[test]
+    fn ordered_index_rules() {
+        let table = TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: vec![
+                col("k", DataType::Int64, false),
+                col("f", DataType::Float64, true),
+                col("j", DataType::Json, true),
+                col("s", DataType::Text, false),
+            ],
+            primary_key: vec![ColumnId::ZERO, ColumnId::new(3)],
+            storage: TableStorage::default(),
+            evolution: Evolution::default(),
+        };
+        let ordered = |columns: &[u16], unique: bool| IndexDef {
+            id: IndexId::ZERO,
+            name: "o".to_owned(),
+            table: TableId::ZERO,
+            kind: IndexKind::Ordered {
+                columns: columns.iter().copied().map(ColumnId::new).collect(),
+                unique,
+            },
+        };
+        let message = |d: IndexDef| match d.validate(&table) {
+            Err(Error::InvalidSchema { message }) => message,
+            other => panic!("expected InvalidSchema, got {other:?}"),
+        };
+        // Float64 and nullable columns are allowed; Json is not.
+        assert!(ordered(&[1], true).validate(&table).is_ok());
+        assert!(ordered(&[1, 0], false).validate(&table).is_ok());
+        assert!(message(ordered(&[2], false)).contains("key type or Float64"));
+        assert!(message(ordered(&[9], false)).contains("out of range"));
+        assert!(message(ordered(&[0, 3], false)).contains("exactly the primary key"));
+        // A unique list that includes every key column, in any order or position.
+        assert!(message(ordered(&[3, 1, 0], true)).contains("by construction"));
+        assert!(ordered(&[3, 1, 0], false).validate(&table).is_ok());
+        assert!(ordered(&[3, 1], true).validate(&table).is_ok());
+        assert!(message(ordered(&[1; 17], false)).contains("1 to 16"));
+        let def = ordered(&[1, 0], true);
+        assert_eq!(def.columns(), [ColumnId::new(1), ColumnId::ZERO]);
+        assert!(def.is_ordered() && def.is_unique());
+        let bitmap = IndexDef::bitmap(IndexId::ZERO, "b", TableId::ZERO, ColumnId::ZERO);
+        assert_eq!(bitmap.columns(), [ColumnId::ZERO]);
+        assert_eq!(bitmap.bitmap_column(), ColumnId::ZERO);
+        assert!(!bitmap.is_ordered());
     }
 }

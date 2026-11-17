@@ -56,6 +56,25 @@ pub(crate) struct IndexEntry {
     pub def: IndexDef,
 }
 
+/// Phase 23 (ADR 0030): a change to an existing index or projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    /// An ordered index became readable.
+    IndexReady(IndexId),
+    /// An index (either kind) was dropped.
+    DropIndex(IndexId),
+    /// A projection was dropped.
+    DropProjection(ProjectionId),
+}
+
+/// One `IndexReady`, `DropIndex` or `DropProjection` step.
+#[derive(Clone, Debug)]
+pub(crate) struct LifecycleEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub change: Lifecycle,
+}
+
 /// Results of one GC pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcStats {
@@ -87,6 +106,8 @@ pub(crate) struct Catalog {
     pub projections: Vec<ProjectionEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
+    /// Phase 23: readiness and drops, ascending catalog version.
+    pub lifecycle: Vec<LifecycleEntry>,
 }
 
 /// The catalog and every table (Phase 21 spec, "Catalog snapshot"): immutable once
@@ -115,9 +136,15 @@ impl Catalog {
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
+        let lifecycle = self
+            .lifecycle
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
         tables
             .chain(projections)
             .chain(indexes)
+            .chain(lifecycle)
             .max()
             .unwrap_or(CatalogVersion::ZERO)
     }
@@ -126,7 +153,41 @@ impl Catalog {
         let t = self.tables.last().map(|e| e.version);
         let p = self.projections.last().map(|e| e.version);
         let i = self.indexes.last().map(|e| e.version);
-        t.max(p).max(i).unwrap_or(CatalogVersion::ZERO)
+        let l = self.lifecycle.last().map(|e| e.version);
+        t.max(p).max(i).max(l).unwrap_or(CatalogVersion::ZERO)
+    }
+
+    /// Phase 23: records a readiness or a drop.
+    pub fn add_lifecycle(&mut self, entry: LifecycleEntry) {
+        self.lifecycle.push(entry);
+    }
+
+    /// Whether `change` happened at or below `version`.
+    fn happened(&self, version: CatalogVersion, change: Lifecycle) -> Option<&LifecycleEntry> {
+        self.lifecycle
+            .iter()
+            .take_while(|e| e.version <= version)
+            .find(|e| e.change == change)
+    }
+
+    /// Phase 23: whether index `index` is dropped at or below `version`.
+    pub fn index_dropped(&self, version: CatalogVersion, index: IndexId) -> bool {
+        self.happened(version, Lifecycle::DropIndex(index))
+            .is_some()
+    }
+
+    /// Phase 23: whether projection `projection` is dropped at or below `version`.
+    pub fn projection_dropped(&self, version: CatalogVersion, projection: ProjectionId) -> bool {
+        self.happened(version, Lifecycle::DropProjection(projection))
+            .is_some()
+    }
+
+    /// Phase 23: the commit timestamp at which ordered index `index` became readable, if it
+    /// did at or below `version`.
+    #[allow(dead_code)] // Phase 23 item 5: index reads check readiness.
+    pub fn index_ready(&self, version: CatalogVersion, index: IndexId) -> Option<Timestamp> {
+        self.happened(version, Lifecycle::IndexReady(index))
+            .map(|e| e.commit_ts)
     }
 
     pub fn index_def(&self, version: CatalogVersion, index: IndexId) -> Result<&IndexDef> {
@@ -430,6 +491,45 @@ mod tests {
             version: CatalogVersion::new(ts),
             def,
         }
+    }
+
+    /// Phase 23: lifecycle entries count in the catalog versions and answer "ready / dropped at
+    /// `version`".
+    #[test]
+    fn lifecycle_entries_are_versioned() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(
+            1,
+            def(&[("k", DataType::Int64), ("v", DataType::Int64)]),
+        ));
+        catalog.add_index(IndexEntry {
+            commit_ts: Timestamp::new(2),
+            version: CatalogVersion::new(2),
+            def: IndexDef::bitmap(IndexId::ZERO, "i", TableId::ZERO, ColumnId::new(1)),
+        });
+        let at = |ts: u64, v: u64, change| LifecycleEntry {
+            commit_ts: Timestamp::new(ts),
+            version: CatalogVersion::new(v),
+            change,
+        };
+        catalog.add_lifecycle(at(4, 3, Lifecycle::IndexReady(IndexId::ZERO)));
+        catalog.add_lifecycle(at(6, 4, Lifecycle::DropIndex(IndexId::ZERO)));
+        assert_eq!(catalog.latest_catalog_version(), CatalogVersion::new(4));
+        assert_eq!(
+            catalog.catalog_version_at(Timestamp::new(5)),
+            CatalogVersion::new(3)
+        );
+        let v = CatalogVersion::new;
+        assert_eq!(catalog.index_ready(v(2), IndexId::ZERO), None);
+        assert_eq!(
+            catalog.index_ready(v(3), IndexId::ZERO),
+            Some(Timestamp::new(4))
+        );
+        assert!(!catalog.index_dropped(v(3), IndexId::ZERO));
+        assert!(catalog.index_dropped(v(4), IndexId::ZERO));
+        assert!(!catalog.projection_dropped(v(4), ProjectionId::ZERO));
+        // The definition stays (ids are never reused).
+        assert!(catalog.index_def(v(4), IndexId::ZERO).is_ok());
     }
 
     /// ADR 0020: appending slots (and renaming) keeps every `ColumnId`.
