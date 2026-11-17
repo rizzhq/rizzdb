@@ -202,6 +202,7 @@ fn open_authority_rejects_a_component_of_another_storage() {
         EngineInner::open_authority(&config, &locks, &env, def, ts(1), component, &vfs, &[])
     };
     let lsm_entry = TableComponent::Lsm(LsmEntry {
+        indexes: Vec::new(),
         table: kv_def().id,
         replay_from: ts(3),
         next_sequence: 0,
@@ -252,6 +253,7 @@ fn open_authority_checks_the_component() {
     let def = kv_def();
     let ts = Timestamp::new;
     let lsm = TableComponent::Lsm(LsmEntry {
+        indexes: Vec::new(),
         table: def.id,
         replay_from: ts(3),
         next_sequence: 0,

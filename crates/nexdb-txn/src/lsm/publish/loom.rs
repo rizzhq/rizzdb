@@ -1,4 +1,4 @@
-//! Loom models 1–4 and 6 of the LSM publication protocols (Phase 13b, "Concurrency"),
+//! Loom models 1–4, 6 and 7 of the LSM publication protocols (Phase 13b, "Concurrency"),
 //! driving the real [`Publisher`] (the root cell and the `install` mutex through the
 //! `crate::sync` shim) with abstract sources: a memtable is the list of commit timestamps it
 //! holds, a frozen memtable that list plus its token, a version a list of runs. Each model has
@@ -419,4 +419,78 @@ fn loom_retained_values_capture_is_covered() {
 #[should_panic(expected = "applied_through missing")]
 fn loom_retained_values_capture_is_covered_must_fail() {
     retained_values_capture_is_covered(false);
+}
+
+/// Model 7 (Phase 23, `index_added`): an index tree (here the run 100) joins the version in the
+/// DDL's drained section while a compaction or flush install, which built its version from an
+/// older root, swaps it in. The install finishes its version under `install` from the current
+/// one (`swap_version_with`, `Version::with_trees_of`), so the final root keeps the tree. With
+/// `stale` the install swaps its prebuilt version as it is.
+fn index_tree_survives_an_install(stale: bool) {
+    builder().check(move || {
+        let locks = std::sync::Arc::new(LockStats::default());
+        let p = publisher(Ver::default());
+        let tree = || {
+            Arc::new(Run {
+                id: 100,
+                entries: vec![],
+                files: None,
+            })
+        };
+        let (ap, al) = (p.clone(), locks.clone());
+        let ddl = loom::thread::spawn(move || {
+            drop(ap.publish_mem_and_version(&al, Mem(vec![]), |v: &Ver| {
+                let mut v = v.clone();
+                if v.0.iter().all(|r| r.id != 100) {
+                    v.0.push(tree());
+                }
+                v
+            }));
+        });
+        let (kp, kl) = (p.clone(), locks.clone());
+        let installer = loom::thread::spawn(move || {
+            let built = Ver(vec![Arc::new(Run {
+                id: 9,
+                entries: vec![],
+                files: None,
+            })]);
+            if stale {
+                drop(kp.swap_version(&kl, built, None, 0));
+            } else {
+                drop(kp.swap_version_with(
+                    &kl,
+                    |cur: &Ver| {
+                        let mut v = built;
+                        v.0.extend(cur.0.iter().filter(|r| r.id >= 100).cloned());
+                        v
+                    },
+                    None,
+                    0,
+                ));
+            }
+        });
+        ddl.join().unwrap();
+        installer.join().unwrap();
+        let root = p.load(&locks);
+        assert!(
+            root.version.0.iter().any(|r| r.id == 100),
+            "an install lost the index tree"
+        );
+        assert!(
+            root.version.0.iter().any(|r| r.id == 9),
+            "the install's version"
+        );
+    });
+}
+
+#[test]
+fn loom_lsm_index_tree_survives_an_install() {
+    index_tree_survives_an_install(false);
+}
+
+/// Must-fail check of model 7: an install swapping its prebuilt version.
+#[test]
+#[should_panic(expected = "an install lost the index tree")]
+fn loom_lsm_index_tree_survives_an_install_must_fail() {
+    index_tree_survives_an_install(true);
 }

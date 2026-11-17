@@ -60,14 +60,14 @@ fn write_rows(rows: &[Option<Row>], raw: Option<(usize, Vec<u8>)>) -> (SimVfs, A
     (vfs, Arc::new(h))
 }
 
-/// The raw bytes of every data block of `h` (contiguous from the 24-byte header).
+/// The raw bytes of every data block of `h` (contiguous from the 32-byte header).
 fn raw_blocks(vfs: &SimVfs, h: &RunHandle) -> Vec<Vec<u8>> {
     let data = vfs
         .open(&file_name(FileId(5), FileKind::Run))
         .unwrap()
         .read_all()
         .unwrap();
-    let mut off = 24;
+    let mut off = 32;
     (0..h.block_count())
         .map(|b| {
             let len = h.read_block(b).unwrap().encoded_len();

@@ -584,9 +584,29 @@ impl Version {
         let mut v = self.clone();
         match v.trees.iter_mut().find(|t| t.tree() == levels.tree()) {
             Some(t) => *t = levels,
-            None => v.trees.push(levels),
+            None => {
+                v.trees.push(levels);
+                v.trees[2..].sort_by_key(Levels::tree);
+            }
         }
         v
+    }
+
+    /// This version plus every tree of `current` it lacks (Phase 23: an install built from an
+    /// older tree list keeps an index tree added meanwhile, `index_added`).
+    #[must_use]
+    pub fn with_trees_of(mut self, current: &Version) -> Self {
+        let missing: Vec<Levels> = current
+            .trees
+            .iter()
+            .filter(|t| self.get(t.tree()).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            self.trees.extend(missing);
+            self.trees[2..].sort_by_key(Levels::tree);
+        }
+        self
     }
 
     /// The row tree.

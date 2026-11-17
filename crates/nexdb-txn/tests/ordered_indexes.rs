@@ -39,6 +39,40 @@ const EMAIL: ColumnId = ColumnId::new(1);
 const TEAM: ColumnId = ColumnId::new(2);
 const SCORE: ColumnId = ColumnId::new(3);
 
+thread_local! {
+    /// The storage of new tables in the running test (`on_storages!`).
+    static STORAGE: std::cell::Cell<RowStorage> = const { std::cell::Cell::new(RowStorage::Reference) };
+}
+
+fn storage() -> RowStorage {
+    STORAGE.with(std::cell::Cell::get)
+}
+
+/// Item 6b: each test runs on the reference storage, LSM (row-primary) and column-primary
+/// tables; `NEXDB_LSM_TINY` makes the LSM ones flush and compact as they go.
+macro_rules! on_storages {
+    ($($name:ident),* $(,)?) => {$(
+        mod $name {
+            fn run(s: nexdb_txn::RowStorage) {
+                super::STORAGE.with(|c| c.set(s));
+                super::$name();
+            }
+            #[test]
+            fn reference() {
+                run(nexdb_txn::RowStorage::Reference);
+            }
+            #[test]
+            fn lsm() {
+                run(nexdb_txn::RowStorage::Lsm);
+            }
+            #[test]
+            fn column() {
+                run(nexdb_txn::RowStorage::Column);
+            }
+        }
+    )*};
+}
+
 fn config(storage: RowStorage) -> EngineConfig {
     EngineConfig {
         row_storage: storage,
@@ -58,7 +92,7 @@ fn row(k: i64, email: Option<&str>, team: i64) -> Row {
 /// An engine with an empty `people` and a unique index on `email` (plus a unique composite
 /// one on `(team, score)` when `composite`).
 fn engine(vfs: &SimVfs, composite: bool) -> (Engine, TableId, IndexId) {
-    let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    let e = Engine::create(Arc::new(vfs.clone()), config(storage())).unwrap();
     let (t, _) = e.create_table(people()).unwrap();
     let (i, _) = e
         .create_ordered_index_empty("people_email", t, vec![EMAIL], true)
@@ -83,7 +117,6 @@ fn violation(i: IndexId) -> impl Fn(&Error) -> bool {
 
 /// Exit 3: insert, update and patch violations against committed rows; NULLs never conflict;
 /// an update that keeps its tuple is not checked.
-#[test]
 fn uniqueness_at_the_snapshot() {
     let vfs = SimVfs::new(1);
     let (e, t, i) = engine(&vfs, false);
@@ -114,7 +147,6 @@ fn uniqueness_at_the_snapshot() {
 
 /// Own rows: two own inserts of one tuple, an own insert of a tuple an own update frees, and
 /// a delete-then-insert of a committed row's tuple in one transaction.
-#[test]
 fn uniqueness_against_own_rows() {
     let vfs = SimVfs::new(2);
     let (e, t, i) = engine(&vfs, false);
@@ -142,7 +174,6 @@ fn uniqueness_against_own_rows() {
 }
 
 /// Concurrent takers of one tuple conflict in both commit orders (the recent-change table).
-#[test]
 fn concurrent_takers_conflict() {
     let vfs = SimVfs::new(3);
     let (e, t, i) = engine(&vfs, false);
@@ -192,13 +223,12 @@ fn concurrent_takers_conflict() {
 /// that keep the tuple, then a reopen that replays all of it. The reference storage's debug
 /// check compares every applied delta, live and replayed, with the chain's versions, and the
 /// replayed index enforces the same tuples.
-#[test]
 fn old_entries_come_from_the_committed_version() {
     let vfs = SimVfs::new(4);
     let (e, t, i) = engine(&vfs, false);
     first_touch_history(&e, t, i);
     drop(e);
-    let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    let e = Engine::open(Arc::new(vfs.clone()), config(storage())).unwrap();
     for tuple in ["v0", "v1", "v2", "p0", "p1", "p2", "kept"] {
         assert!(
             violation(i)(&insert(&e, t, row(900, Some(tuple), 0)).unwrap_err()),
@@ -261,10 +291,9 @@ fn first_touch_history(e: &Engine, t: TableId, i: IndexId) {
 
 /// The `index_version` rule (ADR 0029 decision 5): a transaction whose snapshot predates an
 /// ordered index of its table is refused at commit, deletes included.
-#[test]
 fn writers_from_before_an_index_are_refused() {
     let vfs = SimVfs::new(5);
-    let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    let e = Engine::create(Arc::new(vfs.clone()), config(storage())).unwrap();
     let (t, _) = e.create_table(people()).unwrap();
     let (other, _) = e
         .create_table(TableDefInput {
@@ -289,10 +318,9 @@ fn writers_from_before_an_index_are_refused() {
 
 /// The empty create refuses a table that ever allocated a row sequence, a storage without
 /// ordered indexes, and the index rules.
-#[test]
 fn the_empty_create_checks() {
     let vfs = SimVfs::new(6);
-    let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    let e = Engine::create(Arc::new(vfs.clone()), config(storage())).unwrap();
     let (t, _) = e.create_table(people()).unwrap();
     let mut tx = e.begin();
     tx.insert(t, row(1, None, 0)).unwrap();
@@ -311,18 +339,23 @@ fn the_empty_create_checks() {
         e.create_ordered_index_empty("i", u, vec![ColumnId::ZERO], false),
         Err(Error::InvalidSchema { .. })
     ));
-    let lsm = Engine::create(Arc::new(SimVfs::new(7)), config(RowStorage::Lsm)).unwrap();
-    let (l, _) = lsm.create_table(people()).unwrap();
+    // The insert-only columnar test authority has no ordered indexes.
+    let mut cfg = EngineConfig {
+        row_storage: RowStorage::Reference,
+        ..EngineConfig::default()
+    };
+    cfg.test.columnar_tables = vec!["people".to_owned()];
+    let col = Engine::create(Arc::new(SimVfs::new(7)), cfg).unwrap();
+    let (l, _) = col.create_table(people()).unwrap();
     assert!(matches!(
-        lsm.create_ordered_index_empty("i", l, vec![EMAIL], false),
+        col.create_ordered_index_empty("i", l, vec![EMAIL], false),
         Err(Error::Unsupported { .. })
     ));
     // Nothing was written: the next DDL gets the next catalog version without a gap.
-    lsm.create_index("b", l, TEAM).unwrap();
+    col.create_index("b", l, TEAM).unwrap();
 }
 
 /// Composite unique index with a nullable `Float64`: NaN duplicates NaN, NULL never does.
-#[test]
 fn composite_unique_with_floats() {
     let vfs = SimVfs::new(8);
     let (e, t, _) = engine(&vfs, true);
@@ -349,23 +382,25 @@ fn composite_unique_with_floats() {
     ));
 }
 
-/// Review of item 6a, M1: a table, a checkpoint, an index, a checkpoint, then writes (or
-/// none), and a reopen. A full-state table's checkpoint raises its `replay_from` past `T0`, so
+/// Review of item 6a, M1: a table, a checkpoint, an index, a write, a checkpoint, then writes
+/// (or none), and a reopen. A full-state table's checkpoint raises its `replay_from` past `T0`, so
 /// here the index attaches at open; an LSM table whose small memtable keeps the WAL
 /// (`CheckpointTicket::keeps_wal`) keeps the older `replay_from`, and its index attaches when
 /// replay passes `T0` (`RecoveredTable::pending`): item 6b runs this test on LSM storage. The
 /// replayed entries enforce what the live ones did.
-#[test]
 fn an_index_above_replay_from_attaches_at_its_creation() {
     for later_writes in [true, false] {
         let vfs = SimVfs::new(10);
-        let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let e = Engine::create(Arc::new(vfs.clone()), config(storage())).unwrap();
         let (t, _) = e.create_table(people()).unwrap();
         e.checkpoint().unwrap(); // the table's component: replay_from = this checkpoint
         let (i, _) = e
             .create_ordered_index_empty("people_email", t, vec![EMAIL], true)
             .unwrap();
-        e.checkpoint().unwrap(); // the table is clean: its replay_from stays below T0
+        // A small LSM memtable keeps the WAL at this checkpoint (its replay_from stays below
+        // T0); a full-state table is written and raised.
+        insert(&e, t, row(0, Some("z"), 0)).unwrap();
+        e.checkpoint().unwrap();
         if later_writes {
             let a = insert(&e, t, row(1, Some("a"), 0)).unwrap();
             let b = insert(&e, t, row(2, Some("b"), 0)).unwrap();
@@ -376,7 +411,10 @@ fn an_index_above_replay_from_attaches_at_its_creation() {
             tx.commit().unwrap();
         }
         drop(e);
-        let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage())).unwrap();
+        assert!(violation(i)(
+            &insert(&e, t, row(9, Some("z"), 0)).unwrap_err()
+        ));
         if later_writes {
             for taken in ["a2", "c"] {
                 assert!(violation(i)(
@@ -394,7 +432,7 @@ fn an_index_above_replay_from_attaches_at_its_creation() {
         // And through a checkpoint of the rows and another reopen.
         e.checkpoint().unwrap();
         drop(e);
-        let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage())).unwrap();
         assert!(violation(i)(
             &insert(&e, t, row(13, Some("a"), 0)).unwrap_err()
         ));
@@ -404,7 +442,6 @@ fn an_index_above_replay_from_attaches_at_its_creation() {
 /// Replay (ADR 0029 decision 5): after a reopen, the replayed entries enforce the same
 /// uniqueness as the live ones (an update's old tuple is free, its new one taken), with the
 /// index created both above and below the checkpoint.
-#[test]
 fn replayed_entries_equal_live_ones() {
     for checkpoint_first in [false, true] {
         let vfs = SimVfs::new(9);
@@ -418,7 +455,7 @@ fn replayed_entries_equal_live_ones() {
         tx.update(t, a, row(1, Some("a2"), 0)).unwrap();
         tx.commit().unwrap();
         drop(e);
-        let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage())).unwrap();
         insert(&e, t, row(3, Some("a"), 0)).unwrap();
         assert!(violation(i)(
             &insert(&e, t, row(4, Some("a2"), 0)).unwrap_err()
@@ -429,7 +466,7 @@ fn replayed_entries_equal_live_ones() {
         // And after a checkpoint of the rows (the index is rebuilt from them at load).
         e.checkpoint().unwrap();
         drop(e);
-        let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage())).unwrap();
         assert!(violation(i)(
             &insert(&e, t, row(6, Some("a"), 0)).unwrap_err()
         ));
@@ -473,13 +510,12 @@ fn email_range(e: &Engine, i: IndexId, lo: &str, hi: &str) -> nexdb_core::KeyRan
 
 /// Exit 6 (reference): `index_range` equals a filtered, sorted scan after random writes, with
 /// and without a write set to overlay, with limits; `index_entries` is the same without rows.
-#[test]
 fn index_reads_equal_a_filtered_scan() {
     use rand::{Rng, SeedableRng};
     nexdb_model::seed::for_each_seed(4, |seed| {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
         let vfs = SimVfs::new(seed);
-        let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let e = Engine::create(Arc::new(vfs.clone()), config(storage())).unwrap();
         let (t, _) = e.create_table(people()).unwrap();
         let (i, _) = e
             .create_ordered_index_empty("email_any", t, vec![EMAIL], false)
@@ -554,7 +590,6 @@ fn index_reads_equal_a_filtered_scan() {
 
 /// `get_by_unique`, the refusals of a bitmap index and of a non-unique index, and a reopen
 /// with the index (replay attaches it).
-#[test]
 fn unique_gets_and_refusals() {
     let vfs = SimVfs::new(10);
     let (e, t, i) = engine(&vfs, false);
@@ -585,7 +620,7 @@ fn unique_gets_and_refusals() {
     ));
     drop(tx);
     let vfs2 = SimVfs::new(11);
-    let e2 = Engine::create(Arc::new(vfs2.clone()), config(RowStorage::Reference)).unwrap();
+    let e2 = Engine::create(Arc::new(vfs2.clone()), config(storage())).unwrap();
     let (t2, _) = e2.create_table(people()).unwrap();
     let (any, _) = e2
         .create_ordered_index_empty("team_any", t2, vec![TEAM], false)
@@ -596,7 +631,7 @@ fn unique_gets_and_refusals() {
     ));
     // Reopen: the index is attached and answers.
     drop(e);
-    let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    let e = Engine::open(Arc::new(vfs.clone()), config(storage())).unwrap();
     let tx = e.begin_read_only();
     assert_eq!(
         tx.get_by_unique(i, &[Value::text("a")]).unwrap().unwrap().0,
@@ -604,3 +639,96 @@ fn unique_gets_and_refusals() {
     );
     assert_eq!(tx.index_range(i, &all, None).unwrap().len(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Item 6b: index trees of LSM tables
+// ---------------------------------------------------------------------------------------------
+
+/// Index trees flush, compact and reopen with their table: after flushes (several level-0 runs
+/// of every tree), a compaction and a reopen from the manifest alone (the WAL truncated by the
+/// checkpoints), the index reads equal a filtered scan; a probe of an absent tuple is answered
+/// by the runs' prefix filters (filter negatives counted).
+#[test]
+fn lsm_index_trees_flush_compact_and_reopen() {
+    let vfs = SimVfs::new(21);
+    let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap();
+    let (t, _) = e.create_table(people()).unwrap();
+    let (i, _) = e
+        .create_ordered_index_empty("people_email", t, vec![EMAIL], true)
+        .unwrap();
+    let mut ids = Vec::new();
+    for round in 0..4i64 {
+        let mut tx = e.begin();
+        for k in 0..50 {
+            let key = round * 100 + k;
+            let email = format!("m{:03}", (key * 7) % 1000);
+            ids.push(tx.insert(t, row(key, Some(&email), round)).unwrap());
+        }
+        tx.commit().unwrap();
+        // Updates and deletes of earlier rounds' rows: tombstones in later runs.
+        if round > 0 {
+            let mut tx = e.begin();
+            let r = ids[usize::try_from(round).unwrap() * 3];
+            tx.update_columns(t, r, &[(EMAIL, Value::text(&format!("u{round}")))])
+                .unwrap();
+            tx.delete(t, ids[usize::try_from(round).unwrap() * 5])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+    }
+    let status = e.lsm_status(t).unwrap();
+    assert_eq!(status.index_trees, 1);
+    assert!(status.index_runs >= 2, "{status:?}");
+    let check = |e: &Engine| {
+        let tx = e.begin_read_only();
+        let want: Vec<RowId> = filtered(&tx, t, "", "\u{10ffff}")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let got: Vec<RowId> = tx
+            .index_entries(i, &email_range(e, i, "", "\u{10ffff}"), None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            tx.get_by_unique(i, &[Value::text("u2")])
+                .unwrap()
+                .map(|(id, _)| id),
+            Some(ids[6])
+        );
+    };
+    check(&e);
+    while e.lsm_compact(t).unwrap() {}
+    check(&e);
+    // The uniqueness probe of a new tuple (`index_probe`) skips runs by their filters.
+    let before = e.lsm_cache_stats().filter_negatives;
+    insert(&e, t, row(5_000, Some("m0001"), 0)).unwrap();
+    assert!(
+        e.lsm_cache_stats().filter_negatives > before,
+        "a prefix filter skipped a run"
+    );
+    e.checkpoint().unwrap();
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap();
+    check(&e);
+    assert!(violation(i)(
+        &insert(&e, t, row(9_999, Some("u3"), 0)).unwrap_err()
+    ));
+}
+
+on_storages!(
+    uniqueness_at_the_snapshot,
+    uniqueness_against_own_rows,
+    concurrent_takers_conflict,
+    old_entries_come_from_the_committed_version,
+    writers_from_before_an_index_are_refused,
+    the_empty_create_checks,
+    composite_unique_with_floats,
+    an_index_above_replay_from_attaches_at_its_creation,
+    replayed_entries_equal_live_ones,
+    index_reads_equal_a_filtered_scan,
+    unique_gets_and_refusals,
+);

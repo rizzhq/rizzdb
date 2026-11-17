@@ -692,7 +692,7 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
     let at = bytes.windows(4).position(|w| w == b"QQQQ").unwrap();
     bytes[at] = 0xFF;
     let h = nexdb_lsm::RunHandle::open(&vfs, &newest, nexdb_lsm::Tree::Rows, t).unwrap();
-    let (mut start, mut found) = (24, None);
+    let (mut start, mut found) = (nexdb_lsm::run::RUN_HEADER_LEN, None);
     for b in 0..h.block_count() {
         let len = h.read_block(b).unwrap().encoded_len();
         if (start..start + len).contains(&at) {

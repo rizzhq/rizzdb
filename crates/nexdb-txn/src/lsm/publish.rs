@@ -90,14 +90,53 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         old
     }
 
+    /// Phase 23 (`index_added`): publishes `mem` as the active memtable and the version
+    /// `version(current)` built under `install` from the current one (O(trees)), in one swap;
+    /// the frozen list and the uninstalled count are the current ones.
+    #[must_use]
+    pub fn publish_mem_and_version(
+        &self,
+        locks: &LockStats,
+        mem: M,
+        version: impl FnOnce(&V) -> V,
+    ) -> crate::sync::Arc<Sources<M, F, V>> {
+        let guard = locks.lock(&self.install, LockClass::Lsm);
+        let cur = self.root.load(locks);
+        let next = Sources {
+            mem,
+            frozen: cur.frozen.clone(),
+            version: std::sync::Arc::new(version(&cur.version)),
+            uninstalled: cur.uninstalled,
+        };
+        let old = self.root.swap(locks, crate::sync::Arc::new(next));
+        drop(guard);
+        drop(cur);
+        old
+    }
+
     /// Publishes `version` (built by the caller, outside `install`) with the frozen memtable
     /// `remove` taken out of the current frozen list and `uninstalled` flushes in memory only;
     /// the active memtable is the current one. Returns the swapped-out root.
     #[must_use]
+    #[cfg_attr(not(loom), allow(dead_code))] // the loom models' install
     pub fn swap_version(
         &self,
         locks: &LockStats,
         version: V,
+        remove: Option<u64>,
+        uninstalled: usize,
+    ) -> crate::sync::Arc<Sources<M, F, V>> {
+        self.swap_version_with(locks, |_| version, remove, uninstalled)
+    }
+
+    /// [`Publisher::swap_version`] of `version(current)`, finished under `install` from the
+    /// current version (Phase 23: the caller's version gains the index trees added since it
+    /// was built; O(trees)).
+    #[must_use]
+    pub fn swap_version_with(
+        &self,
+        locks: &LockStats,
+        version: impl FnOnce(&V) -> V,
         remove: Option<u64>,
         uninstalled: usize,
     ) -> crate::sync::Arc<Sources<M, F, V>> {
@@ -116,7 +155,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         let next = Sources {
             mem: cur.mem.clone(),
             frozen,
-            version: std::sync::Arc::new(version),
+            version: std::sync::Arc::new(version(&cur.version)),
             uninstalled,
         };
         let old = self.root.swap(locks, crate::sync::Arc::new(next));

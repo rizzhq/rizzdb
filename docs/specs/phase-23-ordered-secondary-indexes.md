@@ -746,7 +746,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | `7cdae20` |
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6; review fixes note 7) | `83b08c8`; review fixes `phase-23/review-1-5` |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Implemented (note 8) | `phase-23/6a` |
-| 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
+| 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Implemented (note 9) | `phase-23/6b` |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Pending | |
@@ -941,6 +941,55 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
      0.67–1.15 ×, the run-to-run spread on this VM. The read counters (blocks, Bloom probes,
      shapes) are identical. A first build without `#[inline]` on the `Version` accessors
      measured 1.2–1.4 × on point by key and key range, hence the attribute.
+9. **Item 6b.** Index trees of LSM (row- and column-primary) tables:
+   - `nexdb-lsm`: `Tree::Index(IndexId)` (tag 3, `index_id()`, `from_tag(tag, index)`,
+     `filter_key`). The run header is 32 bytes for every tree (`index: u32` at 24, 4 bytes
+     0); a run opened for another `(tree, table, index)` is `StorageCorrupted`. Index trees
+     are entries-format like the key tree; an entry's owner value must equal its key's last 8
+     bytes (checked at decode). The filter holds `key_hash` of each distinct key's tuple
+     prefix (one hash per distinct key, so the open check "a bit per distinct key" stands).
+     `RunHandle::may_contain_prefix` (key range, then the filter, counted as a filter probe)
+     and `MergeCursor::with_prefix` (only runs that pass) serve the probe.
+     `Version::with_trees_of(current)` adds the trees an install's version lacks.
+   - `nexdb-log`: `LsmEntry::indexes: Vec<IndexTreeEntry { index, state, tree }>` (ascending
+     ids; `IndexTreeState::{Building = 1, Backfilled = 2}`), encoded after the key tree as the
+     spec's "Data formats" says; `trees()` / `tree` / `tree_mut` include them.
+     **`ComponentEdit::AddL0Runs` gains `indexes`**, the table's index trees and states when
+     the edit was made, **merged** into the entry (`merge_indexes`: added if missing, state
+     set, never removed: removal is item 8's). A checkpoint of a table whose entry lacks an
+     attached index is dirty and writes `AddL0Runs` (possibly without runs) instead of
+     `RaiseReplayFrom`, so every entry with `replay_from ≥ T0` lists the index.
+   - Engine: `LsmAuthority::index_added` registers the index (`Backfilled`; every LSM index
+     is created complete until item 7a) and, if the version lacks the tree, adds an empty
+     tree and a key log to the active memtable in one root
+     (`Publisher::publish_mem_and_version`). `apply` appends each delta (tombstone of `old`,
+     put of `new`, value the owner) to the index's key log; frozen memtables without the log
+     are skipped by `log_mems`. Every version swap is finished under `install` with the trees
+     added meanwhile (`Publisher::swap_version_with`), and `installed_locked` builds the
+     entry's trees plus the attached ones. `index_probe` is a `with_prefix` merge; it walks
+     the prefix's keys to the first visible one (no chunking: a probe returns one owner).
+     `index_entries` walks at most `max` keys from `after` or the range's start, like the
+     key range. `LsmStatus` gains `index_trees`, `index_runs` and `corrupt_index_trees`.
+     `index_dropped` stays the default no-op until item 8.
+   - Recovery: an LSM entry that lacks an index created at or below its `replay_from` is
+     `StorageCorrupted` at open.
+   - Loom: model 7 in `lsm/publish/loom.rs` (an index tree added during an install survives
+     it; must-fail twin with a prebuilt version swapped as it is). It stands for the spec's
+     "DDL atomicity with `index_added`" model: the catalog's DDL publication is unchanged, and
+     the new race is the tree list against installs.
+   - Tests: `tests/ordered_indexes.rs` runs every test on reference, LSM and column-primary
+     storage (`on_storages!`), so the randomized read comparison, uniqueness, first touch,
+     the index-version rule and the reopens are the LSM-vs-reference harness; under
+     `NEXDB_LSM_TINY` they flush and compact as they go. On LSM the review-6a M1 test takes
+     the pending-attach path (the kept WAL leaves `replay_from` below `T0`; the end-of-replay
+     attach is not reachable with the empty create, whose table has no record below `T0`).
+     `lsm_index_trees_flush_compact_and_reopen` (several level-0 runs per tree, a compaction,
+     a filter negative of a uniqueness probe, a reopen from the manifest),
+     `run_format::index_tree_runs` (header, wrong tree/table/index, prefix filter, owner
+     check), and the manifest round-trip proptests with index trees. The unit-level
+     `lsm/tests.rs` harness is unchanged. The 32-byte header moved the crash loop's halts:
+     `SEED_LSM` is now 584 and `PIN_LSM` 72 (`release-checked` searches, recorded at the
+     constants); tests that located data blocks from byte 24 read `RUN_HEADER_LEN`.
 
 ## Review log
 

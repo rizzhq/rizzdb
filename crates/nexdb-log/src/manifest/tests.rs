@@ -118,9 +118,23 @@ fn component(large: bool, max_runs: usize) -> impl Strategy<Value = TableCompone
             any::<u64>(),
             tree(replay_from, large, max_runs),
             tree(replay_from, large, max_runs),
+            // Phase 23: up to one index tree, in either state.
+            proptest::option::of((tree(replay_from, large, max_runs), any::<bool>())),
         )
-            .prop_map(move |(next_sequence, live_bytes, rows, keys)| {
+            .prop_map(move |(next_sequence, live_bytes, rows, keys, index)| {
                 TableComponent::Lsm(LsmEntry {
+                    indexes: index
+                        .into_iter()
+                        .map(|(tree, built)| IndexTreeEntry {
+                            index: IndexId::new(2),
+                            state: if built {
+                                IndexTreeState::Backfilled
+                            } else {
+                                IndexTreeState::Building
+                            },
+                            tree,
+                        })
+                        .collect(),
                     table: TableId::ZERO,
                     replay_from: Timestamp::new(replay_from),
                     next_sequence,
@@ -143,6 +157,7 @@ fn file_refs_mut(m: &mut ManifestV2) -> Vec<&mut FileRef> {
                     .levels
                     .iter_mut()
                     .chain(e.keys.levels.iter_mut())
+                    .chain(e.indexes.iter_mut().flat_map(|i| i.tree.levels.iter_mut()))
                     .flatten()
                     .map(|r| &mut r.file),
             ),
@@ -349,6 +364,7 @@ fn base() -> ManifestV2 {
         max_key: max_key.into(),
     };
     let lsm = LsmEntry {
+        indexes: Vec::new(),
         table: TableId::new(4),
         replay_from: Timestamp::new(20),
         next_sequence: 9,
@@ -1121,6 +1137,7 @@ fn edits_apply_to_the_current_entry() {
     assert!(edit.apply(TableId::new(5), None).is_err());
     // 13b: an LSM entry is created only by a `Replace(Lsm)` on a missing entry.
     let lsm = TableComponent::Lsm(LsmEntry {
+        indexes: Vec::new(),
         table: t,
         replay_from: Timestamp::ZERO,
         next_sequence: 0,
@@ -1147,6 +1164,7 @@ fn edits_apply_to_the_current_entry() {
     );
     assert!(
         ComponentEdit::AddL0Runs {
+            indexes: Vec::new(),
             runs: vec![],
             ts: Timestamp::new(3),
             next_sequence: 1,
@@ -1179,6 +1197,7 @@ fn edits_apply_to_the_current_entry() {
     // AddL0Runs on the created entry: runs listed oldest first end up newest first; a later
     // edit goes in front of the earlier one.
     let add = |rows: Vec<RunRef>, keys: Vec<RunRef>, ts| ComponentEdit::AddL0Runs {
+        indexes: Vec::new(),
         runs: (rows.into_iter().map(|r| (LsmTreeKind::Rows, r)))
             .chain(keys.into_iter().map(|r| (LsmTreeKind::Keys, r)))
             .collect(),

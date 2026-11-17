@@ -217,24 +217,101 @@ pub struct LsmEntry {
     pub rows: LsmTree,
     /// The key tree.
     pub keys: LsmTree,
+    /// Phase 23 (ADR 0029 decision 1): the trees of the table's ordered indexes, by id. The
+    /// entry lists exactly the ordered indexes of the table that are not dropped; one created
+    /// above `replay_from` may be missing (replay adds it).
+    pub indexes: Vec<IndexTreeEntry>,
+}
+
+/// Phase 23: the tree of one ordered index in an LSM entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexTreeEntry {
+    /// The index.
+    pub index: IndexId,
+    /// Its build state (ADR 0030).
+    pub state: IndexTreeState,
+    /// Its levels.
+    pub tree: LsmTree,
+}
+
+/// Phase 23 (ADR 0030): the build state of an index tree in the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexTreeState {
+    /// The backfill is not installed (tag 1).
+    Building,
+    /// The backfill is installed as the tree's last level (tag 2).
+    Backfilled,
+}
+
+impl IndexTreeState {
+    /// The persisted tag.
+    pub const fn tag(self) -> u8 {
+        match self {
+            IndexTreeState::Building => 1,
+            IndexTreeState::Backfilled => 2,
+        }
+    }
+
+    /// The state of a persisted tag.
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(IndexTreeState::Building),
+            2 => Some(IndexTreeState::Backfilled),
+            _ => None,
+        }
+    }
 }
 
 impl LsmEntry {
-    /// The table's trees in list order (Phase 23 item 6a): the row tree, then the key tree.
+    /// The table's trees in list order: the row tree, the key tree, then the index trees by
+    /// id (Phase 23).
     pub fn trees(&self) -> impl Iterator<Item = (LsmTreeKind, &LsmTree)> {
         [
             (LsmTreeKind::Rows, &self.rows),
             (LsmTreeKind::Keys, &self.keys),
         ]
         .into_iter()
+        .chain(
+            self.indexes
+                .iter()
+                .map(|i| (LsmTreeKind::Index(i.index), &i.tree)),
+        )
     }
 
     /// The tree `kind`, if the entry has it.
     pub fn tree(&self, kind: LsmTreeKind) -> Option<&LsmTree> {
-        Some(match kind {
-            LsmTreeKind::Rows => &self.rows,
-            LsmTreeKind::Keys => &self.keys,
-        })
+        match kind {
+            LsmTreeKind::Rows => Some(&self.rows),
+            LsmTreeKind::Keys => Some(&self.keys),
+            LsmTreeKind::Index(id) => self.indexes.iter().find(|i| i.index == id).map(|i| &i.tree),
+        }
+    }
+
+    /// The state of index `id`'s tree, if the entry has it.
+    pub fn index_state(&self, id: IndexId) -> Option<IndexTreeState> {
+        self.indexes.iter().find(|i| i.index == id).map(|i| i.state)
+    }
+
+    /// Merges `indexes` into the entry's index trees (by id): a listed tree the entry lacks is
+    /// added empty, and each listed state is set. Trees not listed stay (an edit made before
+    /// an index was added does not list it).
+    pub fn merge_indexes(&mut self, indexes: &[(IndexId, IndexTreeState)]) {
+        for (id, state) in indexes {
+            match self.indexes.iter_mut().find(|i| i.index == *id) {
+                Some(i) => i.state = *state,
+                None => self.indexes.push(IndexTreeEntry {
+                    index: *id,
+                    state: *state,
+                    tree: LsmTree::default(),
+                }),
+            }
+        }
+        self.indexes.sort_by_key(|i| i.index);
+    }
+
+    /// The index trees and their states, by id.
+    pub fn index_states(&self) -> Vec<(IndexId, IndexTreeState)> {
+        self.indexes.iter().map(|i| (i.index, i.state)).collect()
     }
 
     /// An entry without runs: every tree empty.
@@ -254,15 +331,21 @@ impl LsmEntry {
             live_bytes,
             rows: tree(),
             keys: tree(),
+            indexes: Vec::new(),
         }
     }
 
     /// The tree `kind` for an edit, if the entry has it.
     pub fn tree_mut(&mut self, kind: LsmTreeKind) -> Option<&mut LsmTree> {
-        Some(match kind {
-            LsmTreeKind::Rows => &mut self.rows,
-            LsmTreeKind::Keys => &mut self.keys,
-        })
+        match kind {
+            LsmTreeKind::Rows => Some(&mut self.rows),
+            LsmTreeKind::Keys => Some(&mut self.keys),
+            LsmTreeKind::Index(id) => self
+                .indexes
+                .iter_mut()
+                .find(|i| i.index == id)
+                .map(|i| &mut i.tree),
+        }
     }
 
     /// Every run of every tree.
@@ -717,7 +800,7 @@ fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
         TableComponent::Lsm(e) => {
             for (kind, tree) in e.trees() {
                 check_tree(tree, e.replay_from)
-                    .map_err(|r| format!("LSM table {} {} tree: {r}", e.table, kind.name()))?;
+                    .map_err(|r| format!("LSM table {} {kind} tree: {r}", e.table))?;
             }
             Ok(())
         }
@@ -784,6 +867,13 @@ impl ManifestV2 {
                     body.u64(e.live_bytes);
                     put_tree(&mut body, &e.rows);
                     put_tree(&mut body, &e.keys);
+                    // Phase 23 (manifest v4): the index trees.
+                    body.u16(u16::try_from(e.indexes.len()).expect("index trees fit a u16"));
+                    for i in &e.indexes {
+                        body.u32(i.index.get());
+                        body.u8(i.state.tag());
+                        put_tree(&mut body, &i.tree);
+                    }
                     KIND_LSM
                 }
             };
@@ -902,6 +992,24 @@ impl ManifestV2 {
                             .map_err(|e| at(format!("LSM table {table} rows tree: {e}")))?;
                         let keys = get_tree(&mut b)
                             .map_err(|e| at(format!("LSM table {table} keys tree: {e}")))?;
+                        let count = b.u16().map_err(at)?;
+                        let mut indexes: Vec<IndexTreeEntry> = Vec::new();
+                        for _ in 0..count {
+                            let index = IndexId::new(b.u32().map_err(at)?);
+                            let tag = b.u8().map_err(at)?;
+                            let state = IndexTreeState::from_tag(tag).ok_or_else(|| {
+                                at(format!("LSM table {table} index {index}: state {tag}"))
+                            })?;
+                            let tree = get_tree(&mut b).map_err(|e| {
+                                at(format!("LSM table {table} index {index} tree: {e}"))
+                            })?;
+                            if indexes.last().is_some_and(|l| l.index >= index) {
+                                return Err(at(format!(
+                                    "LSM table {table}: index trees not ascending by id"
+                                )));
+                            }
+                            indexes.push(IndexTreeEntry { index, state, tree });
+                        }
                         TableComponent::Lsm(LsmEntry {
                             table,
                             replay_from,
@@ -909,6 +1017,7 @@ impl ManifestV2 {
                             live_bytes,
                             rows,
                             keys,
+                            indexes,
                         })
                     };
                     consumed(&b)?;
@@ -1101,6 +1210,9 @@ pub enum ComponentEdit {
         /// New runs with their trees, oldest first per tree (Phase 23 item 6a: one list over
         /// the table's trees).
         runs: Vec<(LsmTreeKind, RunRef)>,
+        /// Phase 23: the table's index trees and their states when the edit was made, merged
+        /// into the entry ([`LsmEntry::merge_indexes`]) before the runs are added.
+        indexes: Vec<(IndexId, IndexTreeState)>,
         /// The freeze point the runs cover.
         ts: Timestamp,
         /// The table's next row sequence at `ts`.
@@ -1133,14 +1245,16 @@ pub enum LsmTreeKind {
     Rows,
     /// The key tree (primary key → `RowId`).
     Keys,
+    /// Phase 23: an ordered index's tree (`tuple ‖ RowId → RowId`).
+    Index(IndexId),
 }
 
-impl LsmTreeKind {
-    /// The tree's name in messages.
-    pub const fn name(self) -> &'static str {
+impl std::fmt::Display for LsmTreeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LsmTreeKind::Rows => "rows",
-            LsmTreeKind::Keys => "keys",
+            LsmTreeKind::Rows => f.write_str("rows"),
+            LsmTreeKind::Keys => f.write_str("keys"),
+            LsmTreeKind::Index(i) => write!(f, "index {i}"),
         }
     }
 }
@@ -1239,6 +1353,7 @@ impl ComponentEdit {
             }
             ComponentEdit::AddL0Runs {
                 runs,
+                indexes,
                 ts,
                 next_sequence,
                 live_bytes,
@@ -1284,6 +1399,7 @@ impl ComponentEdit {
                         ));
                     }
                 }
+                e.merge_indexes(indexes);
                 // Oldest first: each run goes in front of the newer ones before it.
                 for (kind, run) in &runs {
                     let tree = e
@@ -1338,7 +1454,7 @@ impl ComponentEdit {
 fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for (kind, tree) in e.trees() {
-        let name = kind.name();
+        let name = kind.to_string();
         if let Some(l0) = tree.levels.first() {
             for pair in l0.windows(2) {
                 if pair[0].min_ts <= pair[1].max_ts {

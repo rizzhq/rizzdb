@@ -260,7 +260,7 @@ proptest! {
         if i < data_end {
             // Recompute the CRC of the block holding byte `i`.
             let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
-            let mut off = 24;
+            let mut off = 32;
             for b in 0..h.block_count() {
                 let blen = block_len(&h, b);
                 if (off..off + blen).contains(&i) {
@@ -396,14 +396,14 @@ fn every_bit_flip_is_rejected() {
             let e = match RunHandle::open(&vfs, &run, Tree::Keys, TABLE) {
                 Err(e) => {
                     assert!(
-                        i < 24 || i >= data_end,
+                        i < 32 || i >= data_end,
                         "byte {i}: a block flip caught at open"
                     );
                     e
                 }
                 Ok(h) => {
                     assert!(
-                        (24..data_end).contains(&i),
+                        (32..data_end).contains(&i),
                         "byte {i} bit {bit} not caught at open"
                     );
                     let e = scan(&Arc::new(h)).unwrap_err();
@@ -562,7 +562,7 @@ fn properties_are_tied_to_the_data() {
     }
 }
 
-/// The header carries the 13a envelope, the tree and the table; the footer the id and magic;
+/// The header carries the 13a envelope, the tree, the table and (Phase 23) the index id; the footer the id and magic;
 /// a handle calls its retire hook once, with its id, when it drops.
 #[test]
 fn layout_and_retire_hook() {
@@ -570,6 +570,7 @@ fn layout_and_retire_hook() {
     assert_eq!(&data[..8], b"NXRUN\0\0\x01");
     assert_eq!(u64_at(&data, 8), 5);
     assert_eq!(&data[16..24], &[2, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(&data[24..32], &[0; 8], "index id 0 and padding");
     let n = data.len();
     assert_eq!(&data[n - 8..n - 4], b"NXRF");
     assert_eq!(u64_at(&data, n - 16), 5);
@@ -657,4 +658,62 @@ fn reads_use_the_block_cache_and_drops_evict() {
         0,
         "evicted when the last reference dropped"
     );
+}
+
+/// Phase 23 (ADR 0029): an index tree's run. The header names the index (bytes 24–28), a run
+/// opened for another tree, table or index is `StorageCorrupted`, the filter holds the tuple
+/// prefixes (a prefix passes `may_contain_prefix`, a run's keys outside the prefix do not),
+/// and an entry whose owner differs from its key's `RowId` suffix is corrupt at decode.
+#[test]
+fn index_tree_runs() {
+    let index = nexdb_core::IndexId::new(3);
+    let tree = Tree::Index(index);
+    let entry = |prefix: &[u8], seq: u64| {
+        let mut k = prefix.to_vec();
+        k.extend_from_slice(&seq.to_be_bytes());
+        k
+    };
+    let write = |owner_of: &dyn Fn(u64) -> u64| {
+        let vfs = SimVfs::new(3);
+        let mut w = RunWriter::new(&vfs, FileId(5), tree, TABLE, 1, RunOptions::default()).unwrap();
+        for (p, seq) in [(&b"aa"[..], 1u64), (b"aa", 2), (b"ab", 3), (b"b", 4)] {
+            w.push(
+                &entry(p, seq),
+                Timestamp::new(2),
+                Some(&encode_owner_value(owner_of(seq))),
+            )
+            .unwrap();
+        }
+        (vfs, w.finish().unwrap())
+    };
+    let (vfs, run) = write(&|seq| seq);
+    let data = vfs
+        .open(&file_name(FileId(5), FileKind::Run))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert_eq!(data[16], 3, "tree tag 3");
+    assert_eq!(&data[24..32], &[3, 0, 0, 0, 0, 0, 0, 0]);
+    let h = RunHandle::open(&vfs, &run, tree, TABLE).unwrap();
+    for prefix in [&b"aa"[..], b"ab", b"b"] {
+        assert!(h.may_contain_prefix(prefix, key_hash(prefix)));
+    }
+    assert!(
+        !h.may_contain_prefix(b"c", key_hash(b"c")),
+        "beyond max_key"
+    );
+    assert!(!h.may_contain_prefix(b"0", key_hash(b"0")), "below min_key");
+    assert_eq!(scan(&Arc::new(h)).unwrap(), 4);
+    for (other, table) in [
+        (Tree::Index(nexdb_core::IndexId::new(4)), TABLE),
+        (Tree::Keys, TABLE),
+        (tree, TableId::new(8)),
+    ] {
+        let e = RunHandle::open(&vfs, &run, other, table).unwrap_err();
+        assert!(!reason(&e).is_empty(), "{other:?} {table:?}");
+    }
+    let (vfs, run) = write(&|seq| seq + 100);
+    let h = Arc::new(RunHandle::open(&vfs, &run, tree, TABLE).unwrap());
+    let e = scan(&h).unwrap_err();
+    assert!(reason(&e).contains("owner"), "{e:?}");
 }

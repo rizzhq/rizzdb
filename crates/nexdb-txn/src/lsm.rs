@@ -42,7 +42,7 @@ use nexdb_core::{
 use nexdb_log::MutationOp;
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
-use nexdb_log::manifest::{LsmEntry, LsmTree, RunRef};
+use nexdb_log::manifest::{IndexTreeState, LsmEntry, LsmTree, RunRef};
 use nexdb_log::{Checkpointer, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::key::row_key;
@@ -940,8 +940,14 @@ pub struct LsmStatus {
     /// Run metadata pinned by the published `Version` (index, filter and properties of every
     /// run; the memory budget's quarter, Phase 13b "Memory budget").
     pub metadata_bytes: usize,
-    /// Bytes of the run files the published `Version` names (both trees).
+    /// Bytes of the run files the published `Version` names (every tree).
     pub run_bytes: u64,
+    /// Phase 23: the table's ordered-index trees.
+    pub index_trees: usize,
+    /// Phase 23: runs of every ordered-index tree.
+    pub index_runs: usize,
+    /// Phase 23: ordered-index trees whose compaction met corrupt data.
+    pub corrupt_index_trees: usize,
     /// Of `run_bytes`, the row tree's (Phase 15: column against row format on disk).
     pub row_run_bytes: u64,
 }
@@ -1043,6 +1049,9 @@ pub(crate) struct LsmAuthority {
     /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
     /// compaction stops and commits to the table fail fast in `admit_write`.
     corrupt: std::sync::Mutex<std::collections::BTreeMap<Tree, Error>>,
+    /// Phase 23 (ADR 0029 decision 1): the table's ordered indexes attached to its storage,
+    /// with their build state (every install lists them; a leaf mutex held O(indexes)).
+    index_states: std::sync::Mutex<std::collections::BTreeMap<nexdb_core::IndexId, IndexTreeState>>,
     any_corrupt: AtomicBool,
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
@@ -1110,6 +1119,10 @@ impl LsmAuthority {
             component.as_ref().map_or((0, created_at, 0), |e| {
                 (e.next_sequence, e.replay_from, e.live_bytes)
             });
+        let index_states = component
+            .as_ref()
+            .map(|e| e.index_states().into_iter().collect())
+            .unwrap_or_default();
         let writer = MemWriter {
             rows: DeltaWriter::new(segment.clone(), 0, chunk_entries, chunk_entries),
             logs: version
@@ -1167,6 +1180,7 @@ impl LsmAuthority {
             install_hook: std::sync::Mutex::new(None),
             flush_hook: std::sync::Mutex::new(None),
             corrupt: std::sync::Mutex::default(),
+            index_states: std::sync::Mutex::new(index_states),
             any_corrupt: AtomicBool::new(false),
             task_dead: AtomicBool::new(false),
         }
@@ -1371,6 +1385,22 @@ impl LsmAuthority {
             .collect()
     }
 
+    /// Phase 23: the attached ordered indexes and their tree states, by id.
+    fn index_list(&self) -> Vec<(nexdb_core::IndexId, IndexTreeState)> {
+        std_lock(&self.index_states)
+            .iter()
+            .map(|(i, s)| (*i, *s))
+            .collect()
+    }
+
+    /// Phase 23: the attached ordered indexes' trees, by id.
+    fn index_trees(&self) -> Vec<Tree> {
+        std_lock(&self.index_states)
+            .keys()
+            .map(|i| Tree::Index(*i))
+            .collect()
+    }
+
     /// Level-0 runs of `tree` in the published root (0 for a tree the table lacks).
     pub(crate) fn level0_runs(&self, tree: Tree) -> usize {
         self.load()
@@ -1442,10 +1472,14 @@ impl LsmAuthority {
         for (l, n) in key_runs.iter_mut().enumerate() {
             *n = root.version.keys().level(l).len();
         }
-        let corrupt = {
+        let (corrupt, corrupt_index_trees) = {
             let c = std_lock(&self.corrupt);
-            Tree::PRIMARY.map(|t| c.contains_key(&t))
+            (
+                Tree::PRIMARY.map(|t| c.contains_key(&t)),
+                c.keys().filter(|t| matches!(t, Tree::Index(_))).count(),
+            )
         };
+        let index_levels = root.version.trees().get(2..).unwrap_or(&[]);
         LsmStatus {
             frozen: root.frozen.len(),
             uninstalled: root.uninstalled,
@@ -1469,6 +1503,9 @@ impl LsmAuthority {
             row_run_bytes: (0..LEVELS)
                 .map(|l| root.version.rows().level_bytes(l))
                 .sum(),
+            index_trees: index_levels.len(),
+            index_runs: index_levels.iter().map(Levels::run_count).sum(),
+            corrupt_index_trees,
         }
     }
 
@@ -1833,6 +1870,7 @@ impl LsmAuthority {
                 .collect();
             drop(d);
             let edit = ComponentEdit::AddL0Runs {
+                indexes: self.index_list(),
                 runs,
                 ts: f.freeze_ts,
                 next_sequence: f.next_sequence,
@@ -1887,9 +1925,13 @@ impl LsmAuthority {
     /// removed: O(frozen) under `install`, the old root dropped after it; then bumps the
     /// storage progress generation (stalled committers re-check).
     fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
-        let old = self
-            .publisher
-            .swap_version(&self.locks, version, remove, uninstalled);
+        // Phase 23: an index tree added (`index_added`) after `version` was built is kept.
+        let old = self.publisher.swap_version_with(
+            &self.locks,
+            |cur| version.with_trees_of(cur),
+            remove,
+            uninstalled,
+        );
         let removed = remove.map_or(0, |t| {
             old.frozen
                 .iter()
@@ -1947,12 +1989,16 @@ impl LsmAuthority {
             })
             .expect("engine bug: an installed LSM entry does not open")
         };
-        let version = Version::from_trees(
-            entry
-                .trees()
-                .map(|(kind, _)| build(Tree::of_kind(kind)))
-                .collect(),
-        );
+        // Phase 23: the entry's trees and the attached index trees it does not list yet (an
+        // index added after the edit was made; its runs, if any, are uninstalled).
+        let mut kinds: Vec<Tree> = entry.trees().map(|(kind, _)| Tree::of_kind(kind)).collect();
+        for tree in self.index_trees() {
+            if !kinds.contains(&tree) {
+                kinds.push(tree);
+            }
+        }
+        kinds[2..].sort();
+        let version = Version::from_trees(kinds.into_iter().map(build).collect());
         drop(cur);
         let hook = std_lock(&self.install_hook).clone();
         if let Some(hook) = hook {
@@ -2387,6 +2433,79 @@ impl TableReader for LsmAuthority {
         Ok(Self::owner_in(&root, key.as_bytes(), ts)?.map(row_id))
     }
 
+    /// Phase 23 (ADR 0029 decision 3): one root; the merged index tree from `prefix`, runs
+    /// skipped by their prefix filters; the first entry with the prefix visible at `ts`.
+    fn index_probe(
+        &self,
+        ts: Timestamp,
+        index: nexdb_core::IndexId,
+        prefix: &Key,
+    ) -> Result<Option<RowId>> {
+        assert_outside_commit_section();
+        let root = self.load();
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        let p = prefix.as_bytes();
+        let mut cursor = MergeCursor::with_prefix(&root.log_mems(tree), levels, p)?;
+        while let Some(kv) = cursor.next_key(ts)? {
+            if !kv.key.starts_with(p) {
+                break;
+            }
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                return Ok(Some(row_id(*seq)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Phase 23: one root; at most `max` keys of the merged index tree walked from `after`
+    /// (or the range's start), the visible ones kept.
+    fn index_entries(
+        &self,
+        ts: Timestamp,
+        index: nexdb_core::IndexId,
+        range: &nexdb_core::KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let root = self.load();
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let from = match after {
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.lower.as_ref()),
+        };
+        let mut cursor = MergeCursor::new(&root.log_mems(tree), levels, from)?;
+        let mut walked = 0;
+        while let Some(kv) = cursor.next_key(ts)? {
+            let key = Key::from_bytes(&kv.key);
+            if !range.contains(&key) {
+                break; // past the upper bound (the walk starts inside the range)
+            }
+            walked += 1;
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                chunk.entries.push((key.clone(), row_id(*seq)));
+            }
+            chunk.last = Some(key);
+            if walked == max.max(1) {
+                chunk.more = true;
+                break;
+            }
+        }
+        Ok(chunk)
+    }
+
     /// Phase 21 item 7: one root for the call and one batched point read of the row tree
     /// (`multi_point_read`; the table holds no lock, so no work bound splits it), projected
     /// for `Projection::Columns`.
@@ -2680,6 +2799,53 @@ impl ApplySink for LsmAuthority {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }
 
+    /// Phase 23 (ADR 0029 decision 1): the index's tree joins the table. A tree the version
+    /// has already (opened from the manifest entry) is kept; else an empty one is added with
+    /// a key log in the active memtable, published in one root. Later commits write its
+    /// entries (`apply`); the next install or checkpoint lists it in the entry. In item 6b
+    /// every index is created complete (`Backfilled`, the test-only empty create).
+    fn index_added(
+        &self,
+        def: &nexdb_core::IndexDef,
+        table: &TableDef,
+        ts: Timestamp,
+    ) -> Result<()> {
+        let _ = (table, ts);
+        if !def.is_ordered() {
+            return Err(Error::Unsupported {
+                message: format!("index {:?} is not an ordered index", def.name),
+            });
+        }
+        let tree = Tree::Index(def.id);
+        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        std_lock(&self.index_states)
+            .entry(def.id)
+            .or_insert(IndexTreeState::Backfilled);
+        if w.logs.iter().all(|(t, _)| *t != tree) {
+            w.logs.push((
+                tree,
+                KeyLogWriter::new(self.chunk_entries, self.chunk_entries),
+            ));
+            w.logs[1..].sort_by_key(|(t, _)| *t);
+        }
+        let mem = Self::mem_root(&w);
+        let added = mem.bytes;
+        let id = self.def.id;
+        let old = self
+            .publisher
+            .publish_mem_and_version(&self.locks, mem, |v| {
+                if v.get(tree).is_some() {
+                    v.clone()
+                } else {
+                    v.with_tree(Levels::empty(tree, id))
+                }
+            });
+        drop(w);
+        self.env.counters.memtable_delta(added, old.mem.bytes);
+        drop(old);
+        Ok(())
+    }
+
     fn allocate_sequence(&self) -> u64 {
         self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }
@@ -2739,6 +2905,19 @@ impl ApplySink for LsmAuthority {
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
                     if let Some(p) = a.prev {
                         w.keys().append(p.key.as_bytes().into(), commit_ts, None);
+                    }
+                }
+            }
+            // Phase 23 (ADR 0029 decision 5): the index entries, a tombstone of the old one and
+            // a put of the new; a delta of an index the table does not hold is skipped.
+            for d in a.index {
+                let tree = Tree::Index(d.index);
+                if let Some((_, log)) = w.logs.iter_mut().find(|(t, _)| *t == tree) {
+                    if let Some(old) = &d.old {
+                        log.append(old.as_bytes().into(), commit_ts, None);
+                    }
+                    if let Some(new) = &d.new {
+                        log.append(new.as_bytes().into(), commit_ts, Some(seq));
                     }
                 }
             }
@@ -2861,7 +3040,17 @@ impl DurableComponent for LsmAuthority {
         });
         // Uninstalled runs are read from the published root (review of 13b item 1, finding 1).
         let root = self.load();
-        let dirty = needs_write || !root.frozen.is_empty() || root.uninstalled > 0;
+        // Phase 23: an attached index tree the entry does not list yet must be named (an index
+        // created at or below `C` is listed by every entry with `replay_from ≥ C`).
+        let unlisted = {
+            let d = std_lock(&self.durability);
+            d.component.as_ref().is_some_and(|e| {
+                self.index_list()
+                    .iter()
+                    .any(|(i, st)| e.index_state(*i) != Some(*st))
+            })
+        };
+        let dirty = needs_write || !root.frozen.is_empty() || root.uninstalled > 0 || unlisted;
         CheckpointTicket {
             ts,
             next_sequence,
@@ -2893,8 +3082,11 @@ impl DurableComponent for LsmAuthority {
                 _ => break,
             }
         }
-        let trees = self.trees();
         let (_m, _mrank) = lock_manifest(manifest);
+        // Phase 23 (review of item 6a, L3): the attached index trees, read under the manifest
+        // mutex. An index attached at or below `C` was attached before the capture; one
+        // attached later may be listed too (its tree is empty at `C`).
+        let indexes = self.index_list();
         let d = std_lock(&self.durability);
         let live = match d.capture {
             Some(c) if c.token == ticket.token => c.live,
@@ -2924,11 +3116,17 @@ impl DurableComponent for LsmAuthority {
             named.iter().filter_map(|u| u.run(tree).cloned()).collect()
         };
         Ok(match &d.component {
-            Some(_) if named.is_empty() => ComponentEdit::RaiseReplayFrom {
-                ts: c,
-                next_sequence: ticket.next_sequence,
-            },
+            Some(e)
+                if named.is_empty()
+                    && indexes.iter().all(|(i, st)| e.index_state(*i) == Some(*st)) =>
+            {
+                ComponentEdit::RaiseReplayFrom {
+                    ts: c,
+                    next_sequence: ticket.next_sequence,
+                }
+            }
             Some(_) => ComponentEdit::AddL0Runs {
+                indexes: indexes.clone(),
                 runs: named
                     .iter()
                     .flat_map(|u| u.runs.iter())
@@ -2941,12 +3139,14 @@ impl DurableComponent for LsmAuthority {
             None => {
                 // The creating entry (13a open item's resolution): level 0 newest first.
                 let mut entry = LsmEntry::empty(self.def.id, c, ticket.next_sequence, live);
-                for tree in trees {
-                    let mut runs = oldest_first(tree);
+                entry.merge_indexes(&indexes);
+                let kinds: Vec<_> = entry.trees().map(|(kind, _)| kind).collect();
+                for kind in kinds {
+                    let mut runs = oldest_first(Tree::of_kind(kind));
                     runs.reverse();
-                    *entry
-                        .tree_mut(tree.kind())
-                        .expect("an entry has the table's trees") = LsmTree { levels: vec![runs] };
+                    if let Some(tree) = entry.tree_mut(kind) {
+                        *tree = LsmTree { levels: vec![runs] };
+                    }
                 }
                 ComponentEdit::Replace(TableComponent::Lsm(entry))
             }
