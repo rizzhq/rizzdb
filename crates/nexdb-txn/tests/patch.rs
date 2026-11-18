@@ -518,6 +518,17 @@ fn patches_skip_indexes_on_other_columns() {
             (skips0.0 + 1, skips0.1 + 1, skips0.2 + 1),
             "{storage:?}"
         );
+        // Review of items 1–2 (L3): the skipped indexes still answer for row 9.
+        let lookups = |e: &Engine| {
+            let tx = e.begin_read_only();
+            let n = |i, v| tx.index_lookup(i, &int(v)).unwrap().len();
+            [n(ia, 9), n(ia, 10), n(ib, 9), n(ic, 0), n(ic, 7)]
+        };
+        assert_eq!(
+            lookups(&e),
+            [1, 1, 1, 15, 5],
+            "{storage:?} after the kept update"
+        );
         // A full-row update that changes `a` dirties the index on `a` only.
         let mut tx = e.begin();
         tx.update(t, ids[9], row(9, 10, Some("x"), 0)).unwrap();
@@ -529,5 +540,10 @@ fn patches_skip_indexes_on_other_columns() {
         );
         assert_eq!(counters(ib), b0, "{storage:?}: k kept");
         assert_eq!(counters(ic), c1, "{storage:?}: c kept");
+        assert_eq!(
+            lookups(&e),
+            [0, 2, 1, 15, 5],
+            "{storage:?} after a = 10 (row 10 holds 10)"
+        );
     }
 }

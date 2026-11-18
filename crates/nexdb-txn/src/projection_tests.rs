@@ -568,9 +568,32 @@ fn swaps_install_under_saturation() {
         tx.insert(T, row(k, 0)).unwrap();
     }
     tx.commit().unwrap();
+    // Phase 24 (review of items 1–2, M2): a second table `u (k, g NOT NULL)` whose `g` the
+    // churn writers below keep changing on the same rows, for an index whose prune installs
+    // contend with commits of the rows they install.
+    let int = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let (u, _) = e
+        .create_table(TableDefInput {
+            name: "u".to_owned(),
+            columns: vec![int("k"), int("g")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let mut tx = e.begin();
+    let u_ids: Vec<nexdb_core::RowId> = (0..100)
+        .map(|k| {
+            tx.insert(u, Row::new(vec![Value::Int64(k), Value::Int64(0)]))
+                .unwrap()
+        })
+        .collect();
+    tx.commit().unwrap();
     attach(&e);
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writers: Vec<_> = (0..17i64)
+    let mut writers: Vec<_> = (0..17i64)
         .map(|w| {
             let (inner, done) = (e.inner.clone(), done.clone());
             std::thread::spawn(move || {
@@ -643,18 +666,43 @@ fn swaps_install_under_saturation() {
         e.maintain();
         deadline("index attach");
     }
-    // Phase 24 (ADR 0031): the writers never change `k`, so their puts leave D empty; new keys
-    // (inserts always change) give the prune rows to install while the writers run.
-    let mut tx = e.begin();
-    for k in 200_000..200_100 {
-        tx.insert(T, row(k, 0)).unwrap();
+    // Phase 24 (ADR 0031; review of items 1–2, M2): the writers above never change `k`, so
+    // with the dirty-on-change rule their puts leave this index's D empty. The index on
+    // `u.g`, attached under the same load, gets two churn writers that patch `g` of the same
+    // 100 rows to a new value on every commit, so its prune installs run against commits
+    // that change the very rows they install (`prune_rows_skipped` counts the rows changed
+    // after their keep-set).
+    let (iu, _) = e.create_index("iu", u, ColumnId::new(1)).unwrap();
+    while e.index_lifecycle(iu) != Some(RepLifecycle::Attached) {
+        e.maintain();
+        deadline("index attach");
     }
-    tx.commit().unwrap();
+    for w in 0..2_usize {
+        let (inner, done) = (e.inner.clone(), done.clone());
+        let ids = u_ids[w * 50..(w + 1) * 50].to_vec();
+        writers.push(std::thread::spawn(move || {
+            let mut g = 0;
+            while !done.load(Relaxed) {
+                g += 1;
+                let mut tx = inner.begin();
+                for id in &ids {
+                    tx.update_columns(u, *id, &[(ColumnId::new(1), Value::Int64(g % 7))])
+                        .unwrap();
+                }
+                let _ = tx.commit();
+            }
+        }));
+    }
+    let skipped = e.index_stats().prune_rows_skipped.load(Relaxed);
     while stat(&e.sync_stats().prune_installs) == 0 {
         e.gc();
         deadline("index prune");
         std::thread::yield_now();
     }
+    eprintln!(
+        "prune rows skipped (changed after their keep-set) under the churn: {}",
+        e.index_stats().prune_rows_skipped.load(Relaxed) - skipped
+    );
     done.store(true, Relaxed);
     for w in writers {
         w.join().unwrap();
