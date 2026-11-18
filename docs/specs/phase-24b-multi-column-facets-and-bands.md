@@ -782,7 +782,7 @@ acceptance test exists and fails without the change.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Bench pre shape: about 10 % of products out of stock, `stock_band`, `f_stock_band`, in-stock selection, report lines per op, `IndexStats::facet_root_captures`; `facet-sel` harness fix and `--multi` flag (refused pre); runs `p24b-pre-1..3` | Emulation-vs-oracle and hand-computed tests with the selection; `facet_sel_completes_at_small_scale`; dry run of the suite; pre runs in the bucket with kernels; `check_stock` with out-of-stock products | Phase 24 closed | Implemented (note 1; pre runs pending) | |
-| 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Pending | |
+| 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Implemented (note 2) | |
 | 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Pending | |
 | 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Pending | |
 | 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Pending | |
@@ -951,6 +951,42 @@ Clarifications made during implementation (added by implementation commits).
      2 055), stock_band 0.0070 per commit (54 of 7 687), in-stock fraction 0.9094, 2.19
      applies per commit. The cost model is for 200 000 products, where a restock rarely hits
      an out-of-stock product twice. `facet-sel --rows 100000 --iterations 2` completed.
+2. **Item 1.** Core types and the refusal; no format or behaviour change.
+   - **`nexdb_core::bands`** (new module): `Bands { bounds }` with `new(ty, bounds)`
+     (`InvalidSchema` unless `ty` is bandable, 1–255 bounds, each `ty.admits(bound)`,
+     strictly ascending), `bounds`, `len`, `is_empty`, `admits(ty)` (the same checks against
+     a column type, for the catalog's check of a decoded definition), `band_of` and
+     `band_value` (the band as the `Value::Int64` a position stores).
+     `DataType::is_bandable` (in `types.rs`, the type-dispatch point) names the four types. `MAX_BAND_BOUNDS = 255`.
+   - **`nexdb_core::schema`:** `BitmapColumn { column, bands }` with `plain(column)` and
+     `code_of(v)` (the value, or its band), `MAX_BITMAP_COLUMNS = 16`, and
+     `IndexKind::Bitmap { columns: Vec<BitmapColumn> }`. `IndexDef::bitmap` builds the
+     one-position form. **Interface changes:** `IndexDef::columns()` returns `Vec<ColumnId>`
+     instead of a slice (a bitmap index's positions are not stored as column ids; three
+     callers), and `bitmap_column()` is the first position's column. New are
+     `bitmap_positions()` and `is_plain_bitmap()` (one unbanded position).
+     `IndexDef::validate`: 1–16 positions, no repeated column, each live and `NOT NULL`, an
+     unbanded one of an index type, a banded one whose bands the column's type admits.
+   - **Codec:** payload format 4 is unchanged. `put_index_def` asserts a one-position,
+     unbanded bitmap index (an engine bug otherwise, since the engine refuses the rest before
+     the append), and `get_index_def` decodes kind 1 into the one-position form. Item 2
+     writes positions and bands.
+   - **Engine:** `Engine::create_bitmap_index(name, table, &[BitmapColumn])` checks the
+     definition, then refuses any index that is not one unbanded position with
+     `Unsupported`, before the append (carried rule M3). `create_index` calls it with one
+     plain position.
+   - **Tests:** `bands::tests` (validation with empty, 256, unordered, equal, wrong-type,
+     `Float64`, `Text`, `Bool`, Decimal wrong-scale and out-of-precision bounds; `band_of` at,
+     below and above the bounds for each type; a proptest against a linear count for each
+     type), `schema::tests::bitmap_index_rules` (0 and 17 positions, a repeated, nullable,
+     dropped or out-of-range column, `Float64` unbanded, bands of another type on `Text`
+     and `Date`, a Decimal bound of another scale), and
+     `multi_column_and_banded_bitmap_indexes_are_refused_before_the_append`
+     (`tests/index.rs`). After each refusal the WAL's appended bytes and `visible_ts` are
+     unchanged and the index is absent, also after a reopen. Invalid definitions are
+     `InvalidSchema` before the refusal.
+   - **Mechanical:** the `IndexKind::Bitmap` literals in tests and fixtures (ten files)
+     become `columns: vec![BitmapColumn::plain(..)]`.
 
 ## Review log
 

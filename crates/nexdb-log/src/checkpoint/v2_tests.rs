@@ -1126,7 +1126,7 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
                 name: "i".to_owned(),
                 table: tid(0),
                 kind: nexdb_core::IndexKind::Bitmap {
-                    column: ColumnId::ZERO,
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::ZERO)],
                 },
             },
             ts(1),

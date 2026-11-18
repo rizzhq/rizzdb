@@ -1269,7 +1269,7 @@ fn fixture_derived_files_are_real_segments() {
                 name: "i0".to_owned(),
                 table: TableId::new(0),
                 kind: nexdb_core::IndexKind::Bitmap {
-                    column: ColumnId::new(0),
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(0))],
                 },
             }),
         ),

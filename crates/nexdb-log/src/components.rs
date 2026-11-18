@@ -700,7 +700,7 @@ mod tests {
                     name: format!("i{i}"),
                     table: TableId::new(0),
                     kind: nexdb_core::IndexKind::Bitmap {
-                        column: ColumnId::new(0),
+                        columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(0))],
                     },
                 })
             } else {
