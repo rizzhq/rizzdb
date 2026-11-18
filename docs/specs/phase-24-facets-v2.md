@@ -1,6 +1,10 @@
 # Phase 24 — Facets v2: dirty on change, filtered counts, bitmap selection
 
-- **Status:** Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds):
+- **Status:** Done (2026-11-18): post runs `p24-post-1..3` at `4077092`; every gate of exits
+  1, 3, 4, 5 and 7 met except exit 1's price-band dirty inserts in the closed-loop run
+  (4.28 × pre, with 8.2 × the price changes; 0.80 × in the paced run, where both sides do the
+  same work), recorded as a miss ([results](../experiments/phase-24-results.md), note 13).
+  Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds):
   round 1 on `1067300`, 14 findings (1 high, 5 medium, 8 low), with the draft's four open
   questions decided by the coordinator (decisions 13–16) and round 1's M1 and M4 decided by the
   coordinator (M4 took decision 13's fallback: multi-column indexes and bands move to Phase 24b,
@@ -745,9 +749,9 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | `38f9caa` |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Implemented (note 9) | `448a816` |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Implemented (note 10) | `6de108d`, `9e433d0` |
-| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6`, `2c26d10` |
+| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6`, `2c26d10`, `412cd30` |
 | 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Implemented (note 12) | `56ed16e`, `2d7abd5` |
-| 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Pending | |
+| 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Implemented (note 13; one miss recorded) | `phase-24/11` (the results commit) |
 
 **Size** (review round 1, M4; restated after round 2, M4). Non-mechanical estimates: 0a about
 250; 0b about 250; 1 about 120; 2 about 150; 6a about 200; 6b about 300; 6c about 350 (with
@@ -1692,6 +1696,35 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       review of items 9–10 (L3) narrows it: orphans are accepted only when the reopen wrote
       no manifest (`!checkpointed && replayed == 0`), and must be empty otherwise.
 
+13. **Item 11, the measurement** ([results](../experiments/phase-24-results.md)). Post runs
+    `p24-post-1..3` at `4077092` (`412cd30` plus the decision-log rows), all on kernel
+    `6.1.0-56` like the pre runs, so no control run.
+    - **Met:** facet rows fetched/op 3.2 paced and 47.6 closed loop in every post run (pre
+      7 714 and 7 781; gate 0.05 ×); paced facet p50 and p99 0.19 × and 0.069 × (7 662
+      samples a run); facet_global 1.00 ×; checkout, cart, price_stock 0.96 / 0.94 / 1.02 ×;
+      history p50 0.63 ×; closed loop 8.13 × the ops/s, its facet p99 14.6–14.8 ms (≤ 338
+      ms); price-band dirty inserts 0.80 × paced and the other five facet indexes at 0 in
+      every run; `facet-sel` within 1.25 × at every point of both gated tables (≤ 1.032 ×
+      medians, ≤ 1.063 × in any run) and on the projection table (≤ 1.073 ×), with
+      `partner/other` below 1 everywhere, so the automatic choice took the faster path at
+      every point, the row table's 50 % point included; the forced crossovers as in the pre
+      runs (row tables above 50 %, column-primary between 0.1 and 1 %); the fixed-cost
+      kinds 0.97–1.01 ×; point by key cold and warm 1.00 / 1.045 ×; key range blocks 4.27;
+      the Phase 23 index kinds 0.97–1.02 ×; commit p50 0.78 ×.
+    - **Missed:** exit 1's price-band dirty inserts in the closed-loop run, 2 618 against
+      612 (4.28 ×), gate 0.85 ×. The gate compares absolute counts over 120 s, and the closed
+      loop's work grew 8.2 × (22 087 price changes against 2 707) because the facet stopped
+      bounding it; per price change the inserts are 0.52 ×. In the paced run, where both
+      sides make 1 055 price changes, they are 0.80 × (cost model 0.74 ×). Recorded, not
+      moved; for the coordinator's close row.
+    - **Measurement note:** post's `facet-sel` lookup passes time `ResultSet::to_rows` too
+      (`SelQuery::run`), which pre's did not, so the forced lookup figures carry about
+      0.1–0.3 µs a result row on every path; ratios and crossovers keep their side, absolute
+      lookup figures are not compared with pre (results, "The selectivity sweep").
+    - **Phase 23's carried miss:** paced history p50 197 µs, 1.07 × Phase 23's pre; still
+      open until Phase 25 and P3 (decision 14).
+    - Cost: six runs, 95 minutes of run time, about $1.6–1.8.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1728,4 +1761,26 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
 
 ## Retro
 
-Filled in at phase close.
+- **What worked:** the deterministic gates. Rows fetched per facet (0.0004 × pre) and the
+  dirty set's arithmetic were fixed before any code, and the post runs met them by margins
+  no run-to-run spread could produce. The one-call facet moved the e-shop's bottleneck: the
+  closed loop runs 8 × the operations, and the paced history p50 fell back near Phase 23's
+  pre without touching the planner.
+- **A gate should name its normalization.** Exit 1's dirty-insert gate counted absolute
+  inserts over a fixed window, which assumed the work stays equal. The same phase made the
+  closed loop 8 × faster, so the gate missed while the rule did exactly what its cost model
+  said per price change. The paced run showed the intended comparison. Count gates should
+  say "per operation" or name the paced run.
+- **Measure the cliff, not the model.** The column-primary crossover sat at the block cache's
+  capacity (0.1–1 %), not at the cached cost model's 8–15 %, and the pre sweep showed it
+  before item 9 set the fraction. Keying the fraction on where the bitmap scan reads its rows
+  (row store, covering projection, column store), at run-time coverage, was what made one
+  rule right on all three tables; a fraction per table storage was not.
+- **Reviews found plan/run disagreements.** The rounds after items 7–8b and 9–10 found the
+  same kind of bug twice: the plan deciding on one fact (catalog projection, estimate-time
+  coverage) and the run on another. Asking the run's own no-wait question at plan time
+  fixed both. A benchmark harness also changed under a gate (the timing order and
+  `to_rows` in the timed pass); harness changes need the same review as engine changes.
+- **For next phases:** time only the operation in `facet-sel`; Phase 24b's multi-column
+  indexes and bands should state their count gates per operation; the query layer's fixed
+  cost (1.67 × a point read, 1.86 × a direct ordered read) remains P3 input.
