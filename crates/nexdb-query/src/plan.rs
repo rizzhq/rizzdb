@@ -320,33 +320,46 @@ pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
 pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.002;
 
 /// Phase 24 (item 8b; item 9's refinement of decision 15, spec note 11): the fraction by where
-/// the bitmap scan fetches its rows. Against a covering projection (`Scan::Column`) the bitmap
-/// scan fetches from that projection too (`Txn::bitmap_scan` takes a covering projection
-/// first), whose fetches the `p24-pre` sweep measured faster than the projection scan at every
-/// point through 50 %: the row fraction. Against the table-columns scan it fetches from the
-/// column-primary table's store, whose fetches miss the block cache from 1 %: the column
-/// fraction. Against the row path it fetches from the row store: the row fraction.
-fn bitmap_fraction(alternative: &Scan) -> f64 {
+/// the bitmap scan fetches its rows. `Txn::bitmap_scan` fetches from a projection holding the
+/// needed columns that covers the snapshot at run time (`Txn::projection_covers`, no wait),
+/// else from the table's store. The `p24-pre` sweep measured fetches from a projection and
+/// from the row store faster than the alternative's scan through 50 %: the row fraction. A
+/// column-primary table's store misses the block cache from 1 %: the column fraction, against
+/// the table-columns scan and against a projection that does not cover the snapshot now
+/// (review of items 9–10, M1: the plan's projection comes from the catalog, while the bitmap
+/// scan's fetch source is decided by coverage, so the rule asks the same no-wait question).
+fn bitmap_fraction(
+    reader: &impl Reader,
+    def: &TableDef,
+    projections: &[ProjectionDef],
+    needed: &[ColumnId],
+    alternative: &Scan,
+) -> f64 {
+    let column_store = def.storage == TableStorage::Column
+        && !projections.iter().any(|p| {
+            needed.iter().all(|c| p.columns.contains(c)) && reader.projection_covers(p.id)
+        });
     match alternative {
         Scan::TableColumns { .. } => BITMAP_MAX_FRACTION_COLUMN,
+        Scan::Column { .. } if column_store => BITMAP_MAX_FRACTION_COLUMN,
         _ => BITMAP_MAX_FRACTION_ROW,
     }
 }
 
-/// Phase 24 (item 8b, spec "The selectivity rule"): the automatic bitmap scan, if it beats
-/// `alternative` (what the rules choose without the bitmap index). Each condition is estimated
+/// Phase 24 (item 8b, spec "The selectivity rule"): the automatic bitmap scan, if it beats the
+/// alternative (what the rules choose without the bitmap index), whose `fraction` is asked only
+/// when a condition was estimated ([`bitmap_fraction`]). Each condition is estimated
 /// on its own (`Reader::bitmap_estimate`, no wait); a condition whose index does not cover the
 /// snapshot now is left out of the scan, so its conjunct stays in the residual (known limit).
 /// The scan is chosen if the smallest condition's cardinality (plus own writes) is at most
-/// the fraction of `alternative` times the table's rows (the smallest bitmap total of the
-/// captured roots).
+/// `fraction` times the table's rows (the smallest bitmap total of the captured roots).
 fn select_bitmap(
     reader: &impl Reader,
     table: TableId,
     def: &TableDef,
     indexes: &[IndexDef],
     filter: Option<&BoundExpr>,
-    alternative: &Scan,
+    fraction: impl FnOnce() -> f64,
 ) -> Option<Scan> {
     let mut covered = Vec::new();
     let mut best: Option<nexdb_txn::Estimate> = None;
@@ -371,7 +384,7 @@ fn select_bitmap(
     }
     let estimate = best?;
     #[allow(clippy::cast_precision_loss)]
-    let within = estimate.candidates as f64 <= bitmap_fraction(alternative) * estimate.rows as f64;
+    let within = estimate.candidates as f64 <= fraction() * estimate.rows as f64;
     within.then_some(Scan::Bitmap {
         conds: covered,
         estimate: Some(estimate.candidates),
@@ -634,14 +647,9 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
                     let alternative = column_scan(&def, &projections, &needed, &conjuncts)
                         .or_else(|| full_scan(&def, &conjuncts))
                         .unwrap_or(row);
-                    select_bitmap(
-                        reader,
-                        table,
-                        &def,
-                        &indexes,
-                        bound.filter.as_ref(),
-                        &alternative,
-                    )
+                    select_bitmap(reader, table, &def, &indexes, bound.filter.as_ref(), || {
+                        bitmap_fraction(reader, &def, &projections, &needed, &alternative)
+                    })
                     .unwrap_or(alternative)
                 }
             },

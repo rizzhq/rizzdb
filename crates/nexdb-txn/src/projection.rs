@@ -1203,8 +1203,10 @@ impl Txn<'_> {
         None
     }
 
-    /// Whether projection `p` covers the snapshot now.
-    pub(crate) fn projection_covers(&self, p: ProjectionId) -> bool {
+    /// Whether projection `p` covers the snapshot now, without waiting (the test a bitmap
+    /// scan makes before fetching from a projection; Phase 24 review of items 9–10, M1: the
+    /// planner keys its fraction on it).
+    pub fn projection_covers(&self, p: ProjectionId) -> bool {
         self.engine.projection_state(p).is_some_and(|shared| {
             shared
                 .rep

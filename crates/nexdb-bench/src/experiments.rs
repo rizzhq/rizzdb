@@ -3589,14 +3589,22 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                         / b.unwrap_or_default().as_secs_f64().max(1e-12)
                 };
                 let auto_ratio = point.auto_ratio();
+                // Review of items 9–10 (M3): the forced path the automatic choice took (its
+                // timing partner) against the other forced path.
+                let (partner, other) = if took_scan {
+                    ("scan", index_path)
+                } else {
+                    (index_path, "scan")
+                };
                 println!(
-                    "facet-sel table={kind} sweep={sweep} point={target}% selected={selected} ({share:.3}%): {}; {index_path}/scan {:.3}x; auto path {} estimate {}; auto/fastest {auto_ratio:.3}x{}",
+                    "facet-sel table={kind} sweep={sweep} point={target}% selected={selected} ({share:.3}%): {}; {index_path}/scan {:.3}x; auto path {} estimate {}; partner/other {partner}/{other} {:.3}x; auto/fastest {auto_ratio:.3}x{}",
                     line.join(", "),
                     ratio(point.p50(index_path), point.p50("scan")),
                     point.auto_path,
                     point
                         .estimate
                         .map_or("none".to_owned(), |d| format!("{d:?}")),
+                    ratio(point.p50(partner), point.p50(other)),
                     if auto_ratio <= 1.25 {
                         ""
                     } else {
