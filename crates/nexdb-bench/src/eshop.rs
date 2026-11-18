@@ -60,6 +60,9 @@ mod p {
 const OUT_OF_STOCK: f64 = 0.1;
 /// Salt of the out-of-stock draws' generator (`seed ^ OUT_OF_STOCK_SALT`).
 const OUT_OF_STOCK_SALT: u64 = 0x0057_0c4b;
+/// Salt of each client's in-stock selection generator (`(seed ^ IN_STOCK_SALT) + client`),
+/// so the clients' main generators keep Phase 24's operation sequence (review of item 0).
+const IN_STOCK_SALT: u64 = 0x0001_5700_c4b5;
 
 /// Distinct colors, sizes, materials and price bands of the catalog (`0..n` each).
 const COLORS: i64 = 20;
@@ -808,8 +811,8 @@ pub struct FacetDraw {
     pub price_bands: Vec<i64>,
     /// One size in 15 %.
     pub sizes: Vec<i64>,
-    /// Phase 24b item 0 (exit 5): the in-stock selection `stock_band = 1` in 50 %, drawn after
-    /// the Phase 24 draws (so their shape is kept).
+    /// Phase 24b item 0 (exit 5): the in-stock selection `stock_band = 1` in 50 %, drawn from
+    /// a generator of its own (so the Phase 24 draws and operation sequence are kept).
     pub in_stock: bool,
 }
 
@@ -828,8 +831,10 @@ pub struct FacetResult {
 }
 
 /// Draws one facet query (the order of the draws is fixed: pre and post run the same shape).
+/// Phase 24b item 0: the in-stock selection comes from `in_stock`, a generator of its own,
+/// so `rng` makes Phase 24's draws.
 #[allow(clippy::cast_possible_wrap)]
-pub fn draw_facet(s: &Eshop, rng: &mut impl Rng) -> FacetDraw {
+pub fn draw_facet(s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> FacetDraw {
     let category = s.category_zipf.sample(rng) as i64;
     let brand = rng
         .random_bool(0.5)
@@ -858,7 +863,7 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng) -> FacetDraw {
     } else {
         Vec::new()
     };
-    let in_stock = rng.random_bool(0.5);
+    let in_stock = in_stock.random_bool(0.5);
     FacetDraw {
         category,
         brand,
@@ -1011,13 +1016,18 @@ pub fn facet_emulated(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult 
     }
 }
 
-/// The facet operation: one drawn query. Returns the rows its read fetched.
-fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
-    let q = draw_facet(s, rng);
+/// The facet operation: one drawn query. Returns the rows its read fetched and the indexes
+/// its request names (Phase 24b item 0, the pre shape: category, color, size, material and
+/// price band, plus brand and stock band when filtered or selected), the roots it captures.
+fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> (usize, u64) {
+    let q = draw_facet(s, rng, in_stock);
     let result = facet_of(engine, s, &q);
     let fetched = result.rows_fetched;
     std::hint::black_box(result);
-    fetched
+    (
+        fetched,
+        5 + u64::from(q.brand.is_some()) + u64::from(q.in_stock),
+    )
 }
 
 /// Unfiltered counts of the color facet: item 10, one `facet_counts_filtered` with no filter
@@ -1169,9 +1179,27 @@ pub struct EshopReport {
     /// Phase 24b item 0: `facet_root_captures` per facet operation, after taking one capture
     /// per `facet_global` operation (which counts one index).
     pub facet_roots_per_op: f64,
+    /// Review of item 0: the roots the recorded facet and `facet_global` operations' requests
+    /// name (one per named index; `facet_global` names one). Equal to `facet_root_captures`
+    /// in `--ops` mode, where the window is the whole run.
+    pub facet_roots_expected: u64,
     /// Phase 24b item 0 (exit 5): products in stock (`stock_band = 1`, counted through the
     /// stock-band index) over all products, after the run.
     pub in_stock_fraction: f64,
+}
+
+/// The run's cumulative counters, sampled at the measured window's ends.
+#[derive(Clone, Copy, Default)]
+struct Counters {
+    commits: u64,
+    bytes: u64,
+    wal: u64,
+    dirty_inserts: [u64; 7],
+    skips: [u64; 7],
+    apply: [u64; 3],
+    /// Price changes, stock-changing commits.
+    changes: [u64; 2],
+    captures: u64,
 }
 
 fn write_bytes() -> u64 {
@@ -1191,6 +1219,8 @@ struct Samples {
     stats: HashMap<Op, OpStats>,
     /// Rows fetched per operation kind (history, facet): sum, max.
     rows_fetched: HashMap<Op, (u64, u64)>,
+    /// Phase 24b item 0: indexes the recorded facet operations' requests name.
+    facet_indexes: u64,
 }
 
 impl Samples {
@@ -1220,6 +1250,7 @@ impl Samples {
     }
 
     fn merge(&mut self, other: Samples) {
+        self.facet_indexes += other.facet_indexes;
         for (op, mut v) in other.lat {
             self.lat.entry(op).or_default().append(&mut v);
         }
@@ -1271,36 +1302,45 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         .rate
         .map(|r| Duration::from_secs_f64(opts.clients as f64 / r));
     let mut all = Samples::default();
-    let mut bytes = [0u64; 2];
     let mut window = Duration::ZERO;
-    let mut commits_measured = 0;
     let mut dirty = [0_u64; 7];
-    let mut wal = [0_u64; 2];
-    let mut dirty_inserts = [[0_u64; 7]; 2];
     let facet_inserts = || s.facet.map(|i| engine.index_dirty_inserts(i).unwrap_or(0));
     let facet_skips = || {
         s.facet
             .map(|i| engine.index_unchanged_skips(i).unwrap_or(0))
     };
-    let mut skips = [[0_u64; 7]; 2];
     // Phase 24b item 0: price changes and stock-changing commits, and the facet reads' root
     // captures, sampled at the window's ends as `commits`.
     let price_changes = AtomicU64::new(0);
     let stock_commits = AtomicU64::new(0);
-    let mut changes = [[0_u64; 2]; 2];
     let roots = || {
         engine
             .index_stats()
             .facet_root_captures
             .load(Ordering::Relaxed) as u64
     };
-    let mut captures = [0_u64; 2];
     let apply_work = || {
         let st = engine.index_stats();
         [&st.apply_commits, &st.apply_nodes, &st.apply_containers]
             .map(|c| c.load(Ordering::Relaxed) as u64)
     };
-    let mut apply = [[0_u64; 3]; 2];
+    let snap = || Counters {
+        commits: commits.load(Ordering::Relaxed),
+        bytes: write_bytes(),
+        wal: engine.wal_appended_bytes(),
+        dirty_inserts: facet_inserts(),
+        skips: facet_skips(),
+        apply: apply_work(),
+        changes: [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed)),
+        captures: roots(),
+    };
+    // The counters at the window's ends. Phase 24b review of item 0: in `--ops` mode the
+    // window is the whole run, from before the clients start to after they are joined.
+    let mut ends = [Counters::default(); 2];
+    let start_mark = Instant::now();
+    if opts.ops.is_some() {
+        ends[0] = snap();
+    }
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for c in 0..opts.clients {
@@ -1308,6 +1348,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             let (price_changes, stock_commits) = (&price_changes, &stock_commits);
             handles.push(scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(opts.seed ^ (0x5eed + c as u64));
+                let mut in_stock =
+                    ChaCha8Rng::seed_from_u64((opts.seed ^ IN_STOCK_SALT).wrapping_add(c as u64));
                 let mut samples = Samples::default();
                 let mut next =
                     interval.map(|i| Instant::now() + i.mul_f64(c as f64 / opts.clients as f64));
@@ -1333,6 +1375,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                     done += 1;
                     let started = Instant::now();
                     let mut fetched = None;
+                    let mut involved = 0;
                     let now = now_ms(start);
                     let outcome = match op {
                         Op::Checkout => {
@@ -1371,7 +1414,9 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                             o
                         }
                         Op::Facet => {
-                            fetched = Some(facet(engine, s, &mut rng) as u64);
+                            let (rows, indexes) = facet(engine, s, &mut rng, &mut in_stock);
+                            fetched = Some(rows as u64);
+                            involved = indexes;
                             Outcome::Done
                         }
                         Op::FacetGlobal => {
@@ -1389,6 +1434,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                         if let Some(n) = fetched {
                             samples.add_fetched(op, n, n);
                         }
+                        samples.facet_indexes += involved;
                     }
                 }
                 samples
@@ -1416,14 +1462,9 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         if opts.ops.is_none() {
             std::thread::sleep(Duration::from_secs_f64(opts.warmup));
         }
-        let c0 = commits.load(Ordering::Relaxed);
-        bytes[0] = write_bytes();
-        wal[0] = engine.wal_appended_bytes();
-        dirty_inserts[0] = facet_inserts();
-        skips[0] = facet_skips();
-        apply[0] = apply_work();
-        changes[0] = [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed));
-        captures[0] = roots();
+        if opts.ops.is_none() {
+            ends[0] = snap();
+        }
         let t0 = Instant::now();
         measuring.store(true, Ordering::Relaxed);
         if opts.ops.is_none() {
@@ -1439,33 +1480,32 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         }
         measuring.store(false, Ordering::Relaxed);
         window = t0.elapsed();
-        bytes[1] = write_bytes();
-        wal[1] = engine.wal_appended_bytes();
-        dirty_inserts[1] = facet_inserts();
-        skips[1] = facet_skips();
-        apply[1] = apply_work();
-        changes[1] = [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed));
-        captures[1] = roots();
-        commits_measured = commits.load(Ordering::Relaxed) - c0;
         if opts.ops.is_none() {
+            ends[1] = snap();
             stop.store(true, Ordering::Relaxed);
         }
         for h in handles {
             all.merge(h.join().expect("client"));
         }
     });
+    if opts.ops.is_some() {
+        ends[1] = snap();
+        window = start_mark.elapsed();
+    }
+    let [e0, e1] = ends;
+    let commits_measured = e1.commits - e0.commits;
     let secs = window.as_secs_f64();
     let mut report = EshopReport {
         seconds: secs,
         facet_dirty_max: dirty,
         facet_dirty_inserts: std::array::from_fn(|k| {
-            dirty_inserts[1][k].saturating_sub(dirty_inserts[0][k])
+            e1.dirty_inserts[k].saturating_sub(e0.dirty_inserts[k])
         }),
-        facet_unchanged_skips: std::array::from_fn(|k| skips[1][k].saturating_sub(skips[0][k])),
+        facet_unchanged_skips: std::array::from_fn(|k| e1.skips[k].saturating_sub(e0.skips[k])),
         representation_bytes: format!("{:?}", engine.representation_bytes()),
-        price_changes: changes[1][0] - changes[0][0],
-        stock_commits: changes[1][1] - changes[0][1],
-        facet_root_captures: captures[1] - captures[0],
+        price_changes: e1.changes[0] - e0.changes[0],
+        stock_commits: e1.changes[1] - e0.changes[1],
+        facet_root_captures: e1.captures - e0.captures,
         in_stock_fraction: in_stock_fraction(engine, s),
         ..EshopReport::default()
     };
@@ -1503,15 +1543,15 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         report.bytes_written_per_commit = if commits_measured == 0 {
             0.0
         } else {
-            bytes[1].saturating_sub(bytes[0]) as f64 / commits_measured as f64
+            e1.bytes.saturating_sub(e0.bytes) as f64 / commits_measured as f64
         };
         report.wal_bytes_per_commit = if commits_measured == 0 {
             0.0
         } else {
-            wal[1].saturating_sub(wal[0]) as f64 / commits_measured as f64
+            e1.wal.saturating_sub(e0.wal) as f64 / commits_measured as f64
         };
         report.index_apply_per_commit = std::array::from_fn(|k| {
-            apply[1][k].saturating_sub(apply[0][k]) as f64 / commits_measured.max(1) as f64
+            e1.apply[k].saturating_sub(e0.apply[k]) as f64 / commits_measured.max(1) as f64
         });
         let count = |op: Op| {
             report
@@ -1520,6 +1560,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                 .find(|(o, _)| *o == op)
                 .map_or(0, |(_, st)| st.count)
         };
+        report.facet_roots_expected = all.facet_indexes + count(Op::FacetGlobal);
         // `facet_global` counts one index: its capture is taken off before dividing.
         report.facet_roots_per_op = report
             .facet_root_captures

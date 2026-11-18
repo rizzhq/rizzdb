@@ -85,9 +85,9 @@ suite_indexes() {
 # commit latency, the e-shop closed loop and paced at 180 ops/s (NEXDB_RATE,
 # NEXDB_PACED_SECONDS as suite_indexes), and the selectivity sweep facet-sel on SimVfs. No
 # eshop-analytics (spec decision 11). The same in the pre and the post runs.
-# Phase 24b (exit 6): the same suite; with NEXDB_FACET_SEL_MULTI=1 (post runs only, from
-# p24b-post-1) a sixth command runs facet-sel --multi (one three-position index per table)
-# after the unchanged facet-sel. The pre code refuses --multi.
+# Phase 24b (exit 6): the pre runs use this suite unchanged; with NEXDB_FACET_SEL_MULTI=1 (set
+# by suite_facets-multi, which the post runs use) a sixth command runs facet-sel --multi (one
+# three-position index per table) after the unchanged facet-sel. The pre code refuses --multi.
 suite_facets() {
   run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
   run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
@@ -99,6 +99,14 @@ suite_facets() {
     run_cmd facet-sel-multi "$BIN/nexdb-experiment" facet-sel --rows 1000000 --iterations 5 \
       --multi
   fi
+}
+
+# Phase 24b post runs (p24b-post-1..3): suite_facets with the facet-sel --multi run. The
+# gateway passes no environment to the VM, so the suite sets the variable itself; the paced
+# overrides keep their defaults.
+suite_facets-multi() {
+  local NEXDB_FACET_SEL_MULTI=1
+  suite_facets
 }
 
 suite_analytics() {

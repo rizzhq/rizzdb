@@ -3524,12 +3524,17 @@ pub fn facet_sel(
                 };
                 let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); paths.len()];
                 let mut totals = vec![[0_u64; 2]; paths.len()];
-                // Phase 24b item 0 (exit 6): only the engine call is timed; the answer is
-                // dropped unconverted, outside the timed span.
+                // Phase 24b item 0 (exit 6): only the engine call is timed; the path checks
+                // (forced path without a fallback, the automatic choice's path equal to the
+                // check pass's) run after it, and the answer is dropped unconverted.
                 let mut timed = |k: usize| {
                     let before = work_now();
                     let (elapsed, answer) = q.timed(&tx, paths[k].1);
                     samples[k].push(elapsed);
+                    answer.check(paths[k].1);
+                    if k == 2 {
+                        assert_eq!(answer.path(), auto_path, "{name} {sweep} {target}% auto");
+                    }
                     drop(std::hint::black_box(answer));
                     let after = work_now();
                     for (total, (a, b)) in totals[k].iter_mut().zip(after.iter().zip(before)) {

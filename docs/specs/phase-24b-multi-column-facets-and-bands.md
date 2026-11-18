@@ -874,11 +874,16 @@ Clarifications made during implementation (added by implementation commits).
      lines already (`stock < qty`). `check_stock` now also checks that no stock is negative
      and that `stock_band` is the band of `stock` for every product. The smoke test
      checks that 60–140 of 1 000 products load out of stock.
-   - **In-stock selection:** `FacetDraw::in_stock`, drawn with probability 0.5 after the
-     Phase 24 draws. `facet_of` adds `select("stock_band", [1])` after the other selections,
+   - **In-stock selection:** `FacetDraw::in_stock`, drawn with probability 0.5 from a
+     generator of its own per client, `ChaCha8Rng::seed_from_u64((seed ^ 0x0001_5700_c4b5) +
+     client)` (`draw_facet` takes it as a third argument). Each client's main generator
+     therefore makes Phase 24's draws and operation sequence for the same seed (review of
+     item 0). `facet_of` adds `select("stock_band", [1])` after the other selections,
      and `facet_emulated` fetches `stock_band` too and drops out-of-stock rows before every
      count, since the selection is on no counted column. `facet_emulation_equals_a_scan_oracle`
-     adds the selection to its oracle and checks two things: 100–200 of the 300 draws have
+     adds the selection to its oracle, with the band derived from `stock` (`stock ≥ 1`), and
+     asserts that the stored `stock_band` agrees with it for every product. It checks two
+     things: 100–200 of the 300 draws have
      it, and on more than 10 queries the selection lowers `matched`. Its every-selection
      queries set it. `facet_emulation_matches_hand_computed_counts` makes product 1 out of
      stock and checks literal counts for the same query with the selection.
@@ -894,18 +899,35 @@ Clarifications made during implementation (added by implementation commits).
        `facet_global` counts one index (one capture) in pre and post. The counter is
        engine-wide, so an operation that straddles a window edge can be counted on one side
        only: at most one per client at each edge, out of thousands of operations.
+       **Decision B (coordinator):** exit 5's "exactly 1.0" gate is read rounded to two
+       decimals; the window-edge effect was about 0.3 % in a short paced run.
+     - **`--ops` mode** (review of item 0): every counter is sampled before the clients start
+       and after they are joined, so the window is the whole run. `EshopReport` gains
+       `facet_roots_expected`, the indexes the recorded facet requests name (pre: five, plus
+       brand and the stock band when drawn) plus one per `facet_global`. Test
+       `ops_mode_counts_every_facet_root_capture` (`tests/eshop.rs`, 2 clients × 600
+       operations) asserts the captures equal it exactly, the per-op value equals the exact
+       quotient, and lies in 5.7–6.3 (6.035 on its seed). **Deviation from the review's
+       wording:** the brand and in-stock draws are random, so 200 facet operations do not
+       round to 6.00. The exact check is the equality with the named indexes.
      - `facet NotCovered fallbacks: 0 of N`: `facet_of` asserts `FacetPath::Bitmap`, so a
        fallback aborts the run. The line records the facet operations that ran without one
-       (exit 5, round 2 L2).
+       (exit 5, round 2 L2). **For item 10:** the line holds only because `facet_of` asserts
+       `FacetPath::Bitmap` and a client panic aborts the run, so item 10 must keep that
+       assert.
      - `in-stock fraction (stock_band = 1 over products, after the run)`: band 1's count
        over both bands' counts, from `Txn::facet_counts` on `f_stock_band` after the window.
        This is the share of products the selection keeps (cost model ≈ 0.9). It is not
-       measured per query.
+       measured per query. **For item 10:** `f_stock_band` goes away, so post counts the
+       stock position's bands with the same definition (band 1 over band 0 + band 1).
    - **`facet-sel` harness fix** (exit 6, `crates/nexdb-bench/src/experiments.rs`):
      `SelQuery::timed` times only `execute_traced` or `nexdb_query::facets` and returns the
      elapsed time with the unconverted answer (`SelAnswer`). The timed and warm-up passes
-     drop the answer without converting it. Only the three untimed check passes per sweep
-     and point check the path (`SelQuery::checked`) and convert to rows
+     drop the answer without converting it. Review of item 0: each timed pass checks its
+     answer's path after the elapsed time is recorded, outside the timed span (a forced path
+     without a fallback; the automatic choice's path equal to its check pass's). Warm-up
+     passes do not check. Only the three untimed check passes per sweep and point convert to
+     rows
      (`SelAnswer::into_rows`, counted in `facet_sel_conversions`).
      `facet_sel_completes_at_small_scale` checks the count is exactly three per point. The
      run prints a `facet-sel timing:` line naming what is timed and the variant.
@@ -915,11 +937,12 @@ Clarifications made during implementation (added by implementation commits).
      builds the three-position index.
    - **Suite `facets`** (`scripts/bench/gce-startup.sh`): unchanged five commands. With
      `NEXDB_FACET_SEL_MULTI=1`, a sixth runs `facet-sel --rows 1000000 --iterations 5 --multi`
-     into `facet-sel-multi.txt` (dry run checked with and without the variable). **Open
-     for item 10:** the gateway (`scripts/bench/gateway/main.py`) passes only the commit,
-     suite, run, bucket and repository to the VM as metadata, no environment. So the
-     variable, like `NEXDB_RATE` and `NEXDB_PACED_SECONDS`, cannot reach a gateway-started
-     VM as it stands. The post runs need a way to set it, decided before `p24b-post-1`.
+     into `facet-sel-multi.txt`. The gateway (`scripts/bench/gateway/main.py`) passes only
+     the commit, suite, run, bucket and repository to the VM as metadata, no environment.
+     **Decision A (coordinator):** a suite `facets-multi` is `suite_facets` with the
+     variable set inside the suite (`local NEXDB_FACET_SEL_MULTI=1`). The pre runs use
+     `facets` and the post runs `facets-multi`, with no gateway change. The paced overrides
+     keep their defaults, pre and post. Dry runs of both suites checked.
    - **Developer-VM runs** (release build, 20 000 products, 10 s; not gated). Paced
      `eshop --rate 180`: `facet roots captured/op: 5.983` (3 979 captures, 650 facet ops),
      `price_band 0.4286 per price change (18 of 42)`, `stock_band 0.0260 per stock-changing
