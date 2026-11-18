@@ -757,7 +757,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Implemented (note 15) | `phase-23/11` |
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Implemented (note 17; exit 7 met) | `phase-23/12` |
 | 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Implemented (note 18) | `phase-23/13` |
-| 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13 | Pending | |
+| 13b | The carried Phase 22 regression (P2 decision log row 16: warm point by key 1.22 × pre, 1.14 × the control; point by `RowId` warm 1.12 ×): decision 16's inline short key, and what a profile finds on the warm point path | Local `lsm-reads` and `latency` before/after; the gate stays exit 10 in the post runs | 13 | Implemented (note 20) | `phase-23/13b` |
+| 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13, 13b | Pending | |
 
 Size estimates (non-mechanical lines): 4 about 450; 5 about 450; 6a about 400 (mostly moving
 the pair into a list); 6b about 500; 7a about 450; 7b about 300; 9 about 350. Item 3's bitmap
@@ -1328,6 +1329,41 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       cost model corrected (the `Last` keep holds a `Key` per entry); recovery drops silently
       only a dropped *ordered index of this table*; the model generates NULL in `eq` and in
       bounds (3 % per value), so `NullViolation` is compared (about 400 reads per storage).
+
+20. **Item 13b** (requested by the coordinator after item 13; P2 decision log row 16 carried
+    Phase 22's warm point-by-key miss here with decision 16's inline-key remedy).
+    - **Inline short keys:** `Key` holds up to `Key::INLINE` = 22 bytes inline (an `Int64`,
+      `Date` or `Timestamp` key, a composite of two, an index entry of one fixed-width
+      column) and a longer key in one shared `Arc<[u8]>`; equality, hashing and order are the
+      bytes', whichever form (a unit test over lengths around 22); `size_of::<Key>()` stays
+      ≤ 24 bytes.
+    - **The profile** (callgrind, deterministic; no `perf` in the container), `lsm-reads
+      --rows 50000 --ops 5000`, release: an encoded `Key` costs about 314 instructions per
+      point read (`Key::encode`, its allocation included) of about 32 000 for an LSM
+      `get_by_key`, so the inline key saves at most about 1 %. The cost was the key log's
+      tail scan (`KeyLogRoot::newest_at`): every point probe of a memtable walks its unsorted
+      tail (up to a chunk, 1 024 entries) and `Arena::get` **cloned each entry**, an `Arc`
+      increment and decrement per entry since Phase 22 made the entries `Arc<[u8]>` keys,
+      then `memcmp`'d it. The scan now borrows the entries chunk by chunk
+      (`Arena::for_each_in`, `SetOnce::with`) and rejects on the first eight bytes:
+      `newest_at` 3 173 M → 1 014 M instructions, the LSM `get_by_key` 32.0 k → 25.2 k per
+      call. In a callgrind `latency --storage lsm` run the same scan (the insert's duplicate
+      check) fell from 30.1 % to 12.2 % of all instructions (`Txn::insert` 51 % → 35 %).
+    - **Wall clock, locally** (release, this container; median of three interleaved runs,
+      before = `a58f629`): with the inline key alone, `lsm-reads --rows 1000000 --ops 20000`
+      LSM warm point by key 5.26 → 5.16 µs (0.98 ×), point by `RowId` 2.09 → 2.18 µs (1.04 ×),
+      cold point by key 11.7 → 11.2 µs (0.96 ×); with both changes warm point by key 5.40 →
+      5.60 µs (1.04 ×), point by `RowId` 2.90 → 2.01 µs (0.69 ×), cold point by key 12.2 →
+      15.5 µs (1.26 ×, one of three runs at 12.2), key range of 100 warm 0.93 ×. `latency
+      --storage lsm --seconds 60` single-row commit p50: 67.1 → 63.5 µs (inline key), 61.2 →
+      65.0 µs (both). The runs spread ±10–20 % between repetitions, more than the changes,
+      as in Phase 22 note 54: the local clock does not resolve them, the instruction counts
+      do. The gate stays exit 10's in the post runs (point by key cold and warm ≤ 1.05 ×
+      pre), where the warm pass reads after the reopen with the memtables the tail scan
+      walks.
+    - Tests: `nexdb-core` key tests (inline/shared equality, hash, order); `nexdb-column`
+      `arena_tests::borrowed_reads_equal_get` (chunk boundaries, empty ranges); the key-log
+      tests and the full suite unchanged.
 
 ## Review log
 

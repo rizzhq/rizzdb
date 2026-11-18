@@ -54,6 +54,19 @@ impl<T: Clone> SetOnce<T> {
         assert!(fresh, "a set-once slot is written once");
     }
 
+    /// `f` of the value, if set, without cloning it (Phase 23 item 13b: the key log's tail
+    /// scan of a point read borrowed instead of cloning each entry's `Arc`).
+    pub fn with<R>(&self, f: impl FnOnce(Option<&T>) -> R) -> R {
+        #[cfg(not(loom))]
+        return f(self.cell.get());
+        #[cfg(loom)]
+        return f(self
+            .cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref());
+    }
+
     /// The value, if set.
     pub fn get(&self) -> Option<T> {
         #[cfg(not(loom))]
