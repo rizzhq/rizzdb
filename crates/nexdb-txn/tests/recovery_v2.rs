@@ -119,7 +119,7 @@ fn history() -> Vec<Record> {
                 name: "i0".to_owned(),
                 table: t(0),
                 kind: nexdb_core::IndexKind::Bitmap {
-                    column: ColumnId::new(1),
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
                 },
             }),
         ),
@@ -1562,7 +1562,7 @@ fn two_rep_history() -> Vec<Record> {
                 name: "i0".to_owned(),
                 table: t(0),
                 kind: nexdb_core::IndexKind::Bitmap {
-                    column: ColumnId::new(1),
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
                 },
             }),
         ),

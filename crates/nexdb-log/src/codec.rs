@@ -596,9 +596,22 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
     w.u32(def.table.get());
     // Phase 23 (payload format 4): the kind tag, then the kind's columns.
     match &def.kind {
-        IndexKind::Bitmap { column } => {
+        IndexKind::Bitmap { columns } => {
+            // Payload format 4 holds one unbanded column; the engine refuses other bitmap
+            // definitions before the append until the format generation that carries them
+            // (Phase 24b items 1–2).
+            let [position] = columns.as_slice() else {
+                panic!(
+                    "engine bug: a bitmap index of {} positions in format 4",
+                    columns.len()
+                );
+            };
+            assert!(
+                position.bands.is_none(),
+                "engine bug: a banded index in format 4"
+            );
             w.u8(1);
-            w.u16(column.get());
+            w.u16(position.column.get());
         }
         IndexKind::Ordered { columns, unique } => {
             w.u8(2);
@@ -619,7 +632,7 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
         table: TableId::new(r.u32()?),
         kind: match r.u8()? {
             1 => IndexKind::Bitmap {
-                column: ColumnId::new(r.u16()?),
+                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(r.u16()?))],
             },
             2 => {
                 let unique = r.bool()?;
@@ -1082,7 +1095,7 @@ pub(crate) mod strategies {
     pub fn index_kind() -> impl Strategy<Value = IndexKind> {
         prop_oneof![
             any::<u16>().prop_map(|c| IndexKind::Bitmap {
-                column: ColumnId::new(c)
+                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(c))],
             }),
             (prop::collection::vec(any::<u16>(), 0..=16), any::<bool>()).prop_map(
                 |(cols, unique)| IndexKind::Ordered {
@@ -1596,7 +1609,7 @@ mod tests {
             v
         };
         let bitmap = rec(CatalogChange::CreateIndex(index(IndexKind::Bitmap {
-            column: ColumnId::new(5),
+            columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(5))],
         })));
         let mut expected = def_head();
         expected.extend_from_slice(&[1, 5, 0]);

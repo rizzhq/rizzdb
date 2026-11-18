@@ -120,7 +120,7 @@ impl Log {
             name: format!("i{id}"),
             table: t(table),
             kind: nexdb_core::IndexKind::Bitmap {
-                column: ColumnId::new(1),
+                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
             },
         }));
     }

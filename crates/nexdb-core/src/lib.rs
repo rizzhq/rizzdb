@@ -1,5 +1,6 @@
 //! Shared identifiers, schema, values and errors for NexDB.
 
+pub mod bands;
 pub mod batch;
 pub mod chunk;
 pub mod error;
@@ -11,6 +12,7 @@ pub mod schema;
 pub mod types;
 pub mod value;
 
+pub use bands::{Bands, MAX_BAND_BOUNDS};
 pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, Error, Result};
@@ -21,8 +23,8 @@ pub use ids::{
 pub use key::{IndexColumn, Key};
 pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
-    ColumnDef, Evolution, IndexDef, IndexKind, MAX_INDEX_COLUMNS, MAX_KEY_COLUMNS, ProjectionDef,
-    Row, SchemaChange, TableDef, TableDefInput, TableStorage,
+    BitmapColumn, ColumnDef, Evolution, IndexDef, IndexKind, MAX_BITMAP_COLUMNS, MAX_INDEX_COLUMNS,
+    MAX_KEY_COLUMNS, ProjectionDef, Row, SchemaChange, TableDef, TableDefInput, TableStorage,
 };
 pub use types::{DataType, Date, Decimal, Physical, PhysicalType, TimestampMicros, TypeKind};
 pub use value::{F64, Json, Value};

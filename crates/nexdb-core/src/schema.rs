@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::bands::Bands;
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, IndexId, ProjectionId, TableId, Timestamp};
 use crate::key::Key;
@@ -417,11 +418,13 @@ impl ProjectionDef {
 /// What kind of index an [`IndexDef`] defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexKind {
-    /// A bitmap index on one `NOT NULL` column of an index type ([`DataType::is_index_type`];
-    /// ADR 0008).
+    /// A bitmap index (ADR 0008) over 1 to [`MAX_BITMAP_COLUMNS`] distinct live `NOT NULL`
+    /// columns, its *positions* (Phase 24b, ADR 0033 decision 1): an unbanded position's
+    /// column is of an index type ([`DataType::is_index_type`]), a banded one's of a bandable
+    /// type ([`DataType::is_bandable`]).
     Bitmap {
-        /// The indexed column.
-        column: ColumnId,
+        /// The positions, in index order.
+        columns: Vec<BitmapColumn>,
     },
     /// An ordered index (ADR 0029): 1 to 16 distinct live columns of an ordered-index type
     /// ([`DataType::is_ordered_index_type`]), nullable allowed, in index order.
@@ -435,6 +438,38 @@ pub enum IndexKind {
 
 /// Most columns of an ordered index (as of a composite primary key, ADR 0025).
 pub const MAX_INDEX_COLUMNS: usize = MAX_KEY_COLUMNS;
+
+/// Most columns (positions) of a bitmap index (Phase 24b, ADR 0033 decision 1).
+pub const MAX_BITMAP_COLUMNS: usize = 16;
+
+/// One position of a bitmap index (Phase 24b): a column, and the bands its value is mapped to
+/// (`None`: the value itself).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitmapColumn {
+    /// The indexed column.
+    pub column: ColumnId,
+    /// The bands of a banded position.
+    pub bands: Option<Bands>,
+}
+
+impl BitmapColumn {
+    /// An unbanded position on `column`.
+    pub fn plain(column: ColumnId) -> Self {
+        Self {
+            column,
+            bands: None,
+        }
+    }
+
+    /// The code a row's value `v` of this position's column has at the position: the value,
+    /// or its band (`Value::Int64`) for a banded position.
+    pub fn code_of(&self, v: &Value) -> Value {
+        match &self.bands {
+            None => v.clone(),
+            Some(b) => b.band_value(v),
+        }
+    }
+}
 
 /// An index of a table: a bitmap index (ADR 0008) or an ordered index (ADR 0029).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,16 +491,37 @@ impl IndexDef {
             id,
             name: name.to_owned(),
             table,
-            kind: IndexKind::Bitmap { column },
+            kind: IndexKind::Bitmap {
+                columns: vec![BitmapColumn::plain(column)],
+            },
         }
     }
 
-    /// The indexed columns, in index order (one for a bitmap index).
-    pub fn columns(&self) -> &[ColumnId] {
+    /// The indexed columns, in index order (a bitmap index's positions' columns).
+    pub fn columns(&self) -> Vec<ColumnId> {
         match &self.kind {
-            IndexKind::Bitmap { column } => std::slice::from_ref(column),
-            IndexKind::Ordered { columns, .. } => columns,
+            IndexKind::Bitmap { columns } => columns.iter().map(|p| p.column).collect(),
+            IndexKind::Ordered { columns, .. } => columns.clone(),
         }
+    }
+
+    /// A bitmap index's positions.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an ordered index (as [`IndexDef::bitmap_column`]).
+    pub fn bitmap_positions(&self) -> &[BitmapColumn] {
+        match &self.kind {
+            IndexKind::Bitmap { columns } => columns,
+            IndexKind::Ordered { .. } => {
+                panic!("engine bug: index {} is not a bitmap index", self.id)
+            }
+        }
+    }
+
+    /// Whether this is a bitmap index of one unbanded position (the form before Phase 24b).
+    pub fn is_plain_bitmap(&self) -> bool {
+        matches!(&self.kind, IndexKind::Bitmap { columns } if columns.len() == 1 && columns[0].bands.is_none())
     }
 
     /// Whether this is an ordered index.
@@ -478,24 +534,20 @@ impl IndexDef {
         matches!(self.kind, IndexKind::Ordered { unique: true, .. })
     }
 
-    /// A bitmap index's column.
+    /// A bitmap index's first position's column (the column of a one-position index).
     ///
     /// # Panics
     ///
     /// Panics for an ordered index: bitmap code paths receive bitmap indexes only (the
     /// engine's entry points refuse an ordered index before they reach them).
     pub fn bitmap_column(&self) -> ColumnId {
-        match &self.kind {
-            IndexKind::Bitmap { column } => *column,
-            IndexKind::Ordered { .. } => {
-                panic!("engine bug: index {} is not a bitmap index", self.id)
-            }
-        }
+        self.bitmap_positions()[0].column
     }
 
     /// Checks the index against its table.
     ///
-    /// A bitmap index needs one live `NOT NULL` column of an index type. An ordered index
+    /// A bitmap index needs 1 to 16 distinct live `NOT NULL` columns, each of an index type,
+    /// or of a bandable type with bands it admits when banded (Phase 24b). An ordered index
     /// needs 1 to 16 distinct live columns of an ordered-index type, not equal to the primary
     /// key; a unique one may not include every primary-key column (it would be unique by
     /// construction: the key tree enforces it; Phase 23 spec, review round 1, finding 10).
@@ -522,15 +574,32 @@ impl IndexDef {
             Ok(col)
         };
         match &self.kind {
-            IndexKind::Bitmap { column } => {
-                let col = live(*column)?;
-                if col.nullable {
-                    return invalid("indexed column must be NOT NULL");
+            IndexKind::Bitmap { columns } => {
+                if columns.is_empty() || columns.len() > MAX_BITMAP_COLUMNS {
+                    return invalid("a bitmap index has 1 to 16 columns");
                 }
-                if !col.data_type.is_index_type() {
-                    return invalid(
-                        "indexed column must be of an index type (Int64, Bool, Text, Decimal, Date, Timestamp)",
-                    );
+                let mut seen = std::collections::BTreeSet::new();
+                for p in columns {
+                    if !seen.insert(p.column) {
+                        return invalid("a bitmap index column is repeated");
+                    }
+                    let col = live(p.column)?;
+                    if col.nullable {
+                        return invalid("indexed column must be NOT NULL");
+                    }
+                    match &p.bands {
+                        None if !col.data_type.is_index_type() => {
+                            return invalid(
+                                "indexed column must be of an index type (Int64, Bool, Text, Decimal, Date, Timestamp)",
+                            );
+                        }
+                        Some(bands) if !bands.admits(col.data_type) => {
+                            return invalid(
+                                "a banded column must be Int64, Decimal, Date or Timestamp, with ascending bounds of its type",
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             IndexKind::Ordered { columns, unique } => {
@@ -659,7 +728,7 @@ mod tests {
                 name: "i".to_owned(),
                 table: d.id,
                 kind: IndexKind::Bitmap {
-                    column: ColumnId::new(2),
+                    columns: vec![BitmapColumn::plain(ColumnId::new(2))],
                 },
             };
             assert_eq!(index.validate(&d), Ok(()), "{t:?} index");
@@ -1056,7 +1125,7 @@ mod tests {
             name: "i".to_owned(),
             table: TableId::ZERO,
             kind: IndexKind::Bitmap {
-                column: ColumnId::new(1),
+                columns: vec![BitmapColumn::plain(ColumnId::new(1))],
             },
         };
         assert!(i.validate(&d4).is_err());
@@ -1120,5 +1189,112 @@ mod tests {
         assert_eq!(bitmap.columns(), [ColumnId::ZERO]);
         assert_eq!(bitmap.bitmap_column(), ColumnId::ZERO);
         assert!(!bitmap.is_ordered());
+        assert!(bitmap.is_plain_bitmap());
+    }
+
+    /// Phase 24b (exit 2): bitmap-index validation over positions and bands.
+    #[test]
+    fn bitmap_index_rules() {
+        let mut table = TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: vec![
+                col("k", DataType::Int64, false),
+                col("n", DataType::Int64, false),
+                col("s", DataType::Text, false),
+                col("p", DataType::decimal(12, 2).unwrap(), false),
+                col("d", DataType::Date, false),
+                col("ts", DataType::Timestamp, false),
+                col("f", DataType::Float64, false),
+                col("null", DataType::Int64, true),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            storage: TableStorage::default(),
+            evolution: Evolution::default(),
+        };
+        let int = |v: i64| Value::Int64(v);
+        let banded = |c: u16, bounds: Vec<Value>| BitmapColumn {
+            column: ColumnId::new(c),
+            bands: Some(Bands::new(table.columns[usize::from(c)].data_type, bounds).unwrap()),
+        };
+        let plain = |c: u16| BitmapColumn::plain(ColumnId::new(c));
+        let def = |columns: Vec<BitmapColumn>| IndexDef {
+            id: IndexId::ZERO,
+            name: "b".to_owned(),
+            table: TableId::ZERO,
+            kind: IndexKind::Bitmap { columns },
+        };
+        let message = |d: IndexDef, t: &TableDef| match d.validate(t) {
+            Err(Error::InvalidSchema { message }) => message,
+            other => panic!("expected InvalidSchema, got {other:?}"),
+        };
+        let seven = def(vec![
+            plain(1),
+            plain(2),
+            banded(3, vec![Value::decimal(1_000, 2).unwrap()]),
+            banded(4, vec![Value::date_days(10).unwrap()]),
+            banded(5, vec![Value::timestamp_micros(0).unwrap()]),
+            banded(1, vec![int(1)]),
+        ]);
+        assert!(message(seven, &table).contains("repeated"));
+        let six = def(vec![
+            plain(1),
+            plain(2),
+            banded(3, vec![Value::decimal(1_000, 2).unwrap()]),
+            banded(4, vec![Value::date_days(10).unwrap()]),
+            banded(5, vec![Value::timestamp_micros(0).unwrap()]),
+            plain(0),
+        ]);
+        assert_eq!(six.validate(&table), Ok(()));
+        assert_eq!(six.columns().len(), 6);
+        assert_eq!(six.bitmap_positions()[2].bands.as_ref().unwrap().len(), 1);
+        assert!(!six.is_plain_bitmap());
+        assert!(message(def(Vec::new()), &table).contains("1 to 16"));
+        // 17 positions (the table is widened so they are distinct).
+        let mut wide = table.clone();
+        for i in 0..17 {
+            wide.columns
+                .push(col(&format!("w{i}"), DataType::Int64, false));
+        }
+        let seventeen: Vec<BitmapColumn> = (8..25).map(plain).collect();
+        assert!(message(def(seventeen), &wide).contains("1 to 16"));
+        assert_eq!(def((8..24).map(plain).collect()).validate(&wide), Ok(()));
+        assert!(message(def(vec![plain(7)]), &table).contains("NOT NULL"));
+        assert!(message(def(vec![plain(6)]), &table).contains("index type"));
+        assert!(message(def(vec![plain(9)]), &table).contains("out of range"));
+        // Bands of another type than the column's (a banded Text, an Int64 bound on a Date).
+        let text = BitmapColumn {
+            column: ColumnId::new(2),
+            bands: Some(Bands::new(DataType::Int64, vec![int(1)]).unwrap()),
+        };
+        assert!(message(def(vec![text]), &table).contains("banded"));
+        let date = BitmapColumn {
+            column: ColumnId::new(4),
+            bands: Some(Bands::new(DataType::Int64, vec![int(1)]).unwrap()),
+        };
+        assert!(message(def(vec![date]), &table).contains("banded"));
+        // A Decimal bound of another scale than the column's.
+        let scale = BitmapColumn {
+            column: ColumnId::new(3),
+            bands: Some(
+                Bands::new(
+                    DataType::decimal(12, 1).unwrap(),
+                    vec![Value::decimal(10, 1).unwrap()],
+                )
+                .unwrap(),
+            ),
+        };
+        assert!(message(def(vec![scale]), &table).contains("banded"));
+        // A dropped column.
+        table = table
+            .evolve(
+                &SchemaChange::DropColumn {
+                    column: ColumnId::new(1),
+                },
+                Timestamp::new(2),
+                2,
+            )
+            .unwrap();
+        assert!(message(def(vec![plain(1)]), &table).contains("dropped"));
     }
 }

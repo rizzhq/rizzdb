@@ -81,6 +81,66 @@ fn index_ddl_is_validated() {
     );
 }
 
+/// Phase 24b item 1 (carried rule M3): a bitmap index of several positions or with a banded
+/// position is `Unsupported` before anything is appended: the WAL, `visible_ts` and the
+/// catalog are unchanged, and a reopen finds no index. An invalid definition is
+/// `InvalidSchema` first (the definition's checks run before the refusal).
+#[test]
+fn multi_column_and_banded_bitmap_indexes_are_refused_before_the_append() {
+    use nexdb_core::{Bands, BitmapColumn};
+    let vfs = SimVfs::new(3);
+    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    e.create_table(table()).unwrap();
+    insert(&e, &[(1, "a")]);
+    let (wal, visible) = (e.wal_appended_bytes(), e.visible_ts());
+    let banded = BitmapColumn {
+        column: ColumnId::ZERO,
+        bands: Some(Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap()),
+    };
+    let refused = [
+        vec![
+            BitmapColumn::plain(ColumnId::ZERO),
+            BitmapColumn::plain(CAT),
+        ],
+        vec![banded.clone()],
+        vec![banded, BitmapColumn::plain(CAT)],
+    ];
+    for columns in &refused {
+        match e.create_bitmap_index("m", T, columns) {
+            Err(Error::Unsupported { message }) => assert!(message.contains("m"), "{message}"),
+            other => panic!("{columns:?}: {other:?}"),
+        }
+        assert_eq!(e.wal_appended_bytes(), wal, "{columns:?}: nothing appended");
+        assert_eq!(e.visible_ts(), visible, "{columns:?}: nothing committed");
+        assert_eq!(e.begin().index("m"), None);
+    }
+    // The definition's checks first: a repeated column and a banded Text column.
+    let repeated = [BitmapColumn::plain(CAT), BitmapColumn::plain(CAT)];
+    let text = [BitmapColumn {
+        column: CAT,
+        bands: Some(Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap()),
+    }];
+    for columns in [&repeated[..], &text[..], &[]] {
+        assert!(
+            matches!(
+                e.create_bitmap_index("m", T, columns),
+                Err(Error::InvalidSchema { .. })
+            ),
+            "{columns:?}"
+        );
+    }
+    // One unbanded position is today's index.
+    let (i, _) = e
+        .create_bitmap_index("one", T, &[BitmapColumn::plain(CAT)])
+        .unwrap();
+    assert_eq!(e.begin().index("one"), Some(i));
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
+    let tx = e.begin();
+    assert_eq!(tx.index("m"), None);
+    assert_eq!(tx.index("one"), Some(i));
+}
+
 #[test]
 fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     let vfs = SimVfs::new(2);

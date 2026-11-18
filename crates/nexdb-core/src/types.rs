@@ -517,6 +517,15 @@ impl DataType {
         self.is_key_type()
     }
 
+    /// Whether a bitmap-index position on a column of the type can be banded (Phase 24b, ADR
+    /// 0033 decision 3): `Int64`, `Decimal`, `Date`, `Timestamp`.
+    pub fn is_bandable(self) -> bool {
+        matches!(
+            self,
+            DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp
+        )
+    }
+
     /// Whether the type can be a column of an ordered index (ADR 0029 decision 2): the key
     /// types and `Float64`.
     pub fn is_ordered_index_type(self) -> bool {

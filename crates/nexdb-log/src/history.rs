@@ -468,7 +468,7 @@ mod tests {
                     name: format!("i{indexes}"),
                     table: TableId::new(target % tables),
                     kind: nexdb_core::IndexKind::Bitmap {
-                        column: ColumnId::new(0),
+                        columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(0))],
                     },
                 })
             };

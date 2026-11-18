@@ -1,8 +1,8 @@
 //! DDL (Phase 19 split of `lib.rs`): tables, projections, indexes and schema changes.
 
 use nexdb_core::{
-    ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
-    TableDefInput, TableId, Timestamp, Value,
+    BitmapColumn, ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId,
+    Result, TableDef, TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::{CatalogChange, CatalogRecord, Record};
 
@@ -376,12 +376,32 @@ impl EngineInner {
         Ok((def, commit_ts))
     }
 
-    /// Creates a bitmap index on one column (auto-commit DDL, ADR 0008/0012).
+    /// Creates a bitmap index on one column (auto-commit DDL, ADR 0008/0012): one unbanded
+    /// position.
     pub fn create_index(
         &self,
         name: &str,
         table: TableId,
         column: ColumnId,
+    ) -> Result<(IndexId, Timestamp)> {
+        self.create_bitmap_index(name, table, &[BitmapColumn::plain(column)])
+    }
+
+    /// Phase 24b (exit 2): creates a bitmap index over `columns` (its positions, ADR 0033).
+    ///
+    /// Until the format generation and the writer carry them, an index of several positions
+    /// or with a banded position is `Unsupported`, refused after the definition's checks and
+    /// before anything is appended (carried rule M3).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` (the index rules), `TableExists` for a taken name, `UnknownTable`,
+    /// `Unsupported` as above, `Poisoned`, `CommitOutcomeUnknown`.
+    pub fn create_bitmap_index(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: &[BitmapColumn],
     ) -> Result<(IndexId, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
@@ -390,28 +410,45 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (def, version, default) =
-            {
-                let store = section.catalog.clone();
-                let latest = store.catalog.latest_catalog_version();
-                let table_def = store.catalog.table_def(latest, table)?;
-                let id =
-                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
-                        Error::InvalidSchema {
-                            message: "too many indexes".to_owned(),
-                        }
-                    })?);
-                let def = IndexDef::bitmap(id, name, table, column);
-                def.validate(table_def)?;
-                // Phase 23: a dropped index's name is free again.
-                if store.catalog.indexes.iter().any(|e| {
-                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
-                }) {
-                    return Err(Error::TableExists { name: def.name });
+        let (def, version, default) = {
+            let store = section.catalog.clone();
+            let latest = store.catalog.latest_catalog_version();
+            let table_def = store.catalog.table_def(latest, table)?;
+            let id = IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
+                Error::InvalidSchema {
+                    message: "too many indexes".to_owned(),
                 }
-                let default = table_def.default_of(column).clone();
-                (def, latest.next(), default)
+            })?);
+            let def = IndexDef {
+                id,
+                name: name.to_owned(),
+                table,
+                kind: nexdb_core::IndexKind::Bitmap {
+                    columns: columns.to_vec(),
+                },
             };
+            def.validate(table_def)?;
+            // Phase 23: a dropped index's name is free again.
+            if store
+                .catalog
+                .indexes
+                .iter()
+                .any(|e| e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id))
+            {
+                return Err(Error::TableExists { name: def.name });
+            }
+            // Carried rule M3: no logged form before its format and recovery rule.
+            if !def.is_plain_bitmap() {
+                return Err(Error::Unsupported {
+                    message: format!(
+                        "bitmap index {:?}: several columns or banded columns are not supported yet",
+                        def.name
+                    ),
+                });
+            }
+            let default = table_def.default_of(def.bitmap_column()).clone();
+            (def, latest.next(), default)
+        };
         let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
             commit_ts,

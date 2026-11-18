@@ -773,7 +773,7 @@ mod tests {
                     name: name.to_owned(),
                     table: TableId::ZERO,
                     kind: nexdb_core::IndexKind::Bitmap {
-                        column: ColumnId::new(column),
+                        columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(column))],
                     },
                 }),
             })

@@ -3589,7 +3589,7 @@ pub(crate) mod loom_tests {
             name: "i".to_owned(),
             table: T,
             kind: nexdb_core::IndexKind::Bitmap {
-                column: ColumnId::new(1),
+                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
             },
         };
         let shared = Arc::new(IndexShared::new(def, Value::Null));
