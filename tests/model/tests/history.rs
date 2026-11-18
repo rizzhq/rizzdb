@@ -182,6 +182,8 @@ impl Shadow {
             | Op::ScanProjection { .. }
             | Op::IndexLookup { .. }
             | Op::Facets { .. }
+            | Op::FacetCounts { .. }
+            | Op::BitmapQuery { .. }
             | Op::Query { .. }
             | Op::LineInsert { .. }
             | Op::LineUpdate { .. }

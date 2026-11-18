@@ -722,8 +722,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, `1746700` |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | `93ed76c` |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | `b00ec1c` |
-| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | `7aab945`, review fixes |
-| 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Pending | |
+| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | `7aab945`, `321f2f0` |
+| 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Pending | |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Pending | |
 | 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Pending | |
@@ -1194,6 +1194,45 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        scan is valid.
      - L4: `bitmap_scan` counts its committed candidates (`C − W`) in `index_scans`'
        candidates, not `|C|`.
+8. **Item 7.**
+   - **Model** (`tests/model/src/history.rs`): `HistoryConfig::facet_ratio` (default 0, no
+     extra draw), and two ops generated from `Scan` steps: `Op::FacetCounts { table, filters,
+     selections, counts }` and `Op::BitmapQuery { table, conds }` over a `FacetTable`, `Items`
+     (`category`) or, with `lines_ratio`, `Lines` (`sku` and `day`; positions 0 and 1, so
+     `lines` requests span two indexes). Values come from the generated domains plus one no
+     row holds; 0–2 filters, a selection on each position with probability 1/2, some counted
+     positions (none in some requests, which then check `matched`), at least one index
+     involved. The model answers from its own visible rows (`ModelTxn::scan`, own writes
+     included) with `facet_counts_of`, a plain-loop disjunctive count, and filters them for
+     `BitmapQuery`; results are `OpResult::FacetCounts { matched, columns }` and
+     `OpResult::Rows`. `HistoryTarget` gains `create_lines_indexes`,
+     `facet_counts_filtered` and `bitmap_query` (defaults panic); `execute` creates the
+     `lines` indexes, after the `items` one, when the history uses them. The model records
+     each index's DDL as `create_items_index` does.
+   - **Engine target** (`crates/nexdb-txn/tests/common/mod.rs`): the lines index ids are
+     kept (`lines_indexes`); a facet op runs `Txn::facet_counts_filtered` or
+     `Txn::bitmap_scan` (every slot of the snapshot's definition) when every involved index
+     covers the snapshot (waiting for maintenance, as the index lookup does), else it is
+     answered from the scan with the model's function, as `Facets` falls back to
+     `facets_by_scan` (`facet_fallbacks`; snapshots below a rebuilt index's coverage).
+   - **Differential** `facet_histories_match_the_model_on_every_storage`
+     (`crates/nexdb-txn/tests/differential.rs`): 150 histories per storage (reference, LSM,
+     column-primary) with `lines_ratio` 0.4, `facet_ratio` 0.4, `index_ratio` 0.05 (index
+     rebuilds), GC, and `items` DDL in a third; every result equals the model's. It must see
+     each of five kinds at least 20 times (lines counts over one index and over two, counts
+     with selections, `matched`-only requests with rows, bitmap scans with rows) and at least
+     ten engine answers per scan fallback. A local run: 881 counts with selections, 95 lines
+     requests over two indexes, 74 over one, 70 `matched`-only, 296 bitmap scans with rows;
+     2 194 engine answers, 53 fallbacks. Checked by mutation: counting a column under its own
+     selection fails it.
+   - **Crash loop** (`crates/nexdb-bench/src/crash.rs`): after every recovery,
+     `check_filtered_counts` runs `facet_counts_filtered` over the `items` category index
+     and over `side_v`, each with a random filter and a random selection on that index (1–3
+     values each, one of them a value no row holds, drawn from a generator seeded by the
+     recovered timestamp, so the driver's own draws and the pinned seeds are unchanged), and
+     compares `matched` and the counts with counting the row store's scan.
+   - **Campaign (exit 6, local, `release-checked`):** seeds 1000–1199 of `nexdb-experiment
+     crash --rows 300 --iterations 2` per storage, `--async-percent 0` and `50`: 1 200 runs, all pass (each recovery checks both indexes' filtered counts).
 
 ## Review log
 

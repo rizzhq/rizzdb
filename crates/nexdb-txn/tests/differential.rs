@@ -171,6 +171,96 @@ fn batched_reads_match_the_model_on_every_storage() {
     }
 }
 
+/// Phase 24 item 7 (exit 6): histories with filtered facet counts (`Op::FacetCounts`:
+/// filters, disjunctive selections, several indexes on `lines`, own writes of the open
+/// transaction) and bitmap scans (`Op::BitmapQuery`) over `items(category)`, `lines(sku)` and
+/// `lines(day)`, mixed with `lines` and `items` writes, patches, GC, index rebuilds and (in a
+/// third of the histories) `items` DDL, equal the model, which counts its own rows with the
+/// disjunctive rule, on reference, LSM and column tables. Requests with no counted column
+/// check `matched`.
+#[test]
+fn facet_histories_match_the_model_on_every_storage() {
+    use nexdb_model::history::{FacetTable, Op};
+    let plain = HistoryConfig {
+        gc_ratio: 0.05,
+        lines_ratio: 0.4,
+        facet_ratio: 0.4,
+        index_ratio: 0.05,
+        ..HistoryConfig::default()
+    };
+    let ddl = HistoryConfig {
+        ddl_ratio: 0.02,
+        ..plain.clone()
+    };
+    let (mut reads, mut fallbacks) = (0, 0);
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    for cfg in [reference_config(), config(), column_config()] {
+        seed::for_each_seed(150, |s| {
+            let history = if s.is_multiple_of(3) { &ddl } else { &plain };
+            let ops = generate(s, history);
+            let expected = execute(&mut Model::new(), &ops);
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
+            let mut target = common::EngineTarget::new(&engine);
+            let actual = execute(&mut target, &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
+                let kind = match (&ops[i], b) {
+                    (
+                        Op::FacetCounts {
+                            table: FacetTable::Lines,
+                            filters,
+                            selections,
+                            counts,
+                            ..
+                        },
+                        OpResult::FacetCounts { matched, .. },
+                    ) if *matched > 0 => {
+                        let mut positions: Vec<u8> = filters
+                            .iter()
+                            .chain(selections)
+                            .map(|(p, _)| *p)
+                            .chain(counts.iter().copied())
+                            .collect();
+                        positions.sort_unstable();
+                        positions.dedup();
+                        if positions.len() > 1 {
+                            "lines counts over two indexes"
+                        } else {
+                            "lines counts over one index"
+                        }
+                    }
+                    (Op::FacetCounts { counts, .. }, OpResult::FacetCounts { matched, .. })
+                        if counts.is_empty() && *matched > 0 =>
+                    {
+                        "matched only"
+                    }
+                    (Op::FacetCounts { selections, .. }, OpResult::FacetCounts { .. })
+                        if !selections.is_empty() =>
+                    {
+                        "counts with selections"
+                    }
+                    (Op::BitmapQuery { .. }, OpResult::Rows(rows)) if !rows.is_empty() => {
+                        "bitmap scan with rows"
+                    }
+                    _ => continue,
+                };
+                *seen.entry(kind).or_default() += 1;
+            }
+            reads += target.facet_reads;
+            fallbacks += target.facet_fallbacks;
+        });
+    }
+    eprintln!("{seen:#?} engine reads {reads}, scan fallbacks {fallbacks}");
+    if seed::env_seed().is_none() {
+        assert_eq!(seen.len(), 5, "every kind: {seen:?}");
+        assert!(seen.values().all(|n| *n >= 20), "{seen:?}");
+        assert!(
+            reads > 10 * fallbacks.max(1),
+            "{reads} engine reads, {fallbacks} fallbacks"
+        );
+    }
+}
+
 /// Phase 22 item 10 (exit 7): histories with the `lines` table (composite key `(order_id,
 /// line)`, `Decimal(12, 2)`, `Date`, nullable `Timestamp`): inserts, full updates, deletes,
 /// `update_columns` patches of `lines` and `items`, point reads by the composite key, one-order
