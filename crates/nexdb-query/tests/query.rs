@@ -143,7 +143,9 @@ fn selection_rules_and_explain() {
         ),
         "Project [id, category, value, payload]\n  Filter ((category = 'books') AND (id = 3))\n    RowPointLookup items key=3\n"
     );
-    // Rule 2: index equality.
+    // Rule 2: index equality. Phase 24 (item 8b): automatically only within the selectivity
+    // rule's fraction; 'books' holds 3 of the 6 rows (above a projection's 0.1), so the
+    // covering projection answers. Forced, the exact bitmap scan answers the conjunct.
     assert_eq!(
         plan_text(
             &e,
@@ -151,7 +153,17 @@ fn selection_rules_and_explain() {
                 .filter(col("category").eq(lit("books")))
                 .select(["id"])
         ),
-        "Project [id]\n  BitmapScan items_category in ('books')\n",
+        "Project [id]\n  Filter (category = 'books')\n    ColumnScan items_p pushdown=category in ['books', 'books']\n"
+    );
+    assert_eq!(
+        plan_text(
+            &e,
+            &q.clone()
+                .filter(col("category").eq(lit("books")))
+                .select(["id"])
+                .force_access_path(AccessPath::Index)
+        ),
+        "Project [id]\n  BitmapScan items_category in ('books') (forced)\n",
         "the exact index scan answers the conjunct (Phase 7c)"
     );
     // Rule 3: projection with every needed column, pushdown from a range conjunct.
@@ -267,7 +279,9 @@ fn forced_paths_fail_instead_of_falling_back() {
     drop(tx);
     catch_up(&e);
     let (_, trace) = execute_traced(&e.begin(), &q).unwrap();
-    assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
+    // Phase 24 (item 8b): 'books' holds 4 of the 7 rows, above a projection's fraction, so
+    // the caught-up automatic plan is the projection.
+    assert_eq!((trace.path, trace.fallback), (AccessPath::Column, false));
 }
 
 #[test]

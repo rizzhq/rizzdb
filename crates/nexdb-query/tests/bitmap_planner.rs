@@ -14,7 +14,7 @@ use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput, TableId, Value,
 };
 use nexdb_log::SimVfs;
-use nexdb_query::{execute, execute_traced, explain};
+use nexdb_query::{Reader, execute, execute_traced, explain};
 use nexdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -268,7 +268,7 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                 .filter(col("b").eq(lit("x1")))
                 .select(["id"])
         ),
-        "Project [id]\n  BitmapScan t_a in (1, 2) ∧ t_b in ('x1')\n"
+        "Project [id]\n  BitmapScan t_a in (1, 2) ∧ t_b in ('x1') est=0\n"
     );
     assert_eq!(
         text(
@@ -279,7 +279,7 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                 .filter(col("b").eq(lit("x1")).or(col("c").eq(lit(value(3, 1)))))
                 .select(["id"])
         ),
-        "Project [id]\n  Filter (((e = 2) AND (a < 3)) AND ((b = 'x1') OR (c = date'1970-01-02')))\n    BitmapScan t_a in (1)\n"
+        "Project [id]\n  Filter (((e = 2) AND (a < 3)) AND ((b = 'x1') OR (c = date'1970-01-02')))\n    BitmapScan t_a in (1) est=0\n"
     );
     assert_eq!(
         text(
@@ -292,7 +292,7 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                 )
                 .select(["id"])
         ),
-        "Project [id]\n  BitmapScan t_c in (date'1970-01-03') ∧ t_d in (decimal'0.25', decimal'0.75')\n"
+        "Project [id]\n  BitmapScan t_c in (date'1970-01-03') ∧ t_d in (decimal'0.25', decimal'0.75') est=0\n"
     );
     // The primary-key point keeps priority; its bitmap conjunct stays residual.
     assert_eq!(
@@ -316,4 +316,230 @@ fn bitmap_conditions_and_the_residual_in_explain() {
             path: AccessPath::Index
         })
     );
+}
+
+/// Item 8b: `a`'s value of row `id` in the rule tables: 0 for 95 rows, 1 for 105, 2 for 290,
+/// 3 for 310, 5 for 150, 4 for 50; `b` is 0 for the first 150 rows (disjoint from `a = 5`).
+fn rule_a(id: i64) -> i64 {
+    match id {
+        0..95 => 0,
+        95..200 => 1,
+        200..490 => 2,
+        490..800 => 3,
+        800..950 => 5,
+        _ => 4,
+    }
+}
+
+/// Item 8b: an LSM engine with three tables of the same 1 000 rows `(id, a, b, e)`: `tr`
+/// (row table), `tp` (row table with a projection of every column) and `tc`
+/// (column-primary), each with bitmap indexes on `a` and `b` built after the load (clean), and
+/// an ordered index on `tr(e)`.
+fn rule_engine() -> Engine {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(8)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            column_primary_tables: vec!["tc".to_owned()],
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    for name in ["tr", "tp", "tc"] {
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: name.to_owned(),
+                columns: vec![col("id"), col("a"), col("b"), col("e")],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let mut tx = e.begin();
+        for id in 0..1_000_i64 {
+            let b = i64::from(id >= 150);
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(rule_a(id)),
+                    Value::Int64(b),
+                    Value::Int64(id % 10),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for (c, column) in [(1_u16, "a"), (2, "b")] {
+            let (i, _) = e
+                .create_index(&format!("{name}_{column}"), t, ColumnId::new(c))
+                .unwrap();
+            assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+        }
+        if name == "tp" {
+            let (p, _) = e
+                .create_projection("tp_p", t, (0..4).map(ColumnId::new).collect())
+                .unwrap();
+            assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
+        }
+        if name == "tr" {
+            let (i, _) = e
+                .create_ordered_index("tr_e", t, vec![ColumnId::new(3)], false)
+                .unwrap();
+            e.wait_index_ready(i, Duration::from_secs(60)).unwrap();
+        }
+    }
+    e
+}
+
+/// The plan's text and the query's result equal to the forced row path's.
+fn planned(tx: &Txn<'_>, q: &Query) -> String {
+    let row = execute(tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();
+    assert_eq!(execute(tx, q).unwrap(), row, "{q:?}");
+    explain(tx, q).unwrap().to_string()
+}
+
+/// Item 8b (exit 3, spec "The selectivity rule"): around each fraction, per alternative. The
+/// table's rows bound is 1 000 (clean indexes); a candidates bound at most 0.1 × 1 000 takes the
+/// bitmap scan against a projection or the table-columns scan, at most 0.3 × 1 000 against
+/// the row path; just above, the alternative.
+#[test]
+fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
+    assert!((nexdb_query::BITMAP_MAX_FRACTION_ROW - 0.3).abs() < f64::EPSILON);
+    assert!((nexdb_query::BITMAP_MAX_FRACTION_COLUMN - 0.1).abs() < f64::EPSILON);
+    let e = rule_engine();
+    let tx = e.begin_read_only();
+    let q = |t: &str, a: i64| {
+        Query::table(t)
+            .filter(col("a").eq(lit(a)))
+            .select(["id", "a"])
+    };
+    // Column-primary: the table-columns scan, fraction 0.1.
+    assert!(planned(&tx, &q("tc", 0)).contains("BitmapScan tc_a in (0) est=95"));
+    assert!(planned(&tx, &q("tc", 1)).contains("TableColumnsScan tc"));
+    // A covering projection: fraction 0.1.
+    assert!(planned(&tx, &q("tp", 0)).contains("BitmapScan tp_a in (0) est=95"));
+    assert!(planned(&tx, &q("tp", 1)).contains("ColumnScan tp_p"));
+    // The row path: fraction 0.3.
+    assert!(planned(&tx, &q("tr", 2)).contains("BitmapScan tr_a in (2) est=290"));
+    assert!(planned(&tx, &q("tr", 3)).contains("RowScan tr"));
+    // `a = 0 OR a = 1` is one condition of 200 candidates: a row table takes it, a
+    // column-primary one does not.
+    let or = |t: &str| {
+        Query::table(t)
+            .filter(col("a").eq(lit(0)).or(col("a").eq(lit(1))))
+            .select(["id"])
+    };
+    assert!(planned(&tx, &or("tr")).contains("BitmapScan tr_a in (0, 1) est=200"));
+    assert!(planned(&tx, &or("tc")).contains("TableColumnsScan tc"));
+    // A forced index path takes the bitmap scan whatever the estimate (and estimates nothing).
+    let forced = q("tc", 3).force_access_path(AccessPath::Index);
+    assert!(planned(&tx, &forced).contains("BitmapScan tc_a in (3) (forced)"));
+}
+
+/// Item 8b (exit 3): the primary-key and ordered-index rules keep priority and capture no
+/// bitmap root (`IndexStats::estimate_captures` unchanged); a query the bitmap rule decides
+/// captures one root per condition.
+#[test]
+fn key_and_ordered_plans_capture_no_bitmap_root() {
+    let e = rule_engine();
+    let tx = e.begin_read_only();
+    let captures = || {
+        e.index_stats()
+            .estimate_captures
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = captures();
+    let point = Query::table("tr")
+        .filter(col("id").eq(lit(3)))
+        .filter(col("a").eq(lit(0)));
+    assert!(planned(&tx, &point).contains("RowPointLookup tr key=3"));
+    let ordered = Query::table("tr")
+        .filter(col("e").eq(lit(4)))
+        .filter(col("a").eq(lit(0)))
+        .select(["id"]);
+    assert!(planned(&tx, &ordered).contains("OrderedIndex tr_e"));
+    // A column-primary table's key range keeps its priority too.
+    let range = Query::table("tc")
+        .filter(col("id").lt(lit(50)))
+        .filter(col("a").eq(lit(0)));
+    assert!(planned(&tx, &range).contains("RowRangeScan tc"));
+    assert_eq!(captures(), before, "no bitmap root captured");
+    let bitmap = Query::table("tr")
+        .filter(col("a").eq(lit(2)))
+        .filter(col("b").eq(lit(1)));
+    let text = planned(&tx, &bitmap);
+    assert!(
+        text.contains("BitmapScan tr_a in (2) ∧ tr_b in (1) est=290"),
+        "{text}"
+    );
+    // `planned` plans twice (`execute`, `explain`): two roots each time.
+    assert_eq!(captures(), before + 4);
+}
+
+/// Item 8b, the known limits (spec "Known limits"), as tests of today's behavior.
+#[test]
+fn the_selectivity_rules_known_limits() {
+    let e = rule_engine();
+    // The estimate is the smallest condition's cardinality: `a = 5` and `b = 0` select 150 rows
+    // each and none together, yet the column-primary table's scan is kept.
+    let tx = e.begin_read_only();
+    let disjoint = Query::table("tc")
+        .filter(col("a").eq(lit(5)))
+        .filter(col("b").eq(lit(0)))
+        .select(["id"]);
+    assert!(planned(&tx, &disjoint).contains("TableColumnsScan tc"));
+    assert_eq!(execute(&tx, &disjoint).unwrap().row_count(), 0);
+    // A row table's key range is the alternative: rejected, the plan is the range with the
+    // bitmap conjunct residual; accepted, the range conjunct is residual.
+    let ranged = |a: i64| {
+        Query::table("tr")
+            .filter(col("id").lt(lit(900)))
+            .filter(col("a").eq(lit(a)))
+            .select(["id"])
+    };
+    let text = planned(&tx, &ranged(3));
+    assert!(
+        text.contains("RowRangeScan tr") && text.contains("(a = 3)"),
+        "{text}"
+    );
+    let text = planned(&tx, &ranged(2));
+    assert!(
+        text.contains("BitmapScan tr_a in (2) est=290") && text.contains("(id < 900)"),
+        "{text}"
+    );
+    // The ordered-index rule keeps precedence over a more selective bitmap condition.
+    let ordered = Query::table("tr")
+        .filter(col("e").eq(lit(1)))
+        .filter(col("a").eq(lit(0)))
+        .select(["id"]);
+    assert!(planned(&tx, &ordered).contains("OrderedIndex tr_e"));
+    drop(tx);
+    // A condition whose index does not cover the snapshot now (here dropped after it) is left
+    // out of the scan, and its conjunct stays residual; with no covered condition the plan is
+    // the alternative.
+    let pinned = e.begin_read_only();
+    let tc = pinned.table_id("tc").unwrap();
+    let b_index = pinned
+        .indexes_of(tc)
+        .into_iter()
+        .find(|i| i.name == "tc_b")
+        .unwrap();
+    e.drop_index(b_index.id).unwrap();
+    let both = Query::table("tc")
+        .filter(col("a").eq(lit(0)))
+        .filter(col("b").eq(lit(0)))
+        .select(["id"]);
+    let text = planned(&pinned, &both);
+    assert!(
+        text.contains("BitmapScan tc_a in (0) est=95") && text.contains("Filter (b = 0)"),
+        "{text}"
+    );
+    let only_b = Query::table("tc")
+        .filter(col("b").eq(lit(0)))
+        .select(["id"]);
+    assert!(planned(&pinned, &only_b).contains("TableColumnsScan tc"));
 }

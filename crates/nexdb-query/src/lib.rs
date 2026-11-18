@@ -14,7 +14,7 @@ mod plan;
 mod reader;
 
 pub use exec::{Trace, execute, execute_traced, run};
-pub use plan::{Plan, Scan, plan};
+pub use plan::{BITMAP_MAX_FRACTION_COLUMN, BITMAP_MAX_FRACTION_ROW, Plan, Scan, plan};
 pub use reader::{Batches, Reader};
 
 /// The plan a query would run with (the `EXPLAIN` form is its `Display`).

@@ -304,6 +304,67 @@ fn bitmap_conditions(
         .collect()
 }
 
+/// Phase 24 (ADR 0032 decision 5; spec "The selectivity rule"): the largest share of the
+/// table's rows a bitmap scan may return to replace the row path (a key range or the full row
+/// scan); item 9 may set it from the local sweep (decision 15).
+pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.3;
+
+/// Phase 24: the largest share to replace a covering projection's or the table-columns scan.
+pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.1;
+
+/// Phase 24 (item 8b): the fraction for the path a bitmap scan would replace.
+fn bitmap_fraction(alternative: &Scan) -> f64 {
+    match alternative {
+        Scan::Column { .. } | Scan::TableColumns { .. } => BITMAP_MAX_FRACTION_COLUMN,
+        _ => BITMAP_MAX_FRACTION_ROW,
+    }
+}
+
+/// Phase 24 (item 8b, spec "The selectivity rule"): the automatic bitmap scan, if it beats
+/// `alternative` (what the rules choose without the bitmap index). Each condition is estimated
+/// on its own (`Reader::bitmap_estimate`, no wait); a condition whose index does not cover the
+/// snapshot now is left out of the scan, so its conjunct stays in the residual (known limit).
+/// The scan is chosen if the smallest condition's cardinality (plus own writes) is at most
+/// the fraction of `alternative` times the table's rows (the smallest bitmap total of the
+/// captured roots).
+fn select_bitmap(
+    reader: &impl Reader,
+    table: TableId,
+    def: &TableDef,
+    indexes: &[IndexDef],
+    filter: Option<&BoundExpr>,
+    alternative: &Scan,
+) -> Option<Scan> {
+    let mut covered = Vec::new();
+    let mut best: Option<nexdb_txn::Estimate> = None;
+    for (index, values) in bitmap_conditions(def, indexes, filter) {
+        let one = nexdb_txn::BitmapScan {
+            table,
+            conds: vec![nexdb_txn::FacetSelect {
+                index: index.id,
+                values: values.clone(),
+            }],
+        };
+        if let Some(e) = reader.bitmap_estimate(&one) {
+            best = Some(match best {
+                None => e,
+                Some(b) => nexdb_txn::Estimate {
+                    candidates: b.candidates.min(e.candidates),
+                    rows: b.rows.min(e.rows),
+                },
+            });
+            covered.push((index, values));
+        }
+    }
+    let estimate = best?;
+    #[allow(clippy::cast_precision_loss)]
+    let within = estimate.candidates as f64 <= bitmap_fraction(alternative) * estimate.rows as f64;
+    within.then_some(Scan::Bitmap {
+        conds: covered,
+        estimate: Some(estimate.candidates),
+    })
+}
+
 /// Phase 24: the bitmap scan of every bitmap condition (their intersection), if there is one.
 fn bitmap_scan(def: &TableDef, indexes: &[IndexDef], filter: Option<&BoundExpr>) -> Option<Scan> {
     let conds = bitmap_conditions(def, indexes, filter);
@@ -551,11 +612,26 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, a covering projection, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
-            row => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
-                .or_else(|| bitmap_scan(&def, &indexes, bound.filter.as_ref()))
-                .or_else(|| column_scan(&def, &projections, &needed, &conjuncts))
-                .or_else(|| full_scan(&def, &conjuncts))
-                .unwrap_or(row),
+            // Phase 24 (item 8b): the ordered-index rule keeps priority and captures no bitmap
+            // root; then the bitmap scan only if the selectivity rule prefers it to the path
+            // the rules choose without it.
+            row => match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
+                Some(ordered) => ordered,
+                None => {
+                    let alternative = column_scan(&def, &projections, &needed, &conjuncts)
+                        .or_else(|| full_scan(&def, &conjuncts))
+                        .unwrap_or(row);
+                    select_bitmap(
+                        reader,
+                        table,
+                        &def,
+                        &indexes,
+                        bound.filter.as_ref(),
+                        &alternative,
+                    )
+                    .unwrap_or(alternative)
+                }
+            },
         },
     };
     let residual = residual(&def, bound.filter.as_ref(), &scan);

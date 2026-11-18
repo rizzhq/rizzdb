@@ -331,7 +331,11 @@ fn queries_match_the_reference_on_every_path() {
             st.index.answered_own_writes,
             750,
         ),
-        ("auto fallbacks", st.auto_fallbacks, 340),
+        // Phase 24 (item 8b): the selectivity rule estimates without waiting and takes the
+        // bitmap scan only while its indexes cover the snapshot, so the automatic plan rarely
+        // meets a `NotCovered` at run time any more (49 and 61 in two local runs; the bound
+        // was 340 before); the bound keeps the fallback path exercised.
+        ("auto fallbacks", st.auto_fallbacks, 12),
         (
             "auto on the column path",
             st.auto_paths[AccessPath::Column as usize],

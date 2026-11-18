@@ -661,7 +661,7 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                         .index_stats()
                         .estimate_captures
                         .load(std::sync::atomic::Ordering::Relaxed);
-                    let estimate = txn.bitmap_estimate(&scan).unwrap();
+                    let estimate = txn.bitmap_estimate(&scan).unwrap().candidates;
                     assert!(estimate >= want.len() as u64, "{what}: estimate {estimate}");
                     let distinct: std::collections::BTreeSet<usize> =
                         conds.iter().map(|(c, _)| *c).collect();
@@ -723,7 +723,7 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                     for id in &counted {
                         assert!(ids.binary_search(id).is_ok(), "{what}: {id:?} missing");
                     }
-                    let estimate = txn.facet_candidates_estimate(&request).unwrap();
+                    let estimate = txn.facet_candidates_estimate(&request).unwrap().candidates;
                     assert!(
                         estimate >= fetched.len() as u64,
                         "{what}: candidates estimate {estimate} < {}",
