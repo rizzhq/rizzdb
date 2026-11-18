@@ -393,9 +393,13 @@ counted indexes) container operations plus O(values of the counted indexes × co
   columns (as `committed_matches`, `index.rs:1972`); the rows of `W` are taken from their
   images if they meet every condition. The recheck set is therefore `(C ∩ ⋃D) ∪ W`. The needed
   columns are fetched as `index_scan_unguarded` does (`index.rs:2109`).
-- **Estimate:** `min` over conditions of `Σ_v bitmaps[v].len()` from the captured roots,
-  O(conditions × values), plus `|W|` of the table. Table rows: the largest captured root's
-  `rows`.
+- **Estimate** (amended by items 6c and 8b, notes 7 and 10): `bitmap_estimate` returns
+  `Estimate { candidates, rows }`: `candidates` is `min` over conditions of `Σ_v
+  bitmaps[v].len()` from the captured roots, O(conditions × values), plus `|W|` of the
+  table; `rows`, the table's rows, is the smallest total of a captured root's bitmap lengths
+  (every row visible at a covered snapshot has a bit in every index) plus `|W|`, not the
+  largest captured root's `rows` (the rows that exist now, below an older snapshot's when
+  the table shrank since).
 
 #### The selectivity rule
 
@@ -406,10 +410,12 @@ In `plan` (`plan.rs:449`), automatic selection:
 2. otherwise, if any bitmap condition exists, the alternative `A` is what today's rule would
    choose without the bitmap index: a covering projection, the table-columns scan, the row
    path's range or the full row scan;
-3. the bitmap scan is chosen if `bitmap_estimate ≤ fraction(A) × rows`, with
+3. each bitmap condition is estimated on its own (`bitmap_estimate` of a one-condition scan,
+   no wait); the covered conditions form the scan, which is chosen if the smallest of their
+   `candidates` is at most `fraction(A) × rows`, `rows` the smallest of their `rows`, with
    `fraction(A) = BITMAP_MAX_FRACTION_COLUMN` (default 0.1) for a projection or table-columns
-   scan and `BITMAP_MAX_FRACTION_ROW` (default 0.3) for the row path; else `A`. Each
-   `bitmap_estimate` that captures a root counts one `IndexStats::estimate_captures`.
+   scan and `BITMAP_MAX_FRACTION_ROW` (default 0.3) for the row path; else `A`. Each root an
+   estimate captures counts one `IndexStats::estimate_captures`.
 
 A forced `AccessPath::Index` takes the bitmap scan whatever the estimate. `NotCovered` falls
 back as today (`Trace::fallback`). Item 9 may set both fractions from the local sweep; the
@@ -725,7 +731,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | `7aab945`, `321f2f0` |
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | `38f9caa` |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Implemented (note 9) | `448a816` |
-| 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Implemented (note 10) | |
+| 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Implemented (note 10) | `6de108d`, review fixes |
 | 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Pending | |
 | 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Pending | |
 | 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Pending | |
@@ -1230,7 +1236,15 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      and over `side_v`, each with a random filter and a random selection on that index (1–3
      values each, one of them a value no row holds, drawn from a generator seeded by the
      recovered timestamp, so the driver's own draws and the pinned seeds are unchanged), and
-     compares `matched` and the counts with counting the row store's scan.
+     compares `matched` and the counts with counting the row store's scan. Each check is a
+     request over **one index** (its filter, selection and count on the same index); requests
+     over several indexes are covered by the model differential.
+   - **Review of items 7–8b (L6):** `RebuildIndex` also rebuilds `lines(sku)` in the engine
+     target, and the differential requires at least 12 `lines` requests over both indexes
+     answered while exactly one of them had a non-empty dirty set (one index rechecks, the
+     other does not; 50–59 in three local runs), at least one `lines(sku)` rebuild, and at
+     least 140 `lines` reads answered by the engine after one (584–616). The rebuilds raise
+     the scan fallbacks to about 120 a run, still below a tenth of the engine answers.
    - **Campaign (exit 6, local, `release-checked`):** seeds 1000–1199 of `nexdb-experiment
      crash --rows 300 --iterations 2` per storage, `--async-percent 0` and `50`: 1 200 runs, all pass (each recovery checks both indexes' filtered counts).
 9. **Item 8a** (`crates/nexdb-query/src/plan.rs`, `exec.rs`).
@@ -1331,6 +1345,39 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       waiting and takes the bitmap scan only while its indexes cover the snapshot, so a
       run-time `NotCovered` has become rare (49 and 61 fallbacks in two local runs); every
       other bound holds (for example 4 866 automatic index plans against a bound of 3 200).
+    - **The rows bound is an upper bound too** (review of items 7–8b, L7): a dirty row may hold
+      bits for several values, and committed rows the snapshot does not see still hold bits,
+      so `rows` can exceed the snapshot's rows. A large `rows` raises `fraction × rows`, which
+      leans the rule toward the bitmap scan when D is large; it never makes the result wrong.
+    - **Review of items 7–8b.**
+      - M1: the run-time `NotCovered` of an automatic bitmap plan is tested again. The
+        facet-capture hook now runs before and after each capture (`FacetCapture::Before`,
+        `After`). `an_automatic_bitmap_plan_falls_back_on_not_covered_at_run`
+        (`tests/bitmap_planner.rs`) plans a bitmap scan of two conditions whose residual
+        keeps only `e <> 7`, rebuilds the index just before the run's capture, and checks
+        `Trace::fallback`, the fallback's path (the row path; the table-columns scan on the
+        column-primary table) and the result against the forced row path, which applies the
+        two dropped conjuncts. In `queries_match_the_reference_on_every_path` a hook armed
+        around the automatic run only rebuilds the index before every third capture, and
+        fallbacks are counted by the plan's first path: bitmap plans' fallbacks have their own
+        bound, 95 (382 in a local run); the other plans' fallbacks keep a bound of 12 (44, 49
+        and 61 in three runs, all projection fallbacks). **Why 340 → 12:** before the rule an
+        automatic index plan was chosen whatever the index's coverage and fell back when the
+        run found it not covered; the rule now estimates without waiting and picks a bitmap
+        scan only while its index covers the snapshot, so without the hook almost no bitmap
+        plan meets `NotCovered`, and the old count's bitmap share disappeared.
+      - M2: `bitmap_plans_equal_the_row_path` counts automatic and forced bitmap plans apart,
+        at least 13 and 29 per history (the smallest of 96 local histories: 53 automatic on
+        column-primary tables, 117 forced); the indexed columns now draw from 12 values, so a
+        value holds about 8 % of the rows and automatic plans occur against the column
+        fraction too.
+      - L3: `forced_paths_fail_instead_of_falling_back` checks again that after the catch-up
+        an automatic plan is a bitmap scan without a fallback, with 20 more rows so that
+        'café' (1 of 27) is within both fractions.
+      - L4: the 8a `explain` goldens use forced plans (`(forced)`, no estimate), so they do
+        not depend on the rule's `≤` on an empty table.
+      - L5: the normative text of "Bitmap scan" and "The selectivity rule" states the
+        smallest-bitmap-total rows bound and the per-condition estimates.
 
 ## Review log
 

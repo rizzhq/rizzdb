@@ -53,6 +53,14 @@ pub struct EngineTarget<'e> {
     /// Phase 24: facet ops whose snapshot an involved index did not cover (answered from the
     /// scan, as `facets_by_scan` does for `Facets`).
     pub facet_fallbacks: usize,
+    /// Phase 24 (review of items 7–8b, L6): engine-answered `lines` counts over both indexes
+    /// while exactly one of them had a non-empty dirty set (one index rechecks, the other
+    /// does not).
+    pub lines_one_dirty: usize,
+    /// Phase 24: `RebuildIndex` ops that also rebuilt `lines(sku)`.
+    pub lines_rebuilds: usize,
+    /// Phase 24: engine-answered `lines` facet ops after a `lines(sku)` rebuild.
+    pub lines_reads_after_rebuild: usize,
 }
 
 /// A uniform draw in [0, 1) from a splitmix64 counter.
@@ -102,6 +110,9 @@ impl<'e> EngineTarget<'e> {
             lines_indexes: None,
             facet_reads: 0,
             facet_fallbacks: 0,
+            lines_one_dirty: 0,
+            lines_rebuilds: 0,
+            lines_reads_after_rebuild: 0,
         }
     }
 
@@ -455,6 +466,11 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
     fn rebuild_index(&mut self) {
         self.engine.rebuild_index(ITEMS_INDEX);
+        // Phase 24 (review of items 7–8b, L6): one `lines` index is rebuilt too.
+        if let Some([sku, _]) = self.lines_indexes {
+            self.engine.rebuild_index(sku);
+            self.lines_rebuilds += 1;
+        }
     }
     fn create_lines_indexes(&mut self, lines: TableId) {
         let sku = self
@@ -488,6 +504,17 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             ));
         }
         self.facet_reads += 1;
+        if facet == FacetTable::Lines {
+            self.lines_reads_after_rebuild += usize::from(self.lines_rebuilds > 0);
+            if positions.contains(&0) && positions.contains(&1) {
+                let dirty = self
+                    .facet_indexes(facet)
+                    .iter()
+                    .map(|i| self.engine.index_dirty_len(*i).unwrap_or(0) > 0)
+                    .collect::<Vec<_>>();
+                self.lines_one_dirty += usize::from(dirty[0] != dirty[1]);
+            }
+        }
         let indexes = self.facet_indexes(facet);
         let request = nexdb_txn::FacetRequest {
             table,

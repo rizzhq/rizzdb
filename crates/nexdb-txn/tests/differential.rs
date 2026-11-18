@@ -180,6 +180,9 @@ fn batched_reads_match_the_model_on_every_storage() {
 /// check `matched`.
 #[test]
 fn facet_histories_match_the_model_on_every_storage() {
+    // About a quarter of three local runs' smallest counts (50 and 584).
+    const LINES_ONE_DIRTY: usize = 12;
+    const LINES_AFTER_REBUILD: usize = 140;
     use nexdb_model::history::{FacetTable, Op};
     let plain = HistoryConfig {
         gc_ratio: 0.05,
@@ -193,6 +196,9 @@ fn facet_histories_match_the_model_on_every_storage() {
         ..plain.clone()
     };
     let (mut reads, mut fallbacks) = (0, 0);
+    // Review of items 7–8b (L6): lines counts with one index dirty and the other clean, and
+    // lines reads after a `lines(sku)` rebuild.
+    let (mut one_dirty, mut rebuilds, mut after_rebuild) = (0, 0, 0);
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
     for cfg in [reference_config(), config(), column_config()] {
         seed::for_each_seed(150, |s| {
@@ -248,15 +254,25 @@ fn facet_histories_match_the_model_on_every_storage() {
             }
             reads += target.facet_reads;
             fallbacks += target.facet_fallbacks;
+            one_dirty += target.lines_one_dirty;
+            rebuilds += target.lines_rebuilds;
+            after_rebuild += target.lines_reads_after_rebuild;
         });
     }
-    eprintln!("{seen:#?} engine reads {reads}, scan fallbacks {fallbacks}");
+    eprintln!(
+        "{seen:#?} engine reads {reads}, scan fallbacks {fallbacks}, one index dirty \
+         {one_dirty}, lines rebuilds {rebuilds}, reads after one {after_rebuild}"
+    );
     if seed::env_seed().is_none() {
         assert_eq!(seen.len(), 5, "every kind: {seen:?}");
         assert!(seen.values().all(|n| *n >= 20), "{seen:?}");
         assert!(
             reads > 10 * fallbacks.max(1),
             "{reads} engine reads, {fallbacks} fallbacks"
+        );
+        assert!(
+            one_dirty >= LINES_ONE_DIRTY && rebuilds > 0 && after_rebuild >= LINES_AFTER_REBUILD,
+            "one index dirty {one_dirty}, rebuilds {rebuilds}, reads after a rebuild {after_rebuild}"
         );
     }
 }

@@ -404,10 +404,14 @@ impl Txn<'_> {
     /// builds `F` and the selections' sets.
     fn facet_sets<'p>(&self, plan: &'p Plan, r: &FacetRequest, wait: bool) -> Result<Sets<'p>> {
         let mut roots = BTreeMap::new();
+        let hook = self.engine.config.test.facet_capture.as_ref();
         for (i, def) in &plan.indexes {
+            if let Some(hook) = hook {
+                hook.run(*i, crate::testing::FacetCapture::Before);
+            }
             roots.insert(*i, self.index_capture(def, wait)?);
-            if let Some(hook) = &self.engine.config.test.facet_capture {
-                hook.run(*i);
+            if let Some(hook) = hook {
+                hook.run(*i, crate::testing::FacetCapture::After);
             }
         }
         let cond = |s: &FacetSelect| {

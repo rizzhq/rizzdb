@@ -54,10 +54,17 @@ fn value(c: usize, v: i64) -> Value {
 
 const NAMES: [&str; 7] = ["id", "a", "b", "c", "d", "e", "f"];
 
+/// The values of slot `c` are `0..domain(c)`: 12 for the indexed `a`–`d` (review of items
+/// 7–8b, M2: a value holds about 8 % of the rows, so automatic bitmap plans occur against the
+/// column fraction too), 4 for `e`.
+fn domain(c: usize) -> i64 {
+    if c == 5 { 4 } else { 12 }
+}
+
 fn random_row(rng: &mut ChaCha8Rng, k: i64) -> Row {
     let mut values = vec![Value::Int64(k)];
     for c in 1..=5 {
-        values.push(value(c, rng.random_range(0..4)));
+        values.push(value(c, rng.random_range(0..domain(c))));
     }
     values.push(if rng.random_bool(0.2) {
         Value::Null
@@ -103,7 +110,10 @@ fn write(tx: &mut Txn<'_>, t: TableId, rng: &mut ChaCha8Rng, k: i64) {
                 tx.update_columns(
                     t,
                     id,
-                    &[(ColumnId::new(c as u16), value(c, rng.random_range(0..4)))],
+                    &[(
+                        ColumnId::new(c as u16),
+                        value(c, rng.random_range(0..domain(c))),
+                    )],
                 )
                 .unwrap();
             }
@@ -164,10 +174,11 @@ fn random_query(rng: &mut ChaCha8Rng) -> Query {
 }
 
 /// Every path the planner offers for `q` (automatic and forced) answers like the forced row
-/// path; returns whether the automatic plan or the forced index plan was a bitmap scan.
-fn check(e: &Engine, tx: &Txn<'_>, indexes: &[IndexId], q: &Query, what: &str) -> bool {
+/// path; returns whether the automatic plan, and whether the forced index plan, was a bitmap
+/// scan (review of items 7–8b, M2: counted apart).
+fn check(e: &Engine, tx: &Txn<'_>, indexes: &[IndexId], q: &Query, what: &str) -> (bool, bool) {
     let row = execute(tx, &q.clone().force_access_path(AccessPath::Row));
-    let mut bitmap = false;
+    let (mut auto, mut forced_bitmap) = (false, false);
     for force in [
         None,
         Some(AccessPath::Index),
@@ -187,11 +198,16 @@ fn check(e: &Engine, tx: &Txn<'_>, indexes: &[IndexId], q: &Query, what: &str) -
             got => {
                 assert_eq!(got.map(|(r, _)| r), row.clone(), "{what} {force:?}: {q:?}");
                 let text = explain(tx, &forced).unwrap().to_string();
-                bitmap |= text.contains("BitmapScan");
+                if text.contains("BitmapScan") {
+                    match force {
+                        None => auto = true,
+                        _ => forced_bitmap = true,
+                    }
+                }
             }
         }
     }
-    bitmap
+    (auto, forced_bitmap)
 }
 
 macro_rules! on_storages {
@@ -213,6 +229,12 @@ macro_rules! on_storages {
     )*};
 }
 
+/// Per seed: automatic bitmap plans, about a quarter of the smallest of 96 local histories
+/// (53, column-primary; 117 and 127 on LSM and reference tables).
+const AUTO_BITMAPS: usize = 13;
+/// Per seed: forced bitmap plans (smallest of the same histories: 117).
+const FORCED_BITMAPS: usize = 29;
+
 /// The property test of exit 3 (item 8a): random histories, then queries at a pinned
 /// snapshot, the current one and in a transaction with own writes; every offered path equals
 /// the row path, and some plans are bitmap scans over several conditions.
@@ -223,7 +245,7 @@ fn bitmap_plans_equal_the_row_path(storage: RowStorage) {
         for _ in 0..40 {
             commit_random(&e, t, &mut rng);
         }
-        let mut bitmaps = 0;
+        let (mut auto, mut forced) = (0, 0);
         for round in 0..5 {
             let pinned = e.begin_read_only();
             for _ in 0..8 {
@@ -243,18 +265,24 @@ fn bitmap_plans_equal_the_row_path(storage: RowStorage) {
                 let query = random_query(&mut rng);
                 for (txn, what) in [(&pinned, "pinned"), (&current, "current"), (&tx, "own")] {
                     let what = format!("{storage:?} seed {seed} round {round} q {q} {what}");
-                    bitmaps += usize::from(check(&e, txn, &indexes, &query, &what));
+                    let (a, f) = check(&e, txn, &indexes, &query, &what);
+                    auto += usize::from(a);
+                    forced += usize::from(f);
                 }
             }
         }
-        assert!(bitmaps > 50, "seed {seed}: {bitmaps} bitmap plans");
+        assert!(
+            auto >= AUTO_BITMAPS && forced >= FORCED_BITMAPS,
+            "{storage:?} seed {seed}: {auto} automatic and {forced} forced bitmap plans"
+        );
     });
 }
 
 on_storages!(bitmap_plans_equal_the_row_path);
 
-/// Item 8a: conditions and the residual, in `explain`. An equality and an `OR` of equalities
-/// on two indexed columns become one bitmap scan of both; a range, an equality on the
+/// Item 8a: conditions and the residual, in `explain` (forced plans, so the goldens do not
+/// depend on the selectivity rule; review of items 7–8b, L4). An equality and an `OR` of
+/// equalities on two indexed columns become one bitmap scan of both; a range, an equality on the
 /// unindexed `e` and an `OR` across columns stay in the residual; an exactly answered
 /// conjunct leaves it, also for the `Date` and `Decimal` columns.
 #[test]
@@ -267,8 +295,9 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                 .filter(col("a").eq(lit(1)).or(col("a").eq(lit(2))))
                 .filter(col("b").eq(lit("x1")))
                 .select(["id"])
+                .force_access_path(AccessPath::Index)
         ),
-        "Project [id]\n  BitmapScan t_a in (1, 2) ∧ t_b in ('x1') est=0\n"
+        "Project [id]\n  BitmapScan t_a in (1, 2) ∧ t_b in ('x1') (forced)\n"
     );
     assert_eq!(
         text(
@@ -278,8 +307,9 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                 .filter(col("a").lt(lit(3)))
                 .filter(col("b").eq(lit("x1")).or(col("c").eq(lit(value(3, 1)))))
                 .select(["id"])
+                .force_access_path(AccessPath::Index)
         ),
-        "Project [id]\n  Filter (((e = 2) AND (a < 3)) AND ((b = 'x1') OR (c = date'1970-01-02')))\n    BitmapScan t_a in (1) est=0\n"
+        "Project [id]\n  Filter (((e = 2) AND (a < 3)) AND ((b = 'x1') OR (c = date'1970-01-02')))\n    BitmapScan t_a in (1) (forced)\n"
     );
     assert_eq!(
         text(
@@ -291,8 +321,9 @@ fn bitmap_conditions_and_the_residual_in_explain() {
                         .or(col("d").eq(lit(value(4, 3))))
                 )
                 .select(["id"])
+                .force_access_path(AccessPath::Index)
         ),
-        "Project [id]\n  BitmapScan t_c in (date'1970-01-03') ∧ t_d in (decimal'0.25', decimal'0.75') est=0\n"
+        "Project [id]\n  BitmapScan t_c in (date'1970-01-03') ∧ t_d in (decimal'0.25', decimal'0.75') (forced)\n"
     );
     // The primary-key point keeps priority; its bitmap conjunct stays residual.
     assert_eq!(
@@ -336,11 +367,16 @@ fn rule_a(id: i64) -> i64 {
 /// (column-primary), each with bitmap indexes on `a` and `b` built after the load (clean), and
 /// an ordered index on `tr(e)`.
 fn rule_engine() -> Engine {
+    rule_engine_with(nexdb_txn::TestHooks::default())
+}
+
+fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
     let e = Engine::create(
         Arc::new(SimVfs::new(8)),
         EngineConfig {
             row_storage: RowStorage::Lsm,
             column_primary_tables: vec!["tc".to_owned()],
+            test,
             ..EngineConfig::default()
         },
     )
@@ -542,4 +578,64 @@ fn the_selectivity_rules_known_limits() {
         .filter(col("b").eq(lit(0)))
         .select(["id"]);
     assert!(planned(&pinned, &only_b).contains("TableColumnsScan tc"));
+}
+
+/// Review of items 7–8b (M1): an automatic bitmap plan (chosen on covered estimates) meets
+/// `NotCovered` at run, because its index is rebuilt just before the run's capture (the
+/// facet-capture hook): the run falls back to the row path (`Trace::fallback`), which applies
+/// the conjuncts the bitmap plan's residual had dropped, and answers like the forced row
+/// path, on the row table and the column-primary one.
+#[test]
+fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
+    let hook = nexdb_txn::testing::FacetCaptureHook::new();
+    let e = Arc::new(rule_engine_with(nexdb_txn::TestHooks {
+        facet_capture: Some(hook.clone()),
+        ..nexdb_txn::TestHooks::default()
+    }));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (weak, flag) = (Arc::downgrade(&e), armed.clone());
+    hook.set(Some(Arc::new(move |i, phase| {
+        if phase == nexdb_txn::testing::FacetCapture::Before
+            && flag.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            weak.upgrade().expect("the engine").rebuild_index(i);
+        }
+    })));
+    for t in ["tr", "tc"] {
+        let tx = e.begin_read_only();
+        let q = Query::table(t)
+            .filter(col("a").eq(lit(0)))
+            .filter(col("b").eq(lit(0)))
+            .filter(col("e").ne(lit(7)))
+            .select(["id", "a", "b"]);
+        // The plan: a bitmap scan of both conditions, whose residual dropped them.
+        let text = explain(&tx, &q).unwrap().to_string();
+        assert!(
+            text.contains(&format!(
+                "Filter (e <> 7)\n    BitmapScan {t}_a in (0) ∧ {t}_b in (0)"
+            )),
+            "{text}"
+        );
+        let row = execute(&tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();
+        armed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (result, trace) = execute_traced(&tx, &q).unwrap();
+        assert!(
+            !armed.load(std::sync::atomic::Ordering::Relaxed),
+            "the hook fired"
+        );
+        assert!(trace.fallback, "{t}: {trace:?}");
+        assert_eq!(
+            trace.path,
+            if t == "tc" {
+                AccessPath::TableColumns
+            } else {
+                AccessPath::Row
+            },
+            "{t}: the fallback's path"
+        );
+        assert_eq!(result, row, "{t}");
+        assert_eq!(result.row_count(), 86, "{t}: a = 0, b = 0, e <> 7");
+        drop(tx);
+        while e.maintain() != nexdb_txn::Step::Idle {}
+    }
 }
