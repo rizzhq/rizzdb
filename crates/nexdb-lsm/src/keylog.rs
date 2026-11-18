@@ -283,11 +283,22 @@ impl KeyLogRoot {
             Some((bts, bowner)) => ts > *bts || (ts == *bts && *bowner == TOMBSTONE),
         };
         let mut best: Option<(u64, u64)> = None;
-        for (k, ts, owner) in self.tail() {
-            if &*k == key && ts <= at && better(&best, (ts, owner)) {
-                best = Some((ts, owner));
-            }
-        }
+        // Phase 23 item 13b (the carried Phase 22 warm point-read regression; a callgrind
+        // profile of `lsm-reads`): the tail scan borrows each entry instead of cloning its
+        // `Arc` (an atomic increment and decrement per entry, about 400 per point read), and
+        // rejects on the first eight bytes before a full comparison.
+        let head = key.first_chunk::<8>();
+        self.log
+            .for_each_in(self.sealed, self.len, |(k, ts, owner)| {
+                if let (Some(a), Some(b)) = (k.first_chunk::<8>(), head)
+                    && a != b
+                {
+                    return;
+                }
+                if **k == *key && *ts <= at && better(&best, (*ts, *owner)) {
+                    best = Some((*ts, *owner));
+                }
+            });
         for run in self.runs.iter() {
             if let Some((_, ts, owner)) = run.newest(key, at)
                 && better(&best, (*ts, *owner))

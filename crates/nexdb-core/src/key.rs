@@ -68,9 +68,35 @@ impl IndexColumn {
 
 /// An encoded key: the memcomparable encoding of one value per key column (ADR 0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
-/// One allocation per encoded key; clones share it (Phase 22 spec, decision 16).
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Key(Arc<[u8]>);
+///
+/// Phase 23 item 13b (Phase 22 decision 16's remedy for the carried warm point-read
+/// regression): a key of at most [`Key::INLINE`] bytes is held inline, without an
+/// allocation; a longer one is one shared allocation that clones share. Equality, hashing
+/// and order are those of the bytes, whichever form holds them.
+#[derive(Clone)]
+pub struct Key(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Inline { len: u8, bytes: [u8; Key::INLINE] },
+    Shared(Arc<[u8]>),
+}
+
+impl PartialEq for Key {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
+impl Eq for Key {}
+
+impl std::hash::Hash for Key {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bytes().hash(state);
+    }
+}
 
 impl Ord for Key {
     /// Byte order (ADR 0025). Keys of eight bytes or more compare their first eight as one
@@ -78,7 +104,7 @@ impl Ord for Key {
     /// ordered maps of keys compare many times per lookup), then the rest.
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let (a, b) = (&*self.0, &*other.0);
+        let (a, b) = (self.bytes(), other.bytes());
         if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
             let o = u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
             if o.is_ne() {
@@ -98,6 +124,33 @@ impl PartialOrd for Key {
 }
 
 impl Key {
+    /// The longest key held inline (a `Key` is then 24 bytes, as the shared form's fat
+    /// pointer plus its tag; an `Int64`, `Date` or `Timestamp` key, a composite of two, and an
+    /// index entry of one fixed-width column fit).
+    pub const INLINE: usize = 22;
+
+    #[inline]
+    fn new(bytes: &[u8]) -> Key {
+        if bytes.len() <= Self::INLINE {
+            let mut inline = [0; Self::INLINE];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            Key(Repr::Inline {
+                len: u8::try_from(bytes.len()).expect("an inline length"),
+                bytes: inline,
+            })
+        } else {
+            Key(Repr::Shared(Arc::from(bytes)))
+        }
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Repr::Shared(b) => b,
+        }
+    }
+
     /// The key of `values`, one per entry of `types` (the key columns' types, in key order).
     ///
     /// # Errors
@@ -137,7 +190,7 @@ impl Key {
     /// The key's values for the key columns' `types`; `None` if the bytes are not exactly the
     /// encoding of one value of each type (corruption reporting). Total: never panics.
     pub fn decode_typed(&self, types: &[DataType]) -> Option<Vec<Value>> {
-        let mut rest: &[u8] = &self.0;
+        let mut rest: &[u8] = self.bytes();
         let mut out = Vec::with_capacity(types.len());
         for &t in types {
             let (v, tail) = decode_component(rest, t)?;
@@ -237,7 +290,7 @@ impl Key {
     /// The tuple and the row of an ordered-index entry of `cols`; `None` unless the bytes are
     /// exactly one entry (corruption reporting). Total: never panics.
     pub fn decode_index(&self, cols: &[IndexColumn]) -> Option<(Vec<Value>, RowId)> {
-        let mut rest: &[u8] = &self.0;
+        let mut rest: &[u8] = self.bytes();
         let mut out = Vec::with_capacity(cols.len());
         for c in cols {
             let (v, tail) = decode_index_component(rest, *c)?;
@@ -252,7 +305,8 @@ impl Key {
     /// the Bloom filter key and the uniqueness prefix, ADR 0029 decision 3). The whole key if it
     /// is shorter than the suffix.
     pub fn index_prefix(&self) -> &[u8] {
-        &self.0[..self.0.len().saturating_sub(ROW_SUFFIX)]
+        let b = self.bytes();
+        &b[..b.len().saturating_sub(ROW_SUFFIX)]
     }
 
     /// For messages: [`Key::display_typed`] with `def`'s key types.
@@ -261,24 +315,26 @@ impl Key {
     }
 
     /// The encoded bytes.
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.bytes()
     }
 
     /// A key from stored bytes (key-tree entries); validity is checked by
     /// [`Key::decode_typed`] where needed.
     pub fn from_bytes(bytes: &[u8]) -> Key {
-        Key(Arc::from(bytes))
+        Key::new(bytes)
     }
 
     /// The shortest byte string above every string that starts with this key's bytes: the
     /// bytes without their trailing `0xFF`s, with the last remaining byte incremented. `None`
     /// if the bytes are all `0xFF` (or empty): no string is above all their extensions.
     pub fn succ(&self) -> Option<Key> {
-        let keep = self.0.iter().rposition(|&b| b != 0xFF)?;
-        let mut out = self.0[..=keep].to_vec();
+        let b = self.bytes();
+        let keep = b.iter().rposition(|&b| b != 0xFF)?;
+        let mut out = b[..=keep].to_vec();
         out[keep] += 1;
-        Some(Key(Arc::from(out)))
+        Some(Key::new(&out))
     }
 
     /// For messages: the decoded tuple for `types` (one value bare, several in parentheses,
@@ -290,7 +346,7 @@ impl Key {
                 let parts: Vec<String> = values.iter().map(Value::literal_text).collect();
                 format!("({})", parts.join(", "))
             }
-            None => format!("key {}", hex(&self.0)),
+            None => format!("key {}", hex(self.bytes())),
         }
     }
 }
@@ -308,7 +364,7 @@ pub(crate) fn key_column_error(def: &TableDef, e: Error) -> Error {
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Key({})", hex(&self.0))
+        write!(f, "Key({})", hex(self.bytes()))
     }
 }
 
@@ -322,8 +378,8 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Key bytes being encoded: on the stack up to [`KeyBuf::STACK`] bytes (every key of
-/// fixed-width components up to eight of them, and short texts), so that the key costs one
-/// allocation (its `Arc`); longer keys spill to a vector.
+/// fixed-width components up to eight of them, and short texts), so that the key costs at
+/// most one allocation (its `Arc`, none for an inline key); longer keys spill to a vector.
 struct KeyBuf {
     stack: [u8; KeyBuf::STACK],
     len: usize,
@@ -361,8 +417,8 @@ impl KeyBuf {
 
     fn into_key(self) -> Key {
         match self.heap {
-            Some(heap) => Key(Arc::from(heap)),
-            None => Key(Arc::from(&self.stack[..self.len])),
+            Some(heap) => Key::new(&heap),
+            None => Key::new(&self.stack[..self.len]),
         }
     }
 }
@@ -751,6 +807,28 @@ pub(crate) mod tests {
             "date'2024-10-04'"
         );
         assert_eq!(format!("{:?}", Key::from_bytes(&[0, 0xab])), "Key(00ab)");
+        // Item 13b: inline and shared keys compare, hash and order by their bytes alone.
+        let hash = |k: &Key| {
+            use std::hash::{BuildHasher, BuildHasherDefault};
+            BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(k)
+        };
+        for n in [0, 1, 8, Key::INLINE - 1, Key::INLINE, Key::INLINE + 1, 64] {
+            let bytes: Vec<u8> = (0..n).map(|i| u8::try_from(i * 7 % 251).unwrap()).collect();
+            let k = Key::from_bytes(&bytes);
+            assert_eq!(k.as_bytes(), &bytes[..]);
+            assert_eq!(k.clone(), k);
+            assert_eq!(hash(&k), hash(&k.clone()));
+            let mut longer = bytes.clone();
+            longer.push(0);
+            let l = Key::from_bytes(&longer);
+            assert!(k < l && l > k && k != l, "{n}");
+            assert_eq!(k.cmp(&l), bytes.cmp(&longer));
+        }
+        assert!(
+            std::mem::size_of::<Key>() <= 24,
+            "{}",
+            std::mem::size_of::<Key>()
+        );
         // A write conflict names the encoded key in hex, a row by its id.
         let conflict = |target| {
             crate::Error::WriteConflict {

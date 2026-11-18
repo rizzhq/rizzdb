@@ -317,6 +317,37 @@ impl<T: Clone> Arena<T> {
         slot.expect("arena slot set before the root that covers it")
     }
 
+    /// `f` of the value at `i`, borrowed (no clone).
+    ///
+    /// # Panics
+    ///
+    /// As [`Arena::get`].
+    #[inline]
+    pub fn with<R>(&self, i: usize, f: impl FnOnce(&T) -> R) -> R {
+        self.chunks[i / self.chunk_entries][i % self.chunk_entries]
+            .with(|slot| f(slot.expect("arena slot set before the root that covers it")))
+    }
+
+    /// `f` of each value at `start..end`, in order, borrowed (no clone; one chunk lookup per
+    /// chunk, not per slot).
+    ///
+    /// # Panics
+    ///
+    /// As [`Arena::get`].
+    #[inline]
+    pub fn for_each_in(&self, start: usize, end: usize, mut f: impl FnMut(&T)) {
+        let ce = self.chunk_entries;
+        let mut i = start;
+        while i < end {
+            let (chunk, at) = (i / ce, i % ce);
+            let n = (ce - at).min(end - i);
+            for slot in &self.chunks[chunk][at..at + n] {
+                slot.with(|v| f(v.expect("arena slot set before the root that covers it")));
+            }
+            i += n;
+        }
+    }
+
     /// Slots per chunk.
     pub fn chunk_entries(&self) -> usize {
         self.chunk_entries
@@ -693,4 +724,27 @@ impl DeltaWriter {
 /// The raw value of a `Float64` as a canonical float.
 pub(crate) fn float_of(raw: u64) -> F64 {
     F64::new(f64::from_bits(raw))
+}
+
+#[cfg(all(test, not(loom)))]
+mod arena_tests {
+    use super::ArenaWriter;
+
+    /// Phase 23 item 13b: `Arena::for_each_in` and `Arena::with` see what `Arena::get` sees,
+    /// across chunk boundaries and for empty ranges.
+    #[test]
+    fn borrowed_reads_equal_get() {
+        let mut w = ArenaWriter::new(4);
+        for v in 0..11u64 {
+            w.push(v * 10);
+        }
+        let a = w.arena();
+        for (start, end) in [(0, 11), (3, 9), (4, 8), (5, 5), (10, 11), (0, 0)] {
+            let mut seen = Vec::new();
+            a.for_each_in(start, end, |v| seen.push(*v));
+            let want: Vec<u64> = (start..end).map(|i| a.get(i)).collect();
+            assert_eq!(seen, want, "{start}..{end}");
+        }
+        assert!((0..11).all(|i| a.with(i, |v| *v) == a.get(i)));
+    }
 }
