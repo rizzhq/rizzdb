@@ -60,6 +60,58 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
     );
 }
 
+/// Review of Phase 24b item 0: in `--ops` mode the window is the whole run, so the facet
+/// reads' root captures equal the roots their requests name exactly (pre shape: five, plus
+/// brand and the stock band when drawn; one per `facet_global`), and the per-op line is
+/// about 6. The derived-column lines count the run's price changes and stock commits.
+#[test]
+fn ops_mode_counts_every_facet_root_capture() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 1_000, 19);
+    let opts = eshop::EshopOpts {
+        products: 1_000,
+        clients: 2,
+        ops: Some(600),
+        seed: 19,
+        analytics: false,
+        ..eshop::EshopOpts::default()
+    };
+    let report = eshop::run(&engine, &shop, &opts);
+    let count = |op: eshop::Op| {
+        report
+            .ops
+            .iter()
+            .find(|(o, _)| *o == op)
+            .map_or(0, |(_, st)| st.count)
+    };
+    // Six operation kinds cycled: 100 facet operations per client.
+    assert_eq!(count(eshop::Op::Facet), 200);
+    assert_eq!(count(eshop::Op::FacetGlobal), 200);
+    assert_eq!(report.facet_root_captures, report.facet_roots_expected);
+    #[allow(clippy::cast_precision_loss)]
+    let exact = (report.facet_roots_expected - 200) as f64 / 200.0;
+    eprintln!("facet roots captured/op: {exact:.3}");
+    assert!(
+        (report.facet_roots_per_op - exact).abs() < 1e-9,
+        "{} against {exact}",
+        report.facet_roots_per_op
+    );
+    assert!(
+        (5.7..=6.3).contains(&report.facet_roots_per_op),
+        "{}",
+        report.facet_roots_per_op
+    );
+    assert!(
+        report.price_changes > 0 && report.stock_commits > 0,
+        "{report:?}"
+    );
+    assert!(
+        report.facet_dirty_inserts[6] <= report.stock_commits,
+        "{:?}",
+        report.facet_dirty_inserts
+    );
+}
+
 /// Phase 23 item 13 (exit 8): after a run (orders inserted by checkouts), the history query
 /// through `orders_customer_created` returns, for every customer, the customer's orders sorted
 /// by `created` descending (ties in `RowId` order) and cut at 20, as a client-side sort of a
@@ -142,13 +194,20 @@ fn facet_emulation_equals_a_scan_oracle() {
         .expect("scan")
         .into_iter()
         .map(|(_, row)| {
-            // brand, category, color, size, material, price band, stock band (Phase 24b)
-            [1, 2, 3, 4, 5, 7, 20]
+            // brand, category, color, size, material, price band, stock, stored stock band
+            let mut r = [1, 2, 3, 4, 5, 7, 8, 20]
                 .map(|c| match row.values()[c] {
                     Value::Int64(v) => v,
                     ref other => panic!("column {c}: {other:?}"),
                 })
-                .to_vec()
+                .to_vec();
+            // Phase 24b (review of item 0): the oracle's band is derived from `stock` (the
+            // band under the bound 1), and the stored `stock_band` must agree with it.
+            let band = i64::from(r[6] >= 1);
+            assert_eq!(r[7], band, "stored stock_band of stock {}", r[6]);
+            r[6] = band;
+            r.truncate(7);
+            r
         })
         .collect();
     drop(tx);
@@ -179,8 +238,9 @@ fn facet_emulation_equals_a_scan_oracle() {
         (matched, counts.map(|m| m.into_iter().collect::<Vec<_>>()))
     };
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(13);
+    let mut in_stock_rng = rand_chacha::ChaCha8Rng::seed_from_u64(14);
     let mut draws: Vec<eshop::FacetDraw> = (0..300)
-        .map(|_| eshop::draw_facet(&shop, &mut rng))
+        .map(|_| eshop::draw_facet(&shop, &mut rng, &mut in_stock_rng))
         .collect();
     // The draws' shape (review of items 0a–0b): at most two distinct colors in 0..20, none or
     // two or three adjacent price bands in 0..10, at most one size in 0..12.
