@@ -80,6 +80,19 @@ impl BitmapScan {
     }
 }
 
+/// Phase 24 (item 8b): a plan-time estimate from the roots one call captures: the read's
+/// candidates and the table's rows, both upper bounds at the snapshot (review of items 6a–6c,
+/// M2: never a cap on a later read, which captures its own roots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Estimate {
+    /// The read's candidates (rows it can return or fetch), own writes included.
+    pub candidates: u64,
+    /// The table's rows: the smallest total of a captured index's bitmap lengths (every row
+    /// visible at a covered snapshot has a bit in every index, ADR 0008) plus the write set's
+    /// rows of the table.
+    pub rows: u64,
+}
+
 fn invalid(message: String) -> Error {
     Error::InvalidQuery { message }
 }
@@ -568,9 +581,10 @@ impl Txn<'_> {
 
     /// Phase 24 (spec "Bitmap scan"): the upper bound of [`Txn::bitmap_scan`]'s rows, the
     /// smallest condition's cardinality (the sum of its values' bitmaps) in the captured roots
-    /// plus the write set's rows of the table; `None` if an index does not cover the snapshot
-    /// now (no wait) or the scan is invalid. O(conditions × values).
-    pub fn bitmap_estimate(&self, s: &BitmapScan) -> Option<u64> {
+    /// plus the write set's rows of the table, with the table's rows bound (item 8b, the
+    /// selectivity rule's denominator); `None` if an index does not cover the snapshot now (no
+    /// wait) or the scan is invalid. O(conditions × values).
+    pub fn bitmap_estimate(&self, s: &BitmapScan) -> Option<Estimate> {
         let plan = self.facet_plan(&s.as_request());
         // Review of items 6a–6c, L3: the planner asks only valid scans.
         debug_assert!(
@@ -581,7 +595,11 @@ impl Txn<'_> {
         let plan = plan.ok()?;
         let roots = self.estimate_roots(&plan)?;
         let smallest = s.conds.iter().map(|c| cardinality(&roots, c)).min()?;
-        Some(smallest + self.own_of(s.table).len() as u64)
+        let own = self.own_of(s.table).len() as u64;
+        Some(Estimate {
+            candidates: smallest + own,
+            rows: rows_bound(&roots) + own,
+        })
     }
 
     /// Phase 24 (spec review round 2, M1): the `Fetch` facet path's candidates, the visible
@@ -691,7 +709,7 @@ impl Txn<'_> {
     /// value after this capture (its bit is in the later root only), so the later read's
     /// candidates can exceed this estimate. It is a plan-time figure for the selectivity
     /// rule, never a hard cap or a buffer size.
-    pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<u64> {
+    pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<Estimate> {
         let plan = self.facet_plan(r);
         // Review of items 6a–6c, L3: the planner asks only valid requests.
         debug_assert!(
@@ -701,11 +719,7 @@ impl Txn<'_> {
         );
         let plan = plan.ok()?;
         let roots = self.estimate_roots(&plan)?;
-        let rows = roots
-            .values()
-            .map(|root| root.bitmaps.iter().map(|(_, b)| b.len()).sum::<u64>())
-            .min()
-            .unwrap_or(0);
+        let rows = rows_bound(&roots);
         // Per E, its conditions: every filter, and the selections not on the skipped column.
         let bound = |skip: Option<ColumnId>| {
             r.filters
@@ -726,8 +740,22 @@ impl Txn<'_> {
             .chain(std::iter::once(None))
             .map(bound)
             .sum();
-        Some(sum.min(rows) + self.own_of(r.table).len() as u64)
+        let own = self.own_of(r.table).len() as u64;
+        Some(Estimate {
+            candidates: sum.min(rows) + own,
+            rows: rows + own,
+        })
     }
+}
+
+/// The rows of the captured roots' table at any covered snapshot, committed: the smallest total
+/// of a root's bitmap lengths (every visible row has a bit in every index, ADR 0008).
+fn rows_bound(roots: &BTreeMap<IndexId, LiveRoot<IndexRoot>>) -> u64 {
+    roots
+        .values()
+        .map(|root| root.bitmaps.iter().map(|(_, b)| b.len()).sum::<u64>())
+        .min()
+        .unwrap_or(0)
 }
 
 /// A condition's cardinality in the captured roots: the sum of its values' bitmaps.

@@ -111,7 +111,7 @@ pub trait Reader {
         self.bitmap_scan(s, columns)
     }
     /// Phase 24: [`nexdb_txn::Txn::bitmap_estimate`]. Default: `None` (no estimate).
-    fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<u64> {
+    fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<nexdb_txn::Estimate> {
         let _ = s;
         None
     }
@@ -159,7 +159,10 @@ pub trait Reader {
         self.facet_candidates(r, columns)
     }
     /// Phase 24: [`nexdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
-    fn facet_candidates_estimate(&self, r: &nexdb_txn::FacetRequest) -> Option<u64> {
+    fn facet_candidates_estimate(
+        &self,
+        r: &nexdb_txn::FacetRequest,
+    ) -> Option<nexdb_txn::Estimate> {
         let _ = r;
         None
     }
@@ -308,7 +311,7 @@ impl Reader for Txn<'_> {
     fn try_bitmap_scan(&self, s: &nexdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
         Txn::try_bitmap_scan(self, s, columns)
     }
-    fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<u64> {
+    fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<nexdb_txn::Estimate> {
         Txn::bitmap_estimate(self, s)
     }
     fn facet_counts_filtered(&self, r: &nexdb_txn::FacetRequest) -> Result<nexdb_txn::FacetCounts> {
@@ -330,7 +333,10 @@ impl Reader for Txn<'_> {
     ) -> Result<Batch> {
         Txn::try_facet_candidates(self, r, columns)
     }
-    fn facet_candidates_estimate(&self, r: &nexdb_txn::FacetRequest) -> Option<u64> {
+    fn facet_candidates_estimate(
+        &self,
+        r: &nexdb_txn::FacetRequest,
+    ) -> Option<nexdb_txn::Estimate> {
         Txn::facet_candidates_estimate(self, r)
     }
 }

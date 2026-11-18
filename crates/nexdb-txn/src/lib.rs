@@ -69,7 +69,7 @@ pub(crate) use checkpoint_capture::{
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use config::{EngineConfig, PinPolicy, RetentionBudget, TestHooks, WalPreallocation};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
-pub use facets::{BitmapScan, FacetCounts, FacetRequest, FacetSelect};
+pub use facets::{BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
