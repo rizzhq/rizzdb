@@ -143,18 +143,81 @@ fn an_entry_less_table_is_checkpointed_and_reopened() {
     assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 6);
 }
 
-/// Exactly the files the manifest references (and the WAL) remain after a cleanup.
+/// Exactly the files the manifest references (and the WAL) remain after a cleanup, besides
+/// the orphans the reopen reported as kept: a recovery that writes no manifest (nothing
+/// replayed) runs no orphan scan, so e.g. compaction inputs retired after the last cleanup
+/// stay until the next recovery that writes one (Phase 13a spec, recovery step 6.4).
 fn assert_only_referenced_runs(vfs: &SimVfs, e: &EngineInner) {
     let referenced: std::collections::BTreeSet<String> = e
         .current_manifest()
         .files()
         .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
         .collect();
+    let kept = &e.recovery_report().orphans_kept;
     for name in vfs.list().unwrap() {
         if name.ends_with(".run") {
-            assert!(referenced.contains(&name), "unreferenced run {name}");
+            assert!(
+                referenced.contains(&name) || kept.contains(&name),
+                "unreferenced and unreported run {name}"
+            );
         }
     }
+}
+
+/// The crash state behind a flaky `checkpoints_flushes_and_compactions_run_concurrently`: a
+/// compaction installs after the last checkpoint's cleanup (its inputs retired, still on
+/// disk) and nothing follows; the reopen replays nothing, writes no manifest and so keeps
+/// the inputs as reported orphans; the next recovery that writes a manifest deletes them.
+#[test]
+fn retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest() {
+    let vfs = SimVfs::new(9);
+    let cfg = config(RowStorage::Lsm, 1 << 20);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    // Interleaved keys: the key tree's runs overlap (no trivial move).
+    for round in 0..3 {
+        let mut tx = e.begin();
+        for k in 0..10 {
+            tx.insert(t, row(k * 3 + round)).unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    e.checkpoint().unwrap();
+    while e.lsm_compact(t).unwrap() {}
+    let referenced: std::collections::BTreeSet<String> = e
+        .current_manifest()
+        .files()
+        .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
+        .collect();
+    let retired: Vec<String> = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.ends_with(".run") && !referenced.contains(n))
+        .collect();
+    assert!(
+        !retired.is_empty(),
+        "the compaction's inputs await a cleanup"
+    );
+    drop(e);
+    let e = Engine::open(shared(&vfs), cfg.clone()).unwrap();
+    let report = e.recovery_report().clone();
+    assert!(!report.checkpointed && report.replayed == 0, "{report:?}");
+    assert_eq!(report.orphans_kept, retired);
+    e.checkpoint().unwrap();
+    assert_only_referenced_runs(&vfs, &e);
+    // A recovery that writes a manifest deletes them.
+    insert(&e, t, 100..101);
+    drop(e);
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let report = e.recovery_report().clone();
+    assert!(report.checkpointed, "{report:?}");
+    assert_eq!(report.orphans_deleted, retired);
+    assert!(report.orphans_kept.is_empty());
+    assert_eq!(keys_of(&e, t).len(), 31);
 }
 
 /// The lost-run scenario end to end (review of 13b item 1, finding 1): an entry-less table T;
