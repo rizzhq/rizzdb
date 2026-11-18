@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{ColumnVec, DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
-use nexdb_query::{Trace, execute, execute_traced};
+use nexdb_query::{FacetPath, FacetQuery, Trace, execute, execute_traced};
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, RepId, Step, ThreadExecutor};
 use rand::seq::SliceRandom;
@@ -3198,13 +3198,19 @@ pub struct FacetSelPoint {
     pub target: f64,
     /// Rows the bitmap condition selects (its index's count of the value).
     pub selected: usize,
-    /// Per path (`bitmap`, `scan`): p50 and min over the iterations.
+    /// Per path (`bitmap` or `fetch`, `scan`, `auto`): p50 and min over the iterations.
     pub times: Vec<(&'static str, [Duration; 2])>,
     /// Per path, per timed pass: block-cache misses (blocks read from the `Vfs`) and values
     /// decoded (entries blocks and column blocks), for the report.
     pub work: Vec<(&'static str, [f64; 2])>,
-    /// Result rows of the query (equal on every path; checked).
+    /// Result rows of the query (equal on every path; checked): a facet query's `matched`
+    /// and its counted values.
     pub result_rows: usize,
+    /// Item 9: the path the automatic choice took (`Trace::path`, or the facet path).
+    pub auto_path: String,
+    /// Item 9: what the automatic choice's estimate costs, per call (none on the `counts`
+    /// sweep, whose `Bitmap` path does not estimate).
+    pub estimate: Option<Duration>,
 }
 
 impl FacetSelPoint {
@@ -3214,6 +3220,13 @@ impl FacetSelPoint {
             .iter()
             .find(|(p, _)| *p == path)
             .map(|(_, t)| t[0])
+    }
+
+    /// The automatic choice's p50 over the fastest forced path's (exit 3's 1.25 × gate).
+    pub fn auto_ratio(&self) -> f64 {
+        let fastest = self.p50(self.times[0].0).min(self.p50("scan"));
+        self.p50("auto").unwrap_or_default().as_secs_f64()
+            / fastest.unwrap_or_default().as_secs_f64().max(1e-12)
     }
 }
 
@@ -3249,13 +3262,17 @@ fn facet_sel_table(name: &str) -> nexdb_core::TableDefInput {
 /// and on the counted column `f` (20 values); `r` (0 or 1) is unindexed, for the residual.
 /// Values are drawn independently per row, so a value's rows are scattered over the table.
 ///
-/// Three sweeps per table and point, each path forced: one untimed pass per path (whose
-/// results must be equal), then per path a warm-up pass and `iterations` timed passes back to
-/// back: the lookup (`SELECT id, f WHERE
-/// cond`), the counts without a residual (`… GROUP BY f, COUNT(*)`), the counts with the
-/// residual `r = 0`. The forced paths are those the pre code has, `bitmap` (`AccessPath::Index`)
-/// and `scan` (the table's alternative); item 9 adds the facet paths and the automatic choice.
-/// Prints one line per point and each sweep's crossover, and returns the points.
+/// Three sweeps per table and point, each with two forced paths and the automatic choice: one
+/// untimed pass per path (whose results must be equal), then per path a warm-up pass and
+/// `iterations` timed passes back to back. The lookup (`SELECT id, f WHERE cond`) through the
+/// planner: `bitmap` (`AccessPath::Index`), `scan` (the table's alternative) and `auto`. Item
+/// 9: the counts without a residual (`nexdb_query::facets` counting `f` under `cond`):
+/// `bitmap` (`FacetPath::Bitmap`), `scan` (`FacetPath::Scan`) and `auto`; the counts with the
+/// residual `r = 0`: `fetch` (`FacetPath::Fetch`), `scan` and `auto` (item 0b measured both
+/// counts sweeps as the group-by query on the planner's forced paths). Each line also gives
+/// the automatic choice's path, what its estimate costs per call and its p50 over the fastest
+/// forced path's (exit 3's 1.25 × gate). Prints one line per point and each sweep's crossover,
+/// and returns the points.
 ///
 /// # Panics
 ///
@@ -3382,7 +3399,7 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
     }
     let mut points = Vec::new();
     let tx = engine.begin_read_only();
-    for (kind, name, _, sel, half, _, _) in &tables {
+    for (kind, name, t, sel, half, f, _) in &tables {
         let scan_path = match *kind {
             "row" => AccessPath::Row,
             "row+projection" => AccessPath::Column,
@@ -3404,73 +3421,113 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
             };
             let selected = cardinality(index, value);
             let cond = col(column).eq(lit(value));
+            let condition = nexdb_txn::FacetSelect {
+                index,
+                values: vec![Value::Int64(value)],
+            };
+            // Item 9: the lookup through the planner (forced paths and the automatic choice),
+            // the counts and the counts with the residual through `nexdb_query::facets`.
+            let counts = FacetQuery::table(name).filter(cond.clone()).count("f");
             let sweeps = [
                 (
                     "lookup",
-                    Query::table(name).filter(cond.clone()).select(["id", "f"]),
+                    SelQuery::Lookup(Query::table(name).filter(cond.clone()).select(["id", "f"])),
+                    // The planner's estimate: one condition's `bitmap_estimate`.
+                    Some(SelEstimate::Scan(nexdb_txn::BitmapScan {
+                        table: *t,
+                        conds: vec![condition.clone()],
+                    })),
                 ),
-                (
-                    "counts",
-                    Query::table(name)
-                        .filter(cond.clone())
-                        .group_by(["f"])
-                        .agg(count_star()),
-                ),
+                ("counts", SelQuery::Facets(counts.clone()), None),
                 (
                     "counts+residual",
-                    Query::table(name)
-                        .filter(cond.clone().and(col("r").eq(lit(0_i64))))
-                        .group_by(["f"])
-                        .agg(count_star()),
+                    SelQuery::Facets(counts.filter(col("r").eq(lit(0_i64)))),
+                    // The `Fetch` path's estimate.
+                    Some(SelEstimate::Request(nexdb_txn::FacetRequest {
+                        table: *t,
+                        filters: vec![condition.clone()],
+                        selections: Vec::new(),
+                        counts: vec![*f],
+                    })),
                 ),
             ];
-            for (sweep, q) in sweeps {
-                let paths = [("bitmap", AccessPath::Index), ("scan", scan_path)];
+            for (sweep, q, estimate) in sweeps {
+                let paths: [(&'static str, SelPath); 3] = match &q {
+                    SelQuery::Lookup(_) => [
+                        ("bitmap", SelPath::Query(Some(AccessPath::Index))),
+                        ("scan", SelPath::Query(Some(scan_path))),
+                        ("auto", SelPath::Query(None)),
+                    ],
+                    SelQuery::Facets(_) if sweep == "counts" => [
+                        ("bitmap", SelPath::Facets(Some(FacetPath::Bitmap))),
+                        ("scan", SelPath::Facets(Some(FacetPath::Scan))),
+                        ("auto", SelPath::Facets(None)),
+                    ],
+                    SelQuery::Facets(_) => [
+                        ("fetch", SelPath::Facets(Some(FacetPath::Fetch))),
+                        ("scan", SelPath::Facets(Some(FacetPath::Scan))),
+                        ("auto", SelPath::Facets(None)),
+                    ],
+                };
                 let mut result_rows = 0;
+                let mut auto_path = String::new();
                 let mut expected: Option<Vec<Vec<Value>>> = None;
-                for (_, path) in paths {
-                    let q = q.clone().force_access_path(path);
-                    let (result, trace) = execute_traced(&tx, &q).expect("untimed run");
-                    assert!(
-                        trace.path == path && !trace.fallback,
-                        "{name} {sweep}: {trace:?}"
-                    );
-                    let mut got = result.to_rows();
+                // Untimed, the scan first: the passes below start from the index path's blocks.
+                for k in [1, 0, 2] {
+                    let (label, path) = &paths[k];
+                    let (mut got, answered) = q.run(&tx, *path);
+                    if *label == "auto" {
+                        auto_path = answered;
+                    }
                     got.sort();
                     result_rows = got.len();
                     match &expected {
                         None => expected = Some(got),
-                        Some(want) => assert_eq!(&got, want, "{name} {sweep} {target}%"),
+                        Some(want) => assert_eq!(&got, want, "{name} {sweep} {target}% {label}"),
                     }
                 }
-                // Warm figures (the cost model's): each path's passes back to back after a
-                // warm-up pass of its own, so a scan does not evict the blocks a bitmap
-                // path's fetches just read.
+                // Warm figures (the cost model's). Item 9: the index path and the automatic
+                // choice alternate pass by pass after a warm-up pass each (neither runs
+                // right after a scan, and neither gains from running second); then the scan's
+                // warm-up and its passes back to back, so it does not evict the blocks the
+                // index path's fetches read (item 0b's timing choice). The automatic choice
+                // is never the row scan there; a projection or table-columns scan reads
+                // without the block cache.
                 let work_now = || {
                     let c = engine.lsm_cache_stats();
                     let l = engine.lsm_stats();
                     [c.misses, c.entry_values_decoded + l.column_values_decoded]
                 };
-                let mut work = Vec::new();
-                let samples: Vec<Vec<Duration>> = paths
+                let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); paths.len()];
+                let mut totals = vec![[0_u64; 2]; paths.len()];
+                let mut timed = |k: usize| {
+                    let before = work_now();
+                    let t = Instant::now();
+                    std::hint::black_box(q.run(&tx, paths[k].1));
+                    samples[k].push(t.elapsed());
+                    let after = work_now();
+                    for (total, (a, b)) in totals[k].iter_mut().zip(after.iter().zip(before)) {
+                        *total += a - b;
+                    }
+                };
+                for k in [0, 2] {
+                    std::hint::black_box(q.run(&tx, paths[k].1));
+                }
+                for _ in 0..iterations {
+                    timed(0);
+                    timed(2);
+                }
+                std::hint::black_box(q.run(&tx, paths[1].1));
+                for _ in 0..iterations {
+                    timed(1);
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let work: Vec<(&'static str, [f64; 2])> = paths
                     .iter()
-                    .map(|(name, path)| {
-                        let q = q.clone().force_access_path(*path);
-                        std::hint::black_box(execute(&tx, &q).expect("warm-up run"));
-                        let before = work_now();
-                        let lat = (0..iterations)
-                            .map(|_| {
-                                let t = Instant::now();
-                                std::hint::black_box(execute(&tx, &q).expect("timed run"));
-                                t.elapsed()
-                            })
-                            .collect();
-                        let after = work_now();
-                        #[allow(clippy::cast_precision_loss)]
-                        let per =
-                            |k: usize| (after[k] - before[k]) as f64 / iterations.max(1) as f64;
-                        work.push((*name, [per(0), per(1)]));
-                        lat
+                    .zip(&totals)
+                    .map(|((label, _), t)| {
+                        let per = |x: u64| x as f64 / iterations.max(1) as f64;
+                        (*label, [per(t[0]), per(t[1])])
                     })
                     .collect();
                 let times: Vec<(&'static str, [Duration; 2])> = paths
@@ -3480,6 +3537,15 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                         (*p, [median(s), s.iter().min().copied().unwrap_or_default()])
                     })
                     .collect();
+                // What the automatic choice pays for its estimate: the mean of 1 000 calls.
+                let estimate = estimate.map(|e| {
+                    const CALLS: u32 = 1_000;
+                    let started = Instant::now();
+                    for _ in 0..CALLS {
+                        std::hint::black_box(e.run(&tx));
+                    }
+                    started.elapsed() / CALLS
+                });
                 let point = FacetSelPoint {
                     table: kind,
                     sweep,
@@ -3488,6 +3554,8 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                     times,
                     work,
                     result_rows,
+                    auto_path,
+                    estimate,
                 };
                 #[allow(clippy::cast_precision_loss)]
                 let share = selected as f64 * 100.0 / rows as f64;
@@ -3502,12 +3570,25 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                         )
                     })
                     .collect();
-                let (b, s) = (point.p50("bitmap"), point.p50("scan"));
+                let index_path = point.times[0].0;
+                let ratio = |a: Option<Duration>, b: Option<Duration>| {
+                    a.unwrap_or_default().as_secs_f64()
+                        / b.unwrap_or_default().as_secs_f64().max(1e-12)
+                };
+                let auto_ratio = point.auto_ratio();
                 println!(
-                    "facet-sel table={kind} sweep={sweep} point={target}% selected={selected} ({share:.3}%): {}; bitmap/scan {:.3}x",
+                    "facet-sel table={kind} sweep={sweep} point={target}% selected={selected} ({share:.3}%): {}; {index_path}/scan {:.3}x; auto path {} estimate {}; auto/fastest {auto_ratio:.3}x{}",
                     line.join(", "),
-                    b.unwrap_or_default().as_secs_f64()
-                        / s.unwrap_or_default().as_secs_f64().max(1e-12),
+                    ratio(point.p50(index_path), point.p50("scan")),
+                    point.auto_path,
+                    point
+                        .estimate
+                        .map_or("none".to_owned(), |d| format!("{d:?}")),
+                    if auto_ratio <= 1.25 {
+                        ""
+                    } else {
+                        " ABOVE 1.25x"
+                    },
                 );
                 points.push(point);
             }
@@ -3523,15 +3604,16 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
         );
     }
     drop(tx);
-    // Each sweep's crossover between the forced paths: the last point where the bitmap path
-    // is faster and the first where the scan is.
+    // Each sweep's crossover between the forced paths: the last point where the bitmap (or
+    // fetch) path is faster and the first where the scan is.
     for (kind, ..) in &tables {
         for sweep in ["lookup", "counts", "counts+residual"] {
             let of: Vec<&FacetSelPoint> = points
                 .iter()
                 .filter(|p| p.table == *kind && p.sweep == sweep)
                 .collect();
-            let faster = |p: &&&FacetSelPoint| p.p50("bitmap") <= p.p50("scan");
+            let index_path = of.first().map_or("bitmap", |p| p.times[0].0);
+            let faster = |p: &&&FacetSelPoint| p.p50(index_path) <= p.p50("scan");
             let last_bitmap = of.iter().rev().find(faster).map(|p| p.target);
             let first_scan = of.iter().find(|p| !faster(p)).map(|p| p.target);
             // Monotonic: every point where the bitmap path is faster lies before every point
@@ -3546,7 +3628,7 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                 let points: Vec<String> = of
                     .iter()
                     .map(|p| {
-                        let who = if faster(&p) { "bitmap" } else { "scan" };
+                        let who = if faster(&p) { index_path } else { "scan" };
                         format!("{}% {who}", p.target)
                     })
                     .collect();
@@ -3555,14 +3637,91 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                     points.join(", ")
                 )
             };
+            let above: Vec<String> = of
+                .iter()
+                .filter(|p| p.auto_ratio() > 1.25)
+                .map(|p| format!("{}% ({:.3}x)", p.target, p.auto_ratio()))
+                .collect();
             println!(
-                "facet-sel crossover table={kind} sweep={sweep}: bitmap faster through {}, scan faster from {}{sequence}",
+                "facet-sel crossover table={kind} sweep={sweep}: {index_path} faster through {}, scan faster from {}{sequence}; auto above 1.25x the fastest at: {}",
                 last_bitmap.map_or("none".to_owned(), |t| format!("{t}%")),
                 first_scan.map_or("none".to_owned(), |t| format!("{t}%")),
+                if above.is_empty() {
+                    "none".to_owned()
+                } else {
+                    above.join(", ")
+                },
             );
         }
     }
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     points
+}
+
+/// A [`facet_sel`] sweep's query: a planner query (the lookup) or a facet query.
+enum SelQuery {
+    Lookup(Query),
+    Facets(FacetQuery),
+}
+
+/// A [`facet_sel`] path: forced (or automatic, `None`) planner or facet path.
+#[derive(Clone, Copy)]
+enum SelPath {
+    Query(Option<AccessPath>),
+    Facets(Option<FacetPath>),
+}
+
+impl SelQuery {
+    /// Runs the query on `path`: its result as rows (a facet query's `matched`, then per
+    /// counted value `(value, rows)`) and the path that answered. A forced path must answer
+    /// without a fallback; an automatic plan must not fall back.
+    fn run(&self, tx: &nexdb_txn::Txn<'_>, path: SelPath) -> (Vec<Vec<Value>>, String) {
+        match (self, path) {
+            (Self::Lookup(q), SelPath::Query(force)) => {
+                let mut q = q.clone();
+                q.force = force;
+                let (result, trace) = execute_traced(tx, &q).expect("lookup");
+                assert!(
+                    force.is_none_or(|f| f == trace.path) && !trace.fallback,
+                    "{force:?}: {trace:?}"
+                );
+                (result.to_rows(), format!("{:?}", trace.path))
+            }
+            (Self::Facets(q), SelPath::Facets(force)) => {
+                let mut q = q.clone();
+                q.force = force;
+                let (counts, answered) = nexdb_query::facets(tx, &q).expect("facets");
+                assert!(
+                    force.is_none_or(|f| f == answered),
+                    "{force:?}: {answered:?}"
+                );
+                let mut rows = vec![vec![Value::Int64(
+                    i64::try_from(counts.matched).expect("fits"),
+                )]];
+                for (v, n) in counts.columns.into_iter().flatten() {
+                    rows.push(vec![v, Value::Int64(i64::try_from(n).expect("fits"))]);
+                }
+                (rows, format!("{answered:?}"))
+            }
+            _ => unreachable!("a sweep's paths match its query"),
+        }
+    }
+}
+
+/// The estimate the automatic choice of a [`facet_sel`] sweep makes.
+enum SelEstimate {
+    /// The planner's selectivity rule (`Txn::bitmap_estimate`).
+    Scan(nexdb_txn::BitmapScan),
+    /// The `Fetch` facet path's rule (`Txn::facet_candidates_estimate`).
+    Request(nexdb_txn::FacetRequest),
+}
+
+impl SelEstimate {
+    fn run(&self, tx: &nexdb_txn::Txn<'_>) -> Option<nexdb_txn::Estimate> {
+        match self {
+            Self::Scan(s) => tx.bitmap_estimate(s),
+            Self::Request(r) => tx.facet_candidates_estimate(r),
+        }
+    }
 }

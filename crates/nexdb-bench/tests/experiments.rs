@@ -354,10 +354,21 @@ fn facet_sel_completes_at_small_scale() {
     let points = experiments::facet_sel(rows, 1, 3);
     assert_eq!(points.len(), 3 * 3 * experiments::FACET_SEL_POINTS.len());
     for p in &points {
+        // Item 9: the index path (`bitmap`, or `fetch` with the residual), the scan and the
+        // automatic choice, whose path is reported.
+        let index_path = if p.sweep == "counts+residual" {
+            "fetch"
+        } else {
+            "bitmap"
+        };
         assert!(
-            p.p50("bitmap").is_some() && p.p50("scan").is_some(),
+            p.p50(index_path).is_some()
+                && p.p50("scan").is_some()
+                && p.p50("auto").is_some()
+                && !p.auto_path.is_empty(),
             "{p:?}"
         );
+        assert_eq!(p.estimate.is_some(), p.sweep != "counts", "{p:?}");
         #[allow(clippy::cast_precision_loss)]
         let share = p.selected as f64 * 100.0 / rows as f64;
         assert!(
@@ -366,7 +377,8 @@ fn facet_sel_completes_at_small_scale() {
             p.target
         );
         if p.sweep != "lookup" {
-            assert!(p.result_rows > 0 && p.result_rows <= 20, "{p:?}");
+            // `matched`, then at most 20 counted values.
+            assert!(p.result_rows > 1 && p.result_rows <= 21, "{p:?}");
         }
     }
 }
