@@ -419,13 +419,15 @@ fn queries_match_the_reference_on_every_path() {
             st.auto_paths[AccessPath::Column as usize],
             2_900,
         ),
-        // Phase 24 item 9: the column fraction 0.002 keeps projection and column-primary
-        // tables of a few dozen rows on their scans, so automatic index plans fell from 4 866
-        // to about 3 550 (3 544 and 3 554 in two local runs); the bound is a quarter of that.
+        // Phase 24 item 9: the fractions follow the bitmap scan's fetch source (row 0.7
+        // against the row path and a covering projection, column 0.002 against the
+        // table-columns scan), so automatic index plans rose from 4 866 to about 10 000
+        // (10 042, 9 947 and 10 069 in three local runs; review of items 9–10, L2); the bound
+        // is 0.6 × that.
         (
             "auto on the index path",
             st.auto_paths[AccessPath::Index as usize],
-            880,
+            6_000,
         ),
         ("queries through a read view", st.read_views, 6_300),
         ("merged column scans", st.merged_scans, 3_500),

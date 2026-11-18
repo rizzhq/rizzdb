@@ -679,3 +679,37 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
         while e.maintain() != nexdb_txn::Step::Idle {}
     }
 }
+
+/// Review of items 9–10 (M1): the fraction follows the bitmap scan's fetch source at run time.
+/// While `tcp`'s projection is rebuilt it does not cover the snapshot, so a bitmap scan would
+/// fetch from the column-primary store: the column fraction applies against the (catalog)
+/// projection alternative, and 695 candidates no longer take the bitmap scan; 2 still do.
+/// Once the projection covers again, the row fraction is back.
+#[test]
+fn a_projection_that_does_not_cover_now_takes_the_column_fraction() {
+    let e = rule_engine();
+    let q = |a: &[i64]| {
+        let filter = a
+            .iter()
+            .map(|v| col("a").eq(lit(*v)))
+            .reduce(Expr::or)
+            .unwrap();
+        Query::table("tcp").filter(filter).select(["id", "a"])
+    };
+    let tx = e.begin_read_only();
+    let tcp = tx.table_id("tcp").unwrap();
+    let p = tx.projections_of(tcp)[0].id;
+    assert!(planned(&tx, &q(&[0, 2, 3])).contains("BitmapScan tcp_a in (0, 2, 3) est=695"));
+    drop(tx);
+    e.rebuild_projection(p);
+    let tx = e.begin_read_only();
+    assert!(!tx.projection_covers(p), "the projection lags");
+    let text = planned(&tx, &q(&[0, 2, 3]));
+    assert!(text.contains("ColumnScan tcp_p"), "{text}");
+    assert!(planned(&tx, &q(&[6])).contains("BitmapScan tcp_a in (6) est=2"));
+    drop(tx);
+    while e.maintain() != nexdb_txn::Step::Idle {}
+    assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
+    let tx = e.begin_read_only();
+    assert!(planned(&tx, &q(&[0, 2, 3])).contains("BitmapScan tcp_a in (0, 2, 3) est=695"));
+}

@@ -110,6 +110,13 @@ pub trait Reader {
     fn try_bitmap_scan(&self, s: &nexdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
         self.bitmap_scan(s, columns)
     }
+    /// Phase 24 (review of items 9–10, M1): whether projection `p` covers the snapshot now,
+    /// without waiting ([`nexdb_txn::Txn::projection_covers`], the test a bitmap scan makes
+    /// before fetching from a projection). Default: `false`.
+    fn projection_covers(&self, p: ProjectionId) -> bool {
+        let _ = p;
+        false
+    }
     /// Phase 24: [`nexdb_txn::Txn::bitmap_estimate`]. Default: `None` (no estimate).
     fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<nexdb_txn::Estimate> {
         let _ = s;
@@ -313,6 +320,9 @@ impl Reader for Txn<'_> {
     }
     fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<nexdb_txn::Estimate> {
         Txn::bitmap_estimate(self, s)
+    }
+    fn projection_covers(&self, p: ProjectionId) -> bool {
+        Txn::projection_covers(self, p)
     }
     fn facet_counts_filtered(&self, r: &nexdb_txn::FacetRequest) -> Result<nexdb_txn::FacetCounts> {
         Txn::facet_counts_filtered(self, r)

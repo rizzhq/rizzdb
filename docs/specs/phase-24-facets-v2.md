@@ -76,6 +76,12 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
      table's rows for the path it replaces: `BITMAP_MAX_FRACTION_ROW` (default 0.3) against the
      row path, `BITMAP_MAX_FRACTION_COLUMN` (default 0.1) against a projection or
      table-columns scan (["Cost model of the crossover"](#cost-model-of-the-crossover)).
+     **Amended by item 9** (decision 15, note 11; the gate below is unchanged): the fraction
+     is chosen by the bitmap path's fetch source, `BITMAP_MAX_FRACTION_ROW = 0.7` when the
+     bitmap scan reads its rows from the row store or from a projection covering the snapshot
+     now, `BITMAP_MAX_FRACTION_COLUMN = 0.002` when it reads them from a column-primary
+     table's store (against the table-columns scan, or a projection that does not cover the
+     snapshot now).
      Otherwise the plan is as today. The primary-key and ordered-index
      rules keep their priority, and a query they answer captures no bitmap root (counter test
      on `IndexStats::estimate_captures`, a new counter).
@@ -739,8 +745,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | `38f9caa` |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Implemented (note 9) | `448a816` |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Implemented (note 10) | `6de108d`, `9e433d0` |
-| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6` |
-| 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Implemented (note 12) | |
+| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6`, `2c26d10` |
+| 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Implemented (note 12) | `56ed16e`, `2d7abd5` |
 | 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Pending | |
 
 **Size** (review round 1, M4; restated after round 2, M4). Non-mechanical estimates: 0a about
@@ -1427,11 +1433,18 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       selections, counts, rarely on the unindexed column; at a pinned snapshot, the current
       one and with own inserts, updates, patches and deletes): the automatic choice and each
       forced path equal an oracle that counts the forced row path's filtered rows in the test
-      (no code shared with `facets`), and each automatic path occurs at least five times a
+      (no code shared with `facets`; review of items 9–10, L1: the oracle scans the snapshot
+      with `Txn::scan` and evaluates the filter with its own three-valued evaluator, and the
+      table gains the nullable unindexed `g`, selected and counted with its NULLs, and `h`,
+      filtered with comparisons, `NOT` and `IS NULL`; a bitmap index on a nullable column is
+      refused by the schema, `InvalidSchema`, checked there), and each automatic path occurs at least five times a
       history (`Fetch` not required on column-primary tables, whose fraction admits no
       candidates on tables of 40 rows); `a_filter_on_a_counted_column_is_never_excluded` (exit
       2's case on the three paths, with a selection on the same column for contrast);
       `unindexed_columns_and_request_errors`;
+      `a_column_primary_table_takes_the_automatic_fetch` (review of items 9–10, L2: 5 000
+      rows, residual queries of 10 estimated candidates take `Fetch`, 20 a run, bound 15;
+      with own writes or three values, `Scan`, bound 40);
       `not_covered_on_an_automatic_bitmap_path_falls_back_to_scan` (the facet-capture hook
       rebuilds the index before the capture; `Bitmap` and `Fetch` fall back with equal
       counts); `explain_facets_names_the_path` (goldens of the three paths, the estimate of
@@ -1454,10 +1467,19 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       takes (its partner), after a warm-up pass each, so neither gains from running second.
       When `auto` takes the index path, the scan's warm-up and passes come after, back to
       back, so the scan does not evict the blocks the index path reads; when it takes the
-      scan, the index path's passes come first. (The first version of this commit paired
-      `auto` with the index path whatever it took; with the refinement below, a run then
-      put the column-primary lookup's `auto` at 1 % at 1.255 ×, the table-columns scan
-      timed between bitmap passes against the forced scan's passes back to back.) Test `facet_sel_completes_at_small_scale` checks the three
+      scan, the index path's passes come first. **The method changed after a run showed
+      1.255 × on the same plan** (review of items 9–10, M3): `83a3cc6` paired `auto` with the
+      index path whatever it took, and after the refinement below the column-primary
+      lookup's `auto` at 1 % (the table-columns scan) was timed between bitmap passes, which
+      miss every block, against the forced scan's passes back to back: 1.255 × on one plan.
+      **Why the new method is conservative for the gate:** `auto` and its partner run the
+      same plan alternately, so a difference between them is the passes' spread, not an
+      order or cache effect in either's favour; the gate's other operand, the faster forced
+      path, is the minimum of the partner and the other forced path, so `auto/fastest` is at
+      least `auto/partner` and is never lowered by the pairing. Each line also reports
+      `partner/other`, the forced path `auto` took over the other forced path, so a point
+      above 1.25 × can be read as a wrong choice (`partner/other` above 1) or as spread
+      (`partner/other` at most 1, `auto/partner` above 1). Test `facet_sel_completes_at_small_scale` checks the three
       paths, the reported path and the estimates. **Run time:** 538 s locally for the
       suite's command (273–321 s before), so the suite's `facet-sel` takes ≈ 9 min.
     - **The fractions (decision 15, decision log row 20), set before `p24-post-1`:
@@ -1533,6 +1555,19 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
         a column-primary one) the rule takes `BITMAP_MAX_FRACTION_ROW`, against the
         table-columns scan (a column-primary table's store, no covering projection)
         `BITMAP_MAX_FRACTION_COLUMN`, and against the row path `BITMAP_MAX_FRACTION_ROW`.
+        **Review of items 9–10 (M1):** the plan's projection comes from the catalog
+        (`column_scan` checks no coverage), while the bitmap scan fetches from a projection
+        only if it covers the snapshot at run time, so a lagging or partial projection, or an
+        old snapshot it does not cover, would have taken the row fraction and fetched from the
+        column store (≈ 7 × slower at 50 %). The rule now asks the executor's question:
+        `Reader::projection_covers` (`Txn::projection_covers`, now public, no wait; default
+        `false`), and on a column-primary table the column fraction applies unless a
+        projection holding the plan's needed columns covers the snapshot now (on a row table
+        an uncovered projection's fetches fall back to the row store, whose fraction is the
+        row one anyway). The check runs only when a bitmap condition was estimated. Test
+        `a_projection_that_does_not_cover_now_takes_the_column_fraction`: while `tcp`'s
+        projection is rebuilt, 695 candidates take the projection plan and 2 the bitmap scan;
+        covered again, 695 take the bitmap scan.
         The facet `Fetch` rule is already keyed so: `facet_candidates` reads the table's
         store, and its fraction is the column one on a column-primary table and the row one
         otherwise. Calculation from the pre medians (lookup, bitmap / projection scan, ms):
@@ -1594,8 +1629,10 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       checks the `Decimal` index plan forced (1 row of 40 on the column-primary table is
       above its fraction). `forced_paths_fail_instead_of_falling_back` inserts 500 rows instead
       of 20, so 'café' (1 of 507) is within the column fraction. The query differential's
-      bound on automatic index plans is 880 (3 544 and 3 554 in two local runs, 4 866
-      before); its bitmap fallbacks are 220–232 against a bound of 95. With the refinement
+      bound on automatic index plans was 880 (3 544 and 3 554 in two local runs, 4 866
+      before); its bitmap fallbacks were 220–232 against a bound of 95. After the refinement
+      (review of items 9–10, L2) the automatic index plans are 9 947–10 069 in three runs,
+      bound 6 000 (0.6 ×), and the bitmap fallbacks 2 494–2 575 (bound 95 kept). With the refinement
       (fetch source): `selection_rules_and_explain`'s automatic golden is the bitmap scan
       again (`BitmapScan items_category in ('books') est=3`, 3 of 6 rows against the covering
       projection's 0.7), and `forced_paths_fail_instead_of_falling_back` expects the
@@ -1611,7 +1648,10 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       the engine's `|R − W|`, the line `facet rows fetched/op`. The emulation is kept as
       `eshop::facet_emulated` (unchanged) for the post-equals-emulation test, and
       `EMULATIONS` has no `facet` entry. **`facet_global`** is one `facet_counts_filtered`
-      with no filter or selection, counting `f_color`.
+      with no filter or selection, counting `f_color`. Because the facet asserts
+      `FacetPath::Bitmap`, a run-time `NotCovered` fallback to `Scan` aborts the bench (review
+      of items 9–10, L4), as history's path assertion already does (Phase 23): a run whose
+      facet indexes stop covering is not measured as one.
     - **Tests** (`tests/eshop.rs`): `facet_emulation_equals_a_scan_oracle` now checks, for
       the 312 drawn and all-selection queries after a run whose price changes dirtied the
       price-band index, that the emulation and the engine call both equal the scan oracle,
@@ -1646,7 +1686,11 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       Phase 13b; real threads: "unreferenced run 00000000000000000023.run" after the crash and
       reopen), which this item does not touch; the test passed 30 times in a row on its own
       under the same settings and in the full rerun. Reported to the coordinator as a
-      possible run-cleanup race, not investigated here.
+      possible run-cleanup race, not investigated here. The coordinator's `2d7abd5` explains
+      it (a compaction installing after the last checkpoint's cleanup leaves its inputs; a
+      reopen that writes no manifest keeps them as `orphans_kept`) and fixes the test; the
+      review of items 9–10 (L3) narrows it: orphans are accepted only when the reopen wrote
+      no manifest (`!checkpointed && replayed == 0`), and must be empty otherwise.
 
 ## Review log
 

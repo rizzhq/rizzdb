@@ -46,7 +46,16 @@ scan by selectivity) has been open since P0.
    scan ≈ 0.33 µs a row, a column scan a few times less; a fetch ≈ 1.3 µs a row for scattered
    candidates and ≈ 0.54 µs when they share blocks). Defaults 0.3 and 0.1, from that
    density-aware cost model; Phase 24 may set them once from its local sweep before its post
-   runs. Primary-key and ordered-index rules keep priority and capture no bitmap root; a
+   runs. **Amended by Phase 24 item 9** (spec note 11, from the `p24-pre` sweep): the
+   fraction is chosen by the bitmap path's fetch source, where the bitmap scan reads its rows
+   at run time, not by the alternative's format. `BITMAP_MAX_FRACTION_ROW = 0.7` when the
+   rows come from the row store or from a projection that holds the needed columns and covers
+   the snapshot now (the same no-wait test the bitmap scan makes), whatever the alternative;
+   `BITMAP_MAX_FRACTION_COLUMN = 0.002` when they come from a column-primary table's store
+   (against the table-columns scan, or a projection that does not cover the snapshot now),
+   whose fetches miss the block cache from about 0.3 % of the rows on a table larger than its
+   share of the cache. The facet `Fetch` rule reads the table's store and takes the fraction
+   of its storage. Primary-key and ordered-index rules keep priority and capture no bitmap root; a
    condition whose index does not cover the snapshot leaves the scan for the residual.
 6. **Facet planning** (`nexdb_query::facets`): the bitmap path when every filter conjunct,
    selection and counted column is bitmap-answerable (falling back to the scan on

@@ -3,7 +3,12 @@
 //! the reference, LSM and column-primary storages, with own writes and at pinned snapshots;
 //! a filter on a counted column is never excluded; a counted or selected column without a
 //! bitmap index makes the automatic choice `Scan`; `NotCovered` on the automatic `Bitmap`
-//! path falls back to `Scan`; `explain_facets` names the path.
+//! path falls back to `Scan`; `explain_facets` names the path. Review of items 9–10 (L1): the
+//! table has two nullable columns, and the oracle evaluates the filter with its own
+//! three-valued evaluator over a plain scan. A bitmap index on a nullable column is refused
+//! by the schema ("indexed column must be NOT NULL", checked here), so both are unindexed:
+//! `g` is selected and counted (its NULLs are a counted value, on the `Scan` path), `h` is
+//! filtered.
 
 #![allow(clippy::unwrap_used)]
 
@@ -11,23 +16,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_core::query::{AccessPath, Expr, Query, col, lit};
+use nexdb_core::query::{CmpOp, Expr, col, lit};
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput, TableId, Value,
 };
 use nexdb_log::SimVfs;
-use nexdb_query::{FacetPath, FacetQuery, execute, explain_facets, facets};
+use nexdb_query::{FacetPath, FacetQuery, explain_facets, facets};
 use nexdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-/// `t(id Int64 PK, a Int64, b Text, c Date, e Int64)`; bitmap indexes on `a`, `b`, `c`; `e`
-/// is unindexed.
+/// `t(id Int64 PK, a Int64, b Text, c Date, e Int64, g Int64 NULL, h Int64 NULL)`; bitmap
+/// indexes on `a`, `b`, `c`; `e` and the nullable `g` and `h` are unindexed.
 fn table() -> TableDefInput {
     let col = |name: &str, data_type| ColumnDef {
         name: name.to_owned(),
         data_type,
-        nullable: false,
+        nullable: matches!(name, "g" | "h"),
     };
     TableDefInput {
         name: "t".to_owned(),
@@ -37,14 +42,19 @@ fn table() -> TableDefInput {
             col("b", DataType::Text),
             col("c", DataType::Date),
             col("e", DataType::Int64),
+            col("g", DataType::Int64),
+            col("h", DataType::Int64),
         ],
         primary_key: vec![ColumnId::ZERO],
     }
 }
 
-const NAMES: [&str; 5] = ["id", "a", "b", "c", "e"];
+const NAMES: [&str; 7] = ["id", "a", "b", "c", "e", "g", "h"];
 
-/// The value `v` of slot `c` (`a`–`e`, values `0..5`).
+/// The indexed slots.
+const INDEXED: [usize; 3] = [1, 2, 3];
+
+/// The value `v` of slot `c` (`a`–`h`, values `0..5`).
 fn value(c: usize, v: i64) -> Value {
     match c {
         2 => Value::text(&format!("x{v}")),
@@ -55,10 +65,19 @@ fn value(c: usize, v: i64) -> Value {
 
 fn random_row(rng: &mut ChaCha8Rng, k: i64) -> Row {
     let mut values = vec![Value::Int64(k)];
-    for c in 1..=4 {
-        values.push(value(c, rng.random_range(0..5)));
+    for c in 1..=6 {
+        values.push(random_value(rng, c));
     }
     Row::new(values)
+}
+
+/// A random value of slot `c`: NULL in a fifth of the draws on the nullable `g` and `h`.
+fn random_value(rng: &mut ChaCha8Rng, c: usize) -> Value {
+    if c >= 5 && rng.random_bool(0.2) {
+        Value::Null
+    } else {
+        value(c, rng.random_range(0..5))
+    }
 }
 
 fn engine(storage: RowStorage, seed: u64, test: nexdb_txn::TestHooks) -> (Engine, TableId) {
@@ -72,7 +91,8 @@ fn engine(storage: RowStorage, seed: u64, test: nexdb_txn::TestHooks) -> (Engine
     )
     .unwrap();
     let (t, _) = e.create_table(table()).unwrap();
-    let indexes: Vec<IndexId> = (1..=3)
+    let indexes: Vec<IndexId> = INDEXED
+        .into_iter()
         .map(|c| {
             e.create_index(&format!("t_{}", NAMES[c]), t, ColumnId::new(c as u16))
                 .unwrap()
@@ -82,6 +102,10 @@ fn engine(storage: RowStorage, seed: u64, test: nexdb_txn::TestHooks) -> (Engine
     for i in &indexes {
         assert!(e.wait_for_index(*i, e.visible_ts(), Duration::from_secs(60)));
     }
+    assert!(matches!(
+        e.create_index("t_g", t, ColumnId::new(5)),
+        Err(Error::InvalidSchema { .. })
+    ));
     (e, t)
 }
 
@@ -94,13 +118,10 @@ fn write(tx: &mut Txn<'_>, t: TableId, rng: &mut ChaCha8Rng, k: i64) {
             0 => tx.delete(t, id).unwrap(),
             1..=2 => tx.update(t, id, random_row(rng, k)).unwrap(),
             _ => {
-                let c = rng.random_range(1..=4);
-                tx.update_columns(
-                    t,
-                    id,
-                    &[(ColumnId::new(c as u16), value(c, rng.random_range(0..5)))],
-                )
-                .unwrap();
+                let c = rng.random_range(1..=6);
+                let v = random_value(rng, c);
+                tx.update_columns(t, id, &[(ColumnId::new(c as u16), v)])
+                    .unwrap();
             }
         },
     }
@@ -116,18 +137,22 @@ fn commit_random(e: &Engine, t: TableId, rng: &mut ChaCha8Rng) {
 }
 
 /// One random filter conjunct: an equality or an `OR` of equalities on an indexed column
-/// (bitmap-answerable), or a residual one (on the unindexed `e`, a range, an `OR` across
-/// columns, a `NOT`).
+/// (bitmap-answerable), or a residual one (on the unindexed `e` or nullable `h`, a range, an
+/// `OR` across columns, a `NOT`, an `IS NULL`).
 fn conjunct(rng: &mut ChaCha8Rng) -> Expr {
-    let c = rng.random_range(1..=3);
+    let c = INDEXED[rng.random_range(0..INDEXED.len())];
     let v = |rng: &mut ChaCha8Rng| lit(value(c, rng.random_range(0..5)));
-    match rng.random_range(0..10) {
+    let h = |rng: &mut ChaCha8Rng| lit(rng.random_range(0..5_i64));
+    match rng.random_range(0..13) {
         0..=3 => col(NAMES[c]).eq(v(rng)),
         4..=5 => col(NAMES[c]).eq(v(rng)).or(col(NAMES[c]).eq(v(rng))),
         6 => col("e").lt(lit(rng.random_range(1..5_i64))),
         7 => col(NAMES[c]).lt(v(rng)),
         8 => col(NAMES[c]).eq(v(rng)).or(col("e").eq(lit(1_i64))),
-        _ => !col("e").eq(lit(rng.random_range(0..5_i64))),
+        9 => !col("e").eq(lit(rng.random_range(0..5_i64))),
+        10 => col("h").lt(h(rng)).or(col(NAMES[c]).eq(v(rng))),
+        11 => !col("h").eq(h(rng)),
+        _ => col(if rng.random_bool(0.5) { "g" } else { "h" }).is_null(),
     }
 }
 
@@ -136,11 +161,12 @@ fn random_facet_query(rng: &mut ChaCha8Rng) -> FacetQuery {
     for _ in 0..rng.random_range(0..=3) {
         q = q.filter(conjunct(rng));
     }
-    // Rarely a selection or count on the unindexed `e` (the automatic choice is then `Scan`).
-    let columns: &[usize] = if rng.random_bool(0.1) {
-        &[1, 2, 3, 4]
+    // In a quarter of the queries also selections and counts on the unindexed `e` and the
+    // nullable `g` (the automatic choice is then `Scan`; `g`'s NULLs are counted).
+    let columns: &[usize] = if rng.random_bool(0.25) {
+        &[1, 2, 3, 4, 5]
     } else {
-        &[1, 2, 3]
+        &INDEXED
     };
     for &c in columns {
         if rng.random_bool(0.4) {
@@ -158,14 +184,72 @@ fn random_facet_query(rng: &mut ChaCha8Rng) -> FacetQuery {
     q
 }
 
-/// The counts of `q` from the forced row path's rows under its filter (an oracle that shares
-/// no code with `facets`): per counted column, the rows meeting every selection on another
-/// column; `matched`, the rows meeting all.
+/// The slot of a column name.
+fn slot(name: &str) -> usize {
+    NAMES.iter().position(|n| *n == name).unwrap()
+}
+
+/// A value expression of the oracle's evaluator: a column's value in `row`, or a literal.
+fn eval_value(e: &Expr, row: &[Value]) -> Value {
+    match e {
+        Expr::Column(name) => row[slot(name)].clone(),
+        Expr::Literal(v) => v.clone(),
+        other => panic!("not a value expression: {other:?}"),
+    }
+}
+
+/// The oracle's three-valued evaluator (`None` is SQL NULL), written for the test: a
+/// comparison with a NULL operand is NULL; `AND`, `OR` and `NOT` follow Kleene's logic.
+fn eval(e: &Expr, row: &[Value]) -> Option<bool> {
+    match e {
+        Expr::Cmp(op, a, b) => {
+            let (x, y) = (eval_value(a, row), eval_value(b, row));
+            if x == Value::Null || y == Value::Null {
+                return None;
+            }
+            let o = x.cmp(&y);
+            Some(match op {
+                CmpOp::Eq => o.is_eq(),
+                CmpOp::Ne => o.is_ne(),
+                CmpOp::Lt => o.is_lt(),
+                CmpOp::Le => o.is_le(),
+                CmpOp::Gt => o.is_gt(),
+                CmpOp::Ge => o.is_ge(),
+            })
+        }
+        Expr::And(a, b) => match (eval(a, row), eval(b, row)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        },
+        Expr::Or(a, b) => match (eval(a, row), eval(b, row)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        Expr::Not(a) => eval(a, row).map(|t| !t),
+        Expr::IsNull(a) => Some(eval_value(a, row) == Value::Null),
+        other => panic!("not a boolean expression: {other:?}"),
+    }
+}
+
+/// The counts of `q` from a plain scan of the snapshot (own writes included) and the test's
+/// own filter evaluator (an oracle that shares no code with `facets` or the planner): per
+/// counted column, the rows meeting every selection on another column; `matched`, the rows
+/// meeting all.
 fn oracle(tx: &Txn<'_>, q: &FacetQuery) -> (usize, Vec<Vec<(Value, usize)>>) {
-    let mut query = Query::table("t").force_access_path(AccessPath::Row);
-    query.filter.clone_from(&q.filter);
-    let rows = execute(tx, &query).unwrap().to_rows();
-    let slot = |name: &str| NAMES.iter().position(|n| *n == name).unwrap();
+    let t = tx.table("t").unwrap();
+    let rows: Vec<Vec<Value>> = tx
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .map(|(_, row)| {
+            let mut values = row.values().to_vec();
+            values.resize(NAMES.len(), Value::Null);
+            values
+        })
+        .filter(|r| q.filter.as_ref().is_none_or(|f| eval(f, r) == Some(true)))
+        .collect();
     let meets = |row: &[Value], skip: Option<&str>| {
         q.selections
             .iter()
@@ -297,6 +381,8 @@ fn small(storage: RowStorage, test: nexdb_txn::TestHooks) -> Engine {
                 value(2, id % 2),
                 value(3, id % 4),
                 value(4, id % 5),
+                Value::Null,
+                Value::Null,
             ]),
         )
         .unwrap();
@@ -498,3 +584,89 @@ fn explain_facets_names_the_path() {
         "Facets Scan t counts=[e]\n"
     );
 }
+
+/// Review of items 9–10 (L2): the automatic `Fetch` path on a column-primary table, whose
+/// fraction (0.002) needs a table of more than 500 rows to admit a candidate. 5 000 rows with
+/// `a = id % 1 000` (5 rows a value): a residual query on one value of `a` with a selection
+/// on the counted `b` estimates 10 candidates, within 0.002 × 5 000, and takes `Fetch`; one on
+/// three values, or with own writes (whose rows add to the estimate), the `Scan`; every path
+/// equals the oracle.
+#[test]
+fn a_column_primary_table_takes_the_automatic_fetch() {
+    let (e, t) = engine(RowStorage::Column, 11, nexdb_txn::TestHooks::default());
+    for start in (0..5_000_i64).step_by(1_000) {
+        let mut tx = e.begin();
+        for id in start..start + 1_000 {
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(id % 1_000),
+                    value(2, id % 5),
+                    value(3, (id / 7) % 5),
+                    value(4, (id / 3) % 5),
+                    if id % 6 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Int64(id % 4)
+                    },
+                    if id % 4 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Int64(id % 3)
+                    },
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let ts = e.visible_ts();
+    for i in e.begin().indexes_of(t) {
+        assert!(e.wait_for_index(i.id, ts, Duration::from_secs(60)));
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(11);
+    let mut paths: BTreeMap<String, usize> = BTreeMap::new();
+    for round in 0..4 {
+        let current = e.begin_read_only();
+        let mut own = e.begin();
+        for _ in 0..3 {
+            let k = rng.random_range(0..5_000);
+            write(&mut own, t, &mut rng, k);
+        }
+        for q in 0..10 {
+            let values: Vec<i64> = (0..if q % 2 == 0 { 1 } else { 3 })
+                .map(|_| rng.random_range(0..1_000))
+                .collect();
+            let filter = values
+                .iter()
+                .map(|v| col("a").eq(lit(*v)))
+                .reduce(Expr::or)
+                .unwrap();
+            let query = FacetQuery::table("t")
+                .filter(filter)
+                .filter(col("e").lt(lit(rng.random_range(1..5_i64))))
+                .select("b", vec![value(2, rng.random_range(0..5))])
+                .count("b")
+                .count("c");
+            for (txn, what) in [(&current, "current"), (&own, "own")] {
+                let what = format!("round {round} q {q} {what}");
+                *paths
+                    .entry(format!("{:?}", check(txn, &query, &what)))
+                    .or_default() += 1;
+            }
+        }
+    }
+    // 20 one-value queries at the current snapshot estimate 5 + 5 = 10 candidates (`E_b`, the
+    // selected column's, and `E_all`), at the fraction: `Fetch` (20 locally); with own
+    // writes, 3 more rows exceed it, and three-value queries estimate 30: `Scan` (60).
+    assert!(
+        paths.get("Fetch").copied().unwrap_or(0) >= FETCH_ON_COLUMN_TABLES
+            && paths.get("Scan").copied().unwrap_or(0) >= 40,
+        "automatic paths {paths:?}"
+    );
+}
+
+/// Automatic `Fetch` answers in [`a_column_primary_table_takes_the_automatic_fetch`] (20 in
+/// local runs).
+const FETCH_ON_COLUMN_TABLES: usize = 15;

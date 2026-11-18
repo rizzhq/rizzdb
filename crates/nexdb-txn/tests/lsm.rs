@@ -153,7 +153,14 @@ fn assert_only_referenced_runs(vfs: &SimVfs, e: &EngineInner) {
         .files()
         .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
         .collect();
-    let kept = &e.recovery_report().orphans_kept;
+    // Review of items 9–10 (L3): orphans are kept only by a reopen that wrote no manifest
+    // (no checkpoint at recovery and nothing replayed, Phase 13a recovery step 6.4); any
+    // other reopen deletes them.
+    let report = e.recovery_report();
+    if report.checkpointed || report.replayed > 0 {
+        assert!(report.orphans_kept.is_empty(), "{report:?}");
+    }
+    let kept = &report.orphans_kept;
     for name in vfs.list().unwrap() {
         if name.ends_with(".run") {
             assert!(
