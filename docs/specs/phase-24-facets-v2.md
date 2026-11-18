@@ -719,8 +719,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
 | 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, `eba6f9d` |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
-| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, review fixes |
-| 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
+| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, `1746700` |
+| 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Pending | |
 | 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Pending | |
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Pending | |
@@ -1043,6 +1043,17 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        (`IndexShared::rep.lifecycle()`): a handover's private catch-up and attach tail
        re-apply commits to build a writer, and their skips are not skips of the live index,
        so they do not count; a loaded writer counts once it is installed.
+5. **Item 6a.** `Candidates` in `crates/nexdb-txn/src/pbitmap.rs`: a `BTreeMap` from chunk
+   key (`seq >> 16`) to one owned `RoaringBitmap`, never empty, built per read and never
+   shared or published (so no `Arc`, unlike `PBitmap`). Operations: `or_of` (the union of
+   persistent bitmaps, one condition's values), `insert`, `contains`, `and`, `and_not`, `or`
+   (the union of two sets; needed for `X = W ∪ ⋃ D` and `⋃_c E_c ∪ E_all`, which the spec's
+   list leaves implicit), `len`, `is_empty`, `and_len` against a `PBitmap` (walking the side
+   with fewer chunks) and `iter` in ascending order. Results drop emptied chunks. Tests:
+   the proptest `candidates_match_btreeset` (256 cases: random `PBitmap`s, one a clone of
+   another with more values so chunks are shared, every operation against `BTreeSet`) and
+   `candidates_drop_emptied_chunks`. Until item 6b uses it, the type carries
+   `#[cfg_attr(not(test), allow(dead_code))]`, which 6b removes.
 
 ## Review log
 
