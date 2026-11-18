@@ -3165,3 +3165,345 @@ pub fn drop_column(rows: i64, seed: u64) -> Vec<DropColumnSide> {
     println!("drop-column ({rows} rows, seed {seed}): {out:#?}");
     out
 }
+
+/// Phase 24 `facet-sel` (exit 3's selectivity sweep, V3 re-run): the sweep points, in per
+/// cent of the table's rows. None lies on a fraction's boundary (spec review round 2, M2).
+pub const FACET_SEL_POINTS: [f64; 7] = [0.1, 1.0, 3.0, 7.0, 15.0, 25.0, 50.0];
+
+/// Values of `f`, the counted column of [`facet_sel`]'s tables.
+const FACET_SEL_COUNTED: i64 = 20;
+
+/// One measured point of [`facet_sel`]: a table, a sweep, a selectivity, and each path's
+/// median and fastest time over the iterations.
+#[derive(Clone, Debug)]
+pub struct FacetSelPoint {
+    /// `row` (LSM row table, gated), `row+projection` (reported) or `column` (column-primary,
+    /// gated).
+    pub table: &'static str,
+    /// `lookup`, `counts` (no residual) or `counts+residual` (an unindexed column keeping
+    /// half the rows).
+    pub sweep: &'static str,
+    /// The point, per cent of the rows.
+    pub target: f64,
+    /// Rows the bitmap condition selects (its index's count of the value).
+    pub selected: usize,
+    /// Per path (`bitmap`, `scan`): p50 and min over the iterations.
+    pub times: Vec<(&'static str, [Duration; 2])>,
+    /// Per path, per timed pass: block-cache misses (blocks read from the `Vfs`) and values
+    /// decoded (entries blocks and column blocks), for the report.
+    pub work: Vec<(&'static str, [f64; 2])>,
+    /// Result rows of the query (equal on every path; checked).
+    pub result_rows: usize,
+}
+
+impl FacetSelPoint {
+    /// The p50 of `path`.
+    pub fn p50(&self, path: &str) -> Option<Duration> {
+        self.times
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, t)| t[0])
+    }
+}
+
+/// `sel_<kind>(id Int64 PK, sel Int64, half Int64, f Int64, r Int64, pad Text)`.
+fn facet_sel_table(name: &str) -> nexdb_core::TableDefInput {
+    let col = |name: &str, data_type| nexdb_core::ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    nexdb_core::TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            col("id", DataType::Int64),
+            col("sel", DataType::Int64),
+            col("half", DataType::Int64),
+            col("f", DataType::Int64),
+            col("r", DataType::Int64),
+            col("pad", DataType::Text),
+        ],
+        primary_key: vec![nexdb_core::ColumnId::ZERO],
+    }
+}
+
+/// Phase 24 item 0b (exit 3, "Measurement"): the selectivity sweep `facet-sel`, on `SimVfs`.
+///
+/// Three tables of `rows` rows each in one LSM engine: `sel_row`, a row table without a
+/// projection (gated; the alternative is the row scan), `sel_proj`, the same with a projection
+/// covering every column the queries read (reported; the alternative is the projection scan),
+/// and `sel_col`, a column-primary table (gated; the alternative is the table-columns scan).
+/// Each has bitmap indexes on `sel` (value `k` selects [`FACET_SEL_POINTS`]`[k]` per cent of
+/// the rows for the first six points, value 6 the rest), on `half` (0 or 1, the 50 % point)
+/// and on the counted column `f` (20 values); `r` (0 or 1) is unindexed, for the residual.
+/// Values are drawn independently per row, so a value's rows are scattered over the table.
+///
+/// Three sweeps per table and point, each path forced: one untimed pass per path (whose
+/// results must be equal), then per path a warm-up pass and `iterations` timed passes back to
+/// back: the lookup (`SELECT id, f WHERE
+/// cond`), the counts without a residual (`… GROUP BY f, COUNT(*)`), the counts with the
+/// residual `r = 0`. The forced paths are those the pre code has, `bitmap` (`AccessPath::Index`)
+/// and `scan` (the table's alternative); item 9 adds the facet paths and the automatic choice.
+/// Prints one line per point and each sweep's crossover, and returns the points.
+///
+/// # Panics
+///
+/// On engine errors, if the paths answer differently, or if a query is not answered by its
+/// forced path.
+#[allow(clippy::too_many_lines)]
+pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> {
+    use nexdb_core::ColumnId;
+    const TABLES: [(&str, &str); 3] = [
+        ("row", "sel_row"),
+        ("row+projection", "sel_proj"),
+        ("column", "sel_col"),
+    ];
+    let executor = ThreadExecutor::new();
+    let engine = Engine::create(
+        Arc::new(SimVfs::new(seed)),
+        nexdb_txn::EngineConfig {
+            row_storage: nexdb_txn::RowStorage::Lsm,
+            column_primary_tables: vec!["sel_col".to_owned()],
+            ..engine_config(Some(executor.clone()))
+        },
+    )
+    .expect("create");
+    // Cumulative shares of `sel`'s values 0..=5; value 6 takes the rest.
+    let mut bounds = Vec::new();
+    let mut acc = 0.0;
+    for p in &FACET_SEL_POINTS[..6] {
+        acc += p / 100.0;
+        bounds.push(acc);
+    }
+    let started = Instant::now();
+    let mut tables = Vec::new();
+    for (kind, name) in TABLES {
+        let (t, _) = engine.create_table(facet_sel_table(name)).expect("table");
+        // The same rows in every table.
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        for start in (0..rows).step_by(1_000) {
+            let mut tx = engine.begin();
+            for id in start..(start + 1_000).min(rows) {
+                let u: f64 = rng.random();
+                #[allow(clippy::cast_possible_wrap)]
+                let sel = bounds.partition_point(|b| *b <= u) as i64;
+                let row = nexdb_core::Row::new(vec![
+                    Value::Int64(id),
+                    Value::Int64(sel),
+                    Value::Int64(rng.random_range(0..2)),
+                    Value::Int64(rng.random_range(0..FACET_SEL_COUNTED)),
+                    Value::Int64(rng.random_range(0..2)),
+                    Value::text(&format!("row {id:>9} of the sweep")),
+                ]);
+                tx.insert(t, row).expect("insert");
+            }
+            tx.commit().expect("load commit");
+        }
+        let index = |column: &str, c: u16| {
+            engine
+                .create_index(&format!("{name}_{column}"), t, ColumnId::new(c))
+                .expect("bitmap index")
+                .0
+        };
+        let (sel, half, f) = (index("sel", 1), index("half", 2), index("f", 3));
+        let projection = (kind == "row+projection").then(|| {
+            engine
+                .create_projection(&format!("{name}_p"), t, (0..5).map(ColumnId::new).collect())
+                .expect("projection")
+                .0
+        });
+        tables.push((kind, name, t, sel, half, f, projection));
+    }
+    let wait = Duration::from_secs(1_800);
+    let ts = engine.visible_ts();
+    for (_, _, _, sel, half, f, projection) in &tables {
+        for i in [sel, half, f] {
+            assert!(engine.wait_for_index(*i, ts, wait), "index attached");
+        }
+        if let Some(p) = projection {
+            assert!(engine.wait_for_coverage(*p, ts, wait), "projection built");
+            let before = engine
+                .projection_stats()
+                .compactions
+                .load(Ordering::Relaxed);
+            engine.compact(*p);
+            while engine
+                .projection_stats()
+                .compactions
+                .load(Ordering::Relaxed)
+                == before
+            {
+                engine.maintain();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    // As `column_scan_side`: the flushing checkpoint installs the runs, then level 0 drains.
+    engine.gc();
+    engine.checkpoint_flushing().expect("checkpoint");
+    for (_, _, t, ..) in &tables {
+        engine.lsm_drain_level0(*t).expect("level-0 drain");
+    }
+    settle_storage(&engine);
+    engine.checkpoint_flushing().expect("checkpoint");
+    println!(
+        "facet-sel: {} tables of {rows} rows loaded, indexed and settled in {:?}",
+        tables.len(),
+        started.elapsed()
+    );
+    let mut points = Vec::new();
+    let tx = engine.begin_read_only();
+    for (kind, name, _, sel, half, _, _) in &tables {
+        let scan_path = match *kind {
+            "row" => AccessPath::Row,
+            "row+projection" => AccessPath::Column,
+            _ => AccessPath::TableColumns,
+        };
+        let cardinality = |i: nexdb_core::IndexId, v: i64| {
+            tx.facet_counts(i)
+                .expect("counts")
+                .into_iter()
+                .find(|(value, _)| *value == Value::Int64(v))
+                .map_or(0, |(_, n)| n)
+        };
+        for (k, target) in FACET_SEL_POINTS.iter().enumerate() {
+            #[allow(clippy::cast_possible_wrap)]
+            let (column, index, value) = if k < 6 {
+                ("sel", *sel, k as i64)
+            } else {
+                ("half", *half, 0)
+            };
+            let selected = cardinality(index, value);
+            let cond = col(column).eq(lit(value));
+            let sweeps = [
+                (
+                    "lookup",
+                    Query::table(name).filter(cond.clone()).select(["id", "f"]),
+                ),
+                (
+                    "counts",
+                    Query::table(name)
+                        .filter(cond.clone())
+                        .group_by(["f"])
+                        .agg(count_star()),
+                ),
+                (
+                    "counts+residual",
+                    Query::table(name)
+                        .filter(cond.clone().and(col("r").eq(lit(0_i64))))
+                        .group_by(["f"])
+                        .agg(count_star()),
+                ),
+            ];
+            for (sweep, q) in sweeps {
+                let paths = [("bitmap", AccessPath::Index), ("scan", scan_path)];
+                let mut result_rows = 0;
+                let mut expected: Option<Vec<Vec<Value>>> = None;
+                for (_, path) in paths {
+                    let q = q.clone().force_access_path(path);
+                    let (result, trace) = execute_traced(&tx, &q).expect("untimed run");
+                    assert!(
+                        trace.path == path && !trace.fallback,
+                        "{name} {sweep}: {trace:?}"
+                    );
+                    let mut got = result.to_rows();
+                    got.sort();
+                    result_rows = got.len();
+                    match &expected {
+                        None => expected = Some(got),
+                        Some(want) => assert_eq!(&got, want, "{name} {sweep} {target}%"),
+                    }
+                }
+                // Warm figures (the cost model's): each path's passes back to back after a
+                // warm-up pass of its own, so a scan does not evict the blocks a bitmap
+                // path's fetches just read.
+                let work_now = || {
+                    let c = engine.lsm_cache_stats();
+                    let l = engine.lsm_stats();
+                    [c.misses, c.entry_values_decoded + l.column_values_decoded]
+                };
+                let mut work = Vec::new();
+                let samples: Vec<Vec<Duration>> = paths
+                    .iter()
+                    .map(|(name, path)| {
+                        let q = q.clone().force_access_path(*path);
+                        std::hint::black_box(execute(&tx, &q).expect("warm-up run"));
+                        let before = work_now();
+                        let lat = (0..iterations)
+                            .map(|_| {
+                                let t = Instant::now();
+                                std::hint::black_box(execute(&tx, &q).expect("timed run"));
+                                t.elapsed()
+                            })
+                            .collect();
+                        let after = work_now();
+                        #[allow(clippy::cast_precision_loss)]
+                        let per =
+                            |k: usize| (after[k] - before[k]) as f64 / iterations.max(1) as f64;
+                        work.push((*name, [per(0), per(1)]));
+                        lat
+                    })
+                    .collect();
+                let times: Vec<(&'static str, [Duration; 2])> = paths
+                    .iter()
+                    .zip(&samples)
+                    .map(|((p, _), s)| {
+                        (*p, [median(s), s.iter().min().copied().unwrap_or_default()])
+                    })
+                    .collect();
+                let point = FacetSelPoint {
+                    table: kind,
+                    sweep,
+                    target: *target,
+                    selected,
+                    times,
+                    work,
+                    result_rows,
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let share = selected as f64 * 100.0 / rows as f64;
+                let line: Vec<String> = point
+                    .times
+                    .iter()
+                    .zip(&point.work)
+                    .map(|((p, t), (_, w))| {
+                        format!(
+                            "{p} p50 {:?} min {:?} misses {:.0} decoded {:.0}",
+                            t[0], t[1], w[0], w[1]
+                        )
+                    })
+                    .collect();
+                let (b, s) = (point.p50("bitmap"), point.p50("scan"));
+                println!(
+                    "facet-sel table={kind} sweep={sweep} point={target}% selected={selected} ({share:.3}%): {}; bitmap/scan {:.3}x",
+                    line.join(", "),
+                    b.unwrap_or_default().as_secs_f64()
+                        / s.unwrap_or_default().as_secs_f64().max(1e-12),
+                );
+                points.push(point);
+            }
+        }
+    }
+    drop(tx);
+    // Each sweep's crossover between the forced paths: the last point where the bitmap path
+    // is faster and the first where the scan is.
+    for (kind, ..) in &tables {
+        for sweep in ["lookup", "counts", "counts+residual"] {
+            let of: Vec<&FacetSelPoint> = points
+                .iter()
+                .filter(|p| p.table == *kind && p.sweep == sweep)
+                .collect();
+            let faster = |p: &&&FacetSelPoint| p.p50("bitmap") <= p.p50("scan");
+            let last_bitmap = of.iter().rev().find(faster).map(|p| p.target);
+            let first_scan = of.iter().find(|p| !faster(p)).map(|p| p.target);
+            println!(
+                "facet-sel crossover table={kind} sweep={sweep}: bitmap faster through {}, scan faster from {}",
+                last_bitmap.map_or("none".to_owned(), |t| format!("{t}%")),
+                first_scan.map_or("none".to_owned(), |t| format!("{t}%")),
+            );
+        }
+    }
+    drop(engine);
+    assert!(executor.panics().is_empty(), "{:?}", executor.panics());
+    points
+}

@@ -81,6 +81,19 @@ suite_indexes() {
     --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}"
 }
 
+# Phase 24 (exits 3, 4, 5, 7): the LSM reads (with the fixed per-query cost kinds), the LSM
+# commit latency, the e-shop closed loop and paced at 180 ops/s (NEXDB_RATE,
+# NEXDB_PACED_SECONDS as suite_indexes), and the selectivity sweep facet-sel on SimVfs. No
+# eshop-analytics (spec decision 11). The same in the pre and the post runs.
+suite_facets() {
+  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
+    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}"
+  run_cmd facet-sel "$BIN/nexdb-experiment" facet-sel --rows 1000000
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv

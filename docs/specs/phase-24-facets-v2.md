@@ -710,8 +710,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | |
-| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Pending | |
+| 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
+| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Pending | |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Pending | |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
@@ -820,6 +820,63 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      nodes, containers): 2.12, 0.23, 0.07`; `lsm-reads --rows 100000 --ops 2000`, LSM warm:
      query point by key 4.70 µs against point by key 1.96 µs (2.39 ×), plan 1.20 µs + run
      3.00 µs, query first entry 5.28 µs against the direct read 2.98 µs, bitmap copy 4.62 µs.
+2. **Item 0b.** No engine change.
+   - **`facet-sel`** (`nexdb-experiment facet-sel --rows N [--iterations K]`, default 5;
+     `experiments::facet_sel`, `SimVfs`, one engine with the bench's LSM settings): three
+     tables of `N` rows, `sel_row` (LSM row table, no projection; scan path `Row`),
+     `sel_proj` (the same with a projection of `id, sel, half, f, r`, compacted; scan path
+     `Column`; reported) and `sel_col` (column-primary through `column_primary_tables`; scan
+     path `TableColumns`), with the same rows: `sel` (bitmap; values 0–5 select 0.1, 1, 3, 7,
+     15 and 25 %, value 6 the rest), `half` (bitmap, 0/1), the counted `f` (bitmap, 20
+     values), the residual `r` (unindexed, 0/1) and a 25-byte `pad` text, values drawn
+     independently per row. **Deviation:** the seven points cannot be disjoint values of one
+     column (they sum to 101.1 %), so the 50 % point is `half = 0` on a second bitmap
+     column; the other six are `sel = k`. The selected rows are each index's count of the
+     value (`Txn::facet_counts`) and are printed with the point. Sweeps per point: the
+     lookup `SELECT id, f WHERE cond`, the counts `… GROUP BY f, COUNT(*)` (the pre code
+     has no filtered facet call, so the counts are the group-by query), and the counts
+     with `AND r = 0`; paths forced `Index` (`bitmap`) and the table's scan path (`scan`).
+     Each query runs once per path untimed (results checked equal, the trace's path checked
+     and no fallback), then per path one warm-up pass and `K` timed passes back to back.
+     **Timing choice:** an interleaved first version let each full scan evict the blocks the
+     next bitmap pass read (row table at 0.1 %: 8.2 ms against 1.25 ms back to back), which
+     the warm cost model does not describe. Each line also reports the block-cache misses and
+     the values decoded per timed pass, and each sweep ends with a `crossover` line (the last
+     point where `bitmap` is faster, the first where `scan` is). Item 9 adds the facet paths
+     and the automatic choice. Test `facet_sel_completes_at_small_scale` (20 000 rows).
+   - **Suite `facets`** (`scripts/bench/gce-startup.sh`): `lsm-reads --rows 1000000 --ops
+     20000`, `latency --seconds 60 --storage lsm`, `eshop` closed loop, `eshop --rate
+     ${NEXDB_RATE:-180} --seconds ${NEXDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`,
+     and `facet-sel --rows 1000000` into `facet-sel.txt`; no `eshop-analytics` (decision 11).
+     `NEXDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh facets` lists the five commands;
+     each ran locally at short durations (`lsm-reads --rows 100000 --ops 2000`, `latency
+     --seconds 10 --rows 100000`, both `eshop` runs with `--products 20000 --seconds 10`,
+     `facet-sel --rows 100000 --iterations 2`) and printed its lines.
+   - **Local `facet-sel --rows 1000000`** (developer VM, release; 321 s wall, 26 s of it the
+     load, the builds and the settle). Lookup p50, bitmap against scan:
+
+     | Point | Row table | Row + projection | Column-primary |
+     | --- | --- | --- | --- |
+     | 0.1 % | 1.87 ms / 823 ms | 0.084 / 5.79 ms | 1.57 / 96.9 ms |
+     | 1 % | 27.8 ms / 1 172 ms | 0.83 / 8.51 ms | 330 / 148 ms |
+     | 3 % | 73.3 ms / 878 ms | 2.02 / 10.2 ms | 411 / 164 ms |
+     | 7 % | 282 ms / 853 ms | 6.52 / 15.4 ms | 463 / 140 ms |
+     | 15 % | 379 ms / 897 ms | 8.80 / 20.6 ms | 859 / 151 ms |
+     | 25 % | 513 ms / 848 ms | 15.4 / 28.8 ms | 792 / 173 ms |
+     | 50 % | 724 ms / 966 ms | 28.3 / 43.7 ms | 1 253 / 180 ms |
+
+     The counts sweeps take 0.5–1.3 × the lookup's time on the same path and point and
+     have the same crossover on every table. The forced crossover is above
+     50 % on the row table (expected 40–60 %) and on the row table with a projection
+     (whose bitmap path fetches from the projection), and **between 0.1 and 1 % on the
+     column-primary table, against the expected 8–15 %**. The work counters locate it at
+     the block cache (`LsmConfig::cache_bytes` = 128 MiB of the standard 256 MiB budget):
+     from 1 % every column-primary bitmap pass reads 4 546–5 445 blocks from the `Vfs`
+     (none at 0.1 %), and from 7 % every row-table bitmap pass reads 24 094–25 652 of the
+     table's 25 652 blocks, while at 100 000 rows (everything cached, no misses) the
+     column-primary crossover lies between 25 and 50 %. The cost model assumed cached
+     fetches. This is pre data for exit 3; the gate, the defaults and the targets are not
+     changed here (decision 15 leaves the fractions to item 9; reported to the coordinator).
 
 ## Review log
 

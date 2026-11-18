@@ -344,3 +344,29 @@ fn drop_column_completes_at_small_scale() {
         assert!(side.ratio <= target, "{side:?}");
     }
 }
+
+/// Phase 24 item 0b (exit 3): `facet-sel` runs at a small scale: every table, sweep and point
+/// with both forced paths (whose results the experiment checks equal), the selections near
+/// their targets.
+#[test]
+fn facet_sel_completes_at_small_scale() {
+    let rows = 20_000;
+    let points = experiments::facet_sel(rows, 1, 3);
+    assert_eq!(points.len(), 3 * 3 * experiments::FACET_SEL_POINTS.len());
+    for p in &points {
+        assert!(
+            p.p50("bitmap").is_some() && p.p50("scan").is_some(),
+            "{p:?}"
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let share = p.selected as f64 * 100.0 / rows as f64;
+        assert!(
+            (share - p.target).abs() <= 0.25 * p.target + 0.2,
+            "{share}% against {}%: {p:?}",
+            p.target
+        );
+        if p.sweep != "lookup" {
+            assert!(p.result_rows > 0 && p.result_rows <= 20, "{p:?}");
+        }
+    }
+}
