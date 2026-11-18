@@ -197,6 +197,9 @@ pub struct IndexStats {
     /// Projection fetches that found a row missing (index and projection disagree); the scan
     /// then read the row store. Expected 0.
     pub fetch_fallbacks: AtomicUsize,
+    /// Phase 24 item 1 (Phase 23 review, L1): entries asked of the storage by ordered-index
+    /// reads, the sum of every chunk's `max` (a work counter).
+    pub ordered_entries_asked: AtomicUsize,
 }
 
 fn bump(counter: &AtomicUsize, n: usize) {

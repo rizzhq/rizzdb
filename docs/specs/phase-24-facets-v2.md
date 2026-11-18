@@ -717,8 +717,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
-| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, review fixes |
-| 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Pending | |
+| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, `eba6f9d` |
+| 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Pending | |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Pending | |
@@ -936,6 +936,35 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        table-columns scan of `sel_col` and the projection scan read with no block-cache
        misses, so on `sel_col` only the bitmap path pays them. The crossovers are unchanged (column between 0.1 and 1 %; row and row with
        projection above 50 %), and every sweep was monotonic.
+3. **Item 1.**
+   - **L1** (`crates/nexdb-txn/src/ordered.rs`, `index_read`): after a chunk that came back
+     full the ask is reset, so the next chunk asks for the entries the read still needs;
+     after a short one it doubles as before. A full chunk needs more chunks only when its
+     entries are filtered after the storage (rows of this transaction's write set). **New
+     counter** `IndexStats::ordered_entries_asked` (the sum of every chunk's `max`, Relaxed),
+     the work counter the acceptance asks for; nothing reads it but tests. Test
+     `a_limited_read_asks_for_its_need_after_a_full_chunk` (`tests/ordered_indexes.rs`,
+     reference storage, whose walk is exact): five dead entries, then ten rows the
+     transaction rewrote, then committed rows, `limit 5`: 5 + 10 + 5 = 20 entries asked; with
+     the ask left at 10 after the full chunk (the old code) it is 25, and the test fails.
+   - **L2** (`crates/nexdb-bench/src/ltm.rs`, `verify_ordered`): the doc says the pages are
+     the entries visible at the snapshot (`Txn::index_entries` leaves out stale ones), one
+     per present key.
+   - **L3** (`crates/nexdb-column/src/log.rs`): `Arena::with` and its assertion in
+     `borrowed_reads_equal_get` removed (no other caller).
+   - **The coverage count** (`lines_histories_match_the_model_on_every_storage`,
+     `crates/nexdb-txn/tests/differential.rs`): per storage the test runs a fixed set of
+     300 histories, `seed::fixed_seeds(300, COVERAGE_MASTER)` with the constant master
+     `0x24`, and counts the kinds over it only; the bounds (every kind on every storage, each
+     at least 5) are asserted for that set, with the master in the message. It then runs 300
+     random histories of `history_seeds` for the differential, uncounted. With `NEXDB_SEED`
+     only that history runs (the fixed pass and the bounds are skipped), and a failing
+     history of either set prints its own seed (`seed::for_seeds`, which `for_each_seed` now
+     calls). The fixed set's counts are the same on all three storages (they come from the
+     model); the rarest kind occurs 10 times. **Deviation:** the spec's wording leaves open
+     whether the fixed set also runs the differential; it does (the counts are of kinds the
+     engine ran and matched), so the test runs 600 histories per storage instead of 300
+     (about 18 s against 9 s). `seed::fixed_seeds` has a unit test.
 
 ## Review log
 

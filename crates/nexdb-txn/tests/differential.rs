@@ -198,13 +198,14 @@ fn lines_histories_match_the_model_on_every_storage() {
         b.iter()
             .any(|b| matches!(b, std::ops::Bound::Excluded(n) if *n == 2))
     };
-    for (cfg, n) in [
-        (reference_config(), 300),
-        (config(), 300),
-        (column_config(), 300),
-    ] {
-        seed::for_each_seed(n, |s| {
-            let history = if s % 3 == 0 { &ddl } else { &plain };
+    // Phase 24 item 1 (the flaky coverage count): the kinds are counted over a fixed set of
+    // 300 histories per storage, the same on every run, so the bound below is checked once
+    // for that set and cannot fail by the draw of a run's master seed; the random histories
+    // of `history_seeds` still run the differential. With `NEXDB_SEED` only that history runs.
+    let fixed = seed::env_seed().is_none();
+    for cfg in [reference_config(), config(), column_config()] {
+        let mut run = |s: u64, count: bool| {
+            let history = if s.is_multiple_of(3) { &ddl } else { &plain };
             let ops = generate(s, history);
             let expected = execute(&mut Model::new(), &ops);
             let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
@@ -245,18 +246,35 @@ fn lines_histories_match_the_model_on_every_storage() {
                     }
                     _ => continue,
                 };
-                *seen
-                    .entry((format!("{:?}", cfg.row_storage), kind))
-                    .or_default() += 1;
+                if count {
+                    *seen
+                        .entry((format!("{:?}", cfg.row_storage), kind))
+                        .or_default() += 1;
+                }
             }
-        });
+        };
+        if fixed {
+            seed::for_seeds(seed::fixed_seeds(300, COVERAGE_MASTER), |s| run(s, true));
+        }
+        seed::for_each_seed(300, |s| run(s, false));
     }
     eprintln!("{seen:#?}");
-    if seed::env_seed().is_none() {
-        assert_eq!(seen.len(), 3 * 7, "every kind on every storage: {seen:?}");
-        assert!(seen.values().all(|n| *n >= 5), "{seen:?}");
+    if fixed {
+        assert_eq!(
+            seen.len(),
+            3 * 7,
+            "every kind on every storage over the fixed set (master {COVERAGE_MASTER:#x}): {seen:?}"
+        );
+        assert!(
+            seen.values().all(|n| *n >= 5),
+            "each kind at least 5 times over the fixed set (master {COVERAGE_MASTER:#x}): {seen:?}"
+        );
     }
 }
+
+/// Phase 24 item 1: the master seed of `lines_histories_match_the_model_on_every_storage`'s
+/// fixed coverage set (any constant; this one is the phase number).
+const COVERAGE_MASTER: u64 = 0x24;
 
 /// Code review of item 11, M2: insert-only histories with `lines_ratio` (the append-only
 /// columnar test authority's histories) draw only inserts and reads of `lines` and `codes`, no

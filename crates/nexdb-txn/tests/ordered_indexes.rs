@@ -846,3 +846,64 @@ fn a_point_read_over_a_churned_tuple_does_not_seek_per_dead_key() {
     assert_eq!(found.map(|(id, _)| id), last);
     assert!(touched < 150, "{touched} blocks touched for one point read");
 }
+
+/// Phase 24 item 1 (Phase 23 review, L1): after a full chunk a limited read's ask returns to
+/// the entries it still needs. Reference storage (its walk is exact): `team = 1` holds five
+/// dead entries (rows moved to team 2), then ten rows this transaction rewrote (so a full
+/// chunk of them commits nothing), then committed rows. With `limit 5` the read asks 5 (all
+/// dead: short, so the ask doubles), 10 (full, all own rows), then 5 again: 20 entries,
+/// where a doubled ask that never shrinks asked 25 (`IndexStats::ordered_entries_asked`).
+#[test]
+fn a_limited_read_asks_for_its_need_after_a_full_chunk() {
+    let e = Engine::create(Arc::new(SimVfs::new(24)), config(RowStorage::Reference)).unwrap();
+    let (t, _) = e.create_table(people()).unwrap();
+    let (i, _) = e
+        .create_ordered_index_empty("p_team", t, vec![TEAM], false)
+        .unwrap();
+    let row = |k: i64, email: &str, team: i64| {
+        Row::new(vec![
+            Value::Int64(k),
+            Value::text(email),
+            Value::Int64(team),
+            Value::Null,
+        ])
+    };
+    let mut tx = e.begin();
+    let ids: Vec<RowId> = (0..25)
+        .map(|k| tx.insert(t, row(k, "a", 1)).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    let mut tx = e.begin();
+    for (k, id) in ids.iter().enumerate().take(5) {
+        tx.update(t, *id, row(i64::try_from(k).unwrap(), "a", 2))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut tx = e.begin();
+    for (k, id) in ids.iter().enumerate().skip(5).take(10) {
+        tx.update(t, *id, row(i64::try_from(k).unwrap(), "b", 1))
+            .unwrap();
+    }
+    let team = nexdb_core::IndexColumn {
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let range = nexdb_core::KeyRange::index(
+        &[team],
+        &[Value::Int64(1)],
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+    )
+    .unwrap();
+    let asked = || {
+        e.index_stats()
+            .ordered_entries_asked
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = asked();
+    let got = tx.index_range(i, &range, Some(5)).unwrap();
+    assert_eq!(asked() - before, 5 + 10 + 5, "entries asked of the storage");
+    // The first five in index order are this transaction's own rows 5..10.
+    let got: Vec<RowId> = got.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(got, ids[5..10].to_vec());
+}

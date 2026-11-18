@@ -44,10 +44,23 @@ pub fn history_seeds(count: usize) -> Vec<u64> {
     (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
 }
 
+/// Phase 24 item 1: `count` seeds derived from a fixed `master` as [`history_seeds`] derives
+/// them from a random one (`splitmix64(master ^ i)`), ignoring `NEXDB_SEED`: a set that is
+/// the same on every run, for assertions about what a set of histories covers.
+pub fn fixed_seeds(count: usize, master: u64) -> Vec<u64> {
+    (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
+}
+
 /// Runs `f` for each seed of [`history_seeds`]. On a panic, prints how to reproduce the
 /// failing seed and re-raises the panic.
-pub fn for_each_seed(count: usize, mut f: impl FnMut(u64)) {
-    for seed in history_seeds(count) {
+pub fn for_each_seed(count: usize, f: impl FnMut(u64)) {
+    for_seeds(history_seeds(count), f);
+}
+
+/// Runs `f` for each of `seeds` (Phase 24 item 1: also a [`fixed_seeds`] set). On a panic,
+/// prints how to reproduce the failing seed (`NEXDB_SEED`) and re-raises the panic.
+pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
+    for seed in seeds {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(seed))) {
             let test = std::thread::current().name().unwrap_or("<test>").to_owned();
             eprintln!("failing seed={seed} reproduce: {SEED_VAR}={seed} cargo nextest run {test}");
@@ -68,6 +81,13 @@ pub fn proptest_config() -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_seeds_ignore_the_master_of_a_run() {
+        assert_eq!(fixed_seeds(3, 7), fixed_seeds(3, 7));
+        assert_eq!(fixed_seeds(3, 7)[2], splitmix64(7 ^ 2));
+        assert_ne!(fixed_seeds(3, 7), fixed_seeds(3, 8));
+    }
 
     #[test]
     fn splitmix_is_deterministic_and_mixes() {
