@@ -3486,13 +3486,13 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                         Some(want) => assert_eq!(&got, want, "{name} {sweep} {target}% {label}"),
                     }
                 }
-                // Warm figures (the cost model's). Item 9: the index path and the automatic
-                // choice alternate pass by pass after a warm-up pass each (neither runs
-                // right after a scan, and neither gains from running second); then the scan's
-                // warm-up and its passes back to back, so it does not evict the blocks the
-                // index path's fetches read (item 0b's timing choice). The automatic choice
-                // is never the row scan there; a projection or table-columns scan reads
-                // without the block cache.
+                // Warm figures (the cost model's). Item 9: the automatic choice alternates pass
+                // by pass with the forced path it takes (its partner), after a warm-up pass
+                // each, so neither gains from running second or from the other forced path's
+                // cache state. When it takes the index path, the scan's warm-up and passes
+                // come after, back to back, so the scan does not evict the blocks the index
+                // path's fetches read (item 0b's timing choice); when it takes the scan, the
+                // index path's passes come first, back to back.
                 let work_now = || {
                     let c = engine.lsm_cache_stats();
                     let l = engine.lsm_stats();
@@ -3510,16 +3510,29 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                         *total += a - b;
                     }
                 };
-                for k in [0, 2] {
+                let took_scan = matches!(
+                    auto_path.as_str(),
+                    "Scan" | "Row" | "Column" | "TableColumns"
+                );
+                let (partner, other) = if took_scan { (1, 0) } else { (0, 1) };
+                let alone = |timed: &mut dyn FnMut(usize)| {
+                    std::hint::black_box(q.run(&tx, paths[other].1));
+                    for _ in 0..iterations {
+                        timed(other);
+                    }
+                };
+                if took_scan {
+                    alone(&mut timed);
+                }
+                for k in [partner, 2] {
                     std::hint::black_box(q.run(&tx, paths[k].1));
                 }
                 for _ in 0..iterations {
-                    timed(0);
+                    timed(partner);
                     timed(2);
                 }
-                std::hint::black_box(q.run(&tx, paths[1].1));
-                for _ in 0..iterations {
-                    timed(1);
+                if !took_scan {
+                    alone(&mut timed);
                 }
                 #[allow(clippy::cast_precision_loss)]
                 let work: Vec<(&'static str, [f64; 2])> = paths

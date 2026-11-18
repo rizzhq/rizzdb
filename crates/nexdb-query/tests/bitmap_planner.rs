@@ -374,10 +374,10 @@ fn rule_a(id: i64) -> i64 {
     }
 }
 
-/// Item 8b: an LSM engine with three tables of the same 1 000 rows `(id, a, b, e)`: `tr`
-/// (row table), `tp` (row table with a projection of every column) and `tc`
-/// (column-primary), each with bitmap indexes on `a` and `b` built after the load (clean), and
-/// an ordered index on `tr(e)`.
+/// Item 8b: an LSM engine with tables of the same 1 000 rows `(id, a, b, e)`: `tr` (row
+/// table), `tp` (row table with a projection of every column), `tc` (column-primary) and,
+/// item 9, `tcp` (column-primary with a projection of `id, a, b`), each with bitmap indexes on
+/// `a` and `b` built after the load (clean), and an ordered index on `tr(e)`.
 fn rule_engine() -> Engine {
     rule_engine_with(nexdb_txn::TestHooks::default())
 }
@@ -387,7 +387,7 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
         Arc::new(SimVfs::new(8)),
         EngineConfig {
             row_storage: RowStorage::Lsm,
-            column_primary_tables: vec!["tc".to_owned()],
+            column_primary_tables: vec!["tc".to_owned(), "tcp".to_owned()],
             test,
             ..EngineConfig::default()
         },
@@ -398,7 +398,7 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
         data_type: DataType::Int64,
         nullable: false,
     };
-    for name in ["tr", "tp", "tc"] {
+    for name in ["tr", "tp", "tc", "tcp"] {
         let (t, _) = e
             .create_table(TableDefInput {
                 name: name.to_owned(),
@@ -433,6 +433,13 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
                 .unwrap();
             assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
         }
+        // Item 9: a column-primary table with a projection of `id, a, b` only.
+        if name == "tcp" {
+            let (p, _) = e
+                .create_projection("tcp_p", t, (0..3).map(ColumnId::new).collect())
+                .unwrap();
+            assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
+        }
         if name == "tr" {
             let (i, _) = e
                 .create_ordered_index("tr_e", t, vec![ColumnId::new(3)], false)
@@ -451,9 +458,11 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
 }
 
 /// Item 8b (exit 3, spec "The selectivity rule"): around each fraction, per alternative. The
-/// table's rows bound is 1 000 (clean indexes); item 9's fractions (spec note 11): a
-/// candidates bound at most 0.002 × 1 000 takes the bitmap scan against a projection or the
-/// table-columns scan, at most 0.7 × 1 000 against the row path; just above, the alternative.
+/// table's rows bound is 1 000 (clean indexes); item 9's fractions, keyed by where the bitmap
+/// scan fetches its rows (spec note 11): a candidates bound at most 0.002 × 1 000 takes the
+/// bitmap scan against the table-columns scan (fetches from the column-primary store), at most
+/// 0.7 × 1 000 against the row path (the row store) and a covering projection (the
+/// projection); just above, the alternative.
 #[test]
 fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     assert!((nexdb_query::BITMAP_MAX_FRACTION_ROW - 0.7).abs() < f64::EPSILON);
@@ -471,9 +480,18 @@ fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     // Column-primary: the table-columns scan, fraction 0.002 (2 rows of 1 000).
     assert!(planned(&tx, &q("tc", &[6])).contains("BitmapScan tc_a in (6) est=2"));
     assert!(planned(&tx, &q("tc", &[6, 7])).contains("TableColumnsScan tc"));
-    // A covering projection: fraction 0.002.
-    assert!(planned(&tx, &q("tp", &[6])).contains("BitmapScan tp_a in (6) est=2"));
-    assert!(planned(&tx, &q("tp", &[6, 7])).contains("ColumnScan tp_p"));
+    // A covering projection on a row table: the bitmap scan fetches from the projection,
+    // fraction 0.7.
+    assert!(planned(&tx, &q("tp", &[0, 2, 3])).contains("BitmapScan tp_a in (0, 2, 3) est=695"));
+    assert!(planned(&tx, &q("tp", &[1, 2, 3])).contains("ColumnScan tp_p"));
+    // Item 9: the key is the fetch source, not the storage. On a column-primary table a
+    // projection covering `id, a` gives the row fraction; a query reading `e`, which the
+    // projection lacks, has the table-columns scan as its alternative and the column fraction.
+    assert!(planned(&tx, &q("tcp", &[0, 2, 3])).contains("BitmapScan tcp_a in (0, 2, 3) est=695"));
+    assert!(planned(&tx, &q("tcp", &[1, 2, 3])).contains("ColumnScan tcp_p"));
+    let with_e = |a: &[i64]| q("tcp", a).select(["id", "e"]);
+    assert!(planned(&tx, &with_e(&[6])).contains("BitmapScan tcp_a in (6) est=2"));
+    assert!(planned(&tx, &with_e(&[6, 7])).contains("TableColumnsScan tcp"));
     // The row path: fraction 0.7 (700 rows).
     assert!(planned(&tx, &q("tr", &[0, 2, 3])).contains("BitmapScan tr_a in (0, 2, 3) est=695"));
     assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("RowScan tr"));

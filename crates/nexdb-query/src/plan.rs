@@ -306,21 +306,29 @@ fn bitmap_conditions(
 
 /// Phase 24 (ADR 0032 decision 5; spec "The selectivity rule"): the largest share of the
 /// table's rows a bitmap scan may return to replace the row path (a key range or the full row
-/// scan). Item 9 set it from the measured crossovers (decision 15, spec note 11; default
+/// scan) or a covering projection's scan (item 9: the bitmap scan then fetches from the
+/// projection). Item 9 set it from the measured crossovers (decision 15, spec note 11; default
 /// before data 0.3): on the `p24-pre` sweep the bitmap lookup beats the row scan at every
 /// point through 50 % (0.68 × there).
 pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
 
-/// Phase 24: the largest share to replace a covering projection's or the table-columns scan.
-/// Item 9 set it from the measured crossovers (decision 15, spec note 11; default before data
-/// 0.1): on the `p24-pre` sweep the bitmap lookup beats the table-columns scan at 0.1 % and
-/// loses from 1 %, where its fetches miss the block cache.
+/// Phase 24: the largest share to replace the table-columns scan of a column-primary table, where
+/// the bitmap scan fetches its rows from the table's column store. Item 9 set it from the
+/// measured crossovers (decision 15, spec note 11; default before data 0.1): on the `p24-pre`
+/// sweep the bitmap lookup beats the table-columns scan at 0.1 % and loses from 1 %, where its
+/// fetches miss the block cache.
 pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.002;
 
-/// Phase 24 (item 8b): the fraction for the path a bitmap scan would replace.
+/// Phase 24 (item 8b; item 9's refinement of decision 15, spec note 11): the fraction by where
+/// the bitmap scan fetches its rows. Against a covering projection (`Scan::Column`) the bitmap
+/// scan fetches from that projection too (`Txn::bitmap_scan` takes a covering projection
+/// first), whose fetches the `p24-pre` sweep measured faster than the projection scan at every
+/// point through 50 %: the row fraction. Against the table-columns scan it fetches from the
+/// column-primary table's store, whose fetches miss the block cache from 1 %: the column
+/// fraction. Against the row path it fetches from the row store: the row fraction.
 fn bitmap_fraction(alternative: &Scan) -> f64 {
     match alternative {
-        Scan::Column { .. } | Scan::TableColumns { .. } => BITMAP_MAX_FRACTION_COLUMN,
+        Scan::TableColumns { .. } => BITMAP_MAX_FRACTION_COLUMN,
         _ => BITMAP_MAX_FRACTION_ROW,
     }
 }
