@@ -1507,18 +1507,21 @@ pub fn config(base: nexdb_txn::EngineConfig) -> nexdb_txn::EngineConfig {
 /// On engine errors.
 pub fn analytics_queries(engine: &Engine, from_day: i64) -> [Vec<(i64, i64)>; 3] {
     let tx = engine.begin_read_only();
-    let run = |q: Query| -> Vec<(i64, i64)> {
-        unit_rows(&nexdb_query::execute(&tx, &q).expect("analytics"))
-    };
+    analytics_query_defs(from_day)
+        .map(|q| unit_rows(&nexdb_query::execute(&tx, &q).expect("analytics")))
+}
+
+/// The analytics comparison's queries Q1–Q3 (Phase 24 exit 7: their `explain` is a golden).
+pub fn analytics_query_defs(from_day: i64) -> [Query; 3] {
     [
-        run(Query::table("order_lines").agg(sum("amount"))),
-        run(Query::table("order_lines")
+        Query::table("order_lines").agg(sum("amount")),
+        Query::table("order_lines")
             .group_by(["category"])
-            .agg(sum("amount"))),
-        run(Query::table("order_lines")
+            .agg(sum("amount")),
+        Query::table("order_lines")
             .filter(col("day").ge(lit(date(from_day))))
             .group_by(["category"])
-            .agg(sum("amount"))),
+            .agg(sum("amount")),
     ]
 }
 

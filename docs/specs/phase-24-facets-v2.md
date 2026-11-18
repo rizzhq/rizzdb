@@ -723,8 +723,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | `93ed76c` |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | `b00ec1c` |
 | 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | `7aab945`, `321f2f0` |
-| 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | |
-| 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Pending | |
+| 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | `38f9caa` |
+| 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Implemented (note 9) | |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Pending | |
 | 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Pending | |
 | 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Pending | |
@@ -1233,6 +1233,45 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      compares `matched` and the counts with counting the row store's scan.
    - **Campaign (exit 6, local, `release-checked`):** seeds 1000–1199 of `nexdb-experiment
      crash --rows 300 --iterations 2` per storage, `--async-percent 0` and `50`: 1 200 runs, all pass (each recovery checks both indexes' filtered counts).
+9. **Item 8a** (`crates/nexdb-query/src/plan.rs`, `exec.rs`).
+   - **`Scan::Bitmap { conds, estimate }`** replaces `Scan::Index`: per condition its index
+     and values (OR), and the candidates' bound when the planner asked for one (item 8b;
+     `None` here). `Scan::bitmap_scan(table)` builds the engine's `BitmapScan`; the executor
+     calls `Reader::bitmap_scan` on a forced plan and `try_bitmap_scan` otherwise, and the
+     automatic plan falls back to the row plan on `NotCovered` as before (`execute_traced`).
+   - **Conditions:** each top-level conjunct that is an equality, or an `OR` tree of
+     equalities on one column, with non-NULL literals its column's type admits, on a column
+     with a bitmap index (the lowest-id one; never `Float64`). All of them form one scan
+     (their intersection). A forced `Index` plan takes the bitmap scan if there is a
+     condition, else the ordered-index rule, else `AccessPathUnavailable`; the automatic
+     choice is today's order (primary key, then on column-primary tables the key range,
+     then the ordered-index rule, then the bitmap scan, then a covering projection, the
+     table-columns scan, the row path) until item 8b's selectivity rule.
+   - **Residual:** a conjunct is dropped when its condition is one the scan holds (same
+     column and values) and the column's type is `Int64`, `Text`, `Bool`, `Decimal`, `Date`
+     or `Timestamp`, tested as `DataType::is_key_type` (the key types, whose `Value` equality
+     keys rely on as SQL equality; naming the three newer variants in the planner would break
+     ADR 0026's one dispatch point, which `check-disallowed.sh` enforces); every other
+     conjunct stays (ranges, `OR`s across columns, `NOT`, other columns, `Float64`).
+   - **`explain`:** `BitmapScan {index} in (v, …) ∧ {index} in (…)`, plus ` est=N` when the
+     plan carries an estimate.
+   - **Tests:** `crates/nexdb-query/tests/bitmap_planner.rs` (new):
+     `bitmap_plans_equal_the_row_path` on the three storages (four seeds per storage, a table
+     with bitmap indexes on `Int64`, `Text`, `Date` and `Decimal` columns, an unindexed
+     `Int64` and a nullable `Float64`; random histories with patches and deletes, GC; at a
+     pinned snapshot, the current one and with own writes, 1–3 random conjuncts mixing
+     equalities, `OR`s of equalities, ranges, `OR`s across columns, `NOT` and `Float64`
+     predicates, as rows, a projection or a `GROUP BY`): the automatic plan, the forced
+     `Index` plan and the forced table-columns plan equal the forced row path, and each
+     seed must produce more than 50 bitmap plans. `bitmap_conditions_and_the_residual_in_explain`:
+     goldens for two intersected conditions, the residual of the conjuncts a scan cannot
+     answer, `Date` and `Decimal` conditions answered exactly, the primary-key point's
+     priority, and no bitmap condition making a forced `Index` path unavailable. Checked by
+     mutation: a condition that keeps only its first value fails both. The existing goldens
+     in `tests/query.rs` read `BitmapScan items_category in ('books')`.
+   - **Q1–Q3 golden:** `analytics_plans_are_unchanged` (`crates/nexdb-bench/tests/eshop.rs`)
+     with the plans recorded on the planner before this item; the queries are now
+     `eshop::analytics_query_defs`, which `analytics_queries` runs.
 
 ## Review log
 

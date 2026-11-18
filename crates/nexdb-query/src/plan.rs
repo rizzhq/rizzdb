@@ -40,12 +40,15 @@ pub enum Scan {
         /// Pushed-down range.
         pushdown: Option<ValueRange>,
     },
-    /// Bitmap index lookup.
-    Index {
-        /// The index.
-        index: IndexDef,
-        /// The looked-up value.
-        value: Value,
+    /// Phase 24 (ADR 0032 decision 4; replaces the one-value index lookup): the rows meeting
+    /// every condition, each an equality or an `OR` of equalities on one column with a bitmap
+    /// index; several indexes of the table are intersected (`Txn::bitmap_scan`).
+    Bitmap {
+        /// Per condition, its index and values (OR).
+        conds: Vec<(IndexDef, Vec<Value>)>,
+        /// The candidates' upper bound from the captured roots, when the planner asked for
+        /// one (item 8b's selectivity rule), for `explain`.
+        estimate: Option<u64>,
     },
     /// Phase 23 (spec "Planner"): an ordered-index read of an equality prefix and at most one
     /// range on the next column, with the `ORDER BY … LIMIT` pushdown `keep`.
@@ -72,12 +75,29 @@ pub enum Scan {
 }
 
 impl Scan {
+    /// Phase 24: a bitmap scan's request for the engine (`None` for every other scan).
+    pub fn bitmap_scan(&self, table: TableId) -> Option<nexdb_txn::BitmapScan> {
+        let Self::Bitmap { conds, .. } = self else {
+            return None;
+        };
+        Some(nexdb_txn::BitmapScan {
+            table,
+            conds: conds
+                .iter()
+                .map(|(index, values)| nexdb_txn::FacetSelect {
+                    index: index.id,
+                    values: values.clone(),
+                })
+                .collect(),
+        })
+    }
+
     /// The access path.
     pub fn path(&self) -> AccessPath {
         match self {
             Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull => AccessPath::Row,
             Self::Column { .. } => AccessPath::Column,
-            Self::Index { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
+            Self::Bitmap { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
             Self::TableColumns { .. } => AccessPath::TableColumns,
         }
     }
@@ -218,20 +238,79 @@ fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Sc
     Ok(pk_range(def, conjuncts)?.unwrap_or(Scan::RowFull))
 }
 
-fn index_scan(indexes: &[IndexDef], conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
-    // Bitmap indexes only (Phase 23: ordered indexes have their own rule, item 9).
+/// Phase 24 (spec "Bitmap scan", conditions): the column and values of a top-level conjunct
+/// that is an equality, or an `OR` tree of equalities on one column, each with a non-NULL
+/// literal its column's type admits; `None` otherwise.
+fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(ColumnId, Vec<Value>)> {
+    fn leaves<'e>(e: &'e BoundExpr, out: &mut Vec<&'e BoundExpr>) {
+        match e {
+            BoundExpr::Or(a, b) => {
+                leaves(a, out);
+                leaves(b, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut parts = Vec::new();
+    leaves(e, &mut parts);
+    let mut column = None;
+    let mut values = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (c, op, v) = part.as_column_cmp()?;
+        let admitted = def
+            .columns
+            .get(c.index())
+            .is_some_and(|d| d.data_type.admits(v));
+        if op != CmpOp::Eq || matches!(v, Value::Null) || !admitted || *column.get_or_insert(c) != c
+        {
+            return None;
+        }
+        values.push(v.clone());
+    }
+    Some((column?, values))
+}
+
+/// The bitmap index the planner uses on `c`: the lowest-id bitmap index on it (spec "Query
+/// layer"); never a `Float64` column (ADR 0008).
+fn bitmap_index_on<'i>(
+    def: &TableDef,
+    indexes: &'i [IndexDef],
+    c: ColumnId,
+) -> Option<&'i IndexDef> {
+    if def.columns[c.index()].data_type == DataType::Float64 {
+        return None;
+    }
     indexes
         .iter()
-        .filter(|i| !i.is_ordered())
-        .find_map(|index| {
-            conjuncts
-                .iter()
-                .find(|(c, op, _)| *c == index.bitmap_column() && *op == CmpOp::Eq)
-                .map(|(_, _, v)| Scan::Index {
-                    index: index.clone(),
-                    value: v.clone(),
-                })
+        .filter(|i| !i.is_ordered() && i.bitmap_column() == c)
+        .min_by_key(|i| i.id)
+}
+
+/// Phase 24: the bitmap conditions of `filter`'s top-level conjuncts, in conjunct order: each
+/// equality or `OR` of equalities on a column with a bitmap index.
+fn bitmap_conditions(
+    def: &TableDef,
+    indexes: &[IndexDef],
+    filter: Option<&BoundExpr>,
+) -> Vec<(IndexDef, Vec<Value>)> {
+    filter
+        .map(BoundExpr::conjuncts)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| {
+            let (c, values) = equality_condition(def, e)?;
+            Some((bitmap_index_on(def, indexes, c)?.clone(), values))
         })
+        .collect()
+}
+
+/// Phase 24: the bitmap scan of every bitmap condition (their intersection), if there is one.
+fn bitmap_scan(def: &TableDef, indexes: &[IndexDef], filter: Option<&BoundExpr>) -> Option<Scan> {
+    let conds = bitmap_conditions(def, indexes, filter);
+    (!conds.is_empty()).then_some(Scan::Bitmap {
+        conds,
+        estimate: None,
+    })
 }
 
 /// Phase 23 (spec "Planner" 1–3): the ordered index read, if a readable ordered index has an
@@ -457,7 +536,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let unavailable = |path| Error::AccessPathUnavailable { path };
     let scan = match query.force {
         Some(AccessPath::Row) => row_scan(&def, &conjuncts)?,
-        Some(AccessPath::Index) => match index_scan(&indexes, &conjuncts) {
+        Some(AccessPath::Index) => match bitmap_scan(&def, &indexes, bound.filter.as_ref()) {
             Some(scan) => scan,
             None => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
                 .ok_or_else(|| unavailable(AccessPath::Index))?,
@@ -473,7 +552,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             // seek; then the index, a covering projection, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
             row => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
-                .or_else(|| index_scan(&indexes, &conjuncts))
+                .or_else(|| bitmap_scan(&def, &indexes, bound.filter.as_ref()))
                 .or_else(|| column_scan(&def, &projections, &needed, &conjuncts))
                 .or_else(|| full_scan(&def, &conjuncts))
                 .unwrap_or(row),
@@ -492,30 +571,29 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     })
 }
 
-/// The filter left after `scan`: an index scan returns exactly the rows whose column equals
-/// the value (Phase 7c), so its conjunct is dropped where `Value` equality is SQL equality
-/// (`Int64`, `Text`, `Bool`; not `Float64`, where NaN and -0.0 differ).
+/// The filter left after `scan`: a bitmap scan returns exactly the rows meeting each of its
+/// conditions (Phase 7c, ADR 0032), so a conjunct that is one of them is dropped where
+/// `Value` equality is SQL equality (`Int64`, `Text`, `Bool`, and Phase 24 `Decimal`, `Date`,
+/// `Timestamp`, ADR 0026; not `Float64`, where NaN and -0.0 differ). A conjunct whose
+/// condition the scan does not hold stays (item 8b: a condition left out of the scan).
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
     let filter = filter?;
-    let Scan::Index { index, value } = scan else {
+    let Scan::Bitmap { conds, .. } = scan else {
         return Some(filter.clone());
     };
-    if !matches!(
-        def.columns[index.bitmap_column().index()].data_type,
-        DataType::Int64 | DataType::Text | DataType::Bool
-    ) {
-        return Some(filter.clone());
-    }
-    let mut dropped = false;
+    // The key types (ADR 0025): those whose `Value` equality is SQL equality, which keys rely
+    // on as well; every type but `Float64` and `Json`.
+    let exact = |c: ColumnId| def.columns[c.index()].data_type.is_key_type();
     filter
         .conjuncts()
         .into_iter()
         .filter(|e| {
-            let answered = !dropped
-                && e.as_column_cmp().is_some_and(|(c, op, v)| {
-                    c == index.bitmap_column() && op == CmpOp::Eq && v == value
-                });
-            dropped |= answered;
+            let answered = equality_condition(def, e).is_some_and(|(c, values)| {
+                exact(c)
+                    && conds
+                        .iter()
+                        .any(|(i, vs)| i.bitmap_column() == c && *vs == values)
+            });
             !answered
         })
         .cloned()
@@ -645,8 +723,16 @@ impl fmt::Display for Plan {
                     Self::bound(&r.upper, false)
                 ),
             },
-            Scan::Index { index, value } => {
-                format!("IndexLookup {} value={}", index.name, literal(value))
+            Scan::Bitmap { conds, estimate } => {
+                let conds: Vec<String> = conds
+                    .iter()
+                    .map(|(index, values)| {
+                        let values: Vec<String> = values.iter().map(literal).collect();
+                        format!("{} in ({})", index.name, values.join(", "))
+                    })
+                    .collect();
+                let estimate = estimate.map_or(String::new(), |n| format!(" est={n}"));
+                format!("BitmapScan {}{estimate}", conds.join(" ∧ "))
             }
             Scan::OrderedIndex {
                 index,

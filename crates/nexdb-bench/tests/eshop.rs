@@ -271,6 +271,29 @@ fn facet_emulation_matches_hand_computed_counts() {
     assert_eq!(got.rows_fetched, 5);
 }
 
+/// Phase 24 exit 7 (item 8a): the plans of the analytics queries Q1–Q3 are unchanged by the
+/// bitmap planner (`order_lines` is column-primary with no bitmap index), as recorded before
+/// item 8a.
+#[test]
+fn analytics_plans_are_unchanged() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 200, 3);
+    drop(shop);
+    let tx = engine.begin_read_only();
+    let plans: Vec<String> = eshop::analytics_query_defs(20_000 - 6)
+        .iter()
+        .map(|q| nexdb_query::explain(&tx, q).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        plans,
+        [
+            "HashAggregate group=[] aggs=[sum(amount)]\n  TableColumnsScan order_lines\n",
+            "HashAggregate group=[category] aggs=[sum(amount)]\n  TableColumnsScan order_lines\n",
+            "HashAggregate group=[category] aggs=[sum(amount)]\n  Filter (day >= date'2024-09-28')\n    TableColumnsScan order_lines pushdown=day in [date'2024-09-28', +∞)\n",
+        ]
+    );
+}
+
 #[test]
 fn analytics_queries_match_a_client_side_computation() {
     let dir = std::env::temp_dir().join(format!("nexdb-eshop-analytics-{}", std::process::id()));

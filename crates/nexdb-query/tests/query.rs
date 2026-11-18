@@ -151,7 +151,7 @@ fn selection_rules_and_explain() {
                 .filter(col("category").eq(lit("books")))
                 .select(["id"])
         ),
-        "Project [id]\n  IndexLookup items_category value='books'\n",
+        "Project [id]\n  BitmapScan items_category in ('books')\n",
         "the exact index scan answers the conjunct (Phase 7c)"
     );
     // Rule 3: projection with every needed column, pushdown from a range conjunct.
@@ -422,7 +422,7 @@ fn bool_text_and_compound_null_kernels() {
             path: AccessPath::Index
         })
     );
-    assert!(!plan_text(&e, &range).contains("IndexLookup"));
+    assert!(!plan_text(&e, &range).contains("BitmapScan"));
     // Grouping on Bool and Text with every aggregate.
     let tx = e.begin();
     for g in [&["flag"][..], &["name"], &["flag", "name"]] {
@@ -902,7 +902,7 @@ fn decimal_literals_beyond_the_column_precision() {
         let tx = e.begin();
         let plan = explain(&tx, &q).unwrap();
         assert!(
-            matches!(&plan.scan, nexdb_query::Scan::Index { value, .. } if *value == Value::decimal(1_200, 2).unwrap()),
+            matches!(&plan.scan, nexdb_query::Scan::Bitmap { conds, .. } if conds[0].1 == [Value::decimal(1_200, 2).unwrap()]),
             "{storage:?}: {:?}",
             plan.scan
         );
@@ -910,7 +910,7 @@ fn decimal_literals_beyond_the_column_precision() {
         let q = Query::table("t").filter(col("p").eq(cents(100_000)));
         let plan = explain(&tx, &q).unwrap();
         assert!(
-            !matches!(plan.scan, nexdb_query::Scan::Index { .. }),
+            !matches!(plan.scan, nexdb_query::Scan::Bitmap { .. }),
             "{storage:?}"
         );
         assert!(plan.residual.is_some());
