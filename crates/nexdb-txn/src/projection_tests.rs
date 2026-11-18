@@ -643,6 +643,13 @@ fn swaps_install_under_saturation() {
         e.maintain();
         deadline("index attach");
     }
+    // Phase 24 (ADR 0031): the writers never change `k`, so their puts leave D empty; new keys
+    // (inserts always change) give the prune rows to install while the writers run.
+    let mut tx = e.begin();
+    for k in 200_000..200_100 {
+        tx.insert(T, row(k, 0)).unwrap();
+    }
+    tx.commit().unwrap();
     while stat(&e.sync_stats().prune_installs) == 0 {
         e.gc();
         deadline("index prune");

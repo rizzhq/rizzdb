@@ -431,6 +431,114 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
     coverage
 }
 
+/// Phase 24 (ADR 0031 decision 3; spec review round 1, L6): a writer loaded from an index file
+/// replays puts that keep a row's value without the dirty-on-change rule (`replay_exact`: no
+/// skip counted, the loaded D untouched, every replayed row exact), and after its settle (D
+/// empty, every bit exact) the live rule applies: a put keeping the value is skipped and
+/// counted, a put changing it enters D.
+#[test]
+fn a_loaded_writer_replays_unchanged_puts_then_skips_after_settle() {
+    use crate::synchronous::SyncWriter;
+    let vfs = std::sync::Arc::new(SimVfs::new(1));
+    let e = engine(&vfs, 4);
+    let (i, column, data_type) = INDEXES[0]; // `cat`
+    let row = |k: i64, cat: i64| {
+        Row::new(vec![
+            Value::Int64(k),
+            Value::Int64(cat),
+            Value::text("t"),
+            Value::Bool(false),
+        ])
+    };
+    let mut tx = e.begin();
+    let ids: Vec<RowId> = (0..6)
+        .map(|k| tx.insert(T, row(k, k % 2)).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    // A complete prune at the visible snapshot: the inserts leave D.
+    e.gc();
+    let horizon = e.visible_ts();
+    for t in e.tables() {
+        while t.gc.prune(horizon, 2).more {}
+    }
+    for (index, _, _) in INDEXES {
+        e.prune_index(&e.index_state(index).unwrap(), horizon, &mut || {});
+    }
+    assert_eq!(e.index_dirty_len(i), Some(0), "clean before the test");
+    let put = |k: usize, cat: i64| {
+        let mut tx = e.begin();
+        tx.update(T, ids[k], row(i64::try_from(k).unwrap(), cat))
+            .unwrap();
+        tx.commit().unwrap();
+    };
+    put(0, 7); // row 0 enters D before the file is written
+    let next_sequence = 6;
+    let files = SimVfs::new(2);
+    let at = e.visible_ts();
+    let persisted = persist_all(&e, &files, next_sequence);
+    assert_eq!(
+        persisted[0].0.dirty,
+        vec![ids[0].sequence],
+        "the file holds D = {{row 0}}"
+    );
+    put(0, 7); // row 0 (in the file's D) keeps 7
+    put(1, 1); // row 1 (outside D) keeps 1: the live writer skips it
+    put(2, 5); // row 2 changes
+    let ts = e.visible_ts();
+    let records: Vec<_> = nexdb_log::wal::read_wal(&*vfs, at)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect();
+    let skips = || e.index_unchanged_skips(i).unwrap();
+    let (mut w, _) = load(&e, &files, i, data_type, &persisted[0].1, at).unwrap();
+    let before = skips();
+    for record in &records {
+        w.apply_replay(record).unwrap();
+    }
+    assert_eq!(skips(), before, "replay applies no skip");
+    w.check_rules(next_sequence);
+    let image = w.image(next_sequence);
+    assert_eq!(
+        image.dirty,
+        vec![ids[0].sequence],
+        "replay leaves the file's D as it is"
+    );
+    assert_eq!(image.latest.get(&ids[1].sequence), Some(&Value::Int64(1)));
+    assert_eq!(image.latest.get(&ids[2].sequence), Some(&Value::Int64(5)));
+    let authority = e.table(T).unwrap().reader.clone();
+    let (mut w, _) = w.settle(&*authority, ts, 4, SettlePath::Auto).unwrap();
+    w.check_rules(next_sequence);
+    assert_eq!(
+        w.image(next_sequence),
+        fresh_image(&e, column, ts, next_sequence)
+    );
+    // The live rule after the settle: commits applied to the settled writer directly.
+    let Some(nexdb_log::Record::Commit(template)) = records.last().cloned() else {
+        panic!("a commit record")
+    };
+    let commit = |n: u64, k: usize, cat: i64| {
+        nexdb_log::Record::Commit(nexdb_log::CommitRecord {
+            commit_ts: Timestamp::new(ts.get() + n),
+            mutations: vec![nexdb_log::RowMutation {
+                table: T,
+                row_id: ids[k],
+                op: nexdb_log::MutationOp::Put(row(i64::try_from(k).unwrap(), cat)),
+            }],
+            ..template.clone()
+        })
+    };
+    let before = skips();
+    w.apply_private(&commit(1, 1, 1), &[None]); // keeps 1
+    assert_eq!(skips(), before + 1, "skipped after the settle");
+    assert!(w.image(next_sequence).dirty.is_empty(), "D stays empty");
+    w.apply_private(&commit(2, 3, 0), &[None]); // row 3 changes 1 -> 0
+    assert_eq!(skips(), before + 1);
+    assert_eq!(w.image(next_sequence).dirty, vec![ids[3].sequence]);
+    w.check_rules(next_sequence);
+}
+
 /// The replay proptest is not vacuous (code review of item 4, L5c): over fixed seeds, its
 /// cases resolve loaded D rows from the authority, by replayed puts and by replayed deletes,
 /// and run ordered-scan settles of several chunks.

@@ -119,6 +119,18 @@ impl EngineInner {
         )
     }
 
+    /// **Measurement only:** mutations the writer of index `i` skipped because they keep the
+    /// row's indexed value (ADR 0031), since it was registered, rebuilds included (`None`: no
+    /// such index; Phase 24 exit 1).
+    #[doc(hidden)]
+    pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
+        Some(
+            self.index_state(i)?
+                .unchanged_skips
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Run-wide index counters.
     pub fn index_stats(&self) -> &IndexStats {
         &self.index_stats

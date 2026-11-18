@@ -718,8 +718,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | --- | --- | --- | --- | --- | --- |
 | 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
 | 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, `eba6f9d` |
-| 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | |
-| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Pending | |
+| 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
+| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Pending | |
 | 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Pending | |
@@ -965,6 +965,52 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      whether the fixed set also runs the differential; it does (the counts are of kinds the
      engine ran and matched), so the test runs 600 histories per storage instead of 300
      (about 18 s against 9 s). `seed::fixed_seeds` has a unit test.
+4. **Item 2.**
+   - **The rule** (`crates/nexdb-txn/src/index.rs`): `IndexWriter::unchanged(&Applied)`, which
+     `apply_mutation` asks first. Step 1 is Phase 22's patch rule, now
+     `IndexWriter::names_column` (a patch whose slots do not hold the column is unchanged,
+     no image read). Step 2: a delete always changes; a put (a full row, or a patch's
+     resolved image) is unchanged only if the row is outside D (`dirty_values`, which equals
+     D), its latest code is known, and `ValueCodes::code_of` of the after-image's value
+     (`IndexShared::default` for a short row) is that code; an insert's row has no latest
+     code, so it always changes. A skipped mutation sets no bit, adds no D entry, moves
+     nothing in `dirty_by_ts` and adds no `dirty_inserts`. `affected_by` is gone: the rule
+     is one function, and `replay_exact` calls only its step 1 (`names_column`), as the spec
+     says (a loaded writer's D is the file's; ADR 0031 decision 3).
+   - **Counter:** `IndexShared::unchanged_skips` (Relaxed), read by
+     `Engine::index_unchanged_skips(i)` (`#[doc(hidden)]`, measurement, as
+     `index_dirty_inserts`). It counts step-2 skips only: a patch of another column is not
+     counted. The e-shop report gains `facet unchanged skips (brand, category, color, size,
+     material, price_band): [...]` over the measured window (the Measurement section's
+     "unchanged-skip count (post)"; the pre runs have no such line). A local paced run
+     (20 000 products, 20 s at 180 ops/s) printed price-band skips 18 against dirty inserts
+     35; the other five indexes 0 and 0.
+   - **Tests:** `dirty_on_change_matches_a_model_on_every_storage` (reference, LSM and
+     column-primary; four seeds per storage per run, 200 steps each): full-row updates and
+     patches that keep or change `cat`, patches of another column, deletes, re-inserts and
+     complete prune passes; after every commit D, `dirty_inserts` and `unchanged_skips`
+     equal the model exactly, `check_writer` (with the full `check_rules`) and the superset
+     check pass, and each history holds at least three kept, three changed and three
+     other-column updates. `unchanged_puts_leave_the_dirty_set_alone` steps through the
+     listed cases (keep outside D: skipped and counted; change: enters D; keep inside D:
+     applied as before, the row moves to its newest `dirty_since`; delete and re-insert:
+     enter D). `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`
+     (`index_file_tests.rs`): an index file written with D = {row 0}; after it, a put
+     keeping row 0's value (in D), one keeping row 1's (outside D) and a change of row 2;
+     the loaded writer replays them with no skip counted and the file's D unchanged, its
+     settle equals a fresh build, and two commits applied to the settled writer then skip
+     the kept put (counted, D stays empty) and put the changed row in D. Loom:
+     `loom_per_row_prune_with_a_same_value_commit`, the prune at 3 against a commit at 4 of
+     row 0's current value "b" (exact or dirty at 3 and 4, the bit of "b" kept).
+   - **Existing tests that encoded the old rule:**
+     `patches_skip_indexes_on_other_columns` (`tests/patch.rs`) asserted that a full-row
+     update dirties every index; the update writes row 9 back unchanged, so it now dirties
+     none and counts one skip per index, and a second update that changes `a` dirties the
+     index on `a` only. `swaps_install_under_saturation` (`projection_tests.rs`) indexed `k`,
+     which its writers never change, so with the rule D stayed empty and the GC prune it
+     waits for never installed (a 10 s timeout); the test now commits 100 new keys after the
+     attach (inserts always change), so the prune installs run while the writers do (the
+     index stays on `k`; `v` is nullable and cannot be bitmap-indexed).
 
 ## Review log
 
