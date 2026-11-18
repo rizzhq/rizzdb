@@ -80,10 +80,14 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
         Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange { range, .. } => rows_to_batch(plan, reader.scan_range(t, range)?),
         Scan::RowFull => return Ok(Input::Stream(reader.rows(t, &plan.needed)?)),
-        Scan::Index { index, value } if plan.forced => {
-            reader.index_scan(index.id, value, &plan.needed)?
+        Scan::Bitmap { .. } if plan.forced => {
+            let scan = plan.scan.bitmap_scan(t).expect("a bitmap scan");
+            reader.bitmap_scan(&scan, &plan.needed)?
         }
-        Scan::Index { index, value } => reader.try_index_scan(index.id, value, &plan.needed)?,
+        Scan::Bitmap { .. } => {
+            let scan = plan.scan.bitmap_scan(t).expect("a bitmap scan");
+            reader.try_bitmap_scan(&scan, &plan.needed)?
+        }
         // Phase 23: the rows of the kept entries, re-sorted by `RowId` (`rows_to_batch`) before
         // the executor's own filter, order and limit (spec "Planner" 3).
         Scan::OrderedIndex { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
