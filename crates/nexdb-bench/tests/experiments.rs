@@ -150,6 +150,28 @@ fn item_8_harnesses_complete_at_small_scale() {
                 "{r:?}"
             );
             assert!(r.index_build > Duration::ZERO, "{r:?}");
+            // Phase 24 item 0a (exit 5): the fixed-cost kinds answer what their direct calls
+            // answer, and the point query's plan/run split is reported.
+            for kind in [
+                "query point by key",
+                "query point by key, plan + run",
+                "query point by key, bitmap copy",
+                "query first entry of a category",
+                "index first entry of a category",
+            ] {
+                let line = &r.reads[kind];
+                assert!(
+                    (line.rows_per_op - 1.0).abs() < f64::EPSILON,
+                    "{kind}: {r:?}"
+                );
+            }
+            for kind in [
+                "plan only",
+                "query point by key: plan",
+                "query point by key: run",
+            ] {
+                assert!(r.reads[kind].latency[0] > Duration::ZERO, "{kind}: {r:?}");
+            }
             if storage == nexdb_txn::RowStorage::Lsm {
                 assert!(by_key.blocks_per_op >= 1.0, "{r:?}");
             }

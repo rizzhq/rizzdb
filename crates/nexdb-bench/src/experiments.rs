@@ -2534,6 +2534,18 @@ pub fn lsm_reads(
         drop(engine);
         assert!(executor.panics().is_empty());
     }
+    fixed_cost_kinds(
+        &config,
+        &vfs,
+        index,
+        rows,
+        seed,
+        storage,
+        &present,
+        &categories,
+        &rids,
+        &mut reports,
+    );
     #[allow(clippy::cast_precision_loss)]
     for (pass, r) in reports.iter_mut().enumerate() {
         let [hits, misses] = cache_totals[pass];
@@ -2543,6 +2555,220 @@ pub fn lsm_reads(
         println!("{r:#?}");
     }
     reports.into_iter().collect()
+}
+
+/// Phase 24 item 0a (exit 5, "the fixed per-query cost, measured"): after the Phase 23 index
+/// kinds, a copy of `items` with a bitmap index on `category` is loaded (the same rows, so the
+/// existing kinds ran without it), and the query kinds run on engines reopened like the
+/// others, each beside the direct call it is compared with: `query point by key` (through
+/// `nexdb_query::execute`) against `point by key`, `query first entry of a category`
+/// (`category = c ORDER BY id LIMIT 1` through `items_category_id`) against `index first
+/// entry of a category` (`Txn::index_range_keep` with `First { n: 1 }`), `plan only` (the
+/// point query's `nexdb_query::plan`), the point query planned and run as two timed steps
+/// (`query point by key: plan`, `query point by key: run`), and `query point by key, bitmap
+/// copy` on the copy. Their cache and Bloom counts stay out of the run's totals, like the
+/// index kinds'.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn fixed_cost_kinds(
+    config: &dyn Fn() -> (nexdb_txn::EngineConfig, Arc<ThreadExecutor>),
+    vfs: &Arc<SimVfs>,
+    index: nexdb_core::IndexId,
+    rows: i64,
+    seed: u64,
+    storage: nexdb_txn::RowStorage,
+    present: &[i64],
+    categories: &[Value],
+    rids: &[nexdb_core::RowId],
+    reports: &mut [ReadsReport; 2],
+) {
+    use nexdb_core::query::Order;
+    const COPY: &str = "items_bitmap";
+    // The copy: the generator's rows again (the same seed), every tenth key left out as in
+    // `items`; then its bitmap index, attached before the storage settles.
+    let copy_index = {
+        let (cfg, executor) = config();
+        let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
+        let mut def = crate::data::items_table();
+        def.name = COPY.to_owned();
+        let (copy, _) = engine.create_table(def).expect("copy table");
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let zipf = Zipf::default();
+        for start in (0..rows).step_by(1_000) {
+            let mut tx = engine.begin();
+            for k in start..(start + 1_000).min(rows) {
+                let row = gen_row(&mut rng, &zipf, k);
+                if k % 10 != 0 {
+                    tx.insert(copy, row).expect("copy insert");
+                }
+            }
+            tx.commit().expect("copy commit");
+        }
+        let (i, _) = engine
+            .create_index("items_bitmap_category", copy, nexdb_core::ColumnId::new(1))
+            .expect("bitmap index");
+        assert!(
+            engine.wait_for_index(i, engine.visible_ts(), Duration::from_secs(1_800)),
+            "copy index attached"
+        );
+        engine.checkpoint_flushing().expect("checkpoint");
+        if storage.is_lsm() {
+            settle_storage(&engine);
+            engine.checkpoint_flushing().expect("checkpoint");
+        }
+        drop(engine);
+        assert!(executor.panics().is_empty());
+        i
+    };
+    let point = |table: &str, k: i64| Query::table(table).filter(col("id").eq(lit(k)));
+    let first_of = |c: &Value| {
+        Query::table("items")
+            .filter(col("category").eq(lit(c.clone())))
+            .order_by("id", Order::Asc)
+            .limit(1)
+    };
+    // Plan and run of the point query, as timed by its split kind: cold then warm.
+    let split: std::cell::RefCell<Vec<(Duration, Duration)>> = std::cell::RefCell::default();
+    type Op<'a> = Box<dyn Fn(&nexdb_txn::Txn<'_>, usize, &[nexdb_core::RowId]) -> usize + 'a>;
+    let kinds: Vec<(&'static str, usize, Op<'_>)> = vec![
+        (
+            "query point by key",
+            present.len(),
+            Box::new(|tx, i, _| {
+                execute(tx, &point("items", present[i]))
+                    .expect("query")
+                    .row_count()
+            }),
+        ),
+        (
+            "index first entry of a category",
+            present.len(),
+            Box::new(|tx, i, _| {
+                let def = tx.table_def(ITEMS).expect("def");
+                let cols = [
+                    nexdb_core::IndexColumn::of(&def, nexdb_core::ColumnId::new(1)),
+                    nexdb_core::IndexColumn::of(&def, nexdb_core::ColumnId::ZERO),
+                ];
+                let range = nexdb_core::KeyRange::index(
+                    &cols,
+                    std::slice::from_ref(&categories[i]),
+                    std::ops::Bound::Unbounded,
+                    std::ops::Bound::Unbounded,
+                )
+                .expect("index range");
+                let keep = nexdb_txn::IndexKeep::First { n: 1, tie: 1..2 };
+                tx.index_range_keep(index, &range, &keep)
+                    .expect("index read")
+                    .len()
+            }),
+        ),
+        (
+            "query first entry of a category",
+            present.len(),
+            Box::new(|tx, i, _| {
+                execute(tx, &first_of(&categories[i]))
+                    .expect("query")
+                    .row_count()
+            }),
+        ),
+        (
+            "plan only",
+            present.len(),
+            Box::new(|tx, i, _| {
+                std::hint::black_box(
+                    nexdb_query::plan(tx, &point("items", present[i])).expect("plan"),
+                );
+                0
+            }),
+        ),
+        (
+            "query point by key, plan + run",
+            present.len(),
+            Box::new(|tx, i, _| {
+                let t = Instant::now();
+                let plan = nexdb_query::plan(tx, &point("items", present[i])).expect("plan");
+                let planned = t.elapsed();
+                let t = Instant::now();
+                let n = nexdb_query::run(tx, &plan).expect("run").row_count();
+                split.borrow_mut().push((planned, t.elapsed()));
+                n
+            }),
+        ),
+        (
+            "query point by key, bitmap copy",
+            present.len(),
+            Box::new(|tx, i, _| {
+                execute(tx, &point(COPY, present[i]))
+                    .expect("query")
+                    .row_count()
+            }),
+        ),
+    ];
+    let (mut cache, mut bloom) = ([[0u64; 2]; 2], [[0u64; 3]; 2]);
+    for (name, n, op) in &kinds {
+        let (cfg, executor) = config();
+        let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
+        assert!(
+            engine.wait_for_index(copy_index, engine.visible_ts(), Duration::from_secs(1_800)),
+            "copy index attached after the reopen"
+        );
+        if *name == "query first entry of a category" {
+            // The ordered index answers it, as the comparison assumes (not timed).
+            let tx = engine.begin_read_only();
+            let (_, trace) = execute_traced(&tx, &first_of(&categories[0])).expect("query");
+            assert!(
+                trace.path == AccessPath::Index && !trace.fallback,
+                "first entry not answered through items_category_id: {trace:?}"
+            );
+        }
+        measure_kind(&engine, name, *n, op, rids, reports, &mut cache, &mut bloom);
+        drop(engine);
+        assert!(executor.panics().is_empty());
+    }
+    drop(kinds);
+    let split = split.into_inner();
+    let n = present.len();
+    for (pass, r) in reports.iter_mut().enumerate() {
+        let part = &split[pass * n..(pass + 1) * n];
+        for (name, k) in [
+            ("query point by key: plan", 0),
+            ("query point by key: run", 1),
+        ] {
+            let lat: Vec<Duration> = part
+                .iter()
+                .map(|d| if k == 0 { d.0 } else { d.1 })
+                .collect();
+            r.reads.insert(
+                name,
+                ReadLine {
+                    latency: [percentile(&lat, 50.0), percentile(&lat, 99.0)],
+                    ops: n,
+                    ..ReadLine::default()
+                },
+            );
+        }
+        let p50 = |k: &str| r.reads[k].latency[0];
+        let vs = |q: &str, direct: &str| {
+            let (a, b) = (p50(q), p50(direct));
+            format!(
+                "{q} {a:?} vs {direct} {b:?}: +{:?} ({:.2}x)",
+                a.saturating_sub(b),
+                a.as_secs_f64() / b.as_secs_f64().max(1e-12)
+            )
+        };
+        println!(
+            "fixed per-query cost ({}, p50): {}; {}; plan only {:?}; plan {:?} + run {:?}; {}",
+            r.run,
+            vs("query point by key", "point by key"),
+            vs(
+                "query first entry of a category",
+                "index first entry of a category"
+            ),
+            p50("plan only"),
+            p50("query point by key: plan"),
+            p50("query point by key: run"),
+            vs("query point by key, bitmap copy", "query point by key"),
+        );
+    }
 }
 
 /// One kind of [`lsm_reads`] on a freshly opened engine: a cold pass, then a warm one.

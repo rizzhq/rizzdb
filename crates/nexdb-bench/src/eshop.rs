@@ -27,7 +27,8 @@ pub const EMULATIONS: &[(&str, &str)] = &[
     (
         "facet",
         "no filtered facet counts and no index intersection: one index lookup on the more \
-         selective filter, the other filter and all counts in the client over fetched rows",
+         selective filter, the other filter, the selections and the disjunctive counts in the \
+         client over fetched rows",
     ),
     (
         "analytics",
@@ -56,6 +57,12 @@ mod p {
     pub const STOCK: usize = 8;
 }
 
+/// Distinct colors, sizes, materials and price bands of the catalog (`0..n` each).
+const COLORS: i64 = 20;
+const SIZES: i64 = 12;
+const MATERIALS: i64 = 30;
+const PRICE_BANDS: i64 = 10;
+
 /// The operations of the mix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Op {
@@ -65,7 +72,8 @@ pub enum Op {
     Cart,
     /// One product's price or stock changes.
     PriceStock,
-    /// Category (and brand) filter with counts per color, size, material, price band.
+    /// Category (and brand) filter, sidebar selections of colors, price bands and a size, and
+    /// disjunctive counts per color, size, material, price band (Phase 24 facet v2).
     Facet,
     /// Unfiltered counts of one facet index.
     FacetGlobal,
@@ -305,9 +313,9 @@ fn product_row(id: i64, brand: i64, category: i64, rng: &mut impl Rng) -> (Row, 
         Value::Int64(id),
         Value::Int64(brand),
         Value::Int64(category),
-        Value::Int64(rng.random_range(0..20)),
-        Value::Int64(rng.random_range(0..12)),
-        Value::Int64(rng.random_range(0..30)),
+        Value::Int64(rng.random_range(0..COLORS)),
+        Value::Int64(rng.random_range(0..SIZES)),
+        Value::Int64(rng.random_range(0..MATERIALS)),
         money(price),
         Value::Int64(price_band(price)),
         Value::Int64(stock),
@@ -742,19 +750,94 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
     Outcome::Aborted
 }
 
-/// Facet query: category filter (and a brand filter half the time), counts per color, size,
-/// material and price band among matching products. Returns the number of matching rows.
-fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
-    let category = s.category_zipf.sample(rng);
-    let brand = rng.random_bool(0.5).then(|| s.brand_zipf.sample(rng));
+/// Phase 24 (item 0a, "E-shop facet v2"): one facet query. Category and brand are filters
+/// (applied to every count); colors, price bands and a size are sidebar selections (OR within
+/// one, AND across), each excluded from its own column's counts (disjunctive facets). An empty
+/// selection selects every row. The rates are a benchmark choice, not derived from data (spec
+/// decision 16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FacetDraw {
+    /// The category filter.
+    pub category: i64,
+    /// The brand filter, in half the queries.
+    pub brand: Option<i64>,
+    /// One or two distinct colors in 30 % of the queries.
+    pub colors: Vec<i64>,
+    /// Two or three adjacent price bands in 20 %.
+    pub price_bands: Vec<i64>,
+    /// One size in 15 %.
+    pub sizes: Vec<i64>,
+}
+
+/// The answer to a [`FacetDraw`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FacetResult {
+    /// Rows under both filters and every selection.
+    pub matched: usize,
+    /// Counts per color, size, material and price band, each under the filters and every
+    /// selection but its own column's: `(value, rows)` in value order, no zeros.
+    pub counts: [Vec<(i64, usize)>; 4],
+    /// Rows the read fetched (`facet rows fetched/op`).
+    pub rows_fetched: usize,
+}
+
+/// Draws one facet query (the order of the draws is fixed: pre and post run the same shape).
+#[allow(clippy::cast_possible_wrap)]
+pub fn draw_facet(s: &Eshop, rng: &mut impl Rng) -> FacetDraw {
+    let category = s.category_zipf.sample(rng) as i64;
+    let brand = rng
+        .random_bool(0.5)
+        .then(|| s.brand_zipf.sample(rng) as i64);
+    let colors = if rng.random_bool(0.3) {
+        let first = rng.random_range(0..COLORS);
+        if rng.random_bool(0.5) {
+            // A second, distinct color.
+            let second = (first + rng.random_range(1..COLORS)) % COLORS;
+            vec![first, second]
+        } else {
+            vec![first]
+        }
+    } else {
+        Vec::new()
+    };
+    let price_bands = if rng.random_bool(0.2) {
+        let n = rng.random_range(2..=3);
+        let from = rng.random_range(0..=PRICE_BANDS - n);
+        (from..from + n).collect()
+    } else {
+        Vec::new()
+    };
+    let sizes = if rng.random_bool(0.15) {
+        vec![rng.random_range(0..SIZES)]
+    } else {
+        Vec::new()
+    };
+    FacetDraw {
+        category,
+        brand,
+        colors,
+        price_bands,
+        sizes,
+    }
+}
+
+/// Item 0a: the facet query emulated in the client (`EMULATIONS`): one index scan on the more
+/// selective of category and brand fetching brand, category, color, size, material and price
+/// band; the other filter, the selections and the disjunctive counts over the fetched rows.
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
     let tx = engine.begin_read_only();
     // The more selective filter goes to the index; the other is applied to fetched rows.
-    let (index, value, other) = match brand {
-        Some(b) if s.brand_count[b] < s.category_count[category] => {
-            (s.facet[0], b, Some((p::CATEGORY, category)))
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (index, value, other) = match q.brand {
+        Some(b) if s.brand_count[b as usize] < s.category_count[q.category as usize] => {
+            (s.facet[0], b, Some((p::CATEGORY, q.category)))
         }
-        Some(b) => (s.facet[1], category, Some((p::BRAND, b))),
-        None => (s.facet[1], category, None),
+        Some(b) => (s.facet[1], q.category, Some((p::BRAND, b))),
+        None => (s.facet[1], q.category, None),
     };
     // The best P1 path: an index scan returning only the needed columns (not whole rows).
     let cols = [
@@ -766,29 +849,70 @@ fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
         p::PRICE_BAND,
     ]
     .map(cid);
-    #[allow(clippy::cast_possible_wrap)]
     let batch = tx
-        .index_scan(index, &Value::Int64(value as i64), &cols)
+        .index_scan(index, &Value::Int64(value), &cols)
         .expect("facet scan");
     let get = |k: usize, i: usize| match batch.columns[k].get(i) {
         Value::Int64(v) => v,
         other => panic!("facet column {k}: {other:?}"),
     };
-    let mut counts: [HashMap<i64, usize>; 4] = Default::default();
+    let selected = |sel: &[i64], v: i64| sel.is_empty() || sel.contains(&v);
+    // Per counted column (color, size, material, price band), counts by value.
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let mut counts: [Vec<usize>; 4] =
+        [COLORS, SIZES, MATERIALS, PRICE_BANDS].map(|n| vec![0; n as usize]);
     let mut matched = 0;
     for i in 0..batch.row_ids.len() {
         // Positions in `cols`: brand 0, category 1, then the four counted columns.
-        #[allow(clippy::cast_possible_wrap)]
-        if other.is_some_and(|(c, v)| get(usize::from(c == p::CATEGORY), i) != v as i64) {
+        if other.is_some_and(|(c, v)| get(usize::from(c == p::CATEGORY), i) != v) {
             continue;
         }
-        matched += 1;
-        for (k, count) in counts.iter_mut().enumerate() {
-            *count.entry(get(k + 2, i)).or_default() += 1;
+        let (color, size, material, band) = (get(2, i), get(3, i), get(4, i), get(5, i));
+        let (c_ok, s_ok, b_ok) = (
+            selected(&q.colors, color),
+            selected(&q.sizes, size),
+            selected(&q.price_bands, band),
+        );
+        // Each column's counts leave out its own selection (material has none).
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        {
+            if s_ok && b_ok {
+                counts[0][color as usize] += 1;
+            }
+            if c_ok && b_ok {
+                counts[1][size as usize] += 1;
+            }
+            if c_ok && s_ok && b_ok {
+                counts[2][material as usize] += 1;
+                matched += 1;
+            }
+            if c_ok && s_ok {
+                counts[3][band as usize] += 1;
+            }
         }
     }
-    std::hint::black_box(counts);
-    matched
+    #[allow(clippy::cast_possible_wrap)]
+    let counts = counts.map(|c| {
+        c.into_iter()
+            .enumerate()
+            .filter(|(_, n)| *n > 0)
+            .map(|(v, n)| (v as i64, n))
+            .collect()
+    });
+    FacetResult {
+        matched,
+        counts,
+        rows_fetched: batch.row_ids.len(),
+    }
+}
+
+/// The facet operation: one drawn query. Returns the rows its read fetched.
+fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
+    let q = draw_facet(s, rng);
+    let result = facet_of(engine, s, &q);
+    let fetched = result.rows_fetched;
+    std::hint::black_box(result);
+    fetched
 }
 
 /// Unfiltered counts of the color facet.
@@ -912,6 +1036,12 @@ pub struct EshopReport {
     /// Phase 23 item 0: rows the history reads fetched over the measured window, mean and
     /// max per operation.
     pub history_rows_fetched: (f64, u64),
+    /// Phase 24 item 0a (exit 4): rows the facet reads fetched, mean and max per operation.
+    pub facet_rows_fetched: (f64, u64),
+    /// Phase 24 item 0a ("Measurement"): the commit section's bitmap-index work over the
+    /// measured window per committed write transaction: index applies, `PMap` nodes copied
+    /// and containers copied (`IndexStats::apply_commits`, `apply_nodes`, `apply_containers`).
+    pub index_apply_per_commit: [f64; 3],
 }
 
 fn write_bytes() -> u64 {
@@ -929,8 +1059,8 @@ struct Samples {
     lat: HashMap<Op, Vec<Duration>>,
     service: HashMap<Op, Vec<Duration>>,
     stats: HashMap<Op, OpStats>,
-    /// History rows fetched: sum, max.
-    history_rows: (u64, u64),
+    /// Rows fetched per operation kind (history, facet): sum, max.
+    rows_fetched: HashMap<Op, (u64, u64)>,
 }
 
 impl Samples {
@@ -953,6 +1083,12 @@ impl Samples {
         }
     }
 
+    fn add_fetched(&mut self, op: Op, sum: u64, max: u64) {
+        let e = self.rows_fetched.entry(op).or_default();
+        e.0 += sum;
+        e.1 = e.1.max(max);
+    }
+
     fn merge(&mut self, other: Samples) {
         for (op, mut v) in other.lat {
             self.lat.entry(op).or_default().append(&mut v);
@@ -960,8 +1096,9 @@ impl Samples {
         for (op, mut v) in other.service {
             self.service.entry(op).or_default().append(&mut v);
         }
-        self.history_rows.0 += other.history_rows.0;
-        self.history_rows.1 = self.history_rows.1.max(other.history_rows.1);
+        for (op, (sum, max)) in other.rows_fetched {
+            self.add_fetched(op, sum, max);
+        }
         for (op, st) in other.stats {
             let mine = self.stats.entry(op).or_default();
             mine.count += st.count;
@@ -1011,6 +1148,12 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let mut wal = [0_u64; 2];
     let mut dirty_inserts = [[0_u64; 6]; 2];
     let facet_inserts = || s.facet.map(|i| engine.index_dirty_inserts(i).unwrap_or(0));
+    let apply_work = || {
+        let st = engine.index_stats();
+        [&st.apply_commits, &st.apply_nodes, &st.apply_containers]
+            .map(|c| c.load(Ordering::Relaxed) as u64)
+    };
+    let mut apply = [[0_u64; 3]; 2];
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for c in 0..opts.clients {
@@ -1072,7 +1215,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                             o
                         }
                         Op::Facet => {
-                            facet(engine, s, &mut rng);
+                            fetched = Some(facet(engine, s, &mut rng) as u64);
                             Outcome::Done
                         }
                         Op::FacetGlobal => {
@@ -1088,8 +1231,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                     if measuring.load(Ordering::Relaxed) || opts.ops.is_some() {
                         samples.record(op, t0.elapsed(), started.elapsed(), &outcome);
                         if let Some(n) = fetched {
-                            samples.history_rows.0 += n;
-                            samples.history_rows.1 = samples.history_rows.1.max(n);
+                            samples.add_fetched(op, n, n);
                         }
                     }
                 }
@@ -1122,6 +1264,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         bytes[0] = write_bytes();
         wal[0] = engine.wal_appended_bytes();
         dirty_inserts[0] = facet_inserts();
+        apply[0] = apply_work();
         let t0 = Instant::now();
         measuring.store(true, Ordering::Relaxed);
         if opts.ops.is_none() {
@@ -1140,6 +1283,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         bytes[1] = write_bytes();
         wal[1] = engine.wal_appended_bytes();
         dirty_inserts[1] = facet_inserts();
+        apply[1] = apply_work();
         commits_measured = commits.load(Ordering::Relaxed) - c0;
         if opts.ops.is_none() {
             stop.store(true, Ordering::Relaxed);
@@ -1173,10 +1317,14 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         };
         st.latency = quantiles(&all.lat.remove(&op).unwrap_or_default());
         st.service = quantiles(&all.service.remove(&op).unwrap_or_default());
-        if op == Op::History && st.count > 0 {
+        if let Some(&(sum, max)) = all.rows_fetched.get(&op).filter(|_| st.count > 0) {
             #[allow(clippy::cast_precision_loss)]
-            let mean = all.history_rows.0 as f64 / st.count as f64;
-            report.history_rows_fetched = (mean, all.history_rows.1);
+            let line = (sum as f64 / st.count as f64, max);
+            match op {
+                Op::History => report.history_rows_fetched = line,
+                Op::Facet => report.facet_rows_fetched = line,
+                _ => {}
+            }
         }
         total += st.count;
         report.ops.push((op, st));
@@ -1195,6 +1343,9 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         } else {
             wal[1].saturating_sub(wal[0]) as f64 / commits_measured as f64
         };
+        report.index_apply_per_commit = std::array::from_fn(|k| {
+            apply[1][k].saturating_sub(apply[0][k]) as f64 / commits_measured.max(1) as f64
+        });
     }
     report
 }
@@ -1256,6 +1407,13 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         "facet dirty inserts (brand, category, color, size, material, price_band): {:?}",
         report.facet_dirty_inserts
     );
+    let _ = writeln!(
+        out,
+        "index apply/commit (applies, nodes, containers): {:.2}, {:.2}, {:.2}",
+        report.index_apply_per_commit[0],
+        report.index_apply_per_commit[1],
+        report.index_apply_per_commit[2]
+    );
     let _ = writeln!(out, "representations: {}", report.representation_bytes);
     let _ = writeln!(
         out,
@@ -1282,6 +1440,11 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         out,
         "history rows fetched/op: mean {:.1}, max {}",
         report.history_rows_fetched.0, report.history_rows_fetched.1
+    );
+    let _ = writeln!(
+        out,
+        "facet rows fetched/op: mean {:.1}, max {}",
+        report.facet_rows_fetched.0, report.facet_rows_fetched.1
     );
     let _ = writeln!(
         out,

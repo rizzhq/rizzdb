@@ -710,7 +710,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Pending | |
+| 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | |
 | 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Pending | |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Pending | |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Pending | |
@@ -776,7 +776,50 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
 
 ## Implementation notes
 
-None yet.
+1. **Item 0a.** No engine change.
+   - **Facet v2, emulated** (`crates/nexdb-bench/src/eshop.rs`): `draw_facet` draws a
+     `FacetDraw` (category by Zipf; brand by Zipf in half the queries; one or two distinct
+     colors in 30 %; two or three adjacent price bands in 20 %; one size in 15 %, in that fixed
+     order of draws, so item 10 reuses it unchanged), and `facet_of` answers it as the
+     emulation: `index_scan` on the more selective of category and brand fetching brand,
+     category, color, size, material and price band, then the other filter, the selections
+     and the disjunctive counts in the client. It returns a `FacetResult` (`matched`, counts
+     per color, size, material and price band in value order without zeros, `rows_fetched` =
+     the scan's rows). The client counts into arrays indexed by value instead of Phase 23's
+     hash maps (cheaper client work; the pre runs are taken at this commit, so pre and post
+     compare the same client). `EMULATIONS`' facet text names the selections. Test
+     `facet_emulation_equals_a_scan_oracle` (`tests/eshop.rs`): 300 drawn queries and 12 with
+     every selection at once, after a run whose price changes dirtied the price-band index,
+     equal counts computed from a scan of the products.
+   - **Report lines:** `facet rows fetched/op: mean M, max X` after the history line (the
+     per-operation fetched counts are now kept per `Op`), and `index apply/commit (applies,
+     nodes, containers)`: the deltas of `IndexStats::apply_commits`, `apply_nodes` and
+     `apply_containers` over the measured window per committed write transaction. An apply
+     is one bitmap index's apply of one commit (a products commit applies to all six facet
+     indexes); the ordered index `orders_customer_created` is not a bitmap writer and is not
+     counted.
+   - **`lsm-reads` fixed-cost kinds** (`fixed_cost_kinds` in `experiments.rs`), after the
+     Phase 23 index kinds, each on an engine reopened like the others, with their cache and
+     Bloom counts outside the run's totals (as the index kinds'): `query point by key`
+     (`nexdb_query::execute`), `index first entry of a category` (the direct
+     `Txn::index_range_keep` with `First { n: 1, tie: 1..2 }`, the comparator exit 5 names;
+     a kind of its own), `query first entry of a category` (asserted once per engine, untimed,
+     to be answered through `items_category_id` without a fallback), `plan only`, and
+     `query point by key, bitmap copy`. **Deviation (plan/run split):** `execute` cannot be
+     split from outside, so the split is a separate kind, `query point by key, plan + run`,
+     which calls `nexdb_query::plan` and `nexdb_query::run` as two timed steps and reports
+     them as `query point by key: plan` and `query point by key: run`; `query point by key`
+     itself stays one `execute` call as exit 5 says. **The copy** `items_bitmap` is loaded
+     after the Phase 23 kinds by regenerating `items`' rows from the same seed (every tenth
+     key left out, as in `items`), with the bitmap index `items_bitmap_category` waited for
+     after its build and after every reopen. Each run prints one summary line per storage
+     and pass, `fixed per-query cost (<run>, p50): …`, with the differences and ratios to
+     the direct calls and the split.
+   - **Developer-VM run** (release build): `eshop --products 20000 --seconds 10 --rate 180`
+     printed `facet rows fetched/op: mean 766.3, max 3689` and `index apply/commit (applies,
+     nodes, containers): 2.12, 0.23, 0.07`; `lsm-reads --rows 100000 --ops 2000`, LSM warm:
+     query point by key 4.70 µs against point by key 1.96 µs (2.39 ×), plan 1.20 µs + run
+     3.00 µs, query first entry 5.28 µs against the direct read 2.98 µs, bitmap copy 4.62 µs.
 
 ## Review log
 
