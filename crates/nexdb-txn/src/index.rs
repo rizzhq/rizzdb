@@ -204,6 +204,10 @@ pub struct IndexStats {
     /// Projection fetches that found a row missing (index and projection disagree); the scan
     /// then read the row store. Expected 0.
     pub fetch_fallbacks: AtomicUsize,
+    /// Phase 24 (spec exit 3): index roots captured by `Txn::bitmap_estimate` and
+    /// `Txn::facet_candidates_estimate`, one per root (the planner's plan-time cost; a query
+    /// the primary-key or ordered-index rule answers captures none).
+    pub estimate_captures: AtomicUsize,
     /// Phase 24 item 1 (Phase 23 review, L1): entries asked of the storage by ordered-index
     /// reads, the sum of every chunk's `max` (a work counter).
     pub ordered_entries_asked: AtomicUsize,
@@ -1904,7 +1908,7 @@ fn merge_by_id(
 }
 
 /// Merges own rows (their values pushed) into a committed batch by `RowId`.
-fn merge_batch(
+pub(crate) fn merge_batch(
     committed: Batch,
     own: &[(RowId, &Row)],
     table: &nexdb_core::TableDef,
@@ -2200,7 +2204,7 @@ impl Txn<'_> {
     }
 
     /// Values of `ids` (visible at `read_ts`) from the authority, typed.
-    fn fetch_from_store(
+    pub(crate) fn fetch_from_store(
         &self,
         authority: &dyn TableReader,
         table: &nexdb_core::TableDef,

@@ -286,8 +286,9 @@ fn filtered_counts_equal_a_scan_oracle() {
                 e.maintain();
             }
             let mut tx = e.begin();
-            let writes = rng.random_range(0..12);
-            with_own += usize::from(writes > 0);
+            // 1–11 own writes (the current read-only snapshot is the case without any).
+            let writes = rng.random_range(1..12);
+            with_own += 1;
             for _ in 0..writes {
                 let k = rng.random_range(0..keys + 10);
                 own_write(&mut tx, t, &mut rng, k);
@@ -307,7 +308,7 @@ fn filtered_counts_equal_a_scan_oracle() {
         }
         // Not vacuous: rechecks ran, requests matched rows, and transactions had own writes.
         assert!(
-            fetched > 10 && nonzero > 50 && with_own > 3,
+            fetched > 10 && nonzero > 50 && with_own == 8,
             "seed {seed}: {checked} checks, {fetched} with rechecks, {nonzero} non-empty, \
              {with_own} rounds with own writes"
         );
@@ -504,9 +505,218 @@ fn invalid_requests_are_refused() {
     assert_eq!(none.matched, 0);
 }
 
+/// The rows of `batch` as `(RowId, values)`.
+fn batch_rows(batch: &nexdb_core::Batch) -> Vec<(RowId, Vec<Value>)> {
+    (0..batch.row_ids.len())
+        .map(|j| {
+            (
+                batch.row_ids[j],
+                batch.columns.iter().map(|c| c.get(j)).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Random columns to fetch: a non-empty subset of the table's slots, in random order.
+fn random_columns(rng: &mut ChaCha8Rng) -> Vec<ColumnId> {
+    let mut slots: Vec<u16> = (0..6).collect();
+    slots.shuffle(rng);
+    slots.truncate(rng.random_range(1..=6));
+    slots.into_iter().map(ColumnId::new).collect()
+}
+
+/// Item 6c: at a pinned snapshot, the current one and in a transaction with own writes,
+/// `bitmap_scan` (and `try_bitmap_scan`) of 1–3 random conditions equals the scan's rows that
+/// meet every condition, projected to random columns; `bitmap_estimate` is at least that
+/// row count; `facet_candidates` of a random request holds each visible row at most once,
+/// every row the scan oracle could count (every filter holds, and every selection holds or
+/// the one that fails is on a counted column) with the scan's values, and no row the scan
+/// lacks; `facet_candidates_estimate` is at least
+/// its row count. `IndexStats::estimate_captures` counts the estimates' roots.
+fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
+    nexdb_model::seed::for_each_seed(4, |seed| {
+        let (e, t, indexes) = engine(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let keys = 60;
+        for _ in 0..30 {
+            commit_random(&e, t, &mut rng, keys);
+        }
+        let (mut scanned, mut candidates) = (0, 0);
+        for round in 0..6 {
+            let pinned = e.begin_read_only();
+            for _ in 0..10 {
+                commit_random(&e, t, &mut rng, keys);
+            }
+            if rng.random_bool(0.3) {
+                e.gc();
+                e.maintain();
+            }
+            let mut tx = e.begin();
+            for _ in 0..rng.random_range(0..12) {
+                let k = rng.random_range(0..keys + 10);
+                own_write(&mut tx, t, &mut rng, k);
+            }
+            let current = e.begin_read_only();
+            for q in 0..10 {
+                let mut conds: Vec<(usize, Vec<i64>)> = Vec::new();
+                for _ in 0..rng.random_range(1..=3) {
+                    let c = rng.random_range(1..=4);
+                    let n = COLUMNS[c - 1].1;
+                    let values = (0..rng.random_range(1..=3))
+                        .map(|_| rng.random_range(0..=n))
+                        .collect();
+                    conds.push((c, values));
+                }
+                let scan = nexdb_txn::BitmapScan {
+                    table: t,
+                    conds: conds
+                        .iter()
+                        .map(|(c, vs)| FacetSelect {
+                            index: indexes[c - 1],
+                            values: vs.iter().map(|v| value(*c, *v)).collect(),
+                        })
+                        .collect(),
+                };
+                let columns = random_columns(&mut rng);
+                let r = Req::random(&mut rng);
+                for (txn, what) in [(&pinned, "pinned"), (&current, "current"), (&tx, "own")] {
+                    let what = format!("{:?} seed {seed} round {round} q {q} {what}", storage());
+                    let rows = txn.scan(t).unwrap();
+                    let holds = |row: &Row, (c, vs): &(usize, Vec<i64>)| {
+                        vs.iter().any(|v| row.values()[*c] == value(*c, *v))
+                    };
+                    let project = |id: RowId, row: &Row| {
+                        (
+                            id,
+                            columns
+                                .iter()
+                                .map(|c| row.values()[c.index()].clone())
+                                .collect(),
+                        )
+                    };
+                    // bitmap_scan against the filtered scan.
+                    let want: Vec<(RowId, Vec<Value>)> = rows
+                        .iter()
+                        .filter(|(_, row)| conds.iter().all(|c| holds(row, c)))
+                        .map(|(id, row)| project(*id, row))
+                        .collect();
+                    let got = batch_rows(&txn.bitmap_scan(&scan, &columns).unwrap());
+                    assert_eq!(got, want, "{what}: bitmap_scan {conds:?}");
+                    let tried = batch_rows(&txn.try_bitmap_scan(&scan, &columns).unwrap());
+                    assert_eq!(tried, want, "{what}: try_bitmap_scan");
+                    let captures = e
+                        .index_stats()
+                        .estimate_captures
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let estimate = txn.bitmap_estimate(&scan).unwrap();
+                    assert!(estimate >= want.len() as u64, "{what}: estimate {estimate}");
+                    let distinct: std::collections::BTreeSet<usize> =
+                        conds.iter().map(|(c, _)| *c).collect();
+                    assert_eq!(
+                        e.index_stats()
+                            .estimate_captures
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            - captures,
+                        distinct.len(),
+                        "{what}: one capture per involved index"
+                    );
+                    scanned += usize::from(!want.is_empty());
+                    // facet_candidates against the rows the request can count.
+                    let request = r.to_request(t, &indexes);
+                    let fetched = batch_rows(&txn.facet_candidates(&request, &columns).unwrap());
+                    let ids: Vec<RowId> = fetched.iter().map(|(id, _)| *id).collect();
+                    let mut sorted = ids.clone();
+                    sorted.dedup();
+                    assert_eq!(sorted, ids, "{what}: candidates once each, RowId order");
+                    let by_id: BTreeMap<RowId, &Row> =
+                        rows.iter().map(|(id, row)| (*id, row)).collect();
+                    for (id, values) in &fetched {
+                        let row = by_id.get(id).unwrap_or_else(|| {
+                            panic!("{what}: candidate {id:?} is not a visible row")
+                        });
+                        assert_eq!(&project(*id, row).1, values, "{what}: values of {id:?}");
+                    }
+                    let counted: Vec<RowId> = rows
+                        .iter()
+                        .filter(|(_, row)| {
+                            // Counts somewhere: every filter holds, and every selection holds
+                            // or the one that fails is on a counted column (its own counts).
+                            let failed: Vec<usize> = r
+                                .selections
+                                .iter()
+                                .filter(|s| !holds(row, s))
+                                .map(|s| s.0)
+                                .collect();
+                            r.filters.iter().all(|f| holds(row, f))
+                                && (failed.is_empty()
+                                    || (failed.len() == 1 && r.counts.contains(&failed[0])))
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in &counted {
+                        assert!(ids.binary_search(id).is_ok(), "{what}: {id:?} missing");
+                    }
+                    let estimate = txn.facet_candidates_estimate(&request).unwrap();
+                    assert!(
+                        estimate >= fetched.len() as u64,
+                        "{what}: candidates estimate {estimate} < {}",
+                        fetched.len()
+                    );
+                    candidates += usize::from(!counted.is_empty());
+                }
+            }
+            drop(tx);
+        }
+        assert!(
+            scanned > 20 && candidates > 20,
+            "seed {seed}: {scanned} scans, {candidates} candidate sets with rows"
+        );
+    });
+}
+
+/// Item 6c: an estimate does not wait and is `None` once an involved index no longer covers
+/// the snapshot (here dropped); the forced reads are `NotCovered`.
+fn estimates_are_none_for_an_uncovered_index() {
+    let (e, t, indexes) = engine(9);
+    let mut rng = ChaCha8Rng::seed_from_u64(9);
+    for _ in 0..10 {
+        commit_random(&e, t, &mut rng, 30);
+    }
+    let scan = nexdb_txn::BitmapScan {
+        table: t,
+        conds: vec![FacetSelect {
+            index: indexes[0],
+            values: vec![Value::Int64(1)],
+        }],
+    };
+    let request = FacetRequest {
+        table: t,
+        filters: vec![],
+        selections: vec![],
+        counts: vec![indexes[0]],
+    };
+    // A snapshot from before the drop still lists the index, which no longer has a root.
+    let tx = e.begin_read_only();
+    assert!(tx.bitmap_estimate(&scan).is_some());
+    assert!(tx.facet_candidates_estimate(&request).is_some());
+    e.drop_index(indexes[0]).unwrap();
+    assert_eq!(tx.bitmap_estimate(&scan), None);
+    assert_eq!(tx.facet_candidates_estimate(&request), None);
+    assert!(matches!(
+        tx.try_bitmap_scan(&scan, &[ColumnId::ZERO]),
+        Err(Error::NotCovered { .. })
+    ));
+    assert!(matches!(
+        tx.try_facet_counts_filtered(&request),
+        Err(Error::NotCovered { .. })
+    ));
+}
+
 on_storages!(
     filtered_counts_equal_a_scan_oracle,
     a_filter_on_a_counted_column_applies_to_its_counts,
     rows_fetched_counts_only_committed_dirty_candidates,
     invalid_requests_are_refused,
+    bitmap_scans_and_candidates_equal_a_scan_oracle,
+    estimates_are_none_for_an_uncovered_index,
 );
