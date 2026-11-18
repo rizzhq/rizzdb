@@ -229,10 +229,13 @@ macro_rules! on_storages {
     )*};
 }
 
-/// Per seed: automatic bitmap plans, about a quarter of the smallest of 96 local histories
-/// (53, column-primary; 117 and 127 on LSM and reference tables).
-const AUTO_BITMAPS: usize = 13;
-/// Per seed: forced bitmap plans (smallest of the same histories: 117).
+/// Per seed, on row tables: automatic bitmap plans, about a quarter of the smallest of 48
+/// local histories per storage after item 9's fractions (126 on LSM, 141 on reference
+/// tables). On column-primary tables the column fraction 0.002 admits only conditions with
+/// no candidates on tables of a few dozen rows (0–8 a history), so none is required there;
+/// the rule tests cover that fraction.
+const AUTO_BITMAPS: usize = 31;
+/// Per seed: forced bitmap plans (smallest of the same histories: 126).
 const FORCED_BITMAPS: usize = 29;
 
 /// The property test of exit 3 (item 8a): random histories, then queries at a pinned
@@ -271,8 +274,14 @@ fn bitmap_plans_equal_the_row_path(storage: RowStorage) {
                 }
             }
         }
+        // Item 9: the column fraction 0.002 admits only empty conditions on tables this small.
+        let auto_bound = if storage == RowStorage::Column {
+            0
+        } else {
+            AUTO_BITMAPS
+        };
         assert!(
-            auto >= AUTO_BITMAPS && forced >= FORCED_BITMAPS,
+            auto >= auto_bound && forced >= FORCED_BITMAPS,
             "{storage:?} seed {seed}: {auto} automatic and {forced} forced bitmap plans"
         );
     });
@@ -350,7 +359,8 @@ fn bitmap_conditions_and_the_residual_in_explain() {
 }
 
 /// Item 8b: `a`'s value of row `id` in the rule tables: 0 for 95 rows, 1 for 105, 2 for 290,
-/// 3 for 310, 5 for 150, 4 for 50; `b` is 0 for the first 150 rows (disjoint from `a = 5`).
+/// 3 for 310, 5 for 150, 4 for 47, and (item 9, for the column fraction 0.002 of 1 000 rows)
+/// 6 for 2 and 7 for 1; `b` is 0 for the first 150 rows (disjoint from `a = 5`).
 fn rule_a(id: i64) -> i64 {
     match id {
         0..95 => 0,
@@ -358,7 +368,9 @@ fn rule_a(id: i64) -> i64 {
         200..490 => 2,
         490..800 => 3,
         800..950 => 5,
-        _ => 4,
+        950..997 => 4,
+        997..999 => 6,
+        _ => 7,
     }
 }
 
@@ -439,29 +451,32 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
 }
 
 /// Item 8b (exit 3, spec "The selectivity rule"): around each fraction, per alternative. The
-/// table's rows bound is 1 000 (clean indexes); a candidates bound at most 0.1 × 1 000 takes the
-/// bitmap scan against a projection or the table-columns scan, at most 0.3 × 1 000 against
-/// the row path; just above, the alternative.
+/// table's rows bound is 1 000 (clean indexes); item 9's fractions (spec note 11): a
+/// candidates bound at most 0.002 × 1 000 takes the bitmap scan against a projection or the
+/// table-columns scan, at most 0.7 × 1 000 against the row path; just above, the alternative.
 #[test]
 fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
-    assert!((nexdb_query::BITMAP_MAX_FRACTION_ROW - 0.3).abs() < f64::EPSILON);
-    assert!((nexdb_query::BITMAP_MAX_FRACTION_COLUMN - 0.1).abs() < f64::EPSILON);
+    assert!((nexdb_query::BITMAP_MAX_FRACTION_ROW - 0.7).abs() < f64::EPSILON);
+    assert!((nexdb_query::BITMAP_MAX_FRACTION_COLUMN - 0.002).abs() < f64::EPSILON);
     let e = rule_engine();
     let tx = e.begin_read_only();
-    let q = |t: &str, a: i64| {
-        Query::table(t)
-            .filter(col("a").eq(lit(a)))
-            .select(["id", "a"])
+    let q = |t: &str, a: &[i64]| {
+        let filter = a
+            .iter()
+            .map(|v| col("a").eq(lit(*v)))
+            .reduce(Expr::or)
+            .unwrap();
+        Query::table(t).filter(filter).select(["id", "a"])
     };
-    // Column-primary: the table-columns scan, fraction 0.1.
-    assert!(planned(&tx, &q("tc", 0)).contains("BitmapScan tc_a in (0) est=95"));
-    assert!(planned(&tx, &q("tc", 1)).contains("TableColumnsScan tc"));
-    // A covering projection: fraction 0.1.
-    assert!(planned(&tx, &q("tp", 0)).contains("BitmapScan tp_a in (0) est=95"));
-    assert!(planned(&tx, &q("tp", 1)).contains("ColumnScan tp_p"));
-    // The row path: fraction 0.3.
-    assert!(planned(&tx, &q("tr", 2)).contains("BitmapScan tr_a in (2) est=290"));
-    assert!(planned(&tx, &q("tr", 3)).contains("RowScan tr"));
+    // Column-primary: the table-columns scan, fraction 0.002 (2 rows of 1 000).
+    assert!(planned(&tx, &q("tc", &[6])).contains("BitmapScan tc_a in (6) est=2"));
+    assert!(planned(&tx, &q("tc", &[6, 7])).contains("TableColumnsScan tc"));
+    // A covering projection: fraction 0.002.
+    assert!(planned(&tx, &q("tp", &[6])).contains("BitmapScan tp_a in (6) est=2"));
+    assert!(planned(&tx, &q("tp", &[6, 7])).contains("ColumnScan tp_p"));
+    // The row path: fraction 0.7 (700 rows).
+    assert!(planned(&tx, &q("tr", &[0, 2, 3])).contains("BitmapScan tr_a in (0, 2, 3) est=695"));
+    assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("RowScan tr"));
     // `a = 0 OR a = 1` is one condition of 200 candidates: a row table takes it, a
     // column-primary one does not.
     let or = |t: &str| {
@@ -472,7 +487,7 @@ fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     assert!(planned(&tx, &or("tr")).contains("BitmapScan tr_a in (0, 1) est=200"));
     assert!(planned(&tx, &or("tc")).contains("TableColumnsScan tc"));
     // A forced index path takes the bitmap scan whatever the estimate (and estimates nothing).
-    let forced = q("tc", 3).force_access_path(AccessPath::Index);
+    let forced = q("tc", &[3]).force_access_path(AccessPath::Index);
     assert!(planned(&tx, &forced).contains("BitmapScan tc_a in (3) (forced)"));
 }
 
@@ -531,18 +546,24 @@ fn the_selectivity_rules_known_limits() {
     assert_eq!(execute(&tx, &disjoint).unwrap().row_count(), 0);
     // A row table's key range is the alternative: rejected, the plan is the range with the
     // bitmap conjunct residual; accepted, the range conjunct is residual.
-    let ranged = |a: i64| {
+    let ranged = |a: &[i64]| {
+        let filter = a
+            .iter()
+            .map(|v| col("a").eq(lit(*v)))
+            .reduce(Expr::or)
+            .unwrap();
         Query::table("tr")
             .filter(col("id").lt(lit(900)))
-            .filter(col("a").eq(lit(a)))
+            .filter(filter)
             .select(["id"])
     };
-    let text = planned(&tx, &ranged(3));
+    // 705 candidates, above the row fraction's 700.
+    let text = planned(&tx, &ranged(&[1, 2, 3]));
     assert!(
         text.contains("RowRangeScan tr") && text.contains("(a = 3)"),
         "{text}"
     );
-    let text = planned(&tx, &ranged(2));
+    let text = planned(&tx, &ranged(&[2]));
     assert!(
         text.contains("BitmapScan tr_a in (2) est=290") && text.contains("(id < 900)"),
         "{text}"
@@ -566,12 +587,12 @@ fn the_selectivity_rules_known_limits() {
         .unwrap();
     e.drop_index(b_index.id).unwrap();
     let both = Query::table("tc")
-        .filter(col("a").eq(lit(0)))
+        .filter(col("a").eq(lit(6)))
         .filter(col("b").eq(lit(0)))
         .select(["id"]);
     let text = planned(&pinned, &both);
     assert!(
-        text.contains("BitmapScan tc_a in (0) est=95") && text.contains("Filter (b = 0)"),
+        text.contains("BitmapScan tc_a in (6) est=2") && text.contains("Filter (b = 0)"),
         "{text}"
     );
     let only_b = Query::table("tc")
@@ -603,16 +624,17 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
     })));
     for t in ["tr", "tc"] {
         let tx = e.begin_read_only();
+        // Item 9: `a = 6` (2 rows) is within the column fraction of 1 000 rows too.
         let q = Query::table(t)
-            .filter(col("a").eq(lit(0)))
-            .filter(col("b").eq(lit(0)))
-            .filter(col("e").ne(lit(7)))
+            .filter(col("a").eq(lit(6)))
+            .filter(col("b").eq(lit(1)))
+            .filter(col("e").ne(lit(3)))
             .select(["id", "a", "b"]);
         // The plan: a bitmap scan of both conditions, whose residual dropped them.
         let text = explain(&tx, &q).unwrap().to_string();
         assert!(
             text.contains(&format!(
-                "Filter (e <> 7)\n    BitmapScan {t}_a in (0) ∧ {t}_b in (0)"
+                "Filter (e <> 3)\n    BitmapScan {t}_a in (6) ∧ {t}_b in (1)"
             )),
             "{text}"
         );
@@ -634,7 +656,7 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
             "{t}: the fallback's path"
         );
         assert_eq!(result, row, "{t}");
-        assert_eq!(result.row_count(), 86, "{t}: a = 0, b = 0, e <> 7");
+        assert_eq!(result.row_count(), 2, "{t}: a = 6, b = 1, e <> 3");
         drop(tx);
         while e.maintain() != nexdb_txn::Step::Idle {}
     }

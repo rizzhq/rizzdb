@@ -282,10 +282,11 @@ fn forced_paths_fail_instead_of_falling_back() {
     // Phase 24 (item 8b): 'books' holds 4 of the 7 rows, above a projection's fraction, so
     // the caught-up automatic plan is the projection.
     assert_eq!((trace.path, trace.fallback), (AccessPath::Column, false));
-    // Review of items 7–8b (L3): a selective value (1 'café' row of 27, within both
-    // fractions) is a caught-up automatic bitmap scan again, without a fallback.
+    // Review of items 7–8b (L3): a selective value (1 'café' row of 507, within both
+    // fractions: item 9's column fraction 0.002 admits 1.01 rows) is a caught-up automatic
+    // bitmap scan again, without a fallback.
     let mut tx = e.begin();
-    for id in 100..120 {
+    for id in 100..600 {
         tx.insert(T, row(id, "toys", Some(2.0))).unwrap();
     }
     tx.commit().unwrap();
@@ -925,12 +926,14 @@ fn decimal_literals_beyond_the_column_precision() {
                 }
             }
         }
-        // A literal within the precision uses the `Decimal` index.
+        // A literal within the precision uses the `Decimal` index (forced: Phase 24 item 9's
+        // column fraction keeps the automatic plan of 1 row in 40 on the column-primary
+        // table's scan).
         let q = Query::table("t").filter(col("p").eq(cents(1_200)));
         let r = same_on_every_path(&e, t, &q);
         assert_eq!(r.to_rows().len(), 1, "{storage:?}");
         let tx = e.begin();
-        let plan = explain(&tx, &q).unwrap();
+        let plan = explain(&tx, &q.clone().force_access_path(AccessPath::Index)).unwrap();
         assert!(
             matches!(&plan.scan, nexdb_query::Scan::Bitmap { conds, .. } if conds[0].1 == [Value::decimal(1_200, 2).unwrap()]),
             "{storage:?}: {:?}",

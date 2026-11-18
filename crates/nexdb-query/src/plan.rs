@@ -241,7 +241,7 @@ fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Sc
 /// Phase 24 (spec "Bitmap scan", conditions): the column and values of a top-level conjunct
 /// that is an equality, or an `OR` tree of equalities on one column, each with a non-NULL
 /// literal its column's type admits; `None` otherwise.
-fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(ColumnId, Vec<Value>)> {
+pub(crate) fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(ColumnId, Vec<Value>)> {
     fn leaves<'e>(e: &'e BoundExpr, out: &mut Vec<&'e BoundExpr>) {
         match e {
             BoundExpr::Or(a, b) => {
@@ -272,7 +272,7 @@ fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(ColumnId, Vec<Va
 
 /// The bitmap index the planner uses on `c`: the lowest-id bitmap index on it (spec "Query
 /// layer"); never a `Float64` column (ADR 0008).
-fn bitmap_index_on<'i>(
+pub(crate) fn bitmap_index_on<'i>(
     def: &TableDef,
     indexes: &'i [IndexDef],
     c: ColumnId,
@@ -306,11 +306,16 @@ fn bitmap_conditions(
 
 /// Phase 24 (ADR 0032 decision 5; spec "The selectivity rule"): the largest share of the
 /// table's rows a bitmap scan may return to replace the row path (a key range or the full row
-/// scan); item 9 may set it from the local sweep (decision 15).
-pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.3;
+/// scan). Item 9 set it from the measured crossovers (decision 15, spec note 11; default
+/// before data 0.3): on the `p24-pre` sweep the bitmap lookup beats the row scan at every
+/// point through 50 % (0.68 × there).
+pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
 
 /// Phase 24: the largest share to replace a covering projection's or the table-columns scan.
-pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.1;
+/// Item 9 set it from the measured crossovers (decision 15, spec note 11; default before data
+/// 0.1): on the `p24-pre` sweep the bitmap lookup beats the table-columns scan at 0.1 % and
+/// loses from 1 %, where its fetches miss the block cache.
+pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.002;
 
 /// Phase 24 (item 8b): the fraction for the path a bitmap scan would replace.
 fn bitmap_fraction(alternative: &Scan) -> f64 {
@@ -711,17 +716,7 @@ impl Plan {
     }
 
     fn expr(&self, e: &BoundExpr) -> String {
-        match e {
-            BoundExpr::Column(c, _) => self.column_name(*c).to_owned(),
-            BoundExpr::Literal(v) => literal(v),
-            BoundExpr::Cmp(op, a, b) => {
-                format!("({} {} {})", self.expr(a), op.symbol(), self.expr(b))
-            }
-            BoundExpr::And(a, b) => format!("({} AND {})", self.expr(a), self.expr(b)),
-            BoundExpr::Or(a, b) => format!("({} OR {})", self.expr(a), self.expr(b)),
-            BoundExpr::Not(a) => format!("(NOT {})", self.expr(a)),
-            BoundExpr::IsNull(a) => format!("({} IS NULL)", self.expr(a)),
-        }
+        expr_text(&self.def, e)
     }
 
     fn bound(b: &Bound<Value>, lower: bool) -> String {
@@ -736,8 +731,22 @@ impl Plan {
     }
 }
 
-fn literal(v: &Value) -> String {
+pub(crate) fn literal(v: &Value) -> String {
     v.literal_text()
+}
+
+/// A bound expression as `explain` prints it, with `def`'s column names.
+pub(crate) fn expr_text(def: &TableDef, e: &BoundExpr) -> String {
+    let x = |e: &BoundExpr| expr_text(def, e);
+    match e {
+        BoundExpr::Column(c, _) => def.columns[c.index()].name.clone(),
+        BoundExpr::Literal(v) => literal(v),
+        BoundExpr::Cmp(op, a, b) => format!("({} {} {})", x(a), op.symbol(), x(b)),
+        BoundExpr::And(a, b) => format!("({} AND {})", x(a), x(b)),
+        BoundExpr::Or(a, b) => format!("({} OR {})", x(a), x(b)),
+        BoundExpr::Not(a) => format!("(NOT {})", x(a)),
+        BoundExpr::IsNull(a) => format!("({} IS NULL)", x(a)),
+    }
 }
 
 impl fmt::Display for Plan {

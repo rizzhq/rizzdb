@@ -700,9 +700,10 @@ impl Txn<'_> {
         }
     }
 
-    /// Phase 24: the bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the E_c and
-    /// E_all of their smallest condition's cardinality) + |W|` (an `E` without a condition
-    /// counts every row); `None` if an index does not cover the snapshot now (no wait) or the
+    /// Phase 24: the bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the distinct
+    /// E_c and E_all of their smallest condition's cardinality) + |W|` (an `E` without a
+    /// condition counts every row; item 9: an `E_c` whose column has no selection equals
+    /// `E_all` and is counted once, spec deviation, note 11); `None` if an index does not cover the snapshot now (no wait) or the
     /// request is invalid. `rows` is the smallest total of an involved index's bitmaps: every
     /// row visible at the snapshot has a bit in every index (ADR 0008), so it bounds the rows
     /// at any covered snapshot, where a root's row count (the rows that exist now) would
@@ -737,10 +738,18 @@ impl Txn<'_> {
                 .min()
                 .unwrap_or(rows)
         };
+        // Item 9: an `E_c` whose column has no selection is `E_all` (the same conditions), so
+        // only the counted columns with a selection of their own add a term.
+        let selected: BTreeSet<ColumnId> =
+            r.selections.iter().map(|s| plan.column(s.index)).collect();
         let sum: u64 = r
             .counts
             .iter()
-            .map(|i| Some(plan.column(*i)))
+            .map(|i| plan.column(*i))
+            .filter(|c| selected.contains(c))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(Some)
             .chain(std::iter::once(None))
             .map(bound)
             .sum();
