@@ -719,7 +719,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
 | 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, `eba6f9d` |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
-| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | |
+| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, review fixes |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Pending | |
 | 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Pending | |
@@ -1011,6 +1011,38 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      waits for never installed (a 10 s timeout); the test now commits 100 new keys after the
      attach (inserts always change), so the prune installs run while the writers do (the
      index stays on `k`; `v` is nullable and cannot be bitmap-indexed).
+   - **Review of items 1–2.**
+     - M1: `dirty_on_change_history` now commits one to three rows per transaction, holds up
+       to three read-only transactions pinned at past snapshots across commits and prunes,
+       and prunes at the oldest pin (the visible snapshot without one). After a prune the
+       writer's D must lie within the model's and keep every row changed after the horizon
+       (with no pin it must be empty); the model then takes the writer's D. After every
+       commit, at the visible snapshot and at every pinned one the root still covers, the
+       superset check passes and each value's `index_lookup` equals a filtered scan at that
+       snapshot. Each history needs at least 10 kept, 10 changed and 10 other-column
+       updates, 50 multi-row commits and 5 pinned checks (over 72 local histories the
+       minimums were 41, 82, 52, 114 and 28).
+     - M2: `swaps_install_under_saturation` lost its install-against-commit contention on
+       the same rows with the first fix (new keys are inserted once, so no commit touches
+       a row the prune installs). The test now also creates a table `u (k, g NOT NULL)`
+       with 100 rows and, after the index on `t.k` attaches under the load, a bitmap index
+       on `u.g` and two churn writers that patch `g` of the same 50 rows each to a new
+       value on every commit. The starvation deadline on the prune installs is unchanged;
+       the test prints `prune_rows_skipped` (rows changed after their keep-set), which was
+       32–50 in five local runs. Not asserted, as it depends on the interleaving. (A
+       delete-and-re-insert churn, tried first, gives the keys new `RowId`s and skipped no
+       row.)
+     - L3: `patches_skip_indexes_on_other_columns` checks the lookups after the kept update
+       (`a = 9`: 1, `a = 10`: 1, `k = 9`: 1, `c = 0`: 15, `c = 7`: 5) and after the change
+       of row 9's `a` to 10 (`a = 9`: 0, `a = 10`: 2, the others unchanged).
+     - L4, **deviation:** the D model runs seeded histories through
+       `nexdb_model::seed::for_each_seed` (four seeds per storage per run, 200 steps each,
+       `NEXDB_SEED` reproduces one), not proptest as the test plan says; shrinking is not
+       needed to read a failing history, which prints its seed.
+     - L5: `unchanged_skips` counts only while the index is `Attached`
+       (`IndexShared::rep.lifecycle()`): a handover's private catch-up and attach tail
+       re-apply commits to build a writer, and their skips are not skips of the live index,
+       so they do not count; a loaded writer counts once it is installed.
 
 ## Review log
 

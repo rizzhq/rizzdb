@@ -112,10 +112,11 @@ pub(crate) struct IndexShared {
     /// Rows that entered the dirty set D since the index was registered or the engine opened,
     /// across rebuilds (`Engine::index_dirty_inserts`; measurement, Phase 22 item 0; Relaxed).
     pub dirty_inserts: std::sync::atomic::AtomicU64,
-    /// Phase 24 (ADR 0031): mutations the live writer skipped because they keep the row's
+    /// Phase 24 (ADR 0031): mutations the attached writer skipped because they keep the row's
     /// value, since the index was registered or the engine opened, across rebuilds
     /// (`Engine::index_unchanged_skips`; measurement; Relaxed). Patches that do not name the
-    /// column are not counted.
+    /// column are not counted, nor skips of a private writer (handover catch-up and attach
+    /// tail) while the index is not `Attached`.
     pub unchanged_skips: std::sync::atomic::AtomicU64,
 }
 
@@ -946,7 +947,7 @@ impl IndexWriter {
     /// (ADR 0008 as amended by Phase 7c), and a version with the same value keeps that true
     /// below and above its timestamp; a row in D is applied as before, so the prune's keep-set
     /// rules are unchanged (Invariant 1: index reads stay exact at every covered snapshot). A
-    /// skip of the second kind counts one [`IndexShared::unchanged_skips`]. Only the live
+    /// skip of the second kind counts one [`IndexShared::unchanged_skips`] (attached writer only). Only the live
     /// writer applies it: [`Self::replay_exact`] uses step 1 only (a loaded writer's D is the
     /// file's, and its unresolved latest values never equal).
     fn unchanged(&self, a: &Applied<'_>) -> bool {
@@ -962,7 +963,10 @@ impl IndexWriter {
         };
         let value = row.get_or(self.column, &self.shared.default);
         let same = self.codes.code_of(value) == Some(latest);
-        if same {
+        // Counted only for the attached writer (review of items 1–2, L5): the handover's
+        // private catch-up and attach tail re-apply commits to build a writer, and their skips
+        // are not skips of the live index.
+        if same && self.shared.rep.lifecycle() == Lifecycle::Attached {
             self.shared
                 .unchanged_skips
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2938,11 +2942,15 @@ mod tests {
 
     /// Phase 24 exit 1 (ADR 0031), on the reference, LSM and column-primary storages: random
     /// full-row updates and patches that keep or change `cat`, patches of another column,
-    /// deletes, re-inserts and complete prune passes. After every commit D, `dirty_inserts`
-    /// and `unchanged_skips` equal a model of the rule (a row enters D only when its value
-    /// changes, or on an insert or a delete; a row in D stays applied as before; a prune at
-    /// the visible snapshot with no pin empties D), and `check_writer` (with the full
-    /// `check_rules`) and the superset check pass, so reads stay exact.
+    /// deletes, re-inserts, commits of one to three rows, read-only transactions pinned at
+    /// past snapshots, and complete prune passes at the oldest pin. After every commit D,
+    /// `dirty_inserts` and `unchanged_skips` equal a model of the rule (a row enters D only
+    /// when its value changes, or on an insert or a delete; a row in D stays applied as
+    /// before; a prune keeps the rows changed after its horizon and, with no pin, empties
+    /// D), `check_writer` (with the full `check_rules`) passes, and at the visible snapshot
+    /// and every pinned one the root covers the superset check passes and each value's
+    /// lookup equals a filtered scan (review of items 1–2, M1). Seeds through
+    /// `for_each_seed`, not proptest (spec note 4).
     #[test]
     fn dirty_on_change_matches_a_model_on_every_storage() {
         use crate::RowStorage;
@@ -2977,71 +2985,117 @@ mod tests {
         e.create_index("i", T, ColumnId::new(1)).unwrap();
         attach(&e);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        // The model: key -> (RowId, cat) of live rows; D as sequences; the counters.
+        // The model: key -> (RowId, cat) of live rows; D as sequence -> the timestamp of the
+        // row's newest applied mutation; the counters.
         let mut live: BTreeMap<i64, (RowId, i64)> = BTreeMap::new();
-        let mut d: BTreeSet<u64> = BTreeSet::new();
+        let mut d: BTreeMap<u64, Timestamp> = BTreeMap::new();
         let (mut inserts, mut skips) = (0_u64, 0_u64);
         let (inserts0, skips0) = (
             e.index_dirty_inserts(I).unwrap(),
             e.index_unchanged_skips(I).unwrap(),
         );
-        let enter = |d: &mut BTreeSet<u64>, inserts: &mut u64, seq: u64| {
-            if d.insert(seq) {
-                *inserts += 1;
-            }
-        };
         let row = |k: i64, cat: i64, w: i64| {
             Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
         };
-        let (mut kept, mut changed, mut other) = (0, 0, 0);
+        // Review of items 1–2 (M1): read-only transactions pinned at past snapshots, held
+        // across commits and prunes; every snapshot the root still covers is checked.
+        let mut pins: Vec<crate::Txn<'_>> = Vec::new();
+        let (mut kept, mut changed, mut other, mut multi, mut checked_pins) = (0, 0, 0, 0, 0);
         for _ in 0..200 {
-            let k = rng.random_range(0..12_i64);
-            let cat = rng.random_range(0..3_i64);
             let mut tx = e.begin();
-            match (live.get(&k).copied(), rng.random_range(0..10)) {
-                (None, _) => {
-                    let id = tx.insert(T, row(k, cat, 0)).unwrap();
-                    live.insert(k, (id, cat));
-                    enter(&mut d, &mut inserts, id.sequence);
-                }
-                (Some((id, _)), 0) => {
-                    tx.delete(T, id).unwrap();
-                    live.remove(&k);
-                    enter(&mut d, &mut inserts, id.sequence);
-                }
-                (Some((id, _)), 1..=2) => {
-                    // A patch of another column: never a change, never a counted skip.
-                    tx.update_columns(T, id, &[(ColumnId::new(2), Value::Int64(cat))])
-                        .unwrap();
-                    other += 1;
-                }
-                (Some((id, old)), n) => {
-                    if n < 6 {
-                        tx.update(T, id, row(k, cat, n)).unwrap();
-                    } else {
-                        tx.update_columns(T, id, &[(ColumnId::new(1), Value::Int64(cat))])
-                            .unwrap();
+            // One to three distinct keys per commit.
+            let mut keys: Vec<i64> = (0..rng.random_range(1..=3))
+                .map(|_| rng.random_range(0..24_i64))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            multi += usize::from(keys.len() > 1);
+            let mut applied: Vec<u64> = Vec::new();
+            for k in keys {
+                let cat = rng.random_range(0..3_i64);
+                match (live.get(&k).copied(), rng.random_range(0..10)) {
+                    (None, _) => {
+                        let id = tx.insert(T, row(k, cat, 0)).unwrap();
+                        live.insert(k, (id, cat));
+                        applied.push(id.sequence);
                     }
-                    live.insert(k, (id, cat));
-                    if d.contains(&id.sequence) {
-                        // A row in D is applied as before.
-                    } else if old == cat {
-                        skips += 1;
-                        kept += 1;
-                    } else {
-                        enter(&mut d, &mut inserts, id.sequence);
-                        changed += 1;
+                    (Some((id, _)), 0) => {
+                        tx.delete(T, id).unwrap();
+                        live.remove(&k);
+                        applied.push(id.sequence);
+                    }
+                    (Some((id, _)), 1..=2) => {
+                        // A patch of another column: never a change, never a counted skip.
+                        tx.update_columns(T, id, &[(ColumnId::new(2), Value::Int64(cat))])
+                            .unwrap();
+                        other += 1;
+                    }
+                    (Some((id, old)), n) => {
+                        if n < 6 {
+                            tx.update(T, id, row(k, cat, n)).unwrap();
+                        } else {
+                            tx.update_columns(T, id, &[(ColumnId::new(1), Value::Int64(cat))])
+                                .unwrap();
+                        }
+                        live.insert(k, (id, cat));
+                        if d.contains_key(&id.sequence) {
+                            applied.push(id.sequence); // a row in D is applied as before
+                        } else if old == cat {
+                            skips += 1;
+                            kept += 1;
+                        } else {
+                            applied.push(id.sequence);
+                            changed += 1;
+                        }
                     }
                 }
             }
-            tx.commit().unwrap();
-            if rng.random_bool(0.1) {
-                prune_pass(&e, e.visible_ts(), || {});
-                d.clear();
+            let ts = tx.commit().unwrap().unwrap();
+            for seq in applied {
+                if d.insert(seq, ts).is_none() {
+                    inserts += 1;
+                }
+            }
+            if pins.len() < 3 && rng.random_bool(0.1) {
+                pins.push(e.begin_read_only());
+            }
+            if !pins.is_empty() && rng.random_bool(0.25) {
+                pins.swap_remove(rng.random_range(0..pins.len()));
+            }
+            if rng.random_bool(0.2) {
+                // A complete prune at the oldest pinned snapshot (the visible one without a
+                // pin): D keeps every row changed after the horizon and only rows of the
+                // model's D; with no pin it empties.
+                let horizon = pins
+                    .iter()
+                    .map(|p| p.snapshot().read_ts)
+                    .min()
+                    .unwrap_or_else(|| e.visible_ts());
+                prune_pass(&e, horizon, || {});
+                let after: BTreeSet<u64> =
+                    with_writer(&e, |w| w.dirty_values.keys().copied().collect());
+                assert!(
+                    after.iter().all(|seq| d.contains_key(seq)),
+                    "{storage:?} seed {seed}: D after the prune within the model's"
+                );
+                assert!(
+                    d.iter()
+                        .filter(|(_, t)| **t > horizon)
+                        .all(|(seq, _)| after.contains(seq)),
+                    "{storage:?} seed {seed}: rows changed after the horizon stay in D"
+                );
+                if pins.is_empty() {
+                    assert!(after.is_empty(), "{storage:?} seed {seed}: D empties");
+                }
+                d.retain(|seq, _| after.contains(seq));
             }
             let dirty: BTreeSet<u64> =
                 with_writer(&e, |w| w.dirty_values.keys().copied().collect());
-            assert_eq!(dirty, d, "{storage:?} seed {seed}: D");
+            assert_eq!(
+                dirty,
+                d.keys().copied().collect::<BTreeSet<_>>(),
+                "{storage:?} seed {seed}: D"
+            );
             assert_eq!(
                 e.index_dirty_inserts(I).unwrap() - inserts0,
                 inserts,
@@ -3054,10 +3108,35 @@ mod tests {
             );
             check_writer(&e);
             assert!(check_superset(&e, e.visible_ts()));
+            // Every pinned snapshot the root covers: superset and exactness outside D, and
+            // each value's lookup equals a filtered scan at that snapshot.
+            for pin in &pins {
+                let at = pin.snapshot().read_ts;
+                if !check_superset(&e, at) {
+                    continue;
+                }
+                checked_pins += 1;
+                let rows = pin.scan(T).unwrap();
+                for v in 0..3 {
+                    let got: Vec<RowId> = pin
+                        .index_lookup(I, &Value::Int64(v))
+                        .unwrap()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    let want: Vec<RowId> = rows
+                        .iter()
+                        .filter(|(_, r)| r.values()[1] == Value::Int64(v))
+                        .map(|(id, _)| *id)
+                        .collect();
+                    assert_eq!(got, want, "{storage:?} seed {seed}: cat {v} at {at}");
+                }
+            }
         }
         assert!(
-            kept >= 3 && changed >= 3 && other >= 3,
-            "{storage:?} seed {seed}: {kept} kept, {changed} changed, {other} other-column patches"
+            kept >= 10 && changed >= 10 && other >= 10 && multi >= 50 && checked_pins >= 5,
+            "{storage:?} seed {seed}: {kept} kept, {changed} changed, {other} other-column \
+             patches, {multi} multi-row commits, {checked_pins} pinned checks"
         );
     }
 
