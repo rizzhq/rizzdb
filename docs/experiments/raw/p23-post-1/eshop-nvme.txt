@@ -1,0 +1,28 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, max_memtable_age: 60s, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, max_block_entries: 1024, column_block_bytes: 16384, backfill_buffer_bytes: 4194304 }
+eshop: load 31.1 s, 120.0 s measured, 465 ops/s, 176 commits/s, 3894 bytes written/commit
+facet dirty max (brand, category, color, size, material, price_band): [0, 0, 0, 0, 0, 659]
+wal bytes/commit: 198
+facet dirty inserts (brand, category, color, size, material, price_band): [0, 0, 0, 0, 0, 587]
+representations: RepresentationBytes { segments: 0, deltas: 0, indexes: 8523344 }
+op                count        p50        p99      p99.9        max  retried  retries  aborted  skipped
+checkout           5440  806.420µs   19.805ms   27.824ms   32.692ms       34      464       78      631
+cart              13706  923.292µs   19.161ms   26.802ms   31.724ms        1       12        2        0
+price_stock        2761  744.899µs   17.384ms   23.696ms   27.704ms        4      111       21        0
+facet             19507   12.438ms  230.226ms  264.094ms  298.870ms        0        0        0        0
+facet_global       2776   22.455µs  453.958µs    8.099ms    9.727ms        0        0        0        0
+history           11171  376.423µs   17.144ms   28.009ms   46.420ms        0        0        0        0
+analytics           412  292.540ms  382.702ms  424.626ms  424.626ms        0        0        0        0
+history rows fetched/op: mean 9.1, max 20
+service time (from execution start; paced latency above counts from the scheduled start):
+op                count        p50        p99      p99.9        max
+checkout           5440  806.418µs   19.804ms   27.824ms   32.692ms
+cart              13706  923.281µs   19.161ms   26.802ms   31.724ms
+price_stock        2761  744.899µs   17.384ms   23.696ms   27.704ms
+facet             19507   12.438ms  230.226ms  264.094ms  298.870ms
+facet_global       2776   22.389µs  453.826µs    8.099ms    9.727ms
+history           11171  376.391µs   17.144ms   28.009ms   46.420ms
+analytics           412  292.540ms  382.702ms  424.626ms  424.626ms
+emulations:
+  facet: no filtered facet counts and no index intersection: one index lookup on the more selective filter, the other filter and all counts in the client over fetched rows
+  analytics: no expressions in aggregates: SUM over a stored amount = qty * price column
+lock holds p99.9: [(Commit, 8.192ms), (Catalog, 1µs), (Authority, 2.048ms), (Projection, 0ns), (Index, 1µs), (Registry, 16µs), (Subscription, 896ns), (Lsm, 2µs), (Durability, 128µs)]

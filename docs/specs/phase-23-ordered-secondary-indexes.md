@@ -1,9 +1,12 @@
 # Phase 23 — Ordered secondary indexes: unique, range and composite, online build, drops
 
-- **Status:** Approved (2026-11-16, agent judgment under the P2 delegation, two review
-  rounds): round 1, 10 findings (2 high, 5 medium, 3 low) on 2c3bf51, and the five draft open
-  questions decided; round 2, 6 findings (0 high, 3 medium, 3 low) on bb09351, local fixes, so
-  no third round. All resolved in the Review log
+- **Status:** Done (2026-11-18): post runs `p23-post-1..3` at `1c57e7c`; every gate of exits
+  8, 10 and 11 met except exit 8's paced history p50 (2.15 × pre), recorded as a miss (P2
+  decision log row 18; [results](../experiments/phase-23-results.md), note 21). Approved
+  2026-11-16 (agent judgment under the P2 delegation, two review rounds): round 1, 10
+  findings (2 high, 5 medium, 3 low) on 2c3bf51, and the five draft open questions decided;
+  round 2, 6 findings (0 high, 3 medium, 3 low) on bb09351, local fixes, so no third round.
+  All resolved in the Review log
 - **Plan section:** [`docs/p2-plan.md#phase-23--ordered-secondary-indexes`](../p2-plan.md)
 - **ADRs:** [0029](../adr/0029-ordered-secondary-indexes-as-table-trees.md) (new, Accepted:
   ordered indexes as trees of their table, entry layout, uniqueness),
@@ -741,7 +744,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | `d999aa9` |
+| 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs `p23-pre-1..3` in `7a3c592`) | `d999aa9` |
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | `c0e7433` |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | `852ae23` |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | `13014e5` |
@@ -758,7 +761,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Implemented (note 17; exit 7 met) | `phase-23/12` |
 | 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Implemented (note 18) | `phase-23/13` |
 | 13b | The carried Phase 22 regression (P2 decision log row 16: warm point by key 1.22 × pre, 1.14 × the control; point by `RowId` warm 1.12 ×): decision 16's inline short key, and what a profile finds on the warm point path | Local `lsm-reads` and `latency` before/after; the gate stays exit 10 in the post runs | 13 | Implemented (note 20) | `phase-23/13b` |
-| 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13, 13b | Pending | |
+| 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13, 13b | Implemented (note 21; one miss recorded) | `phase-23/14` |
 
 Size estimates (non-mechanical lines): 4 about 450; 5 about 450; 6a about 400 (mostly moving
 the pair into a list); 6b about 500; 7a about 450; 7b about 300; 9 about 350. Item 3's bitmap
@@ -1365,6 +1368,27 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       `arena_tests::borrowed_reads_equal_get` (chunk boundaries, empty ranges); the key-log
       tests and the full suite unchanged.
 
+21. **Item 14, the measurement** ([results](../experiments/phase-23-results.md)). Post runs
+    `p23-post-1..3` at `1c57e7c`, all on kernel `6.1.0-56` like the pre runs, so no control
+    run.
+    - **Met:** history rows fetched 9.2 mean, max 20, in every post run (pre 208, max 4 381);
+      paced history service-time p99 3.48 ms against 44.9 ms (0.077 ×, 4 327 samples per
+      run); checkout, cart and price_stock p50 0.86 / 1.00 / 1.06 × (service time); closed
+      loop 441 against 370 ops/s (1.19 ×); point by key cold and warm 1.00 / 1.01 ×; key
+      range blocks 4.27 against 4.33; commit p50 1.095 × (one post run at 50 µs); analytics
+      Q1–Q3 1.00 / 1.00 / 0.96 × with equal checksums; the index read kinds 1.90 ×, 0.61 ×,
+      0.37 × against gates of 4 ×, 1.5 ×, 0.5 ×.
+    - **Missed:** paced history p50, 396 against 184 µs service time (2.15 ×; from the
+      scheduled start 1.59 ×), gate 1.5 ×. Most customers hold one or two orders, and the
+      query layer's fixed cost (plan, seek, batch build) replaces a bitmap probe and a
+      one-row `multi_get`. Recorded, not moved (P2 decision log row 18); carried to Phase 24's
+      planner work and to the end-of-P2 review as P3 query-engine input.
+    - **Item 13b on the gateway:** warm point by key 4.14 → 4.17 µs, so the instruction
+      savings do not show at this host's warm pass. Phase 22's regression (1.13 × its
+      control) is not recovered and is carried to Phase 25 with Phase 21's row
+      materialization.
+    - Cost: six runs, about $2.5.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1418,4 +1442,22 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 
 ## Retro
 
-Filled in at phase close.
+- **What worked:** writing the cost models and the deterministic gate (rows fetched) before
+  any data. The gains landed where the models put them, and the one miss was the case the
+  p50 gate was written to catch. Pacing the e-shop at a fixed rate made the write-path p50s
+  comparable at equal load, which Phase 21 could not do (decision log row 14).
+- **Reviews paid for themselves.** Five read-only review rounds over the implementation found
+  three serious bugs that every test had passed (two rated high, one low but treated as
+  must-fix): a database refused at open after a drop,
+  a flush and a crash; an equality-prefix scan that dropped NULL rows; and a reused index id
+  that skipped a backfill. Each fix came with the test that had been missing. Most findings
+  came from interactions between items (a drop meeting a flush, a failed create meeting a
+  concurrent flush), not from one item alone. A review after every 3–4 items, pinned to their commits, is worth
+  keeping.
+- **Instruction counts are not wall clock.** Item 13b's profile was right about where the
+  local instructions went but did not move the gateway's warm point read. A local change
+  should be gated by the host's runs, as here, and not claimed from callgrind.
+- **For next phases:** the query layer's fixed cost now shows in the e-shop's light queries.
+  Phase 24's facet queries go through the same planner, so its spec should give the fixed
+  per-query cost its own measure (a one-row query through the planner, against the direct
+  call).
