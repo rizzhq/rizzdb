@@ -533,7 +533,9 @@ impl crate::Txn<'_> {
         // it still needs, not a whole work batch. The storage's `max` bounds the keys walked,
         // not the visible entries (tombstones and invisible versions count), so after a chunk
         // that came back short the ask doubles, up to the batch (review of items 12–13, M2:
-        // else each chunk of a churned prefix re-seeks every level for one key).
+        // else each chunk of a churned prefix re-seeks every level for one key). Phase 24
+        // item 1 (Phase 23 review, L1): after a full chunk the ask returns to the need (a full
+        // chunk walked no dead key, so the doubling has nothing left to amortize).
         let mut ask = 0;
         loop {
             let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
@@ -545,9 +547,15 @@ impl crate::Txn<'_> {
                     Err(nexdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                     r => r?,
                 };
-            if chunk.entries.len() < max {
-                ask = max.saturating_mul(2);
-            }
+            self.engine
+                .index_stats
+                .ordered_entries_asked
+                .fetch_add(max, std::sync::atomic::Ordering::Relaxed);
+            ask = if chunk.entries.len() < max {
+                max.saturating_mul(2)
+            } else {
+                0
+            };
             committed.extend(
                 chunk
                     .entries

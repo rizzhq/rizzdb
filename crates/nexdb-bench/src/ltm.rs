@@ -806,8 +806,11 @@ fn ordered_reader_range(
 }
 
 /// Phase 23, the verification of the ordered index (no writers): the whole index
-/// (`KeyRange::all`, every version, stale entries included) read in pages of 65 536 entries,
-/// each page starting after the last entry of the one before. Every entry `(ver, k)` must be
+/// (`KeyRange::all`) read in pages of 65 536 entries through `Txn::index_entries`, each page
+/// starting after the last entry of the one before. `index_entries` returns the entries
+/// visible at the snapshot (a stale entry, whose row no longer holds its tuple, is not
+/// returned; Phase 24 item 1, Phase 23 review L2), so the pages hold one entry per present
+/// key. Every entry `(ver, k)` must be
 /// its key's present digest state, and its `RowId` the key's row's (a point read by key); the
 /// entries are in index order and their count is returned (the caller compares it with the
 /// present keys; review of items 12–13).

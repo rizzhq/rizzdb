@@ -317,17 +317,6 @@ impl<T: Clone> Arena<T> {
         slot.expect("arena slot set before the root that covers it")
     }
 
-    /// `f` of the value at `i`, borrowed (no clone).
-    ///
-    /// # Panics
-    ///
-    /// As [`Arena::get`].
-    #[inline]
-    pub fn with<R>(&self, i: usize, f: impl FnOnce(&T) -> R) -> R {
-        self.chunks[i / self.chunk_entries][i % self.chunk_entries]
-            .with(|slot| f(slot.expect("arena slot set before the root that covers it")))
-    }
-
     /// `f` of each value at `start..end`, in order, borrowed (no clone; one chunk lookup per
     /// chunk, not per slot).
     ///
@@ -730,8 +719,8 @@ pub(crate) fn float_of(raw: u64) -> F64 {
 mod arena_tests {
     use super::ArenaWriter;
 
-    /// Phase 23 item 13b: `Arena::for_each_in` and `Arena::with` see what `Arena::get` sees,
-    /// across chunk boundaries and for empty ranges.
+    /// Phase 23 item 13b: `Arena::for_each_in` sees what `Arena::get` sees (Phase 24 item 1:
+    /// `Arena::with` removed, Phase 23 review L3), across chunk boundaries and for empty ranges.
     #[test]
     fn borrowed_reads_equal_get() {
         let mut w = ArenaWriter::new(4);
@@ -745,6 +734,5 @@ mod arena_tests {
             let want: Vec<u64> = (start..end).map(|i| a.get(i)).collect();
             assert_eq!(seen, want, "{start}..{end}");
         }
-        assert!((0..11).all(|i| a.with(i, |v| *v) == a.get(i)));
     }
 }
