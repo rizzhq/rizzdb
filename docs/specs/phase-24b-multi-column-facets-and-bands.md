@@ -1,0 +1,885 @@
+# Phase 24b — Facet indexes over several columns, numeric bands
+
+- **Status:** Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds).
+  The draft's five open questions were decided by the coordinator (decisions 10–14). Round 1
+  had 19 findings (3 high, 9 medium, 7 low) and round 2 had 7 (1 high, 2 medium, 4 low), all
+  resolved in the [Review log](#review-log). ADR 0033 is Accepted. Decision log row 24.
+- **Plan section:** [`docs/p2-plan.md#phase-24b--facet-indexes-over-several-columns-numeric-bands`](../p2-plan.md)
+- **ADRs:** [0033](../adr/0033-multi-column-bitmap-indexes-and-bands.md) (new, Accepted:
+  bitmap indexes over several columns with one root, one writer and one dirty set per
+  position; numeric bands as a position's value; the format generation that carries them);
+  extends [0031](../adr/0031-bitmap-dirty-only-on-change.md) (dirty on change, now per position
+  and by band) and [0032](../adr/0032-filtered-facet-counts-and-bitmap-selection.md) (filtered
+  counts and bitmap selection, now over positions); relies on 0008 (superset with recheck),
+  0016 (synchronous maintenance), 0022 (persisted representations, index files), 0026
+  (decimal, date, timestamp: `Value` order is SQL order), 0027 (patches)
+- **Problems:** architecture review P6 (facets); the Phase 24 spec's
+  ["Deferred to Phase 24b"](phase-24-facets-v2.md#deferred-to-phase-24b) and its carried rules
+  M3, M5, L5 and L8; decision 16's in-stock selection (50 %), moved here with the stock band
+- **Depends on:** Phase 24 closed (2026-11-18, P2 decision log row 23)
+- **Size:** **above L**, not the plan's M. The estimate is ≈ 3 800 non-mechanical lines plus
+  ≈ 300 mechanical lines (the `IndexKind::Bitmap` match sites and the format fixtures), which at
+  Phases 23–24's measured ratios is ≈ 10 200–12 100 inserted lines in `crates/`. Decision log
+  row 19 called ≈ 10 800 above L. **Not split** (coordinator, review round 1 H1): a split would
+  need a second pre/post pair, about $3 on GCP, plus a second format generation or a staged one,
+  so one measurement is kept. Decision 10 sets a projected-total cut rule at the checkpoint after
+  item 4c. See [Work items](#work-items).
+
+## Goal and exit criteria
+
+A bitmap index can cover several columns of one table. It has one root, one writer and one
+lifecycle for all its columns (its *positions*), and one dirty set per position, so a price
+change does not make the color counts recheck that row. A position can be *banded*: its value is
+the band number of a numeric column under fixed bounds, so the e-shop's price bands and its
+in-stock flag come from `price` and `stock` themselves. The workload then no longer has to
+maintain derived columns in the writer, and a stock decrement dirties the in-stock position only
+when the stock crosses a bound. Facet reads, the planner and the facet paths address positions.
+The index-file and catalog formats carry positions and bands as a new format generation.
+
+The targets below are fixed in this draft, before the `p24b-pre` runs (P2 decision log row 6).
+Following Phase 24's retro (decision log row 23), **every count gate is per operation or on the
+paced run**, where pre and post do the same work. Absolute counts over a time window are
+reported only.
+
+1. **Bands (ADR 0033 decisions 3–4).**
+   - `Bands` holds 1–255 strictly ascending bounds of the column's type: `Int64`, `Decimal`,
+     `Date` or `Timestamp`. `Float64` and `Text` are refused. The band of a value `v` is the
+     number of bounds `≤ v`, in `0..=len`. It is stored as `Value::Int64`, and a position's
+     bitmaps, codes, latest values, dirty set and counts all use band numbers.
+   - Dirty on change (ADR 0031) compares bands. A put or patch that keeps the band leaves the
+     position's D, codes and `dirty_inserts` unchanged, even when the raw value changes. Unit
+     test per storage: a model of D over random sequences of in-band changes, band crossings,
+     patches of other columns, deletes and re-inserts equals the writer's D exactly after every
+     commit, and `check_rules` passes.
+   - **Every site that reads an indexed value takes the band** (carried rule M5; review round 1
+     M9 completed the list). Each site has its own test:
+
+     | Site | Test |
+     | --- | --- |
+     | `apply_mutation` (`crates/nexdb-txn/src/index.rs:677`) | in-band change skipped, crossing applied (band model) |
+     | `unchanged` (`:957`) | a put keeping the band outside D is skipped and counted |
+     | the patch slot in `replay_exact` (`:1002`) | a band-crossing patch replayed through a loaded writer equals the live apply |
+     | `settle_loaded` (`:1072`) | a loaded banded writer settles to a fresh build |
+     | `LoadedIndexWriter::from_loaded` (`:1219`) | inversion of a banded file gives band codes (codes `0..=len`) |
+     | `row_keeps_bounded` (`:241`) | a prune over versions that cross bands keeps exactly the bands of its keep-sets |
+     | `dirty_matches` (`:2074`), `own_matches` (`:2120`) | a dirty row and an own image counted by band |
+     | `facet_plan` validation (`crates/nexdb-txn/src/facets.rs:162`) | a band number above `len` is `InvalidQuery` |
+     | the recheck evaluation (`evaluate`/`meets`, `facets.rs:325`, `:506`) | a rechecked row whose raw value differs but band equals counts in its band |
+     | the handover build (`IndexBuild`, `:1606`) | build equals the band oracle |
+     | `IndexShared::default` (`:102`) | a column added with a default and banded gives short rows the default's band |
+     | `nexdb-query`'s caller evaluation (`Counter::fold`, `crates/nexdb-query/src/facets.rs:299`; the `Fetch` and `Scan` paths) | the three facet paths equal on band selections and counts |
+2. **Multi-column indexes (ADR 0033 decisions 1–2).**
+   - `IndexKind::Bitmap { columns: Vec<BitmapColumn> }` with 1–16 distinct, live, NOT NULL
+     columns of a bitmap type. Each column appears at most once per index (L5's rule; the crash
+     loop's side table therefore gains a column). The one-column, unbanded form is today's index.
+     Its reads, counts and `explain` output are unchanged (goldens).
+   - **One writer, one apply.** A commit that touches the table is one `IndexStats::apply_commits`
+     per index, whatever its number of positions (counter test: a products commit of the e-shop's
+     seven-position index is exactly one apply). The writer applies each mutation once, comparing
+     per position.
+   - **The patch rule is per position** (review round 1 H2). For a patch, each position's column
+     is first tested against the patch's slots. A position whose column the patch does not name
+     is skipped with no comparison, no `dirty_since` refresh, no `dirty_by_ts` move and no skip
+     counted. A patch that names none of the index's columns reads no image. `replay_exact`
+     applies the same per-position test. Test: a stock patch on a row that is in `D_price` leaves
+     `D_price`, that row's `dirty_since` and `dirty_by_ts` key, and every counter unchanged, live
+     and through a loaded writer's replay.
+   - **One dirty set per position.** A row enters position `p`'s D only when its value or band at
+     `p` changes. Per-position `dirty_inserts` and `unchanged_skips`
+     (`Engine::index_dirty_inserts_by_position`, `index_unchanged_skips_by_position`).
+     Unit test: a price change that crosses a band dirties the price position only; the other
+     positions' D stay empty, and a facet request that counts color and filters on category
+     fetches no row (`rows_fetched = 0`).
+   - **One capture.** A facet request or bitmap scan over any number of positions of one index
+     captures its root once. New counter: `IndexStats::facet_root_captures`.
+   - **One build scan.** The handover build reads the table once for all positions. New counter:
+     `IndexStats::build_rows_read`. Test: it equals the table's visible rows for a seven-position
+     build.
+   - The prune runs per position, with its own cursor and keep-sets. An install publishes the one
+     root.
+3. **Reads over positions (ADR 0032 as extended).**
+   - `FacetSelect` and `FacetRequest.counts` address `(index, position)`. `X = W ∪ ⋃ D_{i,p}`
+     over every involved position, and `R` and `rows_fetched = |R − W|` are defined as in Phase
+     24. Recheck rows are evaluated by band where the position is banded.
+   - Property test over random histories, filters and selections on positions of one or two
+     indexes (banded and unbanded), own writes included, on reference, LSM and column-primary
+     storage: each count equals a scan oracle that computes bands **with its own bound search in
+     the test**, not with `Bands::band_of`. The same holds for `bitmap_scan`, `facet_candidates`
+     and the estimates' bounds.
+   - **Planner:** an equality or `OR` of equalities on a column resolves to the lowest
+     `(index id, position)` that holds the column **unbanded**. A banded position never answers a
+     predicate on the raw column (known limit). The selectivity rule, its fractions (0.7 and 0.002,
+     Phase 24 note 11) and its 1.25 × gate are unchanged.
+   - **Band selections and counts in the query layer:** `FacetQuery::select_bands(column, bands)`
+     and `count_bands(column)` resolve to the lowest `(index, position)` that bands that column.
+     The `Bitmap`, `Fetch` and `Scan` facet paths give equal counts, with bands computed by
+     `Bands::band_of` on the fetch and scan paths (property test against the oracle above).
+     **Band counts report their definition** (review round 1 L5): `FacetCounts` gains
+     `bands: Vec<Option<Bands>>`, one entry per counted column in request order, so a caller can
+     map a band number to its bounds. `explain_facets` names positions and bands, with a golden
+     for a non-first position (`products_facets[5] price bands(9)`).
+4. **Format generation (ADR 0033 decision 5; carried rules M3 and L8).**
+   - `MANIFEST_V5_MAGIC`, WAL `SEGMENT_FORMAT = 6` and record payload `FORMAT_VERSION = 5`, with
+     the index file's magic `NXIDX\0\0\x02`. A v4 manifest or a format-5 segment is refused with
+     `Unsupported` at open, and nothing is deleted (format-gate tests, as Phase 23 item 1;
+     `FORMAT_5` joins the old-format list in `crates/nexdb-log/src/wal.rs:112`).
+   - **A version-1 index file under a v5 manifest** (review round 1 M1) cannot be written by
+     this generation, so it is a derived file failing its checks: X1 `CheckpointCorrupted`, and
+     the index is rebuilt by the handover (Phase 14 invariant P3), not `Unsupported`. Test: plant
+     a v1 file under a v5 manifest; the open succeeds, reports the rebuild and gives equal counts.
+   - **Newer formats** (review round 1 L1): a v6 manifest, a format-7 segment and payload format
+     6 are refused with `Unsupported` (tests). A segment counts as a newer format only when its
+     28-byte header (`HEADER_LEN`, `crates/nexdb-log/src/wal.rs:44`) has a valid header CRC under
+     the format-6 layout and its format byte is above 6. Any other header keeps today's torn/junk
+     handling (`torn_header`, `:351`; review round 2 M1). Test: a torn last segment whose format
+     byte is high and whose header CRC is invalid is handled as torn, not refused. Decision D2 means no downgrade: a Phase 24 binary
+     refuses a v5 database by its unknown magic, and that is not tested here.
+   - `CreateIndex` kind 1 (bitmap) is `count u8`, then per position `column u16 | band_count u8 |
+     band_count × value (codec tagged)`. Kind 2 (ordered) is unchanged. Golden-bytes tests cover a
+     one-column index, a seven-position index and a banded `Decimal`, `Date` and `Timestamp`
+     position.
+   - Index file body v2: header `written_at u64 | index u32 | table u32 | next_sequence u64 |
+     schema_columns u32 | lower u64 | rows u64 | position_count u8`, then per position `column u32
+     | type u8 | band_count u8 | bands | value_count u32 | values and bitmaps | dirty`. The footer
+     `count` is the sum of the positions' `value_count`s (review round 1 M3). X5 and X6 for banded
+     positions are under ["Data formats"](#data-formats). **Rule X11:** the positions, their
+     columns, types and bands equal the definition. A corruption test covers each rule, X1–X11.
+   - **Item 2 writes the full v2 body** with `position_count = 1` (review round 1 M2). The
+     decoder refuses a count above 1 until item 6, which lifts only that rule.
+   - **Persistence order** (M3): until item 5, `create_bitmap_index` refuses a multi-column or
+     banded definition with `Unsupported` **before** the `CreateIndex` append. Only a test-only
+     entry, which never logs, builds one. From item 5 until item 6, such an index is logged but
+     unpersisted (review round 1 M4). No index file is written, and the checkpoint records the
+     index in the manifest as the existing kind 4 `rebuild-required` entry
+     (`crates/nexdb-log/src/manifest.rs:49`, `DerivedState::RebuildRequired`, `:462`). That entry
+     holds no WAL and makes recovery rebuild the index through the handover. **The decision
+     input** (review round 2 M2): the capture's `Inputs` (`crates/nexdb-txn/src/persist.rs`) gain
+     `persistable: bool`, false for a multi-column or banded definition until item 6, and
+     `decide_capture` (`:201`) returns `RebuildRequired` whenever it is false, for regular and
+     help checkpoints alike, before `decide`'s rows. Test: create a multi-column index, commit,
+     run a regular checkpoint and a help checkpoint, commit more, reopen. Both checkpoints leave
+     the manifest entry as kind 4 and write no `.idx` file, and the rebuilt index's counts equal
+     the oracle's. **Item 6 lifts both halves of the rule** (review round 2 L3): indexes with
+     several positions, and banded one-position indexes, become persistable together, with the
+     file's recovery tests. No persisted form exists before its recovery rule.
+5. **E-shop** (gateway, suite `facets`, post median of three against pre median of three;
+   ["Measurement"](#measurement)).
+   - **Shape.** Pre (item 0) adds a stored `stock_band` column (the band of `stock` under `[1]`),
+     patched by checkout and restock with `stock` (as `price_stock` already patches `price_band`
+     with `price`), a seventh single-column index `f_stock_band`, and the **in-stock selection**
+     (`stock_band = 1`, drawn in 50 % of facet queries, after the Phase 24 draws). **The load
+     puts about 10 % of products out of stock** (stock 0, drawn per product from the load's seed;
+     decision 12), in pre and post alike, so the selection removes rows. Post (item 10)
+     has one index `products_facets` over brand, category, color, size, material, `price` banded
+     at `price_band`'s nine bounds as `Decimal` values at `money_type()`'s scale
+     (`Decimal(14, 2)`, `crates/nexdb-bench/src/eshop.rs:226`: 10.00, 20.00, …, 500.00; review
+     round 1 M6) and `stock` banded at `[1]`. It drops the derived columns
+     `price_band` and `stock_band` from `products`, so the writers patch `price` or `stock` only.
+     The facet asserts `FacetPath::Bitmap`.
+   - **Workload change against Phase 24** (decision 12): the out-of-stock products, the stock
+     band and the in-stock selection change the mix's work (checkouts skip lines of
+     out-of-stock products, restocks bring them back), so Phase 24b's figures are compared only
+     pre against post at Phase 24b's workload. Phase 24's post medians are listed in the results
+     for context, not as a baseline.
+   - **Schema difference** (decision 11): post's `products` lacks `price_band` and `stock_band`,
+     so its rows are two `Int64` slots shorter and its price and stock patches one slot each.
+     Dropping `price_band` shifts the definition position, and so the column id, of `stock` and
+     every later column down by one (`stock` 8 → 7; review round 1 L7). The bench's `p` module
+     follows. Every run loads a fresh database, so no data crosses the change.
+     That is why every write-side gate below is per operation, and why WAL bytes are reported,
+     not gated, with the difference stated.
+   - **Deterministic, every post run:**
+     - `facet roots captured/op` is exactly **1.0** (pre ≈ 6.0: category, color, size, material
+       and price band always, brand and stock band in half the queries);
+     - `index apply/commit` (applies per committed write transaction) post mean **≤ 0.2 ×** pre
+       (cost model 1/7 ≈ 0.14: ≈ 0.36 products commits per commit, one apply each instead of
+       seven);
+     - `facet rows fetched/op` post mean **≤ 1.1 × pre + 0.5** (the same dirty rows, since D is
+       per position as pre's per index; cost model 1.0 ×).
+   - **Per operation, paced at 180 ops/s** (≥ 2 000 facet samples a run, as Phase 24):
+     - price-position dirty inserts per `price_stock` price change **≤ 1.1 ×** pre's
+       `price_band` per price change (the same band comparison; cost model 1.0 ×, ≈ 0.20 per
+       change: 209 per 1 055 at `p24-post`);
+     - stock-position dirty inserts per stock-changing commit (checkout or restock) **≤ 0.05** in
+       every post run, and ≤ 1.1 × pre's `stock_band` per such commit + 0.005. Cost model
+       0.01–0.02: a restock of an out-of-stock product crosses, and a decrement crosses only when
+       it reaches exactly 0 (["Cost model of the stock band"](#cost-model-of-the-stock-band)). An
+       unbanded stock index would take about one per change;
+     - brand, category, color, size and material positions: **0** dirty inserts in every post
+       run (no-regression);
+     - `wal bytes/commit` is **reported, not gated** (decision 11), next to the schema
+       difference; cost model 0.95–0.98 × (one slot fewer in every price and stock patch). Also
+       reported per operation: WAL bytes per price change and per stock-changing commit.
+   - **Latency, paced, service time:** facet p50 ≤ 1.1 × pre and p99 ≤ 1.25 × pre (cost model
+     0.95–1.0 ×: one capture instead of about six, the same container work; Phase 24's p50 was
+     0.90 ms); facet_global p50 ≤ 1.1 ×; checkout, cart and price_stock p50 ≤ 1.1 × (cost model
+     0.97–1.0 ×: one apply instead of seven, one comparison per position); history p50 ≤ 1.1 ×.
+   - **Closed loop:** ops/s ≥ 0.95 × pre; facet p99 ≤ 338 ms in every post run (P2 exit criterion
+     3). Every count is reported per operation next to its absolute value.
+   - **Reported:** facet `NotCovered` fallbacks per run (review round 2 L2; the e-shop asserts
+     `FacetPath::Bitmap`, so a fallback aborts the run, and the count is the evidence that none
+     occurred); post's band crossings next to pre's derived-column changes, per operation
+     (price-position and stock-position dirty inserts against `f_price_band` and `f_stock_band`;
+     review round 1 L3); the in-stock selection's selected fraction (cost model ≈ 0.9), the e-shop's
+     load time (index builds: one scan instead of seven), the facet
+     index's representation bytes against the seven single-column indexes', the section's
+     index nodes and containers per commit, and the closed-loop per-operation dirty inserts.
+6. **`facet-sel`, reused** (V3 rule on positions; exit 3's sweep from Phase 24).
+   - **Harness fix in item 0, before the pre runs** (Phase 24 results, "Measurement note";
+     retro): `SelQuery::run` (`crates/nexdb-bench/src/experiments.rs:3700`) times
+     `execute_traced` only. `ResultSet::to_rows` and the result check move outside the timed
+     pass. Pre and post then time the same thing, so absolute figures compare again (not with
+     Phase 24's post runs).
+   - Item 0 adds a `--multi` variant flag. Post builds each table's three bitmap columns (`sel`,
+     `half`, `f`) as one three-position index; pre has three single-column indexes (the pre code
+     has no other form).
+   - **Every post run runs `facet-sel` twice** (review round 1 M7): once without `--multi`
+     (three single-column indexes, as pre) and once with it.
+   - **Gates, every post run, on both:** the automatic choice's p50 ≤ 1.25 × the fastest forced
+     path at every point on the row and column-primary tables (as Phase 24 exit 3). Forced
+     `Bitmap` counts and the forced bitmap lookup p50 ≤ 1.15 × pre at every point (cost model
+     1.0 ×). Without `--multi` this checks that the position refactor does not slow single-column
+     indexes; with it, that positions do not slow the bitmap paths. The projection table is
+     reported.
+7. **Correctness:**
+   - the full definition of done, including loom and `NEXDB_LSM_TINY`;
+   - **model differential:** the model's `lines` table gains a NOT NULL `Timestamp` column
+     `placed` (review round 1 L4; `at` is nullable). The table also gains a facet index over
+     `sku`, `qty` banded (`Int64`), `price` banded (`Decimal(12,2)`), `day` banded (`Date`) and
+     `placed` banded (`Timestamp`). The column changes the generated histories, so **earlier model seeds no longer reproduce**
+     earlier runs (accepted by the coordinator); a seed printed before item 9 is rerun at its
+     own commit. The index is created
+     and dropped by history ops (`CreateFacet`, `DropFacet`), next to the existing single-column
+     `lines(sku)` and `lines(day)`. `FacetCounts` and `BitmapQuery` ops address positions. The
+     model computes bands from its own rows with its own bound search. All three storages, and
+     `NEXDB_LSM_TINY`;
+   - **crash loop:** in item 6 (review round 1 H3), the side table gains an `Int64` column `w`,
+     and `side_v` becomes a two-position index `(v, w banded at [3, 10])`. After every recovery,
+     the loaded-equals-fresh-build check runs **per position**: the recovered writer's bitmaps,
+     D and latest codes at each position equal a fresh build's. Item 9 adds the facet-count
+     check: `facet_counts_filtered` with a random filter on one position and a random band
+     selection on the other equals the row store's counts. 200 seeds per storage, sync and 50 %
+     async, in a `release-checked` campaign, with checkpoints writing v2 index files;
+   - **loom:** the two-position variant of the per-row prune model (L5): a commit that changes
+     position 0 and keeps position 1's band while position 1's prune installs. The superset rule
+     and each position's exact-or-dirty state hold at every covered snapshot. Extended (review
+     round 1 M5): a reader whose snapshot lies between the old and the new `lower` reads
+     position 0, which the install did not prune. It has one of two outcomes (review round 2
+     L1). If it captured the old root, the snapshot is covered and its counts are exact. If it
+     captured the new root, the snapshot is below `lower`, so the read is `NotCovered`; never a
+     wrong count;
+   - **cross-check:** on a random history, a banded seven-position index and seven single-column
+     indexes over client-maintained derived columns (the pre shape) give equal counts and equal
+     per-position D after every commit.
+8. **No regression** (same runs as exit 5): `lsm-reads` point by key cold and warm p50 ≤ 1.05 ×
+   pre; key range of 100 blocks per op ≤ pre + 0.5; Phase 23 index kinds and Phase 24 fixed-cost
+   kinds warm p50 ≤ 1.1 ×; `latency --storage lsm` commit p50 ≤ 1.1 ×; `explain` of Q1–Q3
+   unchanged (golden).
+
+## Scope
+
+**In:** exits 1–8; ADR 0033; bands; multi-column bitmap indexes; per-position reads, planner
+resolution and band selections; the format generation and index file v2; the e-shop's
+`products_facets`, the in-stock selection and the removal of the derived columns; `facet-sel`'s
+harness fix and multi-column variant; the model, crash-loop and loom extensions.
+
+**Out:**
+- **Range predicates on a banded column through its bands** (`price >= 1000 AND price < 3000`
+  is the union of bands 1–2 when it is aligned to the bounds, and a superset with a recheck
+  otherwise). That is planner work, left for P3's statistics and rewrite rules. Band selections
+  are explicit in `FacetQuery`.
+- **Bit-sliced or range-encoded numeric indexes** (arbitrary ranges without fixed bounds); see
+  ADR 0033's alternatives.
+- **Changing a definition's bounds in place.** A new definition is a drop and a create (a
+  rebuild).
+- Nullable facet columns, facets over ordered indexes, counts per value tuple (unchanged from
+  Phase 24's scope).
+- The query layer's fixed per-query cost and Phase 23's history p50 miss: Phase 25 and P3
+  (decision 14 of Phase 24). Phase 24b reports history p50 and gates it for no regression.
+- The kept-orphans disk leak (decision log row 22): Phase 25.
+
+### Open items carried into this phase
+
+| Item | Source | Where handled |
+| --- | --- | --- |
+| Multi-column indexes, bands, stock band, in-stock selection, format generation | Phase 24 spec, "Deferred to Phase 24b"; decision 16 | Exits 1–5, items 1–10 |
+| M3: no persisted form before its recovery rule | Phase 24 review round 1 | Exit 4, items 1, 5, 6 |
+| M5: every site that reads an indexed value takes the band | Phase 24 review round 1 | Exit 1 (site table), items 3, 4b, 7, 8 |
+| L5: the two-position loom variant | Phase 24 review round 1 | Exit 7, item 4c |
+| L8: index-file type field and column width | Phase 24 review round 1 | Exit 4 (`column u32 \| type u8`) |
+| `facet-sel` times `ResultSet::to_rows` in the timed pass | Phase 24 results, retro | Exit 6, item 0 |
+| Count gates must name their normalization | Decision log row 23; Phase 24 retro | Every count gate of exit 5 is per operation or paced |
+| Phase 23's paced history p50 miss | Decision log rows 18, 23 | Not carried: Phase 25 and P3; exit 5 keeps history p50 ≤ 1.1 × |
+
+## Design
+
+### Where the current code changes
+
+| Today | Phase 24b | Notes |
+| --- | --- | --- |
+| `IndexKind::Bitmap { column }` (`crates/nexdb-core/src/schema.rs:419`) | `IndexKind::Bitmap { columns: Vec<BitmapColumn> }`; `BitmapColumn { column, bands: Option<Bands> }`; `Bands` with `band_of` | About 20 match sites across five crates, which is mechanical |
+| `put_index_def` / `get_index_def` (`crates/nexdb-log/src/codec.rs:592`) | kind 1 with positions and bands; payload v5 | Exit 4 |
+| `IndexRoot { bitmaps, dirty, dirty_by_ts, lower, rows }` (`index.rs:55`) | `IndexRoot { positions: Arc<[PositionRoot]>, lower, rows }`; `PositionRoot` is today's `bitmaps`, `dirty` and `dirty_by_ts` | One root cell, one capture |
+| `IndexWriter { column, codes, latest, dirty_since, dirty_values, bits, expected_bits }` (`index.rs:477`) | the same fields per position in `PositionState`; the writer holds `Vec<PositionState>` plus the shared root and lifecycle | `apply_mutation` (`:677`), `unchanged` (`:957`), `names_column` (`:983`) loop over positions |
+| `IndexShared::default: Value` (`:102`), `dirty_inserts`, `unchanged_skips` | per position: the default's band or value, and the counters | Measurement |
+| Prune by index (`prune_index`, `:1721`; `PruneCursor`, `:547`) | prune by `(index, position)`; the cursor carries the position | One install publishes the one root |
+| `index_file.rs` header (`:8–16`) | body v2 per position; rule X11; magic `NXIDX\0\0\x02` | Exit 4 |
+| `FacetSelect { index, values }` (`crates/nexdb-txn/src/facets.rs:27`), `counts: Vec<IndexId>` | `FacetSelect { index, position, values }`; `counts: Vec<IndexColumn>` | Captures keyed by index (`cardinality`, `:775`, keyed by position) |
+| `plan.rs:273`: the lowest-id bitmap index on a column | the lowest `(index, position)`, unbanded | Banded positions never answer raw predicates |
+| `nexdb_query::FacetQuery` (`crates/nexdb-query/src/facets.rs:38`) | plus `select_bands`, `count_bands`; `Fetch` and `Scan` evaluate bands | Exit 3 |
+| E-shop: six `create_index` calls (`crates/nexdb-bench/src/eshop.rs:550–562`); `price_band` patched by `price_stock` (`:719–722`) | item 0: plus `stock_band` and `f_stock_band`; item 10: one `products_facets`, derived columns gone | Exit 5 |
+| `drop_column` refuses an indexed column (`crates/nexdb-txn/src/ddl.rs:327–339`) | any position counts as indexed | Unchanged in kind |
+
+### Types and interfaces
+
+#### Core (`crates/nexdb-core`)
+
+```rust
+/// Most columns of a bitmap index (ADR 0033 decision 1).
+pub const MAX_BITMAP_COLUMNS: usize = 16;
+/// Most bounds of a band definition: bands 0..=255 fit a u8.
+pub const MAX_BAND_BOUNDS: usize = 255;
+
+/// Strictly ascending bounds of one type (Int64, Decimal, Date or Timestamp; ADR 0033
+/// decision 3). `Value` order is SQL order for these types (ADR 0026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bands { bounds: Vec<Value> }
+
+impl Bands {
+    /// `InvalidSchema` unless 1..=255 strictly ascending bounds of `ty`, a bandable type, each
+    /// with `ty.admits(bound)` (for `Decimal`: the column's scale, within its precision;
+    /// review round 1 M6).
+    pub fn new(ty: DataType, bounds: Vec<Value>) -> Result<Self>;
+    pub fn bounds(&self) -> &[Value];
+    /// The number of bounds `≤ v` (`partition_point`), `0..=len`.
+    pub fn band_of(&self, v: &Value) -> u8;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitmapColumn { pub column: ColumnId, pub bands: Option<Bands> }
+
+pub enum IndexKind {
+    /// 1..=16 distinct live NOT NULL columns, each of a bitmap type (unbanded:
+    /// `is_index_type`; banded: Int64, Decimal, Date, Timestamp).
+    Bitmap { columns: Vec<BitmapColumn> },
+    Ordered { columns: Vec<ColumnId>, unique: bool },
+}
+```
+
+`IndexDef::bitmap(column)` builds today's one-column form, so tests and callers that build a
+one-column index change in one place.
+
+#### Engine and transaction API (`crates/nexdb-txn`)
+
+```rust
+impl Engine {
+    /// Today's form: one unbanded position.
+    pub fn create_index(&self, name: &str, table: TableId, column: ColumnId)
+        -> Result<(IndexId, Timestamp)>;
+    /// Exit 2; refuses multi-column or banded definitions with `Unsupported` until item 5
+    /// (carried rule M3).
+    pub fn create_bitmap_index(&self, name: &str, table: TableId, columns: &[BitmapColumn])
+        -> Result<(IndexId, Timestamp)>;
+    /// Measurement, per position (`#[doc(hidden)]` as `index_dirty_inserts`).
+    pub fn index_dirty_inserts_by_position(&self, i: IndexId) -> Option<Vec<u64>>;
+    pub fn index_unchanged_skips_by_position(&self, i: IndexId) -> Option<Vec<u64>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IndexColumn { pub index: IndexId, pub position: u8 }
+
+/// One position's condition: rows whose value (or band, for a banded position) is any of
+/// `values`. For a banded position the values are `Value::Int64` band numbers.
+pub struct FacetSelect { pub index: IndexId, pub position: u8, pub values: Vec<Value> }
+
+pub struct FacetRequest {
+    pub table: TableId,
+    pub filters: Vec<FacetSelect>,
+    pub selections: Vec<FacetSelect>,
+    pub counts: Vec<IndexColumn>,
+}
+```
+
+`BitmapScan`, `Estimate` and the `Txn` methods keep their Phase 24 signatures. `FacetCounts`
+gains `pub bands: Vec<Option<Bands>>` (exit 3). A count over a banded position returns `(Value::Int64(band), rows)` in band order, without
+zeros. Errors, in addition to Phase 24's: a position out of range, or a band number above the
+position's band count, is `InvalidQuery`. Two selections on one position are `InvalidQuery`, and
+so is a request that names one table column through two positions. In that last case two
+positions bear on one column, as Phase 24's rule for two indexes on one column.
+
+#### Query layer (`crates/nexdb-query`)
+
+```rust
+impl FacetQuery {
+    /// A selection of bands of a banded column (OR within, AND across, disjunctive).
+    pub fn select_bands(self, column: &str, bands: Vec<u8>) -> Self;
+    /// Count `column` by band.
+    pub fn count_bands(self, column: &str) -> Self;
+}
+```
+
+`select` and `count` resolve to the lowest `(index, position)` that holds the column unbanded.
+`select_bands` and `count_bands` resolve to the lowest one that holds it banded. A column with
+no such position makes the automatic choice `Scan` and a forced `Bitmap` or `Fetch` an
+`InvalidQuery`. A band selection or count on a column that no index bands is `InvalidQuery`
+on every path, because the scan path has no bounds to use. The `Scan` and `Fetch` paths compute
+bands with the definition's `Bands::band_of`.
+
+### Data formats
+
+One format generation, gated as in Phases 22 and 23: `MANIFEST_V5_MAGIC`
+(`crates/nexdb-log/src/manifest.rs:32` is V4), WAL `SEGMENT_FORMAT = 6`
+(`crates/nexdb-log/src/wal.rs:26`), payload `FORMAT_VERSION = 5`
+(`crates/nexdb-log/src/codec.rs:19`), index file magic `NXIDX\0\0\x02`
+(`crates/nexdb-log/src/files.rs:80`). The previous generation is refused with `Unsupported`, and
+nothing is deleted.
+
+- **`CreateIndex`, kind 1:** `count u8` (1–16), then per position `column u16 | band_count u8
+  (0 = unbanded) | band_count × value` (codec tagged, `put_value`). The decoder checks structure
+  only (counts, tags). The catalog checks the semantics (distinct live columns, types,
+  ascending bounds admitted by the column's type), as for kind 2. A logged `CreateIndex` that
+  fails those checks at catalog replay is a corruption error of the log, as an invalid kind 2
+  is today, not a skipped index (review round 1 M6; test).
+- **Index file body v2:**
+
+  ```text
+  written_at u64 | index u32 | table u32 | next_sequence u64 | schema_columns u32
+  lower u64 | rows u64 | position_count u8
+  position_count × {
+    column u32 | type u8 | band_count u8 | band_count × value
+    value_count u32, then value_count × { value (codec tagged) | bitmap }   // ascending
+    dirty bitmap
+  }
+  ```
+
+  A banded position's values are `Int64` band numbers in `0..=band_count`. X1–X10 apply per
+  position, with these changes (review round 1 M3):
+  - **X2:** the footer `count` is `Σ value_count` over the positions.
+  - **X5:** at a banded position every value has the `Int64` tag and lies in `0..=band_count`,
+    strictly ascending.
+  - **X6:** at a banded position `value_count ≤ min(code limit, band_count + 1)`.
+  - **X11:** `position_count`, and each position's column, type and bands, equal the definition at
+    the entry's catalog state.
+- No other format changes: run headers, the manifest LSM entry and the WAL record framing stay
+  as Phase 23 left them.
+
+### Algorithms
+
+#### Apply
+
+For each mutation of the indexed table, in `IndexWriter::apply_mutation`:
+
+1. A patch whose slots name none of the index's columns is unchanged at every position. No image
+   is read.
+2. Otherwise, per position `p`, in order (review round 1 H2):
+   1. **A patch that does not name `p`'s column:** `p` is skipped. There is no comparison, no
+      `dirty_since` refresh, no `dirty_by_ts` move and no skip counted. This holds whether or
+      not the row is in `D_p`.
+   2. Otherwise the new code is the after-image's value of `p`'s column, or its band if `p` is
+      banded (`IndexShared::default[p]` for a short row). A delete has none. If the row is
+      outside `D_p` and `latest_p(seq)` is known and equals the new code, `p` skips and counts an
+      unchanged skip. Otherwise `p` applies as today.
+3. The writer counts one apply per commit record, whatever its positions did. It publishes the
+   root once per commit, copying only the touched positions' maps.
+
+The exactness argument of ADR 0031 holds per position. The superset rule (ADR 0008) holds per
+position over its codes. A band is a function of the visible value, so "the row's bit is
+exactly its latest band" is the same statement as for a value.
+
+#### Build, replay and settle
+
+- The handover build (`IndexBuild`) scans the table once at `Tb` and inserts each row into every
+  position. Its catch-up runs through `apply_mutation`.
+- `replay_exact` and `settle_loaded` run per position. `replay_exact` applies step 2.1's test
+  first (a patch that does not name `p`'s column leaves `p` untouched). Each resolves the patch
+  slot or the stored value to a band where the position is banded (M5). A loaded writer's `UNKNOWN` latest values
+  are per position.
+- An exhausted code table at any position disconnects the whole index (one lifecycle). The
+  rebuild then rebuilds every position (known limit).
+
+#### Prune
+
+The index task's size trigger is per position: `|D_p|` above `max(PRUNE_TRIGGER_MIN, rows / 8)`.
+A prune pass works on one position. It selects that position's batch from its `dirty_by_ts`,
+captures keep-sets whose retained values are mapped to that position's bands
+(`row_keeps_bounded`), and installs into the one root. The cursor is `(position, PruneCursor)`.
+Two positions' installs never interleave within one install. A commit between them publishes the
+root with both positions' current state.
+
+**`lower` and `pruned_at` are index-wide** (review round 1 M5). The root has one `lower`, and an
+install of position `p` raises it for every position. That is sound: raising `lower` only
+narrows coverage, and a position that was not pruned still holds a superset valid at every
+snapshot at or above the new `lower`. The keep-sets' `pruned_at` (`index.rs:232`) is the
+authority's prune point, which is one per table, so all positions of one index read it alike.
+
+#### Reads
+
+Phase 24's filtered-count, bitmap-scan and candidate algorithms are unchanged, with "index"
+read as "position": `S_s` is the union of a position's value bitmaps. `X` is `W` and the union
+of every involved position's D. A recheck evaluates each fetched or own row by band at banded
+positions. Each index is captured once (`facet_root_captures` counts captures), so one request
+over seven positions of one index makes one capture.
+
+### Concurrency
+
+There is no new lock or publication point. The writer stays in the commit section (ADR 0016),
+and one root cell per index is published by the commit or a prune install. Readers capture each
+involved index's root once, lock-free. Several positions in one root are always one commit's
+state, which is stronger than Phase 24's per-index rule needs (ADR 0032 decision 3). The prune
+of position `p` reads keep-sets outside the section as today, and installs `p` only, raising the
+index-wide `lower`. The loom model of exit 7 checks that position `q ≠ p` is never changed by
+`p`'s install, and that a reader whose snapshot lies between the old and the new `lower`
+reads `q` exactly from the old root or gets `NotCovered` from the new one (review round 2 L1).
+
+### Measurement
+
+- **Item 0** (bench only, before the pre runs; no engine behaviour change):
+  - the e-shop's `stock_band` column (appended after `attrs`, so the other column ids stay),
+    patched by checkout and restock; about 10 % of products loaded with stock 0 (decision 12);
+    the index `f_stock_band`; the in-stock selection in 50 % of
+    facet queries (drawn after Phase 24's draws, so the earlier shape is kept). The emulation
+    oracle test (`facet_emulation_equals_a_scan_oracle`) and the hand-computed test gain the
+    selection;
+  - report lines: `facet roots captured/op`, from a new measurement counter
+    `IndexStats::facet_root_captures` (Relaxed; the one engine change, as Phase 24's
+    `LsmStatus::row_blocks`); `facet dirty inserts per op`, giving price per price change and
+    stock per stock-changing commit; the per-position dirty and skip lines (pre: one per
+    index);
+  - **the `facet-sel` harness fix** (exit 6), and the `--multi` flag (pre: refused, because the
+    pre code has no multi-column index; the suite adds the `--multi` run only from
+    `p24b-post-1`, through `NEXDB_FACET_SEL_MULTI=1`);
+  - the suite stays `facets` (`scripts/bench/gce-startup.sh:88`). With
+    `NEXDB_FACET_SEL_MULTI=1`, a sixth command runs `facet-sel --multi` into
+    `facet-sel-multi.txt` after the unchanged `facet-sel`.
+- **Runs:** `p24b-pre-1..3` at item 0's commit, with Phase 24b's workload (out-of-stock
+  products, stock band, in-stock selection), and `p24b-post-1..3` at item 10's commit. Gated
+  figures are medians of three against medians of three. The deterministic lines hold in each
+  post run. A paced run with fewer than 2 000 facet or history samples is repeated with a longer
+  `--seconds`.
+- **Suite** (decisions 13–14): `facets` unchanged, with `facet-sel`, `lsm-reads` and
+  `latency` kept.
+- **Kernel:** recorded per run. If a post run's kernel differs from the pre runs', one control
+  run of the pre commit is made before the gates are read (decision log row 16).
+- **Cost:** Phase 24's runs took 14.6–17.1 minutes (`facet-sel` 4.6–6.8 of them). Pre runs
+  `facet-sel` once, so expect 15–18 minutes and about $0.5. Post runs it twice (exit 6), so
+  expect 22–25 minutes and about $0.65. Three pre and three post runs cost about $3.5, and one
+  control run about $0.5. **Budget $4.0**, under the delegation's $5 at once. A run beyond the
+  budget is stopped and asked about.
+- **Results** go to `docs/experiments/phase-24b-results.md`, with Phase 24's post medians
+  alongside.
+
+#### Cost model of the facet operation
+
+Phase 24's post facet is 0.90 ms p50 paced: about 290 container `and_len`s, the filter and
+selection operations, and about 3 rechecked rows. Phase 24b leaves that work as it is: the
+same values per counted position and the same dirty rows. The bitmap of band 1 of `stock`
+holds about 90 % of the rows (decision 12), so the in-stock selection costs about 4 chunk
+intersections with bitmap containers, the same cost as Phase 24b pre's `f_stock_band`. It saves about five root captures
+(an `Arc` load and a coverage check each, ≲ 0.2 µs) and five validations. Expected ratio 0.95–1.0
+×. The gates (p50 1.1 ×, p99 1.25 ×) are no-regression gates.
+
+#### Cost model of the applies and the WAL
+
+`p24-post-1` paced: 2 127 checkouts and 1 055 price_stock in about 8 500 commits (71/s × 120 s),
+so about 0.37 of commits touch `products`. Phase 24 reports 2.17 applies per commit with six
+indexes (0.36 × 6). Pre adds a seventh index, for about 2.5. Post has one index, for about 0.36.
+That is 0.14 ×, gate 0.2 ×. WAL: at `p24-post` a products patch slot of one `Int64` costs about 11
+bytes (`column u16`, tag, 8 bytes). Pre adds a `stock_band` slot to every stock patch, and post
+removes both derived slots. With about 1.4 stock or price patches per products commit, post
+saves about 15 bytes a products commit, about 5–6 bytes a commit against 206 + pre's addition:
+0.95–0.98 ×. Reported, not gated: the difference comes from the schema (decision 11).
+
+#### Cost model of the stock band
+
+Stock starts uniformly in 50–500 (`eshop.rs:305`) for about 90 % of products and at 0 for the
+other 10 % (decision 12). A checkout decrements by 1–3 per line and skips a line whose quantity
+exceeds the stock (`:640`), so an out-of-stock product is never decremented, and a decrement
+crosses only when it reaches exactly 0. A restock (half of price_stock, +10–100) crosses when it
+hits a product at 0. Products are drawn by Zipf 1.1 over 200 000 products for carts and restocks
+alike. Restocks add more units than checkouts remove (about 2 units a line), so in-stock products
+rarely reach 0. Paced at `p24-post`'s mix, a run makes about 530 restocks and 2 130 checkouts.
+About 10 % of restocks hit an out-of-stock product early in the run, fewer later as hot ones are
+restocked, so expect 30–55 crossings in about 2 650 stock-changing commits: **0.01–0.02 per
+commit, gate 0.05**. An unbanded `stock` index would dirty on every stock change (≈ 1.0). The
+in-stock selection keeps about 90 % of the rows.
+
+#### Cost model of `facet-sel` on positions
+
+A position's bitmaps, codes and D are today's per-index structures. Only the capture (one
+instead of three) and the root's position indirection differ, which is negligible against the
+fetches above 0.1 %. Expected 1.0 ×, gate 1.15 × on the forced bitmap paths.
+
+### References
+
+Read for this draft (not in `refs/`); the reviewer should check the citations:
+
+- **Range facets with fixed bounds:** Lucene `LongRangeFacetCounts` and `RangeFacetCounts`
+  (`lucene/facet/src/java/org/apache/lucene/facet/range/`); Elasticsearch's `range` aggregation;
+  Solr's `facet.range`. All count values into predefined ranges at query time. Phase 24b
+  materializes the range as the position's value, so the count is a bitmap length.
+- **Bit-sliced indexes** (O'Neil and Quass, "Improved Query Performance with Variant Indexes",
+  SIGMOD 1997), with Pilosa/FeatureBase's BSI fields as an implementation, as the alternative for
+  arbitrary ranges (ADR 0033).
+- Phase 23's format generation (`docs/specs/phase-23-ordered-secondary-indexes.md`, "Data
+  formats") as the pattern for the gate and its fixtures.
+
+## Test plan
+
+Each exit's tests are listed with the item that adds them. **Oracles are independent of the
+implementation:** the scan oracles and the model compute bands with their own bound search, and
+disjunctive counts with their own loops. The golden bytes are written by hand.
+
+- **Core** (`nexdb-core`, exit 1): `Bands::new` validation (empty, 256 bounds, unordered, equal,
+  wrong type, `Float64`, `Text`, a `Decimal` bound of the wrong scale, one beyond the column's
+  precision); `band_of` at, below and above every bound for each type
+  (proptest against a linear search); `IndexDef` validation (0 or 17 columns, a duplicate, a
+  nullable or dropped column, a banded `Text`).
+- **Codec and formats** (`nexdb-log`, exit 4): golden bytes of kind 1 with one, seven and banded
+  positions; the decoder refusing a count of 0, 17 or an unknown band tag; format-gate tests
+  for the v4 manifest and the format-5 segment (refused, nothing deleted); a v1 index file
+  under a v5 manifest (X1, rebuilt); newer formats refused; catalog replay of a logged
+  `CreateIndex` with bad bands (a corruption error).
+- **Writer** (`crates/nexdb-txn/src/index.rs` tests, exits 1–2): the dirty-on-change model per
+  position and by band (proptest, three storages); `check_rules` per position after every
+  commit; one apply per commit; the per-position patch rule (a stock patch on a price-dirty row
+  leaves `D_price` and `dirty_since` unchanged, live and in replay); the M5 site table's tests;
+  a cross-band patch replayed through a loaded writer equal to the live apply; a prune over band-crossing versions; per-position triggers; code exhaustion
+  at one position disconnecting the index and its rebuild; `build_rows_read`.
+- **Index file** (`index_file_tests.rs`, exit 4): a one-position v2 file round-trips (item 2);
+  a seven-position banded file round-trips (item 6); the loaded writer settles to a fresh build;
+  one corruption test per rule X1–X11, including the footer sum and the banded X5 and X6.
+- **Engine, per storage** (`crates/nexdb-txn/tests/facets.rs`, exit 3): the filtered-count
+  property test over positions of one and two indexes with own writes, against the scan oracle;
+  rows-fetched counter cases (a price crossing dirties only the price position);
+  `facet_root_captures` equal to 1 for a seven-position request; errors; reopen with a v2 file;
+  the persistence-order tests (refused before append; logged and unpersisted, kind 4 across a
+  checkpoint and a reopen, rebuilt at open);
+  the cross-check against single-column indexes over derived columns (exit 7).
+- **Query** (`nexdb-query`, exit 3): resolution to the lowest unbanded `(index, position)`; a
+  banded position never answering a raw predicate; `select_bands` and `count_bands` on the three
+  paths equal (property test, filters on counted columns included); `FacetCounts::bands`;
+  `explain` and `explain_facets` goldens with positions, a non-first position included; Q1–Q3
+  unchanged.
+- **Model differential** (`tests/model`, exit 7): `CreateFacet` and `DropFacet` ops for the
+  `lines` facet index (`sku`, `qty` banded, `price` banded, `day` banded, `placed` banded); `FacetCounts` and
+  `BitmapQuery` over positions; the coverage count requires each kind at least 5 times on the
+  fixed seed set (Phase 24 item 1's deterministic count).
+- **Crash loop** (`crates/nexdb-bench/src/crash.rs`, exit 7): item 6 adds the two-position
+  `side_v` with `w` banded and the per-position loaded-equals-fresh-build check after every
+  recovery; item 9 adds the facet-count check; the campaign as exit 7.
+- **Loom** (exit 7): the two-position prune variant, with the reader between the old and the new
+  `lower`.
+- **If decision 10 cuts multi-column** (review round 1 L2): the test-only multi-column entry and
+  the tests of items 4a–4c stay in CI, so the position code that ships with one position stays
+  exercised with several.
+- **E-shop** (`tests/eshop.rs`, exit 5): item 0's emulation with the in-stock selection against
+  the scan oracle; item 10's engine call equal to the emulation (which computes bands from
+  `price` and `stock` on the fetched rows); `check_stock`; a patch-size test of the post price
+  and stock patches (one slot each).
+- **`facet-sel`:** `facet_sel_completes_at_small_scale` with and without `--multi` (the post
+  suite runs both, exit 6), and a check
+  that the timed pass excludes `to_rows` (a counter of untimed conversions).
+
+## Decisions
+
+These are taken by agent judgment under the P2 delegation unless marked, and are to be
+summarized in a P2 decision log row on approval.
+
+1. **One root, one writer, one dirty set per position** (ADR 0033 decision 2), as the Phase 24
+   stub says. A shared D would make every price change a recheck for color counts.
+2. **Bands are the position's value** (ADR 0033 decision 3): band numbers are what the bitmaps,
+   codes, D and counts hold. Rows are never stored with the band, and a band is recomputed from
+   the column at every site that reads a value (M5).
+3. **Bands answer only band selections and counts.** A raw predicate on a banded column is never
+   answered by its bands (known limit; P3).
+4. **Bands first, then positions** (work-item order). Items 1–3 land bands on one-position
+   indexes, so the in-stock band and the e-shop's derived-column removal are reachable even if
+   the multi-column items have to be cut (decision 10). The format generation (item 2)
+   already carries `count` and per-position fields, so a cut needs no second generation: the
+   decoder would refuse `count > 1` with `Unsupported`.
+5. **The pre e-shop gets `stock_band` and the in-stock selection** (item 0), so pre and post do
+   the same logical work: the derived-column pattern `price_band` already uses, against bands.
+   Post drops both derived columns (decision 11).
+6. **Count gates per operation or paced** (decision log row 23).
+7. **`facet-sel` is reused**, with the harness fix before the pre runs and a multi-column variant
+   in post. The planner's estimate and fetch code change to positions, and the e-shop has no
+   lookup gate.
+8. **`IndexKind::Bitmap { columns }` replaces `{ column }`** (one form; about 20 mechanical match
+   sites), instead of a third kind. This follows the stub, and one code path serves single- and
+   multi-column indexes.
+9. **No other format changes**, and the generation pattern is Phase 23's.
+
+10. **No split; a projected-total cut rule at the checkpoint after item 4c** (draft open question 1;
+    coordinator, 2026-11-18; restated by review round 1 H1).
+    - **Why no split:** a split needs a second pre/post pair (about $3 on GCP) and a second or
+      staged format generation, so the phase is kept whole and measured once.
+    - **The honest estimates** already include Phases 23–24's overrun: the non-mechanical
+      estimates at the 2.9 × ratio, plus the mechanical lines at 1 × (about 100 for the
+      `IndexKind::Bitmap` match sites in item 1 and about 200 for the format fixtures in item 2,
+      after Phase 23 item 1's 189 inserted lines). Nothing is filtered from the count. Items 1–4c:
+      ≈ 1 700 non-mechanical × 2.9 + 300 mechanical ≈ **5 230** inserted lines (review round 2
+      H1; round 1's 4 400 miscounted the non-mechanical lines). Whole phase: ≈ 10 200–12 100,
+      upper end **12 100**.
+    - **The measurement**, at the review checkpoint after item 4c (the prune item, which the
+      reviewer called "4b" before M8's split): `A` is the insertions in
+      `git diff --shortstat <item 0's last commit>..<item 4c's last commit> -- crates/`, review
+      fixes included. The projection is `A ÷ 5 230 × 12 100`.
+    - **The rule:** if the projection exceeds 1.2 × 12 100, about **14 500**, multi-column support
+      is cut and bands ship on single-column indexes (that is, if `A` exceeds about 6 270):
+      - item 5 enables banded one-column DDL only, and multi-column definitions stay refused with
+        `Unsupported` before the append;
+      - the codec and the file decoder refuse `count > 1`;
+      - item 7 keeps one capture per index;
+      - item 9's model and crash-loop indexes stay one-column, banded;
+      - item 10's e-shop post is seven single-column indexes with `price` and `stock` banded and
+        the derived columns dropped.
+
+      Exit 2's one-apply and one-capture gates and exit 5's `facet roots captured/op` and
+      `index apply/commit` gates are then recorded as cut, not missed. The position code of items
+      4a–4c stays, with its tests in CI (L2). The coordinator names the later phase in the
+      decision log. At or below 14 500 the full scope continues. The count and the outcome go in
+      an implementation note.
+    - **Expected outcome, stated before the data:** at the expected 2.6–3.1 × ratio, `A` is about
+      4 700–5 600, the projection about 10 900–13 000, and **the rule does not fire**. It guards
+      against an overrun beyond Phase 23's: it fires only when items 1–4c run about 20 % past
+      their honest estimate, about 3.5 × the non-mechanical estimate.
+11. **Post drops the derived `price_band` and `stock_band` columns** (draft open question 2;
+    coordinator). The schemas then differ by two `Int64` slots per row and one slot per price or
+    stock patch. Every write-side gate is therefore per operation (dirty inserts per change,
+    applies per commit), and WAL bytes per commit are reported, not gated, with the schema
+    difference stated next to them.
+12. **About 10 % of products load out of stock, in pre and post** (draft open question 3;
+    coordinator). The in-stock selection then removes about 10 % of rows instead of almost none.
+    Pre is measured at item 0's commit with this workload, so both sides match. It is a
+    **workload change against Phase 24's figures** (and every earlier phase's e-shop), recorded in
+    the results; no gate compares across it.
+13. **`facet-sel` stays in the suite** (draft open question 4; coordinator), as exit 6.
+14. **`lsm-reads` and `latency` stay in the suite** (draft open question 5; coordinator), as
+    exit 8's no-regression record.
+
+15. **Decision log row** (added as row 24 on approval) (review round 1 L7; draft): "24b / spec | Phase 24b
+    spec approved after two agent review rounds; ADR 0033 accepted: bitmap indexes over 1–16
+    columns with one root, one writer and one dirty set per position (patch rule per position);
+    numeric bands as a position's value (Int64, Decimal, Date, Timestamp; 1–255 bounds); one
+    format generation (manifest v5, segment 6, payload 5, index file v2); size above L, not
+    split (a second pre/post pair ≈ $3); projected-total cut rule after item 4c (`A ÷ 5 230 × 12 100` above ≈ 14 500);
+    e-shop pre gains `stock_band` and 10 % out-of-stock products, post one `products_facets`
+    without derived columns; count gates per operation | … | Phase 24b spec, ADR 0033"."
+
+## Open questions
+
+None. The draft's five were decided by the coordinator on 2026-11-18 (decisions 10–14).
+
+## Work items
+
+Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: phase-24b/<#>`. Each
+item is meant to stay within about 500 changed lines, mechanical renames counted separately.
+**Review rounds after items 0–1, 2–3, 4a–4c, 5–6, 7–8 and 9–10** (review round 1 M8), with
+the correctness-critical items 4b, 4c and 6 at `ultra`. Phase 24's retro found that reviews
+turned up coverage gaps more often than logic errors, so each round also checks that every
+acceptance test exists and fails without the change.
+
+| # | Item | Acceptance criteria | Depends on | Status | Commits |
+| --- | --- | --- | --- | --- | --- |
+| 0 | Bench pre shape: about 10 % of products out of stock, `stock_band`, `f_stock_band`, in-stock selection, report lines per op, `IndexStats::facet_root_captures`; `facet-sel` harness fix and `--multi` flag (refused pre); runs `p24b-pre-1..3` | Emulation-vs-oracle and hand-computed tests with the selection; `facet_sel_completes_at_small_scale`; dry run of the suite; pre runs in the bucket with kernels; `check_stock` with out-of-stock products | Phase 24 closed | Pending | |
+| 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Pending | |
+| 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Pending | |
+| 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Pending | |
+| 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Pending | |
+| 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Pending | |
+| 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Pending | |
+| 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Pending | |
+| 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Pending | |
+| 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Pending | |
+| 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Pending | |
+| 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Pending | |
+| 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Pending | |
+| 11 | Measurement: `p24b-post-1..3` (and a control if the kernel changed); `docs/experiments/phase-24b-results.md` | Exits 5, 6 and 8 met, or each miss recorded and taken back to design | 10 | Pending | |
+
+**Size.** Estimates, mechanical lines included: 0 about 300; 1 about 350 (100 mechanical); 2
+about 550 (200 mechanical); 3 about 300; 4a about 250; 4b about 250; 4c about 300; 5 about 250;
+6 about 400; 7 about 350; 8 about 300; 9 about 300; 10 about 200. That is ≈ 4 100 lines,
+≈ 3 800 of them non-mechanical. Items 1, 2 and 6 run above the 500-line item guide only through
+their mechanical lines or the crash-loop addition. Phase 23 inserted 10 432 lines in `crates/`
+against ≈ 3 400 estimated (3.1 ×), and Phase 24's items (`9109f85..412cd30`) inserted about 7 400
+against ≈ 2 900 (2.6 ×). At those ratios on the non-mechanical lines, plus the mechanical ones at
+1 ×, Phase 24b inserts about **10 200–12 100 lines**, above L (decision log row 19's precedent;
+decision 10). Most of the multiplier came from tests and review fixes, and this spec's test plan
+is at least as large, so the lower ratio is not assumed.
+
+## Risks
+
+- **Size above L.** The bands-first order and decision 10's projected-total cut rule after 4c
+  bound the damage; the rule fires only on an overrun beyond Phase 23's.
+- **The writer refactor is correctness-critical.** The prune's keep-sets, `dirty_since` and the
+  loaded writer's settle are the code that Phase 7c, 11 and 14 made exact. Items 4b, 4c and 6
+  are reviewed at `ultra`, and the loom and model extensions land with them, not after.
+- **Format churn.** A generation bump touches every fixture of Phases 22–23. Item 2 lands it
+  alone, before any behaviour change.
+- **No-regression noise.** Phase 24's warm point by key passed at 1.045 × against 1.05 × while
+  untouched. A miss on an untouched path is checked against a control run before it is read as a
+  regression.
+- **The cache matters more than the model** (Phase 24, decision log row 20). A seven-position
+  root is no larger than seven roots, but the index's representation bytes are reported in case
+  one root's maps change the cache's behaviour.
+- **Harness changes under a gate** (Phase 24 retro). The `facet-sel` fix lands in item 0,
+  before pre, and is reviewed with it.
+
+## Known limits
+
+- A banded position does not answer equality or range predicates on the raw column, aligned or
+  not (P3).
+- Bounds are fixed per definition. A change is a drop and a create.
+- In the e-shop, the in-stock selection keeps about 90 % of the rows (decision 12): it exercises
+  the banded path and removes rows, but it is not selective.
+- One lifecycle per index: a disconnect or code exhaustion at one position rebuilds every
+  position. That costs one table scan, the same as today's single-column rebuild, but it takes
+  every facet count off the bitmap path while it lasts.
+- A column appears at most once per index, so a raw and a banded position on one column need two
+  indexes.
+- The selectivity estimate is still the smallest condition's cardinality (Phase 24).
+- **`lower` is index-wide** (review round 2 L2). A prune of one position raises coverage's lower
+  bound for every position, so an old snapshot can lose bitmap coverage of a position that was
+  never pruned. It then falls back to the scan (or gets `NotCovered` on a forced path) earlier
+  than with separate single-column indexes.
+- `Float64`, `Text` and nullable columns are not bandable.
+
+## Implementation notes
+
+Clarifications made during implementation (added by implementation commits).
+
+## Review log
+
+| Item | Source | Finding (file:line) | Resolution |
+| --- | --- | --- | --- |
+| spec | agent review round 1 (H1, high) | Size above L by decision log row 19's precedent; the cut rule's measure was unclear | Size called above L, not split (coordinator): one measurement kept because a second pre/post pair costs about $3. Decision 10 replaced by a projected-total rule after item 4c (`A ÷ 4 400 × 12 100 > ≈ 14 500`, honest estimates at 2.9 ×, mechanical lines included at 1 ×). At the expected ratio it does not fire; it guards against an overrun beyond Phase 23's (restated by the coordinator after round 1; baseline corrected to 5 230 by round 2 H1). `docs/p2-plan.md` 24b row updated |
+| spec | agent review round 1 (H2, high) | The patch-skip rule was per index; a patch of another column could refresh `dirty_since` of a dirty position | Apply step 2.1 and `replay_exact`: an unnamed position is skipped with no comparison, refresh, move or count. Test: a stock patch on a price-dirty row leaves `D_price` and `dirty_since` unchanged, live and in replay (exit 2, item 4b) |
+| spec | agent review round 1 (H3, high) | The crash loop's two-position `side_v` came only in item 9, after the file format | Side table `w` and two-position `side_v` move to item 6, checked per position with the loaded-equals-fresh-build check; the facet-count check stays in item 9 (exit 7, items 6 and 9) |
+| spec | agent review round 1 (M1, medium) | A v1 index file under a v5 manifest was said to be `Unsupported` | It is X1 `CheckpointCorrupted` and rebuilt (Phase 14 P3); test (exit 4, item 2) |
+| spec | agent review round 1 (M2, medium) | Item 2 and item 6 split the file format unclearly | Item 2 writes the full v2 body with `position_count = 1`; item 6 only lifts the one-position rule (exit 4) |
+| spec | agent review round 1 (M3, medium) | The footer count and X5/X6 for banded positions were unstated | Footer `count = Σ value_count`; X5 (Int64 band numbers `0..=band_count`, ascending) and X6 (`≤ min(limit, band_count + 1)`) for banded positions (Data formats) |
+| spec | agent review round 1 (M4, medium) | The logged-unpersisted manifest form was unspecified | The checkpoint writes the existing kind 4 `rebuild-required` entry; checkpoint-then-reopen test (exit 4, item 5) |
+| spec | agent review round 1 (M5, medium) | `lower` and `pruned_at` per position or per index was unstated | Both index-wide, with the soundness argument (Prune); loom extended with a reader between the old and new `lower` reading another position (exit 7, item 4c) |
+| spec | agent review round 1 (M6, medium) | Decimal bounds could have the wrong scale; bad logged definitions were unhandled | `Bands::new` requires `ty.admits(bound)`; wrong-scale and out-of-precision tests; catalog replay of a bad logged `CreateIndex` is a corruption error; e-shop bounds are `Decimal(14, 2)` (exit 5, Types, Data formats) |
+| spec | agent review round 1 (M7, medium) | Post `facet-sel` with `--multi` only could not separate the refactor's cost from the positions' | Each post run also runs `facet-sel` without `--multi`, gated at 1.15 × pre; post run time 22–25 min, total ≈ $3.5, budget $4.0 (exit 6, Measurement) |
+| spec | agent review round 1 (M8, medium) | Item 4a and the last review round were too large | 4a split into 4a (root and positions) and 4b (writer apply and build), with the prune now 4c; rounds after 7–8 and 9–10 (Work items) |
+| spec | agent review round 1 (M9, medium) | The M5 site list was incomplete | Site table in exit 1, with `apply_mutation`, `unchanged`, `from_loaded`, the `facet_plan` validation, the `evaluate`/`meets` rechecks and `nexdb-query`'s `Counter::fold` added, a test each |
+| spec | agent review round 1 (L1, low) | Newer-format refusals and the old-format list | Newer-format refusal tests; `FORMAT_5` in the old-format list; D2 means no downgrade (exit 4) |
+| spec | agent review round 1 (L2, low) | After a cut, the multi-column test entry could leave CI | The test-only entry and items 4a–4c's tests stay in CI (Test plan, decision 10) |
+| spec | agent review round 1 (L3, low) | Post's crossings should be reported next to pre's | Reported per operation against `f_price_band` and `f_stock_band` (exit 5) |
+| spec | agent review round 1 (L4, low) | No banded `Timestamp` in the model (`at` is nullable) | `lines.placed` NOT NULL `Timestamp`, banded in the model's facet index (exit 7, item 9) |
+| spec | agent review round 1 (L5, low) | Band counts did not carry their bounds; `explain` only for the first position | `FacetCounts::bands`; `explain_facets` golden for a non-first position (exit 3) |
+| spec | agent review round 1 (L6, low) | ADR 0033 did not say what it amends; no schema-evolution note | ADR 0033 lists its amendments of ADRs 0031 and 0032 and a schema-evolution section |
+| spec | agent review round 1 (L7, low) | Plan update, decision-log row, column-id shift | `docs/p2-plan.md` 24b row and section updated; the decision-log row drafted as decision 15 (added on approval); the post column-id shift stated (exit 5) |
+| spec | agent review round 2 (H1, high) | Decision 10's baseline miscounted items 1–4c (1 700 non-mechanical + 300 mechanical, not 1 400) | Baseline ≈ 5 230; projection `A ÷ 5 230 × 12 100`, fires above ≈ 14 500, at `A` ≈ 6 270; expected `A` 4 700–5 600 and projection 10 900–13 000, so the rule does not fire (decision 10) |
+| spec | agent review round 2 (M1, medium) | A newer WAL segment refusal could swallow torn or junk headers | Unsupported only with a valid 28-byte header CRC under the format-6 layout and a format byte above 6; otherwise the torn/junk handling; torn-header test with a high format byte (exit 4, item 2) |
+| spec | agent review round 2 (M2, medium) | Nothing stopped a checkpoint (help or regular) from persisting an unpersistable index | `Inputs::persistable`; `decide_capture` returns `RebuildRequired` while it is false; item 5's test runs a regular and a help checkpoint (exit 4, item 5) |
+| spec | agent review round 2 (L1, low) | The loom reader between lowers had one stated outcome | Both stated: exact from the old root, `NotCovered` from the new (exit 7, Concurrency) |
+| spec | agent review round 2 (L2, low) | Index-wide `lower` narrowing coverage was not a limit; fallbacks unreported | Known limit added; e-shop reports facet `NotCovered` fallbacks (exit 5) |
+| spec | agent review round 2 (L3, low) | Item 6 lifted only the multi-column half of the unpersisted rule | Item 6 lifts both: several positions and banded one-position indexes (exit 4, item 6) |
+| spec | agent review round 2 (L4, low) | (no change requested) | No change |
+| spec | agent review round 2 (ADR) | ADR 0033 decision 2 said only "own cursor and keep-sets" | Decision 2 now reads: each position has its own cursor and keep-sets; `lower` and the prune point are index-wide |
+
+## Retro
+
+Filled in at phase close.

@@ -67,7 +67,7 @@ criterion 2 ≥ 4× on NVMe and pd, no `commit()` > 100 ms; criterion 3 filtered
 | 22 | Keys and types | L | 21 | P7 |
 | 23 | Ordered secondary indexes | L | 22 | P6 (unique, range) |
 | 24 | Facets v2: dirty on change, filtered counts, bitmap selection | L | 20, 22 | P6 |
-| 24b | Facet indexes over several columns, numeric bands | M | 24 | P6 |
+| 24b | Facet indexes over several columns, numeric bands | above L (not split) | 24 | P6 |
 | 25 | Column format v2 and vectorized scan; projections retired | L | 21 | P4, P5 |
 | 26 | Operations base | M | 20 | P9, P11 |
 | 27 | P2 measurements and review | M | all | — |
@@ -186,6 +186,11 @@ other, and 24b follows 24. The order in the table is the default.
   generation).
 - Scope and carried rules are listed in the Phase 24 spec's "Deferred to Phase 24b"; 24b gets
   its own spec, ADR and measurement after Phase 24 closes.
+- **Size (2026-11-18, spec draft):** above L, about 10 200–12 100 inserted lines estimated; not
+  split, so one pre/post measurement is kept (a second pair would cost about $3). A
+  projected-total cut rule after the prune item may move multi-column support to a later phase,
+  with bands shipping on single-column indexes. Scope unchanged.
+  [Spec](specs/phase-24b-multi-column-facets-and-bands.md), ADR 0033 (Accepted); decision log row 24.
 
 ### Phase 25 — column format v2, vectorized scan, projections retired
 
