@@ -951,6 +951,10 @@ pub struct LsmStatus {
     pub corrupt_index_trees: usize,
     /// Of `run_bytes`, the row tree's (Phase 15: column against row format on disk).
     pub row_run_bytes: u64,
+    /// Phase 24 (measurement): data blocks of the row tree's runs, entries or column blocks
+    /// (the block cache's unit; `row_run_bytes / row_blocks` is the average block's file
+    /// bytes, metadata included).
+    pub row_blocks: usize,
 }
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
@@ -1691,6 +1695,12 @@ impl LsmAuthority {
                 .sum(),
             row_run_bytes: (0..LEVELS)
                 .map(|l| root.version.rows().level_bytes(l))
+                .sum(),
+            row_blocks: root
+                .version
+                .rows()
+                .runs()
+                .map(|(_, h)| h.block_count())
                 .sum(),
             index_trees: index_levels.len(),
             index_runs: index_levels.iter().map(Levels::run_count).sum(),
