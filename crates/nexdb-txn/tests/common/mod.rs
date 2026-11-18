@@ -7,7 +7,9 @@ use nexdb_core::{
     ColumnId, Error, IndexId, KeyRange, ProjectionId, Row, RowId, Snapshot, TableDefInput, TableId,
     Timestamp, Value, ValueRange,
 };
-use nexdb_model::history::{HistoryTarget, IndexBounds, OpResult};
+use nexdb_model::history::{
+    FacetAnswer, FacetCond, FacetTable, HistoryTarget, IndexBounds, OpResult,
+};
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Durability, Engine, Txn};
 
@@ -44,6 +46,13 @@ pub struct EngineTarget<'e> {
     pub ordered_slots: std::collections::BTreeMap<u8, (IndexId, TableId)>,
     /// Acknowledged `Async` commits.
     pub async_commits: usize,
+    /// Phase 24: the bitmap indexes on `lines(sku)` and `lines(day)`, once created.
+    pub lines_indexes: Option<[IndexId; 2]>,
+    /// Phase 24: facet ops answered by the engine's filtered counts or bitmap scan.
+    pub facet_reads: usize,
+    /// Phase 24: facet ops whose snapshot an involved index did not cover (answered from the
+    /// scan, as `facets_by_scan` does for `Facets`).
+    pub facet_fallbacks: usize,
 }
 
 /// A uniform draw in [0, 1) from a splitmix64 counter.
@@ -90,6 +99,36 @@ impl<'e> EngineTarget<'e> {
             sync_acked: None,
             async_commits: 0,
             ordered_slots: std::collections::BTreeMap::new(),
+            lines_indexes: None,
+            facet_reads: 0,
+            facet_fallbacks: 0,
+        }
+    }
+
+    /// Phase 24: the bitmap indexes of `facet`'s positions.
+    fn facet_indexes(&self, facet: FacetTable) -> Vec<IndexId> {
+        match facet {
+            FacetTable::Items => vec![ITEMS_INDEX],
+            FacetTable::Lines => self.lines_indexes.expect("the lines indexes").to_vec(),
+        }
+    }
+
+    /// Phase 24: whether every index of `positions` covers `ts` (waiting for maintenance).
+    fn facet_covers(&self, facet: FacetTable, positions: &[u8], ts: Timestamp) -> bool {
+        let indexes = self.facet_indexes(facet);
+        positions.iter().all(|p| {
+            self.engine.wait_for_index(
+                indexes[usize::from(*p)],
+                ts,
+                std::time::Duration::from_secs(5),
+            )
+        })
+    }
+
+    fn facet_select(&self, facet: FacetTable, (p, values): &FacetCond) -> nexdb_txn::FacetSelect {
+        nexdb_txn::FacetSelect {
+            index: self.facet_indexes(facet)[usize::from(*p)],
+            values: values.clone(),
         }
     }
 
@@ -416,6 +455,95 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
     fn rebuild_index(&mut self) {
         self.engine.rebuild_index(ITEMS_INDEX);
+    }
+    fn create_lines_indexes(&mut self, lines: TableId) {
+        let sku = self
+            .engine
+            .create_index("lines_sku", lines, ColumnId::new(2));
+        let day = self
+            .engine
+            .create_index("lines_day", lines, ColumnId::new(5));
+        self.lines_indexes = Some([sku.unwrap().0, day.unwrap().0]);
+    }
+    fn facet_counts_filtered(
+        &mut self,
+        txn: &Txn<'e>,
+        table: TableId,
+        facet: FacetTable,
+        filters: &[FacetCond],
+        selections: &[FacetCond],
+        counts: &[u8],
+    ) -> Result<FacetAnswer, Error> {
+        let positions: Vec<u8> = filters
+            .iter()
+            .chain(selections)
+            .map(|(p, _)| *p)
+            .chain(counts.iter().copied())
+            .collect();
+        if !self.facet_covers(facet, &positions, txn.snapshot().read_ts) {
+            self.facet_fallbacks += 1;
+            let rows = txn.scan(table)?;
+            return Ok(nexdb_model::history::facet_counts_of(
+                &rows, facet, filters, selections, counts,
+            ));
+        }
+        self.facet_reads += 1;
+        let indexes = self.facet_indexes(facet);
+        let request = nexdb_txn::FacetRequest {
+            table,
+            filters: filters
+                .iter()
+                .map(|c| self.facet_select(facet, c))
+                .collect(),
+            selections: selections
+                .iter()
+                .map(|c| self.facet_select(facet, c))
+                .collect(),
+            counts: counts.iter().map(|p| indexes[usize::from(*p)]).collect(),
+        };
+        let got = txn.facet_counts_filtered(&request)?;
+        Ok((got.matched, got.columns))
+    }
+    fn bitmap_query(
+        &mut self,
+        txn: &Txn<'e>,
+        table: TableId,
+        facet: FacetTable,
+        conds: &[FacetCond],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let positions: Vec<u8> = conds.iter().map(|(p, _)| *p).collect();
+        let slot = |p: u8| facet.columns()[usize::from(p)];
+        if !self.facet_covers(facet, &positions, txn.snapshot().read_ts) {
+            self.facet_fallbacks += 1;
+            return Ok(txn
+                .scan(table)?
+                .into_iter()
+                .filter(|(_, row)| {
+                    conds
+                        .iter()
+                        .all(|(p, vs)| vs.contains(&row.values()[slot(*p)]))
+                })
+                .collect());
+        }
+        self.facet_reads += 1;
+        let scan = nexdb_txn::BitmapScan {
+            table,
+            conds: conds.iter().map(|c| self.facet_select(facet, c)).collect(),
+        };
+        // Every slot of the snapshot's definition, as the index lookup's batch form reads.
+        let slots = txn.table_def(table)?.columns.len();
+        let all: Vec<ColumnId> = (0..slots)
+            .map(|c| ColumnId::new(u16::try_from(c).unwrap()))
+            .collect();
+        let batch = txn.bitmap_scan(&scan, &all)?;
+        Ok((0..batch.row_ids.len())
+            .map(|j| {
+                (
+                    batch.row_ids[j],
+                    Row::new(batch.columns.iter().map(|c| c.get(j)).collect()),
+                )
+            })
+            .collect())
     }
 }
 

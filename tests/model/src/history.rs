@@ -73,6 +73,11 @@ pub struct HistoryConfig {
     /// projections). It also narrows most `items.value`s to `-8..8`. With 0 no extra random
     /// number is drawn.
     pub ordered_ratio: f64,
+    /// Phase 24 (item 7): probability that a generated `Scan` becomes a filtered facet count
+    /// ([`Op::FacetCounts`]) or a bitmap scan ([`Op::BitmapQuery`]) over the history's bitmap
+    /// indexes: `items(category)`, and with `lines_ratio` also `lines(sku)` and `lines(day)`.
+    /// With 0 no extra random number is drawn.
+    pub facet_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -94,6 +99,7 @@ impl Default for HistoryConfig {
             get_many_ratio: 0.0,
             lines_ratio: 0.0,
             ordered_ratio: 0.0,
+            facet_ratio: 0.0,
         }
     }
 }
@@ -260,6 +266,72 @@ pub enum PatchTarget {
     Codes { code: u8, day: u8 },
 }
 
+/// Phase 24 (item 7): the table of a facet op and its bitmap-indexed columns: `items`
+/// (`category`) or `lines` (`sku`, `day`; both NOT NULL, so `lines` requests span two
+/// indexes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacetTable {
+    /// `items`, index on `category`.
+    Items,
+    /// `lines`, indexes on `sku` and `day`.
+    Lines,
+}
+
+impl FacetTable {
+    /// The indexed column slots, by position (a [`FacetCond`] names a position).
+    pub fn columns(self) -> &'static [usize] {
+        match self {
+            FacetTable::Items => &[1],
+            FacetTable::Lines => &[2, 5],
+        }
+    }
+}
+
+/// Phase 24: one condition of a facet op: a position in [`FacetTable::columns`] and the values
+/// (OR).
+pub type FacetCond = (u8, Vec<Value>);
+
+/// Phase 24: a facet op's answer: `matched`, and per counted position its `(value, rows)` in
+/// value order, no zeros.
+pub type FacetAnswer = (usize, Vec<Vec<(Value, usize)>>);
+
+/// Phase 24 (item 7): the disjunctive facet counts of `rows` (a snapshot's visible rows, own
+/// writes included), computed from the rows alone: per counted position the rows under every
+/// filter and every selection on another position, and `matched` under all of them.
+pub fn facet_counts_of(
+    rows: &[(RowId, Row)],
+    table: FacetTable,
+    filters: &[FacetCond],
+    selections: &[FacetCond],
+    counts: &[u8],
+) -> FacetAnswer {
+    let slot = |p: u8| table.columns()[usize::from(p)];
+    let holds = |row: &Row, (p, vs): &FacetCond| vs.contains(&row.values()[slot(*p)]);
+    let filtered = |row: &Row| filters.iter().all(|f| holds(row, f));
+    let matched = rows
+        .iter()
+        .filter(|(_, row)| filtered(row) && selections.iter().all(|s| holds(row, s)))
+        .count();
+    let columns = counts
+        .iter()
+        .map(|&c| {
+            let mut out: std::collections::BTreeMap<Value, usize> = Default::default();
+            for (_, row) in rows {
+                if filtered(row)
+                    && selections
+                        .iter()
+                        .filter(|s| s.0 != c)
+                        .all(|s| holds(row, s))
+                {
+                    *out.entry(row.values()[slot(c)].clone()).or_default() += 1;
+                }
+            }
+            out.into_iter().collect()
+        })
+        .collect();
+    (matched, columns)
+}
+
 /// One step of a history. `txn` numbers transactions in begin order; `key` is the `id`
 /// primary key.
 #[allow(missing_docs)]
@@ -391,6 +463,23 @@ pub enum Op {
         txn: u32,
         slot: u8,
         tuple: Vec<Value>,
+    },
+    /// Phase 24 (item 7): filtered, disjunctive facet counts over `table`'s bitmap indexes
+    /// (`Txn::facet_counts_filtered`): filters applied to every count, selections excluded
+    /// from their own position's counts, `matched` under all.
+    FacetCounts {
+        txn: u32,
+        table: FacetTable,
+        filters: Vec<FacetCond>,
+        selections: Vec<FacetCond>,
+        counts: Vec<u8>,
+    },
+    /// Phase 24 (item 7): the rows meeting every condition (`Txn::bitmap_scan`), in `RowId`
+    /// order.
+    BitmapQuery {
+        txn: u32,
+        table: FacetTable,
+        conds: Vec<FacetCond>,
     },
 }
 
@@ -525,6 +614,8 @@ impl Op {
             | Op::CodeScanRange { txn, .. }
             | Op::IndexRead { txn, .. }
             | Op::GetByUnique { txn, .. }
+            | Op::FacetCounts { txn, .. }
+            | Op::BitmapQuery { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc
@@ -575,6 +666,11 @@ pub enum OpResult {
     Facets(Vec<(Value, usize)>),
     /// Phase 23: `IndexRead` entries: the tuple and the `RowId`, in index order.
     Entries(Vec<(Vec<Value>, RowId)>),
+    /// Phase 24: `FacetCounts` result: `matched` and the counts per counted position.
+    FacetCounts {
+        matched: usize,
+        columns: Vec<Vec<(Value, usize)>>,
+    },
     /// `Query` result of an engine.
     Query(Result<ResultSet, Error>),
     /// `Query` result of the reference evaluator, with tolerances.
@@ -1075,7 +1171,74 @@ fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8)
     }
 }
 
+/// Phase 24 (item 7): a facet op on `items` or (with `lines_ratio`) `lines`: values from the
+/// generated domains plus one no row holds; 0–2 filters, selections on distinct positions,
+/// some counted positions, at least one index involved.
+fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    let table = if cfg.lines_ratio > 0.0 && rng.random_bool(0.6) {
+        FacetTable::Lines
+    } else {
+        FacetTable::Items
+    };
+    let positions = u8::try_from(table.columns().len()).expect("few");
+    let value = |rng: &mut ChaCha8Rng, p: u8| match (table, p) {
+        (FacetTable::Items, _) => match rng.random_range(0..=CATEGORIES.len()) {
+            i if i < CATEGORIES.len() => Value::text(CATEGORIES[i]),
+            _ => Value::text("none"),
+        },
+        (FacetTable::Lines, 0) => match rng.random_range(0..=SKUS.len()) {
+            i if i < SKUS.len() => Value::text(SKUS[i]),
+            _ => Value::text("none"),
+        },
+        _ => Value::date_days(rng.random_range(-4..13)).expect("a date"),
+    };
+    let cond = |rng: &mut ChaCha8Rng, p: u8| -> FacetCond {
+        (
+            p,
+            (0..rng.random_range(1..=3))
+                .map(|_| value(rng, p))
+                .collect(),
+        )
+    };
+    let mut conds = Vec::new();
+    for _ in 0..rng.random_range(0..=2) {
+        let p = rng.random_range(0..positions);
+        conds.push(cond(rng, p));
+    }
+    if rng.random_bool(0.3) {
+        return Op::BitmapQuery {
+            txn,
+            table,
+            conds: if conds.is_empty() {
+                vec![cond(rng, 0)]
+            } else {
+                conds
+            },
+        };
+    }
+    let mut selections = Vec::new();
+    for p in 0..positions {
+        if rng.random_bool(0.5) {
+            selections.push(cond(rng, p));
+        }
+    }
+    let mut counts: Vec<u8> = (0..positions).filter(|_| rng.random_bool(0.6)).collect();
+    if conds.is_empty() && selections.is_empty() && counts.is_empty() {
+        counts.push(rng.random_range(0..positions));
+    }
+    Op::FacetCounts {
+        txn,
+        table,
+        filters: conds,
+        selections,
+        counts,
+    }
+}
+
 fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if cfg.facet_ratio > 0.0 && rng.random_bool(cfg.facet_ratio) {
+        return gen_facet_op(rng, cfg, txn);
+    }
     if cfg.get_many_ratio > 0.0 && rng.random_bool(cfg.get_many_ratio) {
         return Op::GetMany {
             txn,
@@ -1752,6 +1915,46 @@ pub trait HistoryTarget {
     fn drop_items_projection(&mut self) -> Result<(), Error> {
         panic!("this history target has no drops")
     }
+    /// Phase 24: creates the bitmap indexes on `lines(sku)` and `lines(day)` (DDL, in this
+    /// order). Default: panics (histories without `facet_ratio`).
+    fn create_lines_indexes(&mut self, lines: TableId) {
+        let _ = lines;
+        panic!("this history target has no lines indexes")
+    }
+    /// Phase 24: the filtered facet counts of [`Op::FacetCounts`] on `table` (`facet`'s
+    /// table). Default: panics.
+    ///
+    /// # Errors
+    ///
+    /// The target's read errors.
+    fn facet_counts_filtered(
+        &mut self,
+        txn: &Self::Txn,
+        table: TableId,
+        facet: FacetTable,
+        filters: &[FacetCond],
+        selections: &[FacetCond],
+        counts: &[u8],
+    ) -> Result<FacetAnswer, Error> {
+        let _ = (txn, table, facet, filters, selections, counts);
+        panic!("this history target has no facet counts")
+    }
+    /// Phase 24: the rows of [`Op::BitmapQuery`] on `table`, in `RowId` order. Default:
+    /// panics.
+    ///
+    /// # Errors
+    ///
+    /// The target's read errors.
+    fn bitmap_query(
+        &mut self,
+        txn: &Self::Txn,
+        table: TableId,
+        facet: FacetTable,
+        conds: &[FacetCond],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let _ = (txn, table, facet, conds);
+        panic!("this history target has no bitmap scans")
+    }
     /// Phase 23: the rows of `slot`'s index within `bounds`, in index order, at most `limit`.
     fn index_range(
         &self,
@@ -1899,6 +2102,42 @@ impl HistoryTarget for Model {
     fn create_items_index(&mut self) {
         self.record_other_ddl();
         self.note_bitmap_index();
+    }
+    fn create_lines_indexes(&mut self, _lines: TableId) {
+        for _ in 0..2 {
+            self.record_other_ddl();
+            self.note_bitmap_index();
+        }
+    }
+    fn facet_counts_filtered(
+        &mut self,
+        txn: &ModelTxn,
+        table: TableId,
+        facet: FacetTable,
+        filters: &[FacetCond],
+        selections: &[FacetCond],
+        counts: &[u8],
+    ) -> Result<FacetAnswer, Error> {
+        let rows = txn.scan(self, table)?;
+        Ok(facet_counts_of(&rows, facet, filters, selections, counts))
+    }
+    fn bitmap_query(
+        &mut self,
+        txn: &ModelTxn,
+        table: TableId,
+        facet: FacetTable,
+        conds: &[FacetCond],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let slot = |p: u8| facet.columns()[usize::from(p)];
+        Ok(txn
+            .scan(self, table)?
+            .into_iter()
+            .filter(|(_, row)| {
+                conds
+                    .iter()
+                    .all(|(p, vs)| vs.contains(&row.values()[slot(*p)]))
+            })
+            .collect())
     }
     fn create_ordered(
         &mut self,
@@ -2135,6 +2374,9 @@ pub fn execute_steps<T: HistoryTarget>(
             Op::UpdateColumns { target, .. } => matches!(target, PatchTarget::Lines { .. }),
             Op::Query { query, .. } => query.table == LINES,
             Op::CreateOrdered { slot } => ordered_slot(*slot).0 == LINES,
+            Op::FacetCounts { table, .. } | Op::BitmapQuery { table, .. } => {
+                *table == FacetTable::Lines
+            }
             _ => false,
         })
         .then(|| target.create_table(lines_table()).unwrap().0);
@@ -2159,7 +2401,17 @@ pub fn execute_steps<T: HistoryTarget>(
         || ops.iter().any(|op| {
             matches!(
                 op,
-                Op::IndexLookup { .. } | Op::Facets { .. } | Op::RebuildIndex
+                Op::IndexLookup { .. }
+                    | Op::Facets { .. }
+                    | Op::RebuildIndex
+                    | Op::FacetCounts {
+                        table: FacetTable::Items,
+                        ..
+                    }
+                    | Op::BitmapQuery {
+                        table: FacetTable::Items,
+                        ..
+                    }
             )
         });
     if ops.iter().any(|op| match op {
@@ -2171,6 +2423,23 @@ pub fn execute_steps<T: HistoryTarget>(
     }
     if uses_index {
         target.create_items_index();
+    }
+    // Phase 24: the `lines` bitmap indexes, after the `items` one.
+    if let Some(lines) = lines.filter(|_| {
+        ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::FacetCounts {
+                    table: FacetTable::Lines,
+                    ..
+                } | Op::BitmapQuery {
+                    table: FacetTable::Lines,
+                    ..
+                }
+            )
+        })
+    }) {
+        target.create_lines_indexes(lines);
     }
     // Transactions that write; the others begin read-only.
     let writers: HashSet<u32> = ops
@@ -2298,6 +2567,36 @@ pub fn execute_steps<T: HistoryTarget>(
             Op::Facets { .. } => target
                 .facet_counts(&open[&id])
                 .map_or_else(OpResult::Failed, OpResult::Facets),
+            Op::FacetCounts {
+                table: facet,
+                filters,
+                selections,
+                counts,
+                ..
+            } => {
+                let t = match facet {
+                    FacetTable::Items => table,
+                    FacetTable::Lines => lines.expect("lines"),
+                };
+                target
+                    .facet_counts_filtered(&open[&id], t, *facet, filters, selections, counts)
+                    .map_or_else(OpResult::Failed, |(matched, columns)| {
+                        OpResult::FacetCounts { matched, columns }
+                    })
+            }
+            Op::BitmapQuery {
+                table: facet,
+                conds,
+                ..
+            } => {
+                let t = match facet {
+                    FacetTable::Items => table,
+                    FacetTable::Lines => lines.expect("lines"),
+                };
+                target
+                    .bitmap_query(&open[&id], t, *facet, conds)
+                    .map_or_else(OpResult::Failed, OpResult::Rows)
+            }
             Op::Query { query, .. } => target.query(&open[&id], query),
             Op::ScanRange { lower, upper, .. } => target
                 .scan_range(&open[&id], table, &key_range(*lower, *upper))
@@ -2771,6 +3070,8 @@ mod tests {
                     | Op::ScanProjection { .. }
                     | Op::IndexLookup { .. }
                     | Op::Facets { .. }
+                    | Op::FacetCounts { .. }
+                    | Op::BitmapQuery { .. }
                     | Op::Query { .. }
                     | Op::RebuildIndex
                     | Op::Pump { .. }

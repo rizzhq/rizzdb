@@ -284,6 +284,65 @@ fn check_representations(engine: &Engine, expected: &Contents) {
             .collect();
         assert_eq!(&found, keys, "index lookup of {cat} after recovery");
     }
+    // Phase 24 item 7 (exit 6): filtered counts over the category index.
+    let mut values: Vec<Value> = per_category
+        .keys()
+        .map(|c| Value::Text(c.clone()))
+        .collect();
+    values.push(Value::text("absent"));
+    check_filtered_counts(&tx, ITEMS, INDEX, 1, &values, ts.get());
+}
+
+/// Phase 24 item 7 (exit 6): after a recovery, `facet_counts_filtered` over `index` (on slot
+/// `column` of `table`) with a random filter and a random selection on that index, each of
+/// 1–3 of `values` (seeded by `seed`), equals counting the row store's rows at the same
+/// snapshot: `matched` under both, and the index's counts under the filter alone (its own
+/// selection is excluded).
+fn check_filtered_counts(
+    tx: &nexdb_txn::Txn<'_>,
+    table: nexdb_core::TableId,
+    index: nexdb_core::IndexId,
+    column: usize,
+    values: &[Value],
+    seed: u64,
+) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let pick = |rng: &mut ChaCha8Rng| -> Vec<Value> {
+        (0..rng.random_range(1..=3))
+            .map(|_| values[rng.random_range(0..values.len())].clone())
+            .collect()
+    };
+    let filter = pick(&mut rng);
+    let selection = pick(&mut rng);
+    let got = tx
+        .facet_counts_filtered(&nexdb_txn::FacetRequest {
+            table,
+            filters: vec![nexdb_txn::FacetSelect {
+                index,
+                values: filter.clone(),
+            }],
+            selections: vec![nexdb_txn::FacetSelect {
+                index,
+                values: selection.clone(),
+            }],
+            counts: vec![index],
+        })
+        .expect("filtered counts after recovery");
+    let rows = tx.scan(table).expect("scan");
+    let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
+    let mut matched = 0;
+    for (_, row) in &rows {
+        let v = &row.values()[column];
+        if filter.contains(v) {
+            *counts.entry(v.clone()).or_default() += 1;
+            matched += usize::from(selection.contains(v));
+        }
+    }
+    assert_eq!(
+        (got.matched, got.columns),
+        (matched, vec![counts.into_iter().collect::<Vec<_>>()]),
+        "filtered counts of index {index:?} after recovery: filter {filter:?}, selection {selection:?}"
+    );
 }
 
 /// The crash loop's engine: small WAL segments, so rollovers (and segment deletions by
@@ -409,6 +468,9 @@ fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) 
             .collect();
         assert_eq!(found, want, "side index lookup of {v} at {ts}");
     }
+    // Phase 24 item 7 (exit 6): filtered counts over `side_v` (one value no row holds).
+    let values: Vec<Value> = (0..=SIDE_VALUES).map(Value::Int64).collect();
+    check_filtered_counts(&tx, t.side, t.side_index, 1, &values, ts.get() ^ 0x5eed);
     let rows: Vec<nexdb_core::Row> = tx
         .scan(t.cold)
         .expect("cold scan")
