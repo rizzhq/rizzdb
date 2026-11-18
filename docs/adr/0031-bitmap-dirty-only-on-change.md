@@ -1,6 +1,6 @@
 # 0031. Bitmap indexes: a row becomes dirty only when its indexed value changes
 
-- **Status:** Proposed
+- **Status:** Accepted (Phase 24, 2026-11-18, after two review rounds of the spec)
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24-facets-v2
 - **Related:** ADR 0008 (bitmap index as candidate superset with recheck), ADR 0016

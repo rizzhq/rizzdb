@@ -66,13 +66,14 @@ criterion 2 ≥ 4× on NVMe and pd, no `commit()` > 100 ms; criterion 3 filtered
 | 21 | Narrow `Authority`; streaming and batched reads | L | 19 | P3, P10 |
 | 22 | Keys and types | L | 21 | P7 |
 | 23 | Ordered secondary indexes | L | 22 | P6 (unique, range) |
-| 24 | Facets v2 | L | 20, 22 | P6 |
+| 24 | Facets v2: dirty on change, filtered counts, bitmap selection | L | 20, 22 | P6 |
+| 24b | Facet indexes over several columns, numeric bands | M | 24 | P6 |
 | 25 | Column format v2 and vectorized scan; projections retired | L | 21 | P4, P5 |
 | 26 | Operations base | M | 20 | P9, P11 |
 | 27 | P2 measurements and review | M | all | — |
 
 20 and 21 can run in either order once 19 is done; 23, 24 and 25 are independent of each
-other. The order in the table is the default.
+other, and 24b follows 24. The order in the table is the default.
 
 ### Phase 18 — real-disk baseline and e-shop benchmark
 
@@ -165,14 +166,26 @@ other. The order in the table is the default.
   Phase 22 already skips an index for a partial-column update (patch) that does not name its
   column; this phase's value comparison subsumes that rule (it covers patches and full-row
   updates alike), so the patch-only skip can be folded into it.
-- **Multi-column definitions:** a facet index over several columns, plus numeric bands (price
-  range buckets).
 - **Filtered counts:** facet counts under a filter expression, using bitmap AND/OR across
   indexes, with the selected facet's own filter excluded (the standard "disjunctive facet"
   semantics).
 - **Planner:** intersects indexes and chooses between index and column scan by estimated
   selectivity (this answers V3).
-- **Representations:** off the commit section's path copy where measurement shows it matters.
+- **Representations:** off the commit section's path copy where measurement shows it matters
+  (the spec measures the section's index work per commit and moves nothing).
+- **Split (2026-11-18):** multi-column definitions and numeric bands moved to Phase 24b, so
+  Phase 24 stays within L ([spec](specs/phase-24-facets-v2.md#deferred-to-phase-24b)).
+
+### Phase 24b — facet indexes over several columns, numeric bands
+
+- **Multi-column definitions:** a facet index over several columns, one root and one writer,
+  one dirty set per column.
+- **Numeric bands:** price range buckets and "in stock" as bands of a stored column, compared
+  by band under Phase 24's dirty-on-change rule; the e-shop's in-stock selection.
+- **Format:** the catalog record and the index file carry the columns and bands (a new format
+  generation).
+- Scope and carried rules are listed in the Phase 24 spec's "Deferred to Phase 24b"; 24b gets
+  its own spec, ADR and measurement after Phase 24 closes.
 
 ### Phase 25 — column format v2, vectorized scan, projections retired
 

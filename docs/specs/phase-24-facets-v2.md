@@ -1,14 +1,15 @@
 # Phase 24 — Facets v2: dirty on change, filtered counts, bitmap selection
 
-- **Status:** Draft, revised after agent review round 1 (on `1067300`: 1 high, 5 medium, 8 low;
-  all in the Review log). The draft's four open questions were decided by the coordinator on
-  2026-11-18 (decisions 13–16). Review round 1's M4 took decision 13's fallback: multi-column
-  indexes and bands move to Phase 24b ([below](#deferred-to-phase-24b)). A second review round
-  follows
+- **Status:** Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds):
+  round 1 on `1067300`, 14 findings (1 high, 5 medium, 8 low), with the draft's four open
+  questions decided by the coordinator (decisions 13–16) and round 1's M1 and M4 decided by the
+  coordinator (M4 took decision 13's fallback: multi-column indexes and bands move to Phase 24b,
+  [below](#deferred-to-phase-24b)); round 2 on `5652f90`, 15 findings (0 high, 4 medium, 11
+  low), local fixes, so no third round. All resolved in the Review log
 - **Plan section:** [`docs/p2-plan.md#phase-24--facets-v2`](../p2-plan.md)
-- **ADRs:** [0031](../adr/0031-bitmap-dirty-only-on-change.md) (new, Proposed: a row enters a
+- **ADRs:** [0031](../adr/0031-bitmap-dirty-only-on-change.md) (new, Accepted: a row enters a
   bitmap index's dirty set only when its indexed value changes),
-  [0032](../adr/0032-filtered-facet-counts-and-bitmap-selection.md) (new, Proposed: filtered
+  [0032](../adr/0032-filtered-facet-counts-and-bitmap-selection.md) (new, Accepted: filtered
   facet counts with disjunctive semantics as one engine call, exact through the dirty sets and
   the write set; bitmap intersection and the per-storage selectivity rule of the planner);
   relies on 0008 (bitmap index as candidate superset with recheck, unchanged in kind), 0016
@@ -19,7 +20,7 @@
   engine call; a price or stock change leaves unrelated facets clean); V3 (index against column
   scan by selectivity, open since P0, [p0-review.md](../p0-review.md))
 - **Depends on:** Phase 23 closed (2026-11-18, P2 decision log row 18); Phases 20 and 22 (plan)
-- **Size:** L (≈ 2 500 non-mechanical lines estimated, ≈ 7 500 inserted lines in `crates/`
+- **Size:** L (≈ 2 900 non-mechanical lines estimated, ≈ 8 500 inserted lines in `crates/`
   realistically; see [Work items](#work-items))
 
 ## Goal and exit criteria
@@ -72,21 +73,31 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
      the residual plan's (property test).
    - Automatic selection takes the bitmap scan only if the candidates' upper bound (the
      smallest condition's cardinality, from the captured roots) is at most the fraction of the
-     table's rows for the path it replaces: `BITMAP_MAX_FRACTION_ROW` (default 0.2) against the
-     row path, `BITMAP_MAX_FRACTION_COLUMN` (default 0.05) against a projection or
-     table-columns scan. Otherwise the plan is as today. The primary-key and ordered-index
-     rules keep their priority, and a query they answer captures no bitmap root (counter test).
+     table's rows for the path it replaces: `BITMAP_MAX_FRACTION_ROW` (default 0.3) against the
+     row path, `BITMAP_MAX_FRACTION_COLUMN` (default 0.1) against a projection or
+     table-columns scan (["Cost model of the crossover"](#cost-model-of-the-crossover)).
+     Otherwise the plan is as today. The primary-key and ordered-index
+     rules keep their priority, and a query they answer captures no bitmap root (counter test
+     on `IndexStats::estimate_captures`, a new counter).
    - `nexdb_query::facets(&reader, &FacetQuery)` plans a facet query: `FacetPath::Bitmap` when
      every filter conjunct and selection is bitmap-answerable, `FacetPath::Fetch` (bitmap
      candidates, then the residual on fetched columns) when the candidates are within the
-     fraction, else `FacetPath::Scan`. All three give equal counts (property test, filters on
-     counted columns included); `explain_facets` names the path.
-   - **Selectivity sweep (V3 re-run, `facet-sel`)**, on an LSM row table and on a
-     column-primary table, both gated: at selectivities 0.1, 1, 5, 10, 20 and 50 %, the
-     automatic choice's p50 is **≤ 1.25 ×** the faster of the two forced paths, for the lookup
-     and for the counts, in every post run. The forced figures and each storage's crossover are
-     reported against the expected ones (["Cost model of the
-     crossover"](#cost-model-of-the-crossover)).
+     fraction (`Txn::facet_candidates`), else `FacetPath::Scan`; a counted or selected column
+     without a bitmap index makes the automatic choice `Scan`. All three give equal counts
+     (property test, filters on counted columns included); `explain_facets` names the path.
+   - **Selectivity sweep (V3 re-run, `facet-sel`)**, on an LSM row table without a projection
+     (alternative: the row scan, `BITMAP_MAX_FRACTION_ROW`) and on a column-primary table
+     (alternative: the table-columns scan, `BITMAP_MAX_FRACTION_COLUMN`), both gated; a row
+     table with a covering projection is reported, not gated. Selectivities 0.1, 1, 3, 7, 15,
+     25 and 50 %, none on a fraction's boundary (review round 2, M2). Three sweeps per table:
+     the lookup (forced bitmap, forced scan, automatic); the counts without a residual (forced
+     `Bitmap`, forced `Scan`, automatic); the counts with a residual on an unindexed column
+     that keeps half the rows (forced `Fetch`, forced `Scan`, automatic; review round 2, M2).
+     In every post run the automatic choice's p50 is **≤ 1.25 ×** the fastest forced path at
+     every point. The forced figures and each storage's crossover are reported against the
+     expected ones (["Cost model of the crossover"](#cost-model-of-the-crossover)). The 50 %
+     point of the row table may miss (the cost model's crossover lies near it); a miss is
+     recorded, not moved.
 4. **E-shop facets** (gateway host, suite `facets`, post median of three against pre median
    of three; ["Measurement"](#measurement)):
    - The six bitmap indexes stay (`eshop.rs:550–562`). The facet operation (v2 shape, ["E-shop
@@ -128,11 +139,14 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
 6. **Correctness:**
    - the full definition of done, including loom and `NEXDB_LSM_TINY`;
    - the model differential with `FacetCounts` (filters, selections, several indexes, own
-     writes) and bitmap-scan queries, on all three storages;
+     writes) and bitmap-scan queries, on all three storages; the second and third bitmap
+     indexes are `lines(sku)` and `lines(day)` on the model's `lines` table
+     (`tests/model/src/history.rs:626`, NOT NULL `Text` and `Date`), so no schema change;
    - the crash loop, 200 seeds per storage, sync and 50 % async, in a `release-checked`
-     campaign: after every recovery, filtered counts over the side table's index `side_v`
-     (`crates/nexdb-bench/src/crash.rs:358`) and the main workload's `category` index equal
-     the row store's;
+     campaign: after every recovery, `facet_counts_filtered` over the side table's index
+     `side_v` (`crates/nexdb-bench/src/crash.rs:358`) and the main workload's `category` index,
+     each with a random filter and a random selection on its own index, equals the row
+     store's;
    - loom: the per-row prune model with a same-value commit (["Concurrency"](#concurrency)).
 7. **No regression** (same runs as exit 4):
    - `lsm-reads`: point by key cold and warm p50 ≤ 1.05 × pre; key range of 100 blocks per op
@@ -204,10 +218,10 @@ fails.
 | `apply_mutation` (`crates/nexdb-txn/src/index.rs:663`): every put or delete enters D, a patch only if it names the column (`affected_by`, `:927`) | an unchanged value is skipped; else as today | Exit 1. `replay_exact` (`:945`) is unchanged (["Apply"](#apply-with-dirty-on-change)) |
 | `IndexShared::dirty_inserts` | plus `unchanged_skips` (Relaxed counter); `Engine::index_unchanged_skips(i)` | Measurement |
 | `Txn::facet_counts` (`txn.rs:762`, body `index.rs:2183`): one index, no filter | plus `facet_counts_filtered(&FacetRequest) -> FacetCounts` | `facet_counts` stays |
-| `Txn::index_lookup`, `index_scan` (`index.rs:2078`, `:2109`), `committed_matches` (`:1972`), `dirty_matches` (`:2017`), `own_matches` (`:2058`) | plus `bitmap_scan(&BitmapScan, columns) -> Batch`, `try_bitmap_scan`, `bitmap_estimate(&BitmapScan) -> Option<u64>` | Candidate code shared with the facet call |
+| `Txn::index_lookup`, `index_scan` (`index.rs:2078`, `:2109`), `committed_matches` (`:1972`), `dirty_matches` (`:2017`), `own_matches` (`:2058`) | plus `bitmap_scan(&BitmapScan, columns) -> Batch`, `try_bitmap_scan`, `bitmap_estimate(&BitmapScan) -> Option<u64>`, `facet_candidates`, `facet_candidates_estimate`; `IndexStats::estimate_captures` | Candidate code shared with the facet call |
 | `PBitmap` (`crates/nexdb-txn/src/pbitmap.rs`): `and_len` (`:120`), `iter_and` (`:133`) | plus a transient `Candidates` (chunk → `RoaringBitmap`) with `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | No persistent result |
 | `plan.rs`: `Scan::Index { index, value }` (`:44`), `index_scan` (`:221`), `plan` (`:449`), `residual` (`:498`) | `Scan::Bitmap { conds, estimate }` replaces `Scan::Index`; the selectivity rule; `residual` drops exactly answered conjuncts | `explain`: `BitmapScan {index} in (…) ∧ … est=N` |
-| `Reader` (`crates/nexdb-query/src/reader.rs`): `index_scan`, `try_index_scan` | plus `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_counts_filtered` | Defaults `Unsupported` / `None` |
+| `Reader` (`crates/nexdb-query/src/reader.rs`): `index_scan`, `try_index_scan` | plus `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_counts_filtered`, `try_facet_counts_filtered`, `facet_candidates`, `facet_candidates_estimate` | Defaults `Unsupported` / `None` |
 | `eshop.rs`: `facet` (`:747`), `facet_global` (`:795`), `EMULATIONS` (`:25`) | item 0: facet v2 emulated; item 10: one call each | ["E-shop facet v2"](#e-shop-facet-v2) |
 
 ### Types and interfaces
@@ -249,6 +263,18 @@ pub struct BitmapScan { pub table: TableId, pub conds: Vec<FacetSelect> }
 
 impl Txn<'_> {
     pub fn facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts>;
+    /// The same without the re-attach wait: `NotCovered` at once (the automatic `Bitmap` path
+    /// of `nexdb_query::facets`, which then falls back to `Scan`).
+    pub fn try_facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts>;
+    /// Review round 2, M1: the visible rows of `⋃_c E_c ∪ E_all` (every row once, a superset of
+    /// the rows any count or `matched` can take), as a batch of `columns`, `RowId` order, with
+    /// the committed versions of `W` left out and `W`'s own images added; no recheck (the
+    /// caller evaluates every filter, selection and residual on the fetched columns). The
+    /// `Fetch` facet path.
+    pub fn facet_candidates(&self, r: &FacetRequest, columns: &[ColumnId]) -> Result<Batch>;
+    /// The bound of `facet_candidates`' rows: `min(rows, Σ over E_c and E_all of the smallest
+    /// condition's cardinality) + |W|`; `None` if an index does not cover the snapshot now.
+    pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<u64>;
     /// Rows whose values meet every condition, as a batch of `columns`, `RowId` order, own
     /// writes overlaid (each own image evaluated against the conditions).
     pub fn bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch>;
@@ -260,9 +286,10 @@ impl Txn<'_> {
 ```
 
 Errors: an index of another table, an ordered index, a value the column's type does not admit
-are `InvalidQuery`; two selections on one index are `InvalidQuery`; a dropped or uncovered
-index is `NotCovered` (the forced calls wait `reattach_wait`, as `facet_counts` does; the `try_`
-forms and `bitmap_estimate` do not).
+are `InvalidQuery`; two selections on one index, and two indexes on one column in one
+request, are `InvalidQuery` (review round 2, low 2: the disjunctive exclusion is then keyed by
+column and by index alike); a dropped or uncovered index is `NotCovered` (the forced calls wait
+`reattach_wait`, as `facet_counts` does; the `try_` forms and the estimates do not).
 
 #### Query layer (`crates/nexdb-query`)
 
@@ -284,8 +311,10 @@ pub fn explain_facets(reader: &impl Reader, q: &FacetQuery) -> Result<String>;
 ```
 
 Selections and counts name columns; the planner uses the lowest-id bitmap index on each. A
-selection or count on a column without a bitmap index is refused on `Bitmap` and `Fetch`; the
-`Scan` path accepts any column.
+selection or count on a column without a bitmap index is refused on a forced `Bitmap` or
+`Fetch`, and makes the automatic choice `Scan`, which accepts any column (review round 2, low
+4). On the automatic `Bitmap` path `facets` calls `try_facet_counts_filtered`; `NotCovered`
+falls back to `Scan`, and the returned path says so.
 
 ### Algorithms
 
@@ -324,27 +353,31 @@ as `index_capture` does) and the write set's rows of the table `W`:
    `Candidates`). `F = ⋂_{filters} S_f` (all rows when there is none).
 2. `X = W ∪ ⋃ D_i` over every involved index (filtered, selected and counted).
 3. Per counted index `c`: `E_c = F ∩ ⋂_{selections s not on c} S_s` (filters are never
-   excluded). Clean counts: `|bitmaps_c[v] ∧ (E_c − X)|` for every value `v` of `c`; with no
-   filter and no other selection, `bitmaps_c[v].len() − and_len(bitmaps_c[v], X)`, as
-   `facet_counts_unguarded` does. `matched` starts at `|F ∩ ⋂_s S_s − X|`.
-4. **Rechecks** (review round 1, H1): `R = ((X − W) ∩ ⋃_c E_c) ∪ W` (with no filter and no
+   excluded); `E_all = F ∩ ⋂_s S_s`. Clean counts: `|bitmaps_c[v] ∧ (E_c − X)|` for every value
+   `v` of `c`; with no filter and no other selection, `bitmaps_c[v].len() −
+   and_len(bitmaps_c[v], X)`. `matched` starts at `|E_all − X|`.
+4. **Rechecks** (review round 1, H1; round 2, low 1): `R = ((X − W) ∩ (⋃_c E_c ∪ E_all)) ∪ W`,
+   so `matched` is exact also for a request with no counted column (with no filter and no
    selection, `R = X`).
    - Rows of `R − W` are read with one projected `multi_get` of every involved column at
      `read_ts` (Phase 21), as `dirty_matches` does (`index.rs:2017`); a row not visible there is
      skipped.
    - Rows of `W` take their own image (none if deleted, so they count nowhere), as
-     `own_matches` (`index.rs:2058`) and the own-write pass of `facet_counts_unguarded`
-     (`:2183–2236`) do today. An own insert has no committed bit and an own update can move a
-     row into a selection (committed blue, own red, selection color = red); both are counted
-     only through this pass.
+     `own_matches` (`index.rs:2058`) does. An own insert has no committed bit and an own
+     update can move a row into a selection (committed blue, own red, selection color = red);
+     both are counted only through this pass. Today's `facet_counts_unguarded` reaches the
+     same result differently (review round 2, low 11): it counts `W`'s committed versions from
+     the bitmaps, then reads those versions with a `multi_get` and subtracts them
+     (`index.rs:2202–2224`) before adding the own images (`:2225`); here `W` is in `X`, so its
+     committed versions are never counted and never read.
    - Each row of `R` is evaluated exactly against every filter and selection: it adds to each
-     counted index `c` whose filters and other selections it meets, with its value of `c`, and
-     to `matched` if it meets all.
-   - `rows_fetched = |R − W|`.
+     counted index `c` whose filters and other selections (those not on `c`'s column) it meets,
+     with its value of `c`, and to `matched` if it meets all.
+   - `rows_fetched = |R − W| = |(X − W) ∩ (⋃_c E_c ∪ E_all)|`.
 5. Values with a zero count are dropped; values are in value order.
 
 Correctness rests on ADR 0008's superset rule per index: a committed row whose visible value
-meets a condition has the bit, so `(X − W) ∩ ⋃_c E_c` holds every committed row whose count
+meets a condition has the bit, so `(X − W) ∩ (⋃_c E_c ∪ E_all)` holds every committed row whose count
 could differ from the bitmaps', every row outside `X` is counted exactly by the bitmaps, and
 `W` is excluded from the bitmap counts and counted only from its images. Work: O(conditions ×
 counted indexes) container operations plus O(values of the counted indexes × containers)
@@ -374,8 +407,9 @@ In `plan` (`plan.rs:449`), automatic selection:
    choose without the bitmap index: a covering projection, the table-columns scan, the row
    path's range or the full row scan;
 3. the bitmap scan is chosen if `bitmap_estimate ≤ fraction(A) × rows`, with
-   `fraction(A) = BITMAP_MAX_FRACTION_COLUMN` (default 0.05) for a projection or table-columns
-   scan and `BITMAP_MAX_FRACTION_ROW` (default 0.2) for the row path; else `A`.
+   `fraction(A) = BITMAP_MAX_FRACTION_COLUMN` (default 0.1) for a projection or table-columns
+   scan and `BITMAP_MAX_FRACTION_ROW` (default 0.3) for the row path; else `A`. Each
+   `bitmap_estimate` that captures a root counts one `IndexStats::estimate_captures`.
 
 A forced `AccessPath::Index` takes the bitmap scan whatever the estimate. `NotCovered` falls
 back as today (`Trace::fallback`). Item 9 may set both fractions from the local sweep; the
@@ -386,9 +420,9 @@ values are recorded in an implementation note and committed before `p24-post-1` 
 `Value` equality is their SQL equality, ADR 0026).
 
 **Known limits** (review round 1, L4), recorded, not fixed here:
-- `bitmap_estimate` is `None` when an index does not cover the snapshot now: the condition is
-  dropped from the estimate, and with no covered condition the plan is `A` (no wait, as the
-  automatic path does today).
+- `bitmap_estimate` is `None` when an index does not cover the snapshot now: that condition is
+  dropped from the bitmap scan and its conjunct goes to the residual (review round 2, low 3);
+  with no covered condition the plan is `A` (no wait, as the automatic path does today).
 - A row table's primary-key range is retained as `A`: when the bitmap is rejected, the plan is
   the range, as today; when accepted, the range conjunct stays in the residual (today's
   behavior for the bitmap rule, `plan.rs:470–479`).
@@ -400,10 +434,10 @@ values are recorded in an implementation note and committed before `p24-post-1` 
 
 **Facet paths:** `Bitmap` when the filter has no residual conjunct and every selection and
 counted column has a bitmap index: `facet_counts_filtered`. `Fetch` when a residual exists and
-the estimate of the candidates (filter conditions, plus per counted column the other
-selections; the union's bound is the sum over counted columns) is within the fraction:
-candidates as in the bitmap scan, the needed columns fetched, the residual evaluated by the
-kernels (`kernels::select`), counts per column in the executor with the disjunctive rule. `Scan`
+`facet_candidates_estimate` is within the fraction of the path `Scan` would use:
+`facet_candidates` returns the rows of `⋃_c E_c ∪ E_all` once each with the needed columns
+(review round 2, M1), the residual and every filter and selection are evaluated by the kernels
+(`kernels::select`), and the counts per column follow the disjunctive rule in the executor. `Scan`
 otherwise: the table's stream (`Reader::rows` or `table_columns`) of the needed columns, every
 filter, selection and the residual evaluated per batch, counts per column.
 
@@ -450,9 +484,12 @@ M4).
   - the fixed-cost kinds of exit 5 in `lsm-reads` (after the Phase 23 index kinds, on the same
     reopened engine), with `plan` and `run` timed separately in the bench;
   - the experiment `facet-sel` (`nexdb-experiment facet-sel --rows 1000000`, `SimVfs`): an LSM
-    row table and a column-primary table, each with a bitmap index on a column whose values
-    select 0.1–50 %; forced bitmap and forced scan, lookups and counts; post adds the
-    automatic choice;
+    row table without a projection (gated; alternative the row scan), the same with a covering
+    projection (reported), and a column-primary table (gated; alternative the table-columns
+    scan), each with a bitmap index on a column whose values select 0.1, 1, 3, 7, 15, 25 and
+    50 %, and an unindexed column for the residual; the three sweeps of exit 3, every path
+    forced (pre: the forced paths the pre code has, the bitmap lookup and the scan; post adds
+    the facet paths and the automatic choice);
   - the section's index work per commit (`apply_nodes`, `apply_containers` per commit) and the
     unchanged-skip count (post) in the e-shop report;
   - the suite `facets` in `scripts/bench/gce-startup.sh`: `lsm-reads --rows 1000000 --ops
@@ -511,20 +548,36 @@ review round 1, L2).
 #### Cost model of the crossover
 
 Review round 1, M1: the fraction is per storage because the alternative's cost per row differs.
+Review round 2, M3: the bitmap path's cost per row falls with the candidates' density.
 
-- **Bitmap path:** a projected `multi_get` of scattered rows, ≈ 1.2–1.5 µs a row warm on the
-  gateway (`multi_get` of 100 `RowId`s: 130–153 µs, Phase 21 and 23 results), plus the bitmap
-  work (negligible against it above 0.1 %).
-- **Row path:** a full row scan streams every row at ≈ 0.33 µs a row warm (`RowId` range of
-  10 000: 3.27 ms, Phase 21 results). Crossover where `s · 1.3 ≈ 0.33`: **≈ 25 %**. Default
-  `BITMAP_MAX_FRACTION_ROW = 0.2`, below it because the estimate is an upper bound.
-- **Column path:** V3 after Phase 7c (`docs/p0-review.md:18`) measured the index lookup 8.2 ×
-  faster than the column path at 0.97 %, 12 × at 0.5 %, 55 × at 0.1 %. With the index's cost
-  proportional to `s` and the scan's constant, 8.2 × at ≈ 1 % puts the crossover at ≈ 8 %
-  (12 × at 0.5 % gives ≈ 6 %). Default `BITMAP_MAX_FRACTION_COLUMN = 0.05`.
-- Counts favor the bitmap more (V3 counts 51–214 ×): the facet call fetches no clean row, so
-  the `Fetch` and `Scan` facet paths are taken only with a residual, where the same fractions
-  apply.
+- **Bitmap path:** a projected `multi_get` of the candidates. Scattered ids cost ≈ 1.3 µs a row
+  warm on the gateway (`multi_get` of 100 random `RowId`s out of 1 M: 130 µs, Phase 21; 153 µs,
+  Phase 23), because each id touches its own block. Ids that share blocks cost ≈ 0.54 µs a row
+  (100 clustered ids in a 1 000-`RowId` window, 16 blocks: 54 µs warm, Phase 21 results). A
+  row block holds about 20–25 rows (a key range of 100 touches 4.3 blocks), so at a
+  selectivity `s` a block holds ≈ 20 s candidates: below ≈ 2 % nearly every candidate has its
+  own block (≈ 1.3 µs), above ≈ 10 % most share one (≈ 0.54 µs and falling toward the block's
+  decode cost per row). The bitmap work itself is negligible against the fetch above 0.1 %.
+- **Row path** (the row table's alternative, `BITMAP_MAX_FRACTION_ROW`): a full row scan streams
+  every row at ≈ 0.33 µs a row warm (`RowId` range of 10 000: 3.27 ms, Phase 21 results). With
+  the scattered cost the crossover would be `0.33 / 1.3 ≈ 25 %`; at that density the clustered
+  cost applies, so the crossover is `0.33 / 0.54 ≈ 60 %`, and with the block decode shared by
+  the candidates of one block it may lie higher. **Expected row crossover ≈ 40–60 %.** Default
+  `BITMAP_MAX_FRACTION_ROW = 0.3`, below it because the estimate is an upper bound. At the
+  sweep's 50 % point the automatic choice takes the scan; if the crossover is near 60 %, the
+  forced bitmap path is up to ≈ 1.2 × faster there, close to the 1.25 × gate, so that point may
+  miss; the gate stays, and a miss is recorded, not moved.
+- **Column path** (the column-primary table's alternative, `BITMAP_MAX_FRACTION_COLUMN`): V3
+  after Phase 7c (`docs/p0-review.md:18`) measured the index lookup 8.2 × faster than the
+  column path at 0.97 %, 12 × at 0.5 %, 55 × at 0.1 %, all in the scattered regime. Extrapolated
+  with a constant cost per candidate, the crossover is ≈ 6–8 %; the density effect lowers the
+  cost per candidate by up to ≈ 2.4 × above a few per cent, which moves it to ≈ 10–15 %.
+  **Expected column crossover ≈ 8–15 %.** Default `BITMAP_MAX_FRACTION_COLUMN = 0.1`.
+- **Projection on a row table:** the alternative is the projection scan, whose cost per row is
+  the column path's; the column fraction applies. It is reported in the sweep, not gated.
+- **Counts** favor the bitmap more (V3 counts 51–214 ×): `Bitmap` fetches no clean row, so it
+  should win at every point of the sweep without a residual; with a residual, `Fetch` against
+  `Scan` follows the lookup's crossover, with the candidates of `facet_candidates` as `s`.
 
 #### Cost model of the fixed per-query cost
 
@@ -555,8 +608,8 @@ Read upstream for this draft (not in `refs/`); the reviewer should check the cit
 
 - **Apply** (`crates/nexdb-txn/src/index.rs` tests, exit 1): the dirty-on-change cases on a
   writer, with `check_rules` after each; a model of D over random mutation sequences (proptest);
-  delete and re-insert of a row; a loaded writer replaying unchanged puts before and after its
-  settle (L6).
+  delete and re-insert of a row; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`
+  (review round 1, L6).
 - **Engine, per storage** (`crates/nexdb-txn/tests/facets.rs`, new; `on_storages!`): the
   filtered-count property test of exit 2 (random histories, open read-write transactions with
   own inserts, updates moving rows into and out of selections, patches and deletes); the
@@ -565,17 +618,22 @@ Read upstream for this draft (not in `refs/`); the reviewer should check the cit
   indexes answering the same counts; `NEXDB_LSM_TINY`.
 - **Query** (`nexdb-query`, exit 3): condition extraction (`OR` of equalities); the selectivity
   rule's choices at estimates around each fraction, per alternative; the counter test that
-  primary-key and ordered plans capture no bitmap root; the known limits as tests of today's
+  primary-key and ordered plans capture no bitmap root (`IndexStats::estimate_captures`
+  unchanged); a dropped estimate's conjunct in the residual; a counted column without a bitmap
+  index choosing `Scan`; `NotCovered` on the automatic `Bitmap` path falling back to `Scan`; the known limits as tests of today's
   behavior; a property test that the bitmap plan equals the residual plan; the three facet
   paths equal (property test, filters on counted columns included); `explain` and
   `explain_facets` goldens; `explain` of Q1–Q3 unchanged (exit 7).
 - **Model differential** (`tests/model`, exit 6): ops `FacetCounts { filters, selections,
-  counts }` and `BitmapQuery { conds }` over the history's bitmap indexes (one or two per
-  table); the model computes counts from its rows with the disjunctive rule. All three storages
+  counts }` and `BitmapQuery { conds }` over the history's bitmap indexes: `items(category)` as
+  today and two new ones, `lines(sku)` and `lines(day)` (`tests/model/src/history.rs:626`;
+  NOT NULL columns, no schema change), so `lines` requests span two indexes; requests with no
+  counted column check `matched`; the model computes counts from its rows with the disjunctive
+  rule. All three storages
   and `NEXDB_LSM_TINY`.
 - **Crash loop** (`crates/nexdb-bench/src/crash.rs`, exit 6): after every recovery,
-  `facet_counts_filtered` over `side_v` and the `category` index with random selections equals
-  the row store's counts.
+  `facet_counts_filtered` over `side_v` and over the `category` index, each with a random
+  filter and a random selection on its own index, equals the row store's counts.
 - **Loom:** the same-value variant of the prune model (["Concurrency"](#concurrency)).
 - **E-shop** (`tests/eshop.rs`): item 0's emulation against a scan oracle; item 10's engine call
   equal to the emulation on a small run; `check_stock` passes.
@@ -598,8 +656,8 @@ decision log row on approval.
    review round 1, H1): no clean row fetched, every own image evaluated.
 6. **The selectivity rule is a fraction of the bitmap cardinality bound per alternative
    storage path** (ADR 0032 decision 5; review round 1, M1, decided by the coordinator): row
-   0.2, column 0.05, both checked by the sweep's 1.25 × gate on both storages; no statistics
-   (P3).
+   0.3, column 0.1 (review round 2, M3: from the density-aware cost model), both checked by the
+   sweep's 1.25 × gate on both storages; no statistics (P3).
 7. **`Scan::Bitmap` replaces `Scan::Index`**: one bitmap path for one or several conditions.
 8. **The e-shop's facet operation gets the v2 shape in item 0**, emulated, so the pre runs
    measure the same logical work the post runs answer in one call.
@@ -625,8 +683,8 @@ decision log row on approval.
     it from growing (exit 4's history p50 ≤ 1.1 × pre) and measures it (exit 5). Phase 24's own
     facet operation builds no rows (counts come from bitmaps), so its gates do not depend on it.
 15. **The fractions may be set by item 9 from the local sweep** (draft open question 3;
-    coordinator, 2026-11-18; per storage after M1). The defaults before data are 0.2 (row) and
-    0.05 (column). If item 9 changes them, the values and the sweep figures behind them are
+    coordinator, 2026-11-18; per storage after M1). The defaults before data are 0.3 (row) and
+    0.1 (column). If item 9 changes them, the values and the sweep figures behind them are
     recorded in an implementation note and committed before `p24-post-1`; they do not change
     after that. Exit 3's 1.25 × gate is fixed now and is not moved.
 16. **The e-shop facet v2 selection rates are accepted** (draft open question 4; coordinator,
@@ -644,30 +702,36 @@ review round 1's M1 and M4 by the coordinator.
 ## Work items
 
 Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: phase-24/<#>`. Each
-item is meant to stay within about 500 changed lines, mechanical renames counted separately. A
-review round after items 1–6a, 6b–8 and 9–10 (Phase 23 retro). Items 3–5 of the first draft
-moved to Phase 24b; the numbers are kept so the review log stays traceable.
+item is meant to stay within about 500 changed lines, mechanical renames counted separately.
+Review rounds after items 0a–2, 6a–6c, 7–8b and 9–10 (Phase 23 retro; review round 2, low 9).
+Items 3–5 of the first draft moved to Phase 24b; the numbers are kept so the review log stays
+traceable. Review round 2 (M4) split item 0 into 0a and 0b, item 6a into 6a and 6b (the first
+draft's 6b is now 6c), and item 8 into 8a and 8b.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Bench: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately; `facet-sel` (forced paths, row and column storage); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; emulation-vs-oracle test; the lines in a developer-VM run; pre runs in the bucket | Phase 23 closed | Pending | |
+| 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Pending | |
+| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Pending | |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Pending | |
-| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; loom; full DoD | 1 | Pending | |
-| 6a | `Candidates`; `facet_counts_filtered` with filters, selections, rechecks of `R` and own images | Exit 2's property and counter tests on three storages | 2 | Pending | |
-| 6b | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`; the `Reader` methods | `bitmap_scan` equals a filtered scan with own writes; estimate bound test | 6a | Pending | |
-| 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6b | Pending | |
-| 8 | Planner: condition extraction, `Scan::Bitmap` (replacing `Scan::Index`), the per-storage selectivity rule, residual, `explain`; no root capture on point and ordered plans; the known-limit tests | Exit 3's query tests; Q1–Q3 golden | 6b | Pending | |
-| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every selectivity on both storages | 8 | Pending | |
+| 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Pending | |
+| 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
+| 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Pending | |
+| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Pending | |
+| 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Pending | |
+| 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Pending | |
+| 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Pending | |
+| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Pending | |
 | 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Pending | |
 | 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Pending | |
 
-**Size** (review round 1, M4). Non-mechanical estimates: 0 about 350; 1 about 120; 2 about 150;
-6a about 400; 6b about 300; 7 about 300; 8 about 400; 9 about 350; 10 about 150: ≈ 2 500 lines.
-Phase 23 estimated ≈ 3 400 such lines and inserted 10 432 lines in `crates/` (tests, review
-fixes and moved code included), ≈ 3 × its estimate. At that ratio Phase 24 inserts about
-7 500 lines in `crates/`, a little below Phase 23, so L. With multi-column indexes and bands
-(≈ 1 100 more estimated, ≈ 3 300 more inserted) it would have reached about 10 800, above
-Phase 23, which is why they are split off.
+**Size** (review round 1, M4; restated after round 2, M4). Non-mechanical estimates: 0a about
+250; 0b about 250; 1 about 120; 2 about 150; 6a about 200; 6b about 300; 6c about 350 (with
+`facet_candidates`, review round 2, M1); 7 about 300; 8a about 250; 8b about 200; 9 about 350;
+10 about 150: ≈ 2 900 lines. Phase 23 estimated ≈ 3 400 such lines and inserted 10 432 lines in
+`crates/` (tests, review fixes and moved code included), ≈ 3 × its estimate. At that ratio
+Phase 24 inserts about 8 500 lines in `crates/`, below Phase 23, so L. With multi-column indexes
+and bands (≈ 1 100 more estimated, ≈ 3 300 more inserted) it would have reached about 11 800,
+above Phase 23, which is why they are split off.
 
 ## Deferred to Phase 24b
 
@@ -719,7 +783,7 @@ None yet.
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
 | spec | agent review round 1 (H1, high) | The recheck set dropped own writes with no committed bit (an own insert; an own update moving a row into a selection, committed blue → own red with color = red): `R` was `X ∩ ⋃ …` over committed bitmaps only (cf. `index.rs:2058`, `:2183–2236`); exit 3's counter wording and the bitmap scan's recheck set were ambiguous | `R = ((X − W) ∩ ⋃_c E_c) ∪ W`, every `W` image (none if deleted) evaluated against every filter and selection; `rows_fetched = |R − W|`, own writes fetch nothing (exit 2); bitmap scan's recheck set `(C ∩ ⋃D) ∪ W` ("Filtered counts" step 4, "Bitmap scan"; ADR 0032 decision 3) |
-| spec | agent review round 1 (M1, medium; decided by the coordinator) | One fraction for both storages ignored that the alternative's cost per row differs | `BITMAP_MAX_FRACTION_ROW` (0.2) and `_COLUMN` (0.05), chosen by the alternative path; both set by item 9's note before `p24-post-1`; `facet-sel` on both storages, both gated; expected crossovers ≈ 25 % (row scan 0.33 µs/row against 1.3 µs/row fetched) and ≈ 6–8 % (V3, `docs/p0-review.md:18`) ("Cost model of the crossover", exit 3, decision 6) |
+| spec | agent review round 1 (M1, medium; decided by the coordinator) | One fraction for both storages ignored that the alternative's cost per row differs | `BITMAP_MAX_FRACTION_ROW` (0.2) and `_COLUMN` (0.05) (revised to 0.3 and 0.1 by round 2, M3), chosen by the alternative path; both set by item 9's note before `p24-post-1`; `facet-sel` on both storages, both gated; expected crossovers ≈ 25 % (row scan 0.33 µs/row against 1.3 µs/row fetched) and ≈ 6–8 % (V3, `docs/p0-review.md:18`) ("Cost model of the crossover", exit 3, decision 6) |
 | spec | agent review round 1 (M2, medium) | No way to filter on a counted column without excluding it: `color = red` with counts `[color]` counted every color | `FacetRequest.filters`, applied to every count and never excluded; `FacetQuery.filter`'s bitmap conjuncts map to it; test that all three paths agree (exit 2, exit 3) |
 | spec | agent review round 1 (M3, medium) | Item 3 logged multi-column `CreateIndex` before item 5 could persist or recover it | Moved with the items to Phase 24b (M4); carried there as a rule: refuse before the append (or test-only, never logged), unpersisted and rebuilt at open until the file item, with a reopen test |
 | spec | agent review round 1 (M4, medium; decided by the coordinator) | The phase was above L: Phase 23 inserted 10 432 lines in `crates/` against ≈ 3 400 estimated | Decision 13's fallback: multi-column indexes, bands, the stock band, the format generation and the multi-column crash-loop index go to the "Deferred to Phase 24b" stub; item 6 split into 6a and 6b; the price-band gate kept (`price_band` is a stored column, so dirty on change applies); sizes re-estimated (≈ 2 500 estimated, ≈ 7 500 inserted at Phase 23's ratio) |
@@ -732,6 +796,21 @@ None yet.
 | spec | agent review round 1 (L6, low) | The replay path's D differs from the live rule's before the settle | Stated in "Apply": `replay_exact` and the loaded D are untouched by the rule, `UNKNOWN` never equals, the live rule starts after `settle_loaded`; test of a loaded writer replaying unchanged puts |
 | spec | agent review round 1 (L7, low) | Decision 11 (no `eshop-analytics`) needed its rationale | Kept, with the rationale: `order_lines` is column-primary with no bitmap index, so neither rule reaches Q1–Q3; plan golden |
 | spec | agent review round 1 (L8, low) | The index file's type field and column width were unstated | Moved with the format to Phase 24b; stated there (`column u32 | type u8`, the codec's `DataType` tag) |
+| spec | agent review round 2 (M1, medium; decided by the coordinator) | `Fetch` had no candidate API for `⋃_c E_c`: `BitmapScan` is a conjunction only | `Txn::facet_candidates` (the visible rows of `⋃_c E_c ∪ E_all`, each once, own images added, no recheck) and `facet_candidates_estimate`; `Fetch` uses them ("Facet paths", item 6c) |
+| spec | agent review round 2 (M2, medium) | The counts sweep had no residual, so `Fetch` against `Scan` was never measured; not every path was forced; sweep points sat on the fraction boundaries | Three sweeps per table (lookup; counts without a residual; counts with a residual on an unindexed column), every path forced; points 0.1, 1, 3, 7, 15, 25, 50 %, none on a boundary (exit 3, "Measurement") |
+| spec | agent review round 2 (M3, medium) | The crossover model used the scattered fetch cost at every density | Density-aware model: 1.3 µs a row scattered, ≈ 0.54 µs clustered (Phase 21); row crossover ≈ 40–60 %, column ≈ 8–15 %; defaults 0.3 and 0.1; each sweep table's alternative named; a row table with a projection reported, not gated; the 50 % row point may miss, the gate is kept and a miss recorded ("Cost model of the crossover", exit 3, decisions 6 and 15) |
+| spec | agent review round 2 (M4, medium) | Items 0, 6a and 8 were above the item size | Split into 0a/0b, 6a/6b/6c (the old 6b is 6c), 8a/8b; sizes restated (≈ 2 900 estimated, ≈ 8 500 inserted) |
+| spec | agent review round 2 (low 1) | With no counted column, `R` omitted rows only `matched` needs | `E_all = F ∩ ⋂_s S_s`; `R − W = (X − W) ∩ (⋃_c E_c ∪ E_all)`; `matched` starts at `|E_all − X|`; model requests with no counted column |
+| spec | agent review round 2 (low 2) | The own-image disjunctive exclusion was keyed by index, which two indexes on one column would break | A request with two indexes on one column is `InvalidQuery`; the exclusion is by column |
+| spec | agent review round 2 (low 3) | A condition dropped from the estimate (`None`) was not said to go to the residual | Stated in "Known limits"; test |
+| spec | agent review round 2 (low 4) | The `Bitmap` path's `NotCovered` behavior and a count column without a bitmap index were unstated | `try_facet_counts_filtered`; the automatic `Bitmap` path falls back to `Scan` on `NotCovered`; a column without a bitmap index makes the automatic choice `Scan` (exit 3, "Query layer"; tests) |
+| spec | agent review round 2 (low 5) | The crash-loop check had nothing to filter on | Each check has a random filter and a random selection on its own index (exit 6, test plan) |
+| spec | agent review round 2 (low 6) | The model's second index was unnamed | `lines(sku)` and `lines(day)` on the model's `lines` table, no schema change (exit 6, test plan, item 7) |
+| spec | agent review round 2 (low 7) | The capture counter of the "no bitmap root" test was unnamed | `IndexStats::estimate_captures`, counted by every `bitmap_estimate` that captures a root (exit 3, rule, item 6c) |
+| spec | agent review round 2 (low 8) | Item 2's acceptance did not name the loaded-writer replay test | `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle` in item 2's acceptance and the test plan |
+| spec | agent review round 2 (low 9) | Item 0 was outside the review cadence | Rounds after 0a–2, 6a–6c, 7–8b and 9–10 |
+| spec | agent review round 2 (low 10) | `docs/p2-plan.md` still listed multi-column definitions and bands under Phase 24 | Phase table and Phase 24 section updated; a Phase 24b row and section after Phase 24 |
+| spec | agent review round 2 (low 11) | Step 4 cited `facet_counts_unguarded` as doing the same own-write handling | Reworded: today's call counts `W`'s committed versions and subtracts them after a `multi_get` (`index.rs:2202–2224`); here `W` is in `X`, so they are never counted or read |
 
 ## Retro
 
