@@ -42,6 +42,14 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
         .1;
     assert!(checkout.count > checkout.skipped, "some checkout committed");
     assert_eq!(eshop::check_stock(&engine, &shop, first_order), 1_000);
+    // Phase 24b item 0 (decision 12): about 10 % of the products load out of stock.
+    let out = shop.initial_stock.iter().filter(|s| **s == 0).count();
+    assert!((60..=140).contains(&out), "{out} of 1000 out of stock");
+    assert!(
+        report.in_stock_fraction > 0.8 && report.in_stock_fraction < 1.0,
+        "{}",
+        report.in_stock_fraction
+    );
     // Phase 22 exit 5: checkout and price_stock need no emulation.
     assert!(
         eshop::EMULATIONS
@@ -134,8 +142,8 @@ fn facet_emulation_equals_a_scan_oracle() {
         .expect("scan")
         .into_iter()
         .map(|(_, row)| {
-            // brand, category, color, size, material, price band
-            [1, 2, 3, 4, 5, 7]
+            // brand, category, color, size, material, price band, stock band (Phase 24b)
+            [1, 2, 3, 4, 5, 7, 20]
                 .map(|c| match row.values()[c] {
                     Value::Int64(v) => v,
                     ref other => panic!("column {c}: {other:?}"),
@@ -150,6 +158,10 @@ fn facet_emulation_equals_a_scan_oracle() {
         let mut matched = 0;
         for r in &products {
             if r[1] != q.category || q.brand.is_some_and(|b| r[0] != b) {
+                continue;
+            }
+            // Phase 24b: the in-stock selection is on no counted column.
+            if q.in_stock && r[6] != 1 {
                 continue;
             }
             let (c, s, b) = (
@@ -183,6 +195,12 @@ fn facet_emulation_equals_a_scan_oracle() {
         assert!(q.price_bands.windows(2).all(|w| w[1] == w[0] + 1), "{q:?}");
         assert!(q.sizes.len() <= 1 && in_range(&q.sizes, 12), "{q:?}");
     }
+    // Phase 24b: the in-stock selection in about half the draws.
+    let in_stock = draws.iter().filter(|q| q.in_stock).count();
+    assert!(
+        (100..=200).contains(&in_stock),
+        "{in_stock} of 300 in stock"
+    );
     // Every selection at once, with and without the brand, on the largest categories.
     for category in 0..4 {
         for brand in [None, Some(0), Some(1)] {
@@ -192,11 +210,12 @@ fn facet_emulation_equals_a_scan_oracle() {
                 colors: vec![3, 7],
                 price_bands: vec![4, 5, 6],
                 sizes: vec![2],
+                in_stock: true,
             });
         }
     }
-    let (mut selected, mut nonempty) = (0, 0);
-    // `|R − W|` lies within `⋃ D` of the six facet indexes (a read-only transaction).
+    let (mut selected, mut nonempty, mut removed) = (0, 0, 0);
+    // `|R − W|` lies within `⋃ D` of the seven facet indexes (a read-only transaction).
     let dirty: usize = shop
         .facet
         .iter()
@@ -226,10 +245,18 @@ fn facet_emulation_equals_a_scan_oracle() {
         selected +=
             usize::from(!q.colors.is_empty() || !q.price_bands.is_empty() || !q.sizes.is_empty());
         nonempty += usize::from(got.matched > 0);
+        // The in-stock selection removes rows (decision 12: about 10 % out of stock).
+        if q.in_stock {
+            let all = oracle(&eshop::FacetDraw {
+                in_stock: false,
+                ..q.clone()
+            });
+            removed += usize::from(all.0 > matched);
+        }
     }
     assert!(
-        selected > 50 && nonempty > 50,
-        "{selected} with selections, {nonempty} non-empty"
+        selected > 50 && nonempty > 50 && removed > 10,
+        "{selected} with selections, {nonempty} non-empty, {removed} narrowed by the in-stock selection"
     );
     assert!(
         engine.index_dirty_inserts(shop.facet[5]).unwrap_or(0) > 0,
@@ -239,19 +266,21 @@ fn facet_emulation_equals_a_scan_oracle() {
 
 /// Review of items 0a–0b: the facet emulation on six products whose values are set by hand,
 /// with the expected counts written out (not derived from the exclusion rule): filters
-/// category 1 and brand 1, selections colors {3, 7} and size 2 (two columns at once).
+/// category 1 and brand 1, selections colors {3, 7} and size 2 (two columns at once). Phase
+/// 24b item 0: product 1 is out of stock, and the same query with the in-stock selection
+/// leaves it out of every count.
 #[test]
 fn facet_emulation_matches_hand_computed_counts() {
     let engine = engine();
     let shop = eshop::setup(&engine, 6, 17);
-    // (brand, category, color, size, material, price band) of products 0..6.
-    let products: [[i64; 6]; 6] = [
-        [1, 1, 3, 2, 5, 4], // in both selections
-        [1, 1, 7, 2, 5, 5], // in both selections
-        [1, 1, 3, 1, 6, 4], // color selected, size not
-        [2, 1, 3, 2, 6, 9], // other brand: filtered out
-        [1, 1, 9, 2, 5, 4], // size selected, color not
-        [1, 2, 3, 2, 5, 4], // other category: filtered out
+    // (brand, category, color, size, material, price band, stock band) of products 0..6.
+    let products: [[i64; 7]; 6] = [
+        [1, 1, 3, 2, 5, 4, 1], // in both selections
+        [1, 1, 7, 2, 5, 5, 0], // in both selections, out of stock
+        [1, 1, 3, 1, 6, 4, 1], // color selected, size not
+        [2, 1, 3, 2, 6, 9, 1], // other brand: filtered out
+        [1, 1, 9, 2, 5, 4, 1], // size selected, color not
+        [1, 2, 3, 2, 5, 4, 1], // other category: filtered out
     ];
     let mut tx = engine.begin();
     for (id, values) in products.iter().enumerate() {
@@ -259,11 +288,13 @@ fn facet_emulation_matches_hand_computed_counts() {
             .get_by_pk(shop.products, &[Value::Int64(i64::try_from(id).unwrap())])
             .expect("read")
             .expect("product");
-        let changes: Vec<(nexdb_core::ColumnId, Value)> = [1_u16, 2, 3, 4, 5, 7]
+        let mut changes: Vec<(nexdb_core::ColumnId, Value)> = [1_u16, 2, 3, 4, 5, 7, 20]
             .iter()
             .zip(values)
             .map(|(c, v)| (nexdb_core::ColumnId::new(*c), Value::Int64(*v)))
             .collect();
+        // The stock agrees with the band.
+        changes.push((nexdb_core::ColumnId::new(8), Value::Int64(100 * values[6])));
         tx.update_columns(shop.products, rid, &changes)
             .expect("update");
     }
@@ -274,6 +305,7 @@ fn facet_emulation_matches_hand_computed_counts() {
         colors: vec![3, 7],
         price_bands: Vec::new(),
         sizes: vec![2],
+        in_stock: false,
     };
     let got = eshop::facet_emulated(&engine, &shop, &q);
     // Item 10: the engine call answers the same counts.
@@ -297,6 +329,32 @@ fn facet_emulation_matches_hand_computed_counts() {
         ]
     );
     // Whichever filter goes to the index (brand 1 or category 1), it holds five products.
+    assert_eq!(got.rows_fetched, 5);
+    // Phase 24b item 0: the in-stock selection leaves product 1 out.
+    let q = eshop::FacetDraw {
+        in_stock: true,
+        ..q
+    };
+    let got = eshop::facet_emulated(&engine, &shop, &q);
+    let engine_got = eshop::facet_of(&engine, &shop, &q);
+    assert_eq!(
+        (engine_got.matched, &engine_got.counts),
+        (got.matched, &got.counts)
+    );
+    assert_eq!(got.matched, 1, "product 0");
+    assert_eq!(
+        got.counts,
+        [
+            // colors under size 2, in stock: products 0, 4
+            vec![(3, 1), (9, 1)],
+            // sizes under colors {3, 7}, in stock: products 0, 2
+            vec![(1, 1), (2, 1)],
+            // materials under both, in stock: product 0
+            vec![(5, 1)],
+            // price bands under both, in stock: product 0
+            vec![(4, 1)],
+        ]
+    );
     assert_eq!(got.rows_fetched, 5);
 }
 

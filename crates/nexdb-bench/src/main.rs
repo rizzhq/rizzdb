@@ -344,9 +344,14 @@ fn main() {
             }
         }
         Some("facet-sel") => {
-            // Phase 24 (exit 3): `--iterations K` timed passes per path and point.
+            // Phase 24 (exit 3): `--iterations K` timed passes per path and point. Phase 24b
+            // (exit 6): `--multi`, the three bitmap columns as one index (refused before the
+            // multi-column indexes).
             let iterations = usize::try_from(arg("--iterations", 5)).expect("iterations");
-            experiments::facet_sel(rows(), iterations, seed);
+            if let Err(e) = experiments::facet_sel(rows(), iterations, seed, flag("--multi")) {
+                eprintln!("facet-sel: {e}");
+                std::process::exit(2);
+            }
         }
         Some("drop-column") => {
             // Phase 16 exit criterion 4: `--runs N` runs (seeds `seed..seed + N`).
@@ -371,7 +376,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }
