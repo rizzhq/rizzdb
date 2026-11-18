@@ -11,9 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nexdb_core::{ColumnId, Error, IndexDef, IndexId, Result, RowId, TableId, Value};
+use nexdb_core::{
+    Batch, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row, RowId, TableId, Value,
+};
 
-use crate::index::IndexRoot;
+use crate::index::{IndexRoot, merge_batch};
 use crate::pbitmap::Candidates;
 use crate::root::LiveRoot;
 use crate::table::Projection;
@@ -54,6 +56,28 @@ pub struct FacetCounts {
     /// Committed rows read for rechecks, `|R − W|` (exit 2): never a clean row, never a row of
     /// the write set.
     pub rows_fetched: usize,
+}
+
+/// A conjunction of bitmap conditions on one table (ADR 0032 decision 4): rows whose value
+/// meets every condition (each an OR of values on one index).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitmapScan {
+    /// The table.
+    pub table: TableId,
+    /// At least one condition, ANDed.
+    pub conds: Vec<FacetSelect>,
+}
+
+impl BitmapScan {
+    /// The conditions as a facet request's filters (the same validation).
+    fn as_request(&self) -> FacetRequest {
+        FacetRequest {
+            table: self.table,
+            filters: self.conds.clone(),
+            selections: Vec::new(),
+            counts: Vec::new(),
+        }
+    }
 }
 
 fn invalid(message: String) -> Error {
@@ -194,32 +218,11 @@ impl Txn<'_> {
     ) -> Result<FacetCounts> {
         let plan = self.facet_plan(r)?;
         // One root per involved index, each covering `read_ts` (ADR 0032 decision 3: no common
-        // commit needed).
-        let mut roots: BTreeMap<IndexId, LiveRoot<IndexRoot>> = BTreeMap::new();
-        for (i, def) in &plan.indexes {
-            roots.insert(*i, self.index_capture(def, wait)?);
-        }
-        let cond = |s: &FacetSelect| {
-            let root = &roots[&s.index];
-            Candidates::or_of(s.values.iter().filter_map(|v| root.bitmaps.get(v)))
-        };
-        // F, and each selection's set with its column.
-        let mut f: Set = None;
-        for s in &r.filters {
-            f = and_set(f, &cond(s));
-        }
-        let selections: Vec<(ColumnId, Candidates)> = r
-            .selections
-            .iter()
-            .map(|s| (plan.column(s.index), cond(s)))
-            .collect();
+        // commit needed); `F` and each selection's set.
+        let sets = self.facet_sets(&plan, r, wait)?;
+        let roots = &sets.roots;
         // W, and X = W ∪ ⋃ D over every involved index.
-        let own: Vec<(RowId, &WriteOp)> = self
-            .writes
-            .range((r.table, RowId::new(0))..)
-            .take_while(|((t, _), _)| *t == r.table)
-            .map(|((_, id), op)| (*id, op))
-            .collect();
+        let own = self.own_of(r.table);
         let mut w = Candidates::new();
         for (id, _) in &own {
             w.insert(id.sequence);
@@ -228,18 +231,12 @@ impl Txn<'_> {
             .values()
             .fold(w.clone(), |x, root| x.or(&Candidates::or_of([&root.dirty])));
         // E_c per counted index (filters, and the selections not on its column), and E_all.
-        let e_of = |skip: Option<ColumnId>| {
-            selections
-                .iter()
-                .filter(|(c, _)| Some(*c) != skip)
-                .fold(f.clone(), |e, (_, s)| and_set(e, s))
-        };
         let e_counts: Vec<Set> = r
             .counts
             .iter()
-            .map(|i| e_of(Some(plan.column(*i))))
+            .map(|i| sets.e(Some(plan.column(*i))))
             .collect();
-        let e_all = e_of(None);
+        let e_all = sets.e(None);
         // Clean counts: `|bitmaps_c[v] ∩ (E_c − X)|` per value, `|E_all − X|`.
         let mut columns: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(r.counts.len());
         for (i, e) in r.counts.iter().zip(&e_counts) {
@@ -354,4 +351,332 @@ impl Txn<'_> {
             rows_fetched: ids.len(),
         })
     }
+}
+
+/// The sets of a validated request (spec "Filtered counts" steps 1–3), shared by the counts,
+/// the candidates and their estimates.
+struct Sets<'p> {
+    plan: &'p Plan,
+    roots: BTreeMap<IndexId, LiveRoot<IndexRoot>>,
+    /// `F`, `None`: every row.
+    f: Set,
+    /// Per selection, its column and set.
+    selections: Vec<(ColumnId, Candidates)>,
+}
+
+impl Sets<'_> {
+    /// `E` for a counted column `skip` (`None`: `E_all`).
+    fn e(&self, skip: Option<ColumnId>) -> Set {
+        self.selections
+            .iter()
+            .filter(|(c, _)| Some(*c) != skip)
+            .fold(self.f.clone(), |e, (_, s)| and_set(e, s))
+    }
+
+    /// `⋃_c E_c ∪ E_all` for `r`'s counted indexes; `None`: every row (some `E` has no
+    /// condition).
+    fn reach(&self, r: &FacetRequest) -> Set {
+        r.counts
+            .iter()
+            .map(|i| Some(self.plan.column(*i)))
+            .chain(std::iter::once(None))
+            .try_fold(Candidates::new(), |acc, skip| {
+                self.e(skip).map(|e| acc.or(&e))
+            })
+    }
+}
+
+impl Txn<'_> {
+    /// Captures every involved root of `plan` (`wait`: the forced reads' re-attach wait) and
+    /// builds `F` and the selections' sets.
+    fn facet_sets<'p>(&self, plan: &'p Plan, r: &FacetRequest, wait: bool) -> Result<Sets<'p>> {
+        let mut roots = BTreeMap::new();
+        for (i, def) in &plan.indexes {
+            roots.insert(*i, self.index_capture(def, wait)?);
+        }
+        let cond = |s: &FacetSelect| {
+            let root: &LiveRoot<IndexRoot> = &roots[&s.index];
+            Candidates::or_of(s.values.iter().filter_map(|v| root.bitmaps.get(v)))
+        };
+        let mut f: Set = None;
+        for s in &r.filters {
+            f = and_set(f, &cond(s));
+        }
+        let selections = r
+            .selections
+            .iter()
+            .map(|s| (plan.column(s.index), cond(s)))
+            .collect();
+        Ok(Sets {
+            plan,
+            roots,
+            f,
+            selections,
+        })
+    }
+
+    /// The write set's rows of `t`, ascending, with their operations.
+    fn own_of(&self, t: TableId) -> Vec<(RowId, &WriteOp)> {
+        self.writes
+            .range((t, RowId::new(0))..)
+            .take_while(|((table, _), _)| *table == t)
+            .map(|((_, id), op)| (*id, op))
+            .collect()
+    }
+
+    /// Phase 24 (ADR 0032 decision 4): the rows whose values meet every condition of `s`, as a
+    /// batch of `columns` (table columns, in this order), `RowId` order, at the snapshot with
+    /// this transaction's writes overlaid (Invariant 1: the rows a filtered scan returns).
+    /// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one
+    /// `multi_get` of the condition columns; the write set's rows are taken from their own
+    /// images. The values come from a covering projection, else the row store (as
+    /// [`Txn::index_scan`]).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_counts_filtered`] for the conditions (an empty `conds` names no index);
+    /// `NotCovered` after `reattach_wait`.
+    pub fn bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(Some(s.table), || {
+            self.bitmap_scan_unguarded(s, columns, true)
+        })
+    }
+
+    /// [`Txn::bitmap_scan`] without the re-attach wait (the automatic planner).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::bitmap_scan`], `NotCovered` without waiting.
+    pub fn try_bitmap_scan(&self, s: &BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(Some(s.table), || {
+            self.bitmap_scan_unguarded(s, columns, false)
+        })
+    }
+
+    fn bitmap_scan_unguarded(
+        &self,
+        s: &BitmapScan,
+        columns: &[ColumnId],
+        wait: bool,
+    ) -> Result<Batch> {
+        let r = s.as_request();
+        let plan = self.facet_plan(&r)?;
+        let sets = self.facet_sets(&plan, &r, wait)?;
+        let c = sets.f.clone().expect("a bitmap scan has a condition");
+        let own = self.own_of(s.table);
+        let mut w = Candidates::new();
+        for (id, _) in &own {
+            w.insert(id.sequence);
+        }
+        let d = sets.roots.values().fold(Candidates::new(), |d, root| {
+            d.or(&Candidates::or_of([&root.dirty]))
+        });
+        let committed = c.and_not(&w);
+        let dirty = committed.and(&d);
+        let table = self.table_def_unguarded(s.table)?;
+        let conds: Vec<(ColumnId, &[Value])> = s
+            .conds
+            .iter()
+            .map(|c| (plan.column(c.index), c.values.as_slice()))
+            .collect();
+        let meets = |get: &dyn Fn(ColumnId) -> Value| {
+            conds.iter().all(|(c, values)| values.contains(&get(*c)))
+        };
+        // The dirty candidates rechecked with one `multi_get` of the condition columns.
+        let mut exact = committed.and_not(&d);
+        let (rechecked, mut passed) = (dirty.len(), 0_u64);
+        if !dirty.is_empty() {
+            let ids: Vec<RowId> = dirty.iter().map(RowId::new).collect();
+            let batch = self
+                .reader_of(s.table)
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &ids,
+                    Projection::Columns {
+                        def: &table,
+                        columns: &plan.columns,
+                    },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            let at = |c: ColumnId| plan.columns.binary_search(&c).expect("a condition column");
+            for (j, id) in batch.row_ids.iter().enumerate() {
+                if meets(&|c| batch.columns[at(c)].get(j)) {
+                    exact.insert(id.sequence);
+                    passed += 1;
+                }
+            }
+        }
+        let ids: Vec<RowId> = exact.iter().map(RowId::new).collect();
+        // The columns: a projection covering the snapshot and every column, else the store.
+        let projections: Vec<ProjectionDef> = self
+            .projections_of(s.table)
+            .into_iter()
+            .filter(|p| columns.iter().all(|c| p.columns.contains(c)))
+            .collect();
+        let covering = projections.iter().any(|p| self.projection_covers(p.id));
+        let authority = self.reader_of(s.table);
+        let fetched = if covering && !columns.is_empty() {
+            match self.fetch_from_projections(&projections, &ids, columns) {
+                Some(batch) => batch,
+                None => self.fetch_from_store(&*authority, &table, &ids, columns)?,
+            }
+        } else {
+            self.fetch_from_store(&*authority, &table, &ids, columns)?
+        };
+        let own: Vec<(RowId, &Row)> = own
+            .into_iter()
+            .filter_map(|(id, op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
+                    // slot: own rows have the snapshot's slot count
+                    if meets(&|c| row.values()[c.index()].clone()) =>
+                {
+                    Some((id, row))
+                }
+                _ => None,
+            })
+            .collect();
+        self.count_index_scan(
+            usize::try_from(c.len()).unwrap_or(usize::MAX),
+            usize::try_from(rechecked).unwrap_or(usize::MAX),
+            usize::try_from(rechecked - passed).unwrap_or(usize::MAX),
+        );
+        Ok(merge_batch(fetched, &own, &table, columns))
+    }
+
+    /// The captured roots of `plan` without waiting, each counted in
+    /// `IndexStats::estimate_captures`; `None` if one does not cover the snapshot now.
+    fn estimate_roots(&self, plan: &Plan) -> Option<BTreeMap<IndexId, LiveRoot<IndexRoot>>> {
+        let mut roots = BTreeMap::new();
+        for (i, def) in &plan.indexes {
+            let root = self.index_capture(def, false).ok()?;
+            self.engine
+                .index_stats
+                .estimate_captures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            roots.insert(*i, root);
+        }
+        Some(roots)
+    }
+
+    /// Phase 24 (spec "Bitmap scan"): the upper bound of [`Txn::bitmap_scan`]'s rows, the
+    /// smallest condition's cardinality (the sum of its values' bitmaps) in the captured roots
+    /// plus the write set's rows of the table; `None` if an index does not cover the snapshot
+    /// now (no wait) or the scan is invalid. O(conditions × values).
+    pub fn bitmap_estimate(&self, s: &BitmapScan) -> Option<u64> {
+        let plan = self.facet_plan(&s.as_request()).ok()?;
+        let roots = self.estimate_roots(&plan)?;
+        let smallest = s.conds.iter().map(|c| cardinality(&roots, c)).min()?;
+        Some(smallest + self.own_of(s.table).len() as u64)
+    }
+
+    /// Phase 24 (spec review round 2, M1): the `Fetch` facet path's candidates, the visible
+    /// rows of `⋃_c E_c ∪ E_all` (every row once, a superset of the rows any count or
+    /// `matched` of `r` can take), as a batch of `columns`, `RowId` order: the committed
+    /// versions of the write set's rows are left out and every own image (insert, update,
+    /// patch) is added. No recheck: the caller evaluates every filter, selection and residual
+    /// on the fetched columns, so `columns` must hold the condition columns. With no condition
+    /// in some `E`, every visible row.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_counts_filtered`].
+    pub fn facet_candidates(&self, r: &FacetRequest, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(Some(r.table), || {
+            let plan = self.facet_plan(r)?;
+            let sets = self.facet_sets(&plan, r, true)?;
+            let reach = match sets.reach(r) {
+                Some(reach) => reach,
+                // Every visible row has the bit of its value in every index (ADR 0008).
+                None => {
+                    let root = sets.roots.values().next().expect("at least one index");
+                    Candidates::or_of(root.bitmaps.iter().map(|(_, b)| b))
+                }
+            };
+            let own = self.own_of(r.table);
+            let mut w = Candidates::new();
+            for (id, _) in &own {
+                w.insert(id.sequence);
+            }
+            let ids: Vec<RowId> = reach.and_not(&w).iter().map(RowId::new).collect();
+            let table = self.table_def_unguarded(r.table)?;
+            // Bits are a superset: a candidate not visible at `read_ts` is skipped.
+            let committed = self
+                .reader_of(r.table)
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &ids,
+                    Projection::Columns {
+                        def: &table,
+                        columns,
+                    },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            let own: Vec<(RowId, &Row)> = own
+                .into_iter()
+                .filter_map(|(id, op)| match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                        Some((id, row))
+                    }
+                    WriteOp::Delete(..) => None,
+                })
+                .collect();
+            Ok(merge_batch(committed, &own, &table, columns))
+        })
+    }
+
+    /// Phase 24: the bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the E_c and
+    /// E_all of their smallest condition's cardinality) + |W|` (an `E` without a condition
+    /// counts every row); `None` if an index does not cover the snapshot now (no wait) or the
+    /// request is invalid. `rows` is the smallest total of an involved index's bitmaps: every
+    /// row visible at the snapshot has a bit in every index (ADR 0008), so it bounds the rows
+    /// at any covered snapshot, where a root's row count (the rows that exist now) would
+    /// undercount an older snapshot of a table that shrank since (spec deviation, note 7).
+    pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<u64> {
+        let plan = self.facet_plan(r).ok()?;
+        let roots = self.estimate_roots(&plan)?;
+        let rows = roots
+            .values()
+            .map(|root| root.bitmaps.iter().map(|(_, b)| b.len()).sum::<u64>())
+            .min()
+            .unwrap_or(0);
+        // Per E, its conditions: every filter, and the selections not on the skipped column.
+        let bound = |skip: Option<ColumnId>| {
+            r.filters
+                .iter()
+                .chain(
+                    r.selections
+                        .iter()
+                        .filter(|s| Some(plan.column(s.index)) != skip),
+                )
+                .map(|c| cardinality(&roots, c))
+                .min()
+                .unwrap_or(rows)
+        };
+        let sum: u64 = r
+            .counts
+            .iter()
+            .map(|i| Some(plan.column(*i)))
+            .chain(std::iter::once(None))
+            .map(bound)
+            .sum();
+        Some(sum.min(rows) + self.own_of(r.table).len() as u64)
+    }
+}
+
+/// A condition's cardinality in the captured roots: the sum of its values' bitmaps.
+fn cardinality(roots: &BTreeMap<IndexId, LiveRoot<IndexRoot>>, c: &FacetSelect) -> u64 {
+    let root = &roots[&c.index];
+    c.values
+        .iter()
+        .filter_map(|v| root.bitmaps.get(v))
+        .map(crate::pbitmap::PBitmap::len)
+        .sum()
 }

@@ -721,8 +721,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, `1746700` |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | `93ed76c` |
-| 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | |
-| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Pending | |
+| 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | `b00ec1c` |
+| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | |
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Pending | |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Pending | |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Pending | |
@@ -1104,6 +1104,59 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        inside the filter and two outside fetch 3; with no condition all five are fetched.
      - `invalid_requests_are_refused`: the six refusals, and an empty value list selecting
        nothing.
+7. **Item 6c.** In `crates/nexdb-txn/src/facets.rs`: `BitmapScan { table, conds }`
+   (exported), `Txn::bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`,
+   `facet_candidates_estimate`; `IndexStats::estimate_captures`; and in
+   `crates/nexdb-query/src/reader.rs` the `Reader` methods `bitmap_scan`, `try_bitmap_scan`,
+   `bitmap_estimate`, `facet_counts_filtered`, `try_facet_counts_filtered`,
+   `facet_candidates`, `facet_candidates_estimate` (defaults `Unsupported`, `None`, or the
+   forced form for a `try_`), implemented for `Txn`. A scan's conditions are validated as a
+   facet request's filters (so a scan with no condition is `InvalidQuery`); the counts and the
+   candidates share the captured roots and sets (`Sets`, `facet_sets`).
+   - **`bitmap_scan`:** `C = ⋂ conds`; the rows of `C − ⋃D − W` are exact, those of
+     `(C ∩ ⋃D) − W` are rechecked with one projected `multi_get` of the condition columns,
+     and the own images that meet every condition are merged in (`merge_batch`); the values
+     come from a covering projection, else the row store (as `index_scan`). It counts one
+     `index_scans` with its candidates, rechecks and false positives.
+   - **`bitmap_estimate`:** the smallest condition's cardinality (the sum of its values'
+     bitmap lengths) plus `|W|`; `None` if an index does not cover the snapshot now (the
+     capture does not wait) or the scan is invalid.
+   - **`facet_candidates`:** the committed rows of `(⋃_c E_c ∪ E_all) − W` read with one
+     projected `multi_get` (a candidate not visible at `read_ts` is skipped), and **every**
+     own image of the table (insert, update, patch) merged in, not only those in the union:
+     the result is a superset either way, and the caller evaluates every condition on the
+     fetched columns. When some `E` has no condition, the candidates are the union of one
+     involved index's bitmaps (every visible row has a bit there).
+   - **`facet_candidates_estimate`, deviation:** `min(rows, Σ over the E_c and E_all of their
+     smallest condition's cardinality) + |W|` as specified, but `rows` is the smallest total
+     of an involved index's bitmap lengths, not "the largest captured root's `rows`": a root's
+     `rows` counts the rows that exist now, so for a snapshot pinned before deletes it was
+     below the candidates (found by the bound test: 48 against 50 fetched). Every row
+     visible at a covered snapshot has a bit in every index, so the bitmap total bounds the
+     rows at any covered snapshot. Item 8b's planner rule, which needs the table's rows for
+     its fraction, should take the same bound.
+   - **`estimate_captures`** counts one per root an estimate captures (a request over three
+     indexes counts three), not one per estimate call.
+   - `Candidates::contains` is now `#[cfg(test)]` (only its tests use it).
+   - **Tests** (`tests/facets.rs`, all three storages):
+     `bitmap_scans_and_candidates_equal_a_scan_oracle` (four seeds per storage per run, six
+     rounds, at a pinned snapshot, the current one and in a transaction with own writes):
+     `bitmap_scan` and `try_bitmap_scan` of 1–3 random conditions equal the scan's rows that
+     meet every condition, projected to random columns; `bitmap_estimate` is at least that
+     count, and `estimate_captures` grows by the number of distinct indexes; the
+     candidates of a random request are visible rows, each once in `RowId` order, with the
+     scan's values, holding every row that can count (every filter holds, and every
+     selection holds or the one that fails is on a counted column), and the candidates
+     estimate is at least their number. `estimates_are_none_for_an_uncovered_index`: at a
+     snapshot pinned before a drop the estimates are `None` and the `try_` reads
+     `NotCovered`. Checked by mutation: a `bitmap_scan` that accepts every dirty candidate
+     without its recheck fails on all three storages.
+   - **Item 6b's test, a flaky coverage bound:** `filtered_counts_equal_a_scan_oracle`
+     required more than 3 of 8 rounds with own writes, each round drawing 0–11; one seed
+     (`13490364926667947289`, LSM) drew three, and the test failed with every count
+     correct. Each round now makes 1–11 own writes (the current read-only snapshot is the
+     case without any), and the bound is all 8 rounds; 80 nextest runs of the file found
+     it, 60 more after the fix found nothing.
 
 ## Review log
 

@@ -255,8 +255,8 @@ impl Candidates {
         self.chunks.entry(hi).or_default().insert(lo)
     }
 
-    /// Whether `seq` is present.
-    #[cfg_attr(not(test), allow(dead_code))] // item 6b; item 6c's bitmap scan uses it
+    /// Whether `seq` is present (tests; the reads walk sets, not single rows).
+    #[cfg(test)]
     pub fn contains(&self, seq: u64) -> bool {
         let (hi, lo) = split(seq);
         self.chunks.get(&hi).is_some_and(|c| c.contains(lo))

@@ -93,6 +93,63 @@ pub trait Reader {
     fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
         self.index_scan(i, value, columns)
     }
+    /// Phase 24: [`nexdb_txn::Txn::bitmap_scan`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::bitmap_scan`.
+    fn bitmap_scan(&self, s: &nexdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        let _ = (s, columns);
+        Err(unsupported("bitmap_scan"))
+    }
+    /// Phase 24: [`Reader::bitmap_scan`] without the re-attach wait. Default: `bitmap_scan`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_bitmap_scan`.
+    fn try_bitmap_scan(&self, s: &nexdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        self.bitmap_scan(s, columns)
+    }
+    /// Phase 24: [`nexdb_txn::Txn::bitmap_estimate`]. Default: `None` (no estimate).
+    fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<u64> {
+        let _ = s;
+        None
+    }
+    /// Phase 24: [`nexdb_txn::Txn::facet_counts_filtered`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::facet_counts_filtered`.
+    fn facet_counts_filtered(&self, r: &nexdb_txn::FacetRequest) -> Result<nexdb_txn::FacetCounts> {
+        let _ = r;
+        Err(unsupported("facet_counts_filtered"))
+    }
+    /// Phase 24: [`Reader::facet_counts_filtered`] without the re-attach wait. Default:
+    /// `facet_counts_filtered`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_facet_counts_filtered`.
+    fn try_facet_counts_filtered(
+        &self,
+        r: &nexdb_txn::FacetRequest,
+    ) -> Result<nexdb_txn::FacetCounts> {
+        self.facet_counts_filtered(r)
+    }
+    /// Phase 24: [`nexdb_txn::Txn::facet_candidates`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::facet_candidates`.
+    fn facet_candidates(&self, r: &nexdb_txn::FacetRequest, columns: &[ColumnId]) -> Result<Batch> {
+        let _ = (r, columns);
+        Err(unsupported("facet_candidates"))
+    }
+    /// Phase 24: [`nexdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
+    fn facet_candidates_estimate(&self, r: &nexdb_txn::FacetRequest) -> Option<u64> {
+        let _ = r;
+        None
+    }
     /// Phase 21: [`Reader::scan_table_columns`] as a stream of batches in `RowId` order
     /// (`Txn::table_columns`). Default: the one collected batch.
     ///
@@ -231,5 +288,36 @@ impl Reader for Txn<'_> {
     }
     fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
         Ok(Box::new(Txn::rows_columns(self, t, columns)?))
+    }
+    fn bitmap_scan(&self, s: &nexdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::bitmap_scan(self, s, columns)
+    }
+    fn try_bitmap_scan(&self, s: &nexdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::try_bitmap_scan(self, s, columns)
+    }
+    fn bitmap_estimate(&self, s: &nexdb_txn::BitmapScan) -> Option<u64> {
+        Txn::bitmap_estimate(self, s)
+    }
+    fn facet_counts_filtered(&self, r: &nexdb_txn::FacetRequest) -> Result<nexdb_txn::FacetCounts> {
+        Txn::facet_counts_filtered(self, r)
+    }
+    fn try_facet_counts_filtered(
+        &self,
+        r: &nexdb_txn::FacetRequest,
+    ) -> Result<nexdb_txn::FacetCounts> {
+        Txn::try_facet_counts_filtered(self, r)
+    }
+    fn facet_candidates(&self, r: &nexdb_txn::FacetRequest, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::facet_candidates(self, r, columns)
+    }
+    fn facet_candidates_estimate(&self, r: &nexdb_txn::FacetRequest) -> Option<u64> {
+        Txn::facet_candidates_estimate(self, r)
+    }
+}
+
+/// The error of a [`Reader`] default for a read the reader does not offer.
+fn unsupported(read: &str) -> nexdb_core::Error {
+    nexdb_core::Error::Unsupported {
+        message: format!("this reader has no {read}"),
     }
 }
