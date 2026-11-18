@@ -91,7 +91,7 @@ suite_facets() {
   run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
   run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
     --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}"
-  run_cmd facet-sel "$BIN/nexdb-experiment" facet-sel --rows 1000000
+  run_cmd facet-sel "$BIN/nexdb-experiment" facet-sel --rows 1000000 --iterations 5
 }
 
 suite_analytics() {

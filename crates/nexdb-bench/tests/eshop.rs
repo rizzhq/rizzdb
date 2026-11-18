@@ -169,6 +169,19 @@ fn facet_emulation_equals_a_scan_oracle() {
     let mut draws: Vec<eshop::FacetDraw> = (0..300)
         .map(|_| eshop::draw_facet(&shop, &mut rng))
         .collect();
+    // The draws' shape (review of items 0a–0b): at most two distinct colors in 0..20, none or
+    // two or three adjacent price bands in 0..10, at most one size in 0..12.
+    for q in &draws {
+        let in_range = |v: &[i64], n: i64| v.iter().all(|x| (0..n).contains(x));
+        assert!(q.colors.len() <= 2 && in_range(&q.colors, 20), "{q:?}");
+        assert!(q.colors.len() < 2 || q.colors[0] != q.colors[1], "{q:?}");
+        assert!(
+            matches!(q.price_bands.len(), 0 | 2 | 3) && in_range(&q.price_bands, 10),
+            "{q:?}"
+        );
+        assert!(q.price_bands.windows(2).all(|w| w[1] == w[0] + 1), "{q:?}");
+        assert!(q.sizes.len() <= 1 && in_range(&q.sizes, 12), "{q:?}");
+    }
     // Every selection at once, with and without the brand, on the largest categories.
     for category in 0..4 {
         for brand in [None, Some(0), Some(1)] {
@@ -199,6 +212,63 @@ fn facet_emulation_equals_a_scan_oracle() {
         engine.index_dirty_inserts(shop.facet[5]).unwrap_or(0) > 0,
         "price changes dirtied the price-band index"
     );
+}
+
+/// Review of items 0a–0b: the facet emulation on six products whose values are set by hand,
+/// with the expected counts written out (not derived from the exclusion rule): filters
+/// category 1 and brand 1, selections colors {3, 7} and size 2 (two columns at once).
+#[test]
+fn facet_emulation_matches_hand_computed_counts() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 6, 17);
+    // (brand, category, color, size, material, price band) of products 0..6.
+    let products: [[i64; 6]; 6] = [
+        [1, 1, 3, 2, 5, 4], // in both selections
+        [1, 1, 7, 2, 5, 5], // in both selections
+        [1, 1, 3, 1, 6, 4], // color selected, size not
+        [2, 1, 3, 2, 6, 9], // other brand: filtered out
+        [1, 1, 9, 2, 5, 4], // size selected, color not
+        [1, 2, 3, 2, 5, 4], // other category: filtered out
+    ];
+    let mut tx = engine.begin();
+    for (id, values) in products.iter().enumerate() {
+        let (rid, _) = tx
+            .get_by_pk(shop.products, &[Value::Int64(i64::try_from(id).unwrap())])
+            .expect("read")
+            .expect("product");
+        let changes: Vec<(nexdb_core::ColumnId, Value)> = [1_u16, 2, 3, 4, 5, 7]
+            .iter()
+            .zip(values)
+            .map(|(c, v)| (nexdb_core::ColumnId::new(*c), Value::Int64(*v)))
+            .collect();
+        tx.update_columns(shop.products, rid, &changes)
+            .expect("update");
+    }
+    tx.commit().expect("commit");
+    let q = eshop::FacetDraw {
+        category: 1,
+        brand: Some(1),
+        colors: vec![3, 7],
+        price_bands: Vec::new(),
+        sizes: vec![2],
+    };
+    let got = eshop::facet_of(&engine, &shop, &q);
+    assert_eq!(got.matched, 2, "products 0 and 1");
+    assert_eq!(
+        got.counts,
+        [
+            // colors under size 2: products 0, 1, 4
+            vec![(3, 1), (7, 1), (9, 1)],
+            // sizes under colors {3, 7}: products 0, 1, 2
+            vec![(1, 1), (2, 2)],
+            // materials under both: products 0, 1
+            vec![(5, 2)],
+            // price bands under both (no band selection): products 0, 1
+            vec![(4, 1), (5, 1)],
+        ]
+    );
+    // Whichever filter goes to the index (brand 1 or category 1), it holds five products.
+    assert_eq!(got.rows_fetched, 5);
 }
 
 #[test]

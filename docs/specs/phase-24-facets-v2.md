@@ -507,7 +507,13 @@ M4).
   are read, and the gates stay post against pre.
 - **Cost:** Phase 23's `indexes` runs took about 25 minutes each (≈ $0.4), of which about 16
   were `eshop-analytics`. Suite `facets` drops it and adds `facet-sel` (≈ 2 min) and the new
-  kinds (≈ 1 min): about 12–15 minutes with the build, ≈ $0.25–0.3 per run. Six runs
+  kinds (≈ 1 min): about 12–15 minutes with the build, ≈ $0.25–0.3 per run. Measured on the
+  developer VM at item 0b's review (release build, the suite's arguments): `lsm-reads
+  --rows 1000000 --ops 20000` 113 s and `facet-sel --rows 1000000 --iterations 5` 273–321 s
+  (≈ 26 s of it load, builds and settle), so `facet-sel` is ≈ 5 min, not 2; with `latency`
+  (60 s plus its load) and the two e-shop runs (130 s each plus the load) the commands take
+  ≈ 15 min, ≈ 20 min with the build. The suite should stay under ≈ 35 minutes per run; a
+  run above that is looked at before the next. Six runs
   ≈ $1.5–1.8, one control run ≈ $0.3, under the $3 budget with room for one repeat. A run
   beyond that budget is stopped and asked about.
 - **Results** in `docs/experiments/phase-24-results.md`, with Phase 23's post medians alongside.
@@ -711,7 +717,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
-| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | |
+| 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, review fixes |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Pending | |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Pending | |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Pending | |
@@ -785,19 +791,33 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      category, color, size, material and price band, then the other filter, the selections
      and the disjunctive counts in the client. It returns a `FacetResult` (`matched`, counts
      per color, size, material and price band in value order without zeros, `rows_fetched` =
-     the scan's rows). The client counts into arrays indexed by value instead of Phase 23's
+     the scan's rows). **`facet rows fetched/op` at pre counts the rows the index scan
+     returns, that is, the visible rows of the filter value after the index's recheck of its
+     dirty candidates** (`index_scan` drops candidates that fail it), not the bitmap's
+     candidates before the recheck; exit 4's 0.05 × gate compares post's `rows_fetched`
+     (`|R − W|`, the committed rows read for rechecks) with this. The client counts into arrays indexed by value instead of Phase 23's
      hash maps (cheaper client work; the pre runs are taken at this commit, so pre and post
      compare the same client). `EMULATIONS`' facet text names the selections. Test
      `facet_emulation_equals_a_scan_oracle` (`tests/eshop.rs`): 300 drawn queries and 12 with
      every selection at once, after a run whose price changes dirtied the price-band index,
-     equal counts computed from a scan of the products.
+     equal counts computed from a scan of the products; it also checks the draws' shape (at
+     most two distinct colors in range, none or two or three adjacent price bands in range,
+     at most one size). Review of items 0a–0b: `facet_emulation_matches_hand_computed_counts`
+     sets six products by hand and checks literal counts for a query with selections on
+     colors and sizes at once.
    - **Report lines:** `facet rows fetched/op: mean M, max X` after the history line (the
      per-operation fetched counts are now kept per `Op`), and `index apply/commit (applies,
      nodes, containers)`: the deltas of `IndexStats::apply_commits`, `apply_nodes` and
-     `apply_containers` over the measured window per committed write transaction. An apply
-     is one bitmap index's apply of one commit (a products commit applies to all six facet
-     indexes); the ordered index `orders_customer_created` is not a bitmap writer and is not
-     counted.
+     `apply_containers` over the measured window per committed write transaction (the
+     workload's commits; the analytics thread does not write). **Definition, kept for item 2
+     and the post runs:** one *apply* is one `IndexStats::apply_commits` count, which the
+     writer adds once per commit record it is handed, that is, per attached bitmap index
+     and per commit that touches the index's table (`touches`: any mutation of the table),
+     handover catch-up and attach tail included, whatever the commit's mutations do to the
+     index. A products commit is six applies (the six facet indexes), a commit of carts,
+     orders or order lines only is none, and the ordered index `orders_customer_created`
+     is not a bitmap writer. Item 2's skip of unchanged values does not change the count
+     (the record is still applied); it lowers `nodes` and `containers` per commit.
    - **`lsm-reads` fixed-cost kinds** (`fixed_cost_kinds` in `experiments.rs`), after the
      Phase 23 index kinds, each on an engine reopened like the others, with their cache and
      Bloom counts outside the run's totals (as the index kinds'): `query point by key`
@@ -809,10 +829,12 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      split from outside, so the split is a separate kind, `query point by key, plan + run`,
      which calls `nexdb_query::plan` and `nexdb_query::run` as two timed steps and reports
      them as `query point by key: plan` and `query point by key: run`; `query point by key`
-     itself stays one `execute` call as exit 5 says. **The copy** `items_bitmap` is loaded
-     after the Phase 23 kinds by regenerating `items`' rows from the same seed (every tenth
-     key left out, as in `items`), with the bitmap index `items_bitmap_category` waited for
-     after its build and after every reopen. Each run prints one summary line per storage
+     itself stays one `execute` call as exit 5 says. **The copy** `items_bitmap` is loaded by
+     regenerating `items`' rows from the same seed (every tenth key left out, as in
+     `items`), with the bitmap index `items_bitmap_category`. Review of items 0a–0b: the
+     copy is built only before the last kind, `query point by key, bitmap copy`, and its
+     index is waited for after that kind's reopen; before, it existed for every fixed-cost
+     kind and each reopen rebuilt its bitmap index next to that kind's cold pass. Each run prints one summary line per storage
      and pass, `fixed per-query cost (<run>, p50): …`, with the differences and ratios to
      the direct calls and the split.
    - **Developer-VM run** (release build): `eshop --products 20000 --seconds 10 --rate 180`
@@ -820,7 +842,12 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      nodes, containers): 2.12, 0.23, 0.07`; `lsm-reads --rows 100000 --ops 2000`, LSM warm:
      query point by key 4.70 µs against point by key 1.96 µs (2.39 ×), plan 1.20 µs + run
      3.00 µs, query first entry 5.28 µs against the direct read 2.98 µs, bitmap copy 4.62 µs.
-2. **Item 0b.** No engine change.
+     After the review fixes, `lsm-reads --rows 1000000 --ops 20000` (the suite's command)
+     took **113 s** wall locally, both storages; LSM warm: query point by key 6.94 µs against
+     point by key 4.40 µs (1.58 ×), plan 1.22 µs + run 5.34 µs, query first entry 5.80 µs
+     against 3.04 µs direct, bitmap copy 7.11 µs (1.03 × the point query).
+2. **Item 0b.** No engine change in behavior; one measurement field (review of items 0a–0b,
+   below).
    - **`facet-sel`** (`nexdb-experiment facet-sel --rows N [--iterations K]`, default 5;
      `experiments::facet_sel`, `SimVfs`, one engine with the bench's LSM settings): three
      tables of `N` rows, `sel_row` (LSM row table, no projection; scan path `Row`),
@@ -831,7 +858,12 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      values), the residual `r` (unindexed, 0/1) and a 25-byte `pad` text, values drawn
      independently per row. **Deviation:** the seven points cannot be disjoint values of one
      column (they sum to 101.1 %), so the 50 % point is `half = 0` on a second bitmap
-     column; the other six are `sel = k`. The selected rows are each index's count of the
+     column; the other six are `sel = k`. **Deviation:** each table therefore has three
+     bitmap indexes, `sel`, `half` and `f`, where the spec names one; `half` serves the
+     50 % point only, and `f` is the counted column, indexed so that item 9's `Bitmap`
+     facet path can count it (a counted column without a bitmap index makes the automatic
+     choice `Scan`). Neither is read by the pre paths' queries except through `sel` or
+     `half` as the condition. The selected rows are each index's count of the
      value (`Txn::facet_counts`) and are printed with the point. Sweeps per point: the
      lookup `SELECT id, f WHERE cond`, the counts `… GROUP BY f, COUNT(*)` (the pre code
      has no filtered facet call, so the counts are the group-by query), and the counts
@@ -847,7 +879,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
    - **Suite `facets`** (`scripts/bench/gce-startup.sh`): `lsm-reads --rows 1000000 --ops
      20000`, `latency --seconds 60 --storage lsm`, `eshop` closed loop, `eshop --rate
      ${NEXDB_RATE:-180} --seconds ${NEXDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`,
-     and `facet-sel --rows 1000000` into `facet-sel.txt`; no `eshop-analytics` (decision 11).
+     and `facet-sel --rows 1000000 --iterations 5` into `facet-sel.txt`; no `eshop-analytics` (decision 11).
      `NEXDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh facets` lists the five commands;
      each ran locally at short durations (`lsm-reads --rows 100000 --ops 2000`, `latency
      --seconds 10 --rows 100000`, both `eshop` runs with `--products 20000 --seconds 10`,
@@ -877,6 +909,33 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      column-primary crossover lies between 25 and 50 %. The cost model assumed cached
      fetches. This is pre data for exit 3; the gate, the defaults and the targets are not
      changed here (decision 15 leaves the fractions to item 9; reported to the coordinator).
+   - **Review of items 0a–0b.** **Coordinator decision:** the sweep keeps its table size and
+     the bench's 128 MiB cache (the e-shop's), so the misses are realistic; item 9 sets both
+     fractions from the measured crossovers under decision 15, the column fraction expected
+     below 1 %; no default changes now. Changes:
+     - Each table's line after the load gives its row-tree blocks, run bytes, the average
+       block's file bytes and the cache capacity in such blocks, from a new
+       measurement-only field **`LsmStatus::row_blocks`** (the row tree's data blocks, the
+       sum of `RunHandle::block_count`; `crates/nexdb-txn/src/lsm.rs`). **Deviation:** item
+       0b was to change no engine code; this field changes no behavior. After each table's
+       sweeps a line gives what the cache holds: blocks, bytes and the charge per held
+       block, and the evictions and misses so far.
+     - The `crossover` line prints the faster path at every point, marked `NOT
+       MONOTONIC`, when some point where the scan is faster lies before one where the
+       bitmap path is.
+     - The suite passes `--iterations 5` explicitly.
+     - **The cache explanation, measured** (1M rows, 273 s wall): by file bytes every
+       table fits (`sel_row` 25 652 blocks of 4 186 bytes, 107 MB; `sel_col` 5 445 blocks
+       of 6 840 bytes, 37 MB; cache 134 MB), but the cache charges a held block's decoded
+       size: about 9 976 bytes a row-format block (13 448 held at capacity) and about 61 994
+       bytes a column block (2 161 held). A bitmap pass touching more blocks than that, in
+       the same order every pass, misses every block under LRU: from 1 % on `sel_col`
+       (4 546–5 445 misses a pass) and from 7 % on `sel_row`; at 0.1 % the candidates touch
+       fewer blocks than the capacity and every pass hits. The row scan misses every
+       block in every pass too (25 652), so on `sel_row` both paths pay the misses; the
+       table-columns scan of `sel_col` and the projection scan read with no block-cache
+       misses, so on `sel_col` only the bitmap path pays them. The crossovers are unchanged (column between 0.1 and 1 %; row and row with
+       projection above 50 %), and every sweep was monotonic.
 
 ## Review log
 

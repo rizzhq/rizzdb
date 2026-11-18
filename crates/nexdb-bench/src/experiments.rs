@@ -2558,10 +2558,10 @@ pub fn lsm_reads(
 }
 
 /// Phase 24 item 0a (exit 5, "the fixed per-query cost, measured"): after the Phase 23 index
-/// kinds, a copy of `items` with a bitmap index on `category` is loaded (the same rows, so the
-/// existing kinds ran without it), and the query kinds run on engines reopened like the
-/// others, each beside the direct call it is compared with: `query point by key` (through
-/// `nexdb_query::execute`) against `point by key`, `query first entry of a category`
+/// kinds, the query kinds run on engines reopened like the others; a copy of `items` with a
+/// bitmap index on `category` (the same rows) is loaded only before the last kind, its own,
+/// so every other kind ran without it. The kinds, each beside the direct call it is compared
+/// with: `query point by key` (through `nexdb_query::execute`) against `point by key`, `query first entry of a category`
 /// (`category = c ORDER BY id LIMIT 1` through `items_category_id`) against `index first
 /// entry of a category` (`Txn::index_range_keep` with `First { n: 1 }`), `plan only` (the
 /// point query's `nexdb_query::plan`), the point query planned and run as two timed steps
@@ -2583,9 +2583,12 @@ fn fixed_cost_kinds(
 ) {
     use nexdb_core::query::Order;
     const COPY: &str = "items_bitmap";
+    const COPY_KIND: &str = "query point by key, bitmap copy";
     // The copy: the generator's rows again (the same seed), every tenth key left out as in
-    // `items`; then its bitmap index, attached before the storage settles.
-    let copy_index = {
+    // `items`; then its bitmap index, attached before the storage settles. Review of items
+    // 0a–0b: built only before the last kind, its own, so no other kind's reopen rebuilds
+    // its bitmap index (which would share their cold passes).
+    let build_copy = || {
         let (cfg, executor) = config();
         let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
         let mut def = crate::data::items_table();
@@ -2694,7 +2697,7 @@ fn fixed_cost_kinds(
             }),
         ),
         (
-            "query point by key, bitmap copy",
+            COPY_KIND,
             present.len(),
             Box::new(|tx, i, _| {
                 execute(tx, &point(COPY, present[i]))
@@ -2704,13 +2707,21 @@ fn fixed_cost_kinds(
         ),
     ];
     let (mut cache, mut bloom) = ([[0u64; 2]; 2], [[0u64; 3]; 2]);
+    assert_eq!(
+        kinds.last().map(|k| k.0),
+        Some(COPY_KIND),
+        "the copy's kind runs last"
+    );
     for (name, n, op) in &kinds {
+        let copy_index = (*name == COPY_KIND).then(build_copy);
         let (cfg, executor) = config();
         let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
-        assert!(
-            engine.wait_for_index(copy_index, engine.visible_ts(), Duration::from_secs(1_800)),
-            "copy index attached after the reopen"
-        );
+        if let Some(i) = copy_index {
+            assert!(
+                engine.wait_for_index(i, engine.visible_ts(), Duration::from_secs(1_800)),
+                "copy index attached after the reopen"
+            );
+        }
         if *name == "query first entry of a category" {
             // The ordered index answers it, as the comparison assumes (not timed).
             let tx = engine.begin_read_only();
@@ -3351,6 +3362,24 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
         tables.len(),
         started.elapsed()
     );
+    // Review of items 0a–0b: each table's size against the block cache (whose unit is a
+    // run's data block), so the misses the lines report can be read against it.
+    let cache_bytes = crate::workload::bench_lsm().cache_bytes();
+    for (kind, name, t, ..) in &tables {
+        let status = engine.lsm_status(*t).unwrap_or_default();
+        #[allow(clippy::cast_precision_loss)]
+        let avg = status.row_run_bytes as f64 / status.row_blocks.max(1) as f64;
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let capacity = (cache_bytes as f64 / avg.max(1.0)) as u64;
+        println!(
+            "facet-sel table={kind} ({name}): {} row-tree blocks, {} run bytes, average block {avg:.0} bytes; block cache {cache_bytes} bytes = about {capacity} such blocks",
+            status.row_blocks, status.row_run_bytes,
+        );
+    }
     let mut points = Vec::new();
     let tx = engine.begin_read_only();
     for (kind, name, _, sel, half, _, _) in &tables {
@@ -3483,6 +3512,15 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                 points.push(point);
             }
         }
+        // What the cache holds after the table's sweeps: its charge per held block against
+        // the run blocks' file bytes above (review of items 0a–0b).
+        let c = engine.lsm_cache_stats();
+        #[allow(clippy::cast_precision_loss)]
+        let charge = c.bytes as f64 / c.blocks.max(1) as f64;
+        println!(
+            "facet-sel cache after table={kind}: {} blocks held, {} bytes ({charge:.0} bytes a block), {} evictions and {} misses so far",
+            c.blocks, c.bytes, c.evictions, c.misses,
+        );
     }
     drop(tx);
     // Each sweep's crossover between the forced paths: the last point where the bitmap path
@@ -3496,8 +3534,29 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
             let faster = |p: &&&FacetSelPoint| p.p50("bitmap") <= p.p50("scan");
             let last_bitmap = of.iter().rev().find(faster).map(|p| p.target);
             let first_scan = of.iter().find(|p| !faster(p)).map(|p| p.target);
+            // Monotonic: every point where the bitmap path is faster lies before every point
+            // where the scan is; otherwise the whole sequence is printed (review of 0a–0b).
+            let monotonic = match (last_bitmap, first_scan) {
+                (Some(b), Some(s)) => b < s,
+                _ => true,
+            };
+            let sequence = if monotonic {
+                String::new()
+            } else {
+                let points: Vec<String> = of
+                    .iter()
+                    .map(|p| {
+                        let who = if faster(&p) { "bitmap" } else { "scan" };
+                        format!("{}% {who}", p.target)
+                    })
+                    .collect();
+                format!(
+                    "; NOT MONOTONIC, faster path per point: {}",
+                    points.join(", ")
+                )
+            };
             println!(
-                "facet-sel crossover table={kind} sweep={sweep}: bitmap faster through {}, scan faster from {}",
+                "facet-sel crossover table={kind} sweep={sweep}: bitmap faster through {}, scan faster from {}{sequence}",
                 last_bitmap.map_or("none".to_owned(), |t| format!("{t}%")),
                 first_scan.map_or("none".to_owned(), |t| format!("{t}%")),
             );
