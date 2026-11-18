@@ -102,3 +102,6 @@ Reported, not gated:
 
 Eight gateway runs (`p21-pre-1..3`, `p21-post-1/2`, `p21-post-4..6`), about $3 (the spec
 estimated $2.5 for six).
+
+
+**Correction (2026-11-18):** this figure was an estimate at about $1 an hour of machine time, never checked against billing. The billing console of `jsedlacek-nexdb-bench` shows Compute Engine at 45.4 Kč (about $2) for all P2 gateway runs through 2026-11-17, about 35 runs, so a run costs about 1.3 Kč (about $0.06) and this phase's runs cost roughly a seventh of the figure above (decision log row 25).

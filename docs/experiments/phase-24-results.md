@@ -277,3 +277,6 @@ and 6:30–6:48 post, its peak RSS 1.83–1.87 GB), 95 minutes in all. At Phase 
 $2.5 for six runs of about 25 minutes, ≈ $1 an hour) that is about $1.6, about $1.8 with the
 instances' start and stop. The spec estimated $1.5–1.8; no repeat was needed (7 662 paced
 facet and 4 271 history samples, both above 2 000).
+
+
+**Correction (2026-11-18):** this figure was an estimate at about $1 an hour of machine time, never checked against billing. The billing console of `jsedlacek-nexdb-bench` shows Compute Engine at 45.4 Kč (about $2) for all P2 gateway runs through 2026-11-17, about 35 runs, so a run costs about 1.3 Kč (about $0.06) and this phase's runs cost roughly a seventh of the figure above (decision log row 25).
