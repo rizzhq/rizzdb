@@ -410,6 +410,10 @@ impl Txn<'_> {
                 hook.run(*i, crate::testing::FacetCapture::Before);
             }
             roots.insert(*i, self.index_capture(def, wait)?);
+            self.engine
+                .index_stats
+                .facet_root_captures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(hook) = hook {
                 hook.run(*i, crate::testing::FacetCapture::After);
             }

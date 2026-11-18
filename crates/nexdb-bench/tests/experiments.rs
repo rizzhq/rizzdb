@@ -347,12 +347,19 @@ fn drop_column_completes_at_small_scale() {
 
 /// Phase 24 item 0b (exit 3): `facet-sel` runs at a small scale: every table, sweep and point
 /// with both forced paths (whose results the experiment checks equal), the selections near
-/// their targets.
+/// their targets. Phase 24b item 0 (exit 6): only the three untimed check passes of each
+/// point convert their answers to rows; the warm-up and timed passes do not.
 #[test]
 fn facet_sel_completes_at_small_scale() {
     let rows = 20_000;
-    let points = experiments::facet_sel(rows, 1, 3);
+    let before = experiments::facet_sel_conversions();
+    let points = experiments::facet_sel(rows, 1, 3, false).expect("facet-sel");
     assert_eq!(points.len(), 3 * 3 * experiments::FACET_SEL_POINTS.len());
+    assert_eq!(
+        experiments::facet_sel_conversions() - before,
+        3 * points.len() as u64,
+        "conversions outside the three check passes"
+    );
     for p in &points {
         // Item 9: the index path (`bitmap`, or `fetch` with the residual), the scan and the
         // automatic choice, whose path is reported.
@@ -381,4 +388,15 @@ fn facet_sel_completes_at_small_scale() {
             assert!(p.result_rows > 1 && p.result_rows <= 21, "{p:?}");
         }
     }
+}
+
+/// Phase 24b item 0 (exit 6): `facet-sel --multi` is refused while the engine has no
+/// multi-column bitmap index (item 10 builds it).
+#[test]
+fn facet_sel_multi_is_refused_before_multi_column_indexes() {
+    let refused = experiments::facet_sel(1_000, 1, 3, true);
+    assert!(
+        matches!(refused, Err(nexdb_core::Error::Unsupported { .. })),
+        "{refused:?}"
+    );
 }

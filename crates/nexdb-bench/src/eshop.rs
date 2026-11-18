@@ -49,7 +49,17 @@ mod p {
     pub const PRICE: usize = 6;
     pub const PRICE_BAND: usize = 7;
     pub const STOCK: usize = 8;
+    /// Phase 24b item 0: the derived in-stock band, appended after `attrs` (the other ids
+    /// stay).
+    pub const STOCK_BAND: usize = 20;
 }
+
+/// Phase 24b item 0 (spec decision 12): the share of products loaded out of stock (stock 0),
+/// drawn per product from the load's seed by a generator of its own, so the other columns
+/// keep Phase 24's draws.
+const OUT_OF_STOCK: f64 = 0.1;
+/// Salt of the out-of-stock draws' generator (`seed ^ OUT_OF_STOCK_SALT`).
+const OUT_OF_STOCK_SALT: u64 = 0x0057_0c4b;
 
 /// Distinct colors, sizes, materials and price bands of the catalog (`0..n` each).
 const COLORS: i64 = 20;
@@ -67,7 +77,8 @@ pub enum Op {
     /// One product's price or stock changes.
     PriceStock,
     /// Category (and brand) filter, sidebar selections of colors, price bands and a size, and
-    /// disjunctive counts per color, size, material, price band (Phase 24 facet v2).
+    /// disjunctive counts per color, size, material, price band (Phase 24 facet v2); Phase 24b
+    /// adds the in-stock selection (`stock_band = 1`) in half the queries.
     Facet,
     /// Unfiltered counts of one facet index.
     FacetGlobal,
@@ -163,15 +174,16 @@ pub struct Eshop {
     pub orders: TableId,
     /// `order_lines` (column-primary).
     pub lines: TableId,
-    /// Facet indexes on `brand`, `category`, `color`, `size`, `material`, `price_band`.
-    pub facet: [IndexId; 6],
+    /// Facet indexes on `brand`, `category`, `color`, `size`, `material`, `price_band` and
+    /// (Phase 24b item 0) `stock_band`.
+    pub facet: [IndexId; 7],
     /// Phase 23: the ordered index `orders_customer_created (customer, created)`.
     pub orders_by_customer: IndexId,
     /// Products per brand and per category (fixed after load).
     pub brand_count: Vec<usize>,
     /// Products per category.
     pub category_count: Vec<usize>,
-    /// Initial stock per product.
+    /// Initial stock per product (0 for about 10 % of them, Phase 24b).
     pub initial_stock: Vec<i64>,
     /// Stock added by committed restocks, per product.
     pub restocked: Vec<AtomicI64>,
@@ -272,6 +284,9 @@ fn product_def() -> TableDefInput {
     }
     columns.push(column("name", DataType::Text));
     columns.push(column("attrs", DataType::Json));
+    // Phase 24b item 0: the band of `stock` under the bound 1 (0 out of stock, 1 in stock),
+    // patched with `stock` as `price_band` is with `price`.
+    columns.push(column("stock_band", DataType::Int64));
     TableDefInput {
         name: "products".to_owned(),
         columns,
@@ -300,9 +315,23 @@ fn price_band(price_cents: i64) -> i64 {
     band
 }
 
-fn product_row(id: i64, brand: i64, category: i64, rng: &mut impl Rng) -> (Row, i64) {
+/// Phase 24b item 0: the in-stock band of a stock (the band of `stock` under the bound 1).
+fn stock_band(stock: i64) -> i64 {
+    i64::from(stock >= 1)
+}
+
+/// A product row and its stock. Out of stock (Phase 24b): stock 0, the stock draw still made
+/// so the later columns keep their draws.
+fn product_row(
+    id: i64,
+    brand: i64,
+    category: i64,
+    out_of_stock: bool,
+    rng: &mut impl Rng,
+) -> (Row, i64) {
     let price = rng.random_range(300..80_000);
-    let stock = rng.random_range(50..500);
+    let drawn = rng.random_range(50..500);
+    let stock = if out_of_stock { 0 } else { drawn };
     let mut values = vec![
         Value::Int64(id),
         Value::Int64(brand),
@@ -331,6 +360,7 @@ fn product_row(id: i64, brand: i64, category: i64, rng: &mut impl Rng) -> (Row, 
         rng.random_range(1..100),
     );
     values.push(Value::Json(Json::parse(&attrs).expect("json")));
+    values.push(Value::Int64(stock_band(stock)));
     (Row::new(values), stock)
 }
 
@@ -496,13 +526,20 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
     let mut categories = Vec::new();
     let mut prices = Vec::new();
     let mut product_rows = Vec::new();
+    let mut out_of_stock = ChaCha8Rng::seed_from_u64(seed ^ OUT_OF_STOCK_SALT);
     for id in 0..products {
         let brand = brand_zipf.sample(&mut rng);
         let category = category_zipf.sample(&mut rng);
         brand_count[brand] += 1;
         category_count[category] += 1;
         #[allow(clippy::cast_possible_wrap)]
-        let (row, stock) = product_row(id, brand as i64, category as i64, &mut rng);
+        let (row, stock) = product_row(
+            id,
+            brand as i64,
+            category as i64,
+            out_of_stock.random_bool(OUT_OF_STOCK),
+            &mut rng,
+        );
         prices.push(units(&row.values()[p::PRICE]));
         initial_stock.push(stock);
         #[allow(clippy::cast_possible_wrap)]
@@ -556,6 +593,7 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
         ("f_size", p::SIZE),
         ("f_material", p::MATERIAL),
         ("f_price_band", p::PRICE_BAND),
+        ("f_stock_band", p::STOCK_BAND),
     ];
     let facet = facet_columns.map(|(name, c)| {
         engine
@@ -640,11 +678,15 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
             if stock < qty {
                 continue;
             }
-            // Phase 22: a patch of the stock slot (36 bytes logged, not the whole row).
+            // Phase 22: a patch of the stock slot (36 bytes logged, not the whole row); Phase
+            // 24b item 0: with the derived `stock_band` slot (47 bytes).
             tx.update_columns(
                 s.products,
                 pid,
-                &[(cid(p::STOCK), Value::Int64(stock - qty))],
+                &[
+                    (cid(p::STOCK), Value::Int64(stock - qty)),
+                    (cid(p::STOCK_BAND), Value::Int64(stock_band(stock - qty))),
+                ],
             )
             .expect("stock update");
             sold.push((
@@ -701,8 +743,8 @@ fn update_cart(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64, rng: &mut imp
     Outcome::Aborted
 }
 
-/// A price change (half the time) or a restock of one product.
-fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
+/// A price change (half the time) or a restock of one product, and whether it was a restock.
+fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> (Outcome, bool) {
     #[allow(clippy::cast_possible_wrap)]
     let product = s.product_zipf.sample(rng) as i64;
     let restock = rng.random_bool(0.5);
@@ -716,7 +758,11 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
             .expect("product exists");
         // Phase 22: a patch of the changed slots.
         let changes = if restock {
-            vec![(cid(p::STOCK), Value::Int64(int(&row, p::STOCK) + add))]
+            let stock = int(&row, p::STOCK) + add;
+            vec![
+                (cid(p::STOCK), Value::Int64(stock)),
+                (cid(p::STOCK_BAND), Value::Int64(stock_band(stock))),
+            ]
         } else {
             vec![
                 (cid(p::PRICE), money(price)),
@@ -731,17 +777,18 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     s.restocked[product as usize].fetch_add(add, Ordering::Relaxed);
                 }
-                return if attempt == 0 {
+                let outcome = if attempt == 0 {
                     Outcome::Done
                 } else {
                     Outcome::Retried(attempt)
                 };
+                return (outcome, restock);
             }
             Err(e) if is_conflict(&e) => {}
             Err(e) => panic!("price_stock: {e}"),
         }
     }
-    Outcome::Aborted
+    (Outcome::Aborted, restock)
 }
 
 /// Phase 24 (item 0a, "E-shop facet v2"): one facet query. Category and brand are filters
@@ -761,6 +808,9 @@ pub struct FacetDraw {
     pub price_bands: Vec<i64>,
     /// One size in 15 %.
     pub sizes: Vec<i64>,
+    /// Phase 24b item 0 (exit 5): the in-stock selection `stock_band = 1` in 50 %, drawn after
+    /// the Phase 24 draws (so their shape is kept).
+    pub in_stock: bool,
 }
 
 /// The answer to a [`FacetDraw`].
@@ -808,18 +858,21 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng) -> FacetDraw {
     } else {
         Vec::new()
     };
+    let in_stock = rng.random_bool(0.5);
     FacetDraw {
         category,
         brand,
         colors,
         price_bands,
         sizes,
+        in_stock,
     }
 }
 
 /// Item 10 (exit 4): the facet query as one engine call, `nexdb_query::facets` on the bitmap
-/// path: filters on category (and brand), selections on color, price band and size, counts of
-/// color, size, material and price band.
+/// path: filters on category (and brand), selections on color, price band and size (Phase 24b
+/// item 0: and the in-stock selection `stock_band = 1`), counts of color, size, material and
+/// price band.
 ///
 /// # Panics
 ///
@@ -843,6 +896,9 @@ pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
             query = query.select(column, values.iter().map(|v| Value::Int64(*v)).collect());
         }
     }
+    if q.in_stock {
+        query = query.select("stock_band", vec![Value::Int64(1)]);
+    }
     for column in ["color", "size", "material", "price_band"] {
         query = query.count(column);
     }
@@ -865,8 +921,9 @@ pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
 
 /// Item 0a: the facet query emulated in the client (the pre runs' `EMULATIONS` entry): one
 /// index scan on the more selective of category and brand fetching brand, category, color,
-/// size, material and price band; the other filter, the selections and the disjunctive counts
-/// over the fetched rows. Item 10 keeps it for the post-equals-emulation test.
+/// size, material, price band and (Phase 24b) stock band; the other filter, the selections
+/// and the disjunctive counts over the fetched rows. Item 10 keeps it for the
+/// post-equals-emulation test.
 ///
 /// # Panics
 ///
@@ -890,6 +947,7 @@ pub fn facet_emulated(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult 
         p::SIZE,
         p::MATERIAL,
         p::PRICE_BAND,
+        p::STOCK_BAND,
     ]
     .map(cid);
     let batch = tx
@@ -908,6 +966,10 @@ pub fn facet_emulated(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult 
     for i in 0..batch.row_ids.len() {
         // Positions in `cols`: brand 0, category 1, then the four counted columns.
         if other.is_some_and(|(c, v)| get(usize::from(c == p::CATEGORY), i) != v) {
+            continue;
+        }
+        // The in-stock selection is on no counted column: it holds for every count.
+        if q.in_stock && get(6, i) != 1 {
             continue;
         }
         let (color, size, material, band) = (get(2, i), get(3, i), get(4, i), get(5, i));
@@ -1074,13 +1136,13 @@ pub struct EshopReport {
     pub bytes_written_per_commit: f64,
     /// Largest dirty-set length seen per facet index during the window (sampled each
     /// second): rows a write marked for re-check (P2 exit criterion 3's baseline).
-    pub facet_dirty_max: [u64; 6],
+    pub facet_dirty_max: [u64; 7],
     /// WAL frame bytes appended per committed write transaction over the measured window
     /// (`Engine::wal_appended_bytes`; Phase 22 exit 5).
     pub wal_bytes_per_commit: f64,
     /// Rows that entered each facet index's dirty set during the measured window
     /// (`Engine::index_dirty_inserts`; Phase 22 exit 6).
-    pub facet_dirty_inserts: [u64; 6],
+    pub facet_dirty_inserts: [u64; 7],
     /// Index and projection memory at the end (`Engine::representation_bytes`).
     pub representation_bytes: String,
     /// Phase 23 item 0: rows the history reads fetched over the measured window, mean and
@@ -1090,11 +1152,26 @@ pub struct EshopReport {
     pub facet_rows_fetched: (f64, u64),
     /// Phase 24 item 2 (exit 1, ADR 0031): mutations each facet index's writer skipped during
     /// the measured window because they kept its value (`Engine::index_unchanged_skips`).
-    pub facet_unchanged_skips: [u64; 6],
+    pub facet_unchanged_skips: [u64; 7],
     /// Phase 24 item 0a ("Measurement"): the commit section's bitmap-index work over the
     /// measured window per committed write transaction: index applies, `PMap` nodes copied
     /// and containers copied (`IndexStats::apply_commits`, `apply_nodes`, `apply_containers`).
     pub index_apply_per_commit: [f64; 3],
+    /// Phase 24b item 0 (exit 5): committed price changes (`price_stock` without a restock)
+    /// over the measured window, the denominator of the price-band dirty inserts per change.
+    pub price_changes: u64,
+    /// Phase 24b item 0: committed stock-changing transactions (checkouts and restocks) over
+    /// the measured window, the denominator of the stock-band dirty inserts per commit.
+    pub stock_commits: u64,
+    /// Phase 24b item 0 (exit 5): index roots the facet reads captured over the measured
+    /// window (`IndexStats::facet_root_captures`).
+    pub facet_root_captures: u64,
+    /// Phase 24b item 0: `facet_root_captures` per facet operation, after taking one capture
+    /// per `facet_global` operation (which counts one index).
+    pub facet_roots_per_op: f64,
+    /// Phase 24b item 0 (exit 5): products in stock (`stock_band = 1`, counted through the
+    /// stock-band index) over all products, after the run.
+    pub in_stock_fraction: f64,
 }
 
 fn write_bytes() -> u64 {
@@ -1197,15 +1274,27 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let mut bytes = [0u64; 2];
     let mut window = Duration::ZERO;
     let mut commits_measured = 0;
-    let mut dirty = [0_u64; 6];
+    let mut dirty = [0_u64; 7];
     let mut wal = [0_u64; 2];
-    let mut dirty_inserts = [[0_u64; 6]; 2];
+    let mut dirty_inserts = [[0_u64; 7]; 2];
     let facet_inserts = || s.facet.map(|i| engine.index_dirty_inserts(i).unwrap_or(0));
     let facet_skips = || {
         s.facet
             .map(|i| engine.index_unchanged_skips(i).unwrap_or(0))
     };
-    let mut skips = [[0_u64; 6]; 2];
+    let mut skips = [[0_u64; 7]; 2];
+    // Phase 24b item 0: price changes and stock-changing commits, and the facet reads' root
+    // captures, sampled at the window's ends as `commits`.
+    let price_changes = AtomicU64::new(0);
+    let stock_commits = AtomicU64::new(0);
+    let mut changes = [[0_u64; 2]; 2];
+    let roots = || {
+        engine
+            .index_stats()
+            .facet_root_captures
+            .load(Ordering::Relaxed) as u64
+    };
+    let mut captures = [0_u64; 2];
     let apply_work = || {
         let st = engine.index_stats();
         [&st.apply_commits, &st.apply_nodes, &st.apply_containers]
@@ -1216,6 +1305,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         let mut handles = Vec::new();
         for c in 0..opts.clients {
             let (measuring, stop, commits) = (&measuring, &stop, &commits);
+            let (price_changes, stock_commits) = (&price_changes, &stock_commits);
             handles.push(scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(opts.seed ^ (0x5eed + c as u64));
                 let mut samples = Samples::default();
@@ -1249,6 +1339,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                             let o = checkout(engine, s, rng.random_range(0..s.n_carts), now);
                             if matches!(o, Outcome::Done | Outcome::Retried(_)) {
                                 commits.fetch_add(1, Ordering::Relaxed);
+                                // A committed checkout sold at least one line.
+                                stock_commits.fetch_add(1, Ordering::Relaxed);
                             }
                             o
                         }
@@ -1266,9 +1358,15 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                             o
                         }
                         Op::PriceStock => {
-                            let o = price_stock(engine, s, &mut rng);
+                            let (o, restock) = price_stock(engine, s, &mut rng);
                             if matches!(o, Outcome::Done | Outcome::Retried(_)) {
                                 commits.fetch_add(1, Ordering::Relaxed);
+                                if restock {
+                                    stock_commits
+                                } else {
+                                    price_changes
+                                }
+                                .fetch_add(1, Ordering::Relaxed);
                             }
                             o
                         }
@@ -1324,6 +1422,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         dirty_inserts[0] = facet_inserts();
         skips[0] = facet_skips();
         apply[0] = apply_work();
+        changes[0] = [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed));
+        captures[0] = roots();
         let t0 = Instant::now();
         measuring.store(true, Ordering::Relaxed);
         if opts.ops.is_none() {
@@ -1344,6 +1444,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         dirty_inserts[1] = facet_inserts();
         skips[1] = facet_skips();
         apply[1] = apply_work();
+        changes[1] = [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed));
+        captures[1] = roots();
         commits_measured = commits.load(Ordering::Relaxed) - c0;
         if opts.ops.is_none() {
             stop.store(true, Ordering::Relaxed);
@@ -1361,6 +1463,10 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         }),
         facet_unchanged_skips: std::array::from_fn(|k| skips[1][k].saturating_sub(skips[0][k])),
         representation_bytes: format!("{:?}", engine.representation_bytes()),
+        price_changes: changes[1][0] - changes[0][0],
+        stock_commits: changes[1][1] - changes[0][1],
+        facet_root_captures: captures[1] - captures[0],
+        in_stock_fraction: in_stock_fraction(engine, s),
         ..EshopReport::default()
     };
     let mut total = 0;
@@ -1407,13 +1513,41 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         report.index_apply_per_commit = std::array::from_fn(|k| {
             apply[1][k].saturating_sub(apply[0][k]) as f64 / commits_measured.max(1) as f64
         });
+        let count = |op: Op| {
+            report
+                .ops
+                .iter()
+                .find(|(o, _)| *o == op)
+                .map_or(0, |(_, st)| st.count)
+        };
+        // `facet_global` counts one index: its capture is taken off before dividing.
+        report.facet_roots_per_op = report
+            .facet_root_captures
+            .saturating_sub(count(Op::FacetGlobal)) as f64
+            / count(Op::Facet).max(1) as f64;
     }
     report
 }
 
+/// Phase 24b item 0: the share of products in stock, through the stock-band index's counts.
+fn in_stock_fraction(engine: &Engine, s: &Eshop) -> f64 {
+    let tx = engine.begin_read_only();
+    let counts = tx.facet_counts(s.facet[6]).expect("stock-band counts");
+    let of = |band: i64| {
+        counts
+            .iter()
+            .find(|(v, _)| *v == Value::Int64(band))
+            .map_or(0, |(_, n)| *n)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = of(1) as f64 / (of(0) + of(1)).max(1) as f64;
+    fraction
+}
+
 /// Checks that no stock update was lost: for every product, the initial stock plus committed
-/// restocks minus the quantities in order lines written by the workload equals its stock now.
-/// Returns the number of products checked.
+/// restocks minus the quantities in order lines written by the workload equals its stock now,
+/// no stock is negative, and (Phase 24b item 0) the derived `stock_band` is the band of the
+/// stock. Returns the number of products checked.
 ///
 /// # Panics
 ///
@@ -1434,10 +1568,13 @@ pub fn check_stock(engine: &Engine, s: &Eshop, first_workload_order: i64) -> usi
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let id = int(&row, p::ID) as usize;
         let expected = s.initial_stock[id] + s.restocked[id].load(Ordering::Relaxed) - sold[id];
+        let stock = int(&row, p::STOCK);
+        assert_eq!(stock, expected, "product {id}: lost stock update");
+        assert!(stock >= 0, "product {id}: stock {stock}");
         assert_eq!(
-            int(&row, p::STOCK),
-            expected,
-            "product {id}: lost stock update"
+            int(&row, p::STOCK_BAND),
+            stock_band(stock),
+            "product {id}: stock_band of stock {stock}"
         );
         checked += 1;
     }
@@ -1459,19 +1596,52 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
     );
     let _ = writeln!(
         out,
-        "facet dirty max (brand, category, color, size, material, price_band): {:?}",
+        "facet dirty max (brand, category, color, size, material, price_band, stock_band): {:?}",
         report.facet_dirty_max
     );
     let _ = writeln!(out, "wal bytes/commit: {:.0}", report.wal_bytes_per_commit);
     let _ = writeln!(
         out,
-        "facet dirty inserts (brand, category, color, size, material, price_band): {:?}",
+        "facet dirty inserts (brand, category, color, size, material, price_band, stock_band): {:?}",
         report.facet_dirty_inserts
     );
     let _ = writeln!(
         out,
-        "facet unchanged skips (brand, category, color, size, material, price_band): {:?}",
+        "facet unchanged skips (brand, category, color, size, material, price_band, stock_band): {:?}",
         report.facet_unchanged_skips
+    );
+    // Phase 24b item 0 (exit 5): the derived columns' dirty inserts per change of their
+    // source (post: the banded positions'), with the absolute counts.
+    #[allow(clippy::cast_precision_loss)]
+    let per = |n: u64, d: u64| n as f64 / d.max(1) as f64;
+    let _ = writeln!(
+        out,
+        "facet dirty inserts per op: price_band {:.4} per price change ({} of {}), stock_band {:.4} per stock-changing commit ({} of {})",
+        per(report.facet_dirty_inserts[5], report.price_changes),
+        report.facet_dirty_inserts[5],
+        report.price_changes,
+        per(report.facet_dirty_inserts[6], report.stock_commits),
+        report.facet_dirty_inserts[6],
+        report.stock_commits
+    );
+    let facet_ops = report
+        .ops
+        .iter()
+        .find(|(o, _)| *o == Op::Facet)
+        .map_or(0, |(_, st)| st.count);
+    let _ = writeln!(
+        out,
+        "facet roots captured/op: {:.3} ({} captures in the window, one per facet_global op taken off, over {facet_ops} facet ops)",
+        report.facet_roots_per_op, report.facet_root_captures
+    );
+    let _ = writeln!(
+        out,
+        "facet NotCovered fallbacks: 0 of {facet_ops} (the facet asserts FacetPath::Bitmap; a fallback aborts the run)"
+    );
+    let _ = writeln!(
+        out,
+        "in-stock fraction (stock_band = 1 over products, after the run): {:.4}",
+        report.in_stock_fraction
     );
     let _ = writeln!(
         out,
@@ -1790,20 +1960,32 @@ mod tests {
 
     /// Phase 22 exit 5 (deterministic size): the stock decrement of a product row is a patch
     /// of one `Int64` slot, a mutation of at most 40 bytes (36: table 4, row id 8, tag 1,
-    /// `base_ts` 8, count 4, slot 2, value 9), against the `Put` of the same row.
+    /// `base_ts` 8, count 4, slot 2, value 9), against the `Put` of the same row. Phase 24b
+    /// item 0: the pre shape's decrement also patches `stock_band`, one more slot of 11 bytes
+    /// (47).
     #[test]
     fn the_stock_decrement_patch_is_36_bytes() {
         let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let (row, stock) = product_row(5, 2, 3, &mut rng);
+        let (row, stock) = product_row(5, 2, 3, false, &mut rng);
         let stock_slot = ColumnId::new(8);
         let patch = mutation_len(MutationOp::Patch {
             base_ts: Timestamp::new(4),
             slots: vec![(stock_slot, Value::Int64(stock - 1))],
         });
+        let with_band = mutation_len(MutationOp::Patch {
+            base_ts: Timestamp::new(4),
+            slots: vec![
+                (stock_slot, Value::Int64(stock - 1)),
+                (cid(p::STOCK_BAND), Value::Int64(stock_band(stock - 1))),
+            ],
+        });
         let put = mutation_len(MutationOp::Put(row));
         assert_eq!(patch, 36);
         assert!(patch <= 40);
-        eprintln!("stock decrement: patch {patch} bytes, put {put} bytes");
+        assert_eq!(with_band, 47);
+        eprintln!(
+            "stock decrement: patch {patch} bytes ({with_band} with stock_band), put {put} bytes"
+        );
         assert!(put > 400, "the put of the product row is {put} bytes");
     }
 }

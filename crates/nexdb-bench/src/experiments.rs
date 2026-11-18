@@ -2,7 +2,7 @@
 //! function prints its numbers and returns them; thresholds are applied by the caller.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3274,13 +3274,33 @@ fn facet_sel_table(name: &str) -> nexdb_core::TableDefInput {
 /// forced path's (exit 3's 1.25 × gate). Prints one line per point and each sweep's crossover,
 /// and returns the points.
 ///
+/// Phase 24b item 0 (exit 6): a timed pass times the engine call only (`execute_traced` or
+/// `nexdb_query::facets`); the conversion of the answer to rows and the result check are
+/// outside it ([`facet_sel_conversions`]). `multi` (`--multi`) asks for each table's `sel`,
+/// `half` and `f` as one three-position index; this build has no multi-column bitmap index,
+/// so it is refused (Phase 24b post adds it).
+///
+/// # Errors
+///
+/// `Unsupported` for `multi`.
+///
 /// # Panics
 ///
 /// On engine errors, if the paths answer differently, or if a query is not answered by its
 /// forced path.
 #[allow(clippy::too_many_lines)]
-pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> {
+pub fn facet_sel(
+    rows: i64,
+    iterations: usize,
+    seed: u64,
+    multi: bool,
+) -> nexdb_core::Result<Vec<FacetSelPoint>> {
     use nexdb_core::ColumnId;
+    if multi {
+        return Err(nexdb_core::Error::Unsupported {
+            message: "facet-sel --multi: this build has no multi-column bitmap index".to_owned(),
+        });
+    }
     const TABLES: [(&str, &str); 3] = [
         ("row", "sel_row"),
         ("row+projection", "sel_proj"),
@@ -3379,6 +3399,9 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
         tables.len(),
         started.elapsed()
     );
+    println!(
+        "facet-sel timing: the engine call only (execute_traced or nexdb_query::facets); the conversion to rows and the result check are untimed (Phase 24b item 0); variant: three single-column indexes per table"
+    );
     // Review of items 0a–0b: each table's size against the block cache (whose unit is a
     // run's data block), so the misses the lines report can be read against it.
     let cache_bytes = crate::workload::bench_lsm().cache_bytes();
@@ -3475,10 +3498,11 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                 // Untimed, the scan first: the passes below start from the index path's blocks.
                 for k in [1, 0, 2] {
                     let (label, path) = &paths[k];
-                    let (mut got, answered) = q.run(&tx, *path);
+                    let answer = q.checked(&tx, *path);
                     if *label == "auto" {
-                        auto_path = answered;
+                        auto_path = answer.path();
                     }
+                    let mut got = answer.into_rows();
                     got.sort();
                     result_rows = got.len();
                     match &expected {
@@ -3500,11 +3524,13 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                 };
                 let mut samples: Vec<Vec<Duration>> = vec![Vec::new(); paths.len()];
                 let mut totals = vec![[0_u64; 2]; paths.len()];
+                // Phase 24b item 0 (exit 6): only the engine call is timed; the answer is
+                // dropped unconverted, outside the timed span.
                 let mut timed = |k: usize| {
                     let before = work_now();
-                    let t = Instant::now();
-                    std::hint::black_box(q.run(&tx, paths[k].1));
-                    samples[k].push(t.elapsed());
+                    let (elapsed, answer) = q.timed(&tx, paths[k].1);
+                    samples[k].push(elapsed);
+                    drop(std::hint::black_box(answer));
                     let after = work_now();
                     for (total, (a, b)) in totals[k].iter_mut().zip(after.iter().zip(before)) {
                         *total += a - b;
@@ -3516,7 +3542,7 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                 );
                 let (partner, other) = if took_scan { (1, 0) } else { (0, 1) };
                 let alone = |timed: &mut dyn FnMut(usize)| {
-                    std::hint::black_box(q.run(&tx, paths[other].1));
+                    std::hint::black_box(q.timed(&tx, paths[other].1));
                     for _ in 0..iterations {
                         timed(other);
                     }
@@ -3525,7 +3551,7 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
                     alone(&mut timed);
                 }
                 for k in [partner, 2] {
-                    std::hint::black_box(q.run(&tx, paths[k].1));
+                    std::hint::black_box(q.timed(&tx, paths[k].1));
                 }
                 for _ in 0..iterations {
                     timed(partner);
@@ -3677,7 +3703,7 @@ pub fn facet_sel(rows: i64, iterations: usize, seed: u64) -> Vec<FacetSelPoint> 
     }
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
-    points
+    Ok(points)
 }
 
 /// A [`facet_sel`] sweep's query: a planner query (the lookup) or a facet query.
@@ -3693,39 +3719,99 @@ enum SelPath {
     Facets(Option<FacetPath>),
 }
 
+/// A [`facet_sel`] query's answer as the engine returned it, before any conversion: the
+/// planner's `ResultSet` and trace, or the facet counts and path.
+enum SelAnswer {
+    Lookup(nexdb_core::query::ResultSet, nexdb_query::Trace),
+    Facets(nexdb_txn::FacetCounts, FacetPath),
+}
+
+/// Phase 24b item 0 (exit 6): `SelAnswer::into_rows` conversions, which the timed passes never
+/// make (the test checks the count).
+static SEL_CONVERSIONS: AtomicU64 = AtomicU64::new(0);
+
+/// `SelAnswer::into_rows` conversions so far in this process (Phase 24b item 0: only the
+/// untimed result checks convert, three per sweep and point).
+pub fn facet_sel_conversions() -> u64 {
+    SEL_CONVERSIONS.load(Ordering::Relaxed)
+}
+
 impl SelQuery {
-    /// Runs the query on `path`: its result as rows (a facet query's `matched`, then per
-    /// counted value `(value, rows)`) and the path that answered. A forced path must answer
-    /// without a fallback; an automatic plan must not fall back.
-    fn run(&self, tx: &nexdb_txn::Txn<'_>, path: SelPath) -> (Vec<Vec<Value>>, String) {
+    /// Runs the query on `path` and times only the engine call (Phase 24b item 0, exit 6:
+    /// `execute_traced` or `nexdb_query::facets`; no conversion and no check in the timed
+    /// span): the elapsed time and the answer.
+    fn timed(&self, tx: &nexdb_txn::Txn<'_>, path: SelPath) -> (Duration, SelAnswer) {
         match (self, path) {
             (Self::Lookup(q), SelPath::Query(force)) => {
                 let mut q = q.clone();
                 q.force = force;
-                let (result, trace) = execute_traced(tx, &q).expect("lookup");
-                assert!(
-                    force.is_none_or(|f| f == trace.path) && !trace.fallback,
-                    "{force:?}: {trace:?}"
-                );
-                (result.to_rows(), format!("{:?}", trace.path))
+                let t = Instant::now();
+                let answer = execute_traced(tx, &q);
+                let elapsed = t.elapsed();
+                let (result, trace) = answer.expect("lookup");
+                (elapsed, SelAnswer::Lookup(result, trace))
             }
             (Self::Facets(q), SelPath::Facets(force)) => {
                 let mut q = q.clone();
                 q.force = force;
-                let (counts, answered) = nexdb_query::facets(tx, &q).expect("facets");
-                assert!(
-                    force.is_none_or(|f| f == answered),
-                    "{force:?}: {answered:?}"
-                );
+                let t = Instant::now();
+                let answer = nexdb_query::facets(tx, &q);
+                let elapsed = t.elapsed();
+                let (counts, answered) = answer.expect("facets");
+                (elapsed, SelAnswer::Facets(counts, answered))
+            }
+            _ => unreachable!("a sweep's paths match its query"),
+        }
+    }
+
+    /// Runs the query on `path` untimed and checks the path: a forced path must answer
+    /// without a fallback; an automatic plan must not fall back. Returns the answer.
+    fn checked(&self, tx: &nexdb_txn::Txn<'_>, path: SelPath) -> SelAnswer {
+        let (_, answer) = self.timed(tx, path);
+        answer.check(path);
+        answer
+    }
+}
+
+impl SelAnswer {
+    /// The path check of [`SelQuery::checked`].
+    fn check(&self, path: SelPath) {
+        match (self, path) {
+            (Self::Lookup(_, trace), SelPath::Query(force)) => assert!(
+                force.is_none_or(|f| f == trace.path) && !trace.fallback,
+                "{force:?}: {trace:?}"
+            ),
+            (Self::Facets(_, answered), SelPath::Facets(force)) => assert!(
+                force.is_none_or(|f| f == *answered),
+                "{force:?}: {answered:?}"
+            ),
+            _ => unreachable!("a sweep's paths match its query"),
+        }
+    }
+
+    /// The path that answered.
+    fn path(&self) -> String {
+        match self {
+            Self::Lookup(_, trace) => format!("{:?}", trace.path),
+            Self::Facets(_, answered) => format!("{answered:?}"),
+        }
+    }
+
+    /// The result as rows (a facet query's `matched`, then per counted value `(value,
+    /// rows)`), counted in [`facet_sel_conversions`]. Never inside a timed span.
+    fn into_rows(self) -> Vec<Vec<Value>> {
+        SEL_CONVERSIONS.fetch_add(1, Ordering::Relaxed);
+        match self {
+            Self::Lookup(result, _) => result.to_rows(),
+            Self::Facets(counts, _) => {
                 let mut rows = vec![vec![Value::Int64(
                     i64::try_from(counts.matched).expect("fits"),
                 )]];
                 for (v, n) in counts.columns.into_iter().flatten() {
                     rows.push(vec![v, Value::Int64(i64::try_from(n).expect("fits"))]);
                 }
-                (rows, format!("{answered:?}"))
+                rows
             }
-            _ => unreachable!("a sweep's paths match its query"),
         }
     }
 }

@@ -653,10 +653,24 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                         .filter(|(_, row)| conds.iter().all(|c| holds(row, c)))
                         .map(|(id, row)| project(*id, row))
                         .collect();
+                    let roots = || {
+                        e.index_stats()
+                            .facet_root_captures
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    };
+                    let roots_before = roots();
                     let got = batch_rows(&txn.bitmap_scan(&scan, &columns).unwrap());
                     assert_eq!(got, want, "{what}: bitmap_scan {conds:?}");
                     let tried = batch_rows(&txn.try_bitmap_scan(&scan, &columns).unwrap());
                     assert_eq!(tried, want, "{what}: try_bitmap_scan");
+                    // Phase 24b item 0: one root capture per involved index and call.
+                    let involved: std::collections::BTreeSet<usize> =
+                        conds.iter().map(|(c, _)| *c).collect();
+                    assert_eq!(
+                        roots() - roots_before,
+                        2 * involved.len(),
+                        "{what}: facet_root_captures of two bitmap scans"
+                    );
                     let captures = e
                         .index_stats()
                         .estimate_captures
@@ -684,6 +698,20 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                             wanted.push(c);
                         }
                     }
+                    let involved: std::collections::BTreeSet<usize> = r
+                        .filters
+                        .iter()
+                        .chain(&r.selections)
+                        .map(|(c, _)| *c)
+                        .chain(r.counts.iter().copied())
+                        .collect();
+                    let roots_before = roots();
+                    txn.facet_counts_filtered(&request).unwrap();
+                    assert_eq!(
+                        roots() - roots_before,
+                        involved.len(),
+                        "{what}: facet_root_captures of a facet request {r:?}"
+                    );
                     let fetched = batch_rows(&txn.facet_candidates(&request, &wanted).unwrap());
                     let tried = batch_rows(&txn.try_facet_candidates(&request, &wanted).unwrap());
                     assert_eq!(tried, fetched, "{what}: try_facet_candidates");

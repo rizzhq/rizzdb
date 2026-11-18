@@ -208,6 +208,10 @@ pub struct IndexStats {
     /// `Txn::facet_candidates_estimate`, one per root (the planner's plan-time cost; a query
     /// the primary-key or ordered-index rule answers captures none).
     pub estimate_captures: AtomicUsize,
+    /// Phase 24b item 0 (a measurement counter): index roots captured by the reads that build
+    /// facet sets (`Txn::facet_counts_filtered`, `Txn::bitmap_scan`, `Txn::facet_candidates`
+    /// and their `try_` forms), one per involved index and call; not the estimates' captures.
+    pub facet_root_captures: AtomicUsize,
     /// Phase 24 item 1 (Phase 23 review, L1): entries asked of the storage by ordered-index
     /// reads, the sum of every chunk's `max` (a work counter).
     pub ordered_entries_asked: AtomicUsize,

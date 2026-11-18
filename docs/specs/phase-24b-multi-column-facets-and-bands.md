@@ -781,7 +781,7 @@ acceptance test exists and fails without the change.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Bench pre shape: about 10 % of products out of stock, `stock_band`, `f_stock_band`, in-stock selection, report lines per op, `IndexStats::facet_root_captures`; `facet-sel` harness fix and `--multi` flag (refused pre); runs `p24b-pre-1..3` | Emulation-vs-oracle and hand-computed tests with the selection; `facet_sel_completes_at_small_scale`; dry run of the suite; pre runs in the bucket with kernels; `check_stock` with out-of-stock products | Phase 24 closed | Pending | |
+| 0 | Bench pre shape: about 10 % of products out of stock, `stock_band`, `f_stock_band`, in-stock selection, report lines per op, `IndexStats::facet_root_captures`; `facet-sel` harness fix and `--multi` flag (refused pre); runs `p24b-pre-1..3` | Emulation-vs-oracle and hand-computed tests with the selection; `facet_sel_completes_at_small_scale`; dry run of the suite; pre runs in the bucket with kernels; `check_stock` with out-of-stock products | Phase 24 closed | Implemented (note 1; pre runs pending) | |
 | 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Pending | |
 | 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Pending | |
 | 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Pending | |
@@ -847,6 +847,87 @@ is at least as large, so the lower ratio is not assumed.
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+1. **Item 0.** One engine change, a measurement counter; the rest is bench code.
+   - **`IndexStats::facet_root_captures`** (Relaxed, `crates/nexdb-txn/src/index.rs`): counted
+     in `Txn::facet_sets` (`crates/nexdb-txn/src/facets.rs`), once per involved index and
+     call, after its capture. Every reader that builds facet sets counts:
+     `facet_counts_filtered`, `bitmap_scan`, `facet_candidates` and their `try_` forms. The
+     estimates' captures stay in `estimate_captures`, and `Txn::facet_counts` (the unfiltered
+     single-index call) is not counted. Test: `bitmap_scans_and_candidates_equal_a_scan_oracle`
+     (`crates/nexdb-txn/tests/facets.rs`, three storages) checks two bitmap scans capture
+     `2 ×` the distinct condition indexes and a facet request the distinct indexes of its
+     filters, selections and counts.
+   - **E-shop pre shape** (`crates/nexdb-bench/src/eshop.rs`): `stock_band` (`Int64`) is
+     appended after `attrs` as column 20, so `stock` stays column 8 and the other ids stay.
+     It is the band of `stock` under `[1]` (`stock_band(stock) = stock ≥ 1`). Checkout and
+     restock patch it with `stock`, always both slots, as `price_stock` always patches
+     `price_band` with `price`. The checkout's stock patch is therefore 47 bytes, not 36
+     (`the_stock_decrement_patch_is_36_bytes` checks both). The seventh index is
+     `f_stock_band`, created last, so `Eshop::facet` is `[IndexId; 7]` and every per-index
+     report line has seven entries, in the order brand, category, color, size, material,
+     price_band, stock_band.
+   - **Out of stock** (decision 12): each product is out of stock with probability 0.1, drawn
+     from a generator of its own, `ChaCha8Rng::seed_from_u64(seed ^ 0x0057_0c4b)`, one draw
+     per product in id order. `product_row` still makes its stock draw and then uses 0, so
+     every other column has Phase 24's values for the same seed. Checkout skips such
+     lines already (`stock < qty`). `check_stock` now also checks that no stock is negative
+     and that `stock_band` is the band of `stock` for every product. The smoke test
+     checks that 60–140 of 1 000 products load out of stock.
+   - **In-stock selection:** `FacetDraw::in_stock`, drawn with probability 0.5 after the
+     Phase 24 draws. `facet_of` adds `select("stock_band", [1])` after the other selections,
+     and `facet_emulated` fetches `stock_band` too and drops out-of-stock rows before every
+     count, since the selection is on no counted column. `facet_emulation_equals_a_scan_oracle`
+     adds the selection to its oracle and checks two things: 100–200 of the 300 draws have
+     it, and on more than 10 queries the selection lowers `matched`. Its every-selection
+     queries set it. `facet_emulation_matches_hand_computed_counts` makes product 1 out of
+     stock and checks literal counts for the same query with the selection.
+   - **Report lines** (`render`), all over the measured window, as `commits`:
+     - `facet dirty inserts per op: price_band P per price change (I of N), stock_band S per
+       stock-changing commit (I of N)`. A *price change* is a committed `price_stock` that
+       was not a restock. A *stock-changing commit* is a committed checkout (it sold at least
+       one line) or a committed restock. Both are counted at commit, and their window
+       deltas are sampled with the dirty-insert counters. Post (item 10) reads the price and
+       stock positions' counters into this line.
+     - `facet roots captured/op: R (C captures in the window, one per facet_global op taken
+       off, over N facet ops)`: `(Δ facet_root_captures − facet_global ops) / facet ops`.
+       `facet_global` counts one index (one capture) in pre and post. The counter is
+       engine-wide, so an operation that straddles a window edge can be counted on one side
+       only: at most one per client at each edge, out of thousands of operations.
+     - `facet NotCovered fallbacks: 0 of N`: `facet_of` asserts `FacetPath::Bitmap`, so a
+       fallback aborts the run. The line records the facet operations that ran without one
+       (exit 5, round 2 L2).
+     - `in-stock fraction (stock_band = 1 over products, after the run)`: band 1's count
+       over both bands' counts, from `Txn::facet_counts` on `f_stock_band` after the window.
+       This is the share of products the selection keeps (cost model ≈ 0.9). It is not
+       measured per query.
+   - **`facet-sel` harness fix** (exit 6, `crates/nexdb-bench/src/experiments.rs`):
+     `SelQuery::timed` times only `execute_traced` or `nexdb_query::facets` and returns the
+     elapsed time with the unconverted answer (`SelAnswer`). The timed and warm-up passes
+     drop the answer without converting it. Only the three untimed check passes per sweep
+     and point check the path (`SelQuery::checked`) and convert to rows
+     (`SelAnswer::into_rows`, counted in `facet_sel_conversions`).
+     `facet_sel_completes_at_small_scale` checks the count is exactly three per point. The
+     run prints a `facet-sel timing:` line naming what is timed and the variant.
+   - **`--multi`:** `facet_sel(rows, iterations, seed, multi)` returns `Unsupported` for
+     `multi` before loading anything. `nexdb-experiment facet-sel --multi` prints the error
+     and exits 2. Test `facet_sel_multi_is_refused_before_multi_column_indexes`. Item 10
+     builds the three-position index.
+   - **Suite `facets`** (`scripts/bench/gce-startup.sh`): unchanged five commands. With
+     `NEXDB_FACET_SEL_MULTI=1`, a sixth runs `facet-sel --rows 1000000 --iterations 5 --multi`
+     into `facet-sel-multi.txt` (dry run checked with and without the variable). **Open
+     for item 10:** the gateway (`scripts/bench/gateway/main.py`) passes only the commit,
+     suite, run, bucket and repository to the VM as metadata, no environment. So the
+     variable, like `NEXDB_RATE` and `NEXDB_PACED_SECONDS`, cannot reach a gateway-started
+     VM as it stands. The post runs need a way to set it, decided before `p24b-post-1`.
+   - **Developer-VM runs** (release build, 20 000 products, 10 s; not gated). Paced
+     `eshop --rate 180`: `facet roots captured/op: 5.983` (3 979 captures, 650 facet ops),
+     `price_band 0.4286 per price change (18 of 42)`, `stock_band 0.0260 per stock-changing
+     commit (5 of 192)`, in-stock fraction 0.9019, `index apply/commit` 2.35 applies. Closed
+     loop: 6.000 roots per facet op (30 447 ops), price_band 0.2131 per change (438 of
+     2 055), stock_band 0.0070 per commit (54 of 7 687), in-stock fraction 0.9094, 2.19
+     applies per commit. The cost model is for 200 000 products, where a restock rarely hits
+     an out-of-stock product twice. `facet-sel --rows 100000 --iterations 2` completed.
 
 ## Review log
 
