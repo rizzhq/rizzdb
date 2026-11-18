@@ -1993,7 +1993,7 @@ impl Txn<'_> {
     /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
     /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
     /// rebuild"), else `NotCovered` at once.
-    fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
+    pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let ts = self.snapshot.read_ts;
         // Phase 23 (ADR 0030 decision 7): an index of the snapshot's catalog without state
         // was dropped since: `NotCovered` at every snapshot.
@@ -2096,7 +2096,12 @@ impl Txn<'_> {
             .collect())
     }
 
-    fn count_index_scan(&self, candidates: usize, rechecked: usize, false_positives: usize) {
+    pub(crate) fn count_index_scan(
+        &self,
+        candidates: usize,
+        rechecked: usize,
+        false_positives: usize,
+    ) {
         let stats = &self.engine.index_stats;
         stats.index_scans.fetch_add(1, Ordering::Relaxed);
         stats.candidates.fetch_add(candidates, Ordering::Relaxed);

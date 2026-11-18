@@ -720,8 +720,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, `eba6f9d` |
 | 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, `1746700` |
-| 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | |
-| 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Pending | |
+| 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | `93ed76c` |
+| 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | |
 | 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Pending | |
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Pending | |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Pending | |
@@ -1054,6 +1054,56 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
    another with more values so chunks are shared, every operation against `BTreeSet`) and
    `candidates_drop_emptied_chunks`. Until item 6b uses it, the type carries
    `#[cfg_attr(not(test), allow(dead_code))]`, which 6b removes.
+6. **Item 6b.** `crates/nexdb-txn/src/facets.rs` (new): `FacetSelect`, `FacetRequest`,
+   `FacetCounts` (exported from `nexdb_txn`), `Txn::facet_counts_filtered` and
+   `Txn::try_facet_counts_filtered` (the read guard on the request's table; the forced form
+   waits `reattach_wait` in `index_capture`, the `try_` form does not).
+   - **Algorithm**, as "Filtered counts": one root captured per involved index (filters,
+     selections and counts, each once); each condition's set `S` is `Candidates::or_of` of
+     its values' bitmaps; `F` is their intersection over the filters (`None`, "every row",
+     without one); `W` the write set's rows of the table; `X = W ∪ ⋃ D`; `E_c` per counted
+     index (`F` and the selections not on its column) and `E_all`. Clean counts per value
+     are `|bitmaps_c[v] ∩ (E_c − X)|`, or `|bitmaps_c[v]| − |bitmaps_c[v] ∩ X|` when `E_c` is
+     every row; `matched` starts at `|E_all − X|`, or, with no condition at all, the clean
+     rows of any involved index (each clean visible row has exactly one bit there). The rows
+     of `(X − W) ∩ (⋃_c E_c ∪ E_all)` (every row of `X − W` when some `E` is every row) are
+     read with one projected `multi_get` of the involved columns at `read_ts` (invisible ones
+     are skipped), then each fetched row and each own image (inserts, updates, patches;
+     deletes count nowhere) is evaluated: if it meets every filter, it counts toward `matched`
+     when every selection holds, and toward counted column `c` when every failing selection
+     is on `c`'s column. `rows_fetched` is the number of ids asked, `|R − W|`. The read counts
+     one `IndexStats::index_scans` and its rechecks in `rechecked`.
+   - **Errors** as spec "Errors", all `InvalidQuery`: an ordered index, an index of another
+     table, a value its column's type does not admit, two selections on one index, two
+     indexes on one column (checked over every involved index). **Deviation:** a request
+     that names no index at all (no filter, selection or count) is also `InvalidQuery`: there
+     is no bitmap to count from, and the spec leaves the case open. An empty value list is
+     allowed and selects nothing. A dropped index is `NotCovered` (from `index_capture`).
+   - **Tests** (`crates/nexdb-txn/tests/facets.rs`, new; every test on the reference, LSM and
+     column-primary storages). The oracle is independent of the bitmap path: it counts
+     `Txn::scan` (the overlaid view, own writes included) with plain loops, per counted
+     column under every filter and the selections on other columns. A 4-column table (`a`,
+     `b` Text, `c`, `d`, each with a bitmap index, values from small domains plus one value
+     no row holds) and an unindexed `e`.
+     - `filtered_counts_equal_a_scan_oracle`: six seeds per storage per run
+       (`for_each_seed`, **not proptest**, as in note 4), each a random history of 110
+       commits (inserts, full updates, patches of an indexed column and of `e`, deletes,
+       some GC and maintenance passes) checked in 8 rounds; per round a read-only snapshot
+       pinned before 10 more commits, the current snapshot, and a read-write transaction
+       with up to 11 own writes (inserts, updates and patches moving rows into and out of
+       selections, deletes) each answer 12 random requests (0–2 filters, 0–4 selections on
+       distinct columns, 1–3 values each, 0–4 counted columns; a request naming no index gets
+       one counted column), compared with the oracle, and the `try_` form equals the forced
+       one. Each seed must have more than 10 requests with rechecks, more than 50 with
+       `matched > 0`, and more than 3 rounds with own writes. Checked by mutation: counting a
+       column under its own selection, or skipping the recheck pass, fails it on all three
+       storages.
+     - `a_filter_on_a_counted_column_applies_to_its_counts` (review round 1, M2).
+     - `rows_fetched_counts_only_committed_dirty_candidates`: clean indexes with own writes
+       (an insert, an update into the filter, a delete) fetch 0; three committed dirty rows
+       inside the filter and two outside fetch 3; with no condition all five are fetched.
+     - `invalid_requests_are_refused`: the six refusals, and an empty value list selecting
+       nothing.
 
 ## Review log
 
