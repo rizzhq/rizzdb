@@ -734,8 +734,8 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | `38f9caa` |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Implemented (note 9) | `448a816` |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Implemented (note 10) | `6de108d`, `9e433d0` |
-| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | |
-| 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Pending | |
+| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6` |
+| 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Implemented (note 12) | |
 | 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Pending | |
 
 **Size** (review round 1, M4; restated after round 2, M4). Non-mechanical estimates: 0a about
@@ -1551,6 +1551,53 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       of 20, so 'café' (1 of 507) is within the column fraction. The query differential's
       bound on automatic index plans is 880 (3 544 and 3 554 in two local runs, 4 866
       before); its bitmap fallbacks are 220–232 against a bound of 95.
+12. **Item 10** (`crates/nexdb-bench/src/eshop.rs`, `tests/eshop.rs`).
+    - **The facet operation** draws its query with the unchanged `draw_facet`, so pre and
+      post do the same work, and answers it with `eshop::facet_of`, now one
+      `nexdb_query::facets` call: filters `category = c` (and `brand = b`), selections on
+      color, price band and size when drawn, counts of color, size, material and price band
+      (the bitmap indexes `f_category`, `f_brand`, `f_color`, `f_price_band`, `f_size`,
+      `f_material`, chosen as the lowest-id bitmap index of each column). It asserts
+      `FacetPath::Bitmap` and maps the counts to the same `FacetResult`; `rows_fetched` is
+      the engine's `|R − W|`, the line `facet rows fetched/op`. The emulation is kept as
+      `eshop::facet_emulated` (unchanged) for the post-equals-emulation test, and
+      `EMULATIONS` has no `facet` entry. **`facet_global`** is one `facet_counts_filtered`
+      with no filter or selection, counting `f_color`.
+    - **Tests** (`tests/eshop.rs`): `facet_emulation_equals_a_scan_oracle` now checks, for
+      the 312 drawn and all-selection queries after a run whose price changes dirtied the
+      price-band index, that the emulation and the engine call both equal the scan oracle,
+      that `EMULATIONS` has no facet entry, and that the engine call's `rows_fetched` is at
+      most the facet indexes' dirty rows; `facet_emulation_matches_hand_computed_counts`
+      checks the engine call against the emulation on its six hand-set products. `check_stock`
+      passes (`eshop_runs_every_operation_and_loses_no_stock_update`).
+    - **Local runs** (developer VM, release, the suite's defaults of 200 000 products but 30
+      s measured; pre built from `d7a1ced`, the pre runs' commit, in a temporary worktree, and
+      run back to back with post on the same VM):
+
+      | Line | Pre | Post | Post / pre |
+      | --- | --- | --- | --- |
+      | paced 180 ops/s: facet rows fetched/op (mean) | 7 594.9 | 1.3 | 0.0002 × |
+      | paced: facet service p50 / p99 | 6.67 / 117.3 ms | 1.23 / 7.48 ms | 0.18 × / 0.064 × |
+      | paced: facet_global p50 | 50.4 µs | 48.4 µs | 0.96 × |
+      | paced: checkout, cart, price_stock p50 | 0.868, 0.636, 0.613 ms | 0.835, 0.581, 0.616 ms | 0.96, 0.91, 1.00 × |
+      | paced: history p50 | 0.415 ms | 0.288 ms | 0.69 × |
+      | closed loop: ops/s | 425 | 4 275 | 10.1 × |
+      | closed loop: facet rows fetched/op (mean) | 7 780.4 | 23.2 | 0.003 × |
+      | closed loop: facet p99 | 266 ms | 14.1 ms | 0.053 × |
+
+      Exit 4's deterministic line (≤ 0.05 × pre) holds in both runs; the paced facet p50 and
+      p99 are within 0.3 ×, facet_global within 1.5 ×, the writers and history within 1.1 ×,
+      and the closed loop's facet p99 is within 338 ms (local figures, 1 962 paced facet
+      samples in 30 s; the gates are read on the gateway's post runs). In the closed loop
+      the writers' p50 rise (checkout 0.91 → 1.21 ms, cart 0.58 → 2.04, price_stock 0.57 →
+      1.92) with 10 × the operations and 9.5 × the commits per second (166 → 1 585); the
+      closed loop gates only ops/s and the facet p99, and reports the rest.
+    - **Definition of done:** the first `NEXDB_LSM_TINY=1` run failed once in
+      `checkpoints_flushes_and_compactions_run_concurrently` (`crates/nexdb-txn/tests/lsm.rs`,
+      Phase 13b; real threads: "unreferenced run 00000000000000000023.run" after the crash and
+      reopen), which this item does not touch; the test passed 30 times in a row on its own
+      under the same settings and in the full rerun. Reported to the coordinator as a
+      possible run-cleanup race, not investigated here.
 
 ## Review log
 

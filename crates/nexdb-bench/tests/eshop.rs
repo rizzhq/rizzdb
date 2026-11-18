@@ -112,7 +112,8 @@ fn history_equals_a_client_side_sort() {
 /// Phase 24 item 0a ("E-shop facet v2"): the client-side facet emulation equals counts
 /// computed from a scan of the products, for drawn queries and for queries with every
 /// selection at once, after a run whose price changes left rows in the price-band index's
-/// dirty set.
+/// dirty set. Item 10: the engine call (`facet_of`, one `nexdb_query::facets` on the bitmap
+/// path) equals the emulation and the oracle, and reads at most the dirty rows for rechecks.
 #[test]
 fn facet_emulation_equals_a_scan_oracle() {
     use rand::SeedableRng;
@@ -195,11 +196,33 @@ fn facet_emulation_equals_a_scan_oracle() {
         }
     }
     let (mut selected, mut nonempty) = (0, 0);
+    // `|R − W|` lies within `⋃ D` of the six facet indexes (a read-only transaction).
+    let dirty: usize = shop
+        .facet
+        .iter()
+        .map(|i| usize::try_from(engine.index_dirty_len(*i).unwrap_or(0)).unwrap())
+        .sum();
+    assert!(eshop::EMULATIONS.iter().all(|(op, _)| *op != "facet"));
     for q in &draws {
-        let got = eshop::facet_of(&engine, &shop, q);
+        let emulated = eshop::facet_emulated(&engine, &shop, q);
         let (matched, counts) = oracle(q);
-        assert_eq!((got.matched, &got.counts), (matched, &counts), "{q:?}");
-        assert!(got.rows_fetched >= got.matched, "{q:?}");
+        assert_eq!(
+            (emulated.matched, &emulated.counts),
+            (matched, &counts),
+            "{q:?}"
+        );
+        assert!(emulated.rows_fetched >= emulated.matched, "{q:?}");
+        let got = eshop::facet_of(&engine, &shop, q);
+        assert_eq!(
+            (got.matched, &got.counts),
+            (matched, &counts),
+            "engine: {q:?}"
+        );
+        assert!(
+            got.rows_fetched <= dirty,
+            "{q:?}: {} of {dirty}",
+            got.rows_fetched
+        );
         selected +=
             usize::from(!q.colors.is_empty() || !q.price_bands.is_empty() || !q.sizes.is_empty());
         nonempty += usize::from(got.matched > 0);
@@ -252,7 +275,13 @@ fn facet_emulation_matches_hand_computed_counts() {
         price_bands: Vec::new(),
         sizes: vec![2],
     };
-    let got = eshop::facet_of(&engine, &shop, &q);
+    let got = eshop::facet_emulated(&engine, &shop, &q);
+    // Item 10: the engine call answers the same counts.
+    let engine_got = eshop::facet_of(&engine, &shop, &q);
+    assert_eq!(
+        (engine_got.matched, &engine_got.counts),
+        (got.matched, &got.counts)
+    );
     assert_eq!(got.matched, 2, "products 0 and 1");
     assert_eq!(
         got.counts,

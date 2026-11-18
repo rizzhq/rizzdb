@@ -22,19 +22,13 @@ use crate::experiments::percentile;
 ///
 /// Phase 22: checkout and price_stock need none (order lines keyed `(order_id, line)`, stock and
 /// price changes through `Txn::update_columns`). Phase 23: history needs none (a query through
-/// the ordered index `orders_customer_created (customer, created)`).
-pub const EMULATIONS: &[(&str, &str)] = &[
-    (
-        "facet",
-        "no filtered facet counts and no index intersection: one index lookup on the more \
-         selective filter, the other filter, the selections and the disjunctive counts in the \
-         client over fetched rows",
-    ),
-    (
-        "analytics",
-        "no expressions in aggregates: SUM over a stored amount = qty * price column",
-    ),
-];
+/// the ordered index `orders_customer_created (customer, created)`). Phase 24 (item 10): facet
+/// needs none (one `nexdb_query::facets` call on the bitmap path; [`facet_emulated`] keeps the
+/// emulation for the post-equals-emulation test).
+pub const EMULATIONS: &[(&str, &str)] = &[(
+    "analytics",
+    "no expressions in aggregates: SUM over a stored amount = qty * price column",
+)];
 
 /// Milliseconds per day of the synthetic clock.
 const DAY_MS: i64 = 86_400_000;
@@ -777,7 +771,9 @@ pub struct FacetResult {
     /// Counts per color, size, material and price band, each under the filters and every
     /// selection but its own column's: `(value, rows)` in value order, no zeros.
     pub counts: [Vec<(i64, usize)>; 4],
-    /// Rows the read fetched (`facet rows fetched/op`).
+    /// Rows the read fetched (`facet rows fetched/op`): the emulation's index-scan rows; item
+    /// 10's engine call's `FacetCounts::rows_fetched` (`|R − W|`, the committed rows read for
+    /// rechecks).
     pub rows_fetched: usize,
 }
 
@@ -821,14 +817,61 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng) -> FacetDraw {
     }
 }
 
-/// Item 0a: the facet query emulated in the client (`EMULATIONS`): one index scan on the more
-/// selective of category and brand fetching brand, category, color, size, material and price
-/// band; the other filter, the selections and the disjunctive counts over the fetched rows.
+/// Item 10 (exit 4): the facet query as one engine call, `nexdb_query::facets` on the bitmap
+/// path: filters on category (and brand), selections on color, price band and size, counts of
+/// color, size, material and price band.
+///
+/// # Panics
+///
+/// On engine errors, or if the path is not `FacetPath::Bitmap` (as history asserts its path,
+/// Phase 23 review of items 12–13, M1).
+pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
+    use nexdb_core::query::{col, lit};
+    let tx = engine.begin_read_only();
+    debug_assert_eq!(tx.table("products").ok(), Some(s.products));
+    let mut query =
+        nexdb_query::FacetQuery::table("products").filter(col("category").eq(lit(q.category)));
+    if let Some(b) = q.brand {
+        query = query.filter(col("brand").eq(lit(b)));
+    }
+    for (column, values) in [
+        ("color", &q.colors),
+        ("price_band", &q.price_bands),
+        ("size", &q.sizes),
+    ] {
+        if !values.is_empty() {
+            query = query.select(column, values.iter().map(|v| Value::Int64(*v)).collect());
+        }
+    }
+    for column in ["color", "size", "material", "price_band"] {
+        query = query.count(column);
+    }
+    let (counts, path) = nexdb_query::facets(&tx, &query).expect("facet counts");
+    assert_eq!(path, nexdb_query::FacetPath::Bitmap, "the facet path");
+    let mut columns = counts.columns.into_iter().map(|c| {
+        c.into_iter()
+            .map(|(v, n)| match v {
+                Value::Int64(v) => (v, n),
+                other => panic!("facet value {other:?}"),
+            })
+            .collect()
+    });
+    FacetResult {
+        matched: counts.matched,
+        counts: std::array::from_fn(|_| columns.next().expect("four counted columns")),
+        rows_fetched: counts.rows_fetched,
+    }
+}
+
+/// Item 0a: the facet query emulated in the client (the pre runs' `EMULATIONS` entry): one
+/// index scan on the more selective of category and brand fetching brand, category, color,
+/// size, material and price band; the other filter, the selections and the disjunctive counts
+/// over the fetched rows. Item 10 keeps it for the post-equals-emulation test.
 ///
 /// # Panics
 ///
 /// On engine errors.
-pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
+pub fn facet_emulated(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
     let tx = engine.begin_read_only();
     // The more selective filter goes to the index; the other is applied to fetched rows.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -915,10 +958,17 @@ fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     fetched
 }
 
-/// Unfiltered counts of the color facet.
+/// Unfiltered counts of the color facet: item 10, one `facet_counts_filtered` with no filter
+/// or selection (exit 4).
 fn facet_global(engine: &Engine, s: &Eshop) {
     let tx = engine.begin_read_only();
-    std::hint::black_box(tx.facet_counts(s.facet[2]).expect("facet counts"));
+    let request = nexdb_txn::FacetRequest {
+        table: s.products,
+        filters: Vec::new(),
+        selections: Vec::new(),
+        counts: vec![s.facet[2]],
+    };
+    std::hint::black_box(tx.facet_counts_filtered(&request).expect("facet counts"));
 }
 
 /// A customer's last 20 orders. Returns the rows the read fetched (Phase 23 item 0: the
