@@ -856,8 +856,8 @@ fn a_commit_between_per_index_captures_keeps_counts_exact() {
         let between = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = between.clone();
         let lowest = *indexes.iter().min().unwrap();
-        hook.set(Some(Arc::new(move |i| {
-            if i == lowest {
+        hook.set(Some(Arc::new(move |i, phase| {
+            if i == lowest && phase == nexdb_txn::testing::FacetCapture::After {
                 let e = weak.upgrade().expect("the engine");
                 commit_random(&e, t, &mut hook_rng.lock().unwrap(), 50);
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -906,8 +906,11 @@ fn a_request_covered_for_one_index_only_is_not_covered() {
     let weak = Arc::downgrade(&e);
     let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = dropped.clone();
-    hook.set(Some(Arc::new(move |i| {
-        if i == first && !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    hook.set(Some(Arc::new(move |i, phase| {
+        if i == first
+            && phase == nexdb_txn::testing::FacetCapture::After
+            && !flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             weak.upgrade()
                 .expect("the engine")
                 .drop_index(second)

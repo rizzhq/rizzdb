@@ -282,6 +282,22 @@ fn forced_paths_fail_instead_of_falling_back() {
     // Phase 24 (item 8b): 'books' holds 4 of the 7 rows, above a projection's fraction, so
     // the caught-up automatic plan is the projection.
     assert_eq!((trace.path, trace.fallback), (AccessPath::Column, false));
+    // Review of items 7–8b (L3): a selective value (1 'café' row of 27, within both
+    // fractions) is a caught-up automatic bitmap scan again, without a fallback.
+    let mut tx = e.begin();
+    for id in 100..120 {
+        tx.insert(T, row(id, "toys", Some(2.0))).unwrap();
+    }
+    tx.commit().unwrap();
+    catch_up(&e);
+    let q = Query::table("items")
+        .filter(col("category").eq(lit("café")))
+        .select(["id", "payload"]);
+    let tx = e.begin();
+    assert!(plan_text(&e, &q).contains("BitmapScan items_category in ('café') est=1"));
+    let (result, trace) = execute_traced(&tx, &q).unwrap();
+    assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
+    assert_eq!(result.row_count(), 1);
 }
 
 #[test]

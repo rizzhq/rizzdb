@@ -252,18 +252,29 @@ pub struct ReadFaults {
 /// Runs inside a faulted read, before it fails (deterministic interleavings).
 pub type ReadHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// **Test only** (Phase 24, review of items 6a–6c, L1): runs after each index root a facet
-/// read (`facet_counts_filtered`, `bitmap_scan`, `facet_candidates`) captures, with the
-/// index's id, outside every lock: a test commits or drops an index between the per-index
-/// captures of one request.
+/// **Test only** (Phase 24, review of items 6a–6c, L1; items 7–8b, M1): runs before and after
+/// each index root a facet read (`facet_counts_filtered`, `bitmap_scan`, `facet_candidates`)
+/// captures, with the index's id and the [`FacetCapture`] phase, outside every lock: a test
+/// commits or drops an index between the per-index captures of one request, or rebuilds the
+/// index just before its capture (a plan's run then meets `NotCovered`).
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FacetCaptureHook {
     hook: std::sync::Mutex<Option<FacetHook>>,
 }
 
+/// When a [`FacetCaptureHook`] runs: just before or just after the capture.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacetCapture {
+    /// Before the index's root is captured.
+    Before,
+    /// After it was captured.
+    After,
+}
+
 /// The closure of a [`FacetCaptureHook`].
-pub type FacetHook = std::sync::Arc<dyn Fn(nexdb_core::IndexId) + Send + Sync>;
+pub type FacetHook = std::sync::Arc<dyn Fn(nexdb_core::IndexId, FacetCapture) + Send + Sync>;
 
 impl std::fmt::Debug for FacetCaptureHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -286,14 +297,14 @@ impl FacetCaptureHook {
     }
 
     /// Runs the closure, if set, without holding the hook's mutex.
-    pub(crate) fn run(&self, i: nexdb_core::IndexId) {
+    pub(crate) fn run(&self, i: nexdb_core::IndexId, phase: FacetCapture) {
         let hook = self
             .hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(hook) = hook {
-            hook(i);
+            hook(i, phase);
         }
     }
 }

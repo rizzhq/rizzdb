@@ -60,6 +60,23 @@ struct Stats {
     /// with a pushed-down `ORDER BY … LIMIT`.
     ordered_plans: usize,
     ordered_pushed: usize,
+    /// Phase 24 (review of items 7–8b, M1): automatic fallbacks by the path the plan chose
+    /// first (`bitmap`, `column`, `table columns`, `ordered`, `row`).
+    fallbacks_by_path: std::collections::BTreeMap<&'static str, usize>,
+    /// Phase 24: armed around the automatic run only, for a facet-capture hook that rebuilds
+    /// an index between a bitmap plan's estimate and its run (`None`: no hook).
+    arm: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// The kind of a plan's scan, for [`Stats::fallbacks_by_path`].
+fn scan_kind(scan: &nexdb_query::Scan) -> &'static str {
+    match scan {
+        nexdb_query::Scan::Bitmap { .. } => "bitmap",
+        nexdb_query::Scan::Column { .. } => "column",
+        nexdb_query::Scan::TableColumns { .. } => "table columns",
+        nexdb_query::Scan::OrderedIndex { .. } => "ordered",
+        _ => "row",
+    }
 }
 
 /// A reader whose scans come as one collected batch: the `Reader` defaults of
@@ -228,10 +245,26 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
             stats.ordered_pushed += usize::from(!text.contains("keep=all"));
         }
     }
-    match execute_traced(txn, query) {
+    let original = nexdb_query::plan(txn, query)
+        .ok()
+        .map(|p| scan_kind(&p.scan));
+    if let Some(arm) = &stats.arm {
+        arm.store(true, Relaxed);
+    }
+    let auto = execute_traced(txn, query);
+    if let Some(arm) = &stats.arm {
+        arm.store(false, Relaxed);
+    }
+    match auto {
         Ok((result, trace)) => {
             assert_eq!(Ok(&result), row.as_ref(), "auto at {ts}: {query:?}");
             stats.auto_fallbacks += usize::from(trace.fallback);
+            if trace.fallback {
+                *stats
+                    .fallbacks_by_path
+                    .entry(original.unwrap_or("none"))
+                    .or_default() += 1;
+            }
             stats.auto_paths[trace.path as usize] += 1;
         }
         Err(e) => assert_eq!(row.as_ref().err(), Some(&e), "auto at {ts}: {query:?}"),
@@ -266,6 +299,8 @@ fn config() -> EngineConfig {
 
 #[test]
 fn queries_match_the_reference_on_every_path() {
+    /// About a quarter of the 382 bitmap fallbacks of a local run (2026-11-18).
+    const BITMAP_FALLBACKS: usize = 95;
     let cfg = HistoryConfig {
         gc_ratio: 0.05,
         projection_ratio: 0.2,
@@ -273,14 +308,45 @@ fn queries_match_the_reference_on_every_path() {
         query_ratio: 0.3,
         ..HistoryConfig::default()
     };
-    let stats = Rc::new(RefCell::new(Stats::default()));
+    // Phase 24 (review of items 7–8b, M1): before every third index root an automatic run
+    // captures (the hook is armed around the automatic `execute` only), the index is rebuilt,
+    // so a bitmap plan chosen on a covered estimate meets `NotCovered` at run and falls back
+    // to the row path.
+    let arm = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stats = Rc::new(RefCell::new(Stats {
+        arm: Some(arm.clone()),
+        ..Stats::default()
+    }));
     seed::for_each_seed(5_000, |s| {
         let ops = generate(s, &cfg);
         let expected = execute(&mut Model::new(), &ops);
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let hook = nexdb_txn::testing::FacetCaptureHook::new();
+        let engine = Arc::new(
+            Engine::create(
+                Arc::new(SimVfs::new(s)),
+                EngineConfig {
+                    test: TestHooks {
+                        facet_capture: Some(hook.clone()),
+                        ..TestHooks::default()
+                    },
+                    ..config()
+                },
+            )
+            .unwrap(),
+        );
+        let weak = Arc::downgrade(&engine);
+        let (armed, captures) = (arm.clone(), std::sync::atomic::AtomicUsize::new(0));
+        hook.set(Some(Arc::new(move |i, phase| {
+            if phase == nexdb_txn::testing::FacetCapture::Before
+                && armed.load(Relaxed)
+                && captures.fetch_add(1, Relaxed) % 3 == 2
+            {
+                weak.upgrade().expect("the engine").rebuild_index(i);
+            }
+        })));
         let mut target = common::EngineTarget::new(&engine);
         let st = stats.clone();
-        let e = &engine;
+        let e = &*engine;
         target.query_hook = Some(Box::new(move |txn, q| {
             run_query(e, txn, q, &mut st.borrow_mut())
         }));
@@ -331,11 +397,23 @@ fn queries_match_the_reference_on_every_path() {
             st.index.answered_own_writes,
             750,
         ),
-        // Phase 24 (item 8b): the selectivity rule estimates without waiting and takes the
-        // bitmap scan only while its indexes cover the snapshot, so the automatic plan rarely
-        // meets a `NotCovered` at run time any more (49 and 61 in two local runs; the bound
-        // was 340 before); the bound keeps the fallback path exercised.
-        ("auto fallbacks", st.auto_fallbacks, 12),
+        // Phase 24 (item 8b): before the selectivity rule an automatic index plan was chosen
+        // whatever the index's coverage and fell back at run when it was not covered; now the
+        // rule estimates without waiting and picks a bitmap scan only while its index covers
+        // the snapshot, so the other plans' fallbacks are projection fallbacks (44, 49 and 61
+        // in three local runs; the bound on all fallbacks was 340 before, about a quarter of
+        // the old count). The bitmap plans' fallbacks come from the hook, below.
+        (
+            "auto fallbacks of other plans",
+            st.auto_fallbacks - st.fallbacks_by_path.get("bitmap").copied().unwrap_or(0),
+            12,
+        ),
+        // Review of items 7–8b (M1): bitmap plans that met `NotCovered` at run (the hook).
+        (
+            "auto fallbacks of bitmap plans",
+            st.fallbacks_by_path.get("bitmap").copied().unwrap_or(0),
+            BITMAP_FALLBACKS,
+        ),
         (
             "auto on the column path",
             st.auto_paths[AccessPath::Column as usize],
