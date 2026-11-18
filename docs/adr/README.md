@@ -41,8 +41,8 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0028](0028-counting-allocator-for-nexdb-memory.md) | A counting allocator for `nexdb-memory` | Accepted (Phase 22) |
 | [0029](0029-ordered-secondary-indexes-as-table-trees.md) | Ordered secondary indexes as trees of the table | Accepted (Phase 23) |
 | [0030](0030-online-index-build-and-representation-drops.md) | Online index build, and dropping indexes and projections | Accepted (Phase 23) |
-| [0031](0031-bitmap-dirty-only-on-change.md) | Bitmap indexes: a row becomes dirty only when its indexed value changes | Proposed |
-| [0032](0032-filtered-facet-counts-and-bitmap-selection.md) | Filtered facet counts and bitmap selection in the planner | Proposed |
+| [0031](0031-bitmap-dirty-only-on-change.md) | Bitmap indexes: a row becomes dirty only when its indexed value changes | Accepted (Phase 24) |
+| [0032](0032-filtered-facet-counts-and-bitmap-selection.md) | Filtered facet counts and bitmap selection in the planner | Accepted (Phase 24) |
 
 ## Reviews
 

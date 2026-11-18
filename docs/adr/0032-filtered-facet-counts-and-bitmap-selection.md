@@ -1,6 +1,6 @@
 # 0032. Filtered facet counts and bitmap selection in the planner
 
-- **Status:** Proposed
+- **Status:** Accepted (Phase 24, 2026-11-18, after two review rounds of the spec)
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24-facets-v2
 - **Related:** ADR 0008 (superset with recheck), ADR 0031 (dirty on change), ADR 0024
@@ -26,8 +26,10 @@ scan by selectivity) has been open since P0.
    indexes of the table, at the transaction's snapshot with its writes overlaid.
 3. **Exactness without fetching clean rows.** Let `W` be the write set's rows of the table and
    `X = W ∪ ⋃ D` over every involved index. Rows outside `X` are counted from the bitmaps
-   alone. The recheck set is `R = ((X − W) ∩ ⋃_c E_c) ∪ W`, where `E_c` is the intersection of
-   the filters and of the selections not on counted column `c`. Rows of `R − W` are read once
+   alone. The recheck set is `R = ((X − W) ∩ (⋃_c E_c ∪ E_all)) ∪ W`, where `E_c` is the
+   intersection of the filters and of the selections not on counted column `c`, and `E_all`
+   that of every filter and selection (so `matched` is exact with no counted column). A
+   request names each column through one index at most, so the exclusion is by column. Rows of `R − W` are read once
    (one projected `multi_get` at the snapshot); rows of `W` are taken from their own images
    (none if deleted), so own inserts and own updates moving a row into a selection count. Each
    row of `R` is evaluated against every filter and selection. By ADR 0008's superset rule, no
@@ -41,12 +43,17 @@ scan by selectivity) has been open since P0.
    only if that bound is at most a fraction of the table's rows chosen by the path it
    replaces: `BITMAP_MAX_FRACTION_ROW` against the row path, `BITMAP_MAX_FRACTION_COLUMN`
    against a projection or table-columns scan (the alternatives' costs per row differ: a row
-   scan ≈ 0.33 µs a row, a column scan a few times less, a scattered fetch ≈ 1.3 µs). Primary-key
-   and ordered-index rules keep priority and capture no bitmap root.
-6. **Facet planning** (`nexdb_query::facets`): the bitmap path when every filter conjunct and
-   selection is bitmap-answerable; otherwise the bitmap candidates with the residual evaluated
-   on fetched columns when within the fraction; otherwise a scan with every filter, selection
-   and the residual evaluated per batch. All paths give equal counts.
+   scan ≈ 0.33 µs a row, a column scan a few times less; a fetch ≈ 1.3 µs a row for scattered
+   candidates and ≈ 0.54 µs when they share blocks). Defaults 0.3 and 0.1, from that
+   density-aware cost model; Phase 24 may set them once from its local sweep before its post
+   runs. Primary-key and ordered-index rules keep priority and capture no bitmap root; a
+   condition whose index does not cover the snapshot leaves the scan for the residual.
+6. **Facet planning** (`nexdb_query::facets`): the bitmap path when every filter conjunct,
+   selection and counted column is bitmap-answerable (falling back to the scan on
+   `NotCovered`); otherwise the candidates of `⋃_c E_c ∪ E_all`, each row fetched once
+   (`Txn::facet_candidates`), with every filter, selection and the residual evaluated on the
+   fetched columns, when within the fraction; otherwise a scan with all of them evaluated per
+   batch. All paths give equal counts.
 
 ## Alternatives considered
 
@@ -55,8 +62,8 @@ scan by selectivity) has been open since P0.
 - **Recheck every candidate:** what the emulation does; work proportional to the matched rows.
 - **Capturing all indexes at one commit:** would need a cross-index publication point in the
   commit section; per-index coverage of the snapshot already gives exact results.
-- **One fraction for every storage:** simpler, but the crossover against a row scan (≈ 25 %)
-  and against a column scan (≈ 6–8 %, from V3) differ by a factor of three or more.
+- **One fraction for every storage:** simpler, but the crossover against a row scan (≈ 40–60 %)
+  and against a column scan (≈ 8–15 %, from V3 and the density effect) differ several times.
 - **A cost model with statistics:** P3's planner; the bitmap cardinality bound is exact,
   available without statistics, and enough to answer V3.
 
