@@ -228,12 +228,10 @@ impl fmt::Debug for PBitmap {
 /// request's conditions, the set `X` of rows to recheck, and their differences. Invariant: no
 /// chunk is empty.
 #[derive(Clone, Default, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))] // item 6a; the facet reads use it from item 6b
 pub(crate) struct Candidates {
     chunks: std::collections::BTreeMap<u64, RoaringBitmap>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // item 6a; the facet reads use it from item 6b
 impl Candidates {
     /// The empty set.
     pub fn new() -> Self {
@@ -258,6 +256,7 @@ impl Candidates {
     }
 
     /// Whether `seq` is present.
+    #[cfg_attr(not(test), allow(dead_code))] // item 6b; item 6c's bitmap scan uses it
     pub fn contains(&self, seq: u64) -> bool {
         let (hi, lo) = split(seq);
         self.chunks.get(&hi).is_some_and(|c| c.contains(lo))
