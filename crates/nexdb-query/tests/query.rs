@@ -144,8 +144,9 @@ fn selection_rules_and_explain() {
         "Project [id, category, value, payload]\n  Filter ((category = 'books') AND (id = 3))\n    RowPointLookup items key=3\n"
     );
     // Rule 2: index equality. Phase 24 (item 8b): automatically only within the selectivity
-    // rule's fraction; 'books' holds 3 of the 6 rows (above a projection's 0.1), so the
-    // covering projection answers. Forced, the exact bitmap scan answers the conjunct.
+    // rule's fraction; 'books' holds 3 of the 6 rows, within the fraction against a covering
+    // projection (item 9: the row fraction 0.7, since the bitmap scan fetches from the
+    // projection), so the exact bitmap scan answers the conjunct, as it does forced.
     assert_eq!(
         plan_text(
             &e,
@@ -153,7 +154,7 @@ fn selection_rules_and_explain() {
                 .filter(col("category").eq(lit("books")))
                 .select(["id"])
         ),
-        "Project [id]\n  Filter (category = 'books')\n    ColumnScan items_p pushdown=category in ['books', 'books']\n"
+        "Project [id]\n  BitmapScan items_category in ('books') est=3\n"
     );
     assert_eq!(
         plan_text(
@@ -279,9 +280,10 @@ fn forced_paths_fail_instead_of_falling_back() {
     drop(tx);
     catch_up(&e);
     let (_, trace) = execute_traced(&e.begin(), &q).unwrap();
-    // Phase 24 (item 8b): 'books' holds 4 of the 7 rows, above a projection's fraction, so
-    // the caught-up automatic plan is the projection.
-    assert_eq!((trace.path, trace.fallback), (AccessPath::Column, false));
+    // Phase 24: 'books' holds 4 of the 7 rows, within the fraction against the covering
+    // projection (item 9: 0.7, the bitmap scan fetching from the projection), so the
+    // caught-up automatic plan is the bitmap scan again, without a fallback.
+    assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
     // Review of items 7–8b (L3): a selective value (1 'café' row of 507, within both
     // fractions: item 9's column fraction 0.002 admits 1.01 rows) is a caught-up automatic
     // bitmap scan again, without a fallback.

@@ -414,14 +414,17 @@ In `plan` (`plan.rs:449`), automatic selection:
    no wait); the covered conditions form the scan, which is chosen if the smallest of their
    `candidates` is at most `fraction(A) × rows`, `rows` the smallest of their `rows`, with
    `fraction(A) = BITMAP_MAX_FRACTION_COLUMN` (default 0.1) for a projection or table-columns
-   scan and `BITMAP_MAX_FRACTION_ROW` (default 0.3) for the row path; else `A`. Each root an
-   estimate captures counts one `IndexStats::estimate_captures`.
+   scan and `BITMAP_MAX_FRACTION_ROW` (default 0.3) for the row path; else `A` (item 9 keys the
+   fraction on where the bitmap scan fetches its rows: the row fraction also against a covering
+   projection, from which the bitmap scan fetches; note 11). Each root an estimate captures
+   counts one `IndexStats::estimate_captures`.
 
 A forced `AccessPath::Index` takes the bitmap scan whatever the estimate. `NotCovered` falls
 back as today (`Trace::fallback`). Item 9 may set both fractions from the local sweep; the
 values are recorded in an implementation note and committed before `p24-post-1` (decision 15).
 **Item 9 set them** from the `p24-pre` sweep's crossovers (note 11):
-`BITMAP_MAX_FRACTION_ROW = 0.7` and `BITMAP_MAX_FRACTION_COLUMN = 0.002`.
+`BITMAP_MAX_FRACTION_ROW = 0.7` (against the row path and a covering projection) and
+`BITMAP_MAX_FRACTION_COLUMN = 0.002` (against the table-columns scan).
 
 **Residual:** exact conditions' conjuncts are dropped where `Value` equality is SQL equality
 (`Int64`, `Text`, `Bool` as `residual` does today, plus `Decimal`, `Date`, `Timestamp`, whose
@@ -589,6 +592,8 @@ Review round 2, M3: the bitmap path's cost per row falls with the candidates' de
   **Expected column crossover ≈ 8–15 %.** Default `BITMAP_MAX_FRACTION_COLUMN = 0.1`.
 - **Projection on a row table:** the alternative is the projection scan, whose cost per row is
   the column path's; the column fraction applies. It is reported in the sweep, not gated.
+  (Item 9, note 11: the bitmap scan fetches from the projection, and the pre sweep measured
+  it faster through 50 %, so the row fraction applies.)
 - **Counts** favor the bitmap more (V3 counts 51–214 ×): `Bitmap` fetches no clean row, so it
   should win at every point of the sweep without a residual; with a residual, `Fetch` against
   `Scan` follows the lookup's crossover, with the candidates of `facet_candidates` as `s`.
@@ -1445,16 +1450,21 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       (deviation from item 0b's order):** a first version timed `auto` after the scan's
       passes, so at the row table's 3 % point its one warm-up pass did not refill the cache
       (468 misses a pass, 1.38 × the forced bitmap path on the same plan). Now the untimed
-      checks run the scan first; then the index path and `auto` alternate pass by pass after
-      a warm-up pass each, and the scan's warm-up and passes come last, back to back, so
-      neither bitmap pass runs after a scan and neither gains from running second. `auto`
-      is never the row scan there (it is a projection or table-columns scan, which reads
-      without the block cache). Test `facet_sel_completes_at_small_scale` checks the three
+      checks run the scan first; then `auto` alternates pass by pass with the forced path it
+      takes (its partner), after a warm-up pass each, so neither gains from running second.
+      When `auto` takes the index path, the scan's warm-up and passes come after, back to
+      back, so the scan does not evict the blocks the index path reads; when it takes the
+      scan, the index path's passes come first. (The first version of this commit paired
+      `auto` with the index path whatever it took; with the refinement below, a run then
+      put the column-primary lookup's `auto` at 1 % at 1.255 ×, the table-columns scan
+      timed between bitmap passes against the forced scan's passes back to back.) Test `facet_sel_completes_at_small_scale` checks the three
       paths, the reported path and the estimates. **Run time:** 538 s locally for the
       suite's command (273–321 s before), so the suite's `facet-sel` takes ≈ 9 min.
     - **The fractions (decision 15, decision log row 20), set before `p24-post-1`:
       `BITMAP_MAX_FRACTION_ROW = 0.7` (default 0.3) and `BITMAP_MAX_FRACTION_COLUMN = 0.002`
-      (default 0.1).** Data: the gateway pre runs `p24-pre-1..3`
+      (default 0.1), keyed by where the bitmap path fetches its rows (refinement below:
+      the row fraction against the row path and a covering projection, the column fraction
+      against the table-columns scan).** Data: the gateway pre runs `p24-pre-1..3`
       (`docs/experiments/raw/p24-pre-*/facet-sel.txt`), medians of the three runs' p50s. The
       condition's estimate is its bitmap's cardinality over the rows bound of 1 000 000
       (clean indexes, no own writes): 0.101, 0.993, 2.997, 6.988, 15.035, 25.003 and 50.019 %
@@ -1509,15 +1519,38 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
         the row path's alternative can be a primary-key range of fewer rows than the
         table's, against which the rule still compares the table's rows (known limit), and
         the data beyond 50 % are not measured.
-      - **The projection on a row table** (reported, not gated) takes the column fraction
-        (spec "Cost model of the crossover"), so its lookup takes the projection scan from
-        1 %, where the gateway's bitmap path, which fetches from the projection without
-        misses, is faster through 50 %: the automatic choice is 12.3, 6.0, 3.7, 2.6, 2.2
-        and 1.7 × the bitmap path at 1–50 % (pre medians). One fraction for both column
-        alternatives cannot serve both: the table-columns scan's bitmap path pays the cache
-        misses, the projection's does not. Recorded, not changed (a third fraction would be a
-        design change); its `counts+residual` `Fetch` rule uses the row fraction (its `Scan`
-        is the row stream) and takes `Fetch` at every point.
+      - **The projection on a row table** (reported, not gated). With the column fraction
+        (the spec's "Cost model of the crossover" and this note's first version, `83a3cc6`)
+        its lookup took the projection scan from 1 %, where the gateway's bitmap path, which
+        fetches from the projection without misses, is faster through 50 %: the automatic
+        choice was 12.3, 6.0, 3.7, 2.6, 2.2 and 1.7 × the bitmap path at 1–50 % (pre
+        medians; locally 4.1, 3.2, 1.9, 1.5 and 1.5 × at 1–25 %), a regression against pre,
+        whose planner took the index first. **Refinement of decision 15 (coordinator, review
+        of items 9–10): the fraction is per storage by the bitmap path's fetch source.**
+        `Txn::bitmap_scan` fetches from a projection covering the snapshot and the needed
+        columns when there is one, else from the table's store. So against a covering
+        projection (`Scan::Column`, a projection with every needed column, on a row table or
+        a column-primary one) the rule takes `BITMAP_MAX_FRACTION_ROW`, against the
+        table-columns scan (a column-primary table's store, no covering projection)
+        `BITMAP_MAX_FRACTION_COLUMN`, and against the row path `BITMAP_MAX_FRACTION_ROW`.
+        The facet `Fetch` rule is already keyed so: `facet_candidates` reads the table's
+        store, and its fraction is the column one on a column-primary table and the row one
+        otherwise. Calculation from the pre medians (lookup, bitmap / projection scan, ms):
+        0.078 / 7.04, 0.802 / 9.89, 1.94 / 11.6, 4.21 / 15.8, 8.98 / 23.0, 14.4 / 31.3 and
+        27.4 / 47.8 at 0.1–50 %, ratios 0.011–0.573: the bitmap path is faster at every point,
+        so any fraction above 0.50019 takes the faster path at every point (1.00 ×), and 0.7,
+        the row value, does. **No third constant:** between 25 and 50 % the bitmap path
+        grows by 0.52 ms a percent and the projection scan by 0.66, so by extrapolation they
+        do not cross below 100 % (≈ 53 against ≈ 81 ms there); a third constant could only
+        raise the fraction above 0.7, which no sweep point needs, and just above 0.7 the
+        extrapolated scan would be ≈ 61 against ≈ 38 ms (1.6 ×; not measured, not a sweep
+        point; recorded for the post sweep's reading). The `counts+residual` `Fetch` rule on
+        this table uses the row fraction (its `Scan` is the row stream) and takes `Fetch` at
+        every point. Test: `the_selectivity_rule_chooses_by_fraction_and_alternative` checks
+        695 candidates (bitmap) and 705 (projection scan) against `tp`'s covering projection,
+        the same on a new rule table `tcp` (column-primary with a projection of `id, a, b`),
+        and on `tcp` a query reading `e`, which the projection lacks, against the column
+        fraction (2 candidates bitmap, 3 the table-columns scan).
       - **What the automatic choice pays for its estimate.** Locally (the run below) one
         `bitmap_estimate` of one condition costs 0.6–2.0 µs and one
         `facet_candidates_estimate` 0.86–1.6 µs at every point (O(conditions × values), no row
@@ -1526,8 +1559,20 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
         ≈ 1.2 ms on the gateway; from 1 % the fastest path takes ≥ 16 ms); the `counts`
         sweep's `Bitmap` choice estimates nothing. The gateway pre code has no estimate, so
         this is the local figure.
-    - **Local run** (`facet-sel --rows 1000000 --iterations 5`, release, 538 s), `auto/fastest`
-      at the seven points: row table, lookup 0.93–1.06 ×, counts 0.97–1.04 ×, counts with the
+    - **Local runs after the refinement** (the same command, 474–509 s): in the last run every
+      point of all three tables is within 1.25 ×: row table lookup 0.98–1.18 ×, counts
+      0.62–1.04 ×, counts with the residual 0.95–1.00 × (`Index`, `Bitmap`, `Fetch` at every
+      point); row table with a projection lookup 0.95–1.01 × (`Index` at every point, the
+      projection scan never), counts 0.96–1.04 ×, counts with the residual 0.95–1.10 ×
+      (`Fetch`); column-primary lookup 0.95 × at 0.1 % (`Index`) and 0.94–1.11 × from 1 %
+      (`TableColumns`), counts 0.99–1.11 ×, counts with the residual 0.98 × at 0.1 % (`Fetch`)
+      and 0.99–1.10 × from 1 % (`Scan`). The run before it (with the partner timing too) had
+      one point above, the projection table's `counts+residual` at 3 %: 1.344 ×, `auto` and
+      the forced `Fetch` on the same plan with no misses either (min 56.9 against 55.7 ms,
+      p50 77.2 against 57.5 ms), the spread of five passes; the next run put it at 0.945 ×.
+      The forced crossovers are unchanged.
+    - **Local run before the refinement** (`facet-sel --rows 1000000 --iterations 5`, release,
+      538 s), `auto/fastest` at the seven points: row table, lookup 0.93–1.06 ×, counts 0.97–1.04 ×, counts with the
       residual 0.95–1.02 × (automatic `Index`, `Bitmap`, `Fetch` at every point); column-primary
       table, lookup 0.90 × at 0.1 % (`Index`) and 0.75–1.12 × from 1 % (`TableColumns`),
       counts 0.96–1.06 × (`Bitmap`), counts with the residual 1.00 × at 0.1 % (`Fetch`) and
@@ -1550,7 +1595,11 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       above its fraction). `forced_paths_fail_instead_of_falling_back` inserts 500 rows instead
       of 20, so 'café' (1 of 507) is within the column fraction. The query differential's
       bound on automatic index plans is 880 (3 544 and 3 554 in two local runs, 4 866
-      before); its bitmap fallbacks are 220–232 against a bound of 95.
+      before); its bitmap fallbacks are 220–232 against a bound of 95. With the refinement
+      (fetch source): `selection_rules_and_explain`'s automatic golden is the bitmap scan
+      again (`BitmapScan items_category in ('books') est=3`, 3 of 6 rows against the covering
+      projection's 0.7), and `forced_paths_fail_instead_of_falling_back` expects the
+      caught-up automatic plan on the index path (4 of 7 rows).
 12. **Item 10** (`crates/nexdb-bench/src/eshop.rs`, `tests/eshop.rs`).
     - **The facet operation** draws its query with the unchanged `draw_facet`, so pre and
       post do the same work, and answers it with `eshop::facet_of`, now one
