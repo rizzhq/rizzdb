@@ -1038,6 +1038,9 @@ pub struct EshopReport {
     pub history_rows_fetched: (f64, u64),
     /// Phase 24 item 0a (exit 4): rows the facet reads fetched, mean and max per operation.
     pub facet_rows_fetched: (f64, u64),
+    /// Phase 24 item 2 (exit 1, ADR 0031): mutations each facet index's writer skipped during
+    /// the measured window because they kept its value (`Engine::index_unchanged_skips`).
+    pub facet_unchanged_skips: [u64; 6],
     /// Phase 24 item 0a ("Measurement"): the commit section's bitmap-index work over the
     /// measured window per committed write transaction: index applies, `PMap` nodes copied
     /// and containers copied (`IndexStats::apply_commits`, `apply_nodes`, `apply_containers`).
@@ -1148,6 +1151,11 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let mut wal = [0_u64; 2];
     let mut dirty_inserts = [[0_u64; 6]; 2];
     let facet_inserts = || s.facet.map(|i| engine.index_dirty_inserts(i).unwrap_or(0));
+    let facet_skips = || {
+        s.facet
+            .map(|i| engine.index_unchanged_skips(i).unwrap_or(0))
+    };
+    let mut skips = [[0_u64; 6]; 2];
     let apply_work = || {
         let st = engine.index_stats();
         [&st.apply_commits, &st.apply_nodes, &st.apply_containers]
@@ -1264,6 +1272,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         bytes[0] = write_bytes();
         wal[0] = engine.wal_appended_bytes();
         dirty_inserts[0] = facet_inserts();
+        skips[0] = facet_skips();
         apply[0] = apply_work();
         let t0 = Instant::now();
         measuring.store(true, Ordering::Relaxed);
@@ -1283,6 +1292,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         bytes[1] = write_bytes();
         wal[1] = engine.wal_appended_bytes();
         dirty_inserts[1] = facet_inserts();
+        skips[1] = facet_skips();
         apply[1] = apply_work();
         commits_measured = commits.load(Ordering::Relaxed) - c0;
         if opts.ops.is_none() {
@@ -1299,6 +1309,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         facet_dirty_inserts: std::array::from_fn(|k| {
             dirty_inserts[1][k].saturating_sub(dirty_inserts[0][k])
         }),
+        facet_unchanged_skips: std::array::from_fn(|k| skips[1][k].saturating_sub(skips[0][k])),
         representation_bytes: format!("{:?}", engine.representation_bytes()),
         ..EshopReport::default()
     };
@@ -1406,6 +1417,11 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         out,
         "facet dirty inserts (brand, category, color, size, material, price_band): {:?}",
         report.facet_dirty_inserts
+    );
+    let _ = writeln!(
+        out,
+        "facet unchanged skips (brand, category, color, size, material, price_band): {:?}",
+        report.facet_unchanged_skips
     );
     let _ = writeln!(
         out,

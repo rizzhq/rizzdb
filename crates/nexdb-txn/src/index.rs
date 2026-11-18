@@ -112,6 +112,11 @@ pub(crate) struct IndexShared {
     /// Rows that entered the dirty set D since the index was registered or the engine opened,
     /// across rebuilds (`Engine::index_dirty_inserts`; measurement, Phase 22 item 0; Relaxed).
     pub dirty_inserts: std::sync::atomic::AtomicU64,
+    /// Phase 24 (ADR 0031): mutations the live writer skipped because they keep the row's
+    /// value, since the index was registered or the engine opened, across rebuilds
+    /// (`Engine::index_unchanged_skips`; measurement; Relaxed). Patches that do not name the
+    /// column are not counted.
+    pub unchanged_skips: std::sync::atomic::AtomicU64,
 }
 
 impl IndexShared {
@@ -125,6 +130,7 @@ impl IndexShared {
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_inserts: std::sync::atomic::AtomicU64::new(0),
+            unchanged_skips: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -661,10 +667,10 @@ impl IndexWriter {
     /// Returns the containers copied. Phase 22: the row is the mutation's after-image
     /// (`Applied::row`; a patch's resolved image).
     ///
-    /// The patch rule (Phase 22 exit 6, decision 9): a patch whose slots do not contain the
-    /// indexed column changes nothing (not D, not the codes, not `dirty_inserts`).
+    /// Phase 24 (ADR 0031): a mutation that keeps the row's value ([`Self::unchanged`])
+    /// changes nothing (not D, not the codes, not `dirty_inserts`).
     fn apply_mutation(&mut self, ts: Timestamp, a: &Applied<'_>) -> u64 {
-        if !self.affected_by(a.mutation) {
+        if self.unchanged(a) {
             return 0;
         }
         let seq = a.mutation.row_id.sequence;
@@ -925,9 +931,48 @@ impl IndexWriter {
         }
     }
 
-    /// Whether a mutation can change the index: a put or a delete, or a patch naming its
-    /// column (the patch rule, Phase 22 exit 6).
-    fn affected_by(&self, m: &nexdb_log::RowMutation) -> bool {
+    /// Phase 24, the dirty-on-change rule (ADR 0031): whether mutation `a` keeps the index as
+    /// it is, so the live writer skips it.
+    ///
+    /// 1. A patch whose slots do not name the column is unchanged, with no image read
+    ///    ([`Self::names_column`]; Phase 22's patch rule, which is this rule's image-free
+    ///    case).
+    /// 2. Otherwise a delete always changes, and a put (a full row, or a patch's resolved
+    ///    image) is unchanged only if the row is outside D, its latest value is known, and
+    ///    that value's code is the code of the after-image's value (`IndexShared::default` for
+    ///    a short row). An insert's row has no latest value, so it always changes.
+    ///
+    /// Exact because outside D the row's bit is its latest value at every covered snapshot
+    /// (ADR 0008 as amended by Phase 7c), and a version with the same value keeps that true
+    /// below and above its timestamp; a row in D is applied as before, so the prune's keep-set
+    /// rules are unchanged (Invariant 1: index reads stay exact at every covered snapshot). A
+    /// skip of the second kind counts one [`IndexShared::unchanged_skips`]. Only the live
+    /// writer applies it: [`Self::replay_exact`] uses step 1 only (a loaded writer's D is the
+    /// file's, and its unresolved latest values never equal).
+    fn unchanged(&self, a: &Applied<'_>) -> bool {
+        if !self.names_column(a.mutation) {
+            return true;
+        }
+        let seq = a.mutation.row_id.sequence;
+        if self.dirty_values.contains_key(&seq) {
+            return false;
+        }
+        let (Some(latest), Some(row)) = (self.latest.get(seq), a.row) else {
+            return false;
+        };
+        let value = row.get_or(self.column, &self.shared.default);
+        let same = self.codes.code_of(value) == Some(latest);
+        if same {
+            self.shared
+                .unchanged_skips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        same
+    }
+
+    /// Whether a mutation names the indexed column: a put or a delete, or a patch whose slots
+    /// hold it (step 1 of [`Self::unchanged`]; Phase 22 exit 6).
+    fn names_column(&self, m: &nexdb_log::RowMutation) -> bool {
         match &m.op {
             MutationOp::Patch { slots, .. } => slots.iter().any(|(c, _)| c.index() == self.column),
             MutationOp::Put(_) | MutationOp::Delete => true,
@@ -942,9 +987,10 @@ impl IndexWriter {
     /// `Unsupported` ("engine limit") when a put would exceed the index's code limit
     /// (`ValueCodes::try_intern`, code review of item 6, L3); the record is then partly
     /// applied, and the caller drops the writer (the index is rebuilt, P3). Phase 22: the
-    /// patch rule of [`Self::apply_mutation`]; a patch naming the column takes its new value
-    /// from the record, so it needs no after-image (`images[i]` may be `None`: a record
-    /// replayed only for derived components).
+    /// patch rule (step 1 of [`Self::unchanged`], [`Self::names_column`]); a patch naming the
+    /// column takes its new value from the record, so it needs no after-image (`images[i]`
+    /// may be `None`: a record replayed only for derived components). Phase 24: the rest of
+    /// the dirty-on-change rule is not applied here (ADR 0031 decision 3).
     fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let table = self.table;
@@ -955,7 +1001,7 @@ impl IndexWriter {
             .zip(images)
             .filter(|(m, _)| m.table == table)
         {
-            if !self.affected_by(m) {
+            if !self.names_column(m) {
                 continue;
             }
             let seq = m.row_id.sequence;
@@ -2890,6 +2936,174 @@ mod tests {
         assert_eq!(e.index_dirty_inserts(IndexId::new(9)), None);
     }
 
+    /// Phase 24 exit 1 (ADR 0031), on the reference, LSM and column-primary storages: random
+    /// full-row updates and patches that keep or change `cat`, patches of another column,
+    /// deletes, re-inserts and complete prune passes. After every commit D, `dirty_inserts`
+    /// and `unchanged_skips` equal a model of the rule (a row enters D only when its value
+    /// changes, or on an insert or a delete; a row in D stays applied as before; a prune at
+    /// the visible snapshot with no pin empties D), and `check_writer` (with the full
+    /// `check_rules`) and the superset check pass, so reads stay exact.
+    #[test]
+    fn dirty_on_change_matches_a_model_on_every_storage() {
+        use crate::RowStorage;
+        for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+            nexdb_model::seed::for_each_seed(4, |seed| {
+                dirty_on_change_history(storage, seed);
+            });
+        }
+    }
+
+    fn dirty_on_change_history(storage: crate::RowStorage, seed: u64) {
+        let e = Engine::create(
+            std::sync::Arc::new(SimVfs::new(seed)),
+            EngineConfig {
+                row_storage: storage,
+                stream_capacity: 8,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        e.create_index("i", T, ColumnId::new(1)).unwrap();
+        attach(&e);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        // The model: key -> (RowId, cat) of live rows; D as sequences; the counters.
+        let mut live: BTreeMap<i64, (RowId, i64)> = BTreeMap::new();
+        let mut d: BTreeSet<u64> = BTreeSet::new();
+        let (mut inserts, mut skips) = (0_u64, 0_u64);
+        let (inserts0, skips0) = (
+            e.index_dirty_inserts(I).unwrap(),
+            e.index_unchanged_skips(I).unwrap(),
+        );
+        let enter = |d: &mut BTreeSet<u64>, inserts: &mut u64, seq: u64| {
+            if d.insert(seq) {
+                *inserts += 1;
+            }
+        };
+        let row = |k: i64, cat: i64, w: i64| {
+            Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
+        };
+        let (mut kept, mut changed, mut other) = (0, 0, 0);
+        for _ in 0..200 {
+            let k = rng.random_range(0..12_i64);
+            let cat = rng.random_range(0..3_i64);
+            let mut tx = e.begin();
+            match (live.get(&k).copied(), rng.random_range(0..10)) {
+                (None, _) => {
+                    let id = tx.insert(T, row(k, cat, 0)).unwrap();
+                    live.insert(k, (id, cat));
+                    enter(&mut d, &mut inserts, id.sequence);
+                }
+                (Some((id, _)), 0) => {
+                    tx.delete(T, id).unwrap();
+                    live.remove(&k);
+                    enter(&mut d, &mut inserts, id.sequence);
+                }
+                (Some((id, _)), 1..=2) => {
+                    // A patch of another column: never a change, never a counted skip.
+                    tx.update_columns(T, id, &[(ColumnId::new(2), Value::Int64(cat))])
+                        .unwrap();
+                    other += 1;
+                }
+                (Some((id, old)), n) => {
+                    if n < 6 {
+                        tx.update(T, id, row(k, cat, n)).unwrap();
+                    } else {
+                        tx.update_columns(T, id, &[(ColumnId::new(1), Value::Int64(cat))])
+                            .unwrap();
+                    }
+                    live.insert(k, (id, cat));
+                    if d.contains(&id.sequence) {
+                        // A row in D is applied as before.
+                    } else if old == cat {
+                        skips += 1;
+                        kept += 1;
+                    } else {
+                        enter(&mut d, &mut inserts, id.sequence);
+                        changed += 1;
+                    }
+                }
+            }
+            tx.commit().unwrap();
+            if rng.random_bool(0.1) {
+                prune_pass(&e, e.visible_ts(), || {});
+                d.clear();
+            }
+            let dirty: BTreeSet<u64> =
+                with_writer(&e, |w| w.dirty_values.keys().copied().collect());
+            assert_eq!(dirty, d, "{storage:?} seed {seed}: D");
+            assert_eq!(
+                e.index_dirty_inserts(I).unwrap() - inserts0,
+                inserts,
+                "{storage:?} seed {seed}: dirty_inserts"
+            );
+            assert_eq!(
+                e.index_unchanged_skips(I).unwrap() - skips0,
+                skips,
+                "{storage:?} seed {seed}: unchanged skips"
+            );
+            check_writer(&e);
+            assert!(check_superset(&e, e.visible_ts()));
+        }
+        assert!(
+            kept >= 3 && changed >= 3 && other >= 3,
+            "{storage:?} seed {seed}: {kept} kept, {changed} changed, {other} other-column patches"
+        );
+    }
+
+    /// Phase 24 exit 1, the listed cases one by one (reference storage): a put keeping the
+    /// value leaves D, the codes and `dirty_inserts` alone and counts a skip; a value change
+    /// enters D; a put keeping the value of a row already in D is applied as before (no
+    /// skip, the row moves in D's order); a delete and a re-insert enter D.
+    #[test]
+    fn unchanged_puts_leave_the_dirty_set_alone() {
+        let e = engine_with(EngineConfig {
+            row_storage: crate::RowStorage::Reference,
+            ..EngineConfig::default()
+        });
+        put(&e, 1, 5);
+        put(&e, 2, 6);
+        attach(&e);
+        let counts = |e: &Engine| {
+            (
+                e.index_dirty_len(I).unwrap(),
+                e.index_dirty_inserts(I).unwrap(),
+                e.index_unchanged_skips(I).unwrap(),
+            )
+        };
+        let (d0, i0, s0) = counts(&e);
+        assert_eq!(d0, 0, "built clean");
+        put(&e, 1, 5); // same value, outside D
+        assert_eq!(counts(&e), (0, i0, s0 + 1));
+        check_writer(&e);
+        put(&e, 1, 7); // changes
+        assert_eq!(counts(&e), (1, i0 + 1, s0 + 1));
+        let since =
+            |e: &Engine| with_writer(e, |w| w.dirty_since.values().copied().collect::<Vec<_>>());
+        let before = since(&e);
+        let ts = put(&e, 1, 7); // same value, already in D: applied as before
+        assert_eq!(counts(&e), (1, i0 + 1, s0 + 1));
+        assert_eq!(since(&e), vec![ts], "moved to its newest change");
+        assert_ne!(before, vec![ts]);
+        delete(&e, 2);
+        assert_eq!(counts(&e), (2, i0 + 2, s0 + 1));
+        put(&e, 2, 6); // a re-insert (a new row) always changes
+        assert_eq!(counts(&e), (3, i0 + 3, s0 + 1));
+        check_writer(&e);
+        assert!(check_superset(&e, e.visible_ts()));
+        assert_eq!(e.index_unchanged_skips(IndexId::new(9)), None);
+    }
+
     /// A panic in a prune install (after it removed a bit from its private root) disconnects
     /// the index like a failed apply: the engine is not poisoned, the index has an empty root
     /// and its task rebuilds it exactly.
@@ -3381,6 +3595,40 @@ pub(crate) mod loom_tests {
                     .get(&Value::text("c"))
                     .is_some_and(|b| b.contains(0)),
                 "the bit of the newer commit was pruned"
+            );
+        });
+    }
+
+    /// Phase 24 (ADR 0031): the same prune at 3 ∥ a commit at 4 that puts row 0's current
+    /// value "b" again. Committed before the install, the row is in D, so the put is applied
+    /// as before and the install skips the row (changed after its keep-set); committed after
+    /// it, the row is clean with its exact bit, so the put is skipped. Either way the superset
+    /// invariant holds and row 0 is dirty or exact at every covered snapshot, and the bit of
+    /// "b" stays.
+    #[test]
+    fn loom_per_row_prune_with_a_same_value_commit() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let model = setup(&[(3, "b")]); // row 0 dirty: a and b, since 3
+            let m = model.clone();
+            let committer = loom::thread::spawn(move || m.commit(4, "b"));
+            model.prune(Timestamp::new(3));
+            committer.join().unwrap();
+            let root = model
+                .shared
+                .rep
+                .covered(&model.locks, Timestamp::new(4))
+                .unwrap();
+            for ts in [3, 4] {
+                let ts = Timestamp::new(ts);
+                assert_exact_or_dirty(&root, model.value_at(ts).as_ref(), ts);
+            }
+            assert!(
+                root.bitmaps
+                    .get(&Value::text("b"))
+                    .is_some_and(|b| b.contains(0)),
+                "the bit of the kept value was pruned"
             );
         });
     }

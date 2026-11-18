@@ -469,8 +469,8 @@ fn an_index_built_during_patches() {
 
 /// Phase 22 exit 6 (item 9, the patch rule): with indexes on `k`, `a` and `c`, a patch of `c`
 /// leaves the indexes on `k` and `a` untouched (dirty length and `dirty_inserts` unchanged)
-/// and their lookups correct; it moves the row's code in the index on `c`. A full-row update
-/// still touches every index (Phase 24 compares values).
+/// and their lookups correct; it moves the row's code in the index on `c`. Phase 24 (ADR
+/// 0031): a full-row update dirties only the indexes whose value it changes.
 #[test]
 fn patches_skip_indexes_on_other_columns() {
     for storage in STORAGES {
@@ -502,14 +502,32 @@ fn patches_skip_indexes_on_other_columns() {
         assert_eq!(tx.index_lookup(ia, &int(3)).unwrap().len(), 1);
         assert_eq!(tx.index_lookup(ib, &int(4)).unwrap().len(), 1);
         drop(tx);
-        // A full-row update touches every index.
+        // Phase 24 (ADR 0031): a full-row update that keeps every indexed value (row 9 written
+        // back as it is) dirties no index; each index counts it as an unchanged skip.
+        let skips = |i| e.index_unchanged_skips(i).unwrap();
+        let skips0 = (skips(ia), skips(ib), skips(ic));
+        let c1 = counters(ic);
         let mut tx = e.begin();
         tx.update(t, ids[9], row(9, 9, Some("x"), 0)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(counters(ia), a0, "{storage:?}: a kept");
+        assert_eq!(counters(ib), b0, "{storage:?}: k kept");
+        assert_eq!(counters(ic), c1, "{storage:?}: c kept");
+        assert_eq!(
+            (skips(ia), skips(ib), skips(ic)),
+            (skips0.0 + 1, skips0.1 + 1, skips0.2 + 1),
+            "{storage:?}"
+        );
+        // A full-row update that changes `a` dirties the index on `a` only.
+        let mut tx = e.begin();
+        tx.update(t, ids[9], row(9, 10, Some("x"), 0)).unwrap();
         tx.commit().unwrap();
         assert_eq!(
             e.index_dirty_inserts(ia),
             a0.1.map(|n| n + 1),
             "{storage:?}"
         );
+        assert_eq!(counters(ib), b0, "{storage:?}: k kept");
+        assert_eq!(counters(ic), c1, "{storage:?}: c kept");
     }
 }
