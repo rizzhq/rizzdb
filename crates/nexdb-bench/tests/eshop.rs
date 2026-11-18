@@ -109,6 +109,98 @@ fn history_equals_a_client_side_sort() {
     assert!(eshop::EMULATIONS.iter().all(|(op, _)| *op != "history"));
 }
 
+/// Phase 24 item 0a ("E-shop facet v2"): the client-side facet emulation equals counts
+/// computed from a scan of the products, for drawn queries and for queries with every
+/// selection at once, after a run whose price changes left rows in the price-band index's
+/// dirty set.
+#[test]
+fn facet_emulation_equals_a_scan_oracle() {
+    use rand::SeedableRng;
+    let engine = engine();
+    let shop = eshop::setup(&engine, 2_000, 13);
+    let opts = eshop::EshopOpts {
+        products: 2_000,
+        clients: 2,
+        ops: Some(120),
+        seed: 13,
+        analytics: false,
+        ..eshop::EshopOpts::default()
+    };
+    eshop::run(&engine, &shop, &opts);
+    let tx = engine.begin_read_only();
+    let products: Vec<Vec<i64>> = tx
+        .scan(shop.products)
+        .expect("scan")
+        .into_iter()
+        .map(|(_, row)| {
+            // brand, category, color, size, material, price band
+            [1, 2, 3, 4, 5, 7]
+                .map(|c| match row.values()[c] {
+                    Value::Int64(v) => v,
+                    ref other => panic!("column {c}: {other:?}"),
+                })
+                .to_vec()
+        })
+        .collect();
+    drop(tx);
+    let oracle = |q: &eshop::FacetDraw| {
+        let sel = |s: &[i64], v: i64| s.is_empty() || s.contains(&v);
+        let mut counts: [std::collections::BTreeMap<i64, usize>; 4] = Default::default();
+        let mut matched = 0;
+        for r in &products {
+            if r[1] != q.category || q.brand.is_some_and(|b| r[0] != b) {
+                continue;
+            }
+            let (c, s, b) = (
+                sel(&q.colors, r[2]),
+                sel(&q.sizes, r[3]),
+                sel(&q.price_bands, r[5]),
+            );
+            for (k, keep) in [(0, s && b), (1, c && b), (2, c && s && b), (3, c && s)] {
+                if keep {
+                    *counts[k].entry(r[k + 2]).or_default() += 1;
+                }
+            }
+            matched += usize::from(c && s && b);
+        }
+        (matched, counts.map(|m| m.into_iter().collect::<Vec<_>>()))
+    };
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(13);
+    let mut draws: Vec<eshop::FacetDraw> = (0..300)
+        .map(|_| eshop::draw_facet(&shop, &mut rng))
+        .collect();
+    // Every selection at once, with and without the brand, on the largest categories.
+    for category in 0..4 {
+        for brand in [None, Some(0), Some(1)] {
+            draws.push(eshop::FacetDraw {
+                category,
+                brand,
+                colors: vec![3, 7],
+                price_bands: vec![4, 5, 6],
+                sizes: vec![2],
+            });
+        }
+    }
+    let (mut selected, mut nonempty) = (0, 0);
+    for q in &draws {
+        let got = eshop::facet_of(&engine, &shop, q);
+        let (matched, counts) = oracle(q);
+        assert_eq!((got.matched, &got.counts), (matched, &counts), "{q:?}");
+        assert!(got.rows_fetched >= got.matched, "{q:?}");
+        selected +=
+            usize::from(!q.colors.is_empty() || !q.price_bands.is_empty() || !q.sizes.is_empty());
+        nonempty += usize::from(got.matched > 0);
+    }
+    assert!(
+        selected > 50 && nonempty > 50,
+        "{selected} with selections, {nonempty} non-empty"
+    );
+    assert!(
+        engine.index_dirty_inserts(shop.facet[5]).unwrap_or(0) > 0,
+        "price changes dirtied the price-band index"
+    );
+}
+
 #[test]
 fn analytics_queries_match_a_client_side_computation() {
     let dir = std::env::temp_dir().join(format!("nexdb-eshop-analytics-{}", std::process::id()));
