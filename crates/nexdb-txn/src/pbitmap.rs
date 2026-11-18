@@ -222,6 +222,130 @@ impl fmt::Debug for PBitmap {
     }
 }
 
+/// Phase 24 (ADR 0032, "Filtered counts"): a transient set of row sequences, chunked like
+/// [`PBitmap`] (chunk key `seq >> 16` → one `RoaringBitmap` of `seq & 0xFFFF`), owned by one
+/// read and never published, so it needs no sharing: the unions and intersections of a facet
+/// request's conditions, the set `X` of rows to recheck, and their differences. Invariant: no
+/// chunk is empty.
+#[derive(Clone, Default, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))] // item 6a; the facet reads use it from item 6b
+pub(crate) struct Candidates {
+    chunks: std::collections::BTreeMap<u64, RoaringBitmap>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // item 6a; the facet reads use it from item 6b
+impl Candidates {
+    /// The empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The union of `bitmaps` (one condition's values, OR).
+    pub fn or_of<'a>(bitmaps: impl IntoIterator<Item = &'a PBitmap>) -> Self {
+        let mut out = Self::new();
+        for b in bitmaps {
+            for (hi, c) in b.chunks.iter() {
+                *out.chunks.entry(*hi).or_default() |= &**c;
+            }
+        }
+        out
+    }
+
+    /// Adds `seq`; returns whether it was absent.
+    pub fn insert(&mut self, seq: u64) -> bool {
+        let (hi, lo) = split(seq);
+        self.chunks.entry(hi).or_default().insert(lo)
+    }
+
+    /// Whether `seq` is present.
+    pub fn contains(&self, seq: u64) -> bool {
+        let (hi, lo) = split(seq);
+        self.chunks.get(&hi).is_some_and(|c| c.contains(lo))
+    }
+
+    /// `self ∩ other`.
+    pub fn and(&self, other: &Candidates) -> Self {
+        let (small, large) = if self.chunks.len() <= other.chunks.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let chunks = small
+            .chunks
+            .iter()
+            .filter_map(|(hi, a)| {
+                let both = a & large.chunks.get(hi)?;
+                (!both.is_empty()).then_some((*hi, both))
+            })
+            .collect();
+        Self { chunks }
+    }
+
+    /// `self − other`.
+    pub fn and_not(&self, other: &Candidates) -> Self {
+        let chunks = self
+            .chunks
+            .iter()
+            .filter_map(|(hi, a)| {
+                let rest = match other.chunks.get(hi) {
+                    Some(b) => a - b,
+                    None => a.clone(),
+                };
+                (!rest.is_empty()).then_some((*hi, rest))
+            })
+            .collect();
+        Self { chunks }
+    }
+
+    /// `self ∪ other`.
+    pub fn or(&self, other: &Candidates) -> Self {
+        let mut out = self.clone();
+        for (hi, c) in &other.chunks {
+            *out.chunks.entry(*hi).or_default() |= c;
+        }
+        out
+    }
+
+    /// The number of values.
+    pub fn len(&self) -> u64 {
+        self.chunks.values().map(RoaringBitmap::len).sum()
+    }
+
+    /// Whether the set is empty.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// `|b ∩ self|` for a persistent bitmap (a value's clean count), without materializing
+    /// the intersection; walks the side with fewer chunks.
+    pub fn and_len(&self, b: &PBitmap) -> u64 {
+        if self.chunks.len() <= b.chunk_count() {
+            self.chunks
+                .iter()
+                .filter_map(|(hi, a)| Some(a.intersection_len(b.chunks.get(hi)?)))
+                .sum()
+        } else {
+            b.chunks
+                .iter()
+                .filter_map(|(hi, c)| Some(c.intersection_len(self.chunks.get(hi)?)))
+                .sum()
+        }
+    }
+
+    /// The values in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.chunks
+            .iter()
+            .flat_map(|(&hi, c)| c.iter().map(move |lo| (hi << 16) | u64::from(lo)))
+    }
+}
+
+impl fmt::Debug for Candidates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
 #[cfg(all(test, not(loom)))]
 impl PBitmap {
     /// Asserts the invariants: the chunk map's own, no empty chunk, values within a chunk
@@ -366,6 +490,106 @@ mod tests {
         assert_eq!(copy.copies(), after);
         copy.check_invariants();
         original.check_invariants();
+    }
+
+    fn candidates(ops: &[Op]) -> (Candidates, std::collections::BTreeSet<u64>) {
+        let mut c = Candidates::new();
+        let mut model = std::collections::BTreeSet::new();
+        for op in ops {
+            if let Op::Insert(v) = *op {
+                assert_eq!(c.insert(v), model.insert(v));
+            }
+        }
+        (c, model)
+    }
+
+    /// No chunk of a `Candidates` is empty, and its values are its model's.
+    fn check_candidates(c: &Candidates, model: &std::collections::BTreeSet<u64>) {
+        assert!(c.chunks.values().all(|b| !b.is_empty()), "an empty chunk");
+        assert!(c.iter().eq(model.iter().copied()));
+        assert_eq!(c.len(), model.len() as u64);
+        assert_eq!(c.is_empty(), model.is_empty());
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_model::seed::proptest_config() })]
+
+        /// Phase 24 item 6a: `Candidates` equals `BTreeSet` for `or_of` (over persistent
+        /// bitmaps, some sharing chunks), `and`, `and_not`, `or`, `len`, `contains`, `iter`,
+        /// and `and_len` against a `PBitmap`, with values around chunk boundaries; no result
+        /// holds an empty chunk.
+        #[test]
+        fn candidates_match_btreeset(
+            a in ops(),
+            b in ops(),
+            c in ops(),
+            probes in prop::collection::vec(value(), 8),
+        ) {
+            use std::collections::BTreeSet;
+            let (pa, ma) = build(&a);
+            let (pb, mb) = build(&b);
+            // A clone of `pa` with more values: shares chunks with it.
+            let mut pab = pa.clone();
+            for v in pb.iter() {
+                pab.insert(v);
+            }
+            let set = |m: &RoaringTreemap| m.iter().collect::<BTreeSet<u64>>();
+            let (sa, sb) = (set(&ma), set(&mb));
+            let union: BTreeSet<u64> = sa.union(&sb).copied().collect();
+            let or_of = Candidates::or_of([&pa, &pb, &pab]);
+            check_candidates(&or_of, &union);
+            check_candidates(&Candidates::or_of(std::iter::empty()), &BTreeSet::new());
+            let (x, sx) = candidates(&c);
+            check_candidates(&x, &sx);
+            let y = Candidates::or_of([&pb]);
+            check_candidates(&x.and(&y), &sx.intersection(&sb).copied().collect());
+            check_candidates(&y.and(&x), &sx.intersection(&sb).copied().collect());
+            check_candidates(&x.and_not(&y), &sx.difference(&sb).copied().collect());
+            check_candidates(&y.and_not(&x), &sb.difference(&sx).copied().collect());
+            check_candidates(&x.or(&y), &sx.union(&sb).copied().collect());
+            for p in [&pa, &pb, &pab] {
+                let want = p.iter().filter(|v| sx.contains(v)).count() as u64;
+                prop_assert_eq!(x.and_len(p), want);
+                let want = p.iter().filter(|v| union.contains(v)).count() as u64;
+                prop_assert_eq!(or_of.and_len(p), want);
+            }
+            for v in probes {
+                prop_assert_eq!(x.contains(v), sx.contains(&v));
+                prop_assert_eq!(or_of.contains(v), union.contains(&v));
+            }
+        }
+    }
+
+    /// Phase 24 item 6a: an intersection or difference that empties a chunk drops it, and a
+    /// set over many chunks counts against a bitmap of few (both walk orders of `and_len`).
+    #[test]
+    fn candidates_drop_emptied_chunks() {
+        let mut p = PBitmap::new();
+        for v in [1, (1 << 16) + 5, (3 << 16) + 9] {
+            p.insert(v);
+        }
+        let mut x = Candidates::new();
+        for v in [2, (1 << 16) + 5, (2 << 16) + 1, (4 << 16) + 2] {
+            x.insert(v);
+        }
+        let px = Candidates::or_of([&p]);
+        assert_eq!(
+            x.and(&px).chunks.len(),
+            1,
+            "only chunk 1 holds a common value"
+        );
+        assert!(x.and(&px).iter().eq([(1 << 16) + 5]));
+        assert_eq!(x.and_not(&x).chunks.len(), 0);
+        assert!(x.and_not(&x).is_empty());
+        assert_eq!(x.and_len(&p), 1);
+        assert_eq!(px.and_len(&p), 3);
+        let mut many = Candidates::new();
+        for chunk in 0..20u64 {
+            many.insert(chunk << 16);
+        }
+        assert_eq!(many.and_len(&p), 0);
+        many.insert(1);
+        assert_eq!(many.and_len(&p), 1);
     }
 
     /// Removing the last value of a chunk removes the chunk; `len` stays exact.
