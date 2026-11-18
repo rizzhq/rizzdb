@@ -188,6 +188,9 @@ pub struct TestHooks {
     /// checkpoint after the rebuild replaces it; a later open with `true` finds no file to load
     /// until the rebuilt representations are persisted again.
     pub load_representations: bool,
+    /// **Test only:** runs after each index root a facet read captures
+    /// ([`testing::FacetCaptureHook`], Phase 24); `None` (the default) runs nothing.
+    pub facet_capture: Option<std::sync::Arc<testing::FacetCaptureHook>>,
 }
 
 impl Default for TestHooks {
@@ -202,6 +205,7 @@ impl Default for TestHooks {
             max_index_codes: u32::MAX - 1,
             read_faults: None,
             load_representations: true,
+            facet_capture: None,
         }
     }
 }
@@ -218,6 +222,7 @@ impl std::fmt::Debug for TestHooks {
             .field("max_index_codes", &self.max_index_codes)
             .field("read_faults", &self.read_faults)
             .field("load_representations", &self.load_representations)
+            .field("facet_capture", &self.facet_capture)
             .finish()
     }
 }

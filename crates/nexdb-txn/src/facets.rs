@@ -393,6 +393,9 @@ impl Txn<'_> {
         let mut roots = BTreeMap::new();
         for (i, def) in &plan.indexes {
             roots.insert(*i, self.index_capture(def, wait)?);
+            if let Some(hook) = &self.engine.config.test.facet_capture {
+                hook.run(*i);
+            }
         }
         let cond = |s: &FacetSelect| {
             let root: &LiveRoot<IndexRoot> = &roots[&s.index];
@@ -541,7 +544,7 @@ impl Txn<'_> {
             })
             .collect();
         self.count_index_scan(
-            usize::try_from(c.len()).unwrap_or(usize::MAX),
+            usize::try_from(committed.len()).unwrap_or(usize::MAX),
             usize::try_from(rechecked).unwrap_or(usize::MAX),
             usize::try_from(rechecked - passed).unwrap_or(usize::MAX),
         );
@@ -568,7 +571,14 @@ impl Txn<'_> {
     /// plus the write set's rows of the table; `None` if an index does not cover the snapshot
     /// now (no wait) or the scan is invalid. O(conditions × values).
     pub fn bitmap_estimate(&self, s: &BitmapScan) -> Option<u64> {
-        let plan = self.facet_plan(&s.as_request()).ok()?;
+        let plan = self.facet_plan(&s.as_request());
+        // Review of items 6a–6c, L3: the planner asks only valid scans.
+        debug_assert!(
+            plan.is_ok(),
+            "bitmap_estimate of an invalid scan: {:?}",
+            plan.as_ref().err()
+        );
+        let plan = plan.ok()?;
         let roots = self.estimate_roots(&plan)?;
         let smallest = s.conds.iter().map(|c| cardinality(&roots, c)).min()?;
         Some(smallest + self.own_of(s.table).len() as u64)
@@ -589,8 +599,43 @@ impl Txn<'_> {
     /// As [`Txn::facet_counts_filtered`].
     pub fn facet_candidates(&self, r: &FacetRequest, columns: &[ColumnId]) -> Result<Batch> {
         self.guarded(Some(r.table), || {
+            self.facet_candidates_unguarded(r, columns, true)
+        })
+    }
+
+    /// [`Txn::facet_candidates`] without the re-attach wait: `NotCovered` at once (the
+    /// automatic `Fetch` path of `nexdb_query::facets`, which then falls back to a scan; review
+    /// of items 6a–6c, M1).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_candidates`], `NotCovered` without waiting.
+    pub fn try_facet_candidates(&self, r: &FacetRequest, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(Some(r.table), || {
+            self.facet_candidates_unguarded(r, columns, false)
+        })
+    }
+
+    fn facet_candidates_unguarded(
+        &self,
+        r: &FacetRequest,
+        columns: &[ColumnId],
+        wait: bool,
+    ) -> Result<Batch> {
+        {
             let plan = self.facet_plan(r)?;
-            let sets = self.facet_sets(&plan, r, true)?;
+            // Review of items 6a–6c, L2: the caller evaluates the conditions on the fetched
+            // columns, so they must be among them.
+            debug_assert!(
+                r.filters
+                    .iter()
+                    .chain(&r.selections)
+                    .all(|s| columns.contains(&plan.column(s.index))),
+                "facet_candidates without a condition column: {columns:?}"
+            );
+            let sets = self.facet_sets(&plan, r, wait)?;
             let reach = match sets.reach(r) {
                 Some(reach) => reach,
                 // Every visible row has the bit of its value in every index (ADR 0008).
@@ -628,8 +673,9 @@ impl Txn<'_> {
                     WriteOp::Delete(..) => None,
                 })
                 .collect();
+            self.count_index_scan(ids.len(), 0, 0);
             Ok(merge_batch(committed, &own, &table, columns))
-        })
+        }
     }
 
     /// Phase 24: the bound of [`Txn::facet_candidates`]' rows, `min(rows, Σ over the E_c and
@@ -639,8 +685,21 @@ impl Txn<'_> {
     /// row visible at the snapshot has a bit in every index (ADR 0008), so it bounds the rows
     /// at any covered snapshot, where a root's row count (the rows that exist now) would
     /// undercount an older snapshot of a table that shrank since (spec deviation, note 7).
+    ///
+    /// Review of items 6a–6c, M2: the bound holds against the roots this call captures. A
+    /// later read captures its own roots, whose bits can include a row that took a selected
+    /// value after this capture (its bit is in the later root only), so the later read's
+    /// candidates can exceed this estimate. It is a plan-time figure for the selectivity
+    /// rule, never a hard cap or a buffer size.
     pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<u64> {
-        let plan = self.facet_plan(r).ok()?;
+        let plan = self.facet_plan(r);
+        // Review of items 6a–6c, L3: the planner asks only valid requests.
+        debug_assert!(
+            plan.is_ok(),
+            "facet_candidates_estimate of an invalid request: {:?}",
+            plan.as_ref().err()
+        );
+        let plan = plan.ok()?;
         let roots = self.estimate_roots(&plan)?;
         let rows = roots
             .values()

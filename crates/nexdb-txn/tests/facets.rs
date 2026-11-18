@@ -97,25 +97,39 @@ fn random_row(rng: &mut ChaCha8Rng, k: i64) -> Row {
 /// An engine with `t` and a bitmap index on each of `a`, `b`, `c`, `d` (index ids in column
 /// order), attached.
 fn engine(seed: u64) -> (Engine, TableId, [IndexId; 4]) {
-    let e = Engine::create(
-        Arc::new(SimVfs::new(seed)),
-        EngineConfig {
-            row_storage: storage(),
-            ..EngineConfig::default()
-        },
-    )
-    .unwrap();
-    let (t, _) = e.create_table(table()).unwrap();
-    let names = ["ia", "ib", "ic", "id"];
-    let indexes = COLUMNS.map(|(c, _)| {
-        e.create_index(names[c - 1], t, ColumnId::new(u16::try_from(c).unwrap()))
-            .unwrap()
-            .0
-    });
-    for i in indexes {
-        assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    let e = Engine::create(Arc::new(SimVfs::new(seed)), config()).unwrap();
+    let (t, indexes) = create(&e, 4);
+    (e, t, indexes.try_into().unwrap())
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        row_storage: storage(),
+        ..EngineConfig::default()
     }
-    (e, t, indexes)
+}
+
+/// Creates `t` and the bitmap indexes on its first `n` indexed columns, attached.
+fn create(e: &Engine, n: usize) -> (TableId, Vec<IndexId>) {
+    let (t, _) = e.create_table(table()).unwrap();
+    let indexes: Vec<IndexId> = COLUMNS[..n]
+        .iter()
+        .map(|(c, _)| index_on(e, t, *c))
+        .collect();
+    (t, indexes)
+}
+
+/// A bitmap index on slot `c` of `t`, attached.
+fn index_on(e: &Engine, t: TableId, c: usize) -> IndexId {
+    let (i, _) = e
+        .create_index(
+            &format!("i{c}"),
+            t,
+            ColumnId::new(u16::try_from(c).unwrap()),
+        )
+        .unwrap();
+    assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    i
 }
 
 /// A request in column terms: (column slot, values) per filter and selection; counted slots.
@@ -176,10 +190,36 @@ impl Req {
 /// The oracle: from the overlaid scan of `tx`, every counted column's counts under every
 /// filter and every selection on another column, and `matched` under all of them.
 fn oracle(tx: &Txn<'_>, t: TableId, r: &Req) -> (usize, Vec<Vec<(Value, usize)>>) {
-    let rows: Vec<(RowId, Row)> = tx.scan(t).unwrap();
-    let holds = |row: &Row, (c, vs): &(usize, Vec<i64>)| {
-        vs.iter().any(|v| row.values()[*c] == value(*c, *v))
+    let values = |conds: &[(usize, Vec<i64>)]| -> Vec<(usize, Vec<Value>)> {
+        conds
+            .iter()
+            .map(|(c, vs)| (*c, vs.iter().map(|v| value(*c, *v)).collect()))
+            .collect()
     };
+    oracle_of(
+        tx,
+        t,
+        &values(&r.filters),
+        &values(&r.selections),
+        &r.counts,
+    )
+}
+
+/// The oracle over conditions given as values (any slot, any type).
+fn oracle_of(
+    tx: &Txn<'_>,
+    t: TableId,
+    filters: &[(usize, Vec<Value>)],
+    selections: &[(usize, Vec<Value>)],
+    counts: &[usize],
+) -> (usize, Vec<Vec<(Value, usize)>>) {
+    let r = ReqV {
+        filters,
+        selections,
+        counts,
+    };
+    let rows: Vec<(RowId, Row)> = tx.scan(t).unwrap();
+    let holds = |row: &Row, (c, vs): &(usize, Vec<Value>)| vs.contains(&row.values()[*c]);
     let mut matched = 0;
     for (_, row) in &rows {
         if r.filters.iter().all(|f| holds(row, f)) && r.selections.iter().all(|s| holds(row, s)) {
@@ -208,6 +248,13 @@ fn oracle(tx: &Txn<'_>, t: TableId, r: &Req) -> (usize, Vec<Vec<(Value, usize)>>
     (matched, columns)
 }
 
+/// [`oracle_of`]'s request.
+struct ReqV<'a> {
+    filters: &'a [(usize, Vec<Value>)],
+    selections: &'a [(usize, Vec<Value>)],
+    counts: &'a [usize],
+}
+
 fn check(tx: &Txn<'_>, t: TableId, indexes: &[IndexId; 4], r: &Req, what: &str) -> FacetCounts {
     let got = tx.facet_counts_filtered(&r.to_request(t, indexes)).unwrap();
     let (matched, columns) = oracle(tx, t, r);
@@ -220,7 +267,13 @@ fn check(tx: &Txn<'_>, t: TableId, indexes: &[IndexId; 4], r: &Req, what: &str) 
     let tried = tx
         .try_facet_counts_filtered(&r.to_request(t, indexes))
         .unwrap();
-    assert_eq!(tried, got, "{what}: the try_ form");
+    // The counts, not `rows_fetched`: a commit between the two calls (the capture hook) can
+    // leave more rows to recheck in the second.
+    assert_eq!(
+        (tried.matched, &tried.columns),
+        (got.matched, &got.columns),
+        "{what}: the try_ form"
+    );
     got
 }
 
@@ -623,7 +676,17 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                     scanned += usize::from(!want.is_empty());
                     // facet_candidates against the rows the request can count.
                     let request = r.to_request(t, &indexes);
-                    let fetched = batch_rows(&txn.facet_candidates(&request, &columns).unwrap());
+                    // The caller evaluates the conditions, so their columns are fetched too.
+                    let mut wanted = columns.clone();
+                    for (c, _) in r.filters.iter().chain(&r.selections) {
+                        let c = ColumnId::new(u16::try_from(*c).unwrap());
+                        if !wanted.contains(&c) {
+                            wanted.push(c);
+                        }
+                    }
+                    let fetched = batch_rows(&txn.facet_candidates(&request, &wanted).unwrap());
+                    let tried = batch_rows(&txn.try_facet_candidates(&request, &wanted).unwrap());
+                    assert_eq!(tried, fetched, "{what}: try_facet_candidates");
                     let ids: Vec<RowId> = fetched.iter().map(|(id, _)| *id).collect();
                     let mut sorted = ids.clone();
                     sorted.dedup();
@@ -634,7 +697,11 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                         let row = by_id.get(id).unwrap_or_else(|| {
                             panic!("{what}: candidate {id:?} is not a visible row")
                         });
-                        assert_eq!(&project(*id, row).1, values, "{what}: values of {id:?}");
+                        let want: Vec<Value> = wanted
+                            .iter()
+                            .map(|c| row.values()[c.index()].clone())
+                            .collect();
+                        assert_eq!(&want, values, "{what}: values of {id:?}");
                     }
                     let counted: Vec<RowId> = rows
                         .iter()
@@ -710,6 +777,309 @@ fn estimates_are_none_for_an_uncovered_index() {
         tx.try_facet_counts_filtered(&request),
         Err(Error::NotCovered { .. })
     ));
+    assert!(matches!(
+        tx.try_facet_candidates(&request, &[ColumnId::ZERO]),
+        Err(Error::NotCovered { .. })
+    ));
+}
+
+/// Review of items 6a–6c (L1): one involved index is built online over existing data while a
+/// writer commits; once it attaches, requests over all four indexes at fresh snapshots (the
+/// writer still running) equal the oracle.
+#[allow(clippy::disallowed_methods)] // ADR 0011: a real writer thread in a test
+fn filtered_counts_over_an_index_built_online() {
+    nexdb_model::seed::for_each_seed(2, |seed| {
+        let e = Engine::create(Arc::new(SimVfs::new(seed)), config()).unwrap();
+        let (t, first) = create(&e, 3);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        for _ in 0..40 {
+            commit_random(&e, t, &mut rng, 80);
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 1);
+                let mut commits = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    commit_random(&e, t, &mut rng, 80);
+                    commits += 1;
+                }
+                commits
+            });
+            let d = index_on(&e, t, 4);
+            let indexes = [first[0], first[1], first[2], d];
+            for q in 0..30 {
+                let tx = e.begin_read_only();
+                let r = Req::random(&mut rng);
+                check(&tx, t, &indexes, &r, &format!("seed {seed} q {q} online"));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                writer.join().unwrap() > 0,
+                "the writer committed during the build"
+            );
+        });
+    });
+}
+
+/// An engine whose facet reads run `hook` after each index root they capture.
+fn hooked(seed: u64) -> (Arc<Engine>, Arc<nexdb_txn::testing::FacetCaptureHook>) {
+    let hook = nexdb_txn::testing::FacetCaptureHook::new();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(seed)),
+        EngineConfig {
+            test: nexdb_txn::TestHooks {
+                facet_capture: Some(hook.clone()),
+                ..nexdb_txn::TestHooks::default()
+            },
+            ..config()
+        },
+    )
+    .unwrap();
+    (Arc::new(e), hook)
+}
+
+/// Review of items 6a–6c (L1): a commit lands between the per-index captures of every request
+/// (after the first index's root): the later roots hold it, the snapshot does not, and the
+/// counts at pinned and current snapshots and with own writes still equal the oracle.
+fn a_commit_between_per_index_captures_keeps_counts_exact() {
+    nexdb_model::seed::for_each_seed(2, |seed| {
+        let (e, hook) = hooked(seed);
+        let (t, indexes) = create(&e, 4);
+        let indexes: [IndexId; 4] = indexes.try_into().unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        for _ in 0..30 {
+            commit_random(&e, t, &mut rng, 50);
+        }
+        let weak = Arc::downgrade(&e);
+        let hook_rng = std::sync::Mutex::new(ChaCha8Rng::seed_from_u64(seed ^ 2));
+        let between = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = between.clone();
+        let lowest = *indexes.iter().min().unwrap();
+        hook.set(Some(Arc::new(move |i| {
+            if i == lowest {
+                let e = weak.upgrade().expect("the engine");
+                commit_random(&e, t, &mut hook_rng.lock().unwrap(), 50);
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        })));
+        for round in 0..4 {
+            let pinned = e.begin_read_only();
+            for _ in 0..5 {
+                commit_random(&e, t, &mut rng, 50);
+            }
+            let mut tx = e.begin();
+            for _ in 0..rng.random_range(1..8) {
+                let k = rng.random_range(0..60);
+                own_write(&mut tx, t, &mut rng, k);
+            }
+            let current = e.begin_read_only();
+            for q in 0..8 {
+                // Every index involved, so the hook's index is captured first of several.
+                let mut r = Req::random(&mut rng);
+                r.counts = vec![1, 2, 3, 4];
+                for (txn, what) in [(&pinned, "pinned"), (&current, "current"), (&tx, "own")] {
+                    let what = format!("seed {seed} round {round} q {q} {what}");
+                    check(txn, t, &indexes, &r, &what);
+                }
+            }
+        }
+        hook.set(None);
+        assert!(
+            between.load(std::sync::atomic::Ordering::Relaxed) > 50,
+            "commits between captures"
+        );
+    });
+}
+
+/// Review of items 6a–6c (L1): mid-request, after the first index's root is captured, the
+/// second index is dropped, so the snapshot is covered for one involved index and not for
+/// the other: both forms are `NotCovered`, never a partial answer.
+fn a_request_covered_for_one_index_only_is_not_covered() {
+    let (e, hook) = hooked(11);
+    let (t, indexes) = create(&e, 2);
+    let mut rng = ChaCha8Rng::seed_from_u64(11);
+    for _ in 0..10 {
+        commit_random(&e, t, &mut rng, 30);
+    }
+    let (first, second) = (indexes[0].min(indexes[1]), indexes[0].max(indexes[1]));
+    let weak = Arc::downgrade(&e);
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = dropped.clone();
+    hook.set(Some(Arc::new(move |i| {
+        if i == first && !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            weak.upgrade()
+                .expect("the engine")
+                .drop_index(second)
+                .unwrap();
+        }
+    })));
+    let tx = e.begin_read_only();
+    let request = FacetRequest {
+        table: t,
+        filters: vec![],
+        selections: vec![],
+        counts: vec![first, second],
+    };
+    assert!(matches!(
+        tx.facet_counts_filtered(&request),
+        Err(Error::NotCovered { .. })
+    ));
+    assert!(dropped.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(matches!(
+        tx.try_facet_counts_filtered(&request),
+        Err(Error::NotCovered { .. })
+    ));
+    hook.set(None);
+}
+
+/// Filters, selections (slot, values) and counted slots of one request.
+type Case = (
+    Vec<(usize, Vec<Value>)>,
+    Vec<(usize, Vec<Value>)>,
+    Vec<usize>,
+);
+
+/// Review of items 6a–6c (L1): an index on a column added after rows were stored. The old
+/// rows are short and read the column's default (7); some are patched to other values, new
+/// rows hold any. Requests filtering, selecting and counting on it equal the oracle (whose
+/// scan conforms the short rows).
+fn an_index_on_a_column_added_later_reads_the_default() {
+    let (e, t, indexes) = engine(13);
+    let mut rng = ChaCha8Rng::seed_from_u64(13);
+    for _ in 0..20 {
+        commit_random(&e, t, &mut rng, 40);
+    }
+    let (f, _) = e
+        .add_column(
+            t,
+            ColumnDef {
+                name: "f".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Value::Int64(7),
+        )
+        .unwrap();
+    let mut tx = e.begin();
+    let mut rows = tx.scan(t).unwrap();
+    rows.truncate(10);
+    for (id, _) in &rows {
+        tx.update_columns(t, *id, &[(f, Value::Int64(rng.random_range(0..3)))])
+            .unwrap();
+    }
+    for k in 100..110 {
+        let mut values = random_row(&mut rng, k).values().to_vec();
+        values.push(Value::Int64(rng.random_range(0..9)));
+        tx.insert(t, Row::new(values)).unwrap();
+    }
+    tx.commit().unwrap();
+    let fi = index_on(&e, t, f.index());
+    let slot = f.index();
+    let a = |vs: &[i64]| (1, vs.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>());
+    let fv = |vs: &[i64]| {
+        (
+            slot,
+            vs.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>(),
+        )
+    };
+    let cases: Vec<Case> = vec![
+        (vec![], vec![], vec![slot]),
+        (vec![fv(&[7])], vec![], vec![slot, 1]),
+        (vec![], vec![fv(&[7, 1])], vec![slot, 3]),
+        (vec![a(&[0, 1])], vec![fv(&[7])], vec![slot]),
+        (vec![fv(&[0, 2, 8])], vec![a(&[2])], vec![1, 2]),
+    ];
+    let index_of = |c: usize| if c == slot { fi } else { indexes[c - 1] };
+    let mut tx = e.begin();
+    for _ in 0..5 {
+        let k = rng.random_range(0..40);
+        if let Some((id, _)) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
+            tx.update_columns(t, id, &[(f, Value::Int64(rng.random_range(0..3)))])
+                .unwrap();
+        }
+    }
+    let read = e.begin_read_only();
+    for (filters, selections, counts) in &cases {
+        let request = FacetRequest {
+            table: t,
+            filters: filters
+                .iter()
+                .map(|(c, vs)| FacetSelect {
+                    index: index_of(*c),
+                    values: vs.clone(),
+                })
+                .collect(),
+            selections: selections
+                .iter()
+                .map(|(c, vs)| FacetSelect {
+                    index: index_of(*c),
+                    values: vs.clone(),
+                })
+                .collect(),
+            counts: counts.iter().map(|c| index_of(*c)).collect(),
+        };
+        for (txn, what) in [(&read, "committed"), (&tx, "own")] {
+            let got = txn.facet_counts_filtered(&request).unwrap();
+            let (matched, columns) = oracle_of(txn, t, filters, selections, counts);
+            assert_eq!(
+                (got.matched, &got.columns),
+                (matched, &columns),
+                "{:?} {what}: {filters:?} {selections:?} {counts:?}",
+                storage()
+            );
+        }
+    }
+    // The default is counted: the first case's counts hold 7 for the unpatched old rows.
+    let all = read
+        .facet_counts_filtered(&FacetRequest {
+            table: t,
+            filters: vec![],
+            selections: vec![],
+            counts: vec![fi],
+        })
+        .unwrap();
+    assert!(
+        all.columns[0]
+            .iter()
+            .any(|(v, n)| *v == Value::Int64(7) && *n > 5),
+        "{all:?}"
+    );
+}
+
+/// Review of items 6a–6c (L1): after a checkpoint, more commits (a WAL tail replayed into the
+/// loaded indexes) and a reopen, requests equal the oracle. The loaded writer's state before
+/// its settle is internal to the open (it settles before the indexes attach), so the
+/// unsettled writer's reads are not reachable here; item 7's crash loop covers recovery.
+fn filtered_counts_after_a_reopen_equal_the_oracle() {
+    let vfs = SimVfs::new(15);
+    let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+    let (t, indexes) = create(&e, 4);
+    let indexes: [IndexId; 4] = indexes.try_into().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(15);
+    for _ in 0..30 {
+        commit_random(&e, t, &mut rng, 50);
+    }
+    e.checkpoint().unwrap();
+    for _ in 0..20 {
+        commit_random(&e, t, &mut rng, 50);
+    }
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.clone()), config()).unwrap();
+    for i in indexes {
+        assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    }
+    let mut tx = e.begin();
+    for _ in 0..6 {
+        let k = rng.random_range(0..60);
+        own_write(&mut tx, t, &mut rng, k);
+    }
+    let read = e.begin_read_only();
+    for q in 0..40 {
+        let r = Req::random(&mut rng);
+        check(&read, t, &indexes, &r, &format!("q {q} reopened"));
+        check(&tx, t, &indexes, &r, &format!("q {q} reopened, own writes"));
+    }
 }
 
 on_storages!(
@@ -719,4 +1089,9 @@ on_storages!(
     invalid_requests_are_refused,
     bitmap_scans_and_candidates_equal_a_scan_oracle,
     estimates_are_none_for_an_uncovered_index,
+    filtered_counts_over_an_index_built_online,
+    a_commit_between_per_index_captures_keeps_counts_exact,
+    a_request_covered_for_one_index_only_is_not_covered,
+    an_index_on_a_column_added_later_reads_the_default,
+    filtered_counts_after_a_reopen_equal_the_oracle,
 );

@@ -145,6 +145,19 @@ pub trait Reader {
         let _ = (r, columns);
         Err(unsupported("facet_candidates"))
     }
+    /// Phase 24: [`Reader::facet_candidates`] without the re-attach wait (the automatic
+    /// `Fetch` path). Default: `facet_candidates`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_facet_candidates`.
+    fn try_facet_candidates(
+        &self,
+        r: &nexdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.facet_candidates(r, columns)
+    }
     /// Phase 24: [`nexdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
     fn facet_candidates_estimate(&self, r: &nexdb_txn::FacetRequest) -> Option<u64> {
         let _ = r;
@@ -309,6 +322,13 @@ impl Reader for Txn<'_> {
     }
     fn facet_candidates(&self, r: &nexdb_txn::FacetRequest, columns: &[ColumnId]) -> Result<Batch> {
         Txn::facet_candidates(self, r, columns)
+    }
+    fn try_facet_candidates(
+        &self,
+        r: &nexdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        Txn::try_facet_candidates(self, r, columns)
     }
     fn facet_candidates_estimate(&self, r: &nexdb_txn::FacetRequest) -> Option<u64> {
         Txn::facet_candidates_estimate(self, r)

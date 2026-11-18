@@ -722,7 +722,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, `1746700` |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | `93ed76c` |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | `b00ec1c` |
-| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | |
+| 6c | `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`, `facet_candidates_estimate`, `IndexStats::estimate_captures`; the `Reader` methods | `bitmap_scan` and `facet_candidates` equal filtered scans with own writes; estimate bound tests | 6b | Implemented (note 7) | `7aab945`, review fixes |
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Pending | |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Pending | |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Pending | |
@@ -1157,6 +1157,43 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      correct. Each round now makes 1–11 own writes (the current read-only snapshot is the
      case without any), and the bound is all 8 rounds; 80 nextest runs of the file found
      it, 60 more after the fix found nothing.
+   - **Review of items 6a–6c.**
+     - M1: `Txn::try_facet_candidates`, the no-wait form (`NotCovered` at once), beside the
+       waiting `facet_candidates`, and `Reader::try_facet_candidates` (default: the forced
+       form). **Item 8a's automatic `Fetch` path must call the `try_` form.**
+     - M2, **chosen: documented, not restructured.** An estimate is a bound against the
+       roots its own call captures; the read that follows captures its own roots, which can
+       hold a row that took a selected value in between, so its candidates can exceed the
+       estimate. The estimates are plan-time figures for the selectivity rule, never a hard
+       cap or a buffer size (stated on `facet_candidates_estimate`). Letting a plan keep the
+       captured roots and run on them (which would also save the second capture) is left to
+       item 8a, where the plan type is shaped; noted there as an option, not done here.
+     - L1: five more oracle tests, each on the three storages:
+       `filtered_counts_over_an_index_built_online` (one of four indexes built while a
+       writer thread commits; requests over all four at fresh snapshots while it still
+       does); `a_commit_between_per_index_captures_keeps_counts_exact` (a new
+       `TestHooks::facet_capture`, a `testing::FacetCaptureHook` that `facet_sets` runs after
+       each root it captures, commits after the first index's capture of every request; at
+       pinned and current snapshots and with own writes the counts equal the oracle, over
+       more than 50 interleaved commits per seed); `a_request_covered_for_one_index_only_is_not_covered`
+       (the hook drops the second index after the first is captured: both forms are
+       `NotCovered`); `an_index_on_a_column_added_later_reads_the_default` (an index on a
+       column added after rows were stored, some old rows patched, new rows inserted, own
+       patches; five requests filtering, selecting and counting on it equal the oracle, and
+       the default 7 is counted for the short rows); `filtered_counts_after_a_reopen_equal_the_oracle`
+       (checkpoint, a WAL tail, reopen, then requests at the current snapshot and with own
+       writes). The loaded writer before its settle is not reachable through reads (the open
+       settles it before the index attaches), so that state is left to item 7's crash loop.
+       The `check` helper now compares the `try_` form's counts and `matched` with the
+       forced form's, not `rows_fetched`: with a commit between the two calls the second can
+       recheck more rows.
+     - L2: `facet_candidates` asserts in debug builds that every condition column is among
+       the fetched columns (the caller evaluates the conditions) rather than adding columns
+       to the batch the caller shaped, and counts one `index_scans` with its candidates.
+     - L3: both estimates keep their `Option` and assert in debug builds that the request or
+       scan is valid.
+     - L4: `bitmap_scan` counts its committed candidates (`C − W`) in `index_scans`'
+       candidates, not `|C|`.
 
 ## Review log
 
