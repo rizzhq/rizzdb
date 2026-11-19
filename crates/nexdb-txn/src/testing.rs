@@ -783,23 +783,25 @@ pub fn write_derived_file(
     };
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];
-    let column = def.bitmap_column().index();
-    let default = table.def.default_of(def.bitmap_column());
-    let root = crate::index::exact_root(
+    // Phase 24b: every position, by its code (band if banded).
+    let positions = def.bitmap_positions();
+    let root = crate::index::exact_root_codes(
         state.visible_ts,
-        table
-            .rows
-            .iter()
-            .map(|(id, (_, row))| (id.sequence, row.get_or(column, default))),
+        positions.len(),
+        table.rows.iter().map(|(id, (_, row))| {
+            let codes = positions
+                .iter()
+                .map(|p| p.code_of(row.get_or(p.column.index(), table.def.default_of(p.column))))
+                .collect();
+            (id.sequence, codes)
+        }),
     );
     let header = crate::index_file::IndexFileHeader {
         written_at: state.visible_ts,
         index,
         table: def.table,
         next_sequence: table.next_sequence,
-        column: def.bitmap_column(),
-        data_type: table.def.columns[column].data_type,
-        bands: def.bitmap_positions()[0].bands.clone(),
+        positions: crate::index_file::IndexFileHeader::positions_of(def, &table.def),
         schema_columns: u32::try_from(table.def.columns.len()).expect("column slots fit in u32"),
     };
     crate::index_file::write_index_file(vfs, id, &header, &root)
@@ -914,7 +916,11 @@ pub fn check_derived_files_with(
                 let table = &state.tables[&def.table].def;
                 let expect = crate::index_file::IndexFileExpect {
                     def: def.clone(),
-                    data_type: table.columns[def.bitmap_column().index()].data_type,
+                    data_types: def
+                        .columns()
+                        .iter()
+                        .map(|c| table.columns[c.index()].data_type)
+                        .collect(),
                     column_slots: u32::try_from(table.columns.len()).expect("fits"),
                     replay_from: entry.replay_from,
                     max_codes: u32::MAX - 1,
@@ -924,59 +930,74 @@ pub fn check_derived_files_with(
                         .map_err(|e| fail(e.to_string()))?;
                 let at = loaded.header.written_at;
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
-                let column = def.bitmap_column().index();
-                let default = table.default_of(def.bitmap_column());
-                let live: BTreeMap<u64, &nexdb_core::Value> = rows
-                    .get(&def.table)
-                    .into_iter()
-                    .flatten()
-                    .map(|(id, (_, row))| (id.sequence, row.get_or(column, default)))
-                    .collect();
-                for (value, bitmap) in &loaded.values {
-                    for seq in bitmap.iter() {
-                        if loaded.dirty.contains(seq) {
-                            continue;
+                // Phase 24b: every position, by its code (band if banded).
+                let mut live_rows = 0;
+                for (p, (position, part)) in def
+                    .bitmap_positions()
+                    .iter()
+                    .zip(&loaded.positions)
+                    .enumerate()
+                {
+                    let column = position.column.index();
+                    let default = table.default_of(position.column);
+                    let live: BTreeMap<u64, nexdb_core::Value> = rows
+                        .get(&def.table)
+                        .into_iter()
+                        .flatten()
+                        .map(|(id, (_, row))| {
+                            (id.sequence, position.code_of(row.get_or(column, default)))
+                        })
+                        .collect();
+                    live_rows = live.len();
+                    for (value, bitmap) in &part.values {
+                        for seq in bitmap.iter() {
+                            if part.dirty.contains(seq) {
+                                continue;
+                            }
+                            if live.get(&seq) != Some(value) {
+                                return Err(fail(format!(
+                                    "position {p}: row {seq} outside D has a bit for {value:?} \
+                                     but holds {:?} at {at}",
+                                    live.get(&seq)
+                                )));
+                            }
                         }
-                        if live.get(&seq) != Some(&value) {
+                    }
+                    for (seq, value) in &live {
+                        let has = part
+                            .values
+                            .iter()
+                            .find(|(v, _)| v == value)
+                            .is_some_and(|(_, b)| b.contains(*seq));
+                        if !has {
                             return Err(fail(format!(
-                                "row {seq} outside D has a bit for {value:?} but holds {:?} \
-                                 at {at}",
-                                live.get(&seq)
+                                "position {p}: row {seq} holds {value:?} at {at} but has no \
+                                 bit for it"
                             )));
                         }
                     }
-                }
-                for (seq, value) in &live {
-                    let has = loaded
-                        .values
-                        .iter()
-                        .find(|(v, _)| v == *value)
-                        .is_some_and(|(_, b)| b.contains(*seq));
-                    if !has {
+                    if let Some(seq) = part.dirty.iter().find(|s| {
+                        let id = RowId::new(*s);
+                        mutated_in(def.table, id, loaded.lower, at) == Some(false)
+                    }) {
                         return Err(fail(format!(
-                            "row {seq} holds {value:?} at {at} but has no bit for it"
+                            "position {p}: row {seq} of D has no committed version in (lower \
+                             {}, written_at {at}]",
+                            loaded.lower
+                        )));
+                    }
+                    if let Some(seq) = part
+                        .dirty
+                        .iter()
+                        .find(|s| *s >= loaded.header.next_sequence)
+                    {
+                        return Err(fail(format!(
+                            "position {p}: row {seq} of D at or above next_sequence {}",
+                            loaded.header.next_sequence
                         )));
                     }
                 }
-                if let Some(seq) = loaded.dirty.iter().find(|s| {
-                    let id = RowId::new(*s);
-                    mutated_in(def.table, id, loaded.lower, at) == Some(false)
-                }) {
-                    return Err(fail(format!(
-                        "row {seq} of D has no committed version in (lower {}, written_at {at}]",
-                        loaded.lower
-                    )));
-                }
-                if let Some(seq) = loaded
-                    .dirty
-                    .iter()
-                    .find(|s| *s >= loaded.header.next_sequence)
-                {
-                    return Err(fail(format!(
-                        "row {seq} of D at or above next_sequence {}",
-                        loaded.header.next_sequence
-                    )));
-                }
+                let live = vec![(); live_rows];
                 if loaded.rows != live.len() as u64 {
                     return Err(fail(format!(
                         "rows {} in the file, {} live at {at}",
@@ -984,7 +1005,7 @@ pub fn check_derived_files_with(
                         live.len()
                     )));
                 }
-                let values = loaded.values.len();
+                let values = loaded.positions.iter().map(|p| p.values.len()).sum();
                 crate::index::LoadedIndexWriter::from_loaded(
                     crate::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
                     std::sync::Arc::default(),

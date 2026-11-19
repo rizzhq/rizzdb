@@ -235,7 +235,11 @@ fn load_one(
             let table = &catalog.tables[&def.table].def;
             let expect = IndexFileExpect {
                 def: def.clone(),
-                data_type: table.columns[def.bitmap_column().index()].data_type,
+                data_types: def
+                    .columns()
+                    .iter()
+                    .map(|c| table.columns[c.index()].data_type)
+                    .collect(),
                 column_slots: u32::try_from(table.columns.len()).unwrap_or(u32::MAX),
                 replay_from,
                 max_codes: config.test.max_index_codes,

@@ -1488,66 +1488,75 @@ impl LoadedIndexWriter {
             header,
             lower,
             rows,
-            values,
-            dirty,
+            positions,
         } = loaded;
         let mut w = IndexWriter::new(shared, stats, header.table, limit, lower);
-        // An index file holds one position (Phase 24b item 2; X11 checked it).
-        debug_assert_eq!(w.positions.len(), 1, "a one-position file");
-        if values.len() > w.positions[0].codes.limit as usize {
+        if positions.len() != w.positions.len() {
             return Err(format!(
-                "X6: {} values above the code limit {}",
-                values.len(),
-                w.positions[0].codes.limit
+                "X11: {} positions, the index has {}",
+                positions.len(),
+                w.positions.len()
             ));
         }
-        let mut clean_with_bit = 0_u64;
-        for (value, bitmap) in values {
-            let code = w.positions[0].codes.intern(&value);
-            for seq in bitmap.iter() {
-                if dirty.contains(seq) {
-                    w.positions[0]
-                        .dirty_values
-                        .entry(seq)
-                        .or_default()
-                        .insert(code);
-                } else if let Some(other) = w.positions[0].latest.get(seq) {
-                    return Err(format!(
-                        "X9: clean row {seq} has bits for {:?} and {value:?}",
-                        w.positions[0].codes.value(other)
-                    ));
-                } else {
-                    w.positions[0].latest.set(seq, Some(code));
-                    clean_with_bit += 1;
-                }
+        // Phase 24b: the inversion per position (X6, X9, X10 per position).
+        for (p, crate::index_file::LoadedPosition { values, dirty }) in
+            positions.into_iter().enumerate()
+        {
+            if values.len() > w.positions[p].codes.limit as usize {
+                return Err(format!(
+                    "X6: position {p}: {} values above the code limit {}",
+                    values.len(),
+                    w.positions[p].codes.limit
+                ));
             }
-            w.positions[0].bits += bitmap.len();
-            position_mut(&mut w.root.positions, 0)
-                .bitmaps
-                .insert(value, bitmap);
+            let mut clean_with_bit = 0_u64;
+            for (value, bitmap) in values {
+                let code = w.positions[p].codes.intern(&value);
+                for seq in bitmap.iter() {
+                    if dirty.contains(seq) {
+                        w.positions[p]
+                            .dirty_values
+                            .entry(seq)
+                            .or_default()
+                            .insert(code);
+                    } else if let Some(other) = w.positions[p].latest.get(seq) {
+                        return Err(format!(
+                            "X9: position {p}: clean row {seq} has bits for {:?} and {value:?}",
+                            w.positions[p].codes.value(other)
+                        ));
+                    } else {
+                        w.positions[p].latest.set(seq, Some(code));
+                        clean_with_bit += 1;
+                    }
+                }
+                w.positions[p].bits += bitmap.len();
+                position_mut(&mut w.root.positions, p)
+                    .bitmaps
+                    .insert(value, bitmap);
+            }
+            for seq in dirty.iter() {
+                w.positions[p].dirty_values.entry(seq).or_default();
+                w.positions[p].latest.set_unknown(seq);
+            }
+            if rows < clean_with_bit || rows > clean_with_bit + dirty.len() {
+                return Err(format!(
+                    "X10: position {p}: rows {rows} outside [{clean_with_bit}, {clean_with_bit} + |D| {}]",
+                    dirty.len()
+                ));
+            }
+            // Every bit is a clean row's latest value or one of its D row's dirty codes.
+            w.positions[p].expected_bits = clean_with_bit
+                + w.positions[p]
+                    .dirty_values
+                    .values()
+                    .map(|codes| codes.len() as u64)
+                    .sum::<u64>();
+            debug_assert_eq!(
+                w.positions[p].bits, w.positions[p].expected_bits,
+                "the inversion accounts for every bit"
+            );
+            position_mut(&mut w.root.positions, p).dirty = dirty;
         }
-        for seq in dirty.iter() {
-            w.positions[0].dirty_values.entry(seq).or_default();
-            w.positions[0].latest.set_unknown(seq);
-        }
-        if rows < clean_with_bit || rows > clean_with_bit + dirty.len() {
-            return Err(format!(
-                "X10: rows {rows} outside [{clean_with_bit}, {clean_with_bit} + |D| {}]",
-                dirty.len()
-            ));
-        }
-        // Every bit is a clean row's latest value or one of its D row's dirty codes.
-        w.positions[0].expected_bits = clean_with_bit
-            + w.positions[0]
-                .dirty_values
-                .values()
-                .map(|codes| codes.len() as u64)
-                .sum::<u64>();
-        debug_assert_eq!(
-            w.positions[0].bits, w.positions[0].expected_bits,
-            "the inversion accounts for every bit"
-        );
-        position_mut(&mut w.root.positions, 0).dirty = dirty;
         w.root.rows = rows;
         Ok(Self { writer: w })
     }
@@ -1639,6 +1648,11 @@ impl LoadedIndexWriter {
         self.writer.check_rules(upto);
     }
 
+    /// [`IndexWriter::image_at`].
+    pub(crate) fn writer_image_at(&self, p: usize, upto: u64) -> WriterImage {
+        self.writer.image_at(p, upto)
+    }
+
     /// Lowers the code limit (L3 tests: the settle's first new value exceeds it).
     pub(crate) fn set_code_limit(&mut self, limit: u32) {
         for p in &mut self.writer.positions {
@@ -1647,8 +1661,8 @@ impl LoadedIndexWriter {
     }
 }
 
-/// A writer's state by value, comparable across writers whose codes differ (tests).
-#[cfg(all(test, not(loom)))]
+/// A writer's state by value, comparable across writers whose codes differ (tests, and the
+/// crash loop's loaded-equals-fresh-build check, Phase 24b item 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WriterImage {
     /// Value → row sequences with its bit.
@@ -1673,7 +1687,9 @@ impl IndexWriter {
     pub(crate) fn image(&self, upto: u64) -> WriterImage {
         self.image_at(0, upto)
     }
+}
 
+impl IndexWriter {
     /// The writer's state by value at position `p` (Phase 24b), for rows below `upto`.
     pub(crate) fn image_at(&self, p: usize, upto: u64) -> WriterImage {
         WriterImage {
@@ -1713,7 +1729,10 @@ impl IndexWriter {
             rows: self.root.rows,
         }
     }
+}
 
+#[cfg(all(test, not(loom)))]
+impl IndexWriter {
     /// The writer's row rules (`debug_check_row`, the full form) for every row below `upto`,
     /// plus: D = `dirty_values`' keys, `dirty_since` empty or equal to D, a dirty row's known
     /// latest value among its codes, no unresolved latest value outside D.
@@ -1788,20 +1807,31 @@ impl IndexWriter {
 
 /// The root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the indexed value
 /// of every live row): exact bits, D empty (test fixtures and oracles).
+#[cfg(test)]
 pub(crate) fn exact_root<'a>(
     lower: Timestamp,
     rows: impl IntoIterator<Item = (u64, &'a Value)>,
 ) -> IndexRoot {
-    let mut root = IndexRoot {
+    exact_root_codes(
         lower,
-        ..IndexRoot::default()
-    };
-    for (seq, value) in rows {
-        insert_bit(
-            &mut position_mut(&mut root.positions, 0).bitmaps,
-            value,
-            seq,
-        );
+        1,
+        rows.into_iter().map(|(seq, v)| (seq, vec![v.clone()])),
+    )
+}
+
+/// [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live row's code at
+/// every position (test fixtures and oracles).
+pub(crate) fn exact_root_codes(
+    lower: Timestamp,
+    positions: usize,
+    rows: impl IntoIterator<Item = (u64, Vec<Value>)>,
+) -> IndexRoot {
+    let mut root = IndexRoot::empty(positions, lower);
+    for (seq, codes) in rows {
+        debug_assert_eq!(codes.len(), positions, "one code per position");
+        for (p, code) in codes.iter().enumerate() {
+            insert_bit(&mut position_mut(&mut root.positions, p).bitmaps, code, seq);
+        }
         root.rows += 1;
     }
     root
@@ -1924,6 +1954,18 @@ pub(crate) struct IndexBuild {
     limit: u32,
 }
 
+#[cfg(test)]
+impl IndexBuild {
+    /// The handover build of index `i` of `e` (tests: a fresh build to compare with).
+    pub(crate) fn for_tests(e: &EngineInner, i: IndexId) -> Self {
+        Self {
+            shared: e.index_state(i).expect("an index"),
+            stats: e.index_stats.clone(),
+            limit: u32::MAX - 1,
+        }
+    }
+}
+
 impl SyncBuild for IndexBuild {
     fn rep(&self) -> RepId {
         RepId::Index(self.shared.def.id)
@@ -1969,6 +2011,60 @@ impl SyncBuild for IndexBuild {
         }
         bump(&self.stats.builds, 1);
         Ok(Box::new(writer))
+    }
+}
+
+impl EngineInner {
+    /// **Test support** (Phase 24b item 6, the crash loop): the attached writer of bitmap
+    /// index `i` equals a fresh build of its table at `visible_ts` at every position: its
+    /// bitmaps, D and latest codes (by value). Call it with no commit in flight (the build
+    /// reads the table at `visible_ts` before the comparison takes the commit section; a
+    /// commit between them is reported as a moved `visible_ts`).
+    ///
+    /// # Errors
+    ///
+    /// What differs, the build's errors, or an index that is not attached.
+    #[doc(hidden)]
+    pub fn check_bitmap_index_fresh(&self, i: IndexId) -> std::result::Result<(), String> {
+        let shared = self.index_state(i).ok_or("no such index")?;
+        let ts = self.visible_ts();
+        let mut fresh = IndexBuild {
+            shared,
+            stats: std::sync::Arc::default(),
+            limit: self.config.test.max_index_codes,
+        }
+        .build(self, ts)
+        .map_err(|e| format!("fresh build: {e}"))?;
+        let fresh: &mut IndexWriter = fresh
+            .as_any_mut()
+            .downcast_mut()
+            .ok_or("an index build is an index writer")?;
+        let mut guard = self.commit_section().ok_or("poisoned")?;
+        if self.visible_ts() != ts {
+            return Err(format!("visible_ts moved from {ts} during the check"));
+        }
+        let writer = guard
+            .sync
+            .get_mut(RepId::Index(i))
+            .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>())
+            .ok_or("the index is not attached")?;
+        let upto = writer
+            .positions
+            .iter()
+            .chain(&fresh.positions)
+            .flat_map(|p| p.latest.pages.keys().copied())
+            .max()
+            .map_or(0, |page| (page + 1) * PAGE as u64);
+        for p in 0..fresh.positions.len() {
+            let (got, want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
+            if (&got.bitmaps, &got.dirty, &got.latest) != (&want.bitmaps, &want.dirty, &want.latest)
+            {
+                return Err(format!(
+                    "index {i} position {p} at {ts}: the writer {got:?} differs from a fresh build {want:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4219,14 +4315,14 @@ mod tests {
         }
     }
 
-    /// Phase 24b item 5 (carried rules M3 and M4, review round 2 M2): a logged index of two
-    /// positions (`cat` banded at `[1]`, `w`) and a banded one-position index have no
-    /// persisted form: a regular and a help checkpoint record both as kind 4
-    /// (`rebuild-required`) and write no `.idx` file, also once attached and after more
-    /// commits. A reopen rebuilds them through the handover ("rebuild-required"), and the
-    /// rebuilt writers equal the row store at every position.
+    /// Phase 24b item 6 (item 5's test, with the rule lifted; review round 2 L3): a logged
+    /// index of two positions (`cat` banded at `[1]`, `w`) and a banded one-position index
+    /// are persisted by a regular and a flushing checkpoint (kind 5 entries, `.idx` files),
+    /// with rows of D under a pin; a help checkpoint writes no file (keeps or releases them);
+    /// a crash reopen loads both from their files without a rebuild and replays the tail; the
+    /// loaded and settled writers equal the row store at every position.
     #[test]
-    fn unpersistable_indexes_are_rebuild_required_at_every_checkpoint() {
+    fn multi_column_and_banded_index_files_load_at_open() {
         use nexdb_log::manifest::{DerivedState, RepKey};
         let vfs = SimVfs::new(14);
         let cfg = || EngineConfig {
@@ -4275,30 +4371,34 @@ mod tests {
             .unwrap();
         attach(&e);
         assert!(e.wait_for_index(banded, e.visible_ts(), std::time::Duration::from_secs(60)));
-        let kind4 = |e: &Engine, what: &str| {
+        let persisted = |e: &Engine, what: &str| {
             let m = e.current_manifest();
             for i in [two, banded] {
-                assert_eq!(
-                    m.derived[&RepKey::Index(i)],
-                    DerivedState::RebuildRequired,
-                    "{what}: {i:?}"
+                assert!(
+                    m.derived[&RepKey::Index(i)].persisted().is_some(),
+                    "{what}: {i:?} {:?}",
+                    m.derived[&RepKey::Index(i)]
                 );
             }
-            assert!(
-                !nexdb_log::Vfs::list(&vfs)
-                    .unwrap()
-                    .iter()
-                    .any(|n| n.ends_with(".idx")),
-                "{what}: no index file"
-            );
+            m
         };
         e.checkpoint().unwrap();
-        kind4(&e, "regular");
+        persisted(&e, "regular");
+        let pin = e.begin_read_only();
         for k in 0..10 {
             put3(&e, k, (k + 1) % 3, (k + 2) % 4);
         }
         e.checkpoint_flushing().unwrap();
-        kind4(&e, "flushing");
+        let m = persisted(&e, "flushing");
+        assert!(
+            with_writer(&e, |w| w
+                .positions
+                .iter()
+                .all(|p| !p.dirty_values.is_empty())),
+            "rows of D at both positions in the file"
+        );
+        drop(pin);
+        let files = e.checkpoint_stats().index_bytes;
         for k in 10..15 {
             put3(&e, k, 0, 0);
         }
@@ -4306,21 +4406,35 @@ mod tests {
             e.try_checkpoint(|| true).unwrap().is_ok(),
             "a help checkpoint ran"
         );
-        kind4(&e, "help");
+        assert_eq!(
+            e.checkpoint_stats().index_bytes,
+            files,
+            "help: no index file"
+        );
+        for i in [two, banded] {
+            let now = &e.current_manifest().derived[&RepKey::Index(i)];
+            assert!(
+                *now == m.derived[&RepKey::Index(i)] || *now == DerivedState::RebuildRequired,
+                "help: kept or released, {now:?}"
+            );
+        }
+        e.checkpoint().unwrap();
+        persisted(&e, "regular after help");
         for k in 15..30 {
             put3(&e, k, k % 3, 1);
         }
         drop(e);
         let e = Engine::open(std::sync::Arc::new(vfs.crash(2)), cfg()).unwrap();
-        let rebuilt: Vec<(RepKey, String)> = e.recovery_report().derived_rebuilt.clone();
+        let r = e.recovery_report().clone();
+        assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
         for i in [two, banded] {
             assert!(
-                rebuilt
-                    .iter()
-                    .any(|(k, why)| *k == RepKey::Index(i) && why.starts_with("rebuild-required")),
-                "{i:?}: {rebuilt:?}"
+                r.derived_loaded.contains(&RepKey::Index(i)),
+                "{i:?}: {:?}",
+                r.derived_loaded
             );
         }
+        assert!(r.replayed > 0, "the tail replayed into the loaded writers");
         attach(&e);
         check_writer(&e);
         assert!(check_superset(&e, e.visible_ts()));

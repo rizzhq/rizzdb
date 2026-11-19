@@ -200,13 +200,13 @@ impl EngineInner {
         // Phase 23: representations only (live projections and bitmap indexes).
         let reps = header
             .live_projections()
-            .map(|(&p, (def, _))| (RepId::Projection(p), def.table, true))
-            .chain(header.bitmap_indexes().map(|(&i, (def, _))| {
-                // Phase 24b (M3, review round 2 M2): an index of several positions or with a
-                // banded position has no persisted form until item 6.
-                (RepId::Index(i), def.table, def.is_plain_bitmap())
-            }))
-            .map(|(rep, table, persistable)| {
+            .map(|(&p, (def, _))| (RepId::Projection(p), def.table))
+            .chain(
+                header
+                    .bitmap_indexes()
+                    .map(|(&i, (def, _))| (RepId::Index(i), def.table)),
+            )
+            .map(|(rep, table)| {
                 let key = persist::rep_key(rep);
                 // Decide first; only a `Write` takes the root (code review of item 5a, L2).
                 let attached = section.sync.get(rep).filter(|w| w.persists()).map(|w| {
@@ -233,7 +233,6 @@ impl EngineInner {
                     wal_now,
                     checkpoint_wal_bytes: self.config.lsm.checkpoint_wal_bytes,
                     help: kind == CheckpointKind::Help,
-                    persistable,
                 };
                 let decision = match persist::decide_capture(&inputs) {
                     persist::Decided::Write => RepCapture::Write(
