@@ -1887,7 +1887,7 @@ fn fixture_index_files_load_as_the_model() {
 }
 
 /// Phase 24b (exit 1, M5: `from_loaded`, the patch slot of `replay_exact`, `settle_loaded`): a
-/// banded index (`cat` at `[3, 7]`, through the unlogged test entry) with rows of D written to
+/// banded index (`cat` at `[3, 7]`, through `create_bitmap_index`) with rows of D written to
 /// a file loads back equal, with codes that are band numbers; its replay of band-crossing and
 /// in-band patches (no images: the slot's value is banded), puts and deletes, then the settle,
 /// equals a fresh build by band at `visible_ts`, by every settle path.

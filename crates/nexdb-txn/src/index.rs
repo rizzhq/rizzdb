@@ -3492,8 +3492,8 @@ mod tests {
 
     /// Phase 24b (exit 1, M5: `apply_mutation`, `unchanged`, the build, the prune's keep-sets):
     /// the same model with the index **banded** at `[1]` (`cat` 0 is band 0, `cat` 1 and 2
-    /// band 1, computed by the model's own comparison), created through the unlogged test
-    /// entry. A put or patch that keeps the band is skipped and counted even when `cat`
+    /// band 1, computed by the model's own comparison), created through `create_bitmap_index`
+    /// (logged). A put or patch that keeps the band is skipped and counted even when `cat`
     /// changes; a crossing enters D; lookups by band equal a filtered scan.
     #[test]
     fn dirty_on_change_by_band_matches_a_model_on_every_storage() {
@@ -4398,6 +4398,10 @@ mod tests {
             "rows of D at both positions in the file"
         );
         drop(pin);
+        // The help step documents the rule rather than tests it (code review of item 5): a
+        // help checkpoint never writes a derived file, and the entry check below accepts
+        // either outcome a checkpoint can leave (kept or released), so neither assertion of
+        // this step can fail.
         let files = e.checkpoint_stats().index_bytes;
         for k in 10..15 {
             put3(&e, k, 0, 0);
@@ -4507,7 +4511,7 @@ mod tests {
         drop(pin);
     }
 
-    /// A banded index `i` on `cat` at `bounds` through the unlogged test entry, attached.
+    /// A banded index `i` on `cat` at `bounds` through `create_bitmap_index` (logged), attached.
     fn banded_engine(storage: crate::RowStorage, bounds: &[i64]) -> Engine {
         let e = Engine::create(
             std::sync::Arc::new(SimVfs::new(5)),
