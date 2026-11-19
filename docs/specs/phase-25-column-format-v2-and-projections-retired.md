@@ -2005,7 +2005,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Implemented (note 1; pre runs pending) | `2738aa4` |
 | A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Implemented (note 2) | `01cc135` |
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Implemented (note 3; the rule does not fire; the 1 % profile waits for `p25-pre`) | `357c4a8` |
-| A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Pending | |
+| A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Implemented (note 4) | |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Pending | |
 | A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5) | A4 | Pending | |
 | A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Pending | |
@@ -2358,6 +2358,36 @@ Clarifications made during implementation (added by implementation commits).
      breakdown and, since the rule did not fire, is re-deferred to P3's query engine (D3).
    - **The 1 % profile** (A2's second part) waits for `p25-pre-1..3`'s repeat of the 1 % row
      lookup point (exit 6): it runs only if their median is above 16.74 ms.
+
+4. **Item A3: the encodings** (`crates/nexdb-lsm/src/encoding.rs`, a pure module; exit 1).
+   - **What it holds:** `Encoding` (RLE's byte 6 is refused as G6 until item A8), `Checked`,
+     `PackedU64` (key chunks: `encode`, `structural`, `full`, `get` with checked addition, and
+     `gallop`, a galloping lower bound for the sorted sequences), `ValueChunk` (`structural`,
+     `full`, `check_zone`, `get`, `decode_range`, `gather`, `select`, the validity rank of one
+     `u32` per 512 slots), `FusedCheck` (`new`, `alive`, `complete`, `finish`), `encode_slot`,
+     and `candidate_lengths` (test support).
+   - **G13 at the full check.** `ValueChunk::full(bytes, spec, puts)` has no zone, so it checks
+     G6–G12 and the fold's per-chunk rules; `check_zone(zone)` checks G13 against the
+     directory's zone (item A5's cache insert calls both). The fused `finish` checks G13 from its
+     folded minimum, maximum and NULLs, PLAIN Text and Json exempt (R4-M4).
+   - **The fold** keeps FOR deltas' extremes, FLOAT and BOOL extremes, DICT code use (with the
+     extremes taken from the used entries), and the NULL count. G9 is checked per decoded value
+     (each pair of offsets), so a completed fold covers every pair; `finish` adds the offsets'
+     canonical FOR. RLE's last-run fields come with item A8. `finish` on an incomplete fold is
+     an error (`fused check incomplete`); `complete()` tells the caller first.
+   - **Values out:** typed into the output `Column` (`Int64`, `Float64` and `Bool` vectors
+     directly; Text and Json through `Column::push`, so a Text slot decodes to `ColumnVec::Text`).
+     `select` evaluates per decoded value (per-entry DICT is A7's).
+   - **Tests** (`crates/nexdb-lsm/src/encoding/tests.rs`): `round_trip_every_encoding` (seven
+     types, NULL patterns, `q = 0`, with the full check, `check_zone` and a fold over slices of
+     1, 7 and the rest), `random_access_equals_decode`, `gather_equals_decode_then_gather`,
+     `select_equals_matches_on_values`, `writer_chooses_the_smallest_encoding`,
+     `structural_check_bounds_every_access` (random bytes) and
+     `structural_check_bounds_every_mutated_access` (valid chunks with one byte changed, the
+     CRC recomputed), `structural_reads_use_checked_addition`,
+     `gather_only_read_trusts_the_base_under_the_crc`, `check_modes` (G1, G6–G9, G11–G14 by
+     mode; G10 is A8's) and `golden_bytes_per_encoding` (FOR, FOR with NULLs, `q = 0`, FLOAT,
+     BOOL, DICT `I64` and Text, PLAIN Text and Json, by hand).
 
 ## Review log
 
