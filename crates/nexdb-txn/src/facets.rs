@@ -206,14 +206,16 @@ impl Txn<'_> {
 
     /// **Measurement and test only** (Phase 25a item A2, decision log row 27(a)): validates
     /// `r` as a facet request does (`facet_plan`, the checks of spec "Errors") and drops the
-    /// plan, so its cost is timed apart from the read.
+    /// plan, so its cost is timed apart from the read. It skips the read guard (the plan reads
+    /// only the snapshot's catalog): not an API for anything but that measurement.
     ///
     /// # Errors
     ///
     /// As [`Txn::facet_counts_filtered`]'s validation.
     #[doc(hidden)]
     pub fn facet_plan_only(&self, r: &FacetRequest) -> Result<()> {
-        self.facet_plan(r).map(drop)
+        self.facet_plan(r)
+            .map(|plan| drop(std::hint::black_box(plan)))
     }
 
     /// [`Txn::facet_counts_filtered`] without the re-attach wait: `NotCovered` at once (the
