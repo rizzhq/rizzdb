@@ -8,11 +8,18 @@
 //! `X = W ∪ ⋃ D` are counted from the captured bitmaps alone (ADR 0008: outside D a row's bit
 //! is its value at every covered snapshot), the committed rows of `X − W` that could count are
 //! read once and evaluated, and the write set's rows `W` count only through their own images.
+//!
+//! Phase 24b (ADR 0033; spec "Reads"): a condition or a counted column addresses one
+//! **position** of a bitmap index ([`IndexColumn`]), and "index" above reads as "position":
+//! `X` is `W` and the union of every involved position's D, each involved index's root is
+//! captured once whatever its number of positions, and a rechecked or own row is evaluated by
+//! band at a banded position (its code, `BitmapColumn::code_of`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    Batch, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row, RowId, TableId, Value,
+    Bands, Batch, BitmapColumn, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row,
+    RowId, TableId, Value,
 };
 
 use crate::index::{IndexRoot, merge_batch};
@@ -21,14 +28,57 @@ use crate::root::LiveRoot;
 use crate::table::Projection;
 use crate::txn::{Txn, WriteOp};
 
-/// One column's condition: rows whose value in the index's column is any of `values` (OR).
-/// An empty `values` selects nothing.
+/// Phase 24b: one position of a bitmap index (ADR 0033: position `p` is the index's `p`-th
+/// column, `IndexDef::bitmap_positions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexColumn {
+    /// A bitmap index.
+    pub index: IndexId,
+    /// Its position.
+    pub position: u8,
+}
+
+impl IndexColumn {
+    /// Position `position` of `index`.
+    pub fn new(index: IndexId, position: u8) -> Self {
+        Self { index, position }
+    }
+}
+
+/// The first position of `index` (the only one of a single-column index).
+impl From<IndexId> for IndexColumn {
+    fn from(index: IndexId) -> Self {
+        Self::new(index, 0)
+    }
+}
+
+/// One position's condition: rows whose value at the position (its band, a `Value::Int64`
+/// band number, at a banded position) is any of `values` (OR). An empty `values` selects
+/// nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FacetSelect {
     /// A bitmap index of the request's table.
     pub index: IndexId,
-    /// The values (OR).
+    /// Phase 24b: the index's position.
+    pub position: u8,
+    /// The values or band numbers (OR).
     pub values: Vec<Value>,
+}
+
+impl FacetSelect {
+    /// The condition `values` on position `position` of `index`.
+    pub fn new(index: IndexId, position: u8, values: Vec<Value>) -> Self {
+        Self {
+            index,
+            position,
+            values,
+        }
+    }
+
+    /// The addressed position.
+    pub fn at(&self) -> IndexColumn {
+        IndexColumn::new(self.index, self.position)
+    }
 }
 
 /// A filtered, disjunctive facet request on one table (ADR 0032 decision 1).
@@ -39,11 +89,11 @@ pub struct FacetRequest {
     /// Conditions applied to every counted column, its own included (spec review round 1,
     /// M2), and to `matched`.
     pub filters: Vec<FacetSelect>,
-    /// Conditions ANDed across columns, at most one per index; a counted column's counts
+    /// Conditions ANDed across columns, at most one per position; a counted column's counts
     /// leave out the selection on its own column (disjunctive), `matched` takes all.
     pub selections: Vec<FacetSelect>,
-    /// The indexes whose values are counted.
-    pub counts: Vec<IndexId>,
+    /// The positions whose values (bands, at a banded position) are counted.
+    pub counts: Vec<IndexColumn>,
 }
 
 /// The answer to a [`FacetRequest`].
@@ -51,8 +101,12 @@ pub struct FacetRequest {
 pub struct FacetCounts {
     /// Rows under every filter and selection.
     pub matched: usize,
-    /// Per counted index, in request order: `(value, rows)` in value order, no zeros.
+    /// Per counted position, in request order: `(value, rows)` in value order, no zeros; at a
+    /// banded position `(Value::Int64(band), rows)` in band order.
     pub columns: Vec<Vec<(Value, usize)>>,
+    /// Phase 24b (review round 1 L5): per counted position, in request order, its bands
+    /// (`None`: unbanded), so a band number maps to its bounds.
+    pub bands: Vec<Option<Bands>>,
     /// Committed rows read for rechecks, `|R − W|` (exit 2): never a clean row, never a row of
     /// the write set.
     pub rows_fetched: usize,
@@ -107,18 +161,25 @@ fn and_set(a: Set, b: &Candidates) -> Set {
     })
 }
 
-/// A validated request: per involved index its definition and column, per condition its
-/// index and values.
+/// A validated request: per involved index its definition, per involved position its column
+/// and bands.
 struct Plan {
-    /// Every involved index (filters, selections, counts), once.
+    /// Every involved index (filters, selections, counts), once: one capture each.
     indexes: BTreeMap<IndexId, IndexDef>,
+    /// Every involved position, once.
+    positions: BTreeMap<IndexColumn, BitmapColumn>,
     /// The involved columns, ascending (the recheck's projection).
     columns: Vec<ColumnId>,
 }
 
 impl Plan {
-    fn column(&self, i: IndexId) -> ColumnId {
-        self.indexes[&i].bitmap_column()
+    fn column(&self, c: IndexColumn) -> ColumnId {
+        self.positions[&c].column
+    }
+
+    /// A row's code at `c` from its value `v` of `c`'s column: the value, or its band.
+    fn code(&self, c: IndexColumn, v: &Value) -> Value {
+        self.positions[&c].code_of(v)
     }
 }
 
@@ -132,9 +193,10 @@ impl Txn<'_> {
     ///
     /// # Errors
     ///
-    /// `InvalidQuery` for an ordered index, an index of another table, a value its column's
-    /// type does not admit, two selections on one index, two indexes on one column, or a
-    /// request naming no index; `NotCovered` for a dropped index or one that does not cover
+    /// `InvalidQuery` for an ordered index, an index of another table, a position the index
+    /// does not have, a value its column's type does not admit (at a banded position: a band
+    /// number outside `0..=len`), two selections on one position, one column through two
+    /// positions (of two indexes), or a request naming no index; `NotCovered` for a dropped index or one that does not cover
     /// the snapshot after `EngineConfig::reattach_wait`; the catalog's and the read's errors.
     pub fn facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts> {
         self.guarded(Some(r.table), || {
@@ -157,20 +219,23 @@ impl Txn<'_> {
     }
 
     /// The checks of spec "Errors": every index is a bitmap index of the request's table at
-    /// the snapshot, every value admitted by its column's type, at most one selection per
-    /// index, at most one index per column, and at least one index.
+    /// the snapshot with the addressed position, every value admitted by its column's type
+    /// (Phase 24b: a band number of `0..=len` at a banded position, M5), at most one selection
+    /// per position, at most one position per column, and at least one index.
     fn facet_plan(&self, r: &FacetRequest) -> Result<Plan> {
         let version = self.snapshot.catalog_version;
         let table = self.table_def_unguarded(r.table)?;
         let mut indexes: BTreeMap<IndexId, IndexDef> = BTreeMap::new();
-        let mut by_column: BTreeMap<ColumnId, IndexId> = BTreeMap::new();
+        let mut positions: BTreeMap<IndexColumn, BitmapColumn> = BTreeMap::new();
+        let mut by_column: BTreeMap<ColumnId, IndexColumn> = BTreeMap::new();
         let all = r
             .filters
             .iter()
             .chain(&r.selections)
-            .map(|s| (s.index, Some(&s.values)))
-            .chain(r.counts.iter().map(|i| (*i, None)));
-        for (i, values) in all {
+            .map(|s| (s.at(), Some(&s.values)))
+            .chain(r.counts.iter().map(|c| (*c, None)));
+        for (at, values) in all {
+            let i = at.index;
             let def = self.catalog.catalog.index_def(version, i)?.clone();
             if def.is_ordered() {
                 return Err(invalid(format!(
@@ -184,19 +249,48 @@ impl Txn<'_> {
                     def.name, table.name
                 )));
             }
-            let column = def.bitmap_column();
+            let Some(position) = def
+                .bitmap_positions()
+                .get(usize::from(at.position))
+                .cloned()
+            else {
+                return Err(invalid(format!(
+                    "index {:?} has no position {} ({} positions)",
+                    def.name,
+                    at.position,
+                    def.bitmap_positions().len()
+                )));
+            };
+            let column = position.column;
             if let Some(values) = values {
                 let data_type = table.columns[column.index()].data_type;
-                if let Some(v) = values.iter().find(|v| !data_type.admits(v)) {
-                    return Err(invalid(format!(
-                        "{v:?} is not a value of column {:?} (index {:?})",
-                        table.columns[column.index()].name,
-                        def.name
-                    )));
+                let bad = match &position.bands {
+                    // Phase 24b (M5): a band number of `0..=len`.
+                    Some(b) => values.iter().find(|v| {
+                        !matches!(v, Value::Int64(n)
+                            if usize::try_from(*n).is_ok_and(|n| n <= b.len()))
+                    }),
+                    None => values.iter().find(|v| !data_type.admits(v)),
+                };
+                if let Some(v) = bad {
+                    return Err(invalid(match &position.bands {
+                        Some(b) => format!(
+                            "{v:?} is not a band of column {:?} (index {:?} position {}, bands 0..={})",
+                            table.columns[column.index()].name,
+                            def.name,
+                            at.position,
+                            b.len()
+                        ),
+                        None => format!(
+                            "{v:?} is not a value of column {:?} (index {:?})",
+                            table.columns[column.index()].name,
+                            def.name
+                        ),
+                    }));
                 }
             }
-            match by_column.insert(column, i) {
-                Some(other) if other != i => {
+            match by_column.insert(column, at) {
+                Some(other) if other != at => {
                     return Err(invalid(format!(
                         "two indexes on column {:?} in one facet request",
                         table.columns[column.index()].name
@@ -204,13 +298,14 @@ impl Txn<'_> {
                 }
                 _ => {}
             }
+            positions.insert(at, position);
             indexes.insert(i, def);
         }
         let mut selected = BTreeSet::new();
-        if let Some(s) = r.selections.iter().find(|s| !selected.insert(s.index)) {
+        if let Some(s) = r.selections.iter().find(|s| !selected.insert(s.at())) {
             return Err(invalid(format!(
-                "two selections on index {:?}",
-                indexes[&s.index].name
+                "two selections on index {:?} position {}",
+                indexes[&s.index].name, s.position
             )));
         }
         if indexes.is_empty() {
@@ -218,6 +313,7 @@ impl Txn<'_> {
         }
         Ok(Plan {
             indexes,
+            positions,
             columns: by_column.into_keys().collect(),
         })
     }
@@ -233,29 +329,27 @@ impl Txn<'_> {
         // One root per involved index, each covering `read_ts` (ADR 0032 decision 3: no common
         // commit needed); `F` and each selection's set.
         let sets = self.facet_sets(&plan, r, wait)?;
-        let roots = &sets.roots;
-        // W, and X = W ∪ ⋃ D over every involved index.
+        // W, and X = W ∪ ⋃ D over every involved position (Phase 24b: not the other positions
+        // of an involved index).
         let own = self.own_of(r.table);
         let mut w = Candidates::new();
         for (id, _) in &own {
             w.insert(id.sequence);
         }
-        let x = roots.values().fold(w.clone(), |x, root| {
-            x.or(&Candidates::or_of([&root.position(0).dirty]))
-        });
-        // E_c per counted index (filters, and the selections not on its column), and E_all.
+        let x = sets.dirty(w.clone());
+        // E_c per counted position (filters, and the selections not on its column), and E_all.
         let e_counts: Vec<Set> = r
             .counts
             .iter()
-            .map(|i| sets.e(Some(plan.column(*i))))
+            .map(|c| sets.e(Some(plan.column(*c))))
             .collect();
         let e_all = sets.e(None);
         // Clean counts: `|bitmaps_c[v] ∩ (E_c − X)|` per value, `|E_all − X|`.
         let mut columns: Vec<BTreeMap<Value, usize>> = Vec::with_capacity(r.counts.len());
-        for (i, e) in r.counts.iter().zip(&e_counts) {
+        for (c, e) in r.counts.iter().zip(&e_counts) {
             let clean = e.as_ref().map(|e| e.and_not(&x));
             let mut counts = BTreeMap::new();
-            for (v, bits) in roots[i].position(0).bitmaps.iter() {
+            for (v, bits) in sets.position(*c).bitmaps.iter() {
                 let n = match &clean {
                     Some(c) => c.and_len(bits),
                     None => bits.len() - x.and_len(bits),
@@ -268,10 +362,10 @@ impl Txn<'_> {
         }
         let mut matched = match &e_all {
             Some(e) => e.and_not(&x).len(),
-            // No condition: every clean row has exactly one bit in any involved index.
+            // No condition: every clean row has exactly one bit at any involved position.
             None => {
-                let root = roots.values().next().expect("at least one index");
-                root.position(0)
+                let first = *plan.positions.keys().next().expect("at least one position");
+                sets.position(first)
                     .bitmaps
                     .iter()
                     .map(|(_, bits)| bits.len() - x.and_len(bits))
@@ -309,26 +403,28 @@ impl Txn<'_> {
             )
         };
         // Each rechecked or own row, evaluated against every filter and selection: `get(c)`
-        // is its value in column `c`.
+        // is its value in column `c`, compared by code (Phase 24b, M5: the band at a banded
+        // position).
         let at = |c: ColumnId| plan.columns.binary_search(&c).expect("an involved column");
-        let filters: Vec<(ColumnId, &[Value])> = r
+        let filters: Vec<(IndexColumn, &[Value])> = r
             .filters
             .iter()
-            .map(|s| (plan.column(s.index), s.values.as_slice()))
+            .map(|s| (s.at(), s.values.as_slice()))
             .collect();
-        let selected: Vec<(ColumnId, &[Value])> = r
+        let selected: Vec<(IndexColumn, &[Value])> = r
             .selections
             .iter()
-            .map(|s| (plan.column(s.index), s.values.as_slice()))
+            .map(|s| (s.at(), s.values.as_slice()))
             .collect();
-        let counted: Vec<ColumnId> = r.counts.iter().map(|i| plan.column(*i)).collect();
         let mut matched_extra = 0_u64;
         let mut evaluate = |get: &dyn Fn(ColumnId) -> Value| {
-            let meets = |(c, values): &(ColumnId, &[Value])| values.contains(&get(*c));
+            let code = |c: IndexColumn| plan.code(c, &get(plan.column(c)));
+            let meets = |(c, values): &(IndexColumn, &[Value])| values.contains(&code(*c));
             if !filters.iter().all(meets) {
                 return;
             }
-            let failed: Vec<ColumnId> = selected
+            // One position per column (`facet_plan`), so positions stand for columns here.
+            let failed: Vec<IndexColumn> = selected
                 .iter()
                 .filter(|s| !meets(s))
                 .map(|(c, _)| *c)
@@ -336,10 +432,10 @@ impl Txn<'_> {
             if failed.is_empty() {
                 matched_extra += 1;
             }
-            for (k, c) in counted.iter().enumerate() {
+            for (k, c) in r.counts.iter().enumerate() {
                 // Counted unless a selection on another column fails.
                 if failed.iter().all(|f| f == c) {
-                    *columns[k].entry(get(*c)).or_default() += 1;
+                    *columns[k].entry(code(*c)).or_default() += 1;
                 }
             }
         };
@@ -363,6 +459,11 @@ impl Txn<'_> {
                 .map(|m| m.into_iter().filter(|(_, n)| *n > 0).collect())
                 .collect(),
             rows_fetched: ids.len(),
+            bands: r
+                .counts
+                .iter()
+                .map(|c| plan.positions[c].bands.clone())
+                .collect(),
         })
     }
 }
@@ -371,6 +472,7 @@ impl Txn<'_> {
 /// the candidates and their estimates.
 struct Sets<'p> {
     plan: &'p Plan,
+    /// One root per involved index (Phase 24b: one capture for all its positions).
     roots: BTreeMap<IndexId, LiveRoot<IndexRoot>>,
     /// `F`, `None`: every row.
     f: Set,
@@ -379,6 +481,18 @@ struct Sets<'p> {
 }
 
 impl Sets<'_> {
+    /// The captured state of position `c`.
+    fn position(&self, c: IndexColumn) -> &crate::index::PositionRoot {
+        self.roots[&c.index].position(usize::from(c.position))
+    }
+
+    /// `base ∪ ⋃ D` over every involved position.
+    fn dirty(&self, base: Candidates) -> Candidates {
+        self.plan.positions.keys().fold(base, |x, c| {
+            x.or(&Candidates::or_of([&self.position(*c).dirty]))
+        })
+    }
+
     /// `E` for a counted column `skip` (`None`: `E_all`).
     fn e(&self, skip: Option<ColumnId>) -> Set {
         self.selections
@@ -387,12 +501,12 @@ impl Sets<'_> {
             .fold(self.f.clone(), |e, (_, s)| and_set(e, s))
     }
 
-    /// `⋃_c E_c ∪ E_all` for `r`'s counted indexes; `None`: every row (some `E` has no
+    /// `⋃_c E_c ∪ E_all` for `r`'s counted positions; `None`: every row (some `E` has no
     /// condition).
     fn reach(&self, r: &FacetRequest) -> Set {
         r.counts
             .iter()
-            .map(|i| Some(self.plan.column(*i)))
+            .map(|c| Some(self.plan.column(*c)))
             .chain(std::iter::once(None))
             .try_fold(Candidates::new(), |acc, skip| {
                 self.e(skip).map(|e| acc.or(&e))
@@ -421,11 +535,8 @@ impl Txn<'_> {
         }
         let cond = |s: &FacetSelect| {
             let root: &LiveRoot<IndexRoot> = &roots[&s.index];
-            Candidates::or_of(
-                s.values
-                    .iter()
-                    .filter_map(|v| root.position(0).bitmaps.get(v)),
-            )
+            let position = root.position(usize::from(s.position));
+            Candidates::or_of(s.values.iter().filter_map(|v| position.bitmaps.get(v)))
         };
         let mut f: Set = None;
         for s in &r.filters {
@@ -434,7 +545,7 @@ impl Txn<'_> {
         let selections = r
             .selections
             .iter()
-            .map(|s| (plan.column(s.index), cond(s)))
+            .map(|s| (plan.column(s.at()), cond(s)))
             .collect();
         Ok(Sets {
             plan,
@@ -501,19 +612,16 @@ impl Txn<'_> {
         for (id, _) in &own {
             w.insert(id.sequence);
         }
-        let d = sets.roots.values().fold(Candidates::new(), |d, root| {
-            d.or(&Candidates::or_of([&root.position(0).dirty]))
-        });
+        let d = sets.dirty(Candidates::new());
         let committed = c.and_not(&w);
         let dirty = committed.and(&d);
         let table = self.table_def_unguarded(s.table)?;
-        let conds: Vec<(ColumnId, &[Value])> = s
-            .conds
-            .iter()
-            .map(|c| (plan.column(c.index), c.values.as_slice()))
-            .collect();
+        // Phase 24b (M5): each condition compared by code (band) at its position.
         let meets = |get: &dyn Fn(ColumnId) -> Value| {
-            conds.iter().all(|(c, values)| values.contains(&get(*c)))
+            s.conds.iter().all(|c| {
+                c.values
+                    .contains(&plan.code(c.at(), &get(plan.column(c.at()))))
+            })
         };
         // The dirty candidates rechecked with one `multi_get` of the condition columns.
         let mut exact = committed.and_not(&d);
@@ -663,16 +771,16 @@ impl Txn<'_> {
                 r.filters
                     .iter()
                     .chain(&r.selections)
-                    .all(|s| columns.contains(&plan.column(s.index))),
+                    .all(|s| columns.contains(&plan.column(s.at()))),
                 "facet_candidates without a condition column: {columns:?}"
             );
             let sets = self.facet_sets(&plan, r, wait)?;
             let reach = match sets.reach(r) {
                 Some(reach) => reach,
-                // Every visible row has the bit of its value in every index (ADR 0008).
+                // Every visible row has the bit of its value at every position (ADR 0008).
                 None => {
-                    let root = sets.roots.values().next().expect("at least one index");
-                    Candidates::or_of(root.position(0).bitmaps.iter().map(|(_, b)| b))
+                    let first = *plan.positions.keys().next().expect("at least one position");
+                    Candidates::or_of(sets.position(first).bitmaps.iter().map(|(_, b)| b))
                 }
             };
             let own = self.own_of(r.table);
@@ -741,7 +849,7 @@ impl Txn<'_> {
                 .chain(
                     r.selections
                         .iter()
-                        .filter(|s| Some(plan.column(s.index)) != skip),
+                        .filter(|s| Some(plan.column(s.at())) != skip),
                 )
                 .map(|c| cardinality(&roots, c))
                 .min()
@@ -750,11 +858,11 @@ impl Txn<'_> {
         // Item 9: an `E_c` whose column has no selection is `E_all` (the same conditions), so
         // only the counted columns with a selection of their own add a term.
         let selected: BTreeSet<ColumnId> =
-            r.selections.iter().map(|s| plan.column(s.index)).collect();
+            r.selections.iter().map(|s| plan.column(s.at())).collect();
         let sum: u64 = r
             .counts
             .iter()
-            .map(|i| plan.column(*i))
+            .map(|c| plan.column(*c))
             .filter(|c| selected.contains(c))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -771,27 +879,31 @@ impl Txn<'_> {
 }
 
 /// The rows of the captured roots' table at any covered snapshot, committed: the smallest total
-/// of a root's bitmap lengths (every visible row has a bit in every index, ADR 0008).
+/// of a position's bitmap lengths (every visible row has a bit at every position of every
+/// index, ADR 0008).
 fn rows_bound(roots: &BTreeMap<IndexId, LiveRoot<IndexRoot>>) -> u64 {
     roots
         .values()
-        .map(|root| {
-            root.position(0)
-                .bitmaps
-                .iter()
-                .map(|(_, b)| b.len())
-                .sum::<u64>()
+        .flat_map(|root| {
+            (0..root.positions.len()).map(|p| {
+                root.position(p)
+                    .bitmaps
+                    .iter()
+                    .map(|(_, b)| b.len())
+                    .sum::<u64>()
+            })
         })
         .min()
         .unwrap_or(0)
 }
 
-/// A condition's cardinality in the captured roots: the sum of its values' bitmaps.
+/// A condition's cardinality in the captured roots: the sum of its values' bitmaps at its
+/// position.
 fn cardinality(roots: &BTreeMap<IndexId, LiveRoot<IndexRoot>>, c: &FacetSelect) -> u64 {
-    let root = &roots[&c.index];
+    let position = roots[&c.index].position(usize::from(c.position));
     c.values
         .iter()
-        .filter_map(|v| root.position(0).bitmaps.get(v))
+        .filter_map(|v| position.bitmaps.get(v))
         .map(crate::pbitmap::PBitmap::len)
         .sum()
 }

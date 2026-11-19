@@ -137,10 +137,11 @@ impl<'e> EngineTarget<'e> {
     }
 
     fn facet_select(&self, facet: FacetTable, (p, values): &FacetCond) -> nexdb_txn::FacetSelect {
-        nexdb_txn::FacetSelect {
-            index: self.facet_indexes(facet)[usize::from(*p)],
-            values: values.clone(),
-        }
+        nexdb_txn::FacetSelect::new(
+            self.facet_indexes(facet)[usize::from(*p)],
+            0,
+            values.clone(),
+        )
     }
 
     /// Whether to run storage work now (splitmix64 of a counter: deterministic per history).
@@ -526,7 +527,10 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 .iter()
                 .map(|c| self.facet_select(facet, c))
                 .collect(),
-            counts: counts.iter().map(|p| indexes[usize::from(*p)]).collect(),
+            counts: counts
+                .iter()
+                .map(|p| indexes[usize::from(*p)].into())
+                .collect(),
         };
         let got = txn.facet_counts_filtered(&request)?;
         Ok((got.matched, got.columns))

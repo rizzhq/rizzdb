@@ -102,7 +102,8 @@ impl EngineInner {
         Some(self.index_state(i)?.rep.lifecycle())
     }
 
-    /// The number of rows in an index's dirty set D (`None` while not attached; measurement).
+    /// The number of rows in an index's dirty set D at its first position (`None` while not
+    /// attached; measurement).
     pub fn index_dirty_len(&self, i: IndexId) -> Option<u64> {
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
         Some(root.position(0).dirty.len())

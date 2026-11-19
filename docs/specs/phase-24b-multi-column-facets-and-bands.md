@@ -790,7 +790,7 @@ acceptance test exists and fails without the change.
 | 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Implemented (note 7) | |
 | 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Implemented (note 8) | |
 | 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Implemented (note 9) | |
-| 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Pending | |
+| 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Implemented (note 10) | |
 | 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Pending | |
 | 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Pending | |
 | 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Pending | |
@@ -1369,6 +1369,45 @@ Clarifications made during implementation (added by implementation commits).
        its coverage assertion (every kind at least 5 times over random seeds) saw
        `(Column, "index key conflict")` 3 times. The rerun passed (1 127 tests), as did
        the `NEXDB_LSM_TINY` run of the same suite; the assertion is left as it is.
+10. **Item 7.** Reads over positions (`crates/nexdb-txn/src/facets.rs`).
+    - **Types:** `IndexColumn { index, position: u8 }` (exported, with `From<IndexId>` for
+      position 0), `FacetSelect { index, position, values }` (`FacetSelect::new`, `at()`),
+      `FacetRequest::counts: Vec<IndexColumn>` and `FacetCounts::bands: Vec<Option<Bands>>`
+      (one per counted position, request order). The call sites in `nexdb-query`, the bench
+      and the tests address position 0 (mechanical); item 8 resolves positions in the query
+      layer.
+    - **Plan:** `facet_plan` records every involved position's `BitmapColumn`. Errors
+      (`InvalidQuery`): a position the index lacks; at a banded position a value that is not
+      an `Int64` band number of `0..=len` (M5's `facet_plan` site); two selections on one
+      position; one column through two positions (of two indexes; one index holds a column
+      once). Two selections on two positions of one index are valid.
+    - **Reads:** each involved index's root is captured once (`facet_root_captures`).
+      `X = W ∪ ⋃ D` over the involved positions only, so a dirty row at an uninvolved
+      position of an involved index is not rechecked. Clean counts, `F`, the selections'
+      sets, `bitmap_scan`'s `D`, the candidates' "every row" set, `cardinality` and
+      `rows_bound` (now the smallest total over every position of every captured root) read
+      the addressed position. The recheck (`evaluate`) and `bitmap_scan`'s `meets` compare a
+      row's code at each position (`BitmapColumn::code_of`: its band where banded), and the
+      counts of rechecked and own rows are keyed by code (M5's recheck sites).
+    - The one-index reads (`index_lookup`, `index_scan`, `facet_counts`) keep their Phase 24
+      signatures and read position 0 (spec "Types and interfaces"); `Engine::index_dirty_len`
+      reports position 0's D (documented).
+    - **Tests** (`crates/nexdb-txn/tests/facet_positions.rs`, three storages):
+      `reads_over_positions_equal_a_band_oracle` (random histories with band-crossing and
+      in-band patches, GC and maintenance, pinned, current and own-write snapshots; random
+      requests over five positions of two indexes, three of them banded; counts, `matched`
+      and `bands` equal an oracle with its own bound search; one capture per involved index;
+      `bitmap_scan` rows, `facet_candidates`' superset and both estimates' bounds);
+      `a_band_crossing_fetches_only_for_its_position` (5 crossings and 5 in-band patches of
+      `w` put 5 rows in `D_w` only; counting `a` filtered on `c` fetches no row; counting `w`
+      rechecks them and counts them in band 1; `bands` holds `[5, 12]`);
+      `seven_positions_are_one_capture`; `invalid_position_requests_are_refused`.
+    - **Coverage flake** (review of items 5–6, DoD finding):
+      `differential::ordered_index_histories_match_the_model_on_every_storage` runs a fixed
+      seed set (`fixed_seeds(300, 0x24b)` per storage; `NEXDB_SEED` runs only that seed,
+      without the coverage assertion). Its smallest count is 15 (`"index key conflict"` on
+      each storage), so the ≥ 5 assertion holds on every run. The test no longer draws random
+      seeds; the other differential tests still do.
 
 ## Review log
 
@@ -1429,6 +1468,7 @@ Clarifications made during implementation (added by implementation commits).
 | 6 | agent review (low) | The running X2 check shared the end check's message, untested alone | Distinct reason, tested at position 0 (note 9) |
 | 6 | agent review (low) | No crafted X5–X8 or X11 cases at position 1 | X6, X7, X8 (value and D), X5 order, X11 type at position 1 (note 9) |
 | 6 | agent review (low) | X10's per-position bounds leave slack across positions | Cross-position check in `from_loaded`, tested (note 9) |
+| 6 | DoD (review fixes of items 5–6) | `ordered_index_histories_match_the_model_on_every_storage` asserted ≥ 5 per outcome over random seeds; one run saw 3 | Fixed seed set, smallest count 15 (note 10) |
 
 ## Retro
 

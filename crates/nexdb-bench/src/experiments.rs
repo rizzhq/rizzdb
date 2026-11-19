@@ -3444,10 +3444,7 @@ pub fn facet_sel(
             };
             let selected = cardinality(index, value);
             let cond = col(column).eq(lit(value));
-            let condition = nexdb_txn::FacetSelect {
-                index,
-                values: vec![Value::Int64(value)],
-            };
+            let condition = nexdb_txn::FacetSelect::new(index, 0, vec![Value::Int64(value)]);
             // Item 9: the lookup through the planner (forced paths and the automatic choice),
             // the counts and the counts with the residual through `nexdb_query::facets`.
             let counts = FacetQuery::table(name).filter(cond.clone()).count("f");
@@ -3470,7 +3467,7 @@ pub fn facet_sel(
                         table: *t,
                         filters: vec![condition.clone()],
                         selections: Vec::new(),
-                        counts: vec![*f],
+                        counts: vec![(*f).into()],
                     })),
                 ),
             ];

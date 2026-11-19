@@ -324,15 +324,9 @@ fn check_filtered_counts(
     let got = tx
         .facet_counts_filtered(&nexdb_txn::FacetRequest {
             table,
-            filters: vec![nexdb_txn::FacetSelect {
-                index,
-                values: filter.clone(),
-            }],
-            selections: vec![nexdb_txn::FacetSelect {
-                index,
-                values: selection.clone(),
-            }],
-            counts: vec![index],
+            filters: vec![nexdb_txn::FacetSelect::new(index, 0, filter.clone())],
+            selections: vec![nexdb_txn::FacetSelect::new(index, 0, selection.clone())],
+            counts: vec![index.into()],
         })
         .expect("filtered counts after recovery");
     let rows = tx.scan(table).expect("scan");

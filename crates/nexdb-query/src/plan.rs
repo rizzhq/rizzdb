@@ -84,10 +84,7 @@ impl Scan {
             table,
             conds: conds
                 .iter()
-                .map(|(index, values)| nexdb_txn::FacetSelect {
-                    index: index.id,
-                    values: values.clone(),
-                })
+                .map(|(index, values)| nexdb_txn::FacetSelect::new(index.id, 0, values.clone()))
                 .collect(),
         })
     }
@@ -366,10 +363,7 @@ fn select_bitmap(
     for (index, values) in bitmap_conditions(def, indexes, filter) {
         let one = nexdb_txn::BitmapScan {
             table,
-            conds: vec![nexdb_txn::FacetSelect {
-                index: index.id,
-                values: values.clone(),
-            }],
+            conds: vec![nexdb_txn::FacetSelect::new(index.id, 0, values.clone())],
         };
         if let Some(e) = reader.bitmap_estimate(&one) {
             best = Some(match best {

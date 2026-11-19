@@ -1038,7 +1038,7 @@ fn facet_global(engine: &Engine, s: &Eshop) {
         table: s.products,
         filters: Vec::new(),
         selections: Vec::new(),
-        counts: vec![s.facet[2]],
+        counts: vec![s.facet[2].into()],
     };
     std::hint::black_box(tx.facet_counts_filtered(&request).expect("facet counts"));
 }

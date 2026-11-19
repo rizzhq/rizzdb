@@ -202,21 +202,16 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
             table,
             filters: conds
                 .iter()
-                .map(|(i, values)| FacetSelect {
-                    index: i.id,
-                    values: values.clone(),
-                })
+                .map(|(i, values)| FacetSelect::new(i.id, 0, values.clone()))
                 .collect(),
             selections: selections
                 .iter()
-                .map(|(c, values)| {
-                    Some(FacetSelect {
-                        index: index_of(*c)?,
-                        values: values.clone(),
-                    })
-                })
+                .map(|(c, values)| Some(FacetSelect::new(index_of(*c)?, 0, values.clone())))
                 .collect::<Option<_>>()?,
-            counts: counts.iter().map(|c| index_of(*c)).collect::<Option<_>>()?,
+            counts: counts
+                .iter()
+                .map(|c| index_of(*c).map(Into::into))
+                .collect::<Option<_>>()?,
         })
     })()
     // A request naming no index is not one (`Scan`, or the engine's error when forced).
@@ -337,6 +332,7 @@ impl<'p> Counter<'p> {
                 .map(|c| c.into_iter().collect())
                 .collect(),
             rows_fetched: self.rows,
+            bands: vec![None; self.plan.counts.len()],
         }
     }
 }
