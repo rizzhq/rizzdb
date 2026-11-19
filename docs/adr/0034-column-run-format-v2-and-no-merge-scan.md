@@ -1,0 +1,211 @@
+# 0034. Column run format 2: row groups, typed encodings and a scan that merges only overlaps
+
+- **Status:** Proposed (revised after review rounds 1 and 2, 2026-11-19)
+- **Date:** 2026-11-19
+- **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part A, Phase 25a)
+- **Related:** ADR 0014 (LSM row store; the Phase 15 amendment: run header byte 17), ADR 0015
+  (column-primary tables), ADR 0018 (run files in the manifest), ADR 0019 (lock-hold invariant
+  and work bound), ADR 0026 (one type-dispatch point); README invariants 1, 4, 5 and 6;
+  architecture review P4 and P5
+
+## Context
+
+A column-primary table (ADR 0015) is an LSM table whose row-tree runs hold column blocks of at
+most 1 024 entries or 16 KiB (Phase 15 decision 5). Its columnar scan
+(`crates/nexdb-txn/src/lsm/colscan.rs`) is a k-way merge by `(sequence, ts)` over every source
+of the root:
+- every entry of every source is compared;
+- a `Vec<Value>` is built per candidate row;
+- a block whose zone map excludes the filter still decodes its key sections and takes part in
+  the merge, because its versions may hide older ones.
+
+ADR 0015's consequences say as much: "every columnar scan merges the sequence, ts and kind
+sections of every source … zone maps save decode CPU, never I/O".
+
+Phase 18 measured the result on 10 M order lines: Q2 and Q3 take 1.9 s warm, against DuckDB's 36
+and 32 ms on one thread (53 × and 60 ×). P2 exit criterion 4 asks for at most 3 ×. Phases 21 to 24b
+left the figure at 1.5–1.6 s. The cost is per entry and per value, not I/O: cold and warm times
+are equal.
+
+A compacted level holds one version per row in almost every block, below every live snapshot.
+Its `RowId` ranges overlap other sources only where recent writes landed. So the merge does real
+work only for the few `RowId` ranges that more than one source holds.
+
+## Decision
+
+1. **Run format 2 (row groups).** Run header byte 17 (`format`) gains the value 2: the data
+   region is a sequence of **row groups**. A row group holds the entries of a contiguous range
+   of sequences.
+   - **Groups split only between sequences.** The one exception is a group whose entries reach
+     the writer's bound inside a sequence. The bound is `max_group_entries`, a hard cap on every
+     group: at most the format bound of 2^20, at least the deep `group_entries`, 2^20 by default
+     and 128 under tiny settings. The writer then closes
+     the group inside the sequence and continues the sequence in the next group, marking both
+     groups (directory flags `continued` and `continues`). This keeps the writer's memory bounded
+     by one group, and a continued sequence is always resolved by the merge.
+   - **Chunks.** A group is a set of chunks: sequences, timestamps, kinds (absent when the group
+     is *clean*), then one chunk per value slot. Every present chunk carries its own CRC32C, and
+     its length in the directory includes the CRC. A reader can therefore read and check one
+     chunk alone.
+   - **Other formats.** Format value 1 (Phase 15 blocks) is no longer written, and a run of format
+     1 is `StorageCorrupted`. Runs of format 0 (entries) are unchanged.
+2. **The group directory is run metadata.** Per group, the directory records:
+   - `first_seq`, `entries`, `distinct` (sequences) and `puts`;
+   - flags: `clean`, which is set **if and only if** `distinct = entries = puts` (canonical),
+     plus `continues` and `continued`;
+   - `min_ts` and `max_ts`;
+   - the chunk lengths and the zone maps.
+
+   It is stored where the Phase 15 zone block was (footer bytes 24–28 give its length), it is
+   covered by `meta_crc`, and it is pinned in the `RunHandle` like the index and the filter. At
+   open, `Σ entries` must equal the properties' `entries` and `Σ distinct` must equal
+   `distinct_keys` minus the number of groups with `continues`.
+   - **Trust.** A reader trusts the directory under `meta_crc`, as Phase 15 trusted zone maps.
+     Every field is checked against the chunks whenever those chunks are decoded.
+   - **Debug builds** also check, with uncounted, uncached reads, the fields that a skip or a bulk
+     read relied on without decoding.
+3. **Group sizes are a writer setting by output level.** Flush outputs, spill runs and level-0
+   compaction outputs close a group at 4 096 entries or an estimated 64 KiB. Rewrites into level
+   1 and below close at 65 536 entries or an estimated 512 KiB. The estimate is defined in the
+   spec, and it is deterministic. A **trivial move** keeps a run's groups as they are, so a deep
+   level can hold shallow groups. This is a known limit: it is reported as a group-size histogram,
+   and nothing regroups on push-down.
+4. **Typed encodings, chosen per chunk.** Value chunks use one of these encodings:
+   - FOR (`I64` physical types): frame of reference plus bit-packing;
+   - FLOAT: plain canonical bits;
+   - BOOL: a bitmap;
+   - DICT (`I64`, `Text`, `Json`): a sorted dictionary plus bit-packed codes;
+   - PLAIN (`Text`, `Json`): an offset array plus the bytes;
+   - RLE (`I64`, `Bool`): bit-packed run ends plus run values.
+
+   Every encoding is random-access: one value is found in O(1), or in O(log runs) for RLE,
+   without decoding its neighbours. Dispatch is by `PhysicalType` only (ADR 0026).
+
+   The writer picks the smallest admissible encoding, with ties in a fixed order. That choice is
+   a writer policy, not a decode rule. Within its encoding, a chunk must be canonical: minimal
+   widths, the minimum as the base, sorted and used dictionaries, merged runs.
+5. **Chunks: the cache and the checks.**
+   - **Cache unit and charge.** The block cache's unit becomes a chunk, keyed by `(file, group
+     offset, chunk)`. Every cached chunk is held **encoded**, key chunks included: a point read
+     binary-searches the FOR-packed sequences one value at a time. A chunk is charged its encoded
+     length, plus a rank array of 4 bytes per 512 bits of validity or kinds, plus a fixed overhead.
+   - **Point reads, `multi_get` and fetches** insert into the cache, after a full check of the
+     chunk (all rules, UTF-8 and canonical JSON included).
+   - **Dense groups.** A group is dense if it is clean and `last_seq − first_seq + 1 = entries`.
+     Then `seq[i] = first_seq + i`, so scans and fetches compute positions, bounds and row ids
+     and do not read its sequences chunk. G3 for such a group is trusted under `meta_crc` and
+     checked in debug builds.
+   - **Scans only peek** (Phase 15 decision 8). Every chunk a scan reads gets a **structural
+     check**: CRC, header, lengths, widths, offset bounds, validity popcount, last run end. Every
+     value a scan hands out is checked individually: type range, UTF-8, canonical JSON, a code
+     below `k`, and a checked `base + delta`. When a scan decodes a chunk's slots contiguously
+     from the first to the last, a per-scan accumulator also collects the chunk's minimum and
+     maximum, padding, dictionary use and run boundaries over those slices. When the slice that
+     ends the chunk is read, it verifies the canonical rules and the zone (the **fused check**). The
+     accumulator is folded inside the decode loops of `decode_range` and `select`. The check is
+     recorded in the scan, not in the shared chunk, so chunks stay immutable.
+
+     Per-value canonical form of the values a scan never touched (the minimum as the base, every
+     dictionary entry used, sorted entries, the zone's tightness) is trusted under the chunk's CRC
+     until a full decode or a cache insert checks it.
+6. **The scan merges only overlaps.** A format-2 run source exposes its next group's
+   `first_seq` from the directory without reading the group. Let `b` be the smallest head among
+   the *other* sources. For a format-2 source whose next sequences lie below `b`, no other source
+   holds a version of those rows.
+   - **Zone skip before the merge.** A whole group below `b` whose zone excludes the pushed-down
+     filter is skipped without reading any chunk. Within a loaded group, an isolated slice of an
+     excluded group emits nothing, and its filter chunk is not decoded.
+   - **Bulk (the no-merge fast path).** In a clean group with `max_ts ≤ T`, every entry below `b`
+     is its row's only version and is visible at `T`. Such a slice is emitted as typed vectors.
+   - **Local resolution.** Otherwise, entries below `b` are resolved within the group: the newest
+     entry `≤ T` per sequence decides, and a tombstone hides the row.
+   - **Merge.** Sequences that two or more sources hold are merged with today's rule, with values
+     gathered into typed columns by `(source, put index)` at the chunk's end, never as a
+     `Vec<Value>` per row of a run. Slots are not decoded whole for the merge. The merge also
+     takes every sequence of a memtable or of an entries-format run (row-primary LSM tables),
+     which are never bulk, and every continued sequence.
+
+   The result equals the full merge at every snapshot (README invariant 1). This rests on one
+   fact: the merge consumes sequences in ascending order. So every entry another source has not
+   consumed is at or above its head, and every entry it has consumed is below the current
+   sequence.
+
+   A zone-skipped group counts as one unit of the `ChunkedRead` work bound, so a call does
+   bounded work whatever the group sizes. `examined_through` stays a valid, monotone overlay
+   point, but it no longer equals the full merge's chunk by chunk (the spec amends the
+   `ChunkedRead` contract).
+7. **Late materialization and vectorized filters.** In a bulk or locally resolved slice, the
+   pushed-down filter's chunk is evaluated first, into a selection vector. DICT chunks evaluate
+   the filter once per dictionary entry, and RLE chunks once per run. The other needed chunks are
+   then decoded only at the selected positions. When the selection is dense (at least 1/8 of the
+   candidates), they are decoded in full and gathered instead.
+8. **Scan memory is bounded per scan** (revised after review round 3, M3).
+   - **Per source** (≤ 21), a scan holds at most one group's needed chunks: at most `group_bytes`
+     plus the encoded bytes of the group's last sequence, which may run past the target up to
+     `max_group_entries`. It also holds the source's fused checks and its unflushed merge
+     winners.
+   - **Winners are flushed** (gathered into the output) when the source leaves the group and at
+     the chunk's end.
+   - **Beyond the sources,** the scan holds one output chunk with its heap bytes, Text and JSON
+     included. Nothing is decoded beyond the output.
+9. **Row cursors and writers over format 2.** `RunCursor`, which serves compaction and GC
+   inputs, `RowId`-range scans and the whole-row path, holds one decoded group per run. Writer
+   steps are bounded by one input group per source and one output group, instead of 1 024
+   entries and one 16 KiB block. No lock is held during a step (ADR 0019 is unaffected), and the
+   step bound only affects maintenance pacing.
+
+## Alternatives considered
+
+- **Keep 1 024-entry blocks and only add the fast path.** The fast path's per-block cost (a
+  directory entry, a zone check, one decode call per chunk) and the per-block dictionaries and
+  FOR bases would stay at 10 000 blocks per 10 M rows. Large groups amortize them, compress
+  better and match the reference designs: DuckDB's `DEFAULT_ROW_GROUP_SIZE` is 122 880 rows
+  (`refs/duckdb/src/include/duckdb/storage/storage_info.hpp`).
+- **Pages inside chunks** (Parquet's data pages; DuckDB stores a column as `ColumnSegment`s in
+  256 KiB blocks, while its 2 048-value vectors are only its processing unit). A cold point read
+  would then read one page instead of one chunk, for the price of a second index level and a
+  second CRC granularity. This is deferred: column-primary tables serve analytics and inserts in
+  P2, and the e-shop does no point reads on `order_lines`. A cold point read reads up to one chunk
+  per needed column (≤ 512 KiB per group in all). This is a known limit.
+- **Requiring the canonical encoding choice at decode** (as Phase 15's C7 did for Text). That
+  would encode every alternative at every cache insert. Golden tests pin the writer's choice
+  instead.
+- **Fully checking every chunk a scan reads.** That doubles the scan's per-value work for chunks
+  it only gathers from. The fused check costs one pass the decode makes anyway, and the
+  structural check bounds every access.
+- **Scans that fill the cache.** Rejected again (Phase 15 decision 8): a scan of a table larger
+  than the cache would evict the point-read working set.
+- **Regrouping on push-down** (turning trivial moves into rewrites): it adds write amplification
+  to insert-only tables for a per-group saving that the cost model puts at a few ms per 10 M rows.
+- **A separate segment-shaped column store beside the LSM** (ADR 0015's first alternative).
+  Still a second storage engine.
+
+## Consequences
+
+- A scan of a compacted column-primary table merges nothing. Its cost is decoding the needed
+  chunks, with the check fused into the decode. Zone maps now save I/O as well as CPU for
+  isolated groups. This replaces ADR 0015's consequence "zone maps save decode CPU, never I/O"
+  for those groups.
+- The fast path's correctness depends on the directory's `clean`, `max_ts`, `first_seq`,
+  continuation flags and zones. They are:
+  - written by the one run writer and asserted against the chunks in debug builds;
+  - covered by `meta_crc`;
+  - checked against the chunks whenever those are decoded.
+
+  A writer bug in them would give wrong answers. That is why the oracle property test, the model
+  differential under tiny settings and the `NEXDB_STORAGE=column` CI job all run the fast path.
+- Cold point reads on column-primary tables read whole chunks of larger groups (a known limit).
+  Warm point reads and fetches decode single values from cached encoded chunks. A column table of
+  about 1 M small rows fits the bench's 128 MiB cache.
+- Compaction and flush memory grows from one 16 KiB block to one group per input source plus one
+  output group. The spec gives the bound.
+- Format 1 column runs are refused. Under decision D2 there is no migration: a database written
+  before this generation is refused at open by its manifest magic.
+- Revisit pages inside chunks if a P3 workload point-reads column-primary tables cold.
+
+On acceptance:
+- ADR 0015 receives an amendment note pointing here (block bounds, the zone-map consequence,
+  decision 9's cached block);
+- ADR 0014's Phase 15 amendment note is extended with header byte 17 = 2;
+- ADR 0019 gets an amendment note: a skipped group counts as one unit of a read hold, and
+  compaction is counted in groups (drafted there as proposed).
