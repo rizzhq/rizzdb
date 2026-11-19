@@ -105,7 +105,7 @@ impl EngineInner {
     /// The number of rows in an index's dirty set D (`None` while not attached; measurement).
     pub fn index_dirty_len(&self, i: IndexId) -> Option<u64> {
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
-        Some(root.dirty.len())
+        Some(root.position(0).dirty.len())
     }
 
     /// **Measurement only:** rows that entered an index's dirty set D since it was registered,

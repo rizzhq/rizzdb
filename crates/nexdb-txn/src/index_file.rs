@@ -166,10 +166,10 @@ pub(crate) fn write_index_file_buffered(
     for b in bounds {
         put_value(&mut w, b);
     }
-    w.len(root.bitmaps.len());
+    w.len(root.position(0).bitmaps.len());
     let mut buf = w.into_bytes();
     let mut peak = 0;
-    for (value, bitmap) in root.bitmaps.iter() {
+    for (value, bitmap) in root.position(0).bitmaps.iter() {
         let mut w = Writer::new();
         put_value(&mut w, value);
         buf.extend_from_slice(&w.into_bytes());
@@ -180,10 +180,10 @@ pub(crate) fn write_index_file_buffered(
             buf.clear();
         }
     }
-    put_bitmap(&mut buf, &root.dirty);
+    put_bitmap(&mut buf, &root.position(0).dirty);
     peak = peak.max(buf.capacity());
     file.append(&buf)?;
-    Ok((file.finish(root.bitmaps.len() as u64)?, peak))
+    Ok((file.finish(root.position(0).bitmaps.len() as u64)?, peak))
 }
 
 /// Rule X7: portable Roaring bytes that deserialized hold exactly one container, of key 0

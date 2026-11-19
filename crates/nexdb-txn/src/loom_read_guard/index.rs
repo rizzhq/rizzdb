@@ -27,7 +27,8 @@ fn loom_excluded_index_reader_never_sees_a_pruned_root() {
         let at = guarded.at();
         let outcome = guarded.read(|| {
             model.shared.rep.covered(&model.locks, at).map(|root| {
-                root.bitmaps
+                root.position(0)
+                    .bitmaps
                     .get(&Value::text("a"))
                     .is_some_and(|b| b.contains(0))
             })

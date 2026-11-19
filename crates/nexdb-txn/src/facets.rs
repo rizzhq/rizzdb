@@ -240,9 +240,9 @@ impl Txn<'_> {
         for (id, _) in &own {
             w.insert(id.sequence);
         }
-        let x = roots
-            .values()
-            .fold(w.clone(), |x, root| x.or(&Candidates::or_of([&root.dirty])));
+        let x = roots.values().fold(w.clone(), |x, root| {
+            x.or(&Candidates::or_of([&root.position(0).dirty]))
+        });
         // E_c per counted index (filters, and the selections not on its column), and E_all.
         let e_counts: Vec<Set> = r
             .counts
@@ -255,7 +255,7 @@ impl Txn<'_> {
         for (i, e) in r.counts.iter().zip(&e_counts) {
             let clean = e.as_ref().map(|e| e.and_not(&x));
             let mut counts = BTreeMap::new();
-            for (v, bits) in roots[i].bitmaps.iter() {
+            for (v, bits) in roots[i].position(0).bitmaps.iter() {
                 let n = match &clean {
                     Some(c) => c.and_len(bits),
                     None => bits.len() - x.and_len(bits),
@@ -271,7 +271,8 @@ impl Txn<'_> {
             // No condition: every clean row has exactly one bit in any involved index.
             None => {
                 let root = roots.values().next().expect("at least one index");
-                root.bitmaps
+                root.position(0)
+                    .bitmaps
                     .iter()
                     .map(|(_, bits)| bits.len() - x.and_len(bits))
                     .sum()
@@ -420,7 +421,11 @@ impl Txn<'_> {
         }
         let cond = |s: &FacetSelect| {
             let root: &LiveRoot<IndexRoot> = &roots[&s.index];
-            Candidates::or_of(s.values.iter().filter_map(|v| root.bitmaps.get(v)))
+            Candidates::or_of(
+                s.values
+                    .iter()
+                    .filter_map(|v| root.position(0).bitmaps.get(v)),
+            )
         };
         let mut f: Set = None;
         for s in &r.filters {
@@ -497,7 +502,7 @@ impl Txn<'_> {
             w.insert(id.sequence);
         }
         let d = sets.roots.values().fold(Candidates::new(), |d, root| {
-            d.or(&Candidates::or_of([&root.dirty]))
+            d.or(&Candidates::or_of([&root.position(0).dirty]))
         });
         let committed = c.and_not(&w);
         let dirty = committed.and(&d);
@@ -667,7 +672,7 @@ impl Txn<'_> {
                 // Every visible row has the bit of its value in every index (ADR 0008).
                 None => {
                     let root = sets.roots.values().next().expect("at least one index");
-                    Candidates::or_of(root.bitmaps.iter().map(|(_, b)| b))
+                    Candidates::or_of(root.position(0).bitmaps.iter().map(|(_, b)| b))
                 }
             };
             let own = self.own_of(r.table);
@@ -770,7 +775,13 @@ impl Txn<'_> {
 fn rows_bound(roots: &BTreeMap<IndexId, LiveRoot<IndexRoot>>) -> u64 {
     roots
         .values()
-        .map(|root| root.bitmaps.iter().map(|(_, b)| b.len()).sum::<u64>())
+        .map(|root| {
+            root.position(0)
+                .bitmaps
+                .iter()
+                .map(|(_, b)| b.len())
+                .sum::<u64>()
+        })
         .min()
         .unwrap_or(0)
 }
@@ -780,7 +791,7 @@ fn cardinality(roots: &BTreeMap<IndexId, LiveRoot<IndexRoot>>, c: &FacetSelect) 
     let root = &roots[&c.index];
     c.values
         .iter()
-        .filter_map(|v| root.bitmaps.get(v))
+        .filter_map(|v| root.position(0).bitmaps.get(v))
         .map(crate::pbitmap::PBitmap::len)
         .sum()
 }
