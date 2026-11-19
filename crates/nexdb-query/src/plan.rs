@@ -2,6 +2,7 @@
 //! "Forced path", "Explain").
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::ops::Bound;
 
 use nexdb_core::query::{AccessPath, BoundExpr, BoundQuery, CmpOp, Order, Query};
@@ -44,8 +45,8 @@ pub enum Scan {
     /// every condition, each an equality or an `OR` of equalities on one column with a bitmap
     /// index; several indexes of the table are intersected (`Txn::bitmap_scan`).
     Bitmap {
-        /// Per condition, its index and values (OR).
-        conds: Vec<(IndexDef, Vec<Value>)>,
+        /// Per condition, its index position and values (OR).
+        conds: Vec<BitmapCond>,
         /// The candidates' upper bound from the captured roots, when the planner asked for
         /// one (item 8b's selectivity rule), for `explain`.
         estimate: Option<u64>,
@@ -74,6 +75,49 @@ pub enum Scan {
     },
 }
 
+/// Phase 24b: one condition of a [`Scan::Bitmap`]: rows whose value at an unbanded position
+/// of a bitmap index is any of `values`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BitmapCond {
+    /// The index.
+    pub index: IndexDef,
+    /// Its position holding the column, unbanded.
+    pub position: u8,
+    /// The values (OR).
+    pub values: Vec<Value>,
+}
+
+impl BitmapCond {
+    /// The condition's column.
+    pub fn column(&self) -> ColumnId {
+        self.index.bitmap_positions()[usize::from(self.position)].column
+    }
+
+    /// The engine's condition.
+    pub fn select(&self) -> nexdb_txn::FacetSelect {
+        nexdb_txn::FacetSelect::new(self.index.id, self.position, self.values.clone())
+    }
+}
+
+/// Phase 24b: how `explain` names position `p` of `index`: the index's name for a one-column
+/// unbanded index (the form before Phase 24b, so its goldens are unchanged), else
+/// `name[p] column` with ` bands(n)` (its band count) at a banded position.
+pub(crate) fn position_name(def: &TableDef, index: &IndexDef, p: u8) -> String {
+    if index.is_plain_bitmap() {
+        return index.name.clone();
+    }
+    let position = &index.bitmap_positions()[usize::from(p)];
+    let mut out = format!(
+        "{}[{p}] {}",
+        index.name,
+        def.columns[position.column.index()].name
+    );
+    if let Some(b) = &position.bands {
+        let _ = write!(out, " bands({})", b.len() + 1);
+    }
+    out
+}
+
 impl Scan {
     /// Phase 24: a bitmap scan's request for the engine (`None` for every other scan).
     pub fn bitmap_scan(&self, table: TableId) -> Option<nexdb_txn::BitmapScan> {
@@ -82,10 +126,7 @@ impl Scan {
         };
         Some(nexdb_txn::BitmapScan {
             table,
-            conds: conds
-                .iter()
-                .map(|(index, values)| nexdb_txn::FacetSelect::new(index.id, 0, values.clone()))
-                .collect(),
+            conds: conds.iter().map(BitmapCond::select).collect(),
         })
     }
 
@@ -267,20 +308,37 @@ pub(crate) fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(Colum
     Some((column?, values))
 }
 
-/// The bitmap index the planner uses on `c`: the lowest-id bitmap index on it (spec "Query
-/// layer"); never a `Float64` column (ADR 0008).
+/// The bitmap index position the planner uses on `c`: the lowest `(index id, position)` that
+/// holds `c` **unbanded** (spec "Query layer"; Phase 24b: a banded position never answers a
+/// predicate on the raw column); never a `Float64` column (ADR 0008).
 pub(crate) fn bitmap_index_on<'i>(
     def: &TableDef,
     indexes: &'i [IndexDef],
     c: ColumnId,
-) -> Option<&'i IndexDef> {
+) -> Option<(&'i IndexDef, u8)> {
     if def.columns[c.index()].data_type == DataType::Float64 {
         return None;
     }
+    position_on(indexes, c, false)
+}
+
+/// Phase 24b: the lowest `(index id, position)` that holds `c` banded (`banded`) or unbanded.
+pub(crate) fn position_on(
+    indexes: &[IndexDef],
+    c: ColumnId,
+    banded: bool,
+) -> Option<(&IndexDef, u8)> {
     indexes
         .iter()
-        .filter(|i| !i.is_ordered() && i.bitmap_column() == c)
-        .min_by_key(|i| i.id)
+        .filter(|i| !i.is_ordered())
+        .filter_map(|i| {
+            let p = i
+                .bitmap_positions()
+                .iter()
+                .position(|b| b.column == c && b.bands.is_some() == banded)?;
+            Some((i, u8::try_from(p).expect("at most 16 positions")))
+        })
+        .min_by_key(|(i, p)| (i.id, *p))
 }
 
 /// Phase 24: the bitmap conditions of `filter`'s top-level conjuncts, in conjunct order: each
@@ -289,14 +347,19 @@ fn bitmap_conditions(
     def: &TableDef,
     indexes: &[IndexDef],
     filter: Option<&BoundExpr>,
-) -> Vec<(IndexDef, Vec<Value>)> {
+) -> Vec<BitmapCond> {
     filter
         .map(BoundExpr::conjuncts)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|e| {
             let (c, values) = equality_condition(def, e)?;
-            Some((bitmap_index_on(def, indexes, c)?.clone(), values))
+            let (index, position) = bitmap_index_on(def, indexes, c)?;
+            Some(BitmapCond {
+                index: index.clone(),
+                position,
+                values,
+            })
         })
         .collect()
 }
@@ -360,10 +423,10 @@ fn select_bitmap(
 ) -> Option<Scan> {
     let mut covered = Vec::new();
     let mut best: Option<nexdb_txn::Estimate> = None;
-    for (index, values) in bitmap_conditions(def, indexes, filter) {
+    for cond in bitmap_conditions(def, indexes, filter) {
         let one = nexdb_txn::BitmapScan {
             table,
-            conds: vec![nexdb_txn::FacetSelect::new(index.id, 0, values.clone())],
+            conds: vec![cond.select()],
         };
         if let Some(e) = reader.bitmap_estimate(&one) {
             best = Some(match best {
@@ -373,7 +436,7 @@ fn select_bitmap(
                     rows: b.rows.min(e.rows),
                 },
             });
-            covered.push((index, values));
+            covered.push(cond);
         }
     }
     let estimate = best?;
@@ -683,7 +746,7 @@ fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<B
                 exact(c)
                     && conds
                         .iter()
-                        .any(|(i, vs)| i.bitmap_column() == c && *vs == values)
+                        .any(|cond| cond.column() == c && cond.values == values)
             });
             !answered
         })
@@ -821,9 +884,13 @@ impl fmt::Display for Plan {
             Scan::Bitmap { conds, estimate } => {
                 let conds: Vec<String> = conds
                     .iter()
-                    .map(|(index, values)| {
-                        let values: Vec<String> = values.iter().map(literal).collect();
-                        format!("{} in ({})", index.name, values.join(", "))
+                    .map(|cond| {
+                        let values: Vec<String> = cond.values.iter().map(literal).collect();
+                        format!(
+                            "{} in ({})",
+                            position_name(&self.def, &cond.index, cond.position),
+                            values.join(", ")
+                        )
                     })
                     .collect();
                 let estimate = estimate.map_or(String::new(), |n| format!(" est={n}"));

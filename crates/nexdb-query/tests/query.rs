@@ -937,7 +937,7 @@ fn decimal_literals_beyond_the_column_precision() {
         let tx = e.begin();
         let plan = explain(&tx, &q.clone().force_access_path(AccessPath::Index)).unwrap();
         assert!(
-            matches!(&plan.scan, nexdb_query::Scan::Bitmap { conds, .. } if conds[0].1 == [Value::decimal(1_200, 2).unwrap()]),
+            matches!(&plan.scan, nexdb_query::Scan::Bitmap { conds, .. } if conds[0].values == [Value::decimal(1_200, 2).unwrap()]),
             "{storage:?}: {:?}",
             plan.scan
         );
