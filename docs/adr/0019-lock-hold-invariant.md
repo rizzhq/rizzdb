@@ -99,7 +99,7 @@ Recorded with the [Phase 20 spec](../specs/phase-20-commit-pipeline.md) (ADR 002
    rollover's sync of the old segment and a drain's own sync (`durable_ts < assigned_ts` when a
    non-commit holder takes the section). Both are commit-section I/O on the WAL, as before.
 
-### Amendment note (Phase 25a spec, proposed 2026-11-19; takes effect when that spec is approved)
+### Amendment note (Phase 25a spec, accepted 2026-11-19)
 
 ADR 0034 changes two of the work items listed under "Decision"
 ([Phase 25 spec](../specs/phase-25-column-format-v2-and-projections-retired.md), items A4 and A6):

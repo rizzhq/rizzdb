@@ -1,6 +1,6 @@
 # 0034. Column run format 2: row groups, typed encodings and a scan that merges only overlaps
 
-- **Status:** Proposed (revised after review rounds 1 and 2, 2026-11-19)
+- **Status:** Accepted (2026-11-19, after review rounds 1–4)
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part A, Phase 25a)
 - **Related:** ADR 0014 (LSM row store; the Phase 15 amendment: run header byte 17), ADR 0015
@@ -59,7 +59,8 @@ work only for the few `RowId` ranges that more than one source holds.
    It is stored where the Phase 15 zone block was (footer bytes 24–28 give its length), it is
    covered by `meta_crc`, and it is pinned in the `RunHandle` like the index and the filter. At
    open, `Σ entries` must equal the properties' `entries` and `Σ distinct` must equal
-   `distinct_keys` minus the number of groups with `continues`.
+   `distinct_keys` minus the number of groups with `continues`. Per group, `first_seq ≤` the
+   index's `last_key` and `last_key − first_seq + 1 ≥ distinct`.
    - **Trust.** A reader trusts the directory under `meta_crc`, as Phase 15 trusted zone maps.
      Every field is checked against the chunks whenever those chunks are decoded.
    - **Debug builds** also check, with uncounted, uncached reads, the fields that a skip or a bulk
@@ -92,9 +93,11 @@ work only for the few `RowId` ranges that more than one source holds.
    - **Point reads, `multi_get` and fetches** insert into the cache, after a full check of the
      chunk (all rules, UTF-8 and canonical JSON included).
    - **Dense groups.** A group is dense if it is clean and `last_seq − first_seq + 1 = entries`.
-     Then `seq[i] = first_seq + i`, so scans and fetches compute positions, bounds and row ids
-     and do not read its sequences chunk. G3 for such a group is trusted under `meta_crc` and
-     checked in debug builds.
+     Then `seq[i] = first_seq + i`, so scans, fetches and point reads compute positions, bounds
+     and row ids and do not read its sequences chunk. This is the baseline, not an option. G3 for
+     such a group is trusted under `meta_crc`. Release builds check it whenever the sequences
+     chunk is decoded (by a `RunCursor`: compaction, GC, row scans), and debug builds always
+     do.
    - **Scans only peek** (Phase 15 decision 8). Every chunk a scan reads gets a **structural
      check**: CRC, header, lengths, widths, offset bounds, validity popcount, last run end. Every
      value a scan hands out is checked individually: type range, UTF-8, canonical JSON, a code
@@ -103,7 +106,9 @@ work only for the few `RowId` ranges that more than one source holds.
      maximum, padding, dictionary use and run boundaries over those slices. When the slice that
      ends the chunk is read, it verifies the canonical rules and the zone (the **fused check**). The
      accumulator is folded inside the decode loops of `decode_range` and `select`. The check is
-     recorded in the scan, not in the shared chunk, so chunks stay immutable.
+     recorded in the scan, not in the shared chunk, so chunks stay immutable. In release builds
+     every rule is still checked whenever a chunk is decoded whole, or inserted into the cache.
+     PLAIN Text and Json zones are left to that full check.
 
      Per-value canonical form of the values a scan never touched (the minimum as the base, every
      dictionary entry used, sorted entries, the zone's tightness) is trusted under the chunk's CRC
@@ -192,7 +197,8 @@ work only for the few `RowId` ranges that more than one source holds.
   - covered by `meta_crc`;
   - checked against the chunks whenever those are decoded.
 
-  A writer bug in them would give wrong answers. That is why the oracle property test, the model
+  For a dense group the scan also trusts `first_seq`, `entries`, `clean` and `last_key` to
+  imply `seq[i] = first_seq + i`. A writer bug in any of them would give wrong answers. That is why the oracle property test, the model
   differential under tiny settings and the `NEXDB_STORAGE=column` CI job all run the fast path.
 - Cold point reads on column-primary tables read whole chunks of larger groups (a known limit).
   Warm point reads and fetches decode single values from cached encoded chunks. A column table of

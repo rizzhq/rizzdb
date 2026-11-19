@@ -1,13 +1,14 @@
 # Phase 25 — Column format v2 and vectorized scan; projections retired
 
-- **Status:** Draft, revised after agent review rounds 1 and 2 (2026-11-19).
+- **Status:** Approved for Part A (25a), 2026-11-19, after four agent review rounds; the coordinator verified round 4's arithmetic. Part B (25b) is approved as a design but starts only if exit 5's D4 precondition is met; otherwise it goes back to the user.
   - Round 1's verdict was "approvable after fixes; no redesign": 5 high, 14 medium and 7 low
     findings, plus 3 external claims.
   - Round 2's verdict was "approve after fixes": 3 high, 7 medium and 13 low findings; round 1's
     H1, H2, H3, M1 and M10 were confirmed resolved.
   - Round 3 had 2 high, 6 medium and 8 low findings.
-  - Every finding is resolved in the [Review log](#review-log). A short round 4 on round 3's H1,
-    H2, M1 and M3 follows. The coordinator decided the draft's
+  - Round 4 had 2 high, 5 medium and 9 low findings, in the cost model and dense-group
+    consistency. The coordinator verifies the arithmetic; there is no fifth agent round.
+  - Every finding is resolved in the [Review log](#review-log). The coordinator decided the draft's
   twelve open questions: eleven as recommended (some amended by the reviewer's findings), and one
   reversed (decision 11, finding H5). See [Open questions](#open-questions).
   - **The phase is split.** Part A is **Phase 25a** (format, scan, executor, three carry-overs).
@@ -35,10 +36,10 @@
 - **Depends on:** Phase 24b closed (2026-11-19, decision log row 27); Phase 21 (streaming
   reads), the plan's dependency. Phase 25b depends on Phase 25a closed with D4's precondition
   met.
-- **Size:** **above L** for the whole phase. About 6 890 non-mechanical and 400 mechanical lines
-  are estimated, which is ≈ 13 850–20 750 inserted and ≈ 9 000–14 000 deleted lines in `crates/`
+- **Size:** **above L** for the whole phase. About 6 980 non-mechanical and 400 mechanical lines
+  are estimated, which is ≈ 14 050–21 000 inserted and ≈ 9 000–14 000 deleted lines in `crates/`
   at the measured ratios of Phases 23–24b.
-  - Phase 25a ≈ 11 100–16 300 inserted, above L and 1.3–1.9 × 24b's 8 368 inserted lines, with a
+  - Phase 25a ≈ 11 300–16 570 inserted, above L and 1.35–2.0 × 24b's 8 368 inserted lines, with a
     projected-total cut rule at the checkpoint after item A6b (decision 14).
   - Phase 25b ≈ 2 750–4 450 inserted, plus most of the deletions (M).
   - See [Work items](#work-items).
@@ -202,10 +203,26 @@ Following row 23's lesson:
      (`mem_values`).
    - **Own writes:** a transaction's own writes over bulk slices equal the oracle with the same
      overlay (`BatchStream`'s rule, over the amended `examined_through`).
-   - **Scan memory is bounded** (finding R2-M6). `scan_memory_is_bounded` uses the counting
-     allocator: a scan over 21 sources with deep groups allocates at most
-     `21 × 512 KiB + 2 × max × slots × 16 B + 64 KiB`, beyond the chunks it shares with the cache.
-     The merge path gathers its rows, so no slot is decoded whole for it.
+   - **Scan memory is bounded** (findings R2-M6, R3-M3, R4-M2, R4-L6).
+     - **The bound.** Per source, a scan holds `≤ group_bytes + 6 × (3 + slots) + L` bytes of
+       chunks: the group's needed chunks at the estimate's target, 6 bytes of encoding, nulls and
+       CRC per chunk, and `L`, the encoded bytes of the group's last sequence past the target.
+       Beyond the sources it holds the output chunk, `max × (8 × output slots + 16)` plus its
+       Text and JSON heap. `scan_memory_is_bounded` (counting allocator) asserts it plus 64 KiB of
+       slack, beyond chunks shared with the cache.
+     - **The three cases and their numeric limits:**
+       1. **21 deep sources**, 8 Int64 slots, `group_bytes` 512 KiB, `max` 1 024, two output
+          slots. The sources hold `21 × (524 288 + 66) = 11 011 434` bytes (21 × 512 KiB is
+          10.5 MiB, about 11.0 MB). The output holds `1 024 × 32 = 32 768`. **Limit ≈ 11.11 MB.**
+       2. **A long last sequence**, item A6b: one source, `group_bytes` 64 KiB, 8 slots, and a last
+          sequence of 4 000 versions whose encoded bytes `L` the writer reports
+          (`GroupBuilder::last_sequence_bytes`, about 36 KB). **Limit
+          `65 536 + 66 + L + 32 768 + 65 536` ≈ 200 KB.**
+       3. **Tiny groups**, item A6a, with the flush (R4-L9): 21 sources, tiny deep `group_bytes`
+          4 KiB, 8 slots, `max` 16. **Limit `21 × (4 096 + 66) + 16 × 32 + 65 536` ≈ 153 KB.**
+     - **No slot is decoded whole for the merge.** The merge path reserves an output position for
+       each winner (a placeholder value and its validity bit) and gathers its rows into those
+       positions at the flush (R4-L9).
    - **Debug checks do not move counters** (finding M8). `check_skipped` and `check_bulk` read
      through `RunHandle::read_chunk_unaccounted`, which uses no cache and no counters, so every
      counter test holds in debug builds.
@@ -215,15 +232,25 @@ Following row 23's lesson:
      between the same run's two figures, as a median of the three post runs, and each run's ratio
      is reported (["Cost model of the analytics queries"](#cost-model-of-the-analytics-queries);
      findings H4, M9, R2-H1, R2-H3, R2-M5, R3-H1, R3-H2).
-     - The cost model, with A6b's bulk stream append, which is mandatory:
-       - before A10's levers: Q2 ≈ 2.8 ×, Q3 ≈ 1.7 ×;
-       - after them: Q2 ≈ 1.8 ×, Q3 ≈ 1.3 ×.
-     - **The model is provisional.** Item A0 measures locally today's per-row `BatchStream::pull`
-       cost and the executor's per-row `rows`/`group_of` cost, and the model is updated from those
-       numbers **before A3 starts** (coordinator, R3-H1).
-     - Item A10 checks Q2 and Q3 locally against DuckDB 1.1.3 on the same CSV. Above 2.6 ×, it
-       applies the levers. **If local Q2 or Q3 is still above 2.8 × after every lever, it
-       escalates to the coordinator before `p25-post-1`.**
+     - **The cost model** (R4-H1, R4-H2, R4-M1). Its baseline has dense groups (A5, A6a) and
+       A6b's mandatory move-through and bulk append:
+       - baseline: Q2 ≈ 94 ms (2.6 ×), Q3 ≈ 50 ms (1.6 ×);
+       - with word-wise unpacking, the only lever: Q2 ≈ 82 ms (2.3 ×), Q3 ≈ 44 ms (1.4 ×).
+     - **The model is provisional.** Item A0 measures locally, then updates the model in a note
+       **before A3 starts** (R3-H1, R4-M3):
+       - today's per-row `BatchStream::pull` cost;
+       - the executor's per-row `rows`/`group_of` cost;
+       - the per-`next_chunk` fixed cost, measured to exclude per-row work: the same scan at
+         `work_batch` 1 024 and at 65 536, with the time difference divided by the difference in
+         calls;
+       - an `extend_from_slice` replica (an `i64` vector plus a `Vec<bool>` validity), which pins
+         the bulk append's cost per value.
+
+       If the updated model is above 2.8 × for Q2 or Q3 even with word-wise unpacking, **A0
+       escalates to the coordinator before A3** (R4-M3).
+     - **A10's protocol** (R4-L8). A10 runs Q2 and Q3 locally and takes the median of 5 warm runs,
+       against DuckDB 1.1.3 on one thread on the same CSV. Above 2.6 ×, it applies word-wise
+       unpacking. **Above 2.8 × after it, it escalates to the coordinator before `p25-post-1`.**
      - Pre (Phase 23's post): 1.63 s and 1.54 s, against 36 and 32 ms.
    - **The layout exit 3 runs.** `eshop-analytics` calls `lsm_compact_all`, which rewrites every
      run once into level 1 and below (`lsm.rs:2311–2315`). So the queries read **deep groups**:
@@ -243,7 +270,8 @@ Following row 23's lesson:
        work batch (finding R2-H1).
    - **Reported:** check work (`values_checked_fused`, `chunks_checked_structural`,
      `crc_bytes`); the **group-size histogram** (entries per group in powers of two, finding M5);
-     Q1 warm against DuckDB (cost model 5.5 × before the levers, ≈ 3 × after); cold Q1–Q3; load and compaction time; bytes per
+     Q1 warm against DuckDB (cost model ≈ 58.5 ms, 5.9 × the baseline, and ≈ 52.5 ms, 5.3 ×,
+     with word-wise unpacking; R4-M2); cold Q1–Q3; load and compaction time; bytes per
      row on disk; peak RSS. Pre prints the counter lines that today's counters give.
 4. **E-shop** (gateway, suite `columns`; the e-shop's `order_lines` is column-primary).
    - **Paced (180 ops/s, analytics thread paced at 5 queries/s in pre and post; finding M10).** The
@@ -576,13 +604,19 @@ pub struct ValueChunk { /* raw bytes, spec, puts, encoding, parsed headers, vali
 
 /// The fused check of one chunk across a scan's contiguous slices (findings R2-H1, R3-M1),
 /// held by the scan per (source, group, slot), never by the chunk. It is folded **inside**
-/// `decode_range` and `select`, in their decode loops, from the raw encoded values:
+/// `decode_range` and `select`, in their decode loops, from the raw encoded values (R4-M4):
 /// - FOR deltas give the minimum and maximum, before the base is added;
-/// - DICT codes give the dictionary-use bitset (and `select` reads every code of its range);
-/// - RLE gives the run values at the slice's run boundaries;
-/// - PLAIN gives the last offset;
+/// - FLOAT values give the minimum and maximum in the canonical total order;
+/// - BOOL values give whether any false and any true occurred;
+/// - DICT codes give the dictionary-use bitset (`select` reads every code of its range). The
+///   minimum and maximum are the smallest and largest used entries, free because the entries
+///   are sorted;
+/// - RLE gives the index and value of the last run the slice touched, so equal adjacent runs
+///   are detected across slice boundaries;
+/// - PLAIN gives the last offset. **PLAIN Text and Json are exempt from the fused G13**: their
+///   zone (16-byte truncated, rounded-up bounds) is left to the Full check at cache insert;
 /// - validity gives the NULL count.
-pub struct FusedCheck { /* next slot expected, min, max, nulls, dictionary-use bitset, last run value, last offset */ }
+pub struct FusedCheck { /* next slot expected, min, max, nulls, any-false/any-true, dictionary-use bitset, last run index and value, last offset */ }
 
 impl FusedCheck {
     pub fn new(chunk: &ValueChunk) -> Self;
@@ -590,10 +624,11 @@ impl FusedCheck {
     pub fn alive(&self) -> bool;
     /// After the slice that ends the chunk, it verifies (finding R3-M2):
     /// - G7: base = minimum, width minimal, padding 0;
-    /// - G8: every dictionary entry used;
+    /// - G8: every dictionary entry used, and the entries sorted (R4-M4);
     /// - G9: offsets non-decreasing to the byte count;
     /// - G10: adjacent runs differ;
-    /// - G13: the group's zone equals the folded minimum, maximum and NULL count (free).
+    /// - G13: the group's zone equals the folded minimum, maximum and NULL count (free), for every
+    ///   encoding but PLAIN Text and Json.
     pub fn finish(self, chunk: &ValueChunk, zone: Option<&Zone>) -> Result<(), String>;
 }
 
@@ -765,7 +800,7 @@ Counters, added to `ColumnScanStats` and summed into `LsmStats` (Relaxed, measur
 | --- | --- |
 | `groups_total` | format-2 groups in the scan's root at creation |
 | `groups_skipped`, `rows_skipped` | groups skipped by their zone (no chunk read), and their `distinct` |
-| `groups_loaded` | groups whose sequences chunk was read |
+| `groups_loaded` | groups loaded by the scan: their sequences chunk is read unless the group is dense (R4-L2) |
 | `groups_bulk`, `rows_bulk` | groups with at least one bulk slice; **sequences** in bulk slices, before the filter |
 | `groups_local`, `rows_local` | groups with at least one local slice; **sequences** in local slices, before visibility and the filter |
 | `rows_merged` | sequences decided by the cross-source merge, every memtable and entries-format sequence included, and continued sequences |
@@ -775,7 +810,27 @@ Counters, added to `ColumnScanStats` and summed into `LsmStats` (Relaxed, measur
 | `values_decoded`, `values_skipped` | value slots decoded or skipped, exact per decoded position |
 | `values_boxed`, `mem_values` | `Value`s built for run cells (merge path; 0 by design), and for memtable cells |
 | `filter_evaluations` | `ValueRange::matches` calls by `select` |
-| `values_checked_fused`, `values_checked_cached`, `fused_abandoned`, `chunks_checked_structural`, `crc_bytes` | the scan's check work: slots covered by a completed fused check; slots of cache-peeked `Full` chunks decoded to their end; fused checks abandoned on a non-contiguous slice or a dropped stream (findings H4, R2-H1, R3-M2) |
+| `stream_rows_moved`, `stream_rows_bulk`, `stream_rows_per_row` | rows `BatchStream` passed by move-through, by bulk append, and by today's per-row path (R4-M5). They land in A0 on today's code, which counts every row as per-row, so the A6b test fails on an assertion before |
+| `values_checked_fused`, `values_checked_cached`, `fused_abandoned`, `chunks_checked_structural`, `crc_bytes` | the scan's check work: values (puts) covered by a completed fused check; values (puts) of cache-peeked `Full` chunks decoded to their end (R4-L3); fused checks abandoned on a non-contiguous slice or a dropped stream (findings H4, R2-H1, R3-M2) |
+
+#### Stream append (`crates/nexdb-core/src/batch.rs`, `crates/nexdb-txn/src/batch_stream.rs`; item A6b)
+
+```rust
+impl Column {
+    /// Appends `src[r]` to `self`, data and validity, by `extend_from_slice`, where both columns
+    /// have one logical type (R4-L1). For `Dict`, the codes are extended directly only when
+    /// `Arc::ptr_eq(&self.dict, &src.dict)` and every code of `src[r]` is below `dict.len()` (no
+    /// extras); otherwise per value with `code_of`. A `Text` target from a `Dict` source, and the
+    /// reverse, append per value. An empty `r` is a no-op.
+    pub fn append(&mut self, src: &Column, r: std::ops::Range<usize>);
+}
+```
+
+`BatchStream::pull` uses it only for `Fetched::Columns` chunks. `Fetched::Rows` chunks keep
+today's per-row path. A chunk "has no own write" when the next unmerged own write's `RowId` is
+above the chunk's `examined_through` (not only its last row id). Every own write at or below it
+is merged by today's rules first. The three cases (move-through, bulk append, per row) are under
+["Cost model of the analytics queries"](#cost-model-of-the-analytics-queries).
 
 #### Executor (`crates/nexdb-query/src/exec.rs`, `kernels.rs`; item A9)
 
@@ -895,7 +950,7 @@ after a scan's contiguous slices of the chunk have been read by `decode_range` o
 | --- | --- | --- |
 | G0 | O | format byte 2 for a column-primary row tree; byte 1 refused ("format 1 column run") |
 | G1 | S | the chunk's CRC; `len = Σ chunk_len`; chunk 2's length is 0 iff `clean` |
-| G2 | O | `group_count = block_count`; `1 ≤ entries ≤ 2^20` (the format bound; the writer's `max_group_entries` is at most it); `distinct ≤ entries`, `puts ≤ entries`; `clean` set **iff** `distinct = entries = puts`; `clean` excludes `continues` and `continued`; `slots ≤` the run's slots; `first_seq` above the previous group's last sequence, or equal to it iff this group `continues` iff the previous one is `continued`; `min_ts ≤ max_ts`; the open checks above; zone entries well formed (C11's form) |
+| G2 | O | `group_count = block_count`; `first_seq ≤` the index's `last_key` and `last_key − first_seq + 1 ≥ distinct` (R4-L7); `1 ≤ entries ≤ 2^20` (the format bound; the writer's `max_group_entries` is at most it); `distinct ≤ entries`, `puts ≤ entries`; `clean` set **iff** `distinct = entries = puts`; `clean` excludes `continues` and `continued`; `slots ≤` the run's slots; `first_seq` above the previous group's last sequence, or equal to it iff this group `continues` iff the previous one is `continued`; `min_ts ≤ max_ts`; the open checks above; zone entries well formed (C11's form) |
 | G3 | S (sequences read) | non-decreasing; first = `first_seq`, last = the index's `last_key`; `distinct` distinct values |
 | G4 | S (timestamps read) | strictly descending within one sequence, and across a continuation; min and max = `min_ts`, `max_ts`; last = the index's `last_ts` |
 | G5 | S (kinds read) | popcount = `puts`; `(sequence, ts)` order (C4, C10) |
@@ -1044,7 +1099,10 @@ The debug full-scan check of `props.entries` (today in `RunCursor`) becomes the 
 **A point read** of sequence `s` at `T` in a column run:
 1. finds the group through the index (`last_key ≥ s`), as today, and checks `first_seq ≤ s`;
 2. binary-searches `s` in the sequences chunk read in place (`PackedU64`, cached), at
-   O(log entries) `unpack_one`s;
+   O(log entries) `unpack_one`s. **In a dense group the position is `s − first_seq`** (R4-L5),
+   and the sequences chunk is not read. G3 for that group is then checked in release builds
+   only when something reads its sequences chunk (a `RunCursor`: compaction, GC, `RowId`-range
+   and whole-row reads), and always in debug builds (G15);
 3. if `clean` and `max_ts ≤ T`, takes that entry: it is the row's only version in the run, a
    put, visible. **The timestamps and kinds chunks are not read** (finding L2);
 4. otherwise, reads the timestamps chunk and takes the first of `s`'s adjacent entries with
@@ -1218,12 +1276,14 @@ read from the file is structurally checked, and stays so: chunks are immutable (
     - G7: base and width, and the padding;
     - G8: every dictionary entry used, entries sorted;
     - G9: offsets to the byte count;
-    - G10: adjacent runs differ;
-    - G13: the zone equals the folded minimum, maximum and NULLs (R3-M2).
+    - G10: adjacent runs differ, including across slices through the last run's index (R4-M4);
+    - G13: the zone equals the folded minimum, maximum and NULLs (R3-M2). This covers FOR,
+      FLOAT, BOOL, DICT and RLE. PLAIN Text and Json are exempt and left to the Full check
+      (R4-M4).
 
-    `values_checked_fused` then counts the chunk's slots.
+    `values_checked_fused` then counts the chunk's values (puts) (R4-L3).
   - **Cached chunks.** A chunk peeked from the cache is already `Full`. It needs no fused check,
-    and its slots count in `values_checked_cached` when the scan decodes them contiguously to the
+    and its values (puts) count in `values_checked_cached` when the scan decodes them contiguously to the
     end (R3-M2). Exit 3 gates the sum of the two counters.
   - **A dropped stream.** A scan dropped before a chunk's last slice counts each live check as
     abandoned (`fused_abandoned`), in its `Drop`.
@@ -1394,81 +1454,104 @@ Crash points: before the first remove, between removes, before `sync_dir`.
   about 3.
 - **Work.** `work_batch` = 1 024 gives ≈ 9 800 `next_chunk` calls under the read guard, each
   about 1.5 µs of fixed work (heads, slice bounds, the chunk's batch).
-- **Stream append** (finding R3-H1; coordinator). Today `BatchStream::pull` copies each chunk row
-  by row (`push_from` per column, `merge_own` and `written` per row;
-  `crates/nexdb-txn/src/batch_stream.rs:189–203`). The reviewer's replica measured 10–21 ns a
-  row, which at 10 M rows is 100–210 ms on its own.
-  - **A6b makes the bulk append mandatory.** When no own write falls in the chunk's `RowId`
-    range (the next own write's id is above the chunk's last id), `pull` appends the chunk
-    column by column with `Column::append` (an `extend_from_slice` of data and validity; new in
-    `nexdb-core`), row ids included, splitting at `stream_batch_rows`.
-  - Otherwise it keeps today's per-row path, so own writes are merged exactly as before.
-  - The bulk append costs ≈ 0.5 ns a value.
-  - It is not a lever and is not on the cut list.
-- **Executor per row.** `fold` builds `rows` (`Vec<usize>`, from `select`) and `group_of` per
-  batch, at about 1.5 ns a row in this model.
-- **Provisional constants** (R3-H1). Item A0 measures locally:
-  - today's per-row `pull` cost;
-  - the executor's per-row `rows` and `group_of` cost;
-  - the per-`next_chunk` fixed cost.
-
-  The tables below are updated from those numbers in a note **before A3 starts**.
+- **Stream: move-through and bulk append, both mandatory in A6b** (R3-H1, R4-H1).
+  - **Today.** `BatchStream::pull` copies each chunk row by row (`push_from` per column, plus
+    `merge_own` and `written` per row; `crates/nexdb-txn/src/batch_stream.rs:189–203`). The
+    reviewer's replica measured 10–21 ns a row.
+  - **Move-through.** If `current` is empty, the chunk has no own write in its id range, and the
+    chunk holds at least `stream_batch_rows / 8` rows (1 024 at the defaults), the chunk's
+    `Batch` is handed over as the next batch without copying, split only if it exceeds
+    `stream_batch_rows`. The size condition is mine: it keeps chunks with few kept rows from
+    becoming thousands of tiny batches.
+  - **Bulk append.** Otherwise, and still with no own write in range, `pull` appends the chunk
+    column by column with `Column::append` (data and validity by `extend_from_slice`, row ids
+    included) up to `stream_batch_rows`, at ≈ 0.5 ns a value.
+  - **Per-row path.** A chunk with an own write in range keeps today's path.
+  - Neither of the first two is a lever, and neither is on the cut list.
+  - **Which case Q1–Q3 hit.** Q1 and Q2 return every row, so their chunks carry `work_batch` =
+    1 024 rows and **move through**: no copy, but ≈ 9 800 batches of 1 024 rows reach the
+    executor. Q3 keeps ≈ 19 rows a chunk, so its chunks are **bulk-appended** into 8 192-row
+    batches (≈ 24 batches).
+  - **The copy case for Q1 and Q2** (if a chunk does not move through) costs ≈ 0.5 ns a value:
+    Q2 copies 2 slots plus the row ids, 3 × 10 M values ≈ **15 ms**; Q1 copies 2 × 10 M ≈
+    **10 ms**. In exchange the executor sees ≈ 1 220 batches instead of ≈ 9 800. Both cases are
+    in the tables below.
+- **Executor.** Per row, `fold` builds `rows` (`Vec<usize>`, from `select`) and `group_of`: about
+  1.5 ns a row with grouping, about 1 ns without. Per batch, it allocates and maps local groups
+  to global ones: about 1.5 µs with grouping, about 0.5 µs without.
+- **Provisional constants** (R3-H1, R4-M3). A0's local measurements (exit 3) update the tables
+  below before A3 starts.
 - **Checks.** Warm means the OS page cache: scans do not fill the block cache (decision 5). Every
   chunk read is structurally checked, and contiguous slices complete the fused check.
 
-**Levers** (coordinator, R2-M5, R3-H2). Item A10 checks Q2 and Q3 locally against DuckDB 1.1.3
-on the same CSV. Above 2.6 × it applies, before `p25-post-1`:
-1. word-wise unpacking: 8 values per step, at about 0.4 ns a value instead of 1;
-2. **dense groups without the sequences chunk** (R3-H2). In a dense clean group, positions,
-   slice bounds, `examined_through` and row ids are computed from `first_seq`. So the sequences
-   chunk is neither read, nor CRC'd, nor unpacked. No `row_ids` flag is needed, and slices stay
-   bounded at `work_batch`. The analytics and `sel_col` groups are dense (insert-only loads).
+**Dense groups are baseline** (coordinator, R4-H2; A5 and A6a). The analytics groups are dense
+(an insert-only load), so the sequences chunk is neither read, nor CRC'd, nor unpacked.
+Positions, slice bounds, `examined_through` and row ids are computed from `first_seq`, the row
+ids at ≈ 0.3 ns each.
 
-The first draft's third lever (the pass-through) is now A6b's mandatory bulk append. If local Q2
-or Q3 is still **above 2.8 ×** after both levers, A10 escalates to the coordinator before
-`p25-post-1`.
+**The one lever** (R4-H2, R4-L8) is word-wise unpacking, 8 values per step, at ≈ 0.4 ns a value
+instead of 1. A10 applies it above 2.6 × on its protocol and escalates above 2.8 × after it.
 
-**Q2** (`SUM(amount) GROUP BY category`; ≈ 54 MB read without lever 2, ≈ 34 MB with it):
+**Q2** (`SUM(amount) GROUP BY category`; `category` 9 bits and `amount` 18 bits, ≈ 34 MB read):
 
-| Step | A6b, no levers | Levers 1–2 |
+| Step | Baseline (dense, move-through) | With word-wise unpacking |
 | --- | --- | --- |
-| `pread` from the page cache | 8 ms | 5 ms |
-| CRC32C | 7 ms | 4.5 ms |
-| unpacking (3 × 10 M, or 2 × 10 M word-wise) | 30 ms | 8 ms |
-| fused checks, ≈ 0.5 ns a value (G3 on sequences without lever 2) | 15 ms | 10 ms |
+| `pread` from the page cache | 5 ms | 5 ms |
+| CRC32C | 4.5 ms | 4.5 ms |
+| unpacking 2 × 10 M values (1 ns; 0.4 ns word-wise) | 20 ms | 8 ms |
+| fused checks, 2 × 10 M at ≈ 0.5 ns | 10 ms | 10 ms |
 | validity fill (memset) and the chunk's batch | 5 ms | 5 ms |
-| executor: `rows`, `group_of`, direct-array grouping, `i128` sums | 15 ms | 15 ms |
-| per-group work (260 groups × 2–3 chunks) | 2 ms | 1 ms |
-| ≈ 9 800 `next_chunk` calls | 15 ms | 15 ms |
-| bulk stream append (2 slots + row ids, ≈ 0.5 ns a value) | 1.5 ms | 1.5 ms |
-| **Total** | **≈ 100 ms, ≈ 2.8 ×** | **≈ 65 ms, ≈ 1.8 ×** |
+| row ids computed (dense), 10 M at ≈ 0.3 ns | 3 ms | 3 ms |
+| executor per row: `rows`, `group_of`, direct-array grouping, `i128` sums | 15 ms | 15 ms |
+| executor per batch: ≈ 9 800 batches at ≈ 1.5 µs | 15 ms | 15 ms |
+| per-group work: 260 groups × 2 chunks | 1 ms | 1 ms |
+| ≈ 9 800 `next_chunk` calls at ≈ 1.5 µs | 15 ms | 15 ms |
+| stream: move-through, ≈ 9 800 batch moves | 0.5 ms | 0.5 ms |
+| **Total** | **94 ms, 2.6 ×** | **82 ms, 2.3 ×** |
 
-The gate is 3 × DuckDB's 36 ms. Without A6b's bulk append the stream alone would add 100–210 ms.
+- **The copy case** changes two rows: the stream becomes 15 ms (the bulk append, R4-H1), and the
+  executor per batch becomes ≈ 1 220 × 1.5 µs ≈ 2 ms. That gives **95.5 ms (2.65 ×)** and
+  **83.5 ms (2.3 ×)**.
+- The gate is 3 × DuckDB's 36 ms (108 ms).
+- Today's per-row copy (10–21 ns a row) would add 100–210 ms.
 
-**Q3** (`day ≥ from_day`, 7 of 365 days, `f ≈ 0.019`):
+**Q3** (`day ≥ from_day`, 7 of 365 days, `f ≈ 0.019`; the bulk-append case):
 
-| Step | A6b, no levers | Levers 1–2 |
+| Step | Baseline (dense) | With word-wise unpacking |
 | --- | --- | --- |
-| decode and fused-check `day` | 15 ms | 9 ms |
+| decode and fused-check `day`, 10 M (1 + 0.5 ns; 0.4 + 0.5 ns) | 15 ms | 9 ms |
 | compare | 5 ms | 5 ms |
-| G3's structural pass over the sequences (finding R2-L5) | 10 ms | 0 |
-| read, CRC and structurally check `category` and `amount` (and the sequences without lever 2) | 10 ms | 7 ms |
-| gather 2–3 × 190 000 values | 2 ms | 1.5 ms |
-| group | 1 ms | 1 ms |
+| read, CRC and structurally check `category` and `amount` (≈ 34 MB) | 9 ms | 9 ms |
+| gather 2 × 190 000 values; row ids computed | 1.5 ms | 1.5 ms |
+| group 190 000 rows | 1 ms | 1 ms |
 | ≈ 9 800 `next_chunk` calls | 15 ms | 15 ms |
-| bulk append of the kept rows, overhead | 3 ms | 3 ms |
-| **Total** | **≈ 55 ms, ≈ 1.7 ×** | **≈ 42 ms, ≈ 1.3 ×** (DuckDB 32 ms) |
+| stream: bulk append of 3 × 190 000 values and ≈ 24 executor batches | 0.5 ms | 0.5 ms |
+| selection vectors, per-group work (260 groups × 3 chunks) | 3 ms | 3 ms |
+| **Total** | **50 ms, 1.6 ×** | **44 ms, 1.4 ×** (DuckDB 32 ms) |
 
-`day` is random per line, so zones skip nothing.
+`day` is random per line, so zones skip nothing. The previous draft's Q3 column was mis-summed
+(its rows totalled 61 ms, not the stated 55; R4-M1). It also read the sequences, which dense
+groups no longer do.
 
-**Q1** (`SUM(amount)`, re-derived for R3-H1):
+**Q1** (`SUM(amount)`; `amount` 18 bits, ≈ 22.5 MB read; the move-through case):
 
-| | A6b, no levers | Levers 1–2 |
+| Step | Baseline (dense, move-through) | With word-wise unpacking |
 | --- | --- | --- |
-| Steps | `amount` and sequences: I/O and CRC 10 ms, unpacking 20 ms, fused checks 10 ms, validity and batch 3 ms, typed sum 10 ms, calls 15 ms, bulk append 1 ms | `amount` only: I/O and CRC 6 ms, unpacking 4 ms, fused checks 5 ms, validity and batch 3 ms, typed sum 10 ms, calls 15 ms, bulk append 1 ms |
-| **Total** | **≈ 70 ms, ≈ 7 ×** | **≈ 44 ms, ≈ 4.4 ×** |
+| `pread` | 3.5 ms | 3.5 ms |
+| CRC32C | 3 ms | 3 ms |
+| unpacking 10 M values | 10 ms | 4 ms |
+| fused checks | 5 ms | 5 ms |
+| validity fill and the chunk's batch | 3 ms | 3 ms |
+| row ids computed (dense) | 3 ms | 3 ms |
+| executor per row: `rows`, typed `i128` sum | 10 ms | 10 ms |
+| executor per batch: ≈ 9 800 at ≈ 0.5 µs | 5 ms | 5 ms |
+| per-group work | 0.5 ms | 0.5 ms |
+| ≈ 9 800 `next_chunk` calls | 15 ms | 15 ms |
+| stream: move-through | 0.5 ms | 0.5 ms |
+| **Total** | **58.5 ms, 5.9 ×** | **52.5 ms, 5.3 ×** (DuckDB 10 ms) |
 
-DuckDB takes 10 ms. Q1 is reported, not gated.
+The copy case changes two rows: the stream becomes 10 ms, and the executor per batch becomes
+≈ 1 220 × 0.5 µs ≈ 0.6 ms. That gives **63.6 ms** and **57.6 ms**. Q1 is reported, not gated.
 
 **What the model assumes:** no merge (exit 3's deterministic lines check it); scalar unpacking at
 about 1 ns a value (0.4 ns word-wise); a fused check at about 0.5 ns a value. If Q2 misses, the
@@ -1644,13 +1727,16 @@ Tests by area:
 - **Cache and point reads** (`crates/nexdb-lsm/tests/block_charge.rs`, `lazy_blocks.rs`,
   `crates/nexdb-txn/tests/column_tables.rs`, A5):
   - `chunk_charge_matches_its_allocation`, per variant;
-  - `point_read_on_a_clean_group_reads_no_timestamps` (`chunks_read` = 1 + needed slots);
+  - `point_read_on_a_clean_group_reads_no_timestamps`: `chunks_read` = 1 + needed slots on a
+    non-dense clean group (the sequences chunk), and = needed slots on a dense one (R4-L5);
   - `point_read_reads_the_needed_chunks_only`, for groups that are not clean;
   - `multi_get_decodes_only_found_ids` (values decoded = found × slots; fails before);
   - `galloping_and_linear_fetch_agree`;
   - `fetch_equals_the_scan_oracle` (a property test over random ids and snapshots, **with
     continued sequences**; R2-M3);
   - `fetch_reads_at_most_three_chunks_per_touched_group` (settled and shallow layouts; R2-H2);
+  - `dense_fetch_reads_no_sequences_chunk` (A5; R4-L5). Per touched dense group, `chunks_read`
+    = needed slots when `max_ts ≤ T`, and 1 + needed slots when the timestamps must be read;
   - `rowid_range_across_a_continuation` (`LsmRowScan` through `RunCursor`; R2-M3);
   - `compaction_and_gc_copy_a_continued_sequence` (R2-M3);
   - `cold_column_table_fits_the_cache_at_encoded_size`.
@@ -1672,8 +1758,19 @@ Tests by area:
     and tiny groups (R3-M3);
   - `dense_group_reads_no_sequences_chunk` and `non_dense_clean_group_reads_its_sequences`
     (R3-H2);
-  - `bulk_append_equals_per_row_pull`, with own writes inside and outside a chunk's id range
-    (R3-H1; it uses the per-row path as its oracle);
+  - `bulk_append_equals_per_row_pull` (A6b; R3-H1, R4-M5). Its oracle is the overlay
+    `txn.rows`, read through the per-row path. It asserts `stream_rows_bulk + stream_rows_moved`
+    equals the rows of chunks with no own write, and 0 for chunks with one (fails before).
+    Cases:
+    - an own write exactly at a chunk's last id;
+    - an own write in `(last id, examined_through]`;
+    - an own delete in range;
+    - an own write below the chunk's first id, not yet merged;
+    - a partly full `current` pushed past `stream_batch_rows`;
+    - NULLs;
+    - an empty chunk;
+    - a chunk below the move-through size (bulk-appended), and a full chunk into an empty
+      `current` (moved);
   - `dropped_stream_counts_live_fused_checks_as_abandoned` and
     `cached_full_chunks_count_as_values_checked_cached` (R3-M2);
   - `excluded_slice_counts_sequences` (R2-L6);
@@ -1810,13 +1907,14 @@ They are to be summarized in a P2 decision-log row on approval.
     R2-H2). `sel_row` is left as Phase 24b measured it, for row 27(b)'s repeat. The fetch path's
     per-group cost is also bounded by `chunks_read ≤ 3` per touched group, and A10 measures the
     0.1 % D4 ratio locally and escalates if it is above 3 ×.
-18. **A10's levers** (coordinator, R2-M5, R3-H1, R3-H2). Word-wise unpacking and dense groups
-    without the sequences chunk are applied if the local Q2 or Q3 is above 2.6 × DuckDB 1.1.3.
-    The model expects them to be needed. A10 escalates if the ratio is still above 2.8 × after
-    them.
-
-    `BatchStream`'s bulk append is not a lever: it is mandatory, in A6b, and is not on the cut
-    list. A6b holds it rather than A10, because it changes how own writes are merged into the
+18. **A10's one lever** (coordinator, R2-M5, R3-H1, R4-H2, R4-L8). Word-wise unpacking is the
+    only lever. A10 runs Q2 and Q3 locally (median of 5 warm runs against DuckDB 1.1.3 on one
+    thread on the same CSV), applies the lever above 2.6 ×, and escalates above 2.8 × after it.
+    - The baseline is expected at 2.6 × for Q2, so the lever is expected to apply.
+    - **Dense groups are baseline, not a lever** (A5 and A6a). Their ≈ 80 lines moved from A10
+      to A6a, and A5 keeps only its dense positions (+10), so nothing is counted twice.
+    - **`BatchStream`'s move-through and bulk append are not levers.** Both are mandatory, in
+      A6b, and not on the cut list. A6b holds it rather than A10, because it changes how own writes are merged into the
     stream (exit 2's `own_writes_over_bulk_slices`), which belongs under A6's `ultra` review
     with the scan.
 19. **Phase 25b's analytics gate is ≤ 1.1 ×** (coordinator, R2-L12).
@@ -1844,18 +1942,18 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of` and the per-`next_chunk` cost, and the cost model updated from them in a note before A3 starts** (R3-H1); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Pending | |
+| A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Pending | |
 | A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Pending | |
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Pending | |
-| A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16), `FusedCheck`; `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Pending | |
+| A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Pending | |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Pending | |
-| A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group` | A4 | Pending | |
-| A6a | **deep** Scan core: lazy heads, dense groups (computed sequences), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (flushed when a source leaves a group), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column) | A5 | Pending | |
-| A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s bulk append with `Column::append`, mandatory** (R3-H1); **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`, `fused_check_folds_contiguous_slices`, `scan_memory_is_bounded`, `bulk_append_equals_per_row_pull` (own writes in and out of the chunk's range); campaign; projected total in a note | A6a | Pending | |
-| A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once` | A6b | Pending | |
-| A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens | A7 | Pending | |
+| A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5) | A4 | Pending | |
+| A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Pending | |
+| A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign; projected total in a note | A6a | Pending | |
+| A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending | |
+| A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Pending | |
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX | Executor tests, including the key counter; Q1–Q3 explain unchanged | A7 | Pending | |
-| A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **local Q2/Q3 against DuckDB 1.1.3 on the same CSV, with the levers above 2.6 ×** (word-wise unpacking; dense groups without the sequences chunk; R2-M5, R3-H2) **and escalation above 2.8 × after them** (R3-H1); **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; Q2/Q3 local ratios and the levers applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
+| A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Pending | |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Pending | |
@@ -1871,6 +1969,9 @@ lines separate.
 - Round 2 added about 540: A0's counters, compaction and pacing; A1's hook; A4's continuation
   bound; A5's continuations and per-group bound; A6's fused accumulator, gathered merge and memory
   bound; A7's DICT `select`; and A10's levers.
+- Round 4 moved A10's dense-group lever (≈ 80) into A6a and added about 90 (R4-H1, R4-M3, R4-M4,
+  R4-M5): A0's replica and per-call measurement (+30), A3's fold types (+20), and A6b's
+  move-through and stream counters (+40).
 - Round 3 added about 280 (R3-H1, R3-H2, R3-M1, R3-M3, R3-L5):
   - A0's local per-row measurements (+60);
   - A3's `fused` parameter (+20);
@@ -1883,16 +1984,16 @@ lines separate.
 
 | Item | A0 | A1 | A2 | A3 | A4 | A5 | A6a | A6b | A7 | A8 | A9 | A10 | B1 | B2 | B3 | B4 | B5 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Lines | 500 | 200 | 120 | 680 | 940 (+200) | 500 | 650 | 300 | 320 | 250 | 380 | 350 | 150 | 400 | 250 | 250 (+200) | 650 |
+| Lines | 530 | 200 | 120 | 700 | 940 (+200) | 500 | 730 | 340 | 320 | 250 | 380 | 270 | 150 | 400 | 250 | 250 (+200) | 650 |
 
 A4 and A6a are above the 500-line item guide. A4 holds the format and its interim scan, which
 must land together; A6a is the scan core, reviewed at `ultra`. Splitting either further would
 separate a format from its reader.
 
-- **Phase 25a: ≈ 5 190 non-mechanical plus 200 mechanical.** Phases 23, 24 and 24b inserted 3.1 ×,
+- **Phase 25a: ≈ 5 280 non-mechanical plus 200 mechanical.** Phases 23, 24 and 24b inserted 3.1 ×,
   2.6 × and 2.1 × their estimates; 24b's figure is 8 368 inserted lines in `b0a9849^..2574915`
-  against ≈ 3 800 non-mechanical plus 300 mechanical. At 2.1–3.1 ×, Phase 25a inserts **≈ 11 100–16 300
-  lines**: above L, and 1.3–1.9 × 24b's 8 368 (finding R2-L13).
+  against ≈ 3 800 non-mechanical plus 300 mechanical. At 2.1–3.1 ×, Phase 25a inserts **≈ 11 300–16 570
+  lines**: above L, and 1.35–2.0 × 24b's 8 368 (finding R2-L13).
 - **Phase 25b: ≈ 1 700 non-mechanical plus 200 mechanical inserted,** at 1.5–2.5 × (much of the work
   is deletion): **≈ 2 750–4 450 inserted.** Deleted lines are estimated at **≈ 9 000–14 000**:
   projection-only files account for about 9 300 (`projection*.rs`, `tests/projection.rs`,
@@ -1902,14 +2003,14 @@ separate a format from its reader.
 **Cut rule (decision 14), in the form of 24b's decision 10.**
 - **Measurement.** At the review checkpoint after item A6b, `A` is the insertions in
   `git diff --shortstat <A0's last commit>..<A6b's last commit> -- crates/`, review fixes
-  included. The honest estimate of items A1–A6b is ≈ 3 390 non-mechanical × 2.6 + 200 mechanical
-  ≈ **9 010**. The projection is `A ÷ 9 010 × 16 290`.
+  included. The honest estimate of items A1–A6b is ≈ 3 530 non-mechanical × 2.6 + 200 mechanical
+  ≈ **9 380**. The projection is `A ÷ 9 380 × 16 570`.
 - **The bias is intended** (finding L4). The baseline uses the middle ratio (2.6 ×), and the
-  total uses the upper end (3.1 ×): `16 290 / (5 190 × 2.6 + 200) ≈ 1.19`. The rule therefore
+  total uses the upper end (3.1 ×): `16 570 / (5 280 × 2.6 + 200) ≈ 1.19`. The rule therefore
   projects as if the remaining items ran at the upper ratio. This is conservative, and it is
   stated so that the reviewer does not read it as an error.
 - **Rule** (one threshold, **18 500**; coordinator, R3-M6). If the projection exceeds 18 500
-  (that is, `A` above about 10 230), the following are cut, in order. Each cut lowers the
+  (that is, `A` above about 10 470), the following are cut, in order. Each cut lowers the
   projection by the cut item's estimate × 3.1 (R2-L7). Cutting stops once the projection is at
   most 18 500:
   1. item A8 (RLE; −250 × 3.1 ≈ −775) moves to a later phase named by the coordinator in the
@@ -1923,27 +2024,28 @@ separate a format from its reader.
      today's map. Q1–Q3 use neither.
 
   - **Not on the list:** A2's trim (it lands before the checkpoint), the 50 M run (it costs no
-    lines), A6b's bulk append (mandatory, R3-H1) and A10's levers 1–2 (the criterion-4 model
-    depends on them). Exit 3's gates are not cut by this rule.
+    lines), A6b's move-through and bulk append (mandatory, R3-H1, R4-H1), the dense groups
+    (baseline, R4-H2) and A10's word-wise unpacking (the criterion-4 model depends on it). Exit 3's gates are not cut by this rule.
   - **If the list is not enough:** if the projection is still above 18 500 after the whole list,
     **the coordinator decides** (R3-M6). The count and the outcome go in an implementation note.
-- **Expected outcome, stated before the data.** The rule fires at a ratio above about 2.96 ×.
-  The cut list is enough up to about 3.2 ×.
-  - At Phases 24 and 24b's 2.1–2.6 ×, `A` is about 7 300–9 000 and the projection about
-    13 200–16 300: **the rule does not fire**.
-  - At Phase 23's 3.1 ×, `A` is about 10 700 and the projection about 19 400. The rule fires, and
-    the list brings it to about 17 900.
+- **Expected outcome, stated before the data.** The rule fires at a ratio above about 2.91 ×,
+  and the cut list (≈ −1 520) is enough up to about 3.15 ×.
+  - At Phases 24 and 24b's 2.1–2.6 ×, `A` is about 7 610–9 380 and the projection about
+    13 450–16 570: **the rule does not fire**.
+  - At Phase 23's 3.1 ×, `A` is about 11 140 and the projection about 19 690. The rule fires, and
+    the list brings it to about 18 170.
 
 ## Risks
 
-- **Criterion 4 depends on A6b's bulk append and A10's levers.**
+- **Criterion 4 depends on A6b's stream and A10's lever.**
   - Today's per-row stream copy alone (10–21 ns a row in the reviewer's replica) would take
-    100–210 ms. With the mandatory bulk append and without levers, Q2's model is ≈ 2.8 ×; with
-    levers 1–2 it is ≈ 1.8 × (R3-H1).
-  - The constants are provisional until A0's local measurement, which updates the model before
-    A3.
-  - A10 checks the ratio locally before any post run, applies the levers above 2.6 × and
-    escalates above 2.8 × after them (decision 18). Exit 3's deterministic lines locate a miss: values decoded per row,
+    100–210 ms.
+  - With dense groups and A6b's move-through as baseline, Q2's model is 94 ms (2.6 ×), and
+    82 ms (2.3 ×) with word-wise unpacking. The copy case is 95.5 and 83.5 ms (R4-H1, R4-H2).
+  - The margin to the 3 × gate (108 ms) is 14–26 ms.
+  - The constants are provisional. A0's local measurement updates the model before A3, and
+    escalates if it is then above 2.8 × with the lever (R4-M3).
+  - A10 checks the ratio locally before any post run, on its protocol (decision 18). Exit 3's deterministic lines locate a miss: values decoded per row,
   `values_checked_fused`, `crc_bytes`, `rows_merged`, groups and `chunks_read`. Further levers,
   outside this plan:
   - SIMD unpacking;
@@ -2089,6 +2191,22 @@ the work item becomes `Reviewed`.
 | spec | agent review round 3 (R3-L6, low) | Q3's fused gate was exact although Q3 gathers two slots | `rows ≤ values_checked_fused + values_checked_cached ≤ 1.01 × rows`, with `fused_abandoned` reported |
 | spec | agent review round 3 (R3-L7, low) | A9's typed MIN/MAX and the Fx fallback were not cuttable | Third entry of the cut list (≈ −370) (coordinator); the pass-through left the list (now mandatory, R3-H1) |
 | spec | agent review round 3 (R3-L8, low) | Exit 5 compared with `p24b-pre`'s figures although pre is now compacted | Gates read `p25-pre`; the `p24b-pre` ratios in the cost model are context only |
+| spec | agent review round 4 (R4-H1, high) | The bulk-append cost was 10 × too low (1.5 ms for 3 × 10 M values at 0.5 ns) | Re-derived at 0.5 ns a value: the copy case is 15 ms for Q2 and 10 ms for Q1. A6b adds a mandatory move-through (an empty `current`, no own write, a chunk of ≥ `stream_batch_rows / 8` rows: the batch is handed over, capped at `stream_batch_rows`). Both cases are modelled: Q1 and Q2 move through, and Q3 is bulk-appended. Q2: 94 / 82 ms (copy case 95.5 / 83.5). Q1: 58.5 / 52.5 ms (copy 63.6 / 57.6). Propagated to exit 3, Risks, decision 18 and A10 |
+| spec | agent review round 4 (R4-H2, high) | Dense groups were both baseline (ADR 0034) and A10's lever 2 | Coordinator: dense groups are baseline in A5/A6a, and their ≈ 80 lines moved from A10 to A6a (A5 keeps only the +10 for positions, so nothing is counted twice). Word-wise unpacking is the only lever. Decision 18, A10, the size table and the cost tables are restated |
+| spec | agent review round 4 (R4-M1, medium) | Q3's rows summed to 61 ms, not the stated 55 | Rows re-derived with dense groups (no sequences read): 15 + 5 + 9 + 1.5 + 1 + 15 + 0.5 + 3 = **50 ms** (1.6 ×); 44 ms (1.4 ×) with word-wise unpacking. Exit 3 updated; the R3-M6 row's figures are superseded by this one |
+| spec | agent review round 4 (R4-M2, medium) | Stale Q1 figures in exit 3's Reported bullet; the R2 memory formula in exit 2 | Q1 is 58.5 ms (5.9 ×) and 52.5 ms (5.3 ×). Exit 2 states the R3-M3 bound, with numeric limits per case: ≈ 11.11 MB (21 deep sources), ≈ 200 KB (long last sequence), ≈ 153 KB (tiny groups, with the tiny `group_bytes` 4 KiB) |
+| spec | agent review round 4 (R4-M3, medium) | Escalation rules and the per-call measurement were undefined | A0 escalates before A3 if the updated model exceeds 2.8 × with the lever. The per-call cost is measured as the time difference between `work_batch` 1 024 and 65 536, divided by the call difference, which excludes per-row work. A0 times an `extend_from_slice` replica (`i64` plus `Vec<bool>`) |
+| spec | agent review round 4 (R4-M4, medium) | `FusedCheck` folding gaps: Text G13, FLOAT and BOOL extremes, RLE across slices, entries sorted | PLAIN Text and Json are exempt from the fused G13 (left to Full); DICT's minimum and maximum come free from the used entries. FLOAT and BOOL extremes are listed; RLE keeps the last run's index and value; `finish` checks that the entries are sorted |
+| spec | agent review round 4 (R4-M5, medium) | `bulk_append_equals_per_row_pull` lacked counters, an oracle and edge cases | Counters `stream_rows_moved`, `stream_rows_bulk` and `stream_rows_per_row` land in A0 (fails before). The oracle is `txn.rows`. Cases: an own write at the last id; one in `(last id, examined_through]`; an own delete; an unmerged own write below the first id; a partly full `current` past the cap; NULLs; an empty chunk; both stream cases |
+| spec | agent review round 4 (R4-L1, low) | `Column::append` was unspecified | Signature and rules given: the Dict fast path only with `Arc::ptr_eq` and no extras; Text and Dict append per value; `Fetched::Columns` only; an empty range is a no-op |
+| spec | agent review round 4 (R4-L2, low) | `groups_loaded`'s definition | "The sequences chunk is read unless the group is dense" |
+| spec | agent review round 4 (R4-L3, low) | "Slots" was used for values | `values_checked_fused`, `values_checked_cached` and `finish` count values (puts) |
+| spec | agent review round 4 (R4-L4, low) | The fold tests were unpinned | `fused_check_folds_contiguous_slices` is in A6b, with the R3-M1 cases and one planted violation per F rule (G7, G8 use and sort, G9, G10, G13 including a non-tight zone). RLE fold cases are in A8 and a per-entry `select` fold case is in A7 |
+| spec | agent review round 4 (R4-L5, low) | Dense fetches and point reads | A5 asserts `chunks_read` = needed slots for a dense group (or 1 + needed slots when timestamps are read; the "1 +" of the finding is the non-dense or `max_ts > T` case). Point reads compute dense positions; in release builds G3 is then checked when a `RunCursor` decodes the sequences, and always in debug builds |
+| spec | agent review round 4 (R4-L6, low) | The memory bound's chunk overhead, and its figure | `≤ group_bytes + 6 × (3 + slots) + L` per source. 21 × 512 KiB is 10.5 MiB, about 11.0 MB; with the per-chunk overhead and the output, the deep case's limit is ≈ 11.11 MB (the finding's 11.3 MB is not reproduced by this arithmetic) |
+| spec | agent review round 4 (R4-L7, low) | ADR 0034 gaps | Decision 5 adds the release check on decode; Consequences lists density's trusted fields; G2 (and ADR decision 2) add `first_seq ≤ last_key` and `last_key − first_seq + 1 ≥ distinct` |
+| spec | agent review round 4 (R4-L8, low) | A10's protocol was loose | The median of 5 warm runs against DuckDB 1.1.3 on one thread on the same CSV; word-wise unpacking above 2.6 ×; escalation above 2.8 × after it |
+| spec | agent review round 4 (R4-L9, low) | The tiny-group memory case and the merge's output positions | The tiny case moves to A6a with the flush. The merge reserves output positions (a placeholder value and its validity), and the flush fills them |
 
 ## Retro
 
