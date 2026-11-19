@@ -144,13 +144,14 @@ impl Req {
     fn to_request(&self, t: TableId, indexes: &[IndexId; 4]) -> FacetRequest {
         let select = |(c, vs): &(usize, Vec<i64>)| FacetSelect {
             index: indexes[c - 1],
+            position: 0,
             values: vs.iter().map(|v| value(*c, *v)).collect(),
         };
         FacetRequest {
             table: t,
             filters: self.filters.iter().map(select).collect(),
             selections: self.selections.iter().map(select).collect(),
-            counts: self.counts.iter().map(|c| indexes[c - 1]).collect(),
+            counts: self.counts.iter().map(|c| indexes[c - 1].into()).collect(),
         }
     }
 
@@ -489,12 +490,12 @@ fn invalid_requests_are_refused() {
     let (second, _) = e.create_index("ia2", t, ColumnId::new(1)).unwrap();
     assert!(e.wait_for_index(second, e.visible_ts(), Duration::from_secs(60)));
     let tx = e.begin_read_only();
-    let sel = |index, values: Vec<Value>| FacetSelect { index, values };
+    let sel = |index, values: Vec<Value>| FacetSelect::new(index, 0, values);
     let base = FacetRequest {
         table: t,
         filters: vec![],
         selections: vec![],
-        counts: vec![indexes[0]],
+        counts: vec![indexes[0].into()],
     };
     let refused = |r: FacetRequest, what: &str| {
         let got = tx.facet_counts_filtered(&r);
@@ -505,14 +506,14 @@ fn invalid_requests_are_refused() {
     };
     refused(
         FacetRequest {
-            counts: vec![ordered],
+            counts: vec![ordered.into()],
             ..base.clone()
         },
         "ordered index",
     );
     refused(
         FacetRequest {
-            counts: vec![other_index],
+            counts: vec![other_index.into()],
             ..base.clone()
         },
         "another table's index",
@@ -536,7 +537,7 @@ fn invalid_requests_are_refused() {
     );
     refused(
         FacetRequest {
-            counts: vec![indexes[0], second],
+            counts: vec![indexes[0].into(), second.into()],
             ..base.clone()
         },
         "two indexes on one column",
@@ -626,6 +627,7 @@ fn bitmap_scans_and_candidates_equal_a_scan_oracle() {
                         .iter()
                         .map(|(c, vs)| FacetSelect {
                             index: indexes[c - 1],
+                            position: 0,
                             values: vs.iter().map(|v| value(*c, *v)).collect(),
                         })
                         .collect(),
@@ -781,6 +783,7 @@ fn estimates_are_none_for_an_uncovered_index() {
         table: t,
         conds: vec![FacetSelect {
             index: indexes[0],
+            position: 0,
             values: vec![Value::Int64(1)],
         }],
     };
@@ -788,7 +791,7 @@ fn estimates_are_none_for_an_uncovered_index() {
         table: t,
         filters: vec![],
         selections: vec![],
-        counts: vec![indexes[0]],
+        counts: vec![indexes[0].into()],
     };
     // A snapshot from before the drop still lists the index, which no longer has a root.
     let tx = e.begin_read_only();
@@ -950,7 +953,7 @@ fn a_request_covered_for_one_index_only_is_not_covered() {
         table: t,
         filters: vec![],
         selections: vec![],
-        counts: vec![first, second],
+        counts: vec![first.into(), second.into()],
     };
     assert!(matches!(
         tx.facet_counts_filtered(&request),
@@ -1038,6 +1041,7 @@ fn an_index_on_a_column_added_later_reads_the_default() {
                 .iter()
                 .map(|(c, vs)| FacetSelect {
                     index: index_of(*c),
+                    position: 0,
                     values: vs.clone(),
                 })
                 .collect(),
@@ -1045,10 +1049,11 @@ fn an_index_on_a_column_added_later_reads_the_default() {
                 .iter()
                 .map(|(c, vs)| FacetSelect {
                     index: index_of(*c),
+                    position: 0,
                     values: vs.clone(),
                 })
                 .collect(),
-            counts: counts.iter().map(|c| index_of(*c)).collect(),
+            counts: counts.iter().map(|c| index_of(*c).into()).collect(),
         };
         for (txn, what) in [(&read, "committed"), (&tx, "own")] {
             let got = txn.facet_counts_filtered(&request).unwrap();
@@ -1067,7 +1072,7 @@ fn an_index_on_a_column_added_later_reads_the_default() {
             table: t,
             filters: vec![],
             selections: vec![],
-            counts: vec![fi],
+            counts: vec![fi.into()],
         })
         .unwrap();
     assert!(
