@@ -608,13 +608,55 @@ pub fn setup(engine: &Engine, rows: i64, seed: u64) -> Vec<Commit> {
 ///
 /// As [`setup`].
 pub fn setup_with(engine: &Engine, rows: i64, seed: u64, representations: bool) -> Vec<Commit> {
+    setup_reps(
+        engine,
+        rows,
+        seed,
+        if representations {
+            Representations::Both
+        } else {
+            Representations::None
+        },
+    )
+}
+
+/// Which representations [`setup_reps`] creates on `items`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Representations {
+    /// None (the latency control run).
+    None,
+    /// Phase 25 (item A0, decision 8): the index `items_category` only, no projection
+    /// (`latency --representations index`).
+    IndexOnly,
+    /// The projection `items_p` and the index `items_category`.
+    Both,
+}
+
+/// [`setup`] with `reps`.
+///
+/// # Panics
+///
+/// As [`setup`].
+pub fn setup_reps(engine: &Engine, rows: i64, seed: u64, reps: Representations) -> Vec<Commit> {
     use nexdb_core::ColumnId;
     engine
         .create_table(crate::data::items_table())
         .expect("table");
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let commits = crate::data::load(engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load");
-    if !representations {
+    if reps == Representations::None {
+        engine.gc();
+        return commits;
+    }
+    if reps == Representations::IndexOnly {
+        engine
+            .create_index("items_category", ITEMS, ColumnId::new(1))
+            .expect("index");
+        let ts = engine.visible_ts();
+        assert!(
+            engine.wait_for_index(INDEX, ts, Duration::from_secs(600)),
+            "index built"
+        );
         engine.gc();
         return commits;
     }

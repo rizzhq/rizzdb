@@ -13,6 +13,7 @@ pub mod eshop;
 pub mod experiments;
 pub mod ltm;
 pub mod peak;
+pub mod scan_costs;
 pub mod shadow;
 pub mod workload;
 

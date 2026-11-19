@@ -357,3 +357,91 @@ fn new_types_through_every_storage() {
         check(&e);
     }
 }
+
+/// Phase 25 (item A0; spec "Scan", R2-L11): the scan and stream counters land on today's code.
+/// A table-columns scan of a column-primary table with runs and memtable rows merges every
+/// sequence (`rows_merged = rows_examined`), builds a `Value` per run and memtable cell, and
+/// streams every row through the per-row path; the format-2 counters stay 0. With a filter,
+/// zone-excluded blocks are still merged (and read). A capture sees only its thread's scans,
+/// and the engine-wide sums include them. The group histogram counts every block of the row
+/// tree once, and a cold `multi_get` counts the values of the blocks it decodes whole.
+#[test]
+#[allow(clippy::disallowed_methods)] // a second reader thread, outside the engine
+fn scan_counters_on_todays_merge() {
+    let vfs = SimVfs::new(31);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Column)).unwrap();
+    let (t, _) = e.create_table(table("c")).unwrap();
+    put(&e, t, 0..300, "run");
+    e.checkpoint_flushing().unwrap();
+    put(&e, t, 300..320, "mem");
+    let before = e.lsm_stats().scan;
+    let tx = e.begin_read_only();
+    let columns = [ColumnId::ZERO, ColumnId::new(1)];
+    let (got, s) = nexdb_txn::capture_scan_stats(|| tx.scan_table_columns(t, &columns, None));
+    assert_eq!(got.unwrap().row_ids.len(), 320);
+    assert_eq!(
+        (s.rows_examined, s.rows_merged, s.rows_emitted),
+        (320, 320, 320)
+    );
+    assert_eq!(s.filter_evaluations, 0);
+    assert_eq!(s.mem_values, 20 * 2);
+    assert_eq!(s.values_boxed, 300 * 2);
+    assert_eq!(s.values_decoded, s.values_boxed + s.mem_values);
+    assert_eq!(s.stream_rows_per_row, 320);
+    assert!(s.chunks_read > 0);
+    assert_eq!(
+        (s.rows_bulk, s.rows_local, s.rows_skipped, s.groups_total),
+        (0, 0, 0, 0)
+    );
+    assert_eq!((s.stream_rows_moved, s.stream_rows_bulk), (0, 0));
+    // A filter the zones exclude for the first blocks: every sequence is still merged.
+    let filter = nexdb_core::ValueRange {
+        column: ColumnId::ZERO,
+        lower: std::ops::Bound::Included(Value::Int64(250)),
+        upper: std::ops::Bound::Unbounded,
+    };
+    let (got, f) =
+        nexdb_txn::capture_scan_stats(|| tx.scan_table_columns(t, &columns, Some(&filter)));
+    assert_eq!(got.unwrap().row_ids.len(), 70);
+    assert_eq!(
+        (f.rows_examined, f.rows_merged, f.rows_emitted),
+        (320, 320, 70)
+    );
+    assert!(f.filter_evaluations >= 70 && f.filter_evaluations <= 320);
+    assert_eq!(
+        f.chunks_read, s.chunks_read,
+        "excluded blocks are read today"
+    );
+    assert!(f.values_skipped > 0);
+    // Another thread's scan is not in this thread's capture, but in the engine's sums.
+    let ((), mine) = nexdb_txn::capture_scan_stats(|| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let tx = e.begin_read_only();
+                tx.scan_table_columns(t, &columns, None).unwrap();
+            });
+        });
+    });
+    assert_eq!(mine, nexdb_txn::ScanStats::default());
+    let total = e.lsm_stats().scan.since(&before);
+    assert_eq!(total.rows_examined, 3 * 320);
+    assert_eq!(total.stream_rows_per_row, 320 + 70 + 320);
+    // At least one block, every entry of the tree in one.
+    let histogram = e.lsm_group_histogram(t).unwrap();
+    assert!(histogram.iter().sum::<u64>() >= 1, "{histogram:?}");
+    let ids: Vec<_> = tx
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .take(3)
+        .map(|(id, _)| id)
+        .collect();
+    drop(tx);
+    drop(e);
+    // A cold `multi_get` decodes the blocks it reads whole (2 slots each).
+    let e = Engine::open(shared(&vfs), config(RowStorage::Column)).unwrap();
+    let decoded = e.lsm_stats().point_values_decoded;
+    assert_eq!(e.begin_read_only().get_many(t, &ids).unwrap().len(), 3);
+    let n = e.lsm_stats().point_values_decoded - decoded;
+    assert!(n >= 3 * 2 && n.is_multiple_of(2), "{n}");
+}

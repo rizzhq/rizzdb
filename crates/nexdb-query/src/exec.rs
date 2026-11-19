@@ -253,6 +253,7 @@ impl<'q> Aggregator<'q> {
             return *g;
         }
         let g = u32::try_from(self.keys.len()).expect("groups fit in u32");
+        crate::kernels::count_group_keys(1);
         self.index.insert(key.clone(), g);
         self.keys.push(key);
         self.counts.push(0);

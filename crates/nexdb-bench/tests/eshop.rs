@@ -508,6 +508,136 @@ fn analytics_queries_match_a_client_side_computation() {
     let _ = Value::Null;
 }
 
+/// Phase 25 (item A0, exit 3): `eshop-analytics` completes at a small scale with its counter
+/// lines on today's scan (every sequence merged, nothing bulk; values decoded per row exactly
+/// the slots each query reads), Q1–Q3 equal to a scan oracle (every line read back, summed
+/// here), and the group-size histogram counting every line once.
+#[test]
+fn eshop_analytics_completes_at_small_scale() {
+    let dir = std::env::temp_dir().join(format!("nexdb-eshop-a0-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let lines = 30_000;
+    let report = eshop::analytics(&dir, lines, None, 5);
+    let n = u64::try_from(lines).unwrap();
+    for (q, s) in report.scan.iter().enumerate() {
+        assert_eq!(s.rows_examined, n, "Q{}", q + 1);
+        assert_eq!(
+            s.rows_merged,
+            n,
+            "Q{}: today every sequence is merged",
+            q + 1
+        );
+        assert_eq!((s.rows_bulk, s.rows_skipped, s.groups_total), (0, 0, 0));
+        assert_eq!(s.stream_rows_per_row, s.rows_emitted, "Q{}", q + 1);
+        assert_eq!(s.values_boxed, s.values_decoded, "Q{}", q + 1);
+        assert!(s.chunks_read > 0);
+    }
+    // Values decoded per row: the slots each query reads (Q3: day, category and amount).
+    eprintln!("{}", report.counter_lines());
+    let slots: Vec<u64> = report.scan.iter().map(|s| s.values_decoded).collect();
+    assert_eq!(&slots[..2], &[n, 2 * n]);
+    // Q3 decodes `day`, `category` and `amount` in every block its zones do not exclude.
+    assert!(slots[2] <= 3 * n && slots[2] + report.scan[2].values_skipped == 3 * n);
+    assert_eq!(
+        (report.scan[0].rows_emitted, report.scan[1].rows_emitted),
+        (n, n)
+    );
+    let f = report.scan[2].rows_emitted;
+    assert!(f > 0 && f < n / 10, "Q3 keeps about 7 of 365 days: {f}");
+    let lines_text = report.counter_lines();
+    assert!(
+        lines_text.contains("Q3 selected fraction: 0.0"),
+        "{lines_text}"
+    );
+    assert!(lines_text.contains("Q2 (rows_bulk + rows_skipped) / rows_examined: 0.0000"));
+    assert!(report.peak_rss_kib > 0);
+    // Every line in exactly one group.
+    let groups: u64 = report.histogram.iter().sum();
+    assert!(groups > 0, "{:?}", report.histogram);
+    // The scan oracle: every line read back through the row path, summed here.
+    let vfs = Arc::new(nexdb_log::StdVfs::new(&dir).expect("dir"));
+    let engine =
+        Engine::open(vfs, eshop::config(nexdb_txn::EngineConfig::default())).expect("open");
+    let tx = engine.begin_read_only();
+    let t = tx.table("order_lines").unwrap();
+    let units = |v: &Value| match v {
+        Value::Decimal(d) => i128::from(d.units()),
+        other => panic!("{other:?}"),
+    };
+    let (mut total, mut per_cat, mut recent) = (
+        0_i128,
+        std::collections::BTreeMap::<i64, i128>::new(),
+        std::collections::BTreeMap::<i64, i128>::new(),
+    );
+    let from = eshop_day(report.from_day);
+    for (_, row) in tx.scan(t).unwrap() {
+        let v = row.values();
+        let (Value::Int64(c), a) = (&v[3], units(&v[6])) else {
+            panic!("{v:?}")
+        };
+        total += a;
+        *per_cat.entry(*c).or_default() += a;
+        if v[7] >= from {
+            *recent.entry(*c).or_default() += a;
+        }
+    }
+    let check = |m: &std::collections::BTreeMap<i64, i128>| -> i128 {
+        m.iter().map(|(c, s)| i128::from(c + 2) * s).sum()
+    };
+    assert_eq!(report.checks, [total, check(&per_cat), check(&recent)]);
+    drop(tx);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `Date` value of an e-shop day number (the analytics table's `day`).
+fn eshop_day(day: i64) -> Value {
+    Value::date_days(i32::try_from(day).expect("day")).expect("date")
+}
+
+/// Phase 25 (item A0, decision 16; finding R2-L10): `--analytics-rate R` paces the analytics
+/// thread at `R` queries per second from a fixed start, skipping (not bursting) a slot whose
+/// start passed while a query ran; the queries' scans are captured per query.
+#[test]
+fn eshop_paced_analytics_runs_at_its_rate() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 1_000, 11);
+    let opts = eshop::EshopOpts {
+        products: 1_000,
+        clients: 1,
+        rate: Some(50.0),
+        seconds: 2.0,
+        warmup: 0.5,
+        seed: 11,
+        analytics_rate: Some(10.0),
+        ..eshop::EshopOpts::default()
+    };
+    let report = eshop::run(&engine, &shop, &opts);
+    let analytics = report
+        .ops
+        .iter()
+        .find(|(o, _)| *o == eshop::Op::Analytics)
+        .map_or(0, |(_, st)| st.count);
+    // 10/s over 2 s: about 20 queries, never a burst above the slots of the window.
+    assert!(
+        (10..=22).contains(&analytics),
+        "{analytics} analytics queries in 2 s at 10/s"
+    );
+    assert!(analytics + report.analytics_skipped <= 22);
+    assert_eq!(report.analytics_rate, Some(10.0));
+    assert!(report.analytics_scan.rows_examined > 0);
+    assert_eq!(
+        report.analytics_scan.rows_examined, report.analytics_scan.rows_merged,
+        "today's scan merges every sequence"
+    );
+    let text = eshop::render(&report, std::time::Duration::ZERO);
+    assert!(text.contains("analytics: paced at 10/s"), "{text}");
+    assert!(text.contains("analytics (rows_bulk + rows_skipped) / rows_examined"));
+    assert!(text.contains("order_lines group-size histogram"));
+    assert!(report.lines_histogram.iter().sum::<u64>() > 0);
+}
+
 /// Review of Phase 24b items 9–10 (L4): the bands' bounds, pinned by hand. Six products of
 /// category 1 at prices exactly on a bound and one cent below it (50.00 and 49.99, 10.00 and
 /// 9.99, 500.00 and 499.99) and stocks 0, 1 and 2; two of category 2. The engine's counts and

@@ -75,6 +75,8 @@ pub(crate) struct ColumnScanStats {
     pub(crate) bytes_read: u64,
     pub(crate) values_decoded: u64,
     pub(crate) values_skipped: u64,
+    /// Phase 25 (item A0): the spec's scan counters on today's merge (`crate::scan_stats`).
+    pub(crate) scan: crate::ScanStats,
 }
 
 /// The LSM's [`ColumnScan`].
@@ -245,6 +247,7 @@ impl LsmColumnScan {
                 keys.puts.push(block.is_put(i));
             }
             self.stats.blocks_read += 1;
+            self.stats.scan.chunks_read += 1;
             self.stats.bytes_read += block.encoded_len() as u64;
             return Ok(RunBlock {
                 put_of: Vec::new(),
@@ -258,6 +261,7 @@ impl LsmColumnScan {
         };
         let raw = handle.read_raw(b)?;
         self.stats.blocks_read += 1;
+        self.stats.scan.chunks_read += 1;
         self.stats.bytes_read += raw.encoded_len() as u64;
         let keys = raw.decode_keys().map_err(|r| corrupt(handle, b, &r))?;
         handle.check_keys(b, &keys)?;
@@ -375,6 +379,7 @@ impl LsmColumnScan {
                 None => Candidate::Tombstone,
                 Some(e) => {
                     stats.values_decoded += slots.len() as u64;
+                    stats.scan.mem_values += slots.len() as u64;
                     // Phase 16: a memtable generation older than an `ADD COLUMN` has fewer
                     // columns; its rows read the default there.
                     let width = m.root.segment.types().len();
@@ -412,6 +417,7 @@ impl LsmColumnScan {
                         .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?
                         .expect("a put of the row tree");
                     stats.values_decoded += slots.len() as u64;
+                    stats.scan.values_boxed += slots.len() as u64;
                     Candidate::Values(
                         values
                             .into_iter()
@@ -455,6 +461,7 @@ impl LsmColumnScan {
                     }
                     let j = b.put_of[*pos] as usize;
                     let cols = b.columns.as_ref().expect("decoded above");
+                    stats.scan.values_boxed += cols.len() as u64;
                     Candidate::Values(cols.iter().map(|col| col.get(j)).collect())
                 }
             }
@@ -543,15 +550,20 @@ impl ChunkedRead for LsmColumnScan {
                 break;
             };
             examined += 1;
+            // Phase 25 (item A0): today every sequence is decided by the merge.
+            self.stats.scan.rows_merged += 1;
+            self.stats.scan.rows_examined += 1;
             last = Some(row_id(seq));
             let Some(Candidate::Values(values)) = candidate else {
                 continue; // hidden, absent at the snapshot, or filtered by a zone
             };
-            if let Some((k, range)) = &self.filter
-                && !range.matches(&values[*k])
-            {
-                continue;
+            if let Some((k, range)) = &self.filter {
+                self.stats.scan.filter_evaluations += 1;
+                if !range.matches(&values[*k]) {
+                    continue;
+                }
             }
+            self.stats.scan.rows_emitted += 1;
             row_ids.push(row_id(seq));
             for (col, v) in out.iter_mut().zip(&values) {
                 col.push(v);
@@ -571,6 +583,8 @@ impl ChunkedRead for LsmColumnScan {
 
 impl Drop for LsmColumnScan {
     fn drop(&mut self) {
+        self.stats.scan.values_decoded = self.stats.values_decoded;
+        self.stats.scan.values_skipped = self.stats.values_skipped;
         (self.sink)(self.stats);
     }
 }

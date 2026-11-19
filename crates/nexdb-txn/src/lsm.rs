@@ -1654,6 +1654,30 @@ impl LsmAuthority {
         self.freeze_at(Timestamp::new(self.applied.load(Ordering::Relaxed)))
     }
 
+    /// Phase 25 (item A0; spec exits 3, 4 and 9, finding M5): the row tree's groups by their
+    /// entries, `out[k]` counting those with `2^k ≤ entries < 2^(k + 1)`, over every run of
+    /// the published root. Before run format 2 a group is one block: a column block's
+    /// entries come from its header (the cache's bytes or the file, never inserting), an
+    /// entries block's from a read that bypasses the cache. Measurement only: it reads every
+    /// block of the tree.
+    pub(crate) fn group_histogram(&self) -> Result<Vec<u64>> {
+        let root = self.load();
+        let mut out = vec![0u64; 21];
+        for l in 0..LEVELS {
+            for run in root.version.rows().level(l) {
+                for b in 0..run.block_count() {
+                    let entries = match run.format() {
+                        nexdb_lsm::colblock::BlockFormat::Columns(_) => run.read_raw(b)?.entries(),
+                        nexdb_lsm::colblock::BlockFormat::Entries => run.read_block(b)?.len(),
+                    };
+                    let k = (usize::BITS - 1 - entries.max(1).leading_zeros()) as usize;
+                    out[k.min(20)] += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Counters.
     pub(crate) fn status(&self) -> LsmStatus {
         let root = self.load();
@@ -2814,6 +2838,7 @@ impl TableReader for LsmAuthority {
             counters
                 .column_values_skipped
                 .fetch_add(s.values_skipped, Relaxed);
+            counters.scan.add(&s.scan);
         });
         Ok(Box::new(colscan::LsmColumnScan::new(
             self.load(),
@@ -3658,6 +3683,9 @@ impl crate::table::LsmProbe for LsmAuthority {
     }
     fn status(&self) -> LsmStatus {
         LsmAuthority::status(self)
+    }
+    fn group_histogram(&self) -> Result<Vec<u64>> {
+        LsmAuthority::group_histogram(self)
     }
     fn trees(&self) -> Vec<Tree> {
         LsmAuthority::trees(self)
