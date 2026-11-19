@@ -1183,6 +1183,19 @@ Clarifications made during implementation (added by implementation commits).
      untouched and crosses stock). `check_writer` and `check_superset` (`index.rs` tests)
      check every position. **Deferred to item 7:** exit 2's "a facet request that counts
      color and filters on category fetches no row" needs reads over positions.
+   - **Review of items 4a–4b:**
+     - **Medium:** the `replay_exact` half of `seven_positions_one_scan_one_apply_and_the_patch_rule`
+       now compares position price's whole image (bitmaps, D, dirty codes, latest values)
+       and `dirty_since` before and after a replayed stock patch, for the row in `D_price`
+       and for a row outside it, and checks stock's crossing for both. New
+       `two_positions_replay_and_settle_equal_a_fresh_build`: a two-position writer built at
+       `Tb`, then `replay_exact` of 60 later commits (patches of either column, without
+       images) and the settle, equals a fresh build at both positions. Both tests fail with
+       the mutant that replays every position whatever the patch names (checked).
+     - `two_position_history` checks `dirty_since` at both positions (since item 4c).
+     - `IndexRoot::heap_bytes` counts the positions slice's allocation.
+     - The index-file writer asserts one position (debug) until item 6.
+     - The seven-position test's comment reads "stock 1 → 8".
 7. **Item 4c.** The prune per position, and the cut checkpoint.
    - **Trigger:** the index task's size trigger is per position (`|D_p| > max(4 096,
      rows / 8)`), and `maintain_index` prunes only the large positions (one `size_prunes`
@@ -1264,6 +1277,11 @@ Clarifications made during implementation (added by implementation commits).
 | 2 | agent review | No test of the value-tag side fix's effect | Unbanded `Date`, `Decimal`, `Timestamp` index files load without a rebuild (note 3) |
 | 2 | agent review | A logged bitmap `CreateIndex` of several positions would open as position 0 only | Refused at open with `Unsupported` (tail and checkpoint history); files unchanged (note 3) |
 | 2 | agent review | Payload-format-4 fixtures write format 5's kind-1 layout | Documented: fixtures of older formats are never decoded (note 3) |
+| 4b | agent review (medium) | The replay half of the seven-position test could not detect a replay without H2 | Whole price image and `dirty_since` compared, a row outside `D_price` added, a two-position replay-and-settle test; both fail with the mutant (note 6) |
+| 4b | agent review (low) | Position 0's `dirty_since` unchecked in `two_position_history` | Checked at both positions (note 6) |
+| 4a | agent review (low) | `IndexRoot::heap_bytes` missed the positions slice | Counted (note 6) |
+| 4a | agent review (low) | Nothing kept the index-file writer to one position | `debug_assert_eq!` until item 6 (note 6) |
+| 4b | agent review (nit) | A comment said stock 9 → 8 | 1 → 8 (note 6) |
 
 ## Retro
 

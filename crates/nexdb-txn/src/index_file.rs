@@ -148,6 +148,8 @@ pub(crate) fn write_index_file_buffered(
     root: &IndexRoot,
 ) -> Result<(FileRef, usize)> {
     debug_assert!(root.lower <= header.written_at, "lower ≤ written_at");
+    // Body version 2 with one position until Phase 24b item 6 (review of items 4a–4b).
+    debug_assert_eq!(root.positions.len(), 1, "an index file holds one position");
     let mut file = SmallFileWriter::create(vfs, FileKind::Index, id)?;
     let mut w = Writer::new();
     w.u64(header.written_at.get());
