@@ -204,6 +204,18 @@ impl Txn<'_> {
         })
     }
 
+    /// **Measurement and test only** (Phase 25a item A2, decision log row 27(a)): validates
+    /// `r` as a facet request does (`facet_plan`, the checks of spec "Errors") and drops the
+    /// plan, so its cost is timed apart from the read.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_counts_filtered`]'s validation.
+    #[doc(hidden)]
+    pub fn facet_plan_only(&self, r: &FacetRequest) -> Result<()> {
+        self.facet_plan(r).map(drop)
+    }
+
     /// [`Txn::facet_counts_filtered`] without the re-attach wait: `NotCovered` at once (the
     /// automatic `Bitmap` path of `nexdb_query::facets`, which then falls back to a scan).
     ///

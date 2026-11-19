@@ -1697,6 +1697,101 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     report
 }
 
+/// What [`facet_plan_measure`] measured (Phase 25a item A2; spec exit 6, decision log row
+/// 27(a)): per operation, medians over the rounds, ns.
+#[derive(Clone, Debug, Default)]
+pub struct FacetPlanReport {
+    /// Operations per round and rounds.
+    pub ops: usize,
+    /// Rounds (each times every case once, interleaved).
+    pub rounds: usize,
+    /// `facet_counts_filtered` in `facet_global`'s shape: over the seven-position index, over
+    /// a one-position index of the same column.
+    pub whole: [f64; 2],
+    /// `facet_plan` alone (`Txn::facet_plan_only`), the same two requests.
+    pub plan: [f64; 2],
+    /// `D`: whole, seven minus one.
+    pub d: f64,
+    /// `P`: `facet_plan`, seven minus one.
+    pub p: f64,
+    /// The rule (fixed in the spec): `D > 0`, `P ≥ 1 µs` and `P ≥ D / 2`.
+    pub fires: bool,
+}
+
+/// Phase 25a item A2 (local only; `nexdb-experiment facet-plan --ops N`): times
+/// `facet_counts_filtered` in `facet_global`'s shape (one counted position, no filter) over
+/// the seven-position `products_facets` index and over a one-position index of the same
+/// column (`products_color`, created here), and `facet_plan` alone for both, `ops` operations
+/// per case and round, `rounds` rounds interleaved; applies the spec's rule.
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn facet_plan_measure(
+    engine: &Engine,
+    s: &Eshop,
+    ops: usize,
+    rounds: usize,
+) -> FacetPlanReport {
+    let (one, _) = engine
+        .create_index("products_color", s.products, ColumnId::new(p::COLOR as u16))
+        .expect("one-position index");
+    assert!(
+        engine.wait_for_index(one, engine.visible_ts(), Duration::from_secs(600)),
+        "index attached"
+    );
+    let request = |at: nexdb_txn::IndexColumn| nexdb_txn::FacetRequest {
+        table: s.products,
+        filters: Vec::new(),
+        selections: Vec::new(),
+        counts: vec![at],
+    };
+    let requests = [
+        request(nexdb_txn::IndexColumn::new(s.facet, position::COLOR)),
+        request(nexdb_txn::IndexColumn::new(one, 0)),
+    ];
+    let tx = engine.begin_read_only();
+    // Both answer the same counts.
+    let a = tx.facet_counts_filtered(&requests[0]).expect("seven");
+    let b = tx.facet_counts_filtered(&requests[1]).expect("one");
+    assert_eq!(a.columns, b.columns, "the same counts from both indexes");
+    let time = |f: &dyn Fn()| {
+        let t0 = Instant::now();
+        for _ in 0..ops {
+            f();
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let per = t0.elapsed().as_nanos() as f64 / ops as f64;
+        per
+    };
+    let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+    for _ in 0..rounds {
+        for (k, r) in requests.iter().enumerate() {
+            samples[0][k].push(time(&|| {
+                std::hint::black_box(tx.facet_counts_filtered(r).expect("counts"));
+            }));
+            samples[1][k].push(time(&|| {
+                tx.facet_plan_only(r).expect("plan");
+            }));
+        }
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let [[w7, w1], [p7, p1]] = samples.map(|kind| kind.map(median));
+    let (d, pd) = (w7 - w1, p7 - p1);
+    FacetPlanReport {
+        ops,
+        rounds,
+        whole: [w7, w1],
+        plan: [p7, p1],
+        d,
+        p: pd,
+        fires: d > 0.0 && pd >= 1_000.0 && pd >= d / 2.0,
+    }
+}
+
 /// Phase 24b item 0: the share of products in stock, through the stock position's band
 /// counts (item 10).
 fn in_stock_fraction(engine: &Engine, s: &Eshop) -> f64 {
