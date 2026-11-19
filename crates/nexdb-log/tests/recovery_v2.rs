@@ -1438,3 +1438,121 @@ fn a_full_state_recovery_releases_persisted_derived_entries() {
         &model(&records, 18),
     );
 }
+
+/// Phase 25a item A1: a settled database (one recovery re-persisted the history) with two
+/// orphan table files below the lease, reopened by a recovery that writes no manifest.
+fn quiet_reopen_with_orphans() -> (SimVfs, Vec<String>) {
+    let records = history().records;
+    let vfs = fixture(
+        &FixtureBuilder::new(records[..16].to_vec()).system_at(10),
+        3,
+    );
+    drop(open(&vfs).unwrap()); // re-persists and writes a manifest
+    let orphans: Vec<String> = [600, 601]
+        .iter()
+        .map(|id| {
+            let mut w = SmallFileWriter::create(&vfs, FileKind::Table, FileId(*id)).unwrap();
+            w.append(b"x").unwrap();
+            w.finish(0).unwrap();
+            file_name(FileId(*id), FileKind::Table)
+        })
+        .collect();
+    vfs.sync_dir().unwrap();
+    (vfs, orphans)
+}
+
+/// Phase 25a item A1 (decision log row 22): a recovery that writes no manifest and sees no
+/// newer one reports its orphans as kept and freezes them; this process's first checkpoint
+/// deletes them.
+#[test]
+fn quiet_reopen_defers_its_orphans_to_the_first_install() {
+    let records = history().records;
+    let (vfs, orphans) = quiet_reopen_with_orphans();
+    let mut db = open(&vfs).unwrap();
+    let r = db.recovery_report().clone();
+    assert!(!r.checkpointed, "a quiet reopen");
+    assert_eq!(r.orphans_kept, orphans);
+    assert_eq!(
+        db.checkpointer()
+            .deferred_orphans()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        orphans
+    );
+    db.commit(records[16].clone()).unwrap();
+    db.checkpoint().unwrap();
+    let names = vfs.list().unwrap();
+    assert!(orphans.iter().all(|o| !names.contains(o)));
+    assert_eq!(db.checkpointer().stats().runtime_orphans_deleted, 2);
+    drop(db);
+    assert_eq!(open(&vfs).unwrap().state(), &model(&records, 17));
+}
+
+/// Phase 25a item A1 (ADR 0018 amendment 2): with a manifest numbered above the chosen one, the
+/// recovery freezes nothing, and the process's installs delete no orphan.
+#[test]
+fn deferred_scan_waits_when_a_newer_manifest_was_seen() {
+    let records = history().records;
+    let (vfs, orphans) = quiet_reopen_with_orphans();
+    vfs.create(&manifest_name(9))
+        .unwrap()
+        .append(b"torn")
+        .unwrap();
+    vfs.sync_dir().unwrap();
+    let mut db = open(&vfs).unwrap();
+    assert_eq!(db.recovery_report().orphans_kept, orphans);
+    assert!(db.checkpointer().deferred_orphans().is_empty());
+    db.commit(records[16].clone()).unwrap();
+    db.checkpoint().unwrap();
+    let names = vfs.list().unwrap();
+    assert!(
+        orphans.iter().all(|o| names.contains(o)),
+        "kept by this process"
+    );
+    assert_eq!(db.checkpointer().stats().runtime_orphans_deleted, 0);
+}
+
+/// Phase 25a item A1: a crash at every operation of the first checkpoint after a quiet reopen
+/// (so before the first remove, between the removes and before the `sync_dir` of the runtime
+/// orphan scan, among the others) leaves a legal directory: the next recovery opens it with
+/// the committed state, every referenced file verified, and at most the frozen names left.
+#[test]
+fn crash_during_the_runtime_orphan_scan() {
+    let records = history().records;
+    let run = |vfs: &SimVfs| -> Result<(), Error> {
+        let mut db = open(vfs)?;
+        db.commit(records[16].clone())?;
+        db.checkpoint()
+    };
+    let (vfs, orphans) = quiet_reopen_with_orphans();
+    let start = vfs.ops();
+    run(&vfs).unwrap();
+    let total = vfs.ops() - start;
+    assert!(orphans.iter().all(|o| !vfs.list().unwrap().contains(o)));
+    let mut crashes = 0;
+    for k in 0..total {
+        for seed in [k, k + 7_919] {
+            let (vfs, _) = quiet_reopen_with_orphans();
+            vfs.halt_after(k);
+            if run(&vfs).is_ok() {
+                continue;
+            }
+            crashes += 1;
+            let crashed = vfs.crash(seed);
+            let db = open(&crashed).unwrap();
+            let state = db.state().clone();
+            assert!(
+                state == model(&records, 17) || state == model(&records, 16),
+                "op {k}, seed {seed}"
+            );
+            let names = crashed.list().unwrap();
+            let extra: Vec<&String> = names
+                .iter()
+                .filter(|n| n.ends_with(".tbl") && orphans.contains(n))
+                .collect();
+            assert!(extra.len() <= orphans.len(), "op {k}");
+        }
+    }
+    assert!(crashes > 0);
+}

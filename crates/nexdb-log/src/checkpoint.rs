@@ -242,6 +242,11 @@ pub struct Checkpointer {
     /// Files of failed installs whose manifest may survive a restart: never deleted at
     /// runtime (orphans for the next recovery).
     stranded: BTreeSet<FileId>,
+    /// Phase 25a (item A1; the runtime orphan scan, ADR 0018 amendment note): the names
+    /// recovery kept as orphans because it wrote no manifest and saw no newer one, frozen
+    /// there and deleted (each re-checked) at this process's first successful install. Never
+    /// recomputed: a run this process retires is never in it.
+    deferred: BTreeSet<String>,
     probe: Option<PhaseProbe>,
     stats: CheckpointStats,
 }
@@ -289,6 +294,7 @@ impl Checkpointer {
             kept_manifests: BTreeSet::new(),
             suspended: false,
             stranded: BTreeSet::new(),
+            deferred: BTreeSet::new(),
             probe,
             stats: CheckpointStats::default(),
         }
@@ -318,6 +324,19 @@ impl Checkpointer {
     /// at plan time): this process never deletes them (review 13a-7).
     pub fn set_kept_manifests(&mut self, names: impl IntoIterator<Item = String>) {
         self.kept_manifests = names.into_iter().collect();
+    }
+
+    /// Recovery kept `names` as orphans because it wrote no manifest and saw no newer manifest
+    /// (Phase 25a item A1; Phase 25 spec, "The runtime orphan scan"): delete exactly these at
+    /// this process's first successful [`Checkpointer::install`], each re-checked then; never
+    /// recomputed. Names already deferred stay.
+    pub fn defer_orphans(&mut self, names: BTreeSet<String>) {
+        self.deferred.extend(names);
+    }
+
+    /// The frozen orphan names still waiting for a successful install (tests).
+    pub fn deferred_orphans(&self) -> &BTreeSet<String> {
+        &self.deferred
     }
 
     /// Replaces the phase probe.
@@ -509,7 +528,56 @@ impl Checkpointer {
         for (kind, len) in new_files {
             self.stats.add_file(kind, len);
         }
+        // Phase 25a (item A1): the manifest is installed, so the hook's errors are swallowed.
+        self.remove_deferred();
         Ok(())
+    }
+
+    /// The runtime orphan scan (Phase 25 spec, "The runtime orphan scan", steps 2–4): after a
+    /// successful install (which lifted any suspension), deletes each frozen name that is still
+    /// id-named, unreferenced by the current manifest, not stranded and below
+    /// `min(current.next_file_id, first_id, chosen_next_file_id)`; names that fail a check
+    /// leave the set undeleted. Then `sync_dir`, the set cleared and the count added to
+    /// [`CheckpointStats::runtime_orphans_deleted`]. A failed remove or `sync_dir` suspends
+    /// deletions and keeps the names not yet durably removed for the next successful install.
+    fn remove_deferred(&mut self) {
+        if self.deferred.is_empty() || self.suspended || !self.durable {
+            return;
+        }
+        mark(self.probe.as_ref(), Phase::RuntimeOrphanScan);
+        let referenced: BTreeSet<FileId> = self.current.files().map(|(_, f)| f.id).collect();
+        let below = self
+            .current
+            .next_file_id
+            .0
+            .min(self.first_id)
+            .min(self.chosen_next_file_id);
+        let names = std::mem::take(&mut self.deferred);
+        let doomed: Vec<String> = names
+            .into_iter()
+            .filter(|n| {
+                parse_file_name(n).is_some_and(|(id, _)| {
+                    id.0 < below && !referenced.contains(&id) && !self.stranded.contains(&id)
+                })
+            })
+            .collect();
+        let vfs = self.vfs.clone();
+        if doomed.is_empty() {
+            return;
+        }
+        // A failed remove: the names removed before it are not durably gone either, so every
+        // name stays (a later "not found" counts as removed).
+        if doomed
+            .iter()
+            .any(|n| remove_tolerant(vfs.as_ref(), n).is_err())
+            || vfs.sync_dir().is_err()
+        {
+            self.deferred.extend(doomed);
+            self.suspended = true;
+            return;
+        }
+        self.stats.deleted += doomed.len() as u64;
+        self.stats.runtime_orphans_deleted += doomed.len() as u64;
     }
 
     fn next_manifest_number(&self, names: &[String]) -> u64 {

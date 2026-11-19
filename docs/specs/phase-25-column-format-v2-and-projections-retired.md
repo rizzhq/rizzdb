@@ -1980,7 +1980,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Implemented (note 1; pre runs pending) | `2738aa4` |
-| A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Pending | |
+| A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Implemented (note 2) | |
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Pending | |
 | A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Pending | |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Pending | |
@@ -2265,6 +2265,49 @@ Clarifications made during implementation (added by implementation commits).
    - **A9's spec** gains the kernel ("Executor", the A9 row, the size table at 500 lines, the cut
      list's note), decision 20 and a review-log row.
 
+2. **Item A1: the runtime orphan scan over a frozen set** (exit 6, row 22; finding H1; the ADR 0018
+   amendment note).
+   - **Checkpointer** (`crates/nexdb-log/src/checkpoint.rs`): `defer_orphans(names)` adds to a
+     frozen `deferred` set (`deferred_orphans()` reads it, for tests). `install` calls the scan
+     after `write_manifest` returned `Ok` (which lifted any suspension) and before it returns;
+     `extend_lease` calls `write_manifest` directly and does not run it. The scan marks
+     `Phase::RuntimeOrphanScan`, takes the set, drops each name that is not id-named, is
+     referenced by the current manifest, is stranded, or is at or above
+     `min(current.next_file_id, first_id, chosen_next_file_id)`, removes the rest
+     (`remove_tolerant`), then `sync_dir`, and adds the count to `runtime_orphans_deleted` and
+     `deleted`. A failed remove or `sync_dir` suspends deletions and keeps **every** surviving
+     name (those removed before the failure are not durably gone; a later "not found" counts as
+     removed); the error is swallowed, so `install` and `install_edit` return `Ok`. The scan runs
+     once: the set is never refilled at runtime.
+   - **Recovery** (`recovery::finish`): it reports `orphans_kept` as before, and calls
+     `defer_orphans` exactly when it wrote no manifest, saw no newer manifest and the list is
+     non-empty.
+   - **A checkpoint with nothing to name installs nothing**, so after a quiet reopen the first
+     install is the first checkpoint after a commit, or an LSM flush or compaction
+     (`install_edit`). The rewritten `tests/lsm.rs` test commits before its checkpoint.
+   - **Tests and where they are.** `crates/nexdb-log/src/checkpoint/v2_tests.rs`:
+     `frozen_orphans_are_removed_after_the_first_install`,
+     `extend_lease_does_not_run_the_deferred_scan`, `deferred_scan_rechecks_each_name` (a
+     referenced name, one above the bound and one not id-named are dropped undeleted; a stranded
+     id is always at or above `first_id`, so the bound covers it), `deferred_scan_survives_a_failed_install`,
+     `deferred_scan_keeps_names_after_a_failed_remove` (`install`'s `Ok` and the swapped
+     version), `deferred_scan_runs_once`. `crates/nexdb-log/tests/recovery_v2.rs`:
+     `quiet_reopen_defers_its_orphans_to_the_first_install`,
+     `deferred_scan_waits_when_a_newer_manifest_was_seen` (here rather than in `v2_tests.rs`:
+     the newer-manifest rule is recovery's) and `crash_during_the_runtime_orphan_scan` (a crash
+     at every operation of the first checkpoint after a quiet reopen, two seeds: the next
+     recovery opens with the committed state). `crates/nexdb-txn/tests/lsm.rs`:
+     `retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen` (the
+     rewritten row-22 test; it fails on its assertion at the parent commit),
+     `runtime_orphan_scan_spares_runs_a_reader_holds` (a planted orphan below the lease; a stream
+     holds the chosen root across the first install, a compaction merging both trees' level-0
+     runs, which keeps the retired inputs while the stream lives and deletes them after),
+     `deferred_scan_runs_at_an_lsm_install` (a flush is the first install; here rather than in
+     `v2_tests.rs`, which has no LSM components), and
+     `checkpoints_flushes_and_compactions_run_concurrently`, which again requires that no frozen
+     orphan survives the next install (`assert_no_kept_orphan_survives`). The `v2_tests.rs`
+     tests use `defer_orphans`, new in this item, so at the parent commit they fail to compile;
+     the `tests/lsm.rs` test is the assertion-level "fails before".
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before

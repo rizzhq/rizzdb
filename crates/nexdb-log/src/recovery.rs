@@ -1191,6 +1191,12 @@ pub fn finish(
         checkpointer.set_probe(probe);
     } else {
         report.orphans_kept = checkpointer.orphans().unwrap_or_default();
+        // Phase 25a (item A1; finding H1): a quiet reopen freezes them; the first successful
+        // install of this process deletes them, each re-checked (not after a newer manifest
+        // was seen: ADR 0018 amendment 2).
+        if !wrote_manifest && !newer_manifest_exists && !report.orphans_kept.is_empty() {
+            checkpointer.defer_orphans(report.orphans_kept.iter().cloned().collect());
+        }
     }
     report.lost_files = fs
         .list()?

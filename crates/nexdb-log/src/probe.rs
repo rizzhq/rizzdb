@@ -27,6 +27,9 @@ pub enum Phase {
     RecoveryRepersist,
     /// Recovery step 5: cleanup.
     RecoveryCleanup,
+    /// Phase 25a (item A1): the runtime orphan scan at the first install after a recovery
+    /// that wrote no manifest.
+    RuntimeOrphanScan,
 }
 
 /// Shared cell updated by the durable layer; `None` in production.
