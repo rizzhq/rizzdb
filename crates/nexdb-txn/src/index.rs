@@ -693,6 +693,7 @@ struct InRow {
 /// in-row cursor's row first), in `(timestamp, sequence)` order.
 pub(crate) fn select_batch(
     root: &IndexRoot,
+    p: usize,
     horizon: Timestamp,
     cursor: &PruneCursor,
     max: usize,
@@ -702,7 +703,7 @@ pub(crate) fn select_batch(
         (None, Some(after)) => Bound::Excluded(after),
         (None, None) => Bound::Unbounded,
     };
-    root.position(0)
+    root.position(p)
         .dirty_by_ts
         .range((lower, Bound::Unbounded))
         .map(|(k, ())| *k)
@@ -1985,19 +1986,27 @@ impl EngineInner {
         if shared.rep.lifecycle() != Lifecycle::Attached {
             return false;
         }
-        let large = {
+        // Phase 24b: the size trigger is per position (`|D_p| > max(4 096, rows / 8)`), and
+        // only the large positions are pruned.
+        let large: Vec<usize> = {
             let root = shared.rep.root.load(&self.locks);
             match &*root {
-                Root::Live(r) => r.position(0).dirty.len() > PRUNE_TRIGGER_MIN.max(r.rows / 8),
-                Root::Empty => false,
+                Root::Live(r) => (0..r.positions.len())
+                    .filter(|p| r.position(*p).dirty.len() > PRUNE_TRIGGER_MIN.max(r.rows / 8))
+                    .collect(),
+                Root::Empty => Vec::new(),
             }
         };
-        if !large {
+        if large.is_empty() {
             return false;
         }
         bump(&self.index_stats.size_prunes, 1);
         let horizon = Timestamp::new(self.version_horizon.load(Ordering::Acquire));
-        self.prune_index(shared, horizon, &mut std::thread::yield_now)
+        let mut pruned = false;
+        for p in large {
+            pruned |= self.prune_position(shared, p, horizon, &mut std::thread::yield_now);
+        }
+        pruned
     }
 
     /// GC's index step (Phase 11 spec, "GC"): a per-row prune pass at `horizon` over every
@@ -2026,9 +2035,31 @@ impl EngineInner {
     /// `horizon` (one authority hold of at most `work_batch` versions); (3) the install under
     /// the commit section, which stops if the index was rebuilt or disconnected; then
     /// `between` runs (GC yields). Returns whether it removed a bit or a row left D.
+    ///
+    /// Phase 24b: one pass per position, in order ([`Self::prune_position`]); returns whether
+    /// any pruned.
     pub(crate) fn prune_index(
         &self,
         shared: &IndexShared,
+        horizon: Timestamp,
+        between: &mut dyn FnMut(),
+    ) -> bool {
+        let mut pruned = false;
+        for p in 0..shared.positions.len() {
+            pruned |= self.prune_position(shared, p, horizon, between);
+        }
+        pruned
+    }
+
+    /// One per-row prune pass of position `p` of `shared` at `horizon` (Phase 24b spec,
+    /// "Prune"): the batch from `D_p`'s order, keep-sets mapped to `p`'s codes (bands), and
+    /// installs of `p` only into the one root, each raising the index-wide `lower` (which only
+    /// narrows coverage: the other positions stay supersets above it). Two positions'
+    /// installs never interleave within one install; the cursor is this pass's, of `p`.
+    pub(crate) fn prune_position(
+        &self,
+        shared: &IndexShared,
+        p: usize,
         horizon: Timestamp,
         between: &mut dyn FnMut(),
     ) -> bool {
@@ -2053,7 +2084,7 @@ impl EngineInner {
                 let Root::Live(root) = &*root else {
                     return pruned;
                 };
-                select_batch(root, horizon, &cursor, max)
+                select_batch(root, p, horizon, &cursor, max)
             };
             if batch.is_empty() {
                 return pruned;
@@ -2070,7 +2101,7 @@ impl EngineInner {
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
             // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
             // of this batch was installed; the next pass selects it again.
-            let Ok(keeps) = row_keeps_bounded(&*authority.gc, shared, 0, horizon, &seqs, max)
+            let Ok(keeps) = row_keeps_bounded(&*authority.gc, shared, p, horizon, &seqs, max)
             else {
                 bump(&self.index_stats.prune_read_errors, 1);
                 return pruned;
@@ -2096,7 +2127,7 @@ impl EngineInner {
                     .flatten()
                     .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>())?;
                 let (next, done) = writer.install_prune(
-                    0,
+                    p,
                     horizon,
                     rows,
                     &keeps,
@@ -2999,7 +3030,7 @@ mod tests {
         let horizon = e.visible_ts();
         let s = shared(&e);
         let root = s.rep.covered(&e.locks, horizon).unwrap();
-        let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
+        let batch = select_batch(&root, 0, horizon, &PruneCursor::default(), 8);
         drop(root);
         assert_eq!(batch.len(), 1);
         let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
@@ -3064,7 +3095,7 @@ mod tests {
         let horizon = e.visible_ts();
         let s = shared(&e);
         let root = s.rep.covered(&e.locks, horizon).unwrap();
-        let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
+        let batch = select_batch(&root, 0, horizon, &PruneCursor::default(), 8);
         drop(root);
         let seq = batch[0].1;
         let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, 0, horizon, &[seq], 8).unwrap();
@@ -3572,8 +3603,9 @@ mod tests {
     /// a delete); a patch of the other position's column leaves it untouched with nothing
     /// counted (review round 1 H2); the per-position dirty-insert and skip counters equal the
     /// model's; one apply per commit; `check_writer` and the superset rule hold per position,
-    /// at the visible snapshot and at pins. Prunes (at position 0 until item 4c) keep the
-    /// rows changed after their horizon.
+    /// at the visible snapshot and at pins. Item 4c: each prune pass prunes every position,
+    /// keeping in `D_p` exactly the rows the model allows (those changed after the horizon
+    /// stay), and with no pin it empties every D.
     #[test]
     fn two_positions_match_a_model_of_one_dirty_set_each() {
         use crate::RowStorage;
@@ -3582,6 +3614,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::needless_range_loop)] // `p` indexes the model and the writer alike
     fn two_position_history(storage: crate::RowStorage, seed: u64) {
         let e = Engine::create(
             std::sync::Arc::new(SimVfs::new(seed)),
@@ -3636,7 +3669,7 @@ mod tests {
             Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
         };
         let mut pins: Vec<crate::Txn<'_>> = Vec::new();
-        let (mut one_named, mut both, mut checked_pins) = (0, 0, 0);
+        let (mut one_named, mut both, mut checked_pins, mut pruned) = (0, 0, 0, 0);
         for _ in 0..200 {
             let applies0 = e.index_stats.apply_commits.load(StdRelaxed);
             let mut tx = e.begin();
@@ -3725,16 +3758,27 @@ mod tests {
                     .min()
                     .unwrap_or_else(|| e.visible_ts());
                 prune_pass(&e, horizon, || {});
-                let after: BTreeSet<u64> = with_writer(&e, |w| {
-                    w.positions[0].dirty_values.keys().copied().collect()
-                });
-                assert!(
-                    d[0].iter()
-                        .filter(|(_, t)| **t > horizon)
-                        .all(|(seq, _)| after.contains(seq)),
-                    "{storage:?} seed {seed}: rows changed after the horizon stay in D_0"
-                );
-                d[0].retain(|seq, _| after.contains(seq));
+                // Item 4c: every position is pruned, each by its own batch and keep-sets.
+                for p in 0..2 {
+                    let after: BTreeSet<u64> = with_writer(&e, |w| {
+                        w.positions[p].dirty_values.keys().copied().collect()
+                    });
+                    assert!(
+                        after.iter().all(|seq| d[p].contains_key(seq)),
+                        "{storage:?} seed {seed}: D_{p} after the prune within the model's"
+                    );
+                    assert!(
+                        d[p].iter()
+                            .filter(|(_, t)| **t > horizon)
+                            .all(|(seq, _)| after.contains(seq)),
+                        "{storage:?} seed {seed}: rows changed after the horizon stay in D_{p}"
+                    );
+                    if pins.is_empty() {
+                        assert!(after.is_empty(), "{storage:?} seed {seed}: D_{p} empties");
+                    }
+                    d[p].retain(|seq, _| after.contains(seq));
+                }
+                pruned += 1;
             }
             for p in 0..2 {
                 let dirty: BTreeSet<u64> = with_writer(&e, |w| {
@@ -3748,9 +3792,7 @@ mod tests {
                 // D_p's order: each row at its newest applied change.
                 let since: BTreeMap<u64, Timestamp> =
                     with_writer(&e, |w| w.positions[p].dirty_since.clone());
-                if p == 1 {
-                    assert_eq!(since, d[1], "{storage:?} seed {seed}: dirty_since of D_1");
-                }
+                assert_eq!(since, d[p], "{storage:?} seed {seed}: dirty_since of D_{p}");
             }
             let (ins, sk) = by_position(&e);
             for p in 0..2 {
@@ -3772,10 +3814,125 @@ mod tests {
             }
         }
         assert!(
-            one_named >= 30 && both >= 20 && checked_pins >= 5,
+            one_named >= 30 && both >= 20 && checked_pins >= 5 && pruned >= 10,
             "{storage:?} seed {seed}: {one_named} one-column patches, {both} puts, \
              {checked_pins} pinned checks"
         );
+    }
+
+    /// Phase 24b (item 4c, spec "Prune"): the size trigger is per position, so the index task
+    /// prunes only a position whose D is large (`D_w` above 4 096 rows, `D_cat` of three rows
+    /// is left); a prune of a banded position under a pin keeps both bands of a row that
+    /// crossed (its retained version's band), and after the pin only the latest band; an
+    /// install raises the index-wide `lower`.
+    #[test]
+    fn prunes_run_per_position_with_their_own_trigger() {
+        let e = Engine::create(
+            std::sync::Arc::new(SimVfs::new(8)),
+            EngineConfig {
+                stream_capacity: 8,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        let rows = 4_200_i64;
+        let row = |k: i64, cat: i64, w: i64| {
+            Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
+        };
+        for start in (0..rows).step_by(1_000) {
+            let mut tx = e.begin();
+            for k in start..(start + 1_000).min(rows) {
+                tx.insert(T, row(k, 0, 0)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(10)]).unwrap();
+        e.create_bitmap_index_unlogged(
+            "i",
+            T,
+            &[
+                nexdb_core::BitmapColumn::plain(ColumnId::new(1)),
+                nexdb_core::BitmapColumn {
+                    column: ColumnId::new(2),
+                    bands: Some(bands),
+                },
+            ],
+        )
+        .unwrap();
+        attach(&e);
+        let pin = e.begin_read_only();
+        // Every row's `w` crosses (0 → 20: band 0 → 1); three rows' `cat` changes.
+        for start in (0..rows).step_by(1_000) {
+            let mut tx = e.begin();
+            for k in start..(start + 1_000).min(rows) {
+                let (rid, _) = tx.get_by_pk(T, &[Value::Int64(k)]).unwrap().unwrap();
+                let cat = i64::from(k < 3);
+                tx.update(T, rid, row(k, cat, 20)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let lens = |e: &Engine| {
+            with_writer(e, |w| {
+                w.positions
+                    .iter()
+                    .map(|p| p.dirty_values.len())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(lens(&e), [3, rows as usize]);
+        let bits_of = |e: &Engine, seq: u64| {
+            let root = shared(e).rep.covered(&e.locks, e.visible_ts()).unwrap();
+            root.position(1)
+                .bitmaps
+                .iter()
+                .filter(|(_, b)| b.contains(seq))
+                .map(|(v, _)| v.clone())
+                .collect::<Vec<_>>()
+        };
+        // Under the pin: the crossing rows keep the bits of both bands.
+        prune_pass(&e, pin.snapshot().read_ts, || {});
+        assert_eq!(bits_of(&e, 100), [Value::Int64(0), Value::Int64(1)]);
+        assert_eq!(lens(&e), [3, rows as usize]);
+        check_superset(&e, pin.snapshot().read_ts);
+        drop(pin);
+        // The index task at the version horizon: only `D_w` is above the trigger.
+        let horizon = e.visible_ts();
+        for t in e.tables() {
+            while t.gc.prune(horizon, 2).more {}
+        }
+        e.version_horizon.store(horizon.get(), StdRelaxed);
+        let size_prunes = e.index_stats.size_prunes.load(StdRelaxed);
+        assert!(e.maintain_index(&shared(&e)));
+        assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), size_prunes + 1);
+        assert_eq!(
+            lens(&e),
+            [3, 0],
+            "position w pruned, cat left (below its trigger)"
+        );
+        assert_eq!(bits_of(&e, 100), [Value::Int64(1)], "only the latest band");
+        let root = shared(&e).rep.covered(&e.locks, horizon).unwrap();
+        assert_eq!(
+            root.lower, horizon,
+            "the install raised the index-wide lower"
+        );
+        drop(root);
+        check_writer(&e);
+        assert!(check_superset(&e, e.visible_ts()));
+        // GC's pass prunes every position.
+        prune_pass(&e, horizon, || {});
+        assert_eq!(lens(&e), [0, 0]);
+        check_writer(&e);
     }
 
     /// Phase 24b (exit 2, item 4b): a seven-position index (two banded) built by one scan
@@ -4597,27 +4754,55 @@ pub(crate) mod loom_tests {
             drop(retired);
         }
 
+        /// Phase 24b: a commit of row 0 = `row` at `ts`, in [`Self::commit`]'s order.
+        pub fn commit_row(&self, ts: u64, row: Row) {
+            let mut writer = lock(&self.section);
+            let record = CommitRecord {
+                commit_ts: Timestamp::new(ts),
+                txn_id: TxnId::new(ts),
+                catalog_version: CatalogVersion::new(1),
+                mutations: vec![RowMutation {
+                    table: T,
+                    row_id: RowId::new(0),
+                    op: MutationOp::Put(row),
+                }],
+            };
+            self.store.apply_test_commit(&record);
+            let record = Record::Commit(record);
+            let mut retired = Retired::default();
+            writer.apply(&record, &[None], &self.locks, &mut retired);
+            writer.advance(Timestamp::new(ts));
+            self.visible.store(ts, Ordering::Release);
+            drop(writer);
+            drop(retired);
+        }
+
         /// One prune install step at `horizon`: the batch from a root, the keep-sets from the
         /// authority (no lock held), the install under the section.
         pub fn prune(&self, horizon: Timestamp) {
+            self.prune_position(0, horizon);
+        }
+
+        /// [`Self::prune`] of position `p` (Phase 24b).
+        pub fn prune_position(&self, p: usize, horizon: Timestamp) {
             let batch = {
                 let root = self.shared.rep.root.load(&self.locks);
                 let Root::Live(root) = &*root else {
                     return;
                 };
-                select_batch(root, horizon, &PruneCursor::default(), 8)
+                select_batch(root, p, horizon, &PruneCursor::default(), 8)
             };
             if batch.is_empty() {
                 return;
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
             let keeps =
-                row_keeps_bounded(&*self.store.table(T).gc, &self.shared, 0, horizon, &seqs, 8)
+                row_keeps_bounded(&*self.store.table(T).gc, &self.shared, p, horizon, &seqs, 8)
                     .unwrap();
             let mut writer = lock(&self.section);
             let mut retired = Retired::default();
             let (_, done) = writer.install_prune(
-                0,
+                p,
                 horizon,
                 &batch[..keeps.examined],
                 &keeps,
@@ -4634,33 +4819,56 @@ pub(crate) mod loom_tests {
 
         /// Row 0's category at `ts` from the authority.
         pub fn value_at(&self, ts: Timestamp) -> Option<Value> {
+            self.code_at(0, ts)
+        }
+
+        /// Row 0's code at position `p` at `ts` from the authority (Phase 24b: its band if
+        /// `p` is banded).
+        pub fn code_at(&self, p: usize, ts: Timestamp) -> Option<Value> {
             self.store
                 .table(T)
                 .reader
                 .get(ts, RowId::new(0))
                 .expect("the reference authority never fails a read")
-                .map(|row| row.values()[1].clone())
+                .map(|row| self.shared.row_code(p, &row).into_owned())
         }
     }
 
     /// Row 0 = "a" at 2; an index built and attached at 2 (`visible_ts = 2`); then the commits
     /// `(ts, cat)` of `history`, applied in order.
     pub(crate) fn setup(history: &[(u64, &str)]) -> Arc<Model> {
+        let model = setup_with(
+            vec![ColumnDef {
+                name: "cat".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            }],
+            vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
+            Row::new(vec![Value::Int64(0), Value::text("a")]),
+        );
+        for (ts, cat) in history {
+            model.commit(*ts, cat);
+        }
+        model
+    }
+
+    /// Row 0 = `first` at 2 in a table of `id` and `columns`; an index of `positions` built and
+    /// attached at 2 (`visible_ts = 2`).
+    pub(crate) fn setup_with(
+        columns: Vec<ColumnDef>,
+        positions: Vec<nexdb_core::BitmapColumn>,
+        first: Row,
+    ) -> Arc<Model> {
+        let mut all = vec![ColumnDef {
+            name: "id".to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        }];
+        all.extend(columns);
         let table = TableDef {
             id: T,
             name: "t".to_owned(),
-            columns: vec![
-                ColumnDef {
-                    name: "id".to_owned(),
-                    data_type: DataType::Int64,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "cat".to_owned(),
-                    data_type: DataType::Text,
-                    nullable: false,
-                },
-            ],
+            columns: all,
             primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
@@ -4684,16 +4892,24 @@ pub(crate) mod loom_tests {
             },
             authority,
         );
-        store.apply_test_commit(&commit(2, "a"));
+        store.apply_test_commit(&CommitRecord {
+            commit_ts: Timestamp::new(2),
+            txn_id: TxnId::new(2),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: T,
+                row_id: RowId::new(0),
+                op: MutationOp::Put(first.clone()),
+            }],
+        });
+        let defaults = vec![Value::Null; positions.len()];
         let def = IndexDef {
             id: IndexId::ZERO,
             name: "i".to_owned(),
             table: T,
-            kind: nexdb_core::IndexKind::Bitmap {
-                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
-            },
+            kind: nexdb_core::IndexKind::Bitmap { columns: positions },
         };
-        let shared = Arc::new(IndexShared::new(def, vec![Value::Null]));
+        let shared = Arc::new(IndexShared::new(def, defaults));
         let locks = LockStats::default();
         let mut writer = IndexWriter::new(
             shared.clone(),
@@ -4702,35 +4918,41 @@ pub(crate) mod loom_tests {
             u32::MAX - 1,
             Timestamp::new(2),
         );
-        writer.load(0, &Row::new(vec![Value::Int64(0), Value::text("a")]));
+        writer.load(0, &first);
         writer.attach(&locks, &mut Retired::default(), Timestamp::new(2));
-        let model = Arc::new(Model {
+        Arc::new(Model {
             store,
             section: Mutex::new(writer),
             visible: AtomicU64::new(2),
             shared,
             locks,
-        });
-        for (ts, cat) in history {
-            model.commit(*ts, cat);
-        }
-        model
+        })
     }
 
     /// Superset at `ts` from `root` for row 0 (its value there, `None`: absent) and exactness
     /// if row 0 is outside D.
     pub(crate) fn assert_exact_or_dirty(root: &IndexRoot, value: Option<&Value>, ts: Timestamp) {
+        assert_exact_or_dirty_at(root, 0, value, ts);
+    }
+
+    /// [`assert_exact_or_dirty`] at position `p` (Phase 24b).
+    pub(crate) fn assert_exact_or_dirty_at(
+        root: &IndexRoot,
+        p: usize,
+        value: Option<&Value>,
+        ts: Timestamp,
+    ) {
         if let Some(v) = value {
             assert!(
-                root.position(0)
+                root.position(p)
                     .bitmaps
                     .get(v)
                     .is_some_and(|b| b.contains(0)),
-                "row 0 = {v:?} at {ts} has no bit"
+                "row 0 = {v:?} at {ts} has no bit at position {p}"
             );
         }
-        if !root.position(0).dirty.contains(0) {
-            for (v, bits) in root.position(0).bitmaps.iter() {
+        if !root.position(p).dirty.contains(0) {
+            for (v, bits) in root.position(p).bitmaps.iter() {
                 assert!(
                     !bits.contains(0) || Some(v) == value,
                     "clean row 0 has a bit for {v:?} at {ts} but is {value:?}"
@@ -4827,6 +5049,96 @@ pub(crate) mod loom_tests {
                     .get(&Value::text("b"))
                     .is_some_and(|b| b.contains(0)),
                 "the bit of the kept value was pruned"
+            );
+        });
+    }
+
+    /// Phase 24b (exit 7, review round 1 L5 and M5): a two-position index (`cat`, then `n`
+    /// banded at `[10]`). Row 0 = ("a", 1) at 2 and ("a", 20) at 3, so row 0 is in `D_1` with
+    /// both bands and outside `D_0`. The prune of position 1 at 3 ∥ a commit at 4 of ("b",
+    /// 25), which changes position 0 and keeps position 1's band ∥ a reader at snapshot 2,
+    /// between the old `lower` (2) and the new one (3), reading position 0. The reader either
+    /// captures a root covering 2 and finds position 0 (and 1) a superset there, exact where
+    /// clean, or a root whose `lower` the install raised above 2: `NotCovered`, never a wrong
+    /// answer (review round 2 L1). Afterwards both positions are exact or dirty at 3 and 4,
+    /// and position 0 keeps the bit of "b" (the install of position 1 never changes it).
+    #[test]
+    fn loom_two_positions_prune_one_while_a_commit_changes_the_other() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(10)]).unwrap();
+            let row = |cat: &str, n: i64| {
+                Row::new(vec![Value::Int64(0), Value::text(cat), Value::Int64(n)])
+            };
+            let model = setup_with(
+                vec![
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "n".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                ],
+                vec![
+                    nexdb_core::BitmapColumn::plain(ColumnId::new(1)),
+                    nexdb_core::BitmapColumn {
+                        column: ColumnId::new(2),
+                        bands: Some(bands),
+                    },
+                ],
+                row("a", 1),
+            );
+            model.commit_row(3, row("a", 20));
+            let m = model.clone();
+            let committer = loom::thread::spawn(move || m.commit_row(4, row("b", 25)));
+            let m = model.clone();
+            let reader = loom::thread::spawn(move || {
+                let at = Timestamp::new(2);
+                match m.shared.rep.covered(&m.locks, at) {
+                    Ok(root) => {
+                        assert!(root.lower <= at);
+                        for p in 0..2 {
+                            assert_exact_or_dirty_at(&root, p, m.code_at(p, at).as_ref(), at);
+                        }
+                    }
+                    Err(coverage) => assert!(
+                        coverage.is_some_and(|c| c.lower > at),
+                        "snapshot {at} not covered only above a raised lower: {coverage:?}"
+                    ),
+                }
+            });
+            model.prune_position(1, Timestamp::new(3));
+            committer.join().unwrap();
+            reader.join().unwrap();
+            let root = model
+                .shared
+                .rep
+                .covered(&model.locks, Timestamp::new(4))
+                .unwrap();
+            for ts in [3, 4] {
+                let ts = Timestamp::new(ts);
+                for p in 0..2 {
+                    assert_exact_or_dirty_at(&root, p, model.code_at(p, ts).as_ref(), ts);
+                }
+            }
+            assert!(
+                root.position(0)
+                    .bitmaps
+                    .get(&Value::text("b"))
+                    .is_some_and(|b| b.contains(0)),
+                "position 0 lost the bit of the newer commit"
+            );
+            assert!(
+                root.position(1)
+                    .bitmaps
+                    .get(&Value::Int64(1))
+                    .is_some_and(|b| b.contains(0)),
+                "position 1 lost the bit of its kept band"
             );
         });
     }
