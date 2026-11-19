@@ -1205,6 +1205,67 @@ fn databases_before_phase_24b_are_refused() {
     refuses_older_generation(4, FORMAT_5, "a database written before Phase 24b");
 }
 
+/// Phase 24b (review of items 2–3): a logged bitmap `CreateIndex` of two positions, in the
+/// replayed tail, is refused by `Engine::open` with `Unsupported` (item 5 makes such indexes
+/// loggable): no file is removed or changed (the pre-replay lease adds a manifest), and the
+/// next open refuses it again.
+#[test]
+fn a_logged_bitmap_index_of_several_columns_is_refused_at_open() {
+    let vfs = current_database(9);
+    let last_ts = nexdb_log::wal::read_wal(&vfs, Timestamp::ZERO)
+        .unwrap()
+        .entries
+        .last()
+        .unwrap()
+        .record
+        .commit_ts();
+    let create = catalog(
+        last_ts.get() + 1,
+        2,
+        CatalogChange::CreateIndex(IndexDef {
+            id: IndexId::new(0),
+            name: "two".to_owned(),
+            table: t(0),
+            kind: nexdb_core::IndexKind::Bitmap {
+                columns: vec![
+                    nexdb_core::BitmapColumn::plain(ColumnId::ZERO),
+                    nexdb_core::BitmapColumn::plain(ColumnId::new(1)),
+                ],
+            },
+        }),
+    );
+    // The engine's fresh segment for the next record holds no frame yet: replaced by one that
+    // holds the record.
+    let name = segment_name(last_ts.next());
+    if vfs.list().unwrap().contains(&name) {
+        vfs.remove(&name).unwrap();
+    }
+    write_wal(&vfs, &[create], 1, SEGMENT_FORMAT, 0).unwrap();
+    let files = snapshot(&vfs);
+    match open(&vfs) {
+        Err(Error::Unsupported { message }) => assert!(
+            message.contains("\"two\"") && message.contains("several columns"),
+            "{message}"
+        ),
+        Err(e) => panic!("expected Unsupported, got {e:?}"),
+        Ok(_) => panic!("expected Unsupported, got an engine"),
+    }
+    // Replay refuses the record after the pre-replay lease manifest (which only adds a
+    // manifest): every file is still there, unchanged.
+    let after = snapshot(&vfs);
+    for file in &files {
+        assert!(after.contains(file), "{}: removed or changed", file.0);
+    }
+    assert!(
+        after
+            .iter()
+            .all(|f| files.contains(f) || f.0.starts_with("MANIFEST-")),
+        "only a manifest was added"
+    );
+    // Refused again on the next open (nothing was replayed past it).
+    assert!(matches!(open(&vfs), Err(Error::Unsupported { .. })));
+}
+
 /// A database of this binary rewritten to manifest format `manifest_format`, one rewritten to
 /// segment format `segment_format`, and a manifest-less directory of a genuine `segment_format`
 /// segment are each refused with `Unsupported` naming the file and `phase`, and nothing changes.

@@ -1047,6 +1047,27 @@ Clarifications made during implementation (added by implementation commits).
      (`tests/persisted_recovery.rs`) sets the file's magic to version 1. The open succeeds,
      reports the index rebuilt ("file check: … X1"), loads the projection, and the counts
      equal the row store's.
+   - **Review of items 2–3:**
+     - `segment_holds_data` is true for a newer segment (`newer_segment_format`), so
+       `Engine::create` never deletes a CRC-valid newer segment that `read_wal` refuses
+       (tested with `holds_data`).
+     - The version-1 case asserts the reason names X1 and the header magic.
+     - `date_decimal_and_timestamp_index_files_load_without_a_rebuild`
+       (`tests/persisted_recovery.rs`): unbanded `Date`, `Decimal` and `Timestamp` indexes
+       with rows of D load at open without a rebuild (the side fix's effect) and answer like
+       the row store.
+     - A logged bitmap `CreateIndex` of several positions is refused at open with
+       `Unsupported` ("does not open indexes of several columns yet", until item 5) instead
+       of being opened with position 0 only. `nexdb_log::recovery::unopenable_index` checks
+       the tail in replay (before the history takes the record) and the checkpoint's history
+       in the engine's recovery (before the derived components load). Test
+       `a_logged_bitmap_index_of_several_columns_is_refused_at_open` (`tests/recovery_v2.rs`):
+       no file is removed or changed, and a second open refuses it again. **Deviation:**
+       the refusal comes after the pre-replay lease, which adds a manifest, so "nothing
+       changes" holds for the existing files, not for the directory listing.
+     - `encode_record_as` documents that the format-gate fixtures of payload formats 2–4
+       write this binary's layouts (they are refused by their format byte and never
+       decoded).
 4. **Item 3.** Bands in the writer and in `index.rs`'s readers, one position.
    - **`IndexShared`** gains `position` (the definition's one position until item 4a) and
      `default_code` (the code of the column's default: its band if banded; M5 site
@@ -1069,7 +1090,9 @@ Clarifications made during implementation (added by implementation commits).
      `visible_ts`, with no record, no append and no new version (carried rule M3: it never
      logs). The handover builds it like any other. The engine must not checkpoint, reopen or
      create another index afterwards, since the durable catalog does not know it. Several
-     positions stay `Unsupported` until item 4b.
+     positions stay `Unsupported` until item 4b. Review of items 2–3 (medium): it is
+     `#[cfg(test)] pub(crate)`, compiled for the crate's tests only, so no other code can
+     publish an unlogged index.
    - **Tests** (one per site of exit 1's table that this item owns):
      `dirty_on_change_by_band_matches_a_model_on_every_storage` (Phase 24's
      dirty-on-change model run with the index banded at `[1]`, the model comparing bands
@@ -1235,6 +1258,12 @@ Clarifications made during implementation (added by implementation commits).
 | 1 | agent review (low) | `plan.rs:428` allocated an ordered index's columns through `columns()` | `IndexDef::ordered_columns()` borrows (note 2) |
 | 1 | agent review (low) | `Bands::decoded` public and unchecked: `band_of` could panic past 255 bounds, wrong when unsorted | Documented unchecked, `band_of` saturates, `admits` tests with bad decoded bounds; replay test reaches `admits` (note 2) |
 | 1 | agent review (nit) | `seven` held six positions; a redundant sort after a `BTreeSet` | Renamed `repeated`; sort removed (note 2) |
+| 3 | agent review (medium) | `create_bitmap_index_unlogged` was `pub`, reachable through `Engine`'s deref | `#[cfg(test)] pub(crate)` (note 4) |
+| 2 | agent review | `segment_holds_data` false for a newer segment: `Engine::create` could delete it | True for `newer_segment_format`; tested (note 3) |
+| 2 | agent review | The version-1 `.idx` case checked only the "file check: " prefix | Asserts X1 and the magic (note 3) |
+| 2 | agent review | No test of the value-tag side fix's effect | Unbanded `Date`, `Decimal`, `Timestamp` index files load without a rebuild (note 3) |
+| 2 | agent review | A logged bitmap `CreateIndex` of several positions would open as position 0 only | Refused at open with `Unsupported` (tail and checkpoint history); files unchanged (note 3) |
+| 2 | agent review | Payload-format-4 fixtures write format 5's kind-1 layout | Documented: fixtures of older formats are never decoded (note 3) |
 
 ## Retro
 

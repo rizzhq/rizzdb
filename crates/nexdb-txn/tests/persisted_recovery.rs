@@ -320,6 +320,89 @@ fn the_re_persist_writes_what_replayed_raises_the_rest() {
     assert!(derived(&e, kc).persisted().is_some());
 }
 
+/// Phase 24b (review of items 2–3, the index file reader's value tags 6–8): an unbanded
+/// bitmap index on a `Date`, a `Decimal` and a `Timestamp` column, persisted with rows of D,
+/// loads at open without a rebuild, and answers like the row store.
+#[test]
+fn date_decimal_and_timestamp_index_files_load_without_a_rebuild() {
+    let money = DataType::decimal(9, 2).unwrap();
+    for (ty, value) in [
+        (
+            DataType::Date,
+            (|v: i64| Value::date_days(i32::try_from(v).unwrap()).unwrap()) as fn(i64) -> Value,
+        ),
+        (money, |v| Value::decimal(v, 2).unwrap()),
+        (DataType::Timestamp, |v| Value::timestamp_micros(v).unwrap()),
+    ] {
+        let vfs = SimVfs::new(21);
+        let e = Engine::create(shared(&vfs), config(RowStorage::Reference)).unwrap();
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "d".to_owned(),
+                columns: vec![
+                    ColumnDef {
+                        name: "k".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "v".to_owned(),
+                        data_type: ty,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let upsert = |e: &Engine, k: i64, v: i64| {
+            let mut tx = e.begin();
+            let row = Row::new(vec![Value::Int64(k), value(v)]);
+            match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
+                Some((rid, _)) => tx.update(t, rid, row).unwrap(),
+                None => {
+                    tx.insert(t, row).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        };
+        for k in 0..12 {
+            upsert(&e, k, k % 3);
+        }
+        let (i, _) = e.create_index("v", t, ColumnId::new(1)).unwrap();
+        assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
+        let held = e.begin_read_only();
+        upsert(&e, 1, 2); // a row of D in the file
+        e.checkpoint_flushing().unwrap();
+        drop(held);
+        drop(e);
+        let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
+        let r = e.recovery_report();
+        assert_eq!(r.derived_loaded, [RepKey::Index(i)], "{ty:?}");
+        assert!(
+            r.derived_rebuilt.is_empty(),
+            "{ty:?}: {:?}",
+            r.derived_rebuilt
+        );
+        let tx = e.begin_read_only();
+        for v in 0..3 {
+            let mut got: Vec<nexdb_core::RowId> = tx
+                .index_lookup(i, &value(v))
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            got.sort();
+            let want: Vec<nexdb_core::RowId> = tx
+                .lookup_by_scan(i, &value(v))
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(got, want, "{ty:?} value {v}");
+        }
+    }
+}
+
 /// The representations a case rebuilds, each with its reason's prefix.
 type Expected = Vec<(RepKey, &'static str)>;
 
@@ -472,6 +555,14 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
         );
         for ((_, reason), (_, prefix)) in r.derived_rebuilt.iter().zip(&expected) {
             assert!(reason.starts_with(prefix), "{what}: {reason}");
+        }
+        // Review of items 2–3: the version 1 file fails the header magic (rule X1).
+        if matches!(case, Break::VersionOne(_)) {
+            let reason = &r.derived_rebuilt[0].1;
+            assert!(
+                reason.contains("X1") && reason.contains("magic"),
+                "{what}: {reason}"
+            );
         }
         let loaded: Vec<RepKey> = [KP, KI]
             .into_iter()
