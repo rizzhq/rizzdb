@@ -784,7 +784,7 @@ acceptance test exists and fails without the change.
 | 0 | Bench pre shape: about 10 % of products out of stock, `stock_band`, `f_stock_band`, in-stock selection, report lines per op, `IndexStats::facet_root_captures`; `facet-sel` harness fix and `--multi` flag (refused pre); runs `p24b-pre-1..3` | Emulation-vs-oracle and hand-computed tests with the selection; `facet_sel_completes_at_small_scale`; dry run of the suite; pre runs in the bucket with kernels; `check_stock` with out-of-stock products | Phase 24 closed | Implemented (note 1; pre runs pending) | |
 | 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Implemented (note 2) | |
 | 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Implemented (note 3) | |
-| 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Pending | |
+| 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Implemented (note 4) | |
 | 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Pending | |
 | 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Pending | |
 | 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Pending | |
@@ -1040,6 +1040,51 @@ Clarifications made during implementation (added by implementation commits).
      (`tests/persisted_recovery.rs`) sets the file's magic to version 1. The open succeeds,
      reports the index rebuilt ("file check: … X1"), loads the projection, and the counts
      equal the row store's.
+4. **Item 3.** Bands in the writer and in `index.rs`'s readers, one position.
+   - **`IndexShared`** gains `position` (the definition's one position until item 4a) and
+     `default_code` (the code of the column's default: its band if banded; M5 site
+     `IndexShared::default`), with `code_of(v)` and `row_code(row)` (borrowed when
+     unbanded, the default's code for a short row). `default` stays the raw value: the
+     authority's `retained_values` fills short rows with it.
+   - **Writer sites:** `apply_mutation`, `unchanged`, the patch slot and the image of
+     `replay_exact`, both settle paths of `settle_loaded`, and the handover build
+     (`IndexBuild`) intern `row_code` or `code_of(slot)`. `row_keeps_bounded` maps every
+     retained value and the latest value to its band, so the prune compares keep-sets with
+     the position's codes. `from_loaded` needs no change: a file's values are the root's
+     codes, and X5 checks them (item 2).
+   - **Read sites in `index.rs`:** `dirty_matches`, `own_matches` (now taking the
+     definition), the per-value `facet_counts` recheck and own-image corrections, and the
+     scan paths `lookup_by_scan` and `facets_by_scan` compare or count by code.
+     `index_query` admits only band numbers (`Int64` in `0..=len`) for a banded index,
+     `TypeMismatch` otherwise.
+   - **Test-only entry:** `Engine::create_bitmap_index_unlogged` (`#[doc(hidden)]`) publishes
+     an index of one position, banded or not, at the current catalog version and
+     `visible_ts`, with no record, no append and no new version (carried rule M3: it never
+     logs). The handover builds it like any other. The engine must not checkpoint, reopen or
+     create another index afterwards, since the durable catalog does not know it. Several
+     positions stay `Unsupported` until item 4b.
+   - **Tests** (one per site of exit 1's table that this item owns):
+     `dirty_on_change_by_band_matches_a_model_on_every_storage` (Phase 24's
+     dirty-on-change model run with the index banded at `[1]`, the model comparing bands
+     with its own `cat ≥ 1`: in-band puts and patches skipped and counted, crossings
+     applied, pins and prunes, lookups by band equal a filtered scan; `apply_mutation`,
+     `unchanged`, the build and the keep-sets, three storages);
+     `banded_reads_and_prunes_take_the_band` (three storages: the build against a band
+     oracle; a crossing dirties, an in-band change skips; a dirty row rechecked by band; own
+     images, `facet_counts`, `lookup_by_scan` and `facets_by_scan` by band; non-band values
+     refused; a prune under a pin keeps the bit of the band the retained version holds, and
+     after the pin keeps only the latest band); `short_rows_take_the_default_s_band` (a
+     column added with default 7 and banded at `[5]`: rows stored before the `ADD` are in
+     band 1); `a_banded_index_file_round_trips_replays_and_settles` (`index_file_tests.rs`:
+     a banded writer with rows of D written to a file and loaded back equal with band-number
+     codes (`from_loaded`); replay of crossing and in-band patches without images, puts and
+     deletes; the settle by every path equals a fresh build by band).
+     `check_superset` and `check_writer` in `index.rs`'s tests compare by `row_code`.
+   - **Sites left to later items, as the work items order them:** the facet request's
+     validation (`facet_plan`) and its rechecks (`evaluate`, `meets`) are item 7, and
+     `nexdb-query`'s caller evaluation (`Counter::fold`, `Fetch`, `Scan`) and the planner's
+     resolution are item 8. Until then only the unlogged test entry creates a banded index,
+     and no test reads one through those paths.
 
 ## Review log
 
