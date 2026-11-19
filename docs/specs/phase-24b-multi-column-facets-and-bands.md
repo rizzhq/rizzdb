@@ -1,6 +1,12 @@
 # Phase 24b — Facet indexes over several columns, numeric bands
 
-- **Status:** Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds).
+- **Status:** Done (2026-11-19): post runs `p24b-post-1..3` at `2574915` against
+  `p24b-pre-1..3` at `4e9fcd7` ([results](../experiments/phase-24b-results.md)). Every gate of
+  exits 5, 6 and 8 is met except two, recorded as misses: the paced `facet_global` p50
+  (1.135 × pre, gate ≤ 1.1 ×) and the forced bitmap lookup on the row table at 1 % without
+  `--multi` (1.196 × pre, gate ≤ 1.15 ×). Exits 1–4 and 7 are met (see
+  [Outcome](#outcome)).
+  Approved (2026-11-18, agent judgment under the P2 delegation, two review rounds).
   The draft's five open questions were decided by the coordinator (decisions 10–14). Round 1
   had 19 findings (3 high, 9 medium, 7 low) and round 2 had 7 (1 high, 2 medium, 4 low), all
   resolved in the [Review log](#review-log). ADR 0033 is Accepted. Decision log row 24.
@@ -794,7 +800,7 @@ acceptance test exists and fails without the change.
 | 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Implemented (note 11) | |
 | 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Implemented (note 12) | |
 | 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Implemented (note 13) | |
-| 11 | Measurement: `p24b-post-1..3` (and a control if the kernel changed); `docs/experiments/phase-24b-results.md` | Exits 5, 6 and 8 met, or each miss recorded and taken back to design | 10 | Pending | |
+| 11 | Measurement: `p24b-post-1..3` (and a control if the kernel changed); `docs/experiments/phase-24b-results.md` | Exits 5, 6 and 8 met, or each miss recorded and taken back to design | 10 | Done (note 14; two misses recorded) | |
 
 **Size.** Estimates, mechanical lines included: 0 about 300; 1 about 350 (100 mechanical); 2
 about 550 (200 mechanical); 3 about 300; 4a about 250; 4b about 250; 4c about 300; 5 about 250;
@@ -1561,6 +1567,41 @@ Clarifications made during implementation (added by implementation commits).
       bound mutants fail (L4). The patch-size test pins the price patch at 37 bytes (L5).
     - **DoD** (items 9 and 10 together): every step passed on the first run, `NEXDB_LSM_TINY`
       included (nextest 920 s, tiny 876 s).
+14. **Item 11.** The measurement ([results](../experiments/phase-24b-results.md)).
+    - **Runs:** `p24b-pre-1..3` (suite `facets`, `4e9fcd7`) and `p24b-post-1..3` (suite
+      `facets-multi`, `2574915`), all status `ok`, kernel `6.1.0-56-cloud-amd64` in all six,
+      so no control run. Medians of three against medians of three.
+    - **Met:** every deterministic e-shop line in every post run (1.000 root captures per
+      facet operation, index applies per commit 0.143 × pre, rows fetched per facet 3.5 as
+      pre, 0 dirty inserts at the plain positions, the stock position at 0.0144 per
+      stock-changing commit); the price position per price change (1.00 ×); the facet
+      p50 and p99, the writers' and history's p50s; the closed loop's ops/s and facet p99;
+      `facet-sel`'s automatic-choice gate at every point of both gated tables in every run of
+      both variants; the forced `Bitmap` counts at every point of both variants; the forced
+      bitmap lookup at every point with `--multi`; every exit 8 gate.
+    - **Missed:** the paced `facet_global` p50, 39.1 against 34.4 µs (1.135 ×, gate
+      ≤ 1.1 ×; one capture of a seven-position root in both shapes, cause not measured), and
+      the forced bitmap lookup on the row table at 1 % without `--multi`, 17.41 against
+      14.56 ms (1.196 ×, gate ≤ 1.15 ×; that point's single runs spread 14.4–18.8 ms, and
+      the `--multi` variant is 0.775 × there). Neither gate is moved.
+    - **M2's question answered by the runs:** no prune ran in any measured window (prune
+      installs 0 at every position), so D only grows and a dirty insert is a row's first
+      band change in the run. The price line is 209 of 486 on both sides by construction
+      (the same band decision on a deterministic workload); it confirms the banded position
+      decides exactly as the derived column did, but it cannot separate the shapes.
+
+## Outcome
+
+| Exit | Outcome |
+| --- | --- |
+| 1 Bands | Met: `Bands` validation and `band_of` tests, the dirty-on-change band model on three storages, one test per M5 site (items 1–3, notes 2–4). |
+| 2 Multi-column indexes | Met: one writer and one apply per commit (`index apply/commit` 0.36 against 2.52 in the e-shop, cost model 1/7), the per-position patch rule live and in replay, per-position D and counters, one capture, one build scan (items 4a–4c, 5, notes 5–8). |
+| 3 Reads over positions | Met: the band-oracle property tests of the engine and the query layer on three storages, the planner's lowest unbanded position, `select_bands` / `count_bands` on the three paths, `FacetCounts::bands`, the `explain_facets` golden (items 7–8, notes 10–11). |
+| 4 Format generation | Met: the v5 manifest, format-6 segments, payload 5 and index file v2 with rules X1–X11, the format gates, the v1-file rebuild, multi-position and banded index files persisted and loaded (items 2, 5, 6, notes 3, 8, 9). |
+| 5 E-shop | Met except the paced `facet_global` p50 (1.135 × pre, gate ≤ 1.1 ×), recorded as missed. Every deterministic line met in every post run ([results](../experiments/phase-24b-results.md#the-e-shop-exit-5)). |
+| 6 `facet-sel` | The automatic-choice gate and the forced counts gate met in every run of both variants; the forced lookup gate met with `--multi` and at every point without it except the row table at 1 % (1.196 ×), recorded as missed. |
+| 7 Correctness | Met: the full DoD with loom and `NEXDB_LSM_TINY` at the measured commit, the model differential with the `lines` facet index, the crash-loop campaigns (600 and 1 200 runs, no failure), the loom two-position prune variant, the cross-check (items 6, 9, notes 9, 12). |
+| 8 No regression | Met: every `lsm-reads` gate, the commit p50 (0.993 ×), `explain` of Q1–Q3 unchanged. |
 
 ## Review log
 
@@ -1640,4 +1681,30 @@ Clarifications made during implementation (added by implementation commits).
 
 ## Retro
 
-Filled in at phase close.
+- **Equal counts are not a gate.** The price- and stock-position lines met their gates by
+  construction: no prune ran in the e-shop's windows, so D only grew and a dirty insert was a
+  row's first band change, the same on both sides. The lines prove the banded position decides
+  exactly as the derived column did, which is what the cost model said. They could not have
+  shown a regression. A dirty-set gate should say whether prunes run in its window, and the
+  report now carries the change ratio and the prune installs to show it (M2).
+- **What the shape changed, it changed as modelled.** One capture per facet operation (from
+  six), one apply per products commit (0.143 × applies per commit), one build scan (load
+  0.85 ×), WAL bytes 0.957 ×; each of these with a cost model is within it (applies 1/7, WAL
+  0.95–0.98 ×), and the deterministic ones are equal in every run. The facet itself stayed at
+  1.01 × p50, within the latency cost model's 0.95–1.0 × (one capture, the same container
+  work) up to the runs' spread.
+- **Two latency gates missed at small absolute size.** The `facet_global` p50 rose by about
+  5 µs on a 35 µs operation that the shape change touches only through its plan. The 1 % row
+  lookup's runs spread more widely than its 15 % margin, while the same point with `--multi`
+  was faster than pre. Microsecond gates on small operations need either more samples or a
+  margin set from the pre runs' own spread; that is input for the next phase's specs, not a
+  reason to move these.
+- **Reviews kept finding test oracles that could not fail.** The rounds after items 5–6, 7–8
+  and 9–10 each found a check that passed by construction (an aggregate fallback count, a
+  vacuous non-vacuity assertion, forced paths allowed to refuse anything, bounds no test
+  pinned), and one rule that read a mixed raw and band use silently. Each was fixed with a
+  mutant shown to fail. Asking "which mutant
+  would this catch?" in the item itself would have saved those rounds.
+- **For next phases:** time the e-shop's microsecond operations over more samples, or gate them
+  on the closed loop's p50 as well; give the e-shop a prune cadence in its window if a phase
+  needs to measure crossings rather than first entries.
