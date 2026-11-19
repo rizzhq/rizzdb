@@ -107,7 +107,10 @@ fn multi_column_and_banded_bitmap_indexes_are_refused_before_the_append() {
     ];
     for columns in &refused {
         match e.create_bitmap_index("m", T, columns) {
-            Err(Error::Unsupported { message }) => assert!(message.contains("m"), "{message}"),
+            Err(Error::Unsupported { message }) => assert!(
+                message.contains("\"m\"") && message.contains("not supported yet"),
+                "{message}"
+            ),
             other => panic!("{columns:?}: {other:?}"),
         }
         assert_eq!(e.wal_appended_bytes(), wal, "{columns:?}: nothing appended");

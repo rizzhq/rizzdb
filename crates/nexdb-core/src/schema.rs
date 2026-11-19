@@ -505,6 +505,14 @@ impl IndexDef {
         }
     }
 
+    /// An ordered index's columns, borrowed (empty for a bitmap index).
+    pub fn ordered_columns(&self) -> &[ColumnId] {
+        match &self.kind {
+            IndexKind::Ordered { columns, .. } => columns,
+            IndexKind::Bitmap { .. } => &[],
+        }
+    }
+
     /// A bitmap index's positions.
     ///
     /// # Panics
@@ -1185,6 +1193,7 @@ mod tests {
         let def = ordered(&[1, 0], true);
         assert_eq!(def.columns(), [ColumnId::new(1), ColumnId::ZERO]);
         assert!(def.is_ordered() && def.is_unique());
+        assert_eq!(def.ordered_columns(), [ColumnId::new(1), ColumnId::ZERO]);
         let bitmap = IndexDef::bitmap(IndexId::ZERO, "b", TableId::ZERO, ColumnId::ZERO);
         assert_eq!(bitmap.columns(), [ColumnId::ZERO]);
         assert_eq!(bitmap.bitmap_column(), ColumnId::ZERO);
@@ -1228,7 +1237,7 @@ mod tests {
             Err(Error::InvalidSchema { message }) => message,
             other => panic!("expected InvalidSchema, got {other:?}"),
         };
-        let seven = def(vec![
+        let repeated = def(vec![
             plain(1),
             plain(2),
             banded(3, vec![Value::decimal(1_000, 2).unwrap()]),
@@ -1236,7 +1245,7 @@ mod tests {
             banded(5, vec![Value::timestamp_micros(0).unwrap()]),
             banded(1, vec![int(1)]),
         ]);
-        assert!(message(seven, &table).contains("repeated"));
+        assert!(message(repeated, &table).contains("repeated"));
         let six = def(vec![
             plain(1),
             plain(2),

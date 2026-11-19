@@ -987,6 +987,13 @@ Clarifications made during implementation (added by implementation commits).
      `InvalidSchema` before the refusal.
    - **Mechanical:** the `IndexKind::Bitmap` literals in tests and fixtures (ten files)
      become `columns: vec![BitmapColumn::plain(..)]`.
+   - **Review of item 1:** the refusal test asserts the index name in quotes and "not
+     supported yet". `IndexDef::ordered_columns()` borrows an ordered index's columns again
+     (`nexdb-query`'s plan no longer allocates through `columns()`). `Bands::decoded` stays
+     public (the codec is in `nexdb-log`) and is documented as unchecked. `band_of` saturates
+     at 255 instead of panicking, and `admits` refuses 300 or unordered decoded bounds
+     (`bands::tests`); the catalog-replay corruption test (item 2) reaches `admits`. Nits:
+     the `repeated` variable in `bitmap_index_rules`, no second sort in the proptest.
 3. **Item 2.** The format generation; behaviour unchanged for one-position, unbanded indexes.
    - **Gates:** `MANIFEST_V5_MAGIC` (`NXMAN\0\0\x05`) is written and read. A CRC-valid
      format 4 manifest is `Unsupported` with `MANIFEST_V4_UNSUPPORTED` ("a database written
@@ -1224,6 +1231,10 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review round 2 (L3, low) | Item 6 lifted only the multi-column half of the unpersisted rule | Item 6 lifts both: several positions and banded one-position indexes (exit 4, item 6) |
 | spec | agent review round 2 (L4, low) | (no change requested) | No change |
 | spec | agent review round 2 (ADR) | ADR 0033 decision 2 said only "own cursor and keep-sets" | Decision 2 now reads: each position has its own cursor and keep-sets; `lower` and the prune point are index-wide |
+| 1 | agent review (low) | `tests/index.rs` refusal loop asserted `contains("m")` (vacuous) | Asserts `"m"` in quotes and "not supported yet" (note 2) |
+| 1 | agent review (low) | `plan.rs:428` allocated an ordered index's columns through `columns()` | `IndexDef::ordered_columns()` borrows (note 2) |
+| 1 | agent review (low) | `Bands::decoded` public and unchecked: `band_of` could panic past 255 bounds, wrong when unsorted | Documented unchecked, `band_of` saturates, `admits` tests with bad decoded bounds; replay test reaches `admits` (note 2) |
+| 1 | agent review (nit) | `seven` held six positions; a redundant sort after a `BTreeSet` | Renamed `repeated`; sort removed (note 2) |
 
 ## Retro
 

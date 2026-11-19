@@ -425,7 +425,7 @@ fn ordered_scan(
         .iter()
         .filter(|i| i.is_ordered() && reader.index_readable(i.id))
     {
-        let cols = &index.columns()[..];
+        let cols = index.ordered_columns();
         let mut eq = Vec::new();
         for c in cols {
             match conjuncts
