@@ -48,7 +48,8 @@ use crate::txn::{Txn, WriteOp, overlay};
 /// prune at `H`").
 pub(crate) const PRUNE_INSTALL_CONTAINERS: u64 = 64;
 
-/// The size trigger of the index task's prune: `|D|` above `max(this, rows / 8)`.
+/// The size trigger of the index task's prune, per position: `|D_p|` above `max(this,
+/// rows / 8)`.
 pub(crate) const PRUNE_TRIGGER_MIN: u64 = 4_096;
 
 /// One position's state in a root (Phase 24b, ADR 0033 decision 2): its bitmaps, D and D's
@@ -301,7 +302,8 @@ pub struct IndexStats {
     pub prune_rows_skipped: AtomicUsize,
     /// Prune passes GC skipped because the index's task held its maintenance mutex.
     pub prunes_busy: AtomicUsize,
-    /// Prune passes the index task ran because D was large (the size trigger).
+    /// Index task steps that pruned because a position's D was large (the size trigger, per
+    /// position since Phase 24b): one per task step, however many positions it prunes.
     pub size_prunes: AtomicUsize,
     /// Rows that left D in a prune install.
     pub rows_cleaned: AtomicUsize,
@@ -1975,8 +1977,9 @@ pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<IndexShared>>>;
 
 impl EngineInner {
     /// One task step of an index (the caller holds its maintenance mutex): the handover while
-    /// not attached; once attached, a per-row prune pass when D is large (`|D| > max(4 096,
-    /// rows / 8)`) at the version horizon GC last pruned the authorities at, loaded fresh
+    /// not attached; once attached, a per-row prune pass of each position whose D is large
+    /// (`|D_p| > max(4 096, rows / 8)`, Phase 24b) at the version horizon GC last pruned the
+    /// authorities at, loaded fresh
     /// (Phase 11 spec, "Per-row prune at `H`"). Returns whether it made progress (a prune
     /// that removed nothing, e.g. while the horizon is held, is no progress).
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
@@ -3270,7 +3273,8 @@ mod tests {
         );
     }
 
-    /// The index task prunes when D is large (`|D| > max(4 096, rows / 8)`), at the version
+    /// The index task prunes a position when its D is large (`|D_p| > max(4 096, rows / 8)`,
+    /// Phase 24b: per position), at the version
     /// horizon GC last pruned the authorities at, loaded fresh at every pass: here GC skipped
     /// the index (its maintenance mutex was held) after publishing the horizon. Below the
     /// trigger, and when nothing is prunable, the step is idle.
@@ -3909,7 +3913,7 @@ mod tests {
         prune_pass(&e, pin.snapshot().read_ts, || {});
         assert_eq!(bits_of(&e, 100), [Value::Int64(0), Value::Int64(1)]);
         assert_eq!(lens(&e), [3, rows as usize]);
-        check_superset(&e, pin.snapshot().read_ts);
+        assert!(check_superset(&e, pin.snapshot().read_ts));
         drop(pin);
         // The index task at the version horizon: only `D_w` is above the trigger.
         let horizon = e.visible_ts();
@@ -4892,20 +4896,20 @@ pub(crate) mod loom_tests {
         /// One prune install step at `horizon`: the batch from a root, the keep-sets from the
         /// authority (no lock held), the install under the section.
         pub fn prune(&self, horizon: Timestamp) {
-            self.prune_position(0, horizon);
+            let _selected = self.prune_position(0, horizon);
         }
 
-        /// [`Self::prune`] of position `p` (Phase 24b).
-        pub fn prune_position(&self, p: usize, horizon: Timestamp) {
+        /// [`Self::prune`] of position `p` (Phase 24b). Returns the rows its batch selected.
+        pub fn prune_position(&self, p: usize, horizon: Timestamp) -> usize {
             let batch = {
                 let root = self.shared.rep.root.load(&self.locks);
                 let Root::Live(root) = &*root else {
-                    return;
+                    return 0;
                 };
                 select_batch(root, p, horizon, &PruneCursor::default(), 8)
             };
             if batch.is_empty() {
-                return;
+                return 0;
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
             let keeps =
@@ -4927,6 +4931,7 @@ pub(crate) mod loom_tests {
             }
             drop(writer);
             drop(retired);
+            batch.len()
         }
 
         /// Row 0's category at `ts` from the authority.
@@ -5206,6 +5211,11 @@ pub(crate) mod loom_tests {
                 row("a", 1),
             );
             model.commit_row(3, row("a", 20));
+            let at_two = [
+                model.code_at(0, Timestamp::new(2)),
+                model.code_at(1, Timestamp::new(2)),
+            ];
+            assert_eq!(at_two, [Some(Value::text("a")), Some(Value::Int64(0))]);
             let m = model.clone();
             let committer = loom::thread::spawn(move || m.commit_row(4, row("b", 25)));
             let m = model.clone();
@@ -5213,9 +5223,11 @@ pub(crate) mod loom_tests {
                 let at = Timestamp::new(2);
                 match m.shared.rep.covered(&m.locks, at) {
                     Ok(root) => {
-                        assert!(root.lower <= at);
-                        for p in 0..2 {
-                            assert_exact_or_dirty_at(&root, p, m.code_at(p, at).as_ref(), at);
+                        // Only the root before the install covers 2 (the install raises
+                        // `lower` to 3).
+                        assert_eq!(root.lower, at, "the root before the install");
+                        for (p, code) in at_two.iter().enumerate() {
+                            assert_exact_or_dirty_at(&root, p, code.as_ref(), at);
                         }
                     }
                     Err(coverage) => assert!(
@@ -5224,7 +5236,7 @@ pub(crate) mod loom_tests {
                     ),
                 }
             });
-            model.prune_position(1, Timestamp::new(3));
+            let selected = model.prune_position(1, Timestamp::new(3));
             committer.join().unwrap();
             reader.join().unwrap();
             let root = model
@@ -5251,6 +5263,32 @@ pub(crate) mod loom_tests {
                     .get(&Value::Int64(1))
                     .is_some_and(|b| b.contains(0)),
                 "position 1 lost the bit of its kept band"
+            );
+            // Review of item 4c: the keep-set at 3 is {band 1} (the version visible at 3 and
+            // newer), so an install that handles row 0 removes band 0's bit. It does not when
+            // commit 4 moved row 0 in D_1's order before the batch selection (nothing
+            // selected) or changed it after the keep-set capture (skipped); row 0 then stays
+            // in D_1. Otherwise row 0 leaves D_1 or keeps only band 1.
+            let skipped = lock(&model.section)
+                .stats
+                .prune_rows_skipped
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0;
+            let band0 = root
+                .position(1)
+                .bitmaps
+                .get(&Value::Int64(0))
+                .is_some_and(|b| b.contains(0));
+            let in_d1 = root.position(1).dirty.contains(0);
+            assert!(
+                !band0 || skipped || selected == 0,
+                "band 0's bit kept by an install that handled row 0"
+            );
+            assert!(!band0 || in_d1, "a row with a stale bit stays in D_1");
+            assert!(!skipped || in_d1, "a skipped row stays in D_1");
+            assert!(
+                root.lower >= Timestamp::new(3) || selected == 0,
+                "the install raised lower"
             );
         });
     }
