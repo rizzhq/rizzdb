@@ -383,6 +383,23 @@ fn main() {
             let n = usize::try_from(arg("--commits", 3_000_000)).expect("commits");
             experiments::help_tail(n, seed);
         }
+        Some("facet-plan") => {
+            // Phase 25a item A2 (local only): `facet_plan` over seven positions against one.
+            let engine = nexdb_txn::Engine::create(
+                std::sync::Arc::new(SimVfs::new(seed)),
+                nexdb_bench::eshop::config(nexdb_txn::EngineConfig::default()),
+            )
+            .expect("create");
+            let products = i64::try_from(arg("--products", 200_000)).expect("products");
+            let shop = nexdb_bench::eshop::setup(&engine, products, seed);
+            let report = nexdb_bench::eshop::facet_plan_measure(
+                &engine,
+                &shop,
+                usize::try_from(arg("--ops", 20_000)).expect("ops"),
+                usize::try_from(arg("--rounds", 7)).expect("rounds"),
+            );
+            println!("{report:#?}");
+        }
         Some("eshop") => eshop(seed),
         Some("eshop-analytics") => eshop_analytics(seed),
         Some("scan-costs") => {
@@ -401,7 +418,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

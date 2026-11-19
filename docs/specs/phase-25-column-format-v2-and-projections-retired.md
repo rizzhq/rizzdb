@@ -1980,8 +1980,8 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Implemented (note 1; pre runs pending) | `2738aa4` |
-| A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Implemented (note 2) | |
-| A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Pending | |
+| A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Implemented (note 2) | `01cc135` |
+| A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Implemented (note 3; the rule does not fire; the 1 % profile waits for `p25-pre`) | |
 | A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Pending | |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Pending | |
 | A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5) | A4 | Pending | |
@@ -2308,6 +2308,31 @@ Clarifications made during implementation (added by implementation commits).
      orphan survives the next install (`assert_no_kept_orphan_survives`). The `v2_tests.rs`
      tests use `defer_orphans`, new in this item, so at the parent commit they fail to compile;
      the `tests/lsm.rs` test is the assertion-level "fails before".
+3. **Item A2: `facet_plan` measured; the trim rule does not fire** (exit 6, row 27(a); findings
+   M14, L7). `nexdb-experiment facet-plan --ops N [--rounds K]` (`eshop::facet_plan_measure`,
+   local only): the e-shop at 200 000 products on `SimVfs`, one read-only transaction,
+   `facet_counts_filtered` in `facet_global`'s shape (one counted position, `color`, no filter)
+   over the seven-position `products_facets` and over a one-position `products_color` index
+   created for the measurement (both answer the same counts, checked), and `facet_plan` alone
+   (`Txn::facet_plan_only`, `#[doc(hidden)]`, measurement only). 20 000 operations per case and
+   round, 7 rounds interleaved, medians, release build:
+
+   | Run | whole, 7 / 1 positions | `facet_plan`, 7 / 1 | `D` | `P` | Rule |
+   | --- | --- | --- | --- | --- | --- |
+   | seed 1 | 3.08 / 3.02 µs | 0.64 / 0.55 µs | +60 ns | +86 ns | `P` < 1 µs: does not fire |
+   | seed 2 | 3.58 / 3.96 µs | 0.93 / 0.70 µs | −385 ns | +232 ns | `D` ≤ 0: does not fire |
+
+   - **The trim does not land**, so there is no allocation test. `facet_plan` itself costs
+     0.55–0.93 µs locally, of which the seven positions add 0.09–0.23 µs: far below the
+     gateway's 4.7 µs gap (34.4 → 39.1 µs). The whole local operation (3–4 µs) is also an order
+     below the gateway's paced p50 (the e-shop's operation adds a `begin_read_only` per
+     operation and runs under the paced load), so the gap does not reproduce locally.
+   - **Row 27(a)** is read on the gateway as exit 6 says: closed if post's paced `facet_global`
+     p50 is ≤ 37.8 µs on the same kernel; otherwise it stays open for Phase 27 with this
+     breakdown and, since the rule did not fire, is re-deferred to P3's query engine (D3).
+   - **The 1 % profile** (A2's second part) waits for `p25-pre-1..3`'s repeat of the 1 % row
+     lookup point (exit 6): it runs only if their median is above 16.74 ms.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
