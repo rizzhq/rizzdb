@@ -1,0 +1,606 @@
+//! Encoding tests (Phase 25 spec, test plan "Encodings", item A3): round trips and random access
+//! against the decoded column, gather and select against decode-then-filter, the writer's
+//! choice, one case per rule and mode, a fuzz of the structural check, the trust boundary of a
+//! gather-only read, and golden bytes per encoding. Per-entry DICT `select` (A7), RLE (A8) and
+//! the fused check across a scan's slices (A6b) are tested with their items.
+
+use super::*;
+use nexdb_core::{Decimal, Json};
+use proptest::prelude::*;
+use std::ops::Bound;
+
+fn spec(data_type: DataType, nullable: bool) -> ColumnSpec {
+    ColumnSpec {
+        data_type,
+        nullable,
+    }
+}
+
+fn column(t: DataType, values: &[Value]) -> Column {
+    let mut c = Column::with_capacity(t, values.len());
+    for v in values {
+        c.push(v);
+    }
+    c
+}
+
+fn encode(s: ColumnSpec, values: &[Value]) -> (Encoding, Arc<[u8]>) {
+    let mut out = Vec::new();
+    let e = encode_slot(s, &column(s.data_type, values), &mut out);
+    (e, out.into())
+}
+
+fn decoded(c: &ValueChunk) -> Vec<Value> {
+    let mut col = Column::with_capacity(c.spec.data_type, c.len());
+    c.decode_range(0..c.len(), &mut col, None).unwrap();
+    (0..col.len()).map(|i| col.get(i)).collect()
+}
+
+/// A chunk with its CRC recomputed after `edit` changed its body.
+fn resealed(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Arc<[u8]> {
+    let mut body = bytes[..bytes.len() - 4].to_vec();
+    edit(&mut body);
+    let crc = crc32c::crc32c(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    body.into()
+}
+
+/// The types the property tests cover, with a value generator each (`k`: a small seed, so
+/// repeats give dictionaries).
+const TYPES: [DataType; 7] = [
+    DataType::Int64,
+    DataType::Decimal {
+        precision: 9,
+        scale: 2,
+    },
+    DataType::Date,
+    DataType::Float64,
+    DataType::Bool,
+    DataType::Text,
+    DataType::Json,
+];
+
+fn value_of(t: DataType, k: u32, wide: bool) -> Value {
+    let n = if wide {
+        i64::from(k).wrapping_mul(1_000_003) - 7_000_000
+    } else {
+        i64::from(k % 5)
+    };
+    match t {
+        DataType::Int64 => Value::Int64(if wide && k.is_multiple_of(7) {
+            i64::MIN + i64::from(k)
+        } else {
+            n
+        }),
+        DataType::Decimal { scale, .. } => {
+            Value::Decimal(Decimal::new(n % 999_999_999, scale).unwrap())
+        }
+        DataType::Date => Value::date_days(i32::try_from(n % 100_000).unwrap()).unwrap(),
+        DataType::Float64 => Value::Float64(F64::new(n as f64 / 3.0)),
+        DataType::Bool => Value::Bool(k.is_multiple_of(3)),
+        DataType::Text => Value::text(&format!("v{}{}", n, "é".repeat((k % 3) as usize))),
+        DataType::Json => Value::Json(Json::parse(&format!("{{\"a\":{n}}}")).unwrap()),
+        _ => unreachable!(),
+    }
+}
+
+fn values_strategy() -> impl Strategy<Value = (usize, Vec<Option<u32>>, bool)> {
+    (
+        0..TYPES.len(),
+        proptest::collection::vec(proptest::option::weighted(0.8, 0u32..40), 0..300),
+        any::<bool>(),
+    )
+}
+
+fn materialize(t: DataType, seeds: &[Option<u32>], wide: bool) -> Vec<Value> {
+    seeds
+        .iter()
+        .map(|s| s.map_or(Value::Null, |k| value_of(t, k, wide)))
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Every encoding round-trips through a full check, per physical type, with NULL patterns
+    /// and `q = 0`.
+    #[test]
+    fn round_trip_every_encoding((ty, seeds, wide) in values_strategy()) {
+        let t = TYPES[ty];
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let (e, bytes) = encode(s, &values);
+        let c = ValueChunk::full(bytes, s, u32::try_from(values.len()).unwrap()).unwrap();
+        prop_assert_eq!(c.encoding(), e);
+        prop_assert_eq!(c.checked(), Checked::Full);
+        prop_assert_eq!(decoded(&c), values.clone());
+        let nonnull: Vec<&Value> = values.iter().filter(|v| **v != Value::Null).collect();
+        let zone = crate::colblock::zoned(t)
+            .then(|| Zone::of(&nonnull, u32::try_from(values.len() - nonnull.len()).unwrap()));
+        c.check_zone(zone.as_ref()).unwrap();
+        // The fused check over slices of 1, 7 and the rest equals the full check.
+        let mut f = FusedCheck::new(&c);
+        let mut col = Column::with_capacity(t, values.len());
+        let n = values.len();
+        let cuts = [0, 1.min(n), 8.min(n), n];
+        for w in cuts.windows(2) {
+            c.decode_range(w[0]..w[1], &mut col, Some(&mut f)).unwrap();
+        }
+        prop_assert!(f.complete(&c));
+        f.finish(&c, zone.as_ref()).unwrap();
+    }
+
+    /// `get(i)` equals `decode_range(0..n)[i]` on a structural chunk.
+    #[test]
+    fn random_access_equals_decode((ty, seeds, wide) in values_strategy()) {
+        let t = TYPES[ty];
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let (_, bytes) = encode(s, &values);
+        let c = ValueChunk::structural(bytes, s, u32::try_from(values.len()).unwrap()).unwrap();
+        let all = decoded(&c);
+        for (i, v) in all.iter().enumerate() {
+            prop_assert_eq!(&c.get(i).unwrap(), v);
+            prop_assert_eq!(c.is_valid(i), *v != Value::Null);
+        }
+    }
+
+    /// `gather(sel)` equals decode-then-gather.
+    #[test]
+    fn gather_equals_decode_then_gather(
+        (ty, seeds, wide) in values_strategy(),
+        mask in proptest::collection::vec(any::<bool>(), 300),
+    ) {
+        let t = TYPES[ty];
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let (_, bytes) = encode(s, &values);
+        let c = ValueChunk::structural(bytes, s, u32::try_from(values.len()).unwrap()).unwrap();
+        let sel: Vec<u32> = (0..values.len()).filter(|i| mask[*i]).map(|i| i as u32).collect();
+        let mut col = Column::with_capacity(t, sel.len());
+        c.gather(&sel, &mut col).unwrap();
+        let got: Vec<Value> = (0..col.len()).map(|i| col.get(i)).collect();
+        let want: Vec<Value> = sel.iter().map(|i| values[*i as usize].clone()).collect();
+        prop_assert_eq!(got, want);
+    }
+
+    /// `select(range)` equals filtering the decoded values with `ValueRange::matches` (open,
+    /// closed and NULL bounds), and counts one evaluation per non-NULL value.
+    #[test]
+    fn select_equals_matches_on_values(
+        (ty, seeds, wide) in values_strategy(),
+        lo in proptest::option::of(0u32..40),
+        hi in proptest::option::of(0u32..40),
+        incl in any::<(bool, bool)>(),
+        from in 0usize..300,
+    ) {
+        let t = TYPES[ty];
+        if t == DataType::Json {
+            return Ok(()); // no ranges on Json
+        }
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let (_, bytes) = encode(s, &values);
+        let c = ValueChunk::structural(bytes, s, u32::try_from(values.len()).unwrap()).unwrap();
+        let bound = |k: Option<u32>, inc: bool| match k {
+            None => Bound::Unbounded,
+            Some(k) if inc => Bound::Included(value_of(t, k, wide)),
+            Some(k) => Bound::Excluded(value_of(t, k, wide)),
+        };
+        let range = ValueRange {
+            column: nexdb_core::ColumnId::ZERO,
+            lower: bound(lo, incl.0),
+            upper: bound(hi, incl.1),
+        };
+        let from = from.min(values.len());
+        let mut sel = Vec::new();
+        let evals = c.select(&range, from..values.len(), &mut sel, None).unwrap();
+        let want: Vec<u32> = (from..values.len())
+            .filter(|i| values[*i] != Value::Null && range.matches(&values[*i]))
+            .map(|i| i as u32)
+            .collect();
+        prop_assert_eq!(sel, want);
+        let nonnull = values[from..].iter().filter(|v| **v != Value::Null).count() as u64;
+        prop_assert_eq!(evals, nonnull);
+    }
+
+    /// The writer picks the smallest admissible encoding, ties FOR, FLOAT, BOOL < DICT < PLAIN.
+    #[test]
+    fn writer_chooses_the_smallest_encoding((ty, seeds, wide) in values_strategy()) {
+        let t = TYPES[ty];
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let col = column(t, &values);
+        let lengths = candidate_lengths(s, &col);
+        let rank = |e: Encoding| match e {
+            Encoding::For | Encoding::Float | Encoding::Bool => 0,
+            Encoding::Rle => 1,
+            Encoding::Dict => 2,
+            Encoding::Plain => 3,
+        };
+        let best = lengths.iter().min_by_key(|(e, l)| (*l, rank(*e))).unwrap().0;
+        let mut out = Vec::new();
+        prop_assert_eq!(encode_slot(s, &col, &mut out), best);
+        if values.iter().all(|v| *v == Value::Null) {
+            prop_assert_eq!(best, Encoding::base_of(t.physical()));
+        }
+    }
+
+    /// The same over valid chunks with one byte changed (and the CRC recomputed), which
+    /// reaches the deeper rules.
+    #[test]
+    fn structural_check_bounds_every_mutated_access(
+        (ty, seeds, wide) in values_strategy(),
+        at in any::<usize>(),
+        byte in any::<u8>(),
+    ) {
+        let t = TYPES[ty];
+        let values = materialize(t, &seeds, wide);
+        let s = spec(t, true);
+        let (_, bytes) = encode(s, &values);
+        let at = at % (bytes.len() - 4);
+        let bad = resealed(&bytes, |b| b[at] = byte);
+        let puts = u32::try_from(values.len()).unwrap();
+        if let Ok(c) = ValueChunk::structural(bad.clone(), s, puts) {
+            for i in 0..c.len() {
+                let _ = c.get(i);
+            }
+            let mut f = FusedCheck::new(&c);
+            let _ = c.decode_range(0..c.len(), &mut Column::with_capacity(t, c.len()), Some(&mut f));
+            let _ = f.finish(&c, None);
+        }
+        let _ = ValueChunk::full(bad, s, puts);
+    }
+
+    /// A fuzz test: random bytes under a valid CRC never panic or read out of bounds, whatever
+    /// the structural check answers, and nothing a structural chunk hands out panics.
+    #[test]
+    fn structural_check_bounds_every_access(
+        ty in 0..TYPES.len(),
+        body in proptest::collection::vec(any::<u8>(), 0..120),
+        head in (0u8..8, 0u8..3),
+        puts in 0u32..40,
+    ) {
+        let mut body = body;
+        body.insert(0, head.1);
+        body.insert(0, head.0);
+        let crc = crc32c::crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        let t = TYPES[ty];
+        if let Ok(c) = ValueChunk::structural(body.into(), spec(t, true), puts) {
+            let n = c.len();
+            for i in 0..n {
+                let _ = c.get(i);
+            }
+            let mut col = Column::with_capacity(t, n);
+            let mut f = FusedCheck::new(&c);
+            let _ = c.decode_range(0..n, &mut col, Some(&mut f));
+            let _ = f.finish(&c, None);
+            let sel: Vec<u32> = (0..n as u32).step_by(2).collect();
+            let _ = c.gather(&sel, &mut Column::with_capacity(t, n));
+            if t != DataType::Json {
+                let r = ValueRange { column: nexdb_core::ColumnId::ZERO, lower: Bound::Unbounded, upper: Bound::Unbounded };
+                let _ = c.select(&r, 0..n, &mut Vec::new(), None);
+            }
+        }
+    }
+}
+
+fn i(v: i64) -> Value {
+    Value::Int64(v)
+}
+
+fn le(v: u64) -> [u8; 8] {
+    v.to_le_bytes()
+}
+
+/// Golden bytes per encoding, written by hand (bodies; the CRC is `crc32c` of the body).
+#[test]
+fn golden_bytes_per_encoding() {
+    let check = |s: ColumnSpec, values: &[Value], want_enc: Encoding, body: &[u8]| {
+        let (e, bytes) = encode(s, values);
+        assert_eq!(e, want_enc, "{values:?}");
+        assert_eq!(&bytes[..bytes.len() - 4], body, "{values:?}");
+        let crc = crc32c::crc32c(body).to_le_bytes();
+        assert_eq!(&bytes[bytes.len() - 4..], &crc);
+        let c = ValueChunk::full(bytes, s, u32::try_from(values.len()).unwrap()).unwrap();
+        assert_eq!(decoded(&c), values);
+    };
+    // FOR: [5, 7] → bias(5) as base, width 2, deltas 0 and 2 → 0b1000.
+    let mut b = vec![1, 0];
+    b.extend_from_slice(&le(5 ^ BIAS));
+    b.extend_from_slice(&[2, 0x08]);
+    check(
+        spec(DataType::Int64, false),
+        &[i(5), i(7)],
+        Encoding::For,
+        &b,
+    );
+    // FOR with a NULL: [5, NULL, 6] → nulls 1, validity 0b101, base bias(5), width 1, 0b10.
+    let mut b = vec![1, 1, 0b101];
+    b.extend_from_slice(&le(5 ^ BIAS));
+    b.extend_from_slice(&[1, 0b10]);
+    check(
+        spec(DataType::Int64, true),
+        &[i(5), Value::Null, i(6)],
+        Encoding::For,
+        &b,
+    );
+    // q = 0: all NULL → FOR with base 0, width 0.
+    let mut b = vec![1, 1, 0b00];
+    b.extend_from_slice(&le(0));
+    b.push(0);
+    check(
+        spec(DataType::Int64, true),
+        &[Value::Null, Value::Null],
+        Encoding::For,
+        &b,
+    );
+    // FLOAT: [1.5].
+    let mut b = vec![2, 0];
+    b.extend_from_slice(&le(1.5f64.to_bits()));
+    check(
+        spec(DataType::Float64, false),
+        &[Value::Float64(F64::new(1.5))],
+        Encoding::Float,
+        &b,
+    );
+    // BOOL: [true, false, true] → 0b101.
+    check(
+        spec(DataType::Bool, false),
+        &[Value::Bool(true), Value::Bool(false), Value::Bool(true)],
+        Encoding::Bool,
+        &[3, 0, 0b101],
+    );
+    // DICT I64: [0, 1e9] × 4 → k 2, entries FOR [bias 0, bias 1e9] (width 30, 8 bytes), code
+    // width 1, codes 0b10101010.
+    let mut vals = Vec::new();
+    for _ in 0..4 {
+        vals.push(i(0));
+        vals.push(i(1_000_000_000));
+    }
+    let mut b = vec![4, 0, 2, 0, 0, 0];
+    b.extend_from_slice(&le(BIAS));
+    b.push(30);
+    let mut packed = Vec::new();
+    pack([0u64, 1_000_000_000], 30, &mut packed);
+    b.extend_from_slice(&packed);
+    b.extend_from_slice(&[1, 0b1010_1010]);
+    check(spec(DataType::Int64, false), &vals, Encoding::Dict, &b);
+    // PLAIN Text: ["a", "bc"] → offsets FOR [0, 1, 3] (base 0, width 2, 0b11_01_00), "abc".
+    let mut b = vec![5, 0];
+    b.extend_from_slice(&le(0));
+    b.extend_from_slice(&[2, 0b11_01_00]);
+    b.extend_from_slice(b"abc");
+    check(
+        spec(DataType::Text, false),
+        &[Value::text("a"), Value::text("bc")],
+        Encoding::Plain,
+        &b,
+    );
+    // DICT Text: "xyz" × 8 → k 1, offsets FOR [0, 3] (width 2, 0b1100), "xyz", width 0.
+    let vals: Vec<Value> = (0..8).map(|_| Value::text("xyz")).collect();
+    let mut b = vec![4, 0, 1, 0, 0, 0];
+    b.extend_from_slice(&le(0));
+    b.extend_from_slice(&[2, 0b1100]);
+    b.extend_from_slice(b"xyz");
+    b.push(0);
+    check(spec(DataType::Text, false), &vals, Encoding::Dict, &b);
+    // PLAIN Json: [{"a":1}] → offsets [0, 7], the normalized text.
+    let j = Value::Json(Json::parse("{\"a\": 1}").unwrap());
+    let mut b = vec![5, 0];
+    b.extend_from_slice(&le(0));
+    b.extend_from_slice(&[3, 0b111_000]);
+    b.extend_from_slice(br#"{"a":1}"#);
+    check(spec(DataType::Json, false), &[j], Encoding::Plain, &b);
+}
+
+/// G16 (finding R2-L4): a planted overflowing base is G7 on every read, not a panic or a
+/// wrapped value.
+#[test]
+fn structural_reads_use_checked_addition() {
+    let s = spec(DataType::Int64, false);
+    let (_, bytes) = encode(s, &[i(0), i(3)]);
+    // base u64::MAX - 1 with deltas 0 and 3: the second overflows.
+    let bad = resealed(&bytes, |b| b[2..10].copy_from_slice(&le(u64::MAX - 1)));
+    let c = ValueChunk::structural(bad.clone(), s, 2).unwrap();
+    assert!(c.get(0).is_ok());
+    assert!(c.get(1).unwrap_err().starts_with("G7"));
+    let mut col = Column::with_capacity(DataType::Int64, 2);
+    assert!(
+        c.decode_range(0..2, &mut col, None)
+            .unwrap_err()
+            .starts_with("G7")
+    );
+    assert!(
+        c.gather(&[1], &mut Column::empty(DataType::Int64))
+            .unwrap_err()
+            .starts_with("G7")
+    );
+    assert!(ValueChunk::full(bad, s, 2).unwrap_err().starts_with("G7"));
+}
+
+/// The trust boundary (finding H4): a non-minimal FOR base under a valid CRC. A gather-only
+/// read accepts it and hands out the right values; a full check and a completed fused check
+/// reject it with G7.
+#[test]
+fn gather_only_read_trusts_the_base_under_the_crc() {
+    let s = spec(DataType::Int64, false);
+    let (_, bytes) = encode(s, &[i(10), i(11), i(13)]);
+    // Base one below the minimum, deltas 1, 2, 4 at width 3: the same values.
+    let bad = resealed(&bytes, |b| {
+        b.truncate(2);
+        b.extend_from_slice(&le(9 ^ BIAS));
+        b.push(3);
+        pack([1u64, 2, 4], 3, b);
+    });
+    let c = ValueChunk::structural(bad.clone(), s, 3).unwrap();
+    let mut col = Column::empty(DataType::Int64);
+    c.gather(&[0, 2], &mut col).unwrap();
+    assert_eq!((col.get(0), col.get(1)), (i(10), i(13)));
+    assert!(
+        ValueChunk::full(bad.clone(), s, 3)
+            .unwrap_err()
+            .starts_with("G7")
+    );
+    let mut f = FusedCheck::new(&c);
+    let mut col = Column::empty(DataType::Int64);
+    c.decode_range(0..1, &mut col, Some(&mut f)).unwrap();
+    c.decode_range(1..3, &mut col, Some(&mut f)).unwrap();
+    assert!(f.finish(&c, None).unwrap_err().starts_with("G7"));
+    // A gap abandons the fused check.
+    let mut f = FusedCheck::new(&c);
+    c.decode_range(1..3, &mut Column::empty(DataType::Int64), Some(&mut f))
+        .unwrap();
+    assert!(!f.alive());
+}
+
+/// One case per rule G1, G6–G9 and G11–G14 and its mode (structural at construction, full at
+/// `full`, value at the access, fused at `finish`). G10 (RLE) is item A8's.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn check_modes() {
+    let ints = spec(DataType::Int64, false);
+    let text = spec(DataType::Text, false);
+    let structural = |b: Arc<[u8]>, s: ColumnSpec, puts: u32, rule: &str| {
+        let e = ValueChunk::structural(b, s, puts).unwrap_err();
+        assert!(e.starts_with(rule), "{rule}: {e}");
+    };
+    let full_only = |b: Arc<[u8]>, s: ColumnSpec, puts: u32, rule: &str| {
+        let c = ValueChunk::structural(b.clone(), s, puts).expect("structurally sound");
+        let e = ValueChunk::full(b, s, puts).unwrap_err();
+        assert!(e.starts_with(rule), "{rule}: {e}");
+        c
+    };
+    // G1: a flipped bit.
+    let (_, good) = encode(ints, &[i(1), i(2)]);
+    let mut flipped = good.to_vec();
+    flipped[3] ^= 1;
+    structural(flipped.into(), ints, 2, "G1");
+    // G6: an unknown byte; FOR for Text; DICT where q = 0 needs the base encoding; RLE.
+    structural(resealed(&good, |b| b[0] = 9), ints, 2, "G6");
+    structural(resealed(&good, |b| b[0] = 1), text, 2, "G6");
+    let nulls = spec(DataType::Int64, true);
+    structural(
+        resealed(&encode(nulls, &[Value::Null]).1, |b| b[0] = 4),
+        nulls,
+        1,
+        "G6",
+    );
+    structural(resealed(&good, |b| b[0] = 6), ints, 2, "G6");
+    // G7 S: width 65; F: a non-minimal width.
+    structural(resealed(&good, |b| b[10] = 65), ints, 2, "G7");
+    let wide = resealed(&good, |b| {
+        b.truncate(10);
+        b.push(9);
+        pack([0u64, 1], 9, b);
+    });
+    full_only(wide, ints, 2, "G7");
+    // G8 S: k = 0, k > q; F: an unused entry, unsorted entries, a wrong code width; V: a code
+    // ≥ k.
+    let vals: Vec<Value> = (0..8)
+        .map(|k| i(if k % 2 == 0 { 0 } else { 1_000_000_000 }))
+        .collect();
+    let (e, dict) = encode(ints, &vals);
+    assert_eq!(e, Encoding::Dict);
+    structural(resealed(&dict, |b| b[2] = 0), ints, 8, "G8");
+    structural(resealed(&dict, |b| b[2] = 9), ints, 8, "G8");
+    let codes_at = dict.len() - 4 - 1;
+    full_only(resealed(&dict, |b| b[codes_at] = 0), ints, 8, "G8"); // entry 1 unused
+    let swapped = resealed(&dict, |b| {
+        // Entries [1e9, 0] stored as base 0 with deltas reversed: unsorted.
+        let mut p = Vec::new();
+        pack([1_000_000_000u64, 0], 30, &mut p);
+        b[6 + 9..6 + 9 + 8].copy_from_slice(&p);
+        b[codes_at] = 0b0101_0101;
+    });
+    full_only(swapped, ints, 8, "G8");
+    let k3 = resealed(&dict, |b| b[2] = 3); // k = 3 needs 3 entries: lengths off → structural
+    assert!(ValueChunk::structural(k3, ints, 8).is_err());
+    let width2 = resealed(&dict, |b| {
+        b[codes_at - 1] = 2;
+        b.truncate(codes_at);
+        pack([0u64, 1, 0, 1, 0, 1, 0, 1], 2, b);
+    });
+    full_only(width2, ints, 8, "G8");
+    // V: k = 1 with a code of 3 at width 2 (the structure is sound, the code is not).
+    let mut b = vec![4, 0, 1, 0, 0, 0];
+    b.extend_from_slice(&le(7 ^ BIAS));
+    b.push(0);
+    b.push(2);
+    b.push(0b11_00);
+    let bad_code = resealed(&[b, vec![0; 4]].concat(), |_| {});
+    let c = ValueChunk::structural(bad_code, ints, 2).unwrap();
+    assert!(c.get(0).is_ok());
+    assert!(c.get(1).unwrap_err().starts_with("G8"));
+    // G9 S: a first offset that is not 0, a last beyond the chunk; V: decreasing offsets.
+    let (_, plain) = encode(text, &[Value::text("ab"), Value::text("c")]);
+    structural(resealed(&plain, |b| b[2] = 1), text, 2, "G9");
+    structural(resealed(&plain, |b| b.truncate(b.len() - 1)), text, 2, "G9");
+    // V: offsets [0, 4, 3] over "abc": the ends are sound, the middle pairs are not.
+    let mut b = vec![5, 0];
+    b.extend_from_slice(&le(0));
+    b.push(3);
+    pack([0u64, 4, 3], 3, &mut b);
+    b.extend_from_slice(b"abc");
+    let c = ValueChunk::structural(resealed(&[b, vec![0; 4]].concat(), |_| {}), text, 2).unwrap();
+    assert!(c.get(0).unwrap_err().starts_with("G9"));
+    assert!(c.get(1).unwrap_err().starts_with("G9"));
+    let mut col = Column::empty(DataType::Text);
+    assert!(
+        c.decode_range(0..2, &mut col, None)
+            .unwrap_err()
+            .starts_with("G9")
+    );
+    // G11: a nulls byte 2; NULLs in a NOT NULL column; a bitmap with every bit set; padding.
+    let (_, n) = encode(nulls, &[i(1), Value::Null, i(2)]);
+    structural(resealed(&n, |b| b[1] = 2), nulls, 3, "G11");
+    structural(n.clone(), ints, 3, "G11");
+    structural(resealed(&n, |b| b[2] = 0b111), nulls, 3, "G11");
+    structural(resealed(&n, |b| b[2] = 0b1101), nulls, 3, "G11");
+    // G12 V: a date out of range; invalid UTF-8; JSON not normalized; a non-canonical float.
+    let dates = spec(DataType::Date, false);
+    let (_, d) = encode(dates, &[Value::date_days(1).unwrap()]);
+    let far = resealed(&d, |b| {
+        b[2..10].copy_from_slice(&le((i64::MAX as u64) ^ BIAS))
+    });
+    let c = ValueChunk::structural(far.clone(), dates, 1).unwrap();
+    assert!(c.get(0).unwrap_err().starts_with("G12"));
+    assert!(
+        ValueChunk::full(far, dates, 1)
+            .unwrap_err()
+            .starts_with("G12")
+    );
+    let utf = resealed(&plain, |b| {
+        let n = b.len();
+        b[n - 1] = 0xFF;
+    });
+    let c = ValueChunk::structural(utf, text, 2).unwrap();
+    assert!(c.get(1).unwrap_err().starts_with("G12"));
+    let json = spec(DataType::Json, false);
+    let (_, jb) = encode(json, &[Value::Json(Json::parse("1").unwrap())]);
+    let spaced = resealed(&jb, |b| {
+        let n = b.len();
+        b[n - 1] = b' ';
+    });
+    let c = ValueChunk::structural(spaced, json, 1).unwrap();
+    assert!(c.get(0).unwrap_err().starts_with("G12"));
+    let floats = spec(DataType::Float64, false);
+    let (_, fb) = encode(floats, &[Value::Float64(F64::new(0.0))]);
+    let negzero = resealed(&fb, |b| b[2..10].copy_from_slice(&le((-0.0f64).to_bits())));
+    let c = ValueChunk::structural(negzero, floats, 1).unwrap();
+    if F64::new(-0.0).get().to_bits() != (-0.0f64).to_bits() {
+        assert!(c.get(0).unwrap_err().starts_with("G12"));
+    }
+    // G13 F: a zone that is not tight (full check and fused finish).
+    let (_, z) = encode(ints, &[i(1), i(5)]);
+    let c = ValueChunk::full(z, ints, 2).unwrap();
+    let loose = Zone::of(&[&i(0), &i(5)], 0);
+    assert!(c.check_zone(Some(&loose)).unwrap_err().starts_with("G13"));
+    let mut f = FusedCheck::new(&c);
+    c.decode_range(0..2, &mut Column::empty(DataType::Int64), Some(&mut f))
+        .unwrap();
+    assert!(f.finish(&c, Some(&loose)).unwrap_err().starts_with("G13"));
+    // G14: trailing bytes.
+    structural(resealed(&good, |b| b.push(0)), ints, 2, "G14");
+}
