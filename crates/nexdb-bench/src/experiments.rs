@@ -3276,13 +3276,13 @@ fn facet_sel_table(name: &str) -> nexdb_core::TableDefInput {
 ///
 /// Phase 24b item 0 (exit 6): a timed pass times the engine call only (`execute_traced` or
 /// `nexdb_query::facets`); the conversion of the answer to rows and the result check are
-/// outside it ([`facet_sel_conversions`]). `multi` (`--multi`) asks for each table's `sel`,
-/// `half` and `f` as one three-position index; this build has no multi-column bitmap index,
-/// so it is refused (Phase 24b post adds it).
+/// outside it ([`facet_sel_conversions`]). `multi` (`--multi`) builds each table's `sel`,
+/// `half` and `f` as one three-position index (Phase 24b item 10) instead of three
+/// single-column indexes; the sweeps address its positions.
 ///
 /// # Errors
 ///
-/// `Unsupported` for `multi`.
+/// None at present (the `Result` kept from the build that refused `multi`).
 ///
 /// # Panics
 ///
@@ -3296,11 +3296,7 @@ pub fn facet_sel(
     multi: bool,
 ) -> nexdb_core::Result<Vec<FacetSelPoint>> {
     use nexdb_core::ColumnId;
-    if multi {
-        return Err(nexdb_core::Error::Unsupported {
-            message: "facet-sel --multi: this build has no multi-column bitmap index".to_owned(),
-        });
-    }
+    use nexdb_txn::IndexColumn;
     const TABLES: [(&str, &str); 3] = [
         ("row", "sel_row"),
         ("row+projection", "sel_proj"),
@@ -3347,13 +3343,29 @@ pub fn facet_sel(
             }
             tx.commit().expect("load commit");
         }
-        let index = |column: &str, c: u16| {
+        let index = |column: &str, c: u16| -> IndexColumn {
             engine
                 .create_index(&format!("{name}_{column}"), t, ColumnId::new(c))
                 .expect("bitmap index")
                 .0
+                .into()
         };
-        let (sel, half, f) = (index("sel", 1), index("half", 2), index("f", 3));
+        // Phase 24b item 10: `--multi`, one three-position index (positions 0, 1, 2).
+        let (sel, half, f) = if multi {
+            let positions: Vec<nexdb_core::BitmapColumn> = (1..=3)
+                .map(|c| nexdb_core::BitmapColumn::plain(ColumnId::new(c)))
+                .collect();
+            let (i, _) = engine
+                .create_bitmap_index(&format!("{name}_facets"), t, &positions)
+                .expect("three-position bitmap index");
+            (
+                IndexColumn::new(i, 0),
+                IndexColumn::new(i, 1),
+                IndexColumn::new(i, 2),
+            )
+        } else {
+            (index("sel", 1), index("half", 2), index("f", 3))
+        };
         let projection = (kind == "row+projection").then(|| {
             engine
                 .create_projection(&format!("{name}_p"), t, (0..5).map(ColumnId::new).collect())
@@ -3366,7 +3378,7 @@ pub fn facet_sel(
     let ts = engine.visible_ts();
     for (_, _, _, sel, half, f, projection) in &tables {
         for i in [sel, half, f] {
-            assert!(engine.wait_for_index(*i, ts, wait), "index attached");
+            assert!(engine.wait_for_index(i.index, ts, wait), "index attached");
         }
         if let Some(p) = projection {
             assert!(engine.wait_for_coverage(*p, ts, wait), "projection built");
@@ -3400,7 +3412,12 @@ pub fn facet_sel(
         started.elapsed()
     );
     println!(
-        "facet-sel timing: the engine call only (execute_traced or nexdb_query::facets); the conversion to rows and the result check are untimed (Phase 24b item 0); variant: three single-column indexes per table"
+        "facet-sel timing: the engine call only (execute_traced or nexdb_query::facets); the conversion to rows and the result check are untimed (Phase 24b item 0); variant: {}",
+        if multi {
+            "one three-position index per table (--multi)"
+        } else {
+            "three single-column indexes per table"
+        }
     );
     // Review of items 0a–0b: each table's size against the block cache (whose unit is a
     // run's data block), so the misses the lines report can be read against it.
@@ -3428,12 +3445,20 @@ pub fn facet_sel(
             "row+projection" => AccessPath::Column,
             _ => AccessPath::TableColumns,
         };
-        let cardinality = |i: nexdb_core::IndexId, v: i64| {
-            tx.facet_counts(i)
-                .expect("counts")
-                .into_iter()
-                .find(|(value, _)| *value == Value::Int64(v))
-                .map_or(0, |(_, n)| n)
+        // Phase 24b item 10: by position (the one-index `facet_counts` reads position 0).
+        let cardinality = |i: IndexColumn, v: i64| {
+            tx.facet_counts_filtered(&nexdb_txn::FacetRequest {
+                table: *t,
+                filters: Vec::new(),
+                selections: Vec::new(),
+                counts: vec![i],
+            })
+            .expect("counts")
+            .columns
+            .remove(0)
+            .into_iter()
+            .find(|(value, _)| *value == Value::Int64(v))
+            .map_or(0, |(_, n)| n)
         };
         for (k, target) in FACET_SEL_POINTS.iter().enumerate() {
             #[allow(clippy::cast_possible_wrap)]
@@ -3444,7 +3469,8 @@ pub fn facet_sel(
             };
             let selected = cardinality(index, value);
             let cond = col(column).eq(lit(value));
-            let condition = nexdb_txn::FacetSelect::new(index, 0, vec![Value::Int64(value)]);
+            let condition =
+                nexdb_txn::FacetSelect::new(index.index, index.position, vec![Value::Int64(value)]);
             // Item 9: the lookup through the planner (forced paths and the automatic choice),
             // the counts and the counts with the residual through `nexdb_query::facets`.
             let counts = FacetQuery::table(name).filter(cond.clone()).count("f");
@@ -3467,7 +3493,7 @@ pub fn facet_sel(
                         table: *t,
                         filters: vec![condition.clone()],
                         selections: Vec::new(),
-                        counts: vec![(*f).into()],
+                        counts: vec![*f],
                     })),
                 ),
             ];

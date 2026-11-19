@@ -351,9 +351,30 @@ fn drop_column_completes_at_small_scale() {
 /// point convert their answers to rows; the warm-up and timed passes do not.
 #[test]
 fn facet_sel_completes_at_small_scale() {
+    facet_sel_at_small_scale(false);
+}
+
+/// Phase 24b item 10 (exit 6): `facet-sel --multi` (one three-position index per table)
+/// completes the same way, and every point selects and answers as many rows as with three
+/// single-column indexes.
+#[test]
+fn facet_sel_multi_completes_and_equals_single_column_indexes() {
+    let multi = facet_sel_at_small_scale(true);
+    let single = experiments::facet_sel(20_000, 1, 3, false).expect("facet-sel");
+    assert_eq!(multi.len(), single.len());
+    for (m, s) in multi.iter().zip(&single) {
+        assert_eq!(
+            (&m.table, &m.sweep, m.selected, m.result_rows),
+            (&s.table, &s.sweep, s.selected, s.result_rows),
+            "{m:?} against {s:?}"
+        );
+    }
+}
+
+fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
     let rows = 20_000;
     let before = experiments::facet_sel_conversions();
-    let points = experiments::facet_sel(rows, 1, 3, false).expect("facet-sel");
+    let points = experiments::facet_sel(rows, 1, 3, multi).expect("facet-sel");
     assert_eq!(points.len(), 3 * 3 * experiments::FACET_SEL_POINTS.len());
     assert_eq!(
         experiments::facet_sel_conversions() - before,
@@ -388,15 +409,5 @@ fn facet_sel_completes_at_small_scale() {
             assert!(p.result_rows > 1 && p.result_rows <= 21, "{p:?}");
         }
     }
-}
-
-/// Phase 24b item 0 (exit 6): `facet-sel --multi` is refused while the engine has no
-/// multi-column bitmap index (item 10 builds it).
-#[test]
-fn facet_sel_multi_is_refused_before_multi_column_indexes() {
-    let refused = experiments::facet_sel(1_000, 1, 3, true);
-    assert!(
-        matches!(refused, Err(nexdb_core::Error::Unsupported { .. })),
-        "{refused:?}"
-    );
+    points
 }

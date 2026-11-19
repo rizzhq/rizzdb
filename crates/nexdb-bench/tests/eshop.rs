@@ -62,8 +62,8 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
 
 /// Review of Phase 24b item 0: in `--ops` mode the window is the whole run, so the facet
 /// reads' root captures equal the roots their requests name exactly (pre shape: five, plus
-/// brand and the stock band when drawn; one per `facet_global`), and the per-op line is
-/// about 6. The derived-column lines count the run's price changes and stock commits.
+/// brand and the stock band when drawn; one per `facet_global`), and the per-op line was
+/// about 6. Item 10 (post shape): exactly 1. The derived-column lines count the run's price changes and stock commits.
 #[test]
 fn ops_mode_counts_every_facet_root_capture() {
     let engine = engine();
@@ -96,8 +96,10 @@ fn ops_mode_counts_every_facet_root_capture() {
         "{} against {exact}",
         report.facet_roots_per_op
     );
+    // Phase 24b item 10 (exit 5, deterministic): one capture per facet operation (pre: about
+    // 6).
     assert!(
-        (5.7..=6.3).contains(&report.facet_roots_per_op),
+        (report.facet_roots_per_op - 1.0).abs() < 1e-9,
         "{}",
         report.facet_roots_per_op
     );
@@ -194,19 +196,18 @@ fn facet_emulation_equals_a_scan_oracle() {
         .expect("scan")
         .into_iter()
         .map(|(_, row)| {
-            // brand, category, color, size, material, price band, stock, stored stock band
-            let mut r = [1, 2, 3, 4, 5, 7, 8, 20]
-                .map(|c| match row.values()[c] {
-                    Value::Int64(v) => v,
-                    ref other => panic!("column {c}: {other:?}"),
+            // brand, category, color, size, material, price, stock (Phase 24b item 10: no
+            // derived columns; the oracle bands price and stock with its own search).
+            let mut r = [1, 2, 3, 4, 5, 6, 7]
+                .map(|c| match &row.values()[c] {
+                    Value::Int64(v) => *v,
+                    Value::Decimal(d) => d.units(),
+                    other => panic!("column {c}: {other:?}"),
                 })
                 .to_vec();
-            // Phase 24b (review of item 0): the oracle's band is derived from `stock` (the
-            // band under the bound 1), and the stored `stock_band` must agree with it.
-            let band = i64::from(r[6] >= 1);
-            assert_eq!(r[7], band, "stored stock_band of stock {}", r[6]);
-            r[6] = band;
-            r.truncate(7);
+            let band = |bounds: &[i64], v: i64| bounds.iter().filter(|b| **b <= v).count();
+            r[5] = i64::try_from(band(&eshop::PRICE_BOUNDS, r[5])).unwrap();
+            r[6] = i64::try_from(band(&[1], r[6])).unwrap();
             r
         })
         .collect();
@@ -275,11 +276,12 @@ fn facet_emulation_equals_a_scan_oracle() {
         }
     }
     let (mut selected, mut nonempty, mut removed) = (0, 0, 0);
-    // `|R − W|` lies within `⋃ D` of the seven facet indexes (a read-only transaction).
-    let dirty: usize = shop
-        .facet
+    // `|R − W|` lies within `⋃ D` of the facet index's positions (a read-only transaction).
+    let dirty: usize = engine
+        .index_dirty_lens_by_position(shop.facet)
+        .unwrap()
         .iter()
-        .map(|i| usize::try_from(engine.index_dirty_len(*i).unwrap_or(0)).unwrap())
+        .map(|n| usize::try_from(*n).unwrap())
         .sum();
     assert!(eshop::EMULATIONS.iter().all(|(op, _)| *op != "facet"));
     for q in &draws {
@@ -319,8 +321,10 @@ fn facet_emulation_equals_a_scan_oracle() {
         "{selected} with selections, {nonempty} non-empty, {removed} narrowed by the in-stock selection"
     );
     assert!(
-        engine.index_dirty_inserts(shop.facet[5]).unwrap_or(0) > 0,
-        "price changes dirtied the price-band index"
+        engine.index_dirty_inserts_by_position(shop.facet).unwrap()
+            [usize::from(eshop::position::PRICE)]
+            > 0,
+        "price changes crossed bands at the price position"
     );
 }
 
@@ -348,13 +352,23 @@ fn facet_emulation_matches_hand_computed_counts() {
             .get_by_pk(shop.products, &[Value::Int64(i64::try_from(id).unwrap())])
             .expect("read")
             .expect("product");
-        let mut changes: Vec<(nexdb_core::ColumnId, Value)> = [1_u16, 2, 3, 4, 5, 7, 20]
+        let mut changes: Vec<(nexdb_core::ColumnId, Value)> = [1_u16, 2, 3, 4, 5]
             .iter()
             .zip(values)
             .map(|(c, v)| (nexdb_core::ColumnId::new(*c), Value::Int64(*v)))
             .collect();
-        // The stock agrees with the band.
-        changes.push((nexdb_core::ColumnId::new(8), Value::Int64(100 * values[6])));
+        // Phase 24b item 10: a price inside the band (60.00 in band 4, 80.00 in 5, 600.00 in
+        // 9) and a stock in the stock band, set on `price` (slot 6) and `stock` (slot 7).
+        let cents = match values[5] {
+            4 => 6_000,
+            5 => 8_000,
+            _ => 60_000,
+        };
+        changes.push((
+            nexdb_core::ColumnId::new(6),
+            Value::decimal(cents, 2).unwrap(),
+        ));
+        changes.push((nexdb_core::ColumnId::new(7), Value::Int64(100 * values[6])));
         tx.update_columns(shop.products, rid, &changes)
             .expect("update");
     }
