@@ -16,20 +16,26 @@
 //! estimate is within the storage's fraction of the table's rows, else `Scan`; a selection or
 //! counted column without a bitmap index makes it `Scan`. A run-time `NotCovered` of an
 //! automatic `Bitmap` or `Fetch` falls back to `Scan`, and the returned path says so.
+//!
+//! Phase 24b (ADR 0033): a column resolves to the lowest `(index, position)` that holds it
+//! unbanded; a column addressed **by band** ([`FacetQuery::select_bands`],
+//! [`FacetQuery::count_bands`]) to the lowest one that bands it, whose `Bands` the `Fetch`
+//! and `Scan` paths apply (`Bands::band_value`), so the three paths count the same bands. A
+//! banded position never answers a filter conjunct on the raw column.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use nexdb_core::query::{BoundExpr, Expr, Query};
 use nexdb_core::{
-    Batch, ColumnId, Error, IndexDef, Result, TableDef, TableId, TableStorage, Value,
+    Bands, Batch, ColumnId, Error, IndexDef, Result, TableDef, TableId, TableStorage, Value,
 };
-use nexdb_txn::{Estimate, FacetCounts, FacetRequest, FacetSelect};
+use nexdb_txn::{Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
 
 use crate::kernels::{Layout, select};
 use crate::plan::{
-    BITMAP_MAX_FRACTION_COLUMN, BITMAP_MAX_FRACTION_ROW, bitmap_index_on, equality_condition,
-    expr_text, literal,
+    BITMAP_MAX_FRACTION_COLUMN, BITMAP_MAX_FRACTION_ROW, BitmapCond, bitmap_index_on,
+    equality_condition, expr_text, literal, position_name, position_on,
 };
 use crate::reader::Reader;
 
@@ -45,6 +51,10 @@ pub struct FacetQuery {
     pub selections: Vec<(String, Vec<Value>)>,
     /// The columns whose values are counted.
     pub counts: Vec<String>,
+    /// Phase 24b: the columns addressed by band ([`Self::select_bands`],
+    /// [`Self::count_bands`]): every selection of such a column holds band numbers
+    /// (`Value::Int64`) and its counts are by band. The filter is always on raw values.
+    pub banded: Vec<String>,
     /// A forced path (no fallback); `None` chooses by rule.
     pub force: Option<FacetPath>,
 }
@@ -57,6 +67,7 @@ impl FacetQuery {
             filter: None,
             selections: Vec::new(),
             counts: Vec::new(),
+            banded: Vec::new(),
             force: None,
         }
     }
@@ -85,6 +96,36 @@ impl FacetQuery {
         self
     }
 
+    /// Phase 24b: a selection of bands of a banded column (OR within, AND across,
+    /// disjunctive): rows whose band of `column` is any of `bands`, under the lowest
+    /// `(index, position)` that bands `column`.
+    #[must_use]
+    pub fn select_bands(mut self, column: &str, bands: Vec<u8>) -> Self {
+        self.selections.push((
+            column.to_owned(),
+            bands
+                .into_iter()
+                .map(|b| Value::Int64(i64::from(b)))
+                .collect(),
+        ));
+        self.band(column)
+    }
+
+    /// Phase 24b: counts `column` by band (`(Value::Int64(band), rows)`, band order), under the
+    /// lowest `(index, position)` that bands it; `FacetCounts::bands` gives its bounds.
+    #[must_use]
+    pub fn count_bands(mut self, column: &str) -> Self {
+        self.counts.push(column.to_owned());
+        self.band(column)
+    }
+
+    fn band(mut self, column: &str) -> Self {
+        if !self.banded.iter().any(|c| c == column) {
+            self.banded.push(column.to_owned());
+        }
+        self
+    }
+
     /// Forces a path.
     #[must_use]
     pub fn force(mut self, path: FacetPath) -> Self {
@@ -110,14 +151,17 @@ struct FacetPlan {
     def: TableDef,
     /// The whole bound filter (evaluated on the `Fetch` and `Scan` paths).
     filter: Option<BoundExpr>,
-    /// The filter's bitmap-answerable conjuncts (index, values).
-    conds: Vec<(IndexDef, Vec<Value>)>,
+    /// The filter's bitmap-answerable conjuncts (index position, values).
+    conds: Vec<BitmapCond>,
     /// The other conjuncts.
     residual: Option<BoundExpr>,
-    /// Per selection: its column and values.
+    /// Per selection: its column and values (band numbers for a banded column).
     selections: Vec<(ColumnId, Vec<Value>)>,
     /// The counted columns.
     counts: Vec<ColumnId>,
+    /// Phase 24b: the columns addressed by band, each with the lowest `(index, position)`
+    /// that bands it and its bands.
+    banded: BTreeMap<ColumnId, (IndexDef, u8, Bands)>,
     /// The engine request, if every selection and counted column has a bitmap index.
     request: Option<FacetRequest>,
     /// The columns the `Fetch` and `Scan` paths read, ascending.
@@ -130,6 +174,21 @@ struct FacetPlan {
 
 fn invalid(message: String) -> Error {
     Error::InvalidQuery { message }
+}
+
+impl FacetPlan {
+    /// The bands of `c` if it is addressed by band.
+    fn bands(&self, c: ColumnId) -> Option<&Bands> {
+        self.banded.get(&c).map(|(_, _, b)| b)
+    }
+
+    /// A value of column `c` as the query compares it: its band if `c` is addressed by band.
+    fn code(&self, c: ColumnId, v: Value) -> Value {
+        match self.bands(c) {
+            Some(b) => b.band_value(&v),
+            None => v,
+        }
+    }
 }
 
 /// The fraction for the path `Scan` uses on a table of this storage (spec "Facet paths"):
@@ -155,8 +214,26 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
                 name: name.to_owned(),
             })
     };
+    // Phase 24b: the columns addressed by band, each resolved to the lowest position that
+    // bands it; on every path, since the scan path has no bounds of its own.
+    let mut banded = BTreeMap::new();
+    for name in &q.banded {
+        let c = column(name)?;
+        let (index, position) = position_on(&indexes, c, true).ok_or_else(|| {
+            invalid(format!(
+                "column {name:?} has no banded bitmap index position for a band selection or count"
+            ))
+        })?;
+        let bands = index.bitmap_positions()[usize::from(position)]
+            .bands
+            .clone()
+            .expect("a banded position");
+        banded.insert(c, (index.clone(), position, bands));
+    }
     // The filter's conjuncts: exactly answered by a bitmap index (an equality or an `OR` of
-    // equalities on a column whose `Value` equality is SQL equality), or residual.
+    // equalities on a column whose `Value` equality is SQL equality), or residual. A column
+    // addressed by band keeps its raw conjuncts residual: one column through two positions
+    // is not one request (engine rule), and its other uses are by band.
     let mut conds = Vec::new();
     let mut rest = Vec::new();
     for e in filter
@@ -165,11 +242,18 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         .unwrap_or_default()
     {
         let exact = equality_condition(&def, e).and_then(|(c, values)| {
-            let index = bitmap_index_on(&def, &indexes, c)?;
+            if banded.contains_key(&c) {
+                return None;
+            }
+            let (index, position) = bitmap_index_on(&def, &indexes, c)?;
             def.columns[c.index()]
                 .data_type
                 .is_key_type()
-                .then(|| (index.clone(), values))
+                .then(|| BitmapCond {
+                    index: index.clone(),
+                    position,
+                    values,
+                })
         });
         match exact {
             Some(cond) => conds.push(cond),
@@ -183,8 +267,22 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     for (name, values) in &q.selections {
         let c = column(name)?;
         let data_type = def.columns[c.index()].data_type;
-        if let Some(v) = values.iter().find(|v| !data_type.admits(v)) {
-            return Err(invalid(format!("{v:?} is not a value of column {name:?}")));
+        match banded.get(&c) {
+            Some((_, _, b)) => {
+                if let Some(v) = values.iter().find(|v| {
+                    !matches!(v, Value::Int64(n) if usize::try_from(*n).is_ok_and(|n| n <= b.len()))
+                }) {
+                    return Err(invalid(format!(
+                        "{v:?} is not a band of column {name:?} (bands 0..={})",
+                        b.len()
+                    )));
+                }
+            }
+            None => {
+                if let Some(v) = values.iter().find(|v| !data_type.admits(v)) {
+                    return Err(invalid(format!("{v:?} is not a value of column {name:?}")));
+                }
+            }
         }
         if selections.iter().any(|(x, _)| *x == c) {
             return Err(invalid(format!("two selections on column {name:?}")));
@@ -196,21 +294,25 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         .iter()
         .map(|name| column(name))
         .collect::<Result<Vec<_>>>()?;
-    let index_of = |c: ColumnId| bitmap_index_on(&def, &indexes, c).map(|i| i.id);
+    // A column's position: the banded one it resolved to, else the lowest unbanded one.
+    let position_of = |c: ColumnId| match banded.get(&c) {
+        Some((index, p, _)) => Some(IndexColumn::new(index.id, *p)),
+        None => bitmap_index_on(&def, &indexes, c).map(|(i, p)| IndexColumn::new(i.id, p)),
+    };
     let request = (|| {
         Some(FacetRequest {
             table,
-            filters: conds
-                .iter()
-                .map(|(i, values)| FacetSelect::new(i.id, 0, values.clone()))
-                .collect(),
+            filters: conds.iter().map(BitmapCond::select).collect(),
             selections: selections
                 .iter()
-                .map(|(c, values)| Some(FacetSelect::new(index_of(*c)?, 0, values.clone())))
+                .map(|(c, values)| {
+                    let at = position_of(*c)?;
+                    Some(FacetSelect::new(at.index, at.position, values.clone()))
+                })
                 .collect::<Option<_>>()?,
             counts: counts
                 .iter()
-                .map(|c| index_of(*c).map(Into::into))
+                .map(|c| position_of(*c))
                 .collect::<Option<_>>()?,
         })
     })()
@@ -263,6 +365,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         residual,
         selections,
         counts,
+        banded,
         request,
         needed,
         path,
@@ -307,9 +410,10 @@ impl<'p> Counter<'p> {
             .map(|c| (*c, layout.column(batch, *c)))
             .collect();
         let mut meets = vec![false; selected.len()];
+        // Phase 24b: a column addressed by band is compared and counted by its band.
         for r in rows {
-            for (m, (_, values, column)) in meets.iter_mut().zip(&selected) {
-                *m = values.contains(&column.get(r));
+            for (m, (c, values, column)) in meets.iter_mut().zip(&selected) {
+                *m = values.contains(&plan.code(*c, column.get(r)));
             }
             if meets.iter().all(|m| *m) {
                 self.matched += 1;
@@ -317,7 +421,7 @@ impl<'p> Counter<'p> {
             for (counts, (c, column)) in self.columns.iter_mut().zip(&counted) {
                 let meets_others = selected.iter().zip(&meets).all(|((s, ..), m)| *m || s == c);
                 if meets_others {
-                    *counts.entry(column.get(r)).or_default() += 1;
+                    *counts.entry(plan.code(*c, column.get(r))).or_default() += 1;
                 }
             }
         }
@@ -332,7 +436,12 @@ impl<'p> Counter<'p> {
                 .map(|c| c.into_iter().collect())
                 .collect(),
             rows_fetched: self.rows,
-            bands: vec![None; self.plan.counts.len()],
+            bands: self
+                .plan
+                .counts
+                .iter()
+                .map(|c| self.plan.bands(*c).cloned())
+                .collect(),
         }
     }
 }
@@ -364,7 +473,9 @@ fn fetch_counts(plan: &FacetPlan, batch: &Batch) -> FacetCounts {
 /// # Errors
 ///
 /// `UnknownColumnName` and the binding errors of the filter; `InvalidQuery` for a selection
-/// value its column's type does not admit, two selections on one column, a forced `Bitmap` or
+/// value its column's type does not admit (for a column addressed by band: a band number
+/// outside `0..=len`), a band selection or count on a column no index position bands (on every
+/// path), two selections on one column, a forced `Bitmap` or
 /// `Fetch` with a selection or counted column without a bitmap index, a forced `Bitmap` with
 /// a filter conjunct no bitmap index answers, and the engine's request checks; on a forced
 /// path, `NotCovered` after the engine's wait; the reads' errors.
@@ -409,10 +520,16 @@ pub fn facets(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, Face
 ///
 /// ```text
 /// Facets <Bitmap|Fetch|Scan> <table> counts=[<columns>][ est=<candidates>][ (forced)]
-///   Conditions <index> in (<values>) ∧ …     (Bitmap and Fetch)
-///   Selections <column> in (<values>) ∧ …
+///   Conditions <position> in (<values>) ∧ …  (Bitmap and Fetch)
+///   Selections <column>[ bands] in (<values>) ∧ …
+///   Positions <position>, …                   (Bitmap and Fetch, when one is not a plain index)
 ///   Filter <expression>                       (Fetch: the residual; Scan: the filter)
 /// ```
+///
+/// Phase 24b: a counted column addressed by band is `<column> bands`. A position is named
+/// as `explain` names it: a one-column unbanded index by its name, any other position as
+/// `<index>[<p>] <column>`, with ` bands(<n>)` (its band count) when banded; `Positions`
+/// lists the selections' and counted columns' positions in that order.
 ///
 /// # Errors
 ///
@@ -422,7 +539,14 @@ pub fn explain_facets(reader: &impl Reader, q: &FacetQuery) -> Result<String> {
     let def = &plan.def;
     let name = |c: &ColumnId| def.columns[c.index()].name.clone();
     let values = |vs: &[Value]| vs.iter().map(literal).collect::<Vec<_>>().join(", ");
-    let counts: Vec<String> = plan.counts.iter().map(name).collect();
+    let counts: Vec<String> = plan
+        .counts
+        .iter()
+        .map(|c| match plan.bands(*c) {
+            Some(_) => format!("{} bands", name(c)),
+            None => name(c),
+        })
+        .collect();
     let mut out = format!(
         "Facets {:?} {} counts=[{}]",
         plan.path,
@@ -440,7 +564,13 @@ pub fn explain_facets(reader: &impl Reader, q: &FacetQuery) -> Result<String> {
         let conds: Vec<String> = plan
             .conds
             .iter()
-            .map(|(i, vs)| format!("{} in ({})", i.name, values(vs)))
+            .map(|c| {
+                format!(
+                    "{} in ({})",
+                    position_name(def, &c.index, c.position),
+                    values(&c.values)
+                )
+            })
             .collect();
         let _ = writeln!(out, "  Conditions {}", conds.join(" ∧ "));
     }
@@ -448,9 +578,40 @@ pub fn explain_facets(reader: &impl Reader, q: &FacetQuery) -> Result<String> {
         let selections: Vec<String> = plan
             .selections
             .iter()
-            .map(|(c, vs)| format!("{} in ({})", name(c), values(vs)))
+            .map(|(c, vs)| {
+                let banded = if plan.bands(*c).is_some() {
+                    " bands"
+                } else {
+                    ""
+                };
+                format!("{}{banded} in ({})", name(c), values(vs))
+            })
             .collect();
         let _ = writeln!(out, "  Selections {}", selections.join(" ∧ "));
+    }
+    if let Some(r) = plan
+        .request
+        .as_ref()
+        .filter(|_| plan.path != FacetPath::Scan)
+    {
+        let indexes = reader.indexes_of(plan.table);
+        let positions: Vec<(IndexDef, u8)> = r
+            .selections
+            .iter()
+            .map(FacetSelect::at)
+            .chain(r.counts.iter().copied())
+            .filter_map(|at| {
+                let index = indexes.iter().find(|i| i.id == at.index)?;
+                Some((index.clone(), at.position))
+            })
+            .collect();
+        if positions.iter().any(|(i, _)| !i.is_plain_bitmap()) {
+            let names: Vec<String> = positions
+                .iter()
+                .map(|(i, p)| position_name(def, i, *p))
+                .collect();
+            let _ = writeln!(out, "  Positions {}", names.join(", "));
+        }
     }
     let filter = match plan.path {
         FacetPath::Bitmap => None,

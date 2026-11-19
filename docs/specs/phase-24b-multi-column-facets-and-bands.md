@@ -791,7 +791,7 @@ acceptance test exists and fails without the change.
 | 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Implemented (note 8) | |
 | 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Implemented (note 9) | |
 | 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Implemented (note 10) | |
-| 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Pending | |
+| 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Implemented (note 11) | |
 | 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Pending | |
 | 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Pending | |
 | 11 | Measurement: `p24b-post-1..3` (and a control if the kernel changed); `docs/experiments/phase-24b-results.md` | Exits 5, 6 and 8 met, or each miss recorded and taken back to design | 10 | Pending | |
@@ -1408,6 +1408,44 @@ Clarifications made during implementation (added by implementation commits).
       without the coverage assertion). Its smallest count is 15 (`"index key conflict"` on
       each storage), so the ≥ 5 assertion holds on every run. The test no longer draws random
       seeds; the other differential tests still do.
+11. **Item 8.** The query layer over positions and bands (`crates/nexdb-query`).
+    - **Resolution** (`plan.rs`): `bitmap_index_on` returns the lowest `(index id, position)`
+      that holds the column **unbanded** (`position_on(indexes, c, banded)`), so a banded
+      position never answers a raw predicate. `Scan::Bitmap::conds` is
+      `Vec<BitmapCond { index, position, values }>` (exported; `BitmapCond::select` builds the
+      engine's condition). The selectivity rule, its fractions and its gate are unchanged.
+    - **Bands** (`facets.rs`): `FacetQuery::select_bands(column, bands)` and
+      `count_bands(column)`. They mark the column in the new `FacetQuery::banded` list:
+      **every selection and count of such a column is by band** in that query (one mode per
+      column, since one request cannot name a column through two positions). The column
+      resolves to the lowest banded `(index, position)`; a column no position bands is
+      `InvalidQuery` on every path, and so is a band number above the band count. A raw
+      filter conjunct on a column addressed by band stays residual, so the forced `Bitmap`
+      path refuses it and the automatic choice is `Fetch` or `Scan`. `Counter::fold`
+      compares and counts such a column by `Bands::band_value` on the `Fetch` and `Scan`
+      paths, and `FacetCounts::bands` is filled on every path.
+    - **`explain`** names a condition's position as `name` for a one-column unbanded index
+      (the Phase 24 goldens and Q1–Q3 unchanged) and `name[p] column` (with ` bands(n)`, the
+      band count, when banded) otherwise. **`explain_facets`** does the same in `Conditions`,
+      writes `column bands` for a band count and a band selection, and adds a `Positions`
+      line (the selections' then the counts' positions) on the `Bitmap` and `Fetch` paths
+      when one of them is not a one-column unbanded index.
+    - **Tests** (`crates/nexdb-query/tests/facet_bands.rs`):
+      `band_queries_equal_the_oracle_on_every_path` (three storages; indexes `f = [a, price
+      banded, stock banded]`, `g = [e, cat]`, `cat_i`, `price_i`; random raw filters on every
+      column, including the band-counted ones, random value and band selections and counts,
+      pinned and own-write snapshots; every path equals an oracle with its own bound search,
+      `bands` included, and band queries are answered by all three paths);
+      `a_column_resolves_to_the_lowest_unbanded_position` (`cat` → `g[1] cat`, raw `price` →
+      `price_i`, raw `stock` no bitmap scan and a forced index path `AccessPathUnavailable`;
+      the rows equal a filtered scan); `band_queries_without_a_banded_position_are_refused`;
+      `explain_facets_names_positions_and_bands` (the golden with
+      `products_facets[5] price bands(9)`).
+    - **DoD** (items 7 and 8 together): the first `cargo nextest run --workspace` failed only
+      the load-sensitive `projection::tests::swaps_install_under_saturation`; the rerun
+      passed (1 145 tests), as did every other step, `NEXDB_LSM_TINY` included. The crash
+      loop's workload is unchanged (its facet request only gained `position: 0`), so no
+      campaign was run.
 
 ## Review log
 
