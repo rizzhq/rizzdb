@@ -1872,7 +1872,7 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
     let bands =
         nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(3), Value::Int64(7)]).unwrap();
     let (b, _) = e
-        .create_bitmap_index_unlogged(
+        .create_bitmap_index(
             "banded",
             T,
             &[nexdb_core::BitmapColumn {

@@ -259,15 +259,6 @@ impl<'a> EngineReplay<'a> {
             }
             tables.insert(id, table);
         }
-        // Phase 24b (review of items 2–3): a logged bitmap index of several positions in the
-        // checkpoint's history is refused before any change (replay refuses one in the tail).
-        for r in plan.history.records() {
-            if let nexdb_log::CatalogChange::CreateIndex(def) = &r.change
-                && let Some(e) = nexdb_log::recovery::unopenable_index(def)
-            {
-                return Err(e);
-            }
-        }
         // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
         // representation rebuild, it never fails the open).
         let mut derived = DerivedReport::default();

@@ -147,6 +147,10 @@ pub(crate) struct Inputs {
     /// A stalled committer's help checkpoint (ADR 0014 amendment 12): it never writes a
     /// representation file (code review of item 5b, M1).
     pub help: bool,
+    /// Phase 24b (carried rule M3, review round 2 M2): whether the representation has a
+    /// persisted form; false for a bitmap index of several positions or with a banded position
+    /// until item 6. While false, every checkpoint records it `RebuildRequired`.
+    pub persistable: bool,
 }
 
 /// The decision for an attached representation (the rows of the decision table after "not
@@ -199,6 +203,10 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
 ///   `replay_wal`, the help checkpoint installs `RebuildRequired` instead: the writer stays
 ///   attached, the install releases the WAL, and the next regular checkpoint writes a file.
 pub(crate) fn decide_capture(i: &Inputs) -> Decided {
+    // Phase 24b (M3): no persisted form before its recovery rule, regular and help alike.
+    if !i.persistable {
+        return Decided::RebuildRequired;
+    }
     match decide(i) {
         Decided::Write if i.help => {
             let p = &i.persisted;
@@ -298,6 +306,33 @@ mod tests {
             wal_now: 1_049,
             checkpoint_wal_bytes: 100,
             help: false,
+            persistable: true,
+        }
+    }
+
+    /// Phase 24b (M3, review round 2 M2): a representation without a persisted form is
+    /// `rebuild-required` at every checkpoint, regular and help, whatever the table's row of
+    /// the decision table would be.
+    #[test]
+    fn an_unpersistable_representation_is_always_rebuild_required() {
+        for help in [false, true] {
+            for flushing in [false, true] {
+                for (last_mut, replay_from) in [(12, 10), (10, 10), (12, 0)] {
+                    let mut i = Inputs {
+                        help,
+                        flushing,
+                        persistable: false,
+                        ..inputs()
+                    };
+                    i.last_mut = Timestamp::new(last_mut);
+                    i.persisted.replay_from = Timestamp::new(replay_from);
+                    assert_eq!(
+                        name(&decide_capture(&i)),
+                        "rebuild-required",
+                        "{help} {flushing} {last_mut} {replay_from}"
+                    );
+                }
+            }
         }
     }
 
