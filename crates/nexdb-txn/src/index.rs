@@ -18,6 +18,7 @@
 //! keep-sets from the authority outside every other lock, and installs under the commit section
 //! (at most `work_batch` codes and [`PRUNE_INSTALL_CONTAINERS`] containers).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::AtomicUsize;
@@ -102,6 +103,10 @@ pub(crate) struct IndexShared {
     /// Phase 16: the indexed column's default (`TableDef::default_of`): the value of a stored
     /// row too short to hold the column (fixed: an index is on a live slot).
     pub default: Value,
+    /// Phase 24b: the index's position (its column and bands; one position until item 4a).
+    pub position: nexdb_core::BitmapColumn,
+    /// Phase 24b (M5): the code of `default` at the position (its band if banded).
+    pub default_code: Value,
     /// Root cell, `applied`, lifecycle, epoch.
     pub rep: RepShared<IndexRoot>,
     /// **Test only:** runs between a prune batch's selection and its keep-set capture.
@@ -124,14 +129,36 @@ impl IndexShared {
     /// A `Registered` index with an empty root; `default` is the indexed column's default
     /// (what rows stored before the column's `ADD` hold in it, Phase 16).
     pub fn new(def: IndexDef, default: Value) -> Self {
+        let position = def.bitmap_positions()[0].clone();
+        let default_code = position.code_of(&default);
         Self {
             def,
             default,
+            position,
+            default_code,
             rep: RepShared::new(LockClass::Index),
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_inserts: std::sync::atomic::AtomicU64::new(0),
             unchanged_skips: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Phase 24b (M5): the code a value of the position's column has at the position, its
+    /// band if the position is banded (borrowed when unbanded).
+    pub(crate) fn code_of<'v>(&self, v: &'v Value) -> Cow<'v, Value> {
+        match &self.position.bands {
+            None => Cow::Borrowed(v),
+            Some(b) => Cow::Owned(b.band_value(v)),
+        }
+    }
+
+    /// Phase 24b (M5): the code of a stored row at the position: its column's value or band,
+    /// [`Self::default_code`] for a row too short to hold the column (Phase 16).
+    pub(crate) fn row_code<'r>(&'r self, row: &'r Row) -> Cow<'r, Value> {
+        match row.values().get(self.position.column.index()) {
+            Some(v) => self.code_of(v),
+            None => Cow::Borrowed(&self.default_code),
         }
     }
 
@@ -253,6 +280,15 @@ pub(crate) fn row_keeps_bounded(
     let def = &shared.def;
     let retained =
         authority.retained_values(horizon, def.bitmap_column(), &shared.default, &ids, max)?;
+    // Phase 24b (M5): a banded position keeps the bands of the retained values, its codes.
+    let to_codes = |keep: RetainedValues| match &shared.position.bands {
+        None => keep,
+        Some(b) => RetainedValues {
+            values: keep.values.iter().map(|v| b.band_value(v)).collect(),
+            latest: keep.latest.as_ref().map(|v| b.band_value(v)),
+            settled: keep.settled,
+        },
+    };
     Ok(Keeps {
         captured: retained.applied_through,
         pruned_at: retained.pruned_at,
@@ -260,7 +296,7 @@ pub(crate) fn row_keeps_bounded(
         rows: retained
             .rows
             .into_iter()
-            .map(|(id, keep)| (id.sequence, keep))
+            .map(|(id, keep)| (id.sequence, keep.map(to_codes)))
             .collect(),
     })
 }
@@ -701,8 +737,8 @@ impl IndexWriter {
         self.root.dirty_by_ts.insert((ts, seq), ());
         match a.row {
             Some(row) => {
-                let value = row.get_or(self.column, &self.shared.default);
-                let code = self.codes.intern(value);
+                let shared = Arc::clone(&self.shared);
+                let code = self.codes.intern(&shared.row_code(row));
                 containers += self.set_bit(code, seq);
                 self.dirty_values
                     .get_mut(&seq)
@@ -969,8 +1005,7 @@ impl IndexWriter {
         let (Some(latest), Some(row)) = (self.latest.get(seq), a.row) else {
             return false;
         };
-        let value = row.get_or(self.column, &self.shared.default);
-        let same = self.codes.code_of(value) == Some(latest);
+        let same = self.codes.code_of(&self.shared.row_code(row)) == Some(latest);
         // Counted only for the attached writer (review of items 1–2, L5): the handover's
         // private catch-up and attach tail re-apply commits to build a writer, and their skips
         // are not skips of the live index.
@@ -1018,19 +1053,21 @@ impl IndexWriter {
             }
             let seq = m.row_id.sequence;
             let before = self.row_expected(seq);
+            // Phase 24b (M5): the slot's or the image's code (band) at the position.
+            let shared = Arc::clone(&self.shared);
             let value = match &m.op {
                 MutationOp::Patch { slots, .. } => slots
                     .iter()
                     .find(|(col, _)| col.index() == self.column)
-                    .map(|(_, v)| v),
+                    .map(|(_, v)| shared.code_of(v)),
                 _ => Applied::new(m, image.as_ref(), None)
                     .row
-                    .map(|row| row.get_or(self.column, &self.shared.default)),
+                    .map(|row| shared.row_code(row)),
             };
             let new = match value {
                 Some(value) => Some(
                     self.codes
-                        .try_intern(value)
+                        .try_intern(&value)
                         .ok_or_else(|| self.code_limit("replay"))?,
                 ),
                 None => None,
@@ -1092,7 +1129,8 @@ impl IndexWriter {
             SettlePath::Points => false,
             SettlePath::Scan => true,
         } && !unknown.is_empty();
-        let column = self.column;
+        // Phase 24b (M5): resolved rows take their code (band) at the position.
+        let shared = Arc::clone(&self.shared);
         let mut scan_chunks = 0;
         if scanned {
             let mut pending = unknown.iter().copied().peekable();
@@ -1110,9 +1148,7 @@ impl IndexWriter {
                         self.latest.set(seq, None); // not live at visible_ts
                     }
                     if pending.next_if_eq(&id.sequence).is_some() {
-                        let code = self
-                            .codes
-                            .try_intern(row.get_or(column, &self.shared.default));
+                        let code = self.codes.try_intern(&shared.row_code(row));
                         let code = code.ok_or_else(|| self.code_limit("end-of-replay settle"))?;
                         self.latest.set(id.sequence, Some(code));
                     }
@@ -1130,7 +1166,7 @@ impl IndexWriter {
                 let code = match row {
                     Some(r) => Some(
                         self.codes
-                            .try_intern(r.get_or(column, &self.shared.default))
+                            .try_intern(&shared.row_code(&r))
                             .ok_or_else(|| self.code_limit("end-of-replay settle"))?,
                     ),
                     None => None,
@@ -1636,7 +1672,6 @@ impl SyncBuild for IndexBuild {
             self.limit,
             tb,
         );
-        let column = def.bitmap_column().index();
         // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
         // one chunk; no collected row set).
         engine.debug_assert_readable(tb);
@@ -1649,7 +1684,8 @@ impl SyncBuild for IndexBuild {
         loop {
             let chunk = cursor.next_chunk(engine.work_batch())?;
             for (id, _, row) in &chunk.fetched.into_rows() {
-                writer.load(id.sequence, row.get_or(column, &self.shared.default));
+                // Phase 24b (M5): the row's code (band) at the position.
+                writer.load(id.sequence, &self.shared.row_code(row));
             }
             if !chunk.more {
                 break;
@@ -1873,12 +1909,13 @@ impl EngineInner {
     }
 }
 
-/// Counts rows per value of `column`, in value order (zero counts never appear).
-fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
+/// Counts rows per code of `position` (its value or band, Phase 24b), in code order (zero
+/// counts never appear).
+fn facets(rows: &[(RowId, Row)], position: &nexdb_core::BitmapColumn) -> Vec<(Value, usize)> {
     let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
     for (_, row) in rows {
-        // slot: conformed (`scan_committed`) or own rows
-        *counts.entry(row.values()[column].clone()).or_default() += 1;
+        let value = &row.values()[position.column.index()]; // slot: conformed or own rows
+        *counts.entry(position.code_of(value)).or_default() += 1;
     }
     counts.into_iter().collect()
 }
@@ -1985,10 +2022,15 @@ impl Txn<'_> {
             let table = store
                 .catalog
                 .table_def(self.snapshot.catalog_version, def.table)?;
-            if !table.columns[def.bitmap_column().index()]
-                .data_type
-                .admits(value)
-            {
+            // Phase 24b (M5): a banded position is read by band number (`Int64`, 0..=len).
+            let admitted = match &def.bitmap_positions()[0].bands {
+                Some(b) => matches!(value, Value::Int64(n)
+                    if usize::try_from(*n).is_ok_and(|n| n <= b.len())),
+                None => table.columns[def.bitmap_column().index()]
+                    .data_type
+                    .admits(value),
+            };
+            if !admitted {
                 return Err(Error::TypeMismatch {
                     column: def.bitmap_column(),
                 });
@@ -2095,11 +2137,13 @@ impl Txn<'_> {
             },
         )?;
         let batch = fetched.into_batch().expect("a projected read");
+        // Phase 24b (M5): compared by code (band) at the position.
+        let position = &def.bitmap_positions()[0];
         Ok(batch
             .row_ids
             .iter()
             .enumerate()
-            .filter(|(j, _)| batch.columns[0].get(*j) == *value)
+            .filter(|(j, _)| position.code_of(&batch.columns[0].get(*j)) == *value)
             .map(|(_, id)| *id)
             .collect())
     }
@@ -2119,16 +2163,19 @@ impl Txn<'_> {
             .fetch_add(false_positives, Ordering::Relaxed);
     }
 
-    /// The transaction's own inserted and updated rows of `table` holding `value` in `column`,
-    /// in `RowId` order.
-    fn own_matches(&self, table: TableId, column: usize, value: &Value) -> Vec<(RowId, &Row)> {
+    /// The transaction's own inserted and updated rows of `def`'s table whose code at its
+    /// position is `value` (Phase 24b, M5: the band of a banded position), in `RowId` order.
+    fn own_matches(&self, def: &IndexDef, value: &Value) -> Vec<(RowId, &Row)> {
+        let table = def.table;
+        let position = &def.bitmap_positions()[0];
+        let column = position.column.index();
         self.writes
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
             .filter_map(|((_, id), op)| match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
                     // slot: own rows have the snapshot's slot count
-                    if row.values()[column] == *value =>
+                    if position.code_of(&row.values()[column]) == *value =>
                 {
                     Some((*id, row))
                 }
@@ -2162,7 +2209,7 @@ impl Txn<'_> {
             .into_iter()
             .map(|(id, _, row)| (id, conform.row(row)))
             .collect();
-        let own = self.own_matches(def.table, def.bitmap_column().index(), value);
+        let own = self.own_matches(&def, value);
         Ok(merge_by_id(
             committed,
             own.into_iter().map(|(id, r)| (id, r.clone())),
@@ -2203,7 +2250,7 @@ impl Txn<'_> {
             },
         };
         debug_assert_eq!(committed.row_ids, ids);
-        let own = self.own_matches(def.table, def.bitmap_column().index(), value);
+        let own = self.own_matches(&def, value);
         Ok(merge_batch(committed, &own, &table, columns))
     }
 
@@ -2285,13 +2332,17 @@ impl Txn<'_> {
             )?
             .into_batch()
             .expect("a projected read");
+        // Phase 24b (M5): by code (band) at the position.
+        let position = &def.bitmap_positions()[0];
         for j in 0..replaced.row_ids.len() {
-            *counts.entry(replaced.columns[0].get(j)).or_default() -= 1;
+            *counts
+                .entry(position.code_of(&replaced.columns[0].get(j)))
+                .or_default() -= 1;
         }
         for (_, op) in own {
             if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op {
                 // slot: own rows have the snapshot's slot count
-                let value = row.values()[def.bitmap_column().index()].clone();
+                let value = position.code_of(&row.values()[def.bitmap_column().index()]);
                 *counts.entry(value).or_default() += 1;
             }
         }
@@ -2314,14 +2365,17 @@ impl Txn<'_> {
         value: &Value,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
-        let column = def.bitmap_column().index();
+        let position = def.bitmap_positions()[0].clone();
+        let column = position.column.index();
+        // Phase 24b (M5): by code (band) at the position.
         let committed: Vec<(RowId, Row)> = self
             .scan_committed(&*self.reader_of(def.table), def.table)?
             .into_iter()
-            .filter(|(_, row)| row.values()[column] == *value) // slot: conformed
+            .filter(|(_, row)| position.code_of(&row.values()[column]) == *value) // slot: conformed
             .collect();
         Ok(overlay(committed, &self.writes, def.table, |row| {
-            row.values()[column] == *value // slot: own rows have the snapshot's slot count
+            // slot: own rows have the snapshot's slot count
+            position.code_of(&row.values()[column]) == *value
         }))
     }
 
@@ -2330,7 +2384,7 @@ impl Txn<'_> {
         let def = self.index_query(i, None)?;
         let committed = self.scan_committed(&*self.reader_of(def.table), def.table)?;
         let rows = overlay(committed, &self.writes, def.table, |_| true);
-        Ok(facets(&rows, def.bitmap_column().index()))
+        Ok(facets(&rows, &def.bitmap_positions()[0]))
     }
 }
 
@@ -2414,8 +2468,10 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
+        // Phase 24b: by code (band) at the index's position.
+        let shared = shared(e);
         for (id, row) in &committed {
-            let value = &row.values()[1];
+            let value = &*shared.row_code(row);
             assert!(
                 root.bitmaps
                     .get(value)
@@ -2428,7 +2484,7 @@ mod tests {
             for seq in bits.iter().filter(|s| !root.dirty.contains(*s)) {
                 let row = committed.get(&RowId::new(seq));
                 assert!(
-                    row.is_some_and(|r| r.values()[1] == *value),
+                    row.is_some_and(|r| *shared.row_code(r) == *value),
                     "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
                 );
             }
@@ -2454,7 +2510,7 @@ mod tests {
             crate::table::read_all(&*e.table(T).unwrap().reader, ts, crate::locks::WORK_BOUND)
                 .unwrap()
                 .into_iter()
-                .map(|(id, row)| (id.sequence, row.values()[1].clone()))
+                .map(|(id, row)| (id.sequence, shared(e).row_code(&row).into_owned()))
                 .collect();
         with_writer(e, |w| {
             let max = rows.keys().max().copied().unwrap_or(0) + 64;
@@ -2969,12 +3025,27 @@ mod tests {
         use crate::RowStorage;
         for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
             nexdb_model::seed::for_each_seed(4, |seed| {
-                dirty_on_change_history(storage, seed);
+                dirty_on_change_history(storage, seed, false);
             });
         }
     }
 
-    fn dirty_on_change_history(storage: crate::RowStorage, seed: u64) {
+    /// Phase 24b (exit 1, M5: `apply_mutation`, `unchanged`, the build, the prune's keep-sets):
+    /// the same model with the index **banded** at `[1]` (`cat` 0 is band 0, `cat` 1 and 2
+    /// band 1, computed by the model's own comparison), created through the unlogged test
+    /// entry. A put or patch that keeps the band is skipped and counted even when `cat`
+    /// changes; a crossing enters D; lookups by band equal a filtered scan.
+    #[test]
+    fn dirty_on_change_by_band_matches_a_model_on_every_storage() {
+        use crate::RowStorage;
+        for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+            nexdb_model::seed::for_each_seed(4, |seed| {
+                dirty_on_change_history(storage, seed, true);
+            });
+        }
+    }
+
+    fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) {
         let e = Engine::create(
             std::sync::Arc::new(SimVfs::new(seed)),
             EngineConfig {
@@ -2995,8 +3066,24 @@ mod tests {
             primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
-        e.create_index("i", T, ColumnId::new(1)).unwrap();
+        if banded {
+            let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
+            e.create_bitmap_index_unlogged(
+                "i",
+                T,
+                &[nexdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(bands),
+                }],
+            )
+            .unwrap();
+        } else {
+            e.create_index("i", T, ColumnId::new(1)).unwrap();
+        }
         attach(&e);
+        // The model's code of a `cat`: the value, or its band (its own comparison).
+        let code = |cat: i64| if banded { i64::from(cat >= 1) } else { cat };
+        let codes = if banded { 0..2 } else { 0..3 };
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         // The model: key -> (RowId, cat) of live rows; D as sequence -> the timestamp of the
         // row's newest applied mutation; the counters.
@@ -3053,7 +3140,7 @@ mod tests {
                         live.insert(k, (id, cat));
                         if d.contains_key(&id.sequence) {
                             applied.push(id.sequence); // a row in D is applied as before
-                        } else if old == cat {
+                        } else if code(old) == code(cat) {
                             skips += 1;
                             kept += 1;
                         } else {
@@ -3130,7 +3217,7 @@ mod tests {
                 }
                 checked_pins += 1;
                 let rows = pin.scan(T).unwrap();
-                for v in 0..3 {
+                for v in codes.clone() {
                     let got: Vec<RowId> = pin
                         .index_lookup(I, &Value::Int64(v))
                         .unwrap()
@@ -3139,7 +3226,7 @@ mod tests {
                         .collect();
                     let want: Vec<RowId> = rows
                         .iter()
-                        .filter(|(_, r)| r.values()[1] == Value::Int64(v))
+                        .filter(|(_, r)| matches!(r.values()[1], Value::Int64(c) if code(c) == v))
                         .map(|(id, _)| *id)
                         .collect();
                     assert_eq!(got, want, "{storage:?} seed {seed}: cat {v} at {at}");
@@ -3150,6 +3237,233 @@ mod tests {
             kept >= 10 && changed >= 10 && other >= 10 && multi >= 50 && checked_pins >= 5,
             "{storage:?} seed {seed}: {kept} kept, {changed} changed, {other} other-column \
              patches, {multi} multi-row commits, {checked_pins} pinned checks"
+        );
+    }
+
+    /// A banded index `i` on `cat` at `bounds` through the unlogged test entry, attached.
+    fn banded_engine(storage: crate::RowStorage, bounds: &[i64]) -> Engine {
+        let e = Engine::create(
+            std::sync::Arc::new(SimVfs::new(5)),
+            EngineConfig {
+                row_storage: storage,
+                stream_capacity: 8,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        let bands = nexdb_core::Bands::new(
+            DataType::Int64,
+            bounds.iter().map(|b| Value::Int64(*b)).collect(),
+        )
+        .unwrap();
+        let (i, _) = e
+            .create_bitmap_index_unlogged(
+                "i",
+                T,
+                &[nexdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(bands),
+                }],
+            )
+            .unwrap();
+        assert_eq!(i, I);
+        e
+    }
+
+    /// Phase 24b (exit 1, M5): every read site of a banded index takes the band. The build
+    /// equals a band oracle (the test's own bound search); a dirty row is rechecked by band
+    /// (`dirty_matches`), an own image is matched by band (`own_matches`), the facet counts
+    /// and the scan paths (`lookup_by_scan`, `facets_by_scan`) count bands; a value that is
+    /// not a band number of the index is `TypeMismatch`; a prune keeps exactly the bits of
+    /// the bands its keep-sets hold (`row_keeps_bounded`), on every storage.
+    #[test]
+    fn banded_reads_and_prunes_take_the_band() {
+        use crate::RowStorage;
+        for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+            let e = banded_engine(storage, &[3, 7]);
+            // The oracle: the number of bounds ≤ cat.
+            let band = |cat: i64| [3, 7].iter().filter(|b| **b <= cat).count() as i64;
+            for k in 0..12 {
+                put(&e, k, k);
+            }
+            attach(&e);
+            let oracle = |rows: &[(RowId, Row)]| {
+                let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
+                for (_, r) in rows {
+                    let Value::Int64(c) = r.values()[1] else {
+                        unreachable!()
+                    };
+                    *counts.entry(Value::Int64(band(c))).or_default() += 1;
+                }
+                counts.into_iter().collect::<Vec<_>>()
+            };
+            let image = with_writer(&e, |w| w.image(64));
+            for (v, seqs) in &image.bitmaps {
+                let Value::Int64(b) = v else { unreachable!() };
+                assert_eq!(
+                    seqs.iter().map(|s| band(*s as i64)).collect::<Vec<_>>(),
+                    vec![*b; seqs.len()],
+                    "{storage:?}: the build by band"
+                );
+            }
+            assert_eq!(image.bitmaps.len(), 3, "{storage:?}");
+            check_writer(&e);
+            // A crossing (key 1: band 0 → 2) and an in-band change (key 4: 4 → 6, band 1).
+            let pin = e.begin_read_only();
+            put(&e, 1, 9);
+            put(&e, 4, 6);
+            assert_eq!(
+                e.index_dirty_len(I),
+                Some(1),
+                "{storage:?}: only the crossing"
+            );
+            assert_eq!(e.index_unchanged_skips(I), Some(1), "{storage:?}");
+            let tx = e.begin();
+            let ids =
+                |rows: Vec<(RowId, Row)>| rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+            let scan = tx.scan(T).unwrap();
+            for b in 0..3 {
+                let want: Vec<RowId> = scan
+                    .iter()
+                    .filter(|(_, r)| matches!(r.values()[1], Value::Int64(c) if band(c) == b))
+                    .map(|(id, _)| *id)
+                    .collect();
+                // Key 1 is dirty with bits for bands 0 and 2: the recheck keeps it in band 2.
+                assert_eq!(
+                    ids(tx.index_lookup(I, &Value::Int64(b)).unwrap()),
+                    want,
+                    "{storage:?} band {b}"
+                );
+                assert_eq!(
+                    ids(tx.lookup_by_scan(I, &Value::Int64(b)).unwrap()),
+                    want,
+                    "{storage:?}"
+                );
+            }
+            assert_eq!(tx.facet_counts(I).unwrap(), oracle(&scan), "{storage:?}");
+            drop(tx);
+            // Own images: key 2 moves to band 2, key 11 to band 0, key 20 is new in band 1.
+            let mut tx = e.begin();
+            for (k, cat) in [(2, 8), (11, 0), (20, 5)] {
+                match tx.get_by_pk(T, &[Value::Int64(k)]).unwrap() {
+                    Some((rid, _)) => tx
+                        .update(T, rid, Row::new(vec![Value::Int64(k), Value::Int64(cat)]))
+                        .unwrap(),
+                    None => {
+                        tx.insert(T, Row::new(vec![Value::Int64(k), Value::Int64(cat)]))
+                            .unwrap();
+                    }
+                }
+            }
+            let scan = tx.scan(T).unwrap();
+            assert_eq!(
+                tx.facet_counts(I).unwrap(),
+                oracle(&scan),
+                "{storage:?}: own"
+            );
+            assert_eq!(
+                tx.facets_by_scan(I).unwrap(),
+                oracle(&scan),
+                "{storage:?}: own scan"
+            );
+            for b in 0..3 {
+                assert_eq!(
+                    ids(tx.index_lookup(I, &Value::Int64(b)).unwrap()),
+                    ids(tx.lookup_by_scan(I, &Value::Int64(b)).unwrap()),
+                    "{storage:?}: own band {b}"
+                );
+            }
+            // Not a band number of the index.
+            for bad in [Value::Int64(3), Value::Int64(-1), Value::text("x")] {
+                assert!(
+                    matches!(tx.index_lookup(I, &bad), Err(Error::TypeMismatch { .. })),
+                    "{storage:?}: {bad:?}"
+                );
+            }
+            drop(tx);
+            // The prune: under the pin, key 1's band-0 bit is kept (its retained version is
+            // in band 0); after the pin, it goes and key 1 leaves D.
+            prune_pass(&e, pin.snapshot().read_ts, || {});
+            let bits_of_1 = |e: &Engine| {
+                with_writer(e, |w| {
+                    w.image(64)
+                        .bitmaps
+                        .iter()
+                        .filter(|(_, s)| s.contains(&1))
+                        .map(|(v, _)| v.clone())
+                        .collect::<Vec<_>>()
+                })
+            };
+            assert_eq!(
+                bits_of_1(&e),
+                [Value::Int64(0), Value::Int64(2)],
+                "{storage:?}"
+            );
+            drop(pin);
+            prune_pass(&e, e.visible_ts(), || {});
+            assert_eq!(bits_of_1(&e), [Value::Int64(2)], "{storage:?}");
+            assert_eq!(e.index_dirty_len(I), Some(0), "{storage:?}");
+            check_writer(&e);
+            assert!(check_superset(&e, e.visible_ts()));
+        }
+    }
+
+    /// Phase 24b (exit 1, M5: `IndexShared::default`): a column added with a default and then
+    /// banded gives the rows stored before the `ADD` (short rows) the default's band.
+    #[test]
+    fn short_rows_take_the_default_s_band() {
+        let e =
+            Engine::create(std::sync::Arc::new(SimVfs::new(6)), EngineConfig::default()).unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        for k in 0..4 {
+            let mut tx = e.begin();
+            tx.insert(T, Row::new(vec![Value::Int64(k)])).unwrap();
+            tx.commit().unwrap();
+        }
+        let (n, _) = e.add_column(T, col("n"), Value::Int64(7)).unwrap();
+        let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(5)]).unwrap();
+        e.create_bitmap_index_unlogged(
+            "i",
+            T,
+            &[nexdb_core::BitmapColumn {
+                column: n,
+                bands: Some(bands),
+            }],
+        )
+        .unwrap();
+        assert_eq!(shared(&e).default_code, Value::Int64(1), "7 is in band 1");
+        attach(&e);
+        let mut tx = e.begin();
+        tx.insert(T, Row::new(vec![Value::Int64(9), Value::Int64(2)]))
+            .unwrap();
+        tx.commit().unwrap();
+        let tx = e.begin_read_only();
+        let count = |b: i64| tx.index_lookup(I, &Value::Int64(b)).unwrap().len();
+        assert_eq!((count(0), count(1)), (1, 4));
+        assert_eq!(
+            tx.facet_counts(I).unwrap(),
+            [(Value::Int64(0), 1), (Value::Int64(1), 4)]
         );
     }
 

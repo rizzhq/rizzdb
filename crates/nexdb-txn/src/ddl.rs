@@ -403,6 +403,39 @@ impl EngineInner {
         table: TableId,
         columns: &[BitmapColumn],
     ) -> Result<(IndexId, Timestamp)> {
+        self.bitmap_index_section(name, table, columns, true)
+    }
+
+    /// **Test only** (Phase 24b, carried rule M3): creates a bitmap index over `columns`, which
+    /// may be banded, **without logging it**. The index is published in the catalog at the
+    /// current catalog version and `visible_ts` (no commit, no catalog record, no new version)
+    /// and is built through the handover like any other. Nothing durable names it: the
+    /// engine must not checkpoint, reopen or create another index afterwards (the durable
+    /// catalog would disagree). Returns the index and the current `visible_ts`. Until the
+    /// writer has positions, an index of several positions is `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As [`EngineInner::create_bitmap_index`], without the refusal of a banded position.
+    #[doc(hidden)]
+    pub fn create_bitmap_index_unlogged(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: &[BitmapColumn],
+    ) -> Result<(IndexId, Timestamp)> {
+        self.bitmap_index_section(name, table, columns, false)
+    }
+
+    /// The drained section of a bitmap `CreateIndex` (`logged`: appended and committed; else
+    /// the test-only, unlogged form).
+    fn bitmap_index_section(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: &[BitmapColumn],
+        logged: bool,
+    ) -> Result<(IndexId, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -437,8 +470,14 @@ impl EngineInner {
             {
                 return Err(Error::TableExists { name: def.name });
             }
-            // Carried rule M3: no logged form before its format and recovery rule.
-            if !def.is_plain_bitmap() {
+            // Carried rule M3: no logged form before its format and recovery rule; the
+            // unlogged test form takes one banded or unbanded position.
+            let supported = if logged {
+                def.is_plain_bitmap()
+            } else {
+                def.bitmap_positions().len() == 1
+            };
+            if !supported {
                 return Err(Error::Unsupported {
                     message: format!(
                         "bitmap index {:?}: several columns or banded columns are not supported yet",
@@ -447,8 +486,33 @@ impl EngineInner {
                 });
             }
             let default = table_def.default_of(def.bitmap_column()).clone();
-            (def, latest.next(), default)
+            let version = if logged { latest.next() } else { latest };
+            (def, version, default)
         };
+        if !logged {
+            let id = def.id;
+            let at = section.durable.meta().visible_ts;
+            let shared = index::IndexShared::new(def.clone(), default);
+            let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+            let mut next = (*section.catalog).clone();
+            next.catalog.add_index(IndexEntry {
+                commit_ts: at,
+                version,
+                def,
+            });
+            write(&self.indexes).insert(id, Arc::new(shared));
+            let previous = crate::catalog::swap_for_ddl(
+                &self.locks,
+                &self.catalog,
+                &mut section.catalog,
+                next,
+            );
+            drop(section);
+            drop(previous);
+            self.add_rep(RepId::Index(id));
+            self.spawn_task(RepId::Index(id));
+            return Ok((id, at));
+        }
         let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
             commit_ts,

@@ -1846,3 +1846,136 @@ fn fixture_index_files_load_as_the_model() {
     assert!(image.dirty.is_empty());
     assert_eq!((image.lower, image.rows), (Timestamp::new(5), 2));
 }
+
+/// Phase 24b (exit 1, M5: `from_loaded`, the patch slot of `replay_exact`, `settle_loaded`): a
+/// banded index (`cat` at `[3, 7]`, through the unlogged test entry) with rows of D written to
+/// a file loads back equal, with codes that are band numbers; its replay of band-crossing and
+/// in-band patches (no images: the slot's value is banded), puts and deletes, then the settle,
+/// equals a fresh build by band at `visible_ts`, by every settle path.
+#[test]
+fn a_banded_index_file_round_trips_replays_and_settles() {
+    let vfs = std::sync::Arc::new(SimVfs::new(9));
+    let e = engine(&vfs, 2);
+    let bands =
+        nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(3), Value::Int64(7)]).unwrap();
+    let (b, _) = e
+        .create_bitmap_index_unlogged(
+            "banded",
+            T,
+            &[nexdb_core::BitmapColumn {
+                column: ColumnId::new(1),
+                bands: Some(bands.clone()),
+            }],
+        )
+        .unwrap();
+    let band = |cat: i64| Value::Int64([3, 7].iter().filter(|x| **x <= cat).count() as i64);
+    let row = |k: i64, cat: i64| {
+        Row::new(vec![
+            Value::Int64(k),
+            Value::Int64(cat),
+            Value::text("t"),
+            Value::Bool(false),
+        ])
+    };
+    let mut tx = e.begin();
+    for k in 0..12 {
+        tx.insert(T, row(k, k)).unwrap();
+    }
+    tx.commit().unwrap();
+    while e.maintain() != crate::Step::Idle {}
+    let patch = |e: &Engine, k: i64, cat: i64| {
+        let mut tx = e.begin();
+        let (rid, _) = tx.get_by_pk(T, &[Value::Int64(k)]).unwrap().unwrap();
+        tx.update_columns(T, rid, &[(ColumnId::new(1), Value::Int64(cat))])
+            .unwrap();
+        tx.commit().unwrap();
+    };
+    // Rows of D under a pin: a crossing (1 → 9) and a delete; an in-band patch (4 → 6) skips.
+    let pin = e.begin_read_only();
+    patch(&e, 1, 9);
+    patch(&e, 4, 6);
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(10)]).unwrap().unwrap();
+    tx.delete(T, rid).unwrap();
+    tx.commit().unwrap();
+    let next_sequence = 12;
+    let files = SimVfs::new(2);
+    let at = e.visible_ts();
+    let header = IndexFileHeader {
+        bands: Some(bands),
+        ..header(&e, b, DataType::Int64, next_sequence)
+    };
+    let (original, root) = with_writer(&e, b, |w| {
+        w.check_rules(next_sequence);
+        (w.image(next_sequence), w.root().clone())
+    });
+    assert_eq!(original.dirty.len(), 2, "the crossing and the delete");
+    let file = write_index_file(&files, FileId(4), &header, &root).unwrap();
+    let (loaded, read) = load(&e, &files, b, DataType::Int64, &file, at).unwrap();
+    assert_eq!(read.bands, header.bands);
+    assert_round_trip(&original, &loaded.image(next_sequence));
+    for v in loaded.image(next_sequence).bitmaps.keys() {
+        assert!(matches!(v, Value::Int64(0..=2)), "a band number: {v:?}");
+    }
+    // After the file: a crossing patch (2 → 8), an in-band patch (5 → 6), a crossing of a
+    // dirty row back (1 → 0), a put, a delete and an insert.
+    patch(&e, 2, 8);
+    patch(&e, 5, 6);
+    patch(&e, 1, 0);
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(3)]).unwrap().unwrap();
+    tx.update(T, rid, row(3, 11)).unwrap();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(6)]).unwrap().unwrap();
+    tx.delete(T, rid).unwrap();
+    tx.commit().unwrap();
+    drop(pin);
+    let ts = e.visible_ts();
+    let records: Vec<_> = nexdb_log::wal::read_wal(&*vfs, at)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect();
+    let authority = e.table(T).unwrap().reader.clone();
+    // The fresh build by band (the test's own bound search).
+    let rows = crate::table::read_all(&*authority, ts, crate::locks::WORK_BOUND).unwrap();
+    let mut bitmaps: BTreeMap<Value, Vec<u64>> = BTreeMap::new();
+    let mut latest = BTreeMap::new();
+    for (id, r) in &rows {
+        let Value::Int64(cat) = r.values()[1] else {
+            unreachable!()
+        };
+        bitmaps.entry(band(cat)).or_default().push(id.sequence);
+        latest.insert(id.sequence, band(cat));
+    }
+    let expected = WriterImage {
+        bitmaps,
+        dirty: Vec::new(),
+        dirty_values: BTreeMap::new(),
+        latest,
+        unknown: Vec::new(),
+        lower: ts,
+        rows: rows.len() as u64,
+    };
+    for path in [SettlePath::Auto, SettlePath::Points, SettlePath::Scan] {
+        let (mut w, _) = load(&e, &files, b, DataType::Int64, &file, at).unwrap();
+        for record in &records {
+            w.apply_replay(record).unwrap();
+        }
+        w.check_rules(next_sequence);
+        // The replayed crossing moved row 2 to band 2 at once (outside D: exact).
+        assert_eq!(
+            w.image(next_sequence).latest.get(&2),
+            Some(&Value::Int64(2)),
+            "{path:?}"
+        );
+        let (w, _) = w.settle(&*authority, ts, 2, path).unwrap();
+        w.check_rules(next_sequence);
+        assert_eq!(w.image(next_sequence), expected, "{path:?}");
+    }
+    // The live writer agrees with the fresh build by its rows' latest bands.
+    with_writer(&e, b, |w| {
+        w.check_rules(next_sequence);
+        assert_eq!(w.image(next_sequence).latest, expected.latest);
+    });
+}
