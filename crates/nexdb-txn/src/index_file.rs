@@ -552,7 +552,7 @@ pub(crate) fn read_index_file(
         values_seen += u64::from(value_count);
         if values_seen > body.file.footer.count {
             return Err(body.fail(format!(
-                "X2: value_count sum {values_seen}, footer count {}",
+                "X2: value_count sum {values_seen} at position {p} above footer count {}",
                 body.file.footer.count
             )));
         }

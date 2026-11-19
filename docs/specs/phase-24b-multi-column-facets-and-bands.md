@@ -1276,6 +1276,11 @@ Clarifications made during implementation (added by implementation commits).
      1's refusal test: invalid definitions are `InvalidSchema` with nothing appended; two
      columns, banded, and both are logged and survive a crash reopen; `DROP COLUMN` of the
      second position's column is `ColumnInUse`).
+   - **Code review of items 5–6 (item 5's lows):** `multi_column_and_banded_index_files_load_at_open`
+     says that its help step documents the rule and cannot fail (a help checkpoint writes no
+     derived file, and the entry check accepts kept or released). The comments that still
+     named "the unlogged test entry" (`index.rs`, `index_file_tests.rs`) name
+     `create_bitmap_index`.
 9. **Item 6.** Index files of several and of banded positions; the crash loop's two-position
    `side_v`.
    - **Index file v2 for every position** (`index_file.rs`): `IndexFileHeader::positions`
@@ -1321,6 +1326,49 @@ Clarifications made during implementation (added by implementation commits).
      at both positions; for example, seed 1000 loads persisted representations in both
      recoveries (4 loaded) on reference and LSM storage. Item 9's 1 200-run campaign follows
      with its facet-count check.
+   - **Code review of items 5–6 (item 6's findings):**
+     - **Side writes** (medium 1): a side commit now inserts a row (half of them), updates
+       `w` alone, `v` alone or both (each value drawn anew, so `w` crosses the bounds 3 and
+       10 in both directions), or deletes a live row. The oracle is `side_writes` (key → the
+       last acknowledged or in-flight write, cut at the recovered timestamp), from which
+       `side_state` derives the expected `(k, v, w)` rows. `CrashStats::side_updates` and
+       `side_deletes` count them.
+     - **`side_v` loaded** (medium 2): `CrashStats::side_v_loaded` counts the recoveries whose
+       `derived_loaded` holds `side_v`; the pinned crash-loop tests assert it is at least 1
+       (seed 31, `SEED_LSM`, the column-table test, and each async pin), together with side
+       updates and deletes.
+     - **Pins moved again** and were searched again by the documented searches: async
+       reference 22, reference preallocated 9, LSM 62, LSM preallocated 32 (from 0, now also
+       requiring `side_v_loaded > 0`); `SEED_LSM` 737 (seeds 597–736 miss a path; `crash --rows 5000 --iterations 8 --storage lsm`); seed 31 still covers both
+       outcomes (6 at `A`, 2 at `A + 1`, 9 checkpoints, 8 recoveries loading `side_v`).
+     - **`check_bitmap_index_fresh`** compares the same number of positions and, at each, the
+       whole image except `lower` (bitmaps, D, the dirty rows' values, latest and unresolved
+       codes, `rows`) and the bit counters (`bits`, `expected_bits`). Its doc states the
+       precondition: D is exact only with no commit since the recovery (or the last full
+       prune), which is where the crash loop calls it.
+     - **X2 running check** has its own reason (`X2: value_count sum {n} at position {p} above
+       footer count {f}`), tested with a footer below position 0's count alone (rejected
+       before position 1 is read).
+     - **Reader rules at position 1:** X6 (three values where the banded position allows
+       two), X7 (an empty chunk), X8 (a value's row and a row of D at `next_sequence` or
+       above), X5 (values out of order) and X11 (position 1's type) in
+       `two_position_files_and_their_rules`.
+     - **X10 across positions** (the slack): `from_loaded` also checks that a row clean with
+       a bit at one position has a bit or is in D at every other (every position holds the
+       same live rows; a per-position prune keeps a row in D where it was not pruned, so the
+       check is one-sided). Set operations on whole containers (`Candidates`), so it costs
+       O(chunks). Tested with `rows` 2, which fits each position's own X10 bounds.
+     - **Campaign again** (the workload changed; local, `release-checked`, the same 600
+       runs: seeds 1000–1099 × reference, LSM, column-primary × `--async-percent 0` and
+       `50`): **600 runs, 0 failures**, every recovery checking the side rows and `side_v`
+       against a fresh build with the stricter comparison. Seed 1000 without `Async`, for
+       example: 135, 49 and 51 side updates, 84, 27 and 32 deletes, and `side_v` loaded at
+       both recoveries, on reference, LSM and column-primary storage.
+     - **DoD:** the first `cargo nextest run --workspace` failed one test outside these
+       changes, `differential::ordered_index_histories_match_the_model_on_every_storage`:
+       its coverage assertion (every kind at least 5 times over random seeds) saw
+       `(Column, "index key conflict")` 3 times. The rerun passed (1 127 tests), as did
+       the `NEXDB_LSM_TINY` run of the same suite; the assertion is left as it is.
 
 ## Review log
 
@@ -1372,6 +1420,15 @@ Clarifications made during implementation (added by implementation commits).
 | 4c | agent review (low) | `check_superset` at the pin unasserted | `assert!` (note 7) |
 | 4c | agent review (low) | Tautological `root.lower <= at` in the loom reader | `root.lower == 2` (note 7) |
 | 4c | agent review (nit) | Doc comments still said one trigger per index; `size_prunes` doc | Per position; one per task step (note 7) |
+| 5 | agent review (low) | The help step of item 5's test (now `multi_column_and_banded_index_files_load_at_open`) cannot fail | Said in a comment (note 8) |
+| 5 | agent review (low) | Stale "the unlogged test entry" comments (`index.rs`, `index_file_tests.rs`) | Name `create_bitmap_index` (note 8) |
+| 6 | agent review (medium) | The crash loop's side commits only inserted: `w` never crossed a bound, no side update or delete | Side updates of `w`, `v` or both and deletes; `side_writes` oracle; pins searched again (note 9) |
+| 6 | agent review (medium) | Nothing asserted that a recovery loaded `side_v` from its file | `CrashStats::side_v_loaded`, asserted ≥ 1 in the pinned tests (note 9) |
+| 6 | agent review (low) | `check_bitmap_index_fresh` compared only bitmaps, D and latest; its precondition was too broad | Whole image minus `lower`, bit counters, position count; precondition stated (note 9) |
+| 6 | agent review (low) | The long `PIN_LSM_PREALLOCATED` comment line | Wrapped (note 9) |
+| 6 | agent review (low) | The running X2 check shared the end check's message, untested alone | Distinct reason, tested at position 0 (note 9) |
+| 6 | agent review (low) | No crafted X5–X8 or X11 cases at position 1 | X6, X7, X8 (value and D), X5 order, X11 type at position 1 (note 9) |
+| 6 | agent review (low) | X10's per-position bounds leave slack across positions | Cross-position check in `from_loaded`, tested (note 9) |
 
 ## Retro
 

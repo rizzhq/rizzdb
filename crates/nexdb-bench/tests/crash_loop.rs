@@ -43,8 +43,13 @@ use nexdb_model::seed;
 /// and index DDL in the driver) moved them again: seeds 584–596 miss a path; 597 (the first
 /// of a `release-checked` search from 584) gives 7 recoveries at `A`, 1 at `A + 1`, 23
 /// checkpoints, 782 flushes, 335 compactions, 2 708 installed LSM components checked, 6
-/// index creates and 6 drops.
-const SEED_LSM: u64 = 597;
+/// index creates and 6 drops. Phase 24b item 6 and its code review (the side table's `w`,
+/// the two-position `side_v`, side updates and deletes) moved them again: seeds 597–736 miss
+/// a path (now including a recovery that loads `side_v`); 737 (the first of a
+/// `release-checked` search from 597, 2026-11-19) gives 7 recoveries at `A`, 1 at `A + 1`, 15
+/// checkpoints, 364 flushes, 124 compactions, 1 276 installed LSM components checked, 2 index
+/// creates, 1 drop, 38 side updates, 26 side deletes and 8 recoveries loading `side_v`.
+const SEED_LSM: u64 = 737;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -72,7 +77,11 @@ fn crash_loop_recovers_every_time() {
     // (release-checked search from 28). Phase 23 item 11 (ordered indexes and index DDL in the
     // driver) moved them again: seeds 29–30 miss a path; seed 31 gives 7 at `A`, 1 at `A + 1`,
     // 11 checkpoints, 8 re-persists, 17 index creates, 16 drops, 1 failed unique build
-    // (release-checked search from 29).
+    // (release-checked search from 29). Phase 24b item 6 and its code review (the side
+    // table's `w`, the two-position `side_v`, side updates and deletes) changed the counts but
+    // not the outcome: seed 31 gives 6 at `A`, 2 at `A + 1`, 9 checkpoints, 8 re-persists, 23
+    // index creates, 23 drops, 395 side updates, 265 side deletes, 8 recoveries loading
+    // `side_v` (observed 2026-11-19, release-checked).
     let stats = crash_loop(5_000, 8, 31);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
@@ -109,7 +118,7 @@ fn assert_phase_22_paths(stats: &CrashStats) {
 
 /// Phase 23 (item 11): the run-time index DDL ran (creates and drops during the run), and
 /// every recovery compared the ready ordered indexes with a fresh build (the setup's two at
-/// least).
+/// least). Phase 24b: side rows were updated and deleted, and `side_v` was loaded from its file.
 fn assert_phase_23_paths(stats: &CrashStats) {
     assert!(
         stats.index_creates > 0 && stats.index_drops > 0,
@@ -118,6 +127,17 @@ fn assert_phase_23_paths(stats: &CrashStats) {
     assert!(
         stats.ordered_checked >= 2 * stats.iterations,
         "ordered indexes checked after every recovery: {stats:?}"
+    );
+    // Phase 24b (code review of items 5 and 6): the side table was updated and deleted from,
+    // and a recovery loaded the two-position `side_v` from its file (then compared with a
+    // fresh build).
+    assert!(
+        stats.side_updates > 0 && stats.side_deletes > 0,
+        "side rows updated and deleted: {stats:?}"
+    );
+    assert!(
+        stats.side_v_loaded >= 1,
+        "side_v loaded at a recovery: {stats:?}"
     );
 }
 
@@ -156,6 +176,9 @@ fn crash_loop_recovers_every_time_with_column_tables() {
     assert_eq!(stats.iterations, 4);
     assert!(stats.flushes > 0, "{stats:?}");
     assert!(stats.lsm_components_checked >= 4, "{stats:?}");
+    // Phase 24b (code review of items 5 and 6): `side_v` loaded from its file (4 of 4 on seed
+    // 1, observed 2026-11-19).
+    assert!(stats.side_v_loaded >= 1, "{stats:?}");
 }
 
 /// A seed of one async crash loop (300 rows, 2 iterations, 50 % `Async`) pinned because it
@@ -177,34 +200,37 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 34 tears a group, loses an `Async` suffix, checkpoints (Phase 24b
-/// item 6, the side table's `w` and two-position `side_v`: the first of 0–34; Phase 23 item 11
-/// had pinned 19, the code review of items 8c and 8d 32, Phase 22 item 8d 3, item 2 24, Phase
-/// 21 item 4c 25).
+/// Reference storage: seed 22 tears a group, loses an `Async` suffix, checkpoints and loads
+/// `side_v` from its file at a recovery (the code review of Phase 24b items 5 and 6, side-table
+/// updates and deletes: the first of 0–22; item 6, the side table's `w` and two-position
+/// `side_v`, had pinned 34, Phase 23 item 11 19, the code review of items 8c and 8d 32, Phase
+/// 22 item 8d 3, item 2 24, Phase 21 item 4c 25).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 34,
+    seed: 22,
     torn: true,
 };
-/// Reference storage, preallocated: seed 13 tears (inside the zeros' sectors), loses,
-/// checkpoints (Phase 24b item 6: the first of 0–13; Phase 23 item 11 had pinned 5, the code
-/// review of items 8c and 8d 11, item 8d 6, item 2 1, before it 18, and 0 before Phase 21
-/// item 4c).
+/// Reference storage, preallocated: seed 9 tears (inside the zeros' sectors), loses,
+/// checkpoints, loads `side_v` (the code review of Phase 24b items 5 and 6: the first of 0–9;
+/// item 6 had pinned 13, Phase 23 item 11 5, the code review of items 8c and 8d 11, item 8d 6,
+/// item 2 1, before it 18, and 0 before Phase 21 item 4c).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 13,
+    seed: 9,
     torn: true,
 };
-/// LSM storage: seed 75 tears a group, loses an `Async` suffix and checkpoints (Phase 24b item
-/// 6: the first of 0–75; Phase 23 item 11 had pinned 81, item 6b 72, the code review of items
-/// 8c and 8d 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear before it).
+/// LSM storage: seed 62 tears a group, loses an `Async` suffix, checkpoints and loads `side_v`
+/// (the code review of Phase 24b items 5 and 6: the first of 0–62; item 6 had pinned 75, Phase
+/// 23 item 11 81, item 6b 72, the code review of items 8c and 8d 31, item 8d 0, item 2 9, and
+/// seed 5 was pinned without a tear before it).
 const PIN_LSM: Pinned = Pinned {
-    seed: 75,
+    seed: 62,
     torn: true,
 };
-/// LSM storage, preallocated: seed 26 tears, loses, checkpoints (Phase 24b item 6 and Phase 23
-/// item 11: the first of 0–26; the code review of items 8c and 8d had pinned 21, item 8d 8, item 2 18, before it
-/// 33, and 16 before Phase 21 item 4c).
+/// LSM storage, preallocated: seed 32 tears, loses, checkpoints, loads `side_v` (the code
+/// review of Phase 24b items 5 and 6: the first of 0–32; item 6 and Phase 23 item 11 had
+/// pinned 26, the code review of items 8c and 8d 21, item 8d 8, item 2 18, before it 33, and
+/// 16 before Phase 21 item 4c).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 26,
+    seed: 32,
     torn: true,
 };
 
@@ -262,6 +288,10 @@ fn async_crash_loops(
                 "pinned seed {seed} recovered a torn group: {stats:?}"
             );
         }
+        assert!(
+            stats.side_v_loaded > 0,
+            "pinned seed {seed} loaded side_v from its file: {stats:?}"
+        );
         add(&stats);
     }
     seed::for_each_seed(seeds.saturating_sub(1).max(1), |s| add(&run(s)));
