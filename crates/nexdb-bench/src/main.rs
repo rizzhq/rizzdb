@@ -345,8 +345,8 @@ fn main() {
         }
         Some("facet-sel") => {
             // Phase 24 (exit 3): `--iterations K` timed passes per path and point. Phase 24b
-            // (exit 6): `--multi`, the three bitmap columns as one index (refused before the
-            // multi-column indexes).
+            // (exit 6): `--multi`, the three bitmap columns as one three-position index
+            // (item 10; refused before the multi-column indexes).
             let iterations = usize::try_from(arg("--iterations", 5)).expect("iterations");
             if let Err(e) = experiments::facet_sel(rows(), iterations, seed, flag("--multi")) {
                 eprintln!("facet-sel: {e}");

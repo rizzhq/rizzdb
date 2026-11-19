@@ -793,7 +793,7 @@ acceptance test exists and fails without the change.
 | 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Implemented (note 10) | |
 | 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Implemented (note 11) | |
 | 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Implemented (note 12) | |
-| 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Pending | |
+| 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Implemented (note 13) | |
 | 11 | Measurement: `p24b-post-1..3` (and a control if the kernel changed); `docs/experiments/phase-24b-results.md` | Exits 5, 6 and 8 met, or each miss recorded and taken back to design | 10 | Pending | |
 
 **Size.** Estimates, mechanical lines included: 0 about 300; 1 about 350 (100 mechanical); 2
@@ -1501,6 +1501,46 @@ Clarifications made during implementation (added by implementation commits).
     - **Campaign** (local, `release-checked`, `crash --rows 300 --iterations 2`): seeds
       1000–1199 × reference, LSM, column-primary × `--async-percent 0` and `50`:
       **1 200 runs, 0 failures**, each recovery running the band-count check.
+13. **Item 10.** The e-shop's post shape (`crates/nexdb-bench/src/eshop.rs`).
+    - **Schema:** `products` drops `price_band` and `stock_band`; `stock` moves from slot 8
+      to 7 and every later column down by one (`p::STOCK = 7`). One index
+      `products_facets` (`create_bitmap_index`, one build scan): brand, category, color, size,
+      material, `price` banded at `PRICE_BOUNDS` as `Decimal(14, 2)` values (10.00, 20.00,
+      30.00, 50.00, 75.00, 100.00, 150.00, 250.00, 500.00) and `stock` banded at `[1]`
+      (`eshop::position`). `Eshop::facet` is that index.
+    - **Writes:** checkout and restock patch `stock` alone and price changes `price` alone
+      (`stock_patch`, `price_patch`: one slot each).
+    - **Reads:** `facet_of` selects price bands and the in-stock band with `select_bands`,
+      counts `price` with `count_bands`, and asserts `FacetPath::Bitmap`. `facet_global`
+      counts the color position; `in_stock_fraction` counts the stock position. The
+      emulation scans one condition of the brand or category position (`bitmap_scan`),
+      fetches `price` and `stock`, and bands them itself (`price_band`, `stock_band`).
+    - **Report:** the per-facet arrays (dirty max, dirty inserts, unchanged skips) are per
+      position of `products_facets`, in the pre shape's order; their labels are unchanged,
+      so pre and post lines compare by name (`Engine::index_dirty_lens_by_position`,
+      `#[doc(hidden)]`, samples the dirty max). A facet operation names one root.
+    - **`facet-sel --multi`** builds each table's `sel`, `half` and `f` as one three-position
+      index and addresses its positions. The suite `facets-multi` already runs it after the
+      unchanged `facet-sel`.
+    - **Tests:** `facet_emulation_equals_a_scan_oracle` (post equals the emulation and an
+      oracle that bands `price` and `stock` itself), `facet_emulation_matches_hand_computed_counts`
+      (prices and stocks set in their bands), `eshop_runs_every_operation_and_loses_no_stock_update`
+      (`check_stock`), `ops_mode_counts_every_facet_root_capture` (exactly 1.0 capture per
+      facet op), `the_stock_and_price_patches_are_one_slot` (the patch-size test: 36 bytes for
+      the stock patch, both 11 bytes below the pre shape's two-slot patches), and
+      `facet_sel_multi_completes_and_equals_single_column_indexes`.
+    - **Exit 5's deterministic lines, locally** (`release-checked`, `eshop --rate 180
+      --seconds 60` on the session's disk, one run; the gate runs are item 11's):
+      `facet roots captured/op` **1.000** (pre 5.990); `index apply/commit` **0.36** (pre
+      2.52: 0.14 ×, gate ≤ 0.2 ×); `facet rows fetched/op` mean **2.2** (pre 3.5; gate
+      ≤ 1.1 × pre + 0.5); brand to material positions **0** dirty inserts; price position
+      0.461 per price change (112 of 243; pre 0.430); stock position 0.0189 per
+      stock-changing commit (24 of 1 269; gate ≤ 0.05, and ≤ 1.1 × 0.0144 + 0.005 = 0.0208);
+      `wal bytes/commit` 198 (pre 209, reported); in-stock fraction 0.899; 0 `NotCovered`
+      fallbacks. The pre figures are `p24b-pre-1`'s paced run (120 s on the gateway VM),
+      so only the per-operation lines compare.
+    - **DoD** (items 9 and 10 together): every step passed on the first run, `NEXDB_LSM_TINY`
+      included (nextest 920 s, tiny 876 s).
 
 ## Review log
 
@@ -1569,6 +1609,7 @@ Clarifications made during implementation (added by implementation commits).
 | 8 | agent review (low, optional) | `explain_facets` on `Scan` did not name the band columns' positions | `Bands` line (note 11) |
 | 7 | agent review (low, optional) | The pinned differential lost its random seeds | `n / 10` random seeds per storage, not counted (note 11) |
 | 9 | implementation (deviation) | Facet reads after a drop need ops generated while the index is dropped | After a `DropFacet`, a tenth of the `lines` facet ops still address the facet index (all targets answer `NotCovered`); the facet differential counts over a fixed seed set (note 12) |
+| 10 | implementation (deviation) | The emulation's `index_scan` read single-column indexes the post shape drops | One-condition `bitmap_scan` of the brand or category position, bands computed by the client; report labels kept, entries per position (note 13) |
 
 ## Retro
 

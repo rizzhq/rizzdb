@@ -109,6 +109,18 @@ impl EngineInner {
         Some(root.position(0).dirty.len())
     }
 
+    /// **Measurement only** (Phase 24b item 10): the length of D at each position of bitmap
+    /// index `i` (`None` while not attached).
+    #[doc(hidden)]
+    pub fn index_dirty_lens_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
+        let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
+        Some(
+            (0..root.positions.len())
+                .map(|p| root.position(p).dirty.len())
+                .collect(),
+        )
+    }
+
     /// **Test support** (Phase 24b item 9, the cross-check): the rows of D at position `p` of
     /// bitmap index `i`, ascending (`None` while not attached or for a position it lacks).
     #[doc(hidden)]
