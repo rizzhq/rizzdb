@@ -81,43 +81,23 @@ fn index_ddl_is_validated() {
     );
 }
 
-/// Phase 24b item 1 (carried rule M3): a bitmap index of several positions or with a banded
-/// position is `Unsupported` before anything is appended: the WAL, `visible_ts` and the
-/// catalog are unchanged, and a reopen finds no index. An invalid definition is
-/// `InvalidSchema` first (the definition's checks run before the refusal).
+/// Phase 24b item 5 (replaces item 1's refusal test): a bitmap index of several positions or
+/// with a banded position is logged (the WAL grows, `visible_ts` moves) and survives a crash
+/// reopen; an invalid definition is still `InvalidSchema` with nothing appended; `DROP COLUMN`
+/// of any position's column is `ColumnInUse`.
 #[test]
-fn multi_column_and_banded_bitmap_indexes_are_refused_before_the_append() {
+fn multi_column_and_banded_bitmap_indexes_are_logged() {
     use nexdb_core::{Bands, BitmapColumn};
     let vfs = SimVfs::new(3);
     let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
     e.create_table(table()).unwrap();
     insert(&e, &[(1, "a")]);
-    let (wal, visible) = (e.wal_appended_bytes(), e.visible_ts());
     let banded = BitmapColumn {
         column: ColumnId::ZERO,
         bands: Some(Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap()),
     };
-    let refused = [
-        vec![
-            BitmapColumn::plain(ColumnId::ZERO),
-            BitmapColumn::plain(CAT),
-        ],
-        vec![banded.clone()],
-        vec![banded, BitmapColumn::plain(CAT)],
-    ];
-    for columns in &refused {
-        match e.create_bitmap_index("m", T, columns) {
-            Err(Error::Unsupported { message }) => assert!(
-                message.contains("\"m\"") && message.contains("not supported yet"),
-                "{message}"
-            ),
-            other => panic!("{columns:?}: {other:?}"),
-        }
-        assert_eq!(e.wal_appended_bytes(), wal, "{columns:?}: nothing appended");
-        assert_eq!(e.visible_ts(), visible, "{columns:?}: nothing committed");
-        assert_eq!(e.begin().index("m"), None);
-    }
-    // The definition's checks first: a repeated column and a banded Text column.
+    // The definition's checks: a repeated column, a banded Text column, no column.
+    let (wal, visible) = (e.wal_appended_bytes(), e.visible_ts());
     let repeated = [BitmapColumn::plain(CAT), BitmapColumn::plain(CAT)];
     let text = [BitmapColumn {
         column: CAT,
@@ -131,17 +111,38 @@ fn multi_column_and_banded_bitmap_indexes_are_refused_before_the_append() {
             ),
             "{columns:?}"
         );
+        assert_eq!((e.wal_appended_bytes(), e.visible_ts()), (wal, visible));
     }
-    // One unbanded position is today's index.
-    let (i, _) = e
-        .create_bitmap_index("one", T, &[BitmapColumn::plain(CAT)])
-        .unwrap();
-    assert_eq!(e.begin().index("one"), Some(i));
+    let created = [
+        (
+            "two",
+            vec![
+                BitmapColumn::plain(ColumnId::ZERO),
+                BitmapColumn::plain(CAT),
+            ],
+        ),
+        ("banded", vec![banded.clone()]),
+        ("both", vec![BitmapColumn::plain(CAT), banded]),
+    ];
+    let mut ids = Vec::new();
+    for (name, columns) in &created {
+        let wal = e.wal_appended_bytes();
+        let (i, ts) = e.create_bitmap_index(name, T, columns).unwrap();
+        assert!(e.wal_appended_bytes() > wal, "{name}: logged");
+        assert_eq!(e.visible_ts(), ts);
+        ids.push(i);
+    }
+    // Any position's column is in use, the second one included.
+    assert!(matches!(
+        e.drop_column(T, CAT),
+        Err(Error::ColumnInUse { .. })
+    ));
     drop(e);
     let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
     let tx = e.begin();
-    assert_eq!(tx.index("m"), None);
-    assert_eq!(tx.index("one"), Some(i));
+    for ((name, _), i) in created.iter().zip(&ids) {
+        assert_eq!(tx.index(name), Some(*i), "{name}");
+    }
 }
 
 #[test]

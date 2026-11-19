@@ -788,7 +788,7 @@ acceptance test exists and fails without the change.
 | 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Implemented (note 5) | |
 | 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Implemented (note 6) | |
 | 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Implemented (note 7) | |
-| 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Pending | |
+| 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Implemented (note 8) | |
 | 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Pending | |
 | 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Pending | |
 | 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Pending | |
@@ -1250,6 +1250,32 @@ Clarifications made during implementation (added by implementation commits).
      1's sites in `facets.rs` and `nexdb-query` and their tests come in items 7 and 8 as the
      work items order them, and the review rounds of items 1–3 and 4a–4c, which Phase 24
      found to add the most lines, have not run yet.
+8. **Item 5.** Multi-column and banded indexes are logged, unpersisted, and rebuilt at open.
+   - **DDL:** `create_bitmap_index` takes any valid definition and logs it (payload format
+     5). The refusal before the append is gone, and so is the test-only unlogged entry: the
+     tests of items 3–4c create their banded and multi-column indexes through
+     `create_bitmap_index` now. `DROP COLUMN` of any position's column is `ColumnInUse`
+     (unchanged: `IndexDef::columns()` lists every position).
+   - **Unpersisted** (M4, round 2 M2): `persist::Inputs` gains `persistable`, set by the
+     capture to `def.is_plain_bitmap()` for indexes (true for projections). `decide_capture`
+     returns `RebuildRequired` whenever it is false, before `decide`'s rows, for regular and
+     help checkpoints. The manifest then holds the existing kind 4 entry, no `.idx` file is
+     written, and recovery rebuilds the index through the handover ("rebuild-required").
+   - **The transitional refusal at open is gone** (review of items 2–3, accepted as
+     transitional): `nexdb_log::recovery::unopenable_index`, its two call sites and its test
+     `a_logged_bitmap_index_of_several_columns_is_refused_at_open` are removed; such an index
+     now opens and is rebuilt.
+   - **Tests:** `unpersistable_indexes_are_rebuild_required_at_every_checkpoint` (`index.rs`:
+     a two-position index, `cat` banded and `w`, and a banded one-position index, attached.
+     A regular, a flushing and a help checkpoint (`try_checkpoint`) each record both as kind
+     4 with no `.idx` file, with commits between them. A crash reopen reports both rebuilt
+     "rebuild-required", and the rebuilt writers equal the row store at every position
+     (`check_writer`, `check_superset`)). `an_unpersistable_representation_is_always_rebuild_required`
+     (`persist.rs`: every help, flushing and table-state combination).
+     `multi_column_and_banded_bitmap_indexes_are_logged` (`tests/index.rs`, replaces item
+     1's refusal test: invalid definitions are `InvalidSchema` with nothing appended; two
+     columns, banded, and both are logged and survive a crash reopen; `DROP COLUMN` of the
+     second position's column is `ColumnInUse`).
 
 ## Review log
 

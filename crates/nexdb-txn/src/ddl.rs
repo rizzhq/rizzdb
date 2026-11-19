@@ -387,55 +387,30 @@ impl EngineInner {
         self.create_bitmap_index(name, table, &[BitmapColumn::plain(column)])
     }
 
-    /// Phase 24b (exit 2): creates a bitmap index over `columns` (its positions, ADR 0033).
-    ///
-    /// Until the format generation and the writer carry them, an index of several positions
-    /// or with a banded position is `Unsupported`, refused after the definition's checks and
-    /// before anything is appended (carried rule M3).
+    /// Phase 24b (exit 2): creates a bitmap index over `columns` (its positions, ADR 0033),
+    /// banded or not. Item 5: an index of several positions or with a banded position is
+    /// logged, has no persisted form until item 6 (every checkpoint records it
+    /// `RebuildRequired`, `persist::Inputs::persistable`), and is rebuilt at open.
     ///
     /// # Errors
     ///
     /// `InvalidSchema` (the index rules), `TableExists` for a taken name, `UnknownTable`,
-    /// `Unsupported` as above, `Poisoned`, `CommitOutcomeUnknown`.
+    /// `Poisoned`, `CommitOutcomeUnknown`.
     pub fn create_bitmap_index(
         &self,
         name: &str,
         table: TableId,
         columns: &[BitmapColumn],
     ) -> Result<(IndexId, Timestamp)> {
-        self.bitmap_index_section(name, table, columns, true)
+        self.bitmap_index_section(name, table, columns)
     }
 
-    /// **Test only** (Phase 24b, carried rule M3): creates a bitmap index over `columns`, which
-    /// may be banded, **without logging it**. The index is published in the catalog at the
-    /// current catalog version and `visible_ts` (no commit, no catalog record, no new version)
-    /// and is built through the handover like any other. Nothing durable names it: the
-    /// engine must not checkpoint, reopen or create another index afterwards (the durable
-    /// catalog would disagree). Returns the index and the current `visible_ts`.
-    ///
-    /// # Errors
-    ///
-    /// As [`EngineInner::create_bitmap_index`], without the refusal of a banded position.
-    /// Review of items 2–3: compiled for the crate's tests only, so no other code can publish
-    /// an unlogged index.
-    #[cfg(test)]
-    pub(crate) fn create_bitmap_index_unlogged(
-        &self,
-        name: &str,
-        table: TableId,
-        columns: &[BitmapColumn],
-    ) -> Result<(IndexId, Timestamp)> {
-        self.bitmap_index_section(name, table, columns, false)
-    }
-
-    /// The drained section of a bitmap `CreateIndex` (`logged`: appended and committed; else
-    /// the test-only, unlogged form).
+    /// The drained section of a bitmap `CreateIndex`.
     fn bitmap_index_section(
         &self,
         name: &str,
         table: TableId,
         columns: &[BitmapColumn],
-        logged: bool,
     ) -> Result<(IndexId, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
@@ -444,76 +419,39 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (def, version, default) = {
-            let store = section.catalog.clone();
-            let latest = store.catalog.latest_catalog_version();
-            let table_def = store.catalog.table_def(latest, table)?;
-            let id = IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
-                Error::InvalidSchema {
-                    message: "too many indexes".to_owned(),
-                }
-            })?);
-            let def = IndexDef {
-                id,
-                name: name.to_owned(),
-                table,
-                kind: nexdb_core::IndexKind::Bitmap {
-                    columns: columns.to_vec(),
-                },
-            };
-            def.validate(table_def)?;
-            // Phase 23: a dropped index's name is free again.
-            if store
-                .catalog
-                .indexes
-                .iter()
-                .any(|e| e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id))
+        let (def, version, default) =
             {
-                return Err(Error::TableExists { name: def.name });
-            }
-            // Carried rule M3: no logged form before its format and recovery rule; the
-            // unlogged test form takes any valid definition (Phase 24b items 3 and 4b).
-            let supported = !logged || def.is_plain_bitmap();
-            if !supported {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "bitmap index {:?}: several columns or banded columns are not supported yet",
-                        def.name
-                    ),
-                });
-            }
-            let default: Vec<Value> = def
-                .bitmap_positions()
-                .iter()
-                .map(|p| table_def.default_of(p.column).clone())
-                .collect();
-            let version = if logged { latest.next() } else { latest };
-            (def, version, default)
-        };
-        if !logged {
-            let id = def.id;
-            let at = section.durable.meta().visible_ts;
-            let shared = index::IndexShared::new(def.clone(), default);
-            let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
-            let mut next = (*section.catalog).clone();
-            next.catalog.add_index(IndexEntry {
-                commit_ts: at,
-                version,
-                def,
-            });
-            write(&self.indexes).insert(id, Arc::new(shared));
-            let previous = crate::catalog::swap_for_ddl(
-                &self.locks,
-                &self.catalog,
-                &mut section.catalog,
-                next,
-            );
-            drop(section);
-            drop(previous);
-            self.add_rep(RepId::Index(id));
-            self.spawn_task(RepId::Index(id));
-            return Ok((id, at));
-        }
+                let store = section.catalog.clone();
+                let latest = store.catalog.latest_catalog_version();
+                let table_def = store.catalog.table_def(latest, table)?;
+                let id =
+                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?);
+                let def = IndexDef {
+                    id,
+                    name: name.to_owned(),
+                    table,
+                    kind: nexdb_core::IndexKind::Bitmap {
+                        columns: columns.to_vec(),
+                    },
+                };
+                def.validate(table_def)?;
+                // Phase 23: a dropped index's name is free again.
+                if store.catalog.indexes.iter().any(|e| {
+                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
+                }) {
+                    return Err(Error::TableExists { name: def.name });
+                }
+                let default: Vec<Value> = def
+                    .bitmap_positions()
+                    .iter()
+                    .map(|p| table_def.default_of(p.column).clone())
+                    .collect();
+                (def, latest.next(), default)
+            };
         let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
             commit_ts,

@@ -345,20 +345,6 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
     Ok(Ok(ResolvedRows { prevs, images }))
 }
 
-/// Phase 24b (review of items 2–3): the `Unsupported` error of a logged index this binary does
-/// not open yet: a bitmap index of several positions (item 5 makes them loggable). Recovery
-/// refuses it before anything is changed or deleted, instead of building only a part of it.
-pub fn unopenable_index(def: &nexdb_core::IndexDef) -> Option<Error> {
-    let positions = (!def.is_ordered()).then(|| def.bitmap_positions().len())?;
-    (positions > 1).then(|| Error::Unsupported {
-        message: format!(
-            "bitmap index {:?} of {positions} columns: this binary does not open indexes of \
-             several columns yet",
-            def.name
-        ),
-    })
-}
-
 /// The receiver of replayed records: the engine's authorities, or a [`FullStateTarget`].
 ///
 /// **Routing** (Phase 14 spec, "Replay routing"): a commit record at `ts` is validated iff
@@ -916,11 +902,6 @@ fn replay_record(
             }
         }
         Record::Catalog(c) => {
-            if let CatalogChange::CreateIndex(def) = &c.change
-                && let Some(e) = unopenable_index(def)
-            {
-                return Err(RecordFailure::Fatal(e));
-            }
             history.push(c).map_err(RecordFailure::Rule)?;
             match &c.change {
                 CatalogChange::CreateTable(def) => {

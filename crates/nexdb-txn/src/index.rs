@@ -3432,7 +3432,7 @@ mod tests {
         .unwrap();
         if banded {
             let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
-            e.create_bitmap_index_unlogged(
+            e.create_bitmap_index(
                 "i",
                 T,
                 &[nexdb_core::BitmapColumn {
@@ -3646,7 +3646,7 @@ mod tests {
         })
         .unwrap();
         let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
-        e.create_bitmap_index_unlogged(
+        e.create_bitmap_index(
             "i",
             T,
             &[
@@ -3867,7 +3867,7 @@ mod tests {
             tx.commit().unwrap();
         }
         let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(10)]).unwrap();
-        e.create_bitmap_index_unlogged(
+        e.create_bitmap_index(
             "i",
             T,
             &[
@@ -4000,8 +4000,7 @@ mod tests {
             tx.commit().unwrap();
         }
         let read0 = e.index_stats.build_rows_read.load(StdRelaxed);
-        e.create_bitmap_index_unlogged("facets", T, &positions)
-            .unwrap();
+        e.create_bitmap_index("facets", T, &positions).unwrap();
         attach(&e);
         assert_eq!(
             e.index_stats.build_rows_read.load(StdRelaxed) - read0,
@@ -4139,7 +4138,7 @@ mod tests {
             tx.commit().unwrap();
         }
         let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
-        e.create_bitmap_index_unlogged(
+        e.create_bitmap_index(
             "i",
             T,
             &[
@@ -4218,6 +4217,125 @@ mod tests {
             w.check_rules_at(p, 64);
             assert_eq!(w.image_at(p, 64), fresh.image_at(p, 64), "position {p}");
         }
+    }
+
+    /// Phase 24b item 5 (carried rules M3 and M4, review round 2 M2): a logged index of two
+    /// positions (`cat` banded at `[1]`, `w`) and a banded one-position index have no
+    /// persisted form: a regular and a help checkpoint record both as kind 4
+    /// (`rebuild-required`) and write no `.idx` file, also once attached and after more
+    /// commits. A reopen rebuilds them through the handover ("rebuild-required"), and the
+    /// rebuilt writers equal the row store at every position.
+    #[test]
+    fn unpersistable_indexes_are_rebuild_required_at_every_checkpoint() {
+        use nexdb_log::manifest::{DerivedState, RepKey};
+        let vfs = SimVfs::new(14);
+        let cfg = || EngineConfig {
+            stream_capacity: 8,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(std::sync::Arc::new(vfs.clone()), cfg()).unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        for k in 0..20 {
+            put3(&e, k, k % 3, k % 4);
+        }
+        let bands = || nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
+        let (two, _) = e
+            .create_bitmap_index(
+                "two",
+                T,
+                &[
+                    nexdb_core::BitmapColumn {
+                        column: ColumnId::new(1),
+                        bands: Some(bands()),
+                    },
+                    nexdb_core::BitmapColumn::plain(ColumnId::new(2)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(two, I);
+        let (banded, _) = e
+            .create_bitmap_index(
+                "banded",
+                T,
+                &[nexdb_core::BitmapColumn {
+                    column: ColumnId::new(2),
+                    bands: Some(bands()),
+                }],
+            )
+            .unwrap();
+        attach(&e);
+        assert!(e.wait_for_index(banded, e.visible_ts(), std::time::Duration::from_secs(60)));
+        let kind4 = |e: &Engine, what: &str| {
+            let m = e.current_manifest();
+            for i in [two, banded] {
+                assert_eq!(
+                    m.derived[&RepKey::Index(i)],
+                    DerivedState::RebuildRequired,
+                    "{what}: {i:?}"
+                );
+            }
+            assert!(
+                !nexdb_log::Vfs::list(&vfs)
+                    .unwrap()
+                    .iter()
+                    .any(|n| n.ends_with(".idx")),
+                "{what}: no index file"
+            );
+        };
+        e.checkpoint().unwrap();
+        kind4(&e, "regular");
+        for k in 0..10 {
+            put3(&e, k, (k + 1) % 3, (k + 2) % 4);
+        }
+        e.checkpoint_flushing().unwrap();
+        kind4(&e, "flushing");
+        for k in 10..15 {
+            put3(&e, k, 0, 0);
+        }
+        assert!(
+            e.try_checkpoint(|| true).unwrap().is_ok(),
+            "a help checkpoint ran"
+        );
+        kind4(&e, "help");
+        for k in 15..30 {
+            put3(&e, k, k % 3, 1);
+        }
+        drop(e);
+        let e = Engine::open(std::sync::Arc::new(vfs.crash(2)), cfg()).unwrap();
+        let rebuilt: Vec<(RepKey, String)> = e.recovery_report().derived_rebuilt.clone();
+        for i in [two, banded] {
+            assert!(
+                rebuilt
+                    .iter()
+                    .any(|(k, why)| *k == RepKey::Index(i) && why.starts_with("rebuild-required")),
+                "{i:?}: {rebuilt:?}"
+            );
+        }
+        attach(&e);
+        check_writer(&e);
+        assert!(check_superset(&e, e.visible_ts()));
+    }
+
+    fn put3(e: &EngineInner, k: i64, cat: i64, w: i64) {
+        let mut tx = e.begin();
+        let row = Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)]);
+        match tx.get_by_pk(T, &[Value::Int64(k)]).unwrap() {
+            Some((rid, _)) => tx.update(T, rid, row).unwrap(),
+            None => {
+                tx.insert(T, row).unwrap();
+            }
+        }
+        tx.commit().unwrap();
     }
 
     /// Phase 24b item 4a: a root's heap bytes are the sum of its positions', a position's
@@ -4303,7 +4421,7 @@ mod tests {
         )
         .unwrap();
         let (i, _) = e
-            .create_bitmap_index_unlogged(
+            .create_bitmap_index(
                 "i",
                 T,
                 &[nexdb_core::BitmapColumn {
@@ -4478,7 +4596,7 @@ mod tests {
         }
         let (n, _) = e.add_column(T, col("n"), Value::Int64(7)).unwrap();
         let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(5)]).unwrap();
-        e.create_bitmap_index_unlogged(
+        e.create_bitmap_index(
             "i",
             T,
             &[nexdb_core::BitmapColumn {
