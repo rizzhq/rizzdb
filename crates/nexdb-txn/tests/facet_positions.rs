@@ -508,7 +508,8 @@ fn a_band_crossing_fetches_only_for_its_position() {
             counts: vec![IndexColumn::new(i, 2)],
         })
         .unwrap();
-    assert!(bands.rows_fetched >= 5, "{bands:?}");
+    // Exactly `D_w`: the 5 crossings (the in-band patches never entered D).
+    assert_eq!(bands.rows_fetched, 5, "{bands:?}");
     assert_eq!(
         bands.columns[0],
         vec![(Value::Int64(0), 15), (Value::Int64(1), 5)]

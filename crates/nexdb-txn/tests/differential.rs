@@ -1289,13 +1289,21 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
             300,
         ),
     ] {
-        // Phase 24b (code review of items 5–6): a fixed seed set, so the coverage below holds on
-        // every run (random seeds once saw `(Column, "index key conflict")` 3 times); with
-        // `NEXDB_SEED` only that seed runs, without the coverage assertion.
+        // Phase 24b (code review of items 5–6): the coverage below is counted over a fixed seed
+        // set, so it holds on every run (random seeds once saw `(Column, "index key
+        // conflict")` 3 times); review of items 7–8 (L5): then a tenth as many random seeds,
+        // checked against the model but not counted. With `NEXDB_SEED` only that seed runs,
+        // without the coverage assertion.
+        let fixed = seed::fixed_seeds(n, ORDERED_COVERAGE_MASTER);
         let seeds = match seed::env_seed() {
             Some(s) => vec![s],
-            None => seed::fixed_seeds(n, ORDERED_COVERAGE_MASTER),
+            None => fixed
+                .iter()
+                .copied()
+                .chain(seed::history_seeds(n / 10))
+                .collect(),
         };
+        let counted: std::collections::BTreeSet<u64> = fixed.into_iter().collect();
         seed::for_seeds(seeds, |s| {
             let history = if s % 2 == 0 { &mixed } else { &plain };
             let ops = generate(s, history);
@@ -1337,9 +1345,11 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
                     ) => "index key conflict",
                     _ => continue,
                 };
-                *seen
-                    .entry((format!("{:?}", cfg.row_storage), kind))
-                    .or_default() += 1;
+                if counted.contains(&s) {
+                    *seen
+                        .entry((format!("{:?}", cfg.row_storage), kind))
+                        .or_default() += 1;
+                }
             }
         });
     }
