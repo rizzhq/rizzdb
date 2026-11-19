@@ -1415,9 +1415,12 @@ Clarifications made during implementation (added by implementation commits).
       `Vec<BitmapCond { index, position, values }>` (exported; `BitmapCond::select` builds the
       engine's condition). The selectivity rule, its fractions and its gate are unchanged.
     - **Bands** (`facets.rs`): `FacetQuery::select_bands(column, bands)` and
-      `count_bands(column)`. They mark the column in the new `FacetQuery::banded` list:
-      **every selection and count of such a column is by band** in that query (one mode per
-      column, since one request cannot name a column through two positions). The column
+      `count_bands(column)`. Each selection and count carries its mode (`FacetBy::Value` or
+      `FacetBy::Band`; `FacetQuery::banded()` derives the band columns), and **one query
+      uses a column in one mode only**: a mixed use is `InvalidQuery` on every path, since
+      one request cannot name a column through two positions (review of items 7–8, M1;
+      first implemented as a `banded` list that silently turned every use of the column into
+      a band use). The column
       resolves to the lowest banded `(index, position)`; a column no position bands is
       `InvalidQuery` on every path, and so is a band number above the band count. A raw
       filter conjunct on a column addressed by band stays residual, so the forced `Bitmap`
@@ -1441,6 +1444,16 @@ Clarifications made during implementation (added by implementation commits).
       the rows equal a filtered scan); `band_queries_without_a_banded_position_are_refused`;
       `explain_facets_names_positions_and_bands` (the golden with
       `products_facets[5] price bands(9)`).
+    - **Review of items 7–8:** `a_column_used_by_value_and_by_band_is_refused` (the three
+      mixed shapes, every path; a valid band query with a raw filter on its band-counted
+      column equals the oracle). `explain_facets` on the `Scan` path adds a `Bands` line
+      naming the positions whose bounds the band columns use. The path tests of
+      `facet_bands.rs` and `facet_paths.rs` compute when a forced `Bitmap` or `Fetch` must
+      refuse (a residual, a column without a position, a request naming no index) and require
+      an answer otherwise. `a_band_crossing_fetches_only_for_its_position` asserts
+      `rows_fetched == 5` (exactly `D_w`). The `BitmapScan` and `Estimate::rows` docs say
+      "position". The pinned ordered-index differential also runs `n / 10` random seeds per
+      storage, checked against the model and not counted.
     - **DoD** (items 7 and 8 together): the first `cargo nextest run --workspace` failed only
       the load-sensitive `projection::tests::swaps_install_under_saturation`; the rerun
       passed (1 145 tests), as did every other step, `NEXDB_LSM_TINY` included. The crash
@@ -1507,6 +1520,12 @@ Clarifications made during implementation (added by implementation commits).
 | 6 | agent review (low) | No crafted X5–X8 or X11 cases at position 1 | X6, X7, X8 (value and D), X5 order, X11 type at position 1 (note 9) |
 | 6 | agent review (low) | X10's per-position bounds leave slack across positions | Cross-position check in `from_loaded`, tested (note 9) |
 | 6 | DoD (review fixes of items 5–6) | `ordered_index_histories_match_the_model_on_every_storage` asserted ≥ 5 per outcome over random seeds; one run saw 3 | Fixed seed set, smallest count 15 (note 10) |
+| 8 | agent review (medium) | One mode per column was not enforced: a raw selection read as bands next to a band count, a raw count counted bands, a raw and a band count counted twice | Mode per selection and count (`FacetBy`), `banded()` derived; a mixed use is `InvalidQuery` on every path; test of the three shapes (note 11) |
+| 7 | agent review (low) | `rows_fetched >= 5` in the band-crossing test | `== 5`, exactly `D_w` (note 11) |
+| 8 | agent review (low) | Forced `Bitmap`/`Fetch` could refuse any query in the path tests | Expected refusals computed by the tests' own rule, an answer required otherwise (`facet_bands.rs`, `facet_paths.rs`; note 11) |
+| 7 | agent review (low) | `BitmapScan` and `Estimate::rows` docs said "index" | "Position" (note 11) |
+| 8 | agent review (low, optional) | `explain_facets` on `Scan` did not name the band columns' positions | `Bands` line (note 11) |
+| 7 | agent review (low, optional) | The pinned differential lost its random seeds | `n / 10` random seeds per storage, not counted (note 11) |
 
 ## Retro
 

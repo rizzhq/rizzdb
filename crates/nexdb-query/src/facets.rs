@@ -39,22 +39,31 @@ use crate::plan::{
 };
 use crate::reader::Reader;
 
+/// Phase 24b: how a selection or a count addresses its column: by value, or by band (band
+/// numbers, `Value::Int64`, under the lowest `(index, position)` that bands the column). One
+/// query uses a column in one way only (a mixed use is `InvalidQuery`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacetBy {
+    /// The column's values.
+    Value,
+    /// The column's bands.
+    Band,
+}
+
 /// A facet query on one table (spec "Query layer").
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacetQuery {
     /// The table.
     pub table: String,
     /// Any boolean expression; its bitmap-answerable conjuncts become the request's filters,
-    /// the rest is the residual (`Fetch` and `Scan` paths). Applied to every count.
+    /// the rest is the residual (`Fetch` and `Scan` paths). Applied to every count. Always on
+    /// raw values.
     pub filter: Option<Expr>,
-    /// `(column, values)`: OR within, AND across, disjunctive; at most one per column.
-    pub selections: Vec<(String, Vec<Value>)>,
-    /// The columns whose values are counted.
-    pub counts: Vec<String>,
-    /// Phase 24b: the columns addressed by band ([`Self::select_bands`],
-    /// [`Self::count_bands`]): every selection of such a column holds band numbers
-    /// (`Value::Int64`) and its counts are by band. The filter is always on raw values.
-    pub banded: Vec<String>,
+    /// `(column, values, by)`: OR within, AND across, disjunctive; at most one per column. By
+    /// band, `values` are band numbers.
+    pub selections: Vec<(String, Vec<Value>, FacetBy)>,
+    /// The counted columns, each by value or by band.
+    pub counts: Vec<(String, FacetBy)>,
     /// A forced path (no fallback); `None` chooses by rule.
     pub force: Option<FacetPath>,
 }
@@ -67,7 +76,6 @@ impl FacetQuery {
             filter: None,
             selections: Vec::new(),
             counts: Vec::new(),
-            banded: Vec::new(),
             force: None,
         }
     }
@@ -85,14 +93,15 @@ impl FacetQuery {
     /// Adds a selection: rows whose `column` is any of `values`.
     #[must_use]
     pub fn select(mut self, column: &str, values: Vec<Value>) -> Self {
-        self.selections.push((column.to_owned(), values));
+        self.selections
+            .push((column.to_owned(), values, FacetBy::Value));
         self
     }
 
     /// Adds a counted column.
     #[must_use]
     pub fn count(mut self, column: &str) -> Self {
-        self.counts.push(column.to_owned());
+        self.counts.push((column.to_owned(), FacetBy::Value));
         self
     }
 
@@ -107,23 +116,33 @@ impl FacetQuery {
                 .into_iter()
                 .map(|b| Value::Int64(i64::from(b)))
                 .collect(),
+            FacetBy::Band,
         ));
-        self.band(column)
+        self
     }
 
     /// Phase 24b: counts `column` by band (`(Value::Int64(band), rows)`, band order), under the
     /// lowest `(index, position)` that bands it; `FacetCounts::bands` gives its bounds.
     #[must_use]
     pub fn count_bands(mut self, column: &str) -> Self {
-        self.counts.push(column.to_owned());
-        self.band(column)
+        self.counts.push((column.to_owned(), FacetBy::Band));
+        self
     }
 
-    fn band(mut self, column: &str) -> Self {
-        if !self.banded.iter().any(|c| c == column) {
-            self.banded.push(column.to_owned());
+    /// The columns some selection or count addresses by band, in first-use order.
+    pub fn banded(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let uses = self
+            .selections
+            .iter()
+            .map(|(c, _, by)| (c, *by))
+            .chain(self.counts.iter().map(|(c, by)| (c, *by)));
+        for (c, by) in uses {
+            if by == FacetBy::Band && !out.contains(&c.as_str()) {
+                out.push(c);
+            }
         }
-        self
+        out
     }
 
     /// Forces a path.
@@ -214,10 +233,25 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
                 name: name.to_owned(),
             })
     };
-    // Phase 24b: the columns addressed by band, each resolved to the lowest position that
-    // bands it; on every path, since the scan path has no bounds of its own.
+    // Phase 24b: one way per column (review of items 7–8, M1): a column used both by value
+    // and by band is refused, on every path.
+    let mut by: BTreeMap<&str, FacetBy> = BTreeMap::new();
+    let uses = q
+        .selections
+        .iter()
+        .map(|(c, _, b)| (c, *b))
+        .chain(q.counts.iter().map(|(c, b)| (c, *b)));
+    for (name, b) in uses {
+        if *by.entry(name.as_str()).or_insert(b) != b {
+            return Err(invalid(format!(
+                "column {name:?} is used both by value and by band in one facet query"
+            )));
+        }
+    }
+    // The columns addressed by band, each resolved to the lowest position that bands it; on
+    // every path, since the scan path has no bounds of its own.
     let mut banded = BTreeMap::new();
-    for name in &q.banded {
+    for name in q.banded() {
         let c = column(name)?;
         let (index, position) = position_on(&indexes, c, true).ok_or_else(|| {
             invalid(format!(
@@ -264,7 +298,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         .into_iter()
         .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)));
     let mut selections: Vec<(ColumnId, Vec<Value>)> = Vec::new();
-    for (name, values) in &q.selections {
+    for (name, values, _) in &q.selections {
         let c = column(name)?;
         let data_type = def.columns[c.index()].data_type;
         match banded.get(&c) {
@@ -292,7 +326,7 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
     let counts = q
         .counts
         .iter()
-        .map(|name| column(name))
+        .map(|(name, _)| column(name))
         .collect::<Result<Vec<_>>>()?;
     // A column's position: the banded one it resolved to, else the lowest unbanded one.
     let position_of = |c: ColumnId| match banded.get(&c) {
@@ -523,6 +557,7 @@ pub fn facets(reader: &impl Reader, q: &FacetQuery) -> Result<(FacetCounts, Face
 ///   Conditions <position> in (<values>) ∧ …  (Bitmap and Fetch)
 ///   Selections <column>[ bands] in (<values>) ∧ …
 ///   Positions <position>, …                   (Bitmap and Fetch, when one is not a plain index)
+///   Bands <position>, …                       (Scan: where the band columns' bounds come from)
 ///   Filter <expression>                       (Fetch: the residual; Scan: the filter)
 /// ```
 ///
@@ -612,6 +647,16 @@ pub fn explain_facets(reader: &impl Reader, q: &FacetQuery) -> Result<String> {
                 .collect();
             let _ = writeln!(out, "  Positions {}", names.join(", "));
         }
+    }
+    // Review of items 7–8 (L4): on the `Scan` path, the positions whose bounds the band
+    // selections and counts use.
+    if plan.path == FacetPath::Scan && !plan.banded.is_empty() {
+        let names: Vec<String> = plan
+            .banded
+            .values()
+            .map(|(i, p, _)| position_name(def, i, *p))
+            .collect();
+        let _ = writeln!(out, "  Bands {}", names.join(", "));
     }
     let filter = match plan.path {
         FacetPath::Bitmap => None,
