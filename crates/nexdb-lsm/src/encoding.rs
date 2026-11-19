@@ -468,15 +468,25 @@ impl FusedCheck {
         self.alive && self.next == chunk.puts
     }
 
-    /// Starts folding slots `r`: false (and the check abandoned) unless `r` starts at the next
-    /// expected slot.
+    /// Whether slots `r` can be folded: false (and the check abandoned) unless `r` starts at
+    /// the next expected slot. `next` moves only when the slice has been folded whole
+    /// ([`FusedCheck::folded`]; review of A3–A4, L6).
     fn begin(&mut self, r: &Range<usize>) -> bool {
         if !self.alive || r.start != self.next {
             self.alive = false;
             return false;
         }
-        self.next = r.end;
         true
+    }
+
+    /// Ends a slice begun by [`FusedCheck::begin`]: on success the next expected slot is
+    /// `end`; on an error the check is abandoned (a slice folded in part never completes it).
+    fn folded(&mut self, end: usize, ok: bool) {
+        if ok {
+            self.next = end;
+        } else {
+            self.alive = false;
+        }
     }
 
     fn fold_raw(&mut self, raw: u64) {
@@ -1087,16 +1097,21 @@ impl ValueChunk {
             Some(f) => f.begin(&r),
             None => false,
         };
+        let end = r.end;
         let mut j = if r.start < self.puts {
             self.data_index(r.start)
         } else {
             self.q
         };
+        let mut result = Ok(());
         for i in r {
             let valid = self.is_valid(i);
             let f = if folding { fused.as_deref_mut() } else { None };
             if valid {
-                self.push_value(j, out, f)?;
+                if let Err(e) = self.push_value(j, out, f) {
+                    result = Err(e);
+                    break;
+                }
                 j += 1;
             } else {
                 if let Some(f) = f {
@@ -1105,7 +1120,10 @@ impl ValueChunk {
                 out.push(&Value::Null);
             }
         }
-        Ok(())
+        if folding && let Some(f) = fused {
+            f.folded(end, result.is_ok());
+        }
+        result
     }
 
     /// Appends the slots `sel` (strictly ascending) to `out`; each gathered value is checked.
