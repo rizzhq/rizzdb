@@ -31,7 +31,9 @@ use nexdb_log::recovery::{lost_segment_name, report_name};
 use nexdb_log::testing::{
     FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
 };
-use nexdb_log::wal::{FORMAT_3, FORMAT_4, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name};
+use nexdb_log::wal::{
+    FORMAT_3, FORMAT_4, FORMAT_5, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name,
+};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -1196,6 +1198,13 @@ fn databases_before_phase_23_are_refused() {
     refuses_older_generation(3, FORMAT_4, "a database written before Phase 23");
 }
 
+/// Phase 24b exit 4 (format gate): the same for a format 4 manifest and a format 5 segment
+/// (payload format 4), "a database written before Phase 24b".
+#[test]
+fn databases_before_phase_24b_are_refused() {
+    refuses_older_generation(4, FORMAT_5, "a database written before Phase 24b");
+}
+
 /// A database of this binary rewritten to manifest format `manifest_format`, one rewritten to
 /// segment format `segment_format`, and a manifest-less directory of a genuine `segment_format`
 /// segment are each refused with `Unsupported` naming the file and `phase`, and nothing changes.
@@ -1212,7 +1221,7 @@ fn refuses_older_generation(manifest_format: u8, segment_format: u8, phase: &str
         .max()
         .unwrap();
     rewrite(&vfs, &manifest, |data| {
-        assert_eq!(data[..8], *b"NXMAN\0\0\x04", "this binary writes format 4");
+        assert_eq!(data[..8], *b"NXMAN\0\0\x05", "this binary writes format 5");
         data[7] = manifest_format;
         let body = data.len() - 4;
         let crc = crc32c::crc32c(&data[..body]);

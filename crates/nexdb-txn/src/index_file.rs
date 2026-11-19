@@ -1,27 +1,37 @@
 //! Index files `<id>.idx` (Phase 14 spec, "Data formats", "Index file"; ADR 0022 amendment 2):
 //! the published [`IndexRoot`] of an attached index at a checkpoint timestamp — bitmaps in value
 //! order, D as row sequences, `lower` and `rows` — in the 13a small-file envelope (magic
-//! `NXIDX\0\0\x01`, footer `count` = number of values, `body_crc` over header and body). The
-//! writer's tables are not in the file: [`LoadedIndexWriter::from_file`] reconstructs them
-//! (inversion, `UNKNOWN` latest values for the rows of D).
+//! `NXIDX\0\0\x02` since Phase 24b, footer `count` = number of values over the positions,
+//! `body_crc` over header and body). The writer's tables are not in the file:
+//! [`LoadedIndexWriter::from_file`] reconstructs them (inversion, `UNKNOWN` latest values for the
+//! rows of D).
 //!
-//! Body (little-endian, `nexdb_log::codec` primitives):
+//! Body version 2 (Phase 24b, ADR 0033; little-endian, `nexdb_log::codec` primitives):
 //!
 //! ```text
-//! written_at u64 | index u32 | table u32 | next_sequence u64 | column u32 | type u8 | schema_columns u32
-//! lower u64 | rows u64
-//! value_count u32, then value_count × { value (codec tagged) | bitmap }   // strictly ascending
-//! dirty bitmap
+//! written_at u64 | index u32 | table u32 | next_sequence u64 | schema_columns u32
+//! lower u64 | rows u64 | position_count u8
+//! position_count × {
+//!   column u32 | type (put_data_type) | band_count u8 | band_count × value (codec tagged)
+//!   value_count u32, then value_count × { value (codec tagged) | bitmap }   // strictly ascending
+//!   dirty bitmap
+//! }
 //! bitmap = chunk_count u32 | chunk_count × (key u64 | len u32 | portable Roaring bytes)
 //! ```
 //!
-//! Decode rules X1–X10 (each failure is `CheckpointCorrupted { file, reason }`, the reason
+//! Decode rules X1–X11 (each failure is `CheckpointCorrupted { file, reason }`, the reason
 //! starting with the rule's name). Phase 14 invariant P1: a file that passes them is a valid
-//! index state at its entry's `replay_from`.
+//! index state at its entry's `replay_from`. Phase 24b: X2's footer `count` is the sum of the
+//! positions' `value_count`s; at a banded position X5 requires `Int64` band numbers in
+//! `0..=band_count` and X6 `value_count ≤ min(limit, band_count + 1)`; X11 requires the
+//! positions, their columns, types and bands to equal the definition's. This binary writes and
+//! reads one position (the root has one until item 6 of Phase 24b).
 
 // The checkpoint write (Phase 14 item 5b) and recovery (item 6) are the production callers.
 
-use nexdb_core::{ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value};
+use nexdb_core::{
+    Bands, ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value,
+};
 use nexdb_log::Vfs;
 use nexdb_log::codec::{
     DECIMAL_TYPE_TAG, Reader, Writer, get_data_type, get_value, put_data_type, put_value,
@@ -39,8 +49,8 @@ use crate::sync::Arc;
 const READ_SLICE: usize = 1 << 20;
 /// Bytes the writer buffers before an append.
 const WRITE_BUFFER: usize = 1 << 20;
-/// Length of the fixed fields before the first value.
-const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 1 + 4 + 8 + 8 + 4;
+/// Length of the fixed fields before the first position.
+const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 8 + 8 + 1;
 
 /// The fixed fields of an index file that describe what it is (the capture's header).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +73,8 @@ pub(crate) struct IndexFileHeader {
     pub column: ColumnId,
     /// Its type.
     pub data_type: DataType,
+    /// Its bands (Phase 24b; `None`: unbanded).
+    pub bands: Option<Bands>,
     /// The table's column slots at `written_at` (ADR 0020).
     pub schema_columns: u32,
 }
@@ -142,11 +154,18 @@ pub(crate) fn write_index_file_buffered(
     w.u32(header.index.get());
     w.u32(header.table.get());
     w.u64(header.next_sequence);
-    w.u32(u32::from(header.column.get()));
-    put_data_type(&mut w, header.data_type);
     w.u32(header.schema_columns);
     w.u64(root.lower.get());
     w.u64(root.rows);
+    // Body version 2 (Phase 24b): one position.
+    w.u8(1);
+    w.u32(u32::from(header.column.get()));
+    put_data_type(&mut w, header.data_type);
+    let bounds = header.bands.as_ref().map_or(&[][..], Bands::bounds);
+    w.u8(u8::try_from(bounds.len()).expect("at most 255 bounds"));
+    for b in bounds {
+        put_value(&mut w, b);
+    }
     w.len(root.bitmaps.len());
     let mut buf = w.into_bytes();
     let mut peak = 0;
@@ -268,7 +287,11 @@ impl Body {
         let len = match self.buf[self.pos] {
             0 => 1,
             1 => 2,
-            2 | 3 => 9,
+            2 | 3 | 8 => 9,
+            // Phase 24b: a decimal (scale and units) and a date (days), as bounds of a banded
+            // position or values of an unbanded one.
+            6 => 10,
+            7 => 5,
             4 | 5 => {
                 self.fill(5, &what)?;
                 let n = u32::from_le_bytes(
@@ -284,6 +307,17 @@ impl Body {
         let mut r = Reader::new(bytes);
         let value = get_value(&mut r).and_then(|v| r.finish().map(|()| v));
         value.map_err(|e| self.fail(format!("X5: value {i}: {e}")))
+    }
+
+    /// A band bound of the position's header (X11 compares the bands with the definition's).
+    fn bound(&mut self, i: u8) -> Result<Value> {
+        self.value(u32::from(i)).map_err(|e| match e {
+            Error::CheckpointCorrupted { file, reason } => Error::CheckpointCorrupted {
+                file,
+                reason: format!("X11: band bound {i}: {}", reason.trim_start_matches("X5: ")),
+            },
+            e => e,
+        })
     }
 
     /// A bitmap (X7, X8): `nonempty` requires at least one chunk.
@@ -392,41 +426,12 @@ pub(crate) fn read_index_file(
     let index = IndexId::new(body.u32(what)?);
     let table = TableId::new(body.u32(what)?);
     let next_sequence = body.u64(what)?;
-    let column = body.u32(what)?;
-    // The data type (`put_data_type`): its tag, and precision and scale after a decimal's.
-    let mut type_bytes = vec![body.u8(what)?];
-    if type_bytes[0] == DECIMAL_TYPE_TAG {
-        type_bytes.push(body.u8(what)?);
-        type_bytes.push(body.u8(what)?);
-    }
     let schema_columns = body.u32(what)?;
     let lower = Timestamp::new(body.u64(what)?);
     let rows = body.u64(what)?;
-    let value_count = body.u32(what)?;
-    // X2: the footer's count.
-    if u64::from(value_count) != body.file.footer.count {
-        return Err(body.fail(format!(
-            "X2: value_count {value_count}, footer count {}",
-            body.file.footer.count
-        )));
-    }
+    let position_count = body.u8(what)?;
     // X3: identity against the entry and the catalog.
     let def = &expect.def;
-    let column = u16::try_from(column)
-        .ok()
-        .map(ColumnId::new)
-        .filter(|c| *c == def.bitmap_column());
-    let data_type = get_data_type(&mut Reader::new(&type_bytes))
-        .ok()
-        .filter(|t| *t == expect.data_type);
-    let (Some(column), Some(data_type)) = (column, data_type) else {
-        return Err(body.fail(format!(
-            "X3: column or type does not match index {} (column {:?} of type {:?})",
-            def.id,
-            def.bitmap_column(),
-            expect.data_type
-        )));
-    };
     if index != def.id || table != def.table {
         return Err(body.fail(format!(
             "X3: index {index} of table {table}, entry index {} of table {}",
@@ -449,11 +454,68 @@ pub(crate) fn read_index_file(
     if lower > written_at {
         return Err(body.fail(format!("X4: lower {lower} above written_at {written_at}")));
     }
-    // X6: the code limit, before any value is decoded or interned.
-    if value_count > expect.max_codes.min(u32::MAX - 1) {
+    // X11: the positions equal the definition's (this binary reads one position).
+    let positions = def.bitmap_positions();
+    if usize::from(position_count) != positions.len() || position_count != 1 {
         return Err(body.fail(format!(
-            "X6: {value_count} values above the code limit {}",
-            expect.max_codes
+            "X11: {position_count} positions, index {} has {} (this binary reads one)",
+            def.id,
+            positions.len()
+        )));
+    }
+    let position = &positions[0];
+    let what = "position 0";
+    let column = body.u32(what)?;
+    // The data type (`put_data_type`): its tag, and precision and scale after a decimal's.
+    let mut type_bytes = vec![body.u8(what)?];
+    if type_bytes[0] == DECIMAL_TYPE_TAG {
+        type_bytes.push(body.u8(what)?);
+        type_bytes.push(body.u8(what)?);
+    }
+    let band_count = body.u8(what)?;
+    let mut bounds = Vec::with_capacity(usize::from(band_count));
+    for i in 0..band_count {
+        bounds.push(body.bound(i)?);
+    }
+    let bands = (band_count > 0).then(|| Bands::decoded(bounds));
+    let column = u16::try_from(column)
+        .ok()
+        .map(ColumnId::new)
+        .filter(|c| *c == position.column);
+    let data_type = get_data_type(&mut Reader::new(&type_bytes))
+        .ok()
+        .filter(|t| *t == expect.data_type);
+    let (Some(column), Some(data_type)) = (column, data_type) else {
+        return Err(body.fail(format!(
+            "X11: position 0: column or type does not match index {} (column {:?} of type {:?})",
+            def.id, position.column, expect.data_type
+        )));
+    };
+    if bands != position.bands {
+        return Err(body.fail(format!(
+            "X11: position 0: bands {bands:?}, index {} has {:?}",
+            def.id, position.bands
+        )));
+    }
+    let value_count = body.u32(what)?;
+    // X2: the footer's count (the sum over the positions: one here).
+    if u64::from(value_count) != body.file.footer.count {
+        return Err(body.fail(format!(
+            "X2: value_count sum {value_count}, footer count {}",
+            body.file.footer.count
+        )));
+    }
+    // X6: the code limit, before any value is decoded or interned; a banded position has at
+    // most band_count + 1 values.
+    let limit = match &bands {
+        Some(b) => expect
+            .max_codes
+            .min(u32::try_from(b.len() + 1).expect("at most 256")),
+        None => expect.max_codes,
+    };
+    if value_count > limit.min(u32::MAX - 1) {
+        return Err(body.fail(format!(
+            "X6: {value_count} values above the code limit {limit}"
         )));
     }
     let header = IndexFileHeader {
@@ -463,16 +525,28 @@ pub(crate) fn read_index_file(
         next_sequence,
         column,
         data_type,
+        bands: bands.clone(),
         schema_columns,
     };
     let mut values: Vec<(Value, PBitmap)> = Vec::new();
     for i in 0..value_count {
         let value = body.value(i)?;
-        // X5: ascending, of the column's type or NULL.
-        if !matches!(value, Value::Null) && !data_type.admits(&value) {
-            return Err(body.fail(format!(
-                "X5: value {i} {value:?} is not of type {data_type:?}"
-            )));
+        // X5: ascending, of the column's type or NULL; at a banded position a band number.
+        match &bands {
+            Some(b) => {
+                let max = i64::try_from(b.len()).expect("at most 255");
+                if !matches!(value, Value::Int64(n) if (0..=max).contains(&n)) {
+                    return Err(body.fail(format!(
+                        "X5: value {i} {value:?} is not a band of 0..={max}"
+                    )));
+                }
+            }
+            None if !matches!(value, Value::Null) && !data_type.admits(&value) => {
+                return Err(body.fail(format!(
+                    "X5: value {i} {value:?} is not of type {data_type:?}"
+                )));
+            }
+            None => {}
         }
         if values.last().is_some_and(|(prev, _)| *prev >= value) {
             return Err(body.fail(format!("X5: value {i} not strictly ascending")));

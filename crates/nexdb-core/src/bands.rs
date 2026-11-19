@@ -28,6 +28,12 @@ impl Bands {
         Ok(bands)
     }
 
+    /// Bands decoded from the log or a file, before any check (the codec checks structure
+    /// only; the catalog checks a decoded definition with [`Bands::admits`]).
+    pub fn decoded(bounds: Vec<Value>) -> Self {
+        Self { bounds }
+    }
+
     /// The bounds, ascending.
     pub fn bounds(&self) -> &[Value] {
         &self.bounds

@@ -783,7 +783,7 @@ acceptance test exists and fails without the change.
 | --- | --- | --- | --- | --- | --- |
 | 0 | Bench pre shape: about 10 % of products out of stock, `stock_band`, `f_stock_band`, in-stock selection, report lines per op, `IndexStats::facet_root_captures`; `facet-sel` harness fix and `--multi` flag (refused pre); runs `p24b-pre-1..3` | Emulation-vs-oracle and hand-computed tests with the selection; `facet_sel_completes_at_small_scale`; dry run of the suite; pre runs in the bucket with kernels; `check_stock` with out-of-stock products | Phase 24 closed | Implemented (note 1; pre runs pending) | |
 | 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Implemented (note 2) | |
-| 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Pending | |
+| 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Implemented (note 3) | |
 | 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Pending | |
 | 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Pending | |
 | 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Pending | |
@@ -987,6 +987,59 @@ Clarifications made during implementation (added by implementation commits).
      `InvalidSchema` before the refusal.
    - **Mechanical:** the `IndexKind::Bitmap` literals in tests and fixtures (ten files)
      become `columns: vec![BitmapColumn::plain(..)]`.
+3. **Item 2.** The format generation; behaviour unchanged for one-position, unbanded indexes.
+   - **Gates:** `MANIFEST_V5_MAGIC` (`NXMAN\0\0\x05`) is written and read. A CRC-valid
+     format 4 manifest is `Unsupported` with `MANIFEST_V4_UNSUPPORTED` ("a database written
+     before Phase 24b"), and `bootstrap` counts it as a database. WAL `SEGMENT_FORMAT = 6`.
+     `FORMAT_5` joins the old formats (header parse, `record_format` → `PAYLOAD_FORMAT_4`, the
+     disguised-format-1 check, `old_format_unsupported` with `FORMAT_5_UNSUPPORTED`, the legacy
+     scan). Payload `FORMAT_VERSION = 5`, and `decode_record` refuses payload format 4.
+     `databases_before_phase_24b_are_refused` (`tests/recovery_v2.rs`) runs Phase 23's gate
+     test for the new generation: open is `Unsupported`, create is `DatabaseExists`, and no
+     file changes. `format_5_segments_are_refused` covers the WAL reader.
+   - **Newer formats** (round 1 L1, round 2 M1): `newer_segment_format` takes a segment as
+     newer only if its 28-byte header has a valid CRC under format 6's layout and a format
+     byte above 6. The reader then returns `Unsupported` ("WAL format 7, written by a newer
+     binary") before the torn-header check. A frame whose CRC is valid and whose payload
+     byte 0 is above `FORMAT_VERSION` is `Unsupported` ("record payload format 6") before the
+     torn-group rule. A manifest of format 6 was already `Unsupported` ("manifest format 6",
+     test updated). Test `newer_formats_are_refused_and_torn_headers_stay_torn`: a format 7
+     header followed by zeros or junk is refused; a torn last segment with format byte 7 and a
+     broken header CRC is a torn tail; payload format 6 is refused.
+   - **Codec, kind 1:** `count u8`, then per position `column u16 | band_count u8 |
+     band_count × value`. The decoder checks structure only: 1–16 positions, value tags.
+     Bounds become `Bands::decoded` (no type check), and the catalog's `IndexDef::validate`
+     checks them with `Bands::admits`, so a logged definition with bad bands fails
+     `DurableState::validate` at replay, the log's corruption, as an invalid ordered index
+     does (`indexes_are_validated_and_checkpointed`: a `Text` bound and descending bounds
+     after an encode/decode round trip). Golden bytes, written by hand:
+     `phase_24b_bitmap_positions_golden_bytes` (one position, seven positions with a banded
+     last one, banded `Decimal`, `Date` and `Timestamp` positions; count 0 and 17 and an
+     unknown bound tag refused). The codec proptest generates 1–16 positions with optional
+     bounds. A logged definition with several positions or bands cannot be written yet (the
+     engine refuses it before the append), and this binary does not refuse one at open: item
+     5 makes them loggable.
+   - **Index file v2** (`crates/nexdb-txn/src/index_file.rs`): magic `NXIDX\0\0\x02`; the
+     body of "Data formats" with `position_count = 1`; `IndexFileHeader::bands`. The decoder
+     checks X3 (index, table, `schema_columns`) and X4, then **X11** (the position count
+     equals the definition's and is 1, and the position's column, type and bands equal the
+     definition's; the column and type check moved here from X3), then X2 as the sum of the
+     positions' `value_count`s against the footer, X6 (for a banded position at most
+     `band_count + 1` values), and per value X5 (a banded position's values are `Int64` in
+     `0..=band_count`). A bound with an invalid tag is X11. **Side fix:** the body reader's
+     value lengths gain tags 6, 7 and 8 (`Decimal`, `Date`, `Timestamp`). Before, a value of
+     those types in an index file failed X5 ("invalid value tag"), so such indexes were
+     always rebuilt at open instead of loaded. Bounds of those types need it.
+   - **Tests:** the crafted-file tests use body v2 (`Craft` gains `position_count`,
+     `type_extra` and `bounds`); `x11_positions_columns_types_and_bands`;
+     `banded_positions_x5_x6_and_x11` (through `read_index_file` with a hand-built banded
+     definition: a valid banded file, X5 band numbers out of range or of another type, X6,
+     X11 bounds differing, missing or present, bounds of every bandable type, an unknown bound
+     tag). A version-1 file under a v5 manifest: the case `version 1 .idx` of
+     `every_fallback_rebuilds_with_its_reason_and_the_open_succeeds`
+     (`tests/persisted_recovery.rs`) sets the file's magic to version 1. The open succeeds,
+     reports the index rebuilt ("file check: … X1"), loads the projection, and the counts
+     equal the row store's.
 
 ## Review log
 

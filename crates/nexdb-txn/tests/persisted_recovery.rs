@@ -333,6 +333,9 @@ enum Break {
     Corrupt(RepKey),
     /// The representation's file removed.
     Missing(RepKey),
+    /// Phase 24b (review round 1 M1): the index file's magic set to version 1, the format of
+    /// the generation before (this one cannot write it).
+    VersionOne(RepKey),
     /// `inject_rep_panic` at the tail commit (replayed).
     ReplayPanic(RepId),
     /// The table's reads fail during the open (the index settle reads it).
@@ -368,6 +371,11 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
         (
             "missing .idx",
             Break::Missing(KI),
+            vec![(KI, "file check: ")],
+        ),
+        (
+            "version 1 .idx",
+            Break::VersionOne(KI),
             vec![(KI, "file check: ")],
         ),
         (
@@ -431,6 +439,17 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
                 vfs.overwrite(&n, bytes);
             }
             Break::Missing(key) => vfs.remove(&name(key, entry(key).file)).unwrap(),
+            Break::VersionOne(key) => {
+                let n = name(key, entry(key).file);
+                let mut bytes = vfs.durable_content(&n).unwrap();
+                assert_eq!(
+                    bytes[..8],
+                    *b"NXIDX\0\0\x02",
+                    "this binary writes version 2"
+                );
+                bytes[7] = 1;
+                vfs.overwrite(&n, bytes);
+            }
             Break::ReplayPanic(rep) => cfg.test.inject_rep_panic = Some((rep, tail)),
             _ => {}
         }

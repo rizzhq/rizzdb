@@ -14,9 +14,13 @@ use nexdb_core::{
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
 /// Record payload format version written by this binary (Phase 9 spec, "Payload"; format 3:
-/// Phase 22, ADR 0025; format 4: Phase 23, ADR 0029/0030). It is the payload format of WAL
-/// segment format 5.
-pub const FORMAT_VERSION: u8 = 4;
+/// Phase 22, ADR 0025; format 4: Phase 23, ADR 0029/0030; format 5: Phase 24b, ADR 0033, a
+/// bitmap `CreateIndex` with positions and bands). It is the payload format of WAL segment
+/// format 6.
+pub const FORMAT_VERSION: u8 = 5;
+/// The payload format of Phase 23 (WAL segment format 5): written only by the test fixtures,
+/// never read ([`decode_record`] refuses it, decision D2).
+pub const PAYLOAD_FORMAT_4: u8 = 4;
 /// The payload format of Phase 22 (WAL segment format 4): written only by the test fixtures,
 /// never read ([`decode_record`] refuses it, decision D2).
 pub const PAYLOAD_FORMAT_3: u8 = 3;
@@ -597,21 +601,18 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
     // Phase 23 (payload format 4): the kind tag, then the kind's columns.
     match &def.kind {
         IndexKind::Bitmap { columns } => {
-            // Payload format 4 holds one unbanded column; the engine refuses other bitmap
-            // definitions before the append until the format generation that carries them
-            // (Phase 24b items 1–2).
-            let [position] = columns.as_slice() else {
-                panic!(
-                    "engine bug: a bitmap index of {} positions in format 4",
-                    columns.len()
-                );
-            };
-            assert!(
-                position.bands.is_none(),
-                "engine bug: a banded index in format 4"
-            );
+            // Phase 24b (payload format 5): `count u8`, then per position `column u16 |
+            // band_count u8 (0: unbanded) | band_count × value`.
             w.u8(1);
-            w.u16(position.column.get());
+            w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+            for p in columns {
+                w.u16(p.column.get());
+                let bounds = p.bands.as_ref().map_or(&[][..], nexdb_core::Bands::bounds);
+                w.u8(u8::try_from(bounds.len()).expect("at most 255 bounds"));
+                for b in bounds {
+                    put_value(w, b);
+                }
+            }
         }
         IndexKind::Ordered { columns, unique } => {
             w.u8(2);
@@ -632,7 +633,7 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
         table: TableId::new(r.u32()?),
         kind: match r.u8()? {
             1 => IndexKind::Bitmap {
-                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(r.u16()?))],
+                columns: get_bitmap_columns(r)?,
             },
             2 => {
                 let unique = r.bool()?;
@@ -645,6 +646,30 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
             t => return Err(format!("invalid index kind {t}")),
         },
     })
+}
+
+/// The positions of a bitmap `CreateIndex` (structure only: 1 to 16 positions, value tags; the
+/// catalog checks columns, types and bounds, Phase 24b).
+fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<nexdb_core::BitmapColumn>> {
+    let n = r.u8()?;
+    if n == 0 || usize::from(n) > nexdb_core::MAX_BITMAP_COLUMNS {
+        return Err(format!("a bitmap index of {n} columns"));
+    }
+    (0..n)
+        .map(|_| {
+            let column = ColumnId::new(r.u16()?);
+            let band_count = r.u8()?;
+            let bands = if band_count == 0 {
+                None
+            } else {
+                let bounds = (0..band_count)
+                    .map(|_| get_value(r))
+                    .collect::<DecodeResult<Vec<_>>>()?;
+                Some(nexdb_core::Bands::decoded(bounds))
+            };
+            Ok(nexdb_core::BitmapColumn { column, bands })
+        })
+        .collect()
 }
 
 /// Encodes a record payload (without framing) in [`FORMAT_VERSION`].
@@ -762,8 +787,9 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
 
 /// Decodes a record payload of a segment in `expected_format`; the whole input must be
 /// consumed. A payload of the other format, or an unknown `kind_version`, is an error, and so
-/// is any format 1 (P0), format 2 (before Phase 22) or format 3 (before Phase 23) payload: they
-/// are no longer read (Phases 19, 22 and 23, decision D2).
+/// is any format 1 (P0), format 2 (before Phase 22), format 3 (before Phase 23) or format 4
+/// (before Phase 24b) payload: they are no longer read (Phases 19, 22, 23 and 24b, decision
+/// D2).
 pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -775,6 +801,9 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     }
     if version == PAYLOAD_FORMAT_3 || expected_format == PAYLOAD_FORMAT_3 {
         return Err("payload format 3 (before Phase 23) is no longer read".to_owned());
+    }
+    if version == PAYLOAD_FORMAT_4 || expected_format == PAYLOAD_FORMAT_4 {
+        return Err("payload format 4 (before Phase 24b) is no longer read".to_owned());
     }
     if version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
@@ -1094,8 +1123,23 @@ pub(crate) mod strategies {
     /// structure only).
     pub fn index_kind() -> impl Strategy<Value = IndexKind> {
         prop_oneof![
-            any::<u16>().prop_map(|c| IndexKind::Bitmap {
-                columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(c))],
+            // Phase 24b: 1–16 positions, each unbanded or with 1–3 tagged bounds (the codec
+            // checks structure only).
+            prop::collection::vec(
+                (
+                    any::<u16>(),
+                    prop::option::of(prop::collection::vec(value(), 1..=3))
+                ),
+                1..=16
+            )
+            .prop_map(|ps| IndexKind::Bitmap {
+                columns: ps
+                    .into_iter()
+                    .map(|(c, bounds)| nexdb_core::BitmapColumn {
+                        column: ColumnId::new(c),
+                        bands: bounds.map(nexdb_core::Bands::decoded),
+                    })
+                    .collect(),
             }),
             (prop::collection::vec(any::<u16>(), 0..=16), any::<bool>()).prop_map(
                 |(cols, unique)| IndexKind::Ordered {
@@ -1364,7 +1408,7 @@ mod tests {
                 op: MutationOp::Delete,
             }],
         });
-        let mut expected = vec![4, 1, 1];
+        let mut expected = vec![5, 1, 1];
         for n in [7u64, 8, 1] {
             expected.extend_from_slice(&n.to_le_bytes());
         }
@@ -1390,7 +1434,7 @@ mod tests {
                 evolution: Default::default(),
             }),
         });
-        let mut expected = vec![4, 2, 1];
+        let mut expected = vec![5, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
@@ -1428,7 +1472,7 @@ mod tests {
             catalog_version: CatalogVersion::new(2),
             change: CatalogChange::CreateTable(def.clone()),
         });
-        let mut expected = vec![4, 2, 1];
+        let mut expected = vec![5, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.push(0);
@@ -1475,7 +1519,7 @@ mod tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![stock],
         });
-        let mut head = vec![4, 1, 1];
+        let mut head = vec![5, 1, 1];
         for n in [7u64, 8, 1] {
             head.extend_from_slice(&n.to_le_bytes());
         }
@@ -1533,7 +1577,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![4, 2, 1];
+            let mut v = vec![5, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -1577,6 +1621,110 @@ mod tests {
         );
     }
 
+    /// Phase 24b (exit 4): golden bytes of a bitmap `CreateIndex` with one position, seven
+    /// positions and banded `Decimal`, `Date` and `Timestamp` positions (written by hand), and
+    /// the decoder's structural refusals: a count of 0 or 17 and an unknown value tag in a
+    /// bound.
+    #[test]
+    fn phase_24b_bitmap_positions_golden_bytes() {
+        use nexdb_core::{Bands, BitmapColumn};
+        let rec = |columns: Vec<BitmapColumn>| {
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(2),
+                catalog_version: CatalogVersion::new(3),
+                change: CatalogChange::CreateIndex(IndexDef {
+                    id: IndexId::new(1),
+                    name: "i".to_owned(),
+                    table: TableId::new(4),
+                    kind: IndexKind::Bitmap { columns },
+                }),
+            })
+        };
+        let head = || {
+            let mut v = vec![5, 2, 1];
+            v.extend_from_slice(&2u64.to_le_bytes());
+            v.extend_from_slice(&3u64.to_le_bytes());
+            v.push(2); // CreateIndex
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&[1, 0, 0, 0, b'i']);
+            v.extend_from_slice(&4u32.to_le_bytes());
+            v.push(1); // kind: bitmap
+            v
+        };
+        let round_trip = |record: &Record, expected: &[u8]| {
+            assert_eq!(encode_record(record), expected);
+            assert_eq!(decode_record(expected, FORMAT_VERSION).as_ref(), Ok(record));
+        };
+        // One position: count 1, column 0x0102, band_count 0.
+        let one = rec(vec![BitmapColumn::plain(ColumnId::new(0x0102))]);
+        let mut expected = head();
+        expected.extend_from_slice(&[1, 2, 1, 0]);
+        round_trip(&one, &expected);
+        // Seven positions, the last banded at [1] (Int64 tag 2).
+        let mut seven: Vec<BitmapColumn> = (1..=6)
+            .map(|c| BitmapColumn::plain(ColumnId::new(c)))
+            .collect();
+        seven.push(BitmapColumn {
+            column: ColumnId::new(8),
+            bands: Some(Bands::decoded(vec![Value::Int64(1)])),
+        });
+        let mut expected = head();
+        expected.push(7);
+        for c in 1..=6u8 {
+            expected.extend_from_slice(&[c, 0, 0]);
+        }
+        expected.extend_from_slice(&[8, 0, 1, 2]);
+        expected.extend_from_slice(&1i64.to_le_bytes());
+        round_trip(&rec(seven), &expected);
+        // Banded Decimal(14, 2) at [10.00, 20.00], Date at [day 3], Timestamp at [-1 µs].
+        let money = |units: i64| Value::decimal(units, 2).unwrap();
+        let banded = rec(vec![
+            BitmapColumn {
+                column: ColumnId::new(6),
+                bands: Some(Bands::decoded(vec![money(1_000), money(2_000)])),
+            },
+            BitmapColumn {
+                column: ColumnId::new(9),
+                bands: Some(Bands::decoded(vec![Value::date_days(3).unwrap()])),
+            },
+            BitmapColumn {
+                column: ColumnId::new(10),
+                bands: Some(Bands::decoded(vec![Value::timestamp_micros(-1).unwrap()])),
+            },
+        ]);
+        let mut expected = head();
+        expected.extend_from_slice(&[3, 6, 0, 2]);
+        for units in [1_000i64, 2_000] {
+            expected.extend_from_slice(&[6, 2]); // Decimal tag, scale
+            expected.extend_from_slice(&units.to_le_bytes());
+        }
+        expected.extend_from_slice(&[9, 0, 1, 7]); // Date tag, days
+        expected.extend_from_slice(&3u32.to_le_bytes());
+        expected.extend_from_slice(&[10, 0, 1, 8]); // Timestamp tag, micros
+        expected.extend_from_slice(&(-1i64).to_le_bytes());
+        round_trip(&banded, &expected);
+        // Structure: 0 or 17 positions, an unknown tag in a bound.
+        for n in [0u8, 17] {
+            let mut bad = head();
+            bad.push(n);
+            bad.extend(std::iter::repeat_n([1u8, 0, 0], usize::from(n)).flatten());
+            assert!(
+                decode_record(&bad, FORMAT_VERSION)
+                    .unwrap_err()
+                    .contains(&format!("a bitmap index of {n} columns")),
+                "{n}"
+            );
+        }
+        let mut bad = head();
+        bad.extend_from_slice(&[1, 1, 0, 1, 99]);
+        assert!(
+            decode_record(&bad, FORMAT_VERSION)
+                .unwrap_err()
+                .contains("99"),
+            "an unknown bound tag"
+        );
+    }
+
     /// Phase 23: golden bytes of the index kinds and of the three lifecycle changes (tags 6–8,
     /// `u32` id), and refusal of an unknown index kind.
     #[test]
@@ -1589,7 +1737,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![4, 2, 1];
+            let mut v = vec![5, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -1611,8 +1759,9 @@ mod tests {
         let bitmap = rec(CatalogChange::CreateIndex(index(IndexKind::Bitmap {
             columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(5))],
         })));
+        // Phase 24b (payload format 5): count 1, column 5, no bands.
         let mut expected = def_head();
-        expected.extend_from_slice(&[1, 5, 0]);
+        expected.extend_from_slice(&[1, 1, 5, 0, 0]);
         assert_eq!(encode_record(&bitmap), expected);
         assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(bitmap));
         let ordered = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
@@ -1686,9 +1835,9 @@ mod tests {
                 .contains("unknown version 2 of record kind 1")
         );
         assert!(
-            decode_record(&[5, 1, 1], 5)
+            decode_record(&[6, 1, 1], 6)
                 .unwrap_err()
-                .contains("unknown format version 5")
+                .contains("unknown format version 6")
         );
         // Phase 22 (decision D2): payload format 2 is written by the fixtures only, never read.
         let v2 = encode_record_as(&commit, PAYLOAD_FORMAT_2);
@@ -1697,6 +1846,15 @@ mod tests {
             assert_eq!(
                 decode_record(&v2, expected_format),
                 Err("payload format 2 (before Phase 22) is no longer read".to_owned())
+            );
+        }
+        // Phase 24b (decision D2): payload format 4 likewise.
+        let v4 = encode_record_as(&commit, PAYLOAD_FORMAT_4);
+        assert_eq!(v4[..3], [PAYLOAD_FORMAT_4, KIND_COMMIT, KIND_VERSION]);
+        for expected_format in [PAYLOAD_FORMAT_4, FORMAT_VERSION] {
+            assert_eq!(
+                decode_record(&v4, expected_format),
+                Err("payload format 4 (before Phase 24b) is no longer read".to_owned())
             );
         }
         // Phase 23 (decision D2): payload format 3 likewise.

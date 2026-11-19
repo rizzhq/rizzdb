@@ -783,6 +783,34 @@ mod tests {
         assert!(err(index(0, "", 0)).contains("empty"));
         assert!(err(index(0, "i", 1)).contains("NOT NULL"));
         assert!(err(index(0, "i", 7)).contains("out of range"));
+        // Phase 24b (review round 1 M6): a logged bitmap `CreateIndex` whose bands its column's
+        // type does not admit (decoded structurally from the log) is invalid at replay, the
+        // log's corruption, as an invalid ordered index is; valid bands pass.
+        let banded = |bounds: Vec<Value>| {
+            let mut r = index(0, "b", 0);
+            let Record::Catalog(CatalogRecord {
+                change: CatalogChange::CreateIndex(def),
+                ..
+            }) = &mut r
+            else {
+                unreachable!()
+            };
+            def.kind = nexdb_core::IndexKind::Bitmap {
+                columns: vec![nexdb_core::BitmapColumn {
+                    column: ColumnId::ZERO,
+                    bands: Some(nexdb_core::Bands::decoded(bounds)),
+                }],
+            };
+            let bytes = crate::codec::encode_record(&r);
+            crate::codec::decode_record(&bytes, crate::codec::FORMAT_VERSION).unwrap()
+        };
+        for bad in [
+            vec![Value::text("a")],
+            vec![Value::Int64(3), Value::Int64(1)],
+        ] {
+            assert!(err(banded(bad.clone())).contains("banded"), "{bad:?}");
+        }
+        assert_eq!(s.validate(&banded(vec![Value::Int64(1)])), Ok(()));
         s.validate_and_apply(&index(0, "i", 0)).unwrap();
         assert_eq!(s.catalog_version, CatalogVersion::new(2));
         let mut w = Writer::new();

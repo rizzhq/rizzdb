@@ -77,7 +77,9 @@ impl FileKind {
             FileKind::Table => *b"NXTBL\0\0\x01",
             FileKind::Run => *b"NXRUN\0\0\x01",
             FileKind::Segment => *b"NXSEG\0\0\x01",
-            FileKind::Index => *b"NXIDX\0\0\x01",
+            // Phase 24b: version 2 (positions and bands); a version 1 file fails X1 and the
+            // index is rebuilt (a derived file, Phase 14 P3).
+            FileKind::Index => *b"NXIDX\0\0\x02",
         }
     }
 }
@@ -588,7 +590,7 @@ mod tests {
             Some((FileId(43), FileKind::Index))
         );
         assert_eq!(FileKind::Segment.magic(), *b"NXSEG\0\0\x01");
-        assert_eq!(FileKind::Index.magic(), *b"NXIDX\0\0\x01");
+        assert_eq!(FileKind::Index.magic(), *b"NXIDX\0\0\x02");
         let small: Vec<FileKind> = FileKind::ALL.into_iter().filter(|k| k.is_small()).collect();
         assert_eq!(small, [FileKind::System, FileKind::Table, FileKind::Index]);
         let vfs = SimVfs::new(0);
