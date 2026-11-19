@@ -28,8 +28,11 @@ impl Bands {
         Ok(bands)
     }
 
-    /// Bands decoded from the log or a file, before any check (the codec checks structure
-    /// only; the catalog checks a decoded definition with [`Bands::admits`]).
+    /// Bands decoded from the log or a file, **unchecked**: the codec checks structure only,
+    /// and nothing may use them before the catalog's check of the decoded definition
+    /// ([`IndexDef::validate`](crate::IndexDef::validate), with [`Bands::admits`]). Unchecked
+    /// bounds may be unordered (then [`Bands::band_of`] is not a band) or more than 255 (then
+    /// it saturates at 255). Public only because the codec lives in another crate.
     pub fn decoded(bounds: Vec<Value>) -> Self {
         Self { bounds }
     }
@@ -59,7 +62,8 @@ impl Bands {
     /// column's type (the caller's rule; other values are compared in `Value` order).
     pub fn band_of(&self, v: &Value) -> u8 {
         let band = self.bounds.partition_point(|b| b <= v);
-        u8::try_from(band).expect("at most 255 bounds")
+        // At most 255 bounds once checked; saturated for unchecked `decoded` bands.
+        u8::try_from(band).unwrap_or(u8::MAX)
     }
 
     /// The band of `v` as the `Value` a banded position stores (`Value::Int64`).
@@ -135,6 +139,11 @@ mod tests {
         assert!(!b.admits(DataType::Float64));
         assert_eq!(b.len(), 2);
         assert!(!b.is_empty());
+        // Unchecked decoded bands: refused by `admits`, and `band_of` never panics.
+        let many = Bands::decoded(ints(&(0..300).collect::<Vec<_>>()));
+        assert!(!many.admits(DataType::Int64));
+        assert_eq!(many.band_of(&Value::Int64(1_000)), 255);
+        assert!(!Bands::decoded(ints(&[3, 1])).admits(DataType::Int64));
     }
 
     #[test]
@@ -183,8 +192,8 @@ mod tests {
             probes in proptest::collection::vec(-1_100i64..1_100, 1..40),
             kind in 0u8..4,
         ) {
-            let mut sorted: Vec<i64> = std::mem::take(&mut raw).into_iter().collect();
-            sorted.sort_unstable();
+            // A `BTreeSet` iterates in ascending order.
+            let sorted: Vec<i64> = std::mem::take(&mut raw).into_iter().collect();
             let (ty, of): (DataType, fn(i64) -> Value) = match kind {
                 0 => (DataType::Int64, Value::Int64),
                 1 => (DataType::decimal(9, 3).unwrap(), |u| Value::decimal(u, 3).unwrap()),
