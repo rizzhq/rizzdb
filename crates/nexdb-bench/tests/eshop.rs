@@ -112,6 +112,21 @@ fn ops_mode_counts_every_facet_root_capture() {
         "{:?}",
         report.facet_dirty_inserts
     );
+    // Review of items 9–10 (M2): the per-position change ratios and prune installs, in the
+    // text and as one JSON line; the plain positions never change their codes.
+    let text = eshop::render(&report, std::time::Duration::ZERO);
+    assert!(text.contains("facet change ratio per position"), "{text}");
+    assert!(text.contains("facet prune installs per position"), "{text}");
+    let json = text
+        .lines()
+        .find_map(|l| l.strip_prefix("facet positions json: "))
+        .expect("the json line");
+    let json: serde_json::Value = serde_json::from_str(json).expect("json");
+    let ratio = json["change_ratio"].as_array().expect("ratios");
+    assert_eq!(ratio.len(), 7);
+    assert!(ratio[..5].iter().all(|r| r.as_f64() == Some(0.0)), "{json}");
+    assert!(ratio[5].as_f64().unwrap() > 0.0, "{json}");
+    assert_eq!(json["prune_installs"].as_array().unwrap().len(), 7);
 }
 
 /// Phase 23 item 13 (exit 8): after a run (orders inserted by checkouts), the history query
@@ -491,4 +506,81 @@ fn analytics_queries_match_a_client_side_computation() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&csv);
     let _ = Value::Null;
+}
+
+/// Review of Phase 24b items 9–10 (L4): the bands' bounds, pinned by hand. Six products of
+/// category 1 at prices exactly on a bound and one cent below it (50.00 and 49.99, 10.00 and
+/// 9.99, 500.00 and 499.99) and stocks 0, 1 and 2; two of category 2. The engine's counts and
+/// the emulation's equal the counts written out here, with and without the in-stock
+/// selection and with a price-band selection.
+#[test]
+fn facet_bands_are_pinned_at_their_bounds() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 8, 23);
+    // (category, price in cents, stock) of products 0..8; brand, color, size, material 0.
+    let products: [(i64, i64, i64); 8] = [
+        (1, 5_000, 1),  // band 4, in stock (stock exactly on the bound)
+        (1, 4_999, 0),  // band 3, out of stock
+        (1, 1_000, 2),  // band 1, in stock
+        (1, 999, 1),    // band 0, in stock
+        (1, 50_000, 0), // band 9, out of stock
+        (1, 49_999, 1), // band 8, in stock
+        (2, 5_000, 1),
+        (2, 4_999, 1),
+    ];
+    let mut tx = engine.begin();
+    for (id, (category, cents, stock)) in products.iter().enumerate() {
+        let (rid, _) = tx
+            .get_by_pk(shop.products, &[Value::Int64(i64::try_from(id).unwrap())])
+            .expect("read")
+            .expect("product");
+        let mut changes: Vec<(nexdb_core::ColumnId, Value)> = [1_u16, 3, 4, 5]
+            .iter()
+            .map(|c| (nexdb_core::ColumnId::new(*c), Value::Int64(0)))
+            .collect();
+        changes.push((nexdb_core::ColumnId::new(2), Value::Int64(*category)));
+        changes.push((
+            nexdb_core::ColumnId::new(6),
+            Value::decimal(*cents, 2).unwrap(),
+        ));
+        changes.push((nexdb_core::ColumnId::new(7), Value::Int64(*stock)));
+        tx.update_columns(shop.products, rid, &changes)
+            .expect("update");
+    }
+    tx.commit().expect("commit");
+    let base = eshop::FacetDraw {
+        category: 1,
+        brand: None,
+        colors: Vec::new(),
+        price_bands: Vec::new(),
+        sizes: Vec::new(),
+        in_stock: false,
+    };
+    let check = |q: &eshop::FacetDraw, matched: usize, bands: &[(i64, usize)]| {
+        for (what, got) in [
+            ("engine", eshop::facet_of(&engine, &shop, q)),
+            ("emulation", eshop::facet_emulated(&engine, &shop, q)),
+        ] {
+            assert_eq!(got.matched, matched, "{what}: {q:?}");
+            assert_eq!(got.counts[3], bands, "{what} price bands: {q:?}");
+        }
+    };
+    check(&base, 6, &[(0, 1), (1, 1), (3, 1), (4, 1), (8, 1), (9, 1)]);
+    // In stock: products 0, 2, 3 and 5 (stock 1 is in stock, 0 is not).
+    let in_stock = eshop::FacetDraw {
+        in_stock: true,
+        ..base.clone()
+    };
+    check(&in_stock, 4, &[(0, 1), (1, 1), (4, 1), (8, 1)]);
+    // Bands 3 and 4: products 1 and 0 (49.99 and 50.00); the band counts leave out their own
+    // selection.
+    let selected = eshop::FacetDraw {
+        price_bands: vec![3, 4],
+        ..base
+    };
+    check(
+        &selected,
+        2,
+        &[(0, 1), (1, 1), (3, 1), (4, 1), (8, 1), (9, 1)],
+    );
 }

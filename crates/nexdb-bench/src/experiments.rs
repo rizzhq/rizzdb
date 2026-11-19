@@ -3211,6 +3211,9 @@ pub struct FacetSelPoint {
     /// Item 9: what the automatic choice's estimate costs, per call (none on the `counts`
     /// sweep, whose `Bitmap` path does not estimate).
     pub estimate: Option<Duration>,
+    /// Phase 24b (review of items 9–10, L3): the table's bitmap indexes as their position
+    /// counts (`[1, 1, 1]` for three single-column indexes, `[3]` with `--multi`).
+    pub bitmap_positions: Vec<usize>,
 }
 
 impl FacetSelPoint {
@@ -3623,6 +3626,12 @@ pub fn facet_sel(
                     result_rows,
                     auto_path,
                     estimate,
+                    bitmap_positions: tx
+                        .indexes_of(*t)
+                        .iter()
+                        .filter(|i| !i.is_ordered())
+                        .map(|i| i.bitmap_positions().len())
+                        .collect(),
                 };
                 #[allow(clippy::cast_precision_loss)]
                 let share = selected as f64 * 100.0 / rows as f64;

@@ -1204,6 +1204,12 @@ pub struct EshopReport {
     /// Phase 24 item 2 (exit 1, ADR 0031): mutations each facet index's writer skipped during
     /// the measured window because they kept its value (`Engine::index_unchanged_skips`).
     pub facet_unchanged_skips: [u64; 7],
+    /// Phase 24b (review of items 9–10, M2): per position, prune installs over the measured
+    /// window (`Engine::index_prunes_by_position`), so the dirty-insert lines can be read
+    /// against the prune cadence (a row enters D again only after a prune took it out).
+    pub facet_prune_installs: [u64; 7],
+    /// Per position, rows the window's prune installs took out of D.
+    pub facet_rows_cleaned: [u64; 7],
     /// Phase 24 item 0a ("Measurement"): the commit section's bitmap-index work over the
     /// measured window per committed write transaction: index applies, `PMap` nodes copied
     /// and containers copied (`IndexStats::apply_commits`, `apply_nodes`, `apply_containers`).
@@ -1237,6 +1243,8 @@ struct Counters {
     wal: u64,
     dirty_inserts: [u64; 7],
     skips: [u64; 7],
+    /// Per position: prune installs, rows cleaned.
+    prunes: [[u64; 2]; 7],
     apply: [u64; 3],
     /// Price changes, stock-changing commits.
     changes: [u64; 2],
@@ -1352,6 +1360,10 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     };
     let facet_inserts = || by_position(engine.index_dirty_inserts_by_position(s.facet));
     let facet_skips = || by_position(engine.index_unchanged_skips_by_position(s.facet));
+    let facet_prunes = || -> [[u64; 2]; 7] {
+        let v = engine.index_prunes_by_position(s.facet).unwrap_or_default();
+        std::array::from_fn(|k| v.get(k).copied().unwrap_or_default())
+    };
     // Phase 24b item 0: price changes and stock-changing commits, and the facet reads' root
     // captures, sampled at the window's ends as `commits`.
     let price_changes = AtomicU64::new(0);
@@ -1373,6 +1385,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         wal: engine.wal_appended_bytes(),
         dirty_inserts: facet_inserts(),
         skips: facet_skips(),
+        prunes: facet_prunes(),
         apply: apply_work(),
         changes: [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed)),
         captures: roots(),
@@ -1546,6 +1559,12 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             e1.dirty_inserts[k].saturating_sub(e0.dirty_inserts[k])
         }),
         facet_unchanged_skips: std::array::from_fn(|k| e1.skips[k].saturating_sub(e0.skips[k])),
+        facet_prune_installs: std::array::from_fn(|k| {
+            e1.prunes[k][0].saturating_sub(e0.prunes[k][0])
+        }),
+        facet_rows_cleaned: std::array::from_fn(|k| {
+            e1.prunes[k][1].saturating_sub(e0.prunes[k][1])
+        }),
         representation_bytes: format!("{:?}", engine.representation_bytes()),
         price_changes: e1.changes[0] - e0.changes[0],
         stock_commits: e1.changes[1] - e0.changes[1],
@@ -1704,6 +1723,44 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
     // source (post: the banded positions'), with the absolute counts.
     #[allow(clippy::cast_precision_loss)]
     let per = |n: u64, d: u64| n as f64 / d.max(1) as f64;
+    // Phase 24b (review of items 9–10, M2): per position, the share of the writer's
+    // comparisons that changed the code (dirty inserts over inserts plus unchanged skips),
+    // and the prune installs and rows they cleaned, for reading the dirty inserts against
+    // the prune cadence. Reported, not gated.
+    let ratio: [f64; 7] = std::array::from_fn(|k| {
+        per(
+            report.facet_dirty_inserts[k],
+            report.facet_dirty_inserts[k] + report.facet_unchanged_skips[k],
+        )
+    });
+    let _ = writeln!(
+        out,
+        "facet change ratio per position (dirty inserts / (dirty inserts + unchanged skips); brand, category, color, size, material, price_band, stock_band): [{}]",
+        ratio
+            .iter()
+            .map(|r| format!("{r:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "facet prune installs per position (brand, category, color, size, material, price_band, stock_band): {:?}, rows cleaned: {:?}",
+        report.facet_prune_installs, report.facet_rows_cleaned
+    );
+    let _ = writeln!(
+        out,
+        "facet positions json: {}",
+        serde_json::json!({
+            "positions": ["brand", "category", "color", "size", "material", "price", "stock"],
+            "dirty_inserts": report.facet_dirty_inserts,
+            "unchanged_skips": report.facet_unchanged_skips,
+            "change_ratio": ratio,
+            "prune_installs": report.facet_prune_installs,
+            "rows_cleaned": report.facet_rows_cleaned,
+            "price_changes": report.price_changes,
+            "stock_commits": report.stock_commits,
+        })
+    );
     let _ = writeln!(
         out,
         "facet dirty inserts per op: price_band {:.4} per price change ({} of {}), stock_band {:.4} per stock-changing commit ({} of {})",
@@ -2077,6 +2134,9 @@ mod tests {
         pre_price.push(band(7, price_band(12_345)));
         let put = mutation_len(MutationOp::Put(row));
         assert_eq!(stock_len, 36);
+        // Review of items 9–10 (L5): a `Decimal(14, 2)` value is one byte longer than an
+        // `Int64` here (37).
+        assert_eq!(price_len, 37);
         assert_eq!(patch(pre_stock), stock_len + 11);
         assert_eq!(patch(pre_price), price_len + 11);
         eprintln!(
