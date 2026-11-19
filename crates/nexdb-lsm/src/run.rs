@@ -5,13 +5,13 @@
 //!
 //! | Region | Layout |
 //! | --- | --- |
-//! | Header (32 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (Phase 15: 0 entries, 1 columns) \| 2 bytes 0 \| `table: u32` \| `index: u32` (Phase 23: 0 unless `tree = 3`) \| 4 bytes 0 |
+//! | Header (32 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (0 entries; Phase 25a: 2 row groups, `crate::group`; 1, Phase 15's column blocks, is refused: G0) \| 2 bytes 0 \| `table: u32` \| `index: u32` (Phase 23: 0 unless `tree = 3`) \| 4 bytes 0 |
 //! | Data blocks | consecutive; each `entries ‖ entry_count: u32 ‖ crc: u32` with `crc = crc32c(entries ‖ entry_count)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
 //! | Filter block | [`BloomFilter`] |
 //! | Properties block | [`RunProps`] |
-//! | Zone block (column runs) | per data block its [`crate::colblock`] zone entry |
-//! | Footer (64 bytes) | offsets and lengths of the three meta blocks, `zones_len` (bytes 24–28; 0 for an entries run), `meta_crc`, `block_count`, `file_id`, `NXRF`, `footer_crc` |
+//! | Directory block (format 2) | the row groups' directory ([`crate::group`]) |
+//! | Footer (64 bytes) | offsets and lengths of the three meta blocks, the directory's length (bytes 24–28; 0 for an entries run), `meta_crc`, `block_count`, `file_id`, `NXRF`, `footer_crc` |
 //!
 //! An entry is `key_len: u32 | key | ts: u64 | kind: u8 (0 tombstone, 1 put) | value_len: u32
 //! | value` (no `value_len` and value for a tombstone); entries are sorted by key ascending,
@@ -40,9 +40,10 @@ use nexdb_log::{Vfs, VfsFile, VfsReadFile};
 
 use crate::bloom::{BloomFilter, key_hash};
 use crate::cache::BlockCache;
-use crate::colblock::{
-    BlockFormat, CheckedBlock, ColumnBlockBuilder, ColumnSpec, RawColumnBlock, Zone, decode_zones,
-    encode_zones,
+use crate::colblock::{BlockFormat, ColumnSpec, Zone};
+use crate::group::{
+    CheckedGroup, Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, RawGroup,
+    decode_directory, encode_directory,
 };
 use crate::key::{entry_cmp, row_key, row_sequence};
 
@@ -352,7 +353,7 @@ struct Footer {
     filter_len: u32,
     props_offset: u64,
     props_len: u32,
-    /// Phase 15: the zone block's length (bytes 24–28; 0 for an entries run).
+    /// Phase 25a: the directory block's length (bytes 24–28; 0 for an entries run).
     zones_len: u32,
     meta_crc: u32,
     block_count: u32,
@@ -429,16 +430,34 @@ pub struct RunOptions {
     pub origin: Origin,
     /// How the data blocks are encoded (Phase 15; the key tree is always `Entries`).
     pub format: BlockFormat,
-    /// A column block closes at this many entries (`LsmConfig::max_block_entries`; at most
-    /// [`MAX_BLOCK_ENTRIES`]; a writer setting, never a decode rule).
-    pub max_block_entries: usize,
-    /// A column block closes when its estimated encoded size reaches this
-    /// (`LsmConfig::column_block_bytes`).
-    pub column_block_bytes: usize,
+    /// Format 2: a group closes at this many entries, at the next sequence boundary
+    /// (`LsmConfig::group_entries`, shallow or deep by the output level).
+    pub group_entries: usize,
+    /// Format 2: a group closes when its estimate reaches this (see "Writing a group";
+    /// `LsmConfig::group_bytes`).
+    pub group_bytes: usize,
+    /// Format 2: a group closes **inside** a sequence when its entries reach this (≤ the format
+    /// bound 2^20, which G2 checks; default 2^20, 128 under `NEXDB_LSM_TINY`, never below the
+    /// deep `group_entries`; `LsmConfig::max_group_entries`; findings R2-M2, R2-M3).
+    pub max_group_entries: usize,
 }
 
-/// The default `column_block_bytes` (Phase 15 decision 5).
-pub const DEFAULT_COLUMN_BLOCK_BYTES: usize = 16 << 10;
+/// Phase 25a decision 3: the group targets, shallow (flush, spill and level-0 outputs) then
+/// deep (rewrites into level 1 and below), in entries.
+pub const DEFAULT_GROUP_ENTRIES: [usize; 2] = [4_096, 65_536];
+/// The same in estimated bytes.
+pub const DEFAULT_GROUP_BYTES: [usize; 2] = [64 << 10, 512 << 10];
+
+impl RunOptions {
+    /// The group bounds of the options.
+    pub fn group_bounds(&self) -> GroupBounds {
+        GroupBounds {
+            group_entries: self.group_entries,
+            group_bytes: self.group_bytes,
+            max_group_entries: self.max_group_entries,
+        }
+    }
+}
 
 impl Default for RunOptions {
     fn default() -> Self {
@@ -447,8 +466,9 @@ impl Default for RunOptions {
             bloom_bits_per_key: DEFAULT_BLOOM_BITS_PER_KEY,
             origin: Origin::Flush,
             format: BlockFormat::Entries,
-            max_block_entries: MAX_BLOCK_ENTRIES,
-            column_block_bytes: DEFAULT_COLUMN_BLOCK_BYTES,
+            group_entries: DEFAULT_GROUP_ENTRIES[0],
+            group_bytes: DEFAULT_GROUP_BYTES[0],
+            max_group_entries: MAX_GROUP_ENTRIES,
         }
     }
 }
@@ -477,10 +497,12 @@ pub struct RunWriter {
     /// Key and ts of the last entry pushed.
     last: Option<(Box<[u8]>, Timestamp)>,
     poisoned: bool,
-    /// Phase 15: the column block being filled (column runs only).
-    columns: Option<ColumnBlockBuilder>,
-    /// Phase 15: the encoded zone entries of the written blocks.
-    zones: Vec<u8>,
+    /// Phase 25a: the row group being filled (column runs only).
+    columns: Option<GroupBuilder>,
+    /// Phase 25a: the encoded directory entries of the written groups.
+    dir: Vec<u8>,
+    /// The group being written continues into the next (a close inside a sequence).
+    continued: bool,
 }
 
 impl RunWriter {
@@ -496,7 +518,6 @@ impl RunWriter {
         assert!(id.get() >= 1, "id 0 names no file");
         let name = file_name(id, FileKind::Run);
         let origin = options.origin;
-        let mut file = vfs.create(&name)?;
         // The key and index trees are always entries-format (Phase 15 decision 4).
         let mut options = options;
         if tree.is_key_form() {
@@ -512,8 +533,24 @@ impl RunWriter {
         }
         let columns = match &options.format {
             BlockFormat::Entries => None,
-            BlockFormat::Columns(specs) => Some(ColumnBlockBuilder::new(specs.clone())),
+            BlockFormat::Columns(specs) => {
+                // R3-M5: `max_group_entries` is a hard cap within the format bound, and never
+                // below the group target.
+                if options.max_group_entries > MAX_GROUP_ENTRIES
+                    || options.max_group_entries < options.group_entries
+                    || options.group_entries == 0
+                {
+                    return Err(Error::Unsupported {
+                        message: format!(
+                            "max_group_entries {} must lie in [group_entries {}, 2^20]",
+                            options.max_group_entries, options.group_entries
+                        ),
+                    });
+                }
+                Some(GroupBuilder::new(specs.clone()))
+            }
         };
+        let mut file = vfs.create(&name)?;
         let mut header = encode_header(FileKind::Run, id).to_vec();
         header.push(tree.tag());
         header.push(options.format.tag());
@@ -551,7 +588,8 @@ impl RunWriter {
             last: None,
             poisoned: false,
             columns,
-            zones: Vec::new(),
+            dir: Vec::new(),
+            continued: false,
         })
     }
 
@@ -677,9 +715,9 @@ impl RunWriter {
         Ok(())
     }
 
-    /// Phase 15: adds a row-tree entry to the column block, closing the block first at
-    /// `max_block_entries` or when the estimate would pass `column_block_bytes`. A row that
-    /// does not fit the format poisons the writer (`StorageCorrupted`, a caller bug).
+    /// Phase 25a: adds a row-tree entry to the row group, closing the group first by the
+    /// spec's "Closing a group" (`GroupBuilder::close_before`). A row that does not fit the
+    /// format poisons the writer (`StorageCorrupted`, a caller bug).
     fn push_column(&mut self, key: &[u8], ts: Timestamp, put: Option<Put<'_>>) -> Result<()> {
         let decoded;
         let row = match put {
@@ -698,13 +736,17 @@ impl RunWriter {
         };
         let sequence = row_sequence(key).expect("row keys are 8 bytes");
         let b = self.columns.as_ref().expect("column run");
-        let incoming = ColumnBlockBuilder::entry_estimate(row);
-        if !b.is_empty()
-            && (b.len() >= self.options.max_block_entries.min(MAX_BLOCK_ENTRIES)
-                || b.estimated_bytes() + incoming > self.options.column_block_bytes
-                || row.is_some_and(|r| b.breaks_block(r.values().len())))
-        {
-            self.write_block()?;
+        match b.close_before(
+            sequence,
+            row.map(|r| r.values().len()),
+            &self.options.group_bounds(),
+        ) {
+            Close::No => {}
+            Close::Boundary => self.write_block()?,
+            Close::Continuation => {
+                self.continued = true;
+                self.write_block()?;
+            }
         }
         let b = self.columns.as_mut().expect("column run");
         if let Err(e) = b.push(sequence, ts, row) {
@@ -760,12 +802,8 @@ impl RunWriter {
     fn write_block(&mut self) -> Result<()> {
         let mut block = std::mem::take(&mut self.block);
         if let Some(b) = &mut self.columns {
-            let s = b.slot_count();
-            let (bytes, zones) = b.finish();
-            let BlockFormat::Columns(specs) = &self.options.format else {
-                unreachable!("column builder of an entries run")
-            };
-            encode_zones(specs, s, &zones, &mut self.zones);
+            let (bytes, meta) = b.finish(std::mem::take(&mut self.continued));
+            meta.encode(&mut self.dir);
             block = bytes;
         } else {
             block.extend_from_slice(&self.block_entries.to_le_bytes());
@@ -809,7 +847,7 @@ impl RunWriter {
                 .columns
                 .as_ref()
                 .filter(|b| !b.is_empty())
-                .map_or(0, |b| b.estimated_bytes() as u64)
+                .map_or(0, |b| b.estimate() as u64)
     }
 
     /// Data blocks written so far (step accounting).
@@ -855,8 +893,13 @@ impl RunWriter {
         let filter_len = meta.len() - index_len;
         self.props.encode_into(&mut meta);
         let props_len = meta.len() - index_len - filter_len;
-        let zones_len = self.zones.len();
-        meta.extend_from_slice(&self.zones);
+        let zones_len = if self.columns.is_some() {
+            let from = meta.len();
+            encode_directory(&self.dir, self.index_offsets.len(), &mut meta);
+            meta.len() - from
+        } else {
+            0
+        };
         let index_offset = self.written;
         let footer = Footer {
             index_offset,
@@ -1080,7 +1123,7 @@ enum Values {
         decoded: Option<Arc<std::sync::atomic::AtomicU64>>,
     },
     Lazy {
-        block: Box<CheckedBlock>,
+        block: Box<CheckedGroup>,
         cells: Box<[std::sync::OnceLock<Option<RunValue>>]>,
     },
 }
@@ -1113,39 +1156,11 @@ fn value_heap_bytes(value: &RunValue) -> usize {
     }
 }
 
-/// The heap bytes every row of a checked column block holds once materialized (13b's
-/// `value_heap_bytes` per row: its `Arc<[Value]>`, plus an `Arc<str>` per plain Text and Json
-/// value; a dictionary value clones the dictionary's `Arc<str>`, counted once per entry).
-fn materialized_heap(block: &CheckedBlock, specs: &[ColumnSpec]) -> usize {
-    let puts = block.raw.puts();
-    let mut heap = puts * (16 + std::mem::size_of::<Value>() * block.slots.len());
-    for (c, (spec, index)) in specs.iter().zip(&block.slots).enumerate() {
-        if !matches!(
-            spec.data_type,
-            nexdb_core::DataType::Text | nexdb_core::DataType::Json
-        ) {
-            continue;
-        }
-        if index.dictionary().is_empty() {
-            for j in 0..puts {
-                if index.ranks_null(j) {
-                    continue;
-                }
-                heap += arc_str_bytes(block.raw.text_len(c, index, j));
-            }
-        } else {
-            heap += index
-                .dictionary()
-                .iter()
-                .map(|v| match v {
-                    Value::Text(s) => arc_str_bytes(s.len()),
-                    Value::Json(j) => arc_str_bytes(j.as_str().len()),
-                    _ => 0,
-                })
-                .sum::<usize>();
-        }
-    }
-    heap
+/// The heap bytes every row of a checked group holds once materialized (13b's
+/// `value_heap_bytes` per row: its `Arc<[Value]>`; text and JSON share the columns' `Arc<str>`).
+fn materialized_heap(group: &CheckedGroup) -> usize {
+    group.keys.puts.iter().filter(|p| **p).count()
+        * (16 + std::mem::size_of::<Value>() * group.columns.len())
 }
 
 impl Block {
@@ -1301,52 +1316,51 @@ impl Block {
         })
     }
 
-    /// Decodes a column block (Phase 15) for a table of `specs`: checks it completely (rules
-    /// C2–C11 that need no run context, against `zones` if given), then keeps it with its keys
-    /// and materializes rows on first access. The charge is fixed here as an upper bound of the
-    /// block's heap at any time (decision 9).
-    pub fn decode_columns(
+    /// Decodes a row group (Phase 25a, run format 2) of a run of `specs` described by `meta`:
+    /// checks it completely (keys and every slot, rules G1 and G3–G16 that need no run
+    /// context), then keeps it with its keys and materializes rows on first access. The charge
+    /// is fixed here as an upper bound of the group's heap at any time (decision 9).
+    ///
+    /// # Errors
+    ///
+    /// The violated rule.
+    pub fn decode_group(
         bytes: Arc<[u8]>,
         specs: &[ColumnSpec],
-        zones: Option<&[Zone]>,
+        meta: &GroupMeta,
     ) -> std::result::Result<Self, String> {
-        let block = CheckedBlock::check(bytes, specs, zones)?;
-        let n = block.keys.sequences.len();
+        let group = CheckedGroup::check(bytes, specs, meta)?;
+        let n = group.keys.sequences.len();
         let mut keys = Vec::with_capacity(8 * n);
         let mut key_ends = Vec::with_capacity(n);
-        for seq in &block.keys.sequences {
+        for seq in &group.keys.sequences {
             keys.extend_from_slice(&row_key(*seq));
-            key_ends.push(u32::try_from(keys.len()).expect("≤ 8 KiB of keys"));
+            key_ends.push(u32::try_from(keys.len()).map_err(|_| "group keys too long")?);
         }
-        let ts: Vec<u64> = block.keys.ts.iter().map(|t| t.get()).collect();
+        let ts: Vec<u64> = group.keys.ts.iter().map(|t| t.get()).collect();
+        let encoded_len = group.raw.encoded_len();
         let charge = 16
             + std::mem::size_of::<Self>()
-            + std::mem::size_of::<CheckedBlock>()
-            + block.raw.bytes().len()
+            + std::mem::size_of::<CheckedGroup>()
+            + encoded_len
             + keys.len()
             + n * (4
                 + 8
                 + 8
                 + 8
                 + 1
-                + 2
+                + 4
                 + std::mem::size_of::<std::sync::OnceLock<Option<RunValue>>>())
-            + block.slots.len() * std::mem::size_of::<crate::colblock::SlotIndex>()
-            + (3 + block.slots.len()) * 2 * std::mem::size_of::<usize>()
-            + block
-                .slots
-                .iter()
-                .map(crate::colblock::SlotIndex::heap_bytes)
-                .sum::<usize>()
-            + materialized_heap(&block, specs);
+            + group.heap_bytes()
+            + materialized_heap(&group);
         let cells = (0..n).map(|_| std::sync::OnceLock::new()).collect();
         Ok(Self {
             keys: keys.into(),
             key_ends: key_ends.into(),
             ts: ts.into(),
-            encoded_len: block.raw.bytes().len(),
+            encoded_len,
             values: Values::Lazy {
-                block: Box::new(block),
+                block: Box::new(group),
                 cells,
             },
             charge: charge as u64,
@@ -1354,8 +1368,8 @@ impl Block {
         })
     }
 
-    /// The checked column block, for a column block (its raw bytes serve columnar scans).
-    pub fn column_block(&self) -> Option<&CheckedBlock> {
+    /// The checked row group, for a column run's block (its raw bytes serve columnar scans).
+    pub fn column_block(&self) -> Option<&CheckedGroup> {
         match &self.values {
             Values::Lazy { block, .. } => Some(block),
             Values::Eager(_) | Values::LazyEntries { .. } => None,
@@ -1573,12 +1587,10 @@ pub struct RunHandle {
     props: RunProps,
     retire: Option<Retire>,
     cache: Option<Arc<BlockCache>>,
-    /// Phase 15: the data block format, and a column run's zones per block.
+    /// Phase 15: the data block format; Phase 25a: a column run's group directory.
     format: BlockFormat,
-    zones: Vec<Box<[Zone]>>,
-    /// Phase 16: per block, the slot count of its zone entry (C11: equals the block's).
-    zone_slots: Vec<u16>,
-    zones_bytes: usize,
+    groups: Vec<GroupMeta>,
+    dir_bytes: usize,
 }
 
 impl std::fmt::Debug for RunHandle {
@@ -1656,6 +1668,10 @@ impl RunHandle {
             ));
         }
         let want = if tree.is_key_form() { 0 } else { format.tag() };
+        // G0 (Phase 25a): a format-1 column run (Phase 15's blocks) is refused by name.
+        if header[17] == 1 && want == 2 {
+            return Err(corrupt(0, "G0: format 1 column run".into()));
+        }
         if header[17] != want {
             return Err(corrupt(
                 0,
@@ -1730,7 +1746,9 @@ impl RunHandle {
         // block 0 when it is read; the entry count against the blocks by a full scan in debug
         // builds (`RunCursor`).
         let blocks = index.count as u64;
-        if props.entries < blocks || props.entries > blocks * MAX_BLOCK_ENTRIES as u64 {
+        let groups = want == 2;
+        if props.entries < blocks || (!groups && props.entries > blocks * MAX_BLOCK_ENTRIES as u64)
+        {
             return Err(corrupt(
                 f.props_offset,
                 format!("properties entries {} for {blocks} blocks", props.entries),
@@ -1762,9 +1780,8 @@ impl RunHandle {
                 format!("properties {field} differ from the manifest"),
             ));
         }
-        let zones_at = f.props_offset + u64::from(f.props_len);
-        let mut zones = Vec::new();
-        let mut zone_slots = Vec::new();
+        let dir_at = f.props_offset + u64::from(f.props_len);
+        let mut groups = Vec::new();
         if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
             // Phase 16 (C13): a run's slots are a prefix of the format's (slots only append).
             if props.schema_columns as usize > specs.len() {
@@ -1778,18 +1795,29 @@ impl RunHandle {
                 ));
             }
             let run_specs = &specs[..props.schema_columns as usize];
-            let mut at = 0;
-            for b in 0..index.count {
-                // C11: each block's zone entry has its own slot count, at most the run's (the
-                // block's own count is checked against it when the block is read).
-                let (s, z) = decode_zones(zone_bytes, &mut at, run_specs)
-                    .map_err(|r| corrupt(zones_at, format!("block {b}: {r}")))?;
-                zones.push(z.into_boxed_slice());
-                zone_slots.push(s);
+            let mut last_seqs = Vec::with_capacity(index.count);
+            let mut lens = Vec::with_capacity(index.count);
+            for g in 0..index.count {
+                let e = index.entry(g);
+                let seq = row_sequence(e.last_key).ok_or_else(|| {
+                    corrupt(
+                        f.index_offset,
+                        format!("G2: group {g}: a row key of {} bytes", e.last_key.len()),
+                    )
+                })?;
+                last_seqs.push(seq);
+                lens.push(e.len);
             }
-            if at != zone_bytes.len() {
-                return Err(corrupt(zones_at, "C12: zone block not consumed".into()));
-            }
+            // G2 and the open checks (finding M1): Σ entries and the distinct sum rule.
+            groups = decode_directory(
+                zone_bytes,
+                run_specs,
+                &last_seqs,
+                &lens,
+                props.entries,
+                props.distinct_keys,
+            )
+            .map_err(|r| corrupt(dir_at, r))?;
         }
         let schema_columns = props.schema_columns as usize;
         Ok(Self {
@@ -1810,9 +1838,8 @@ impl RunHandle {
                 }
                 _ => format.clone(),
             },
-            zones,
-            zone_slots,
-            zones_bytes: zone_bytes.len(),
+            groups,
+            dir_bytes: zone_bytes.len(),
         })
     }
 
@@ -1913,13 +1940,15 @@ impl RunHandle {
         self.index.bytes.len()
             + self.filter.heap_bytes()
             + self.props.heap_bytes()
-            + self.zones_bytes
+            + self.dir_bytes
             + self
-                .zones
+                .groups
                 .iter()
-                .map(|z| {
-                    16 + z.len() * std::mem::size_of::<Zone>()
-                        + z.iter().map(Zone::heap_bytes).sum::<usize>()
+                .map(|g| {
+                    std::mem::size_of::<GroupMeta>()
+                        + 4 * g.chunk_lens.len()
+                        + g.zones.len() * std::mem::size_of::<Zone>()
+                        + g.zones.iter().map(Zone::heap_bytes).sum::<usize>()
                 })
                 .sum::<usize>()
     }
@@ -1929,15 +1958,20 @@ impl RunHandle {
         &self.format
     }
 
-    /// The zone maps of block `i` (column runs; one per zoned slot, Json excluded).
+    /// The zone maps of group `i` (column runs; one per zoned slot, Json excluded).
     pub fn zones(&self, i: usize) -> Option<&[Zone]> {
-        self.zones.get(i).map(|z| &**z)
+        self.groups.get(i).map(|g| &*g.zones)
     }
 
-    /// Block `i`'s raw column bytes with the CRC and directory checked (C2, C3): the cached
-    /// block's if the cache holds it (`BlockCache::peek`: no LRU promotion, no hit counted), else
-    /// read from the file without inserting (Phase 15 decision 8). Column runs only.
-    pub fn read_raw(&self, i: usize) -> Result<RawColumnBlock> {
+    /// The group directory (format 2 only; empty otherwise).
+    pub fn groups(&self) -> &[GroupMeta] {
+        &self.groups
+    }
+
+    /// Group `i`'s raw bytes with its directory entry (G1 for its length): the cached group's
+    /// if the cache holds it (`BlockCache::peek`: no LRU promotion, no hit counted), else read
+    /// from the file without inserting (Phase 15 decision 8). Column runs only.
+    pub fn read_raw(&self, i: usize) -> Result<RawGroup> {
         let e = self.index.entry(i);
         if let Some(cache) = &self.cache
             && let Some(block) = cache.peek(self.id(), e.offset)
@@ -1950,34 +1984,16 @@ impl RunHandle {
             offset: e.offset,
             reason,
         };
-        let bytes = self.read_block_bytes(i)?;
-        let raw = RawColumnBlock::parse(bytes.into()).map_err(corrupt)?;
-        let BlockFormat::Columns(specs) = &self.format else {
+        let Some(meta) = self.groups.get(i) else {
             return Err(corrupt("read_raw of an entries run".into()));
         };
-        // C2 (Phase 16): at most the run's slots.
-        if raw.slots() > specs.len() {
-            return Err(corrupt(format!(
-                "C2: {} slots, the run has {}",
-                raw.slots(),
-                specs.len()
-            )));
-        }
-        // C11: the block's zone entry is for its slot count.
-        if let Some(z) = self.zone_slots.get(i)
-            && usize::from(*z) != raw.slots()
-        {
-            return Err(corrupt(format!(
-                "C11: zones for {z} slots, the block has {}",
-                raw.slots()
-            )));
-        }
-        Ok(raw)
+        let bytes = self.read_block_bytes(i)?;
+        RawGroup::new(bytes.into(), meta.clone()).map_err(corrupt)
     }
 
-    /// Checks a column block's keys against the run (rule C4 with the index): the last entry is
-    /// the index entry's, the first follows the previous block's last, block 0 starts at
-    /// `min_key`.
+    /// Checks a group's keys against the run (G3 and G4 with the index): the last entry is the
+    /// index entry's, the first follows the previous group's last (across a continuation too:
+    /// a lower timestamp), group 0 starts at `min_key`.
     pub fn check_keys(&self, i: usize, keys: &crate::colblock::BlockKeys) -> Result<()> {
         let n = keys.sequences.len();
         let (first, last) = (row_key(keys.sequences[0]), row_key(keys.sequences[n - 1]));
@@ -1985,7 +2001,7 @@ impl RunHandle {
             .map_err(|r| Error::StorageCorrupted {
                 file: self.name.clone(),
                 offset: self.index.entry(i).offset,
-                reason: format!("C4: {r}"),
+                reason: format!("G4: {r}"),
             })
     }
 
@@ -2066,8 +2082,11 @@ impl RunHandle {
         let bytes = self.read_block_bytes(i)?;
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
-                Block::decode_columns(bytes.into(), specs, self.zones.get(i).map(|z| &**z))
-                    .map_err(corrupt)?
+                let meta = self
+                    .groups
+                    .get(i)
+                    .ok_or_else(|| corrupt("a group beyond the directory".into()))?;
+                Block::decode_group(bytes.into(), specs, meta).map_err(corrupt)?
             }
             _ => {
                 let decode = if eager {
@@ -2089,16 +2108,6 @@ impl RunHandle {
                 block
             }
         };
-        // C11 (Phase 16): the block's zone entry is for its slot count (code review of item 4,
-        // finding 2: on the read path every cached block came from).
-        if let (Some(c), Some(z)) = (block.column_block(), self.zone_slots.get(i))
-            && usize::from(*z) != c.raw.slots()
-        {
-            return Err(corrupt(format!(
-                "C11: zones for {z} slots, the block has {}",
-                c.raw.slots()
-            )));
-        }
         let last = block.len() - 1;
         self.check_bounds(
             i,

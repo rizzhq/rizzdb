@@ -145,11 +145,16 @@ pub struct LsmConfig {
     /// so `CheckedVfs` sees every read; agent code review of item 6).
     #[doc(hidden)]
     pub block_cache: bool,
-    /// Phase 15: a column block closes at this many entries (1 024; tiny 16).
-    pub max_block_entries: usize,
-    /// Phase 15: a column block closes when its estimated encoded size reaches this (16 KiB;
-    /// tiny 1 KiB).
-    pub column_block_bytes: usize,
+    /// Phase 25a (decision 3): a row group closes at this many entries at the next sequence
+    /// boundary, shallow (flush, spill, level-0 outputs) then deep (rewrites into level 1 and
+    /// below): `[4 096, 65 536]`; tiny `[16, 64]`.
+    pub group_entries: [usize; 2],
+    /// Phase 25a: a row group closes when its estimate reaches this, shallow then deep:
+    /// `[64 KiB, 512 KiB]`; tiny `[1 KiB, 4 KiB]`.
+    pub group_bytes: [usize; 2],
+    /// Phase 25a (R3-M5): a row group closes **inside** a sequence when its entries reach this,
+    /// a hard cap of at most 2^20 and at least the deep `group_entries` (2^20; tiny 128).
+    pub max_group_entries: usize,
     /// Phase 23 (decision 15): an index backfill's sort buffer; a full buffer is spilled as a
     /// temporary run (4 MiB; tiny 4 KiB). Not charged to the memtable budget.
     pub backfill_buffer_bytes: usize,
@@ -200,8 +205,9 @@ impl LsmConfig {
             stall_timeout: std::time::Duration::from_secs(60),
             memtable_bytes: None,
             block_cache: true,
-            max_block_entries: nexdb_lsm::run::MAX_BLOCK_ENTRIES,
-            column_block_bytes: nexdb_lsm::run::DEFAULT_COLUMN_BLOCK_BYTES,
+            group_entries: nexdb_lsm::run::DEFAULT_GROUP_ENTRIES,
+            group_bytes: nexdb_lsm::run::DEFAULT_GROUP_BYTES,
+            max_group_entries: nexdb_lsm::group::MAX_GROUP_ENTRIES,
             backfill_buffer_bytes: 4 << 20,
         }
     }
@@ -216,11 +222,37 @@ impl LsmConfig {
             level_base_bytes: 64 << 10,
             l0_trigger: 2,
             memtable_bytes: Some(4 << 10),
-            max_block_entries: 16,
-            column_block_bytes: 1 << 10,
+            group_entries: [16, 64],
+            group_bytes: [1 << 10, 4 << 10],
+            max_group_entries: 128,
             backfill_buffer_bytes: 4 << 10,
             ..Self::standard()
         }
+    }
+
+    /// Checks the group bounds (Phase 25a, R3-M5): `max_group_entries` within
+    /// `[deep group_entries, 2^20]`, shallow ≤ deep, every bound at least 1.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` naming the bound.
+    pub fn validate(&self) -> Result<()> {
+        let [shallow, deep] = self.group_entries;
+        if shallow == 0
+            || shallow > deep
+            || self.group_bytes.contains(&0)
+            || self.max_group_entries < deep
+            || self.max_group_entries > nexdb_lsm::group::MAX_GROUP_ENTRIES
+        {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "LSM group bounds: group_entries {:?}, group_bytes {:?}, max_group_entries {} \
+                     (needs 1 ≤ shallow ≤ deep ≤ max_group_entries ≤ 2^20)",
+                    self.group_entries, self.group_bytes, self.max_group_entries
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// The write buffer: every memtable of every LSM table, active and frozen.
@@ -1304,15 +1336,29 @@ impl LsmAuthority {
         schema.changed_at.get() <= self.durable_through.load(Ordering::Acquire)
     }
 
+    /// The run options of a flush, spill or backfill: the shallow group bounds (compactions
+    /// pick theirs by output level, [`Self::group_bounds`]).
     fn tuning_options(&self, origin: Origin, format: &BlockFormat) -> RunOptions {
+        let [shallow, _] = self.group_bounds();
         RunOptions {
             block_bytes: self.config.block_bytes.max(1),
             bloom_bits_per_key: self.config.bloom_bits_per_key,
             origin,
             format: format.clone(),
-            max_block_entries: self.config.max_block_entries.max(1),
-            column_block_bytes: self.config.column_block_bytes.max(1),
+            group_entries: shallow.group_entries,
+            group_bytes: shallow.group_bytes,
+            max_group_entries: shallow.max_group_entries,
         }
+    }
+
+    /// Phase 25a (decision 3): the shallow and the deep group bounds.
+    fn group_bounds(&self) -> [nexdb_lsm::group::GroupBounds; 2] {
+        let c = &self.config;
+        std::array::from_fn(|k| nexdb_lsm::group::GroupBounds {
+            group_entries: c.group_entries[k].max(1),
+            group_bytes: c.group_bytes[k].max(1),
+            max_group_entries: c.max_group_entries,
+        })
     }
 
     /// A compaction of `plan` with this table's settings: row-tree outputs in its block
@@ -1338,7 +1384,7 @@ impl LsmAuthority {
             Vec::new()
         };
         Compaction::new(plan, config)
-            .with_format(o.format, o.max_block_entries, o.column_block_bytes)
+            .with_format(o.format, self.group_bounds())
             .with_nulled(nulled)
     }
 

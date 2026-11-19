@@ -11,7 +11,8 @@
 use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
-use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec, RawColumnBlock};
+use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec};
+use nexdb_lsm::group::RawGroup;
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
@@ -47,7 +48,7 @@ struct RunBlock {
     put_of: Vec<u32>,
     /// A column block's raw bytes and its decoded slots (indexed like `LsmColumnScan::slots`,
     /// decoded at the block's first candidate).
-    raw: Option<RawColumnBlock>,
+    raw: Option<RawGroup>,
     columns: Option<Vec<Column>>,
     /// A 13b entries block (an LSM table): values come from its rows.
     rows: Option<std::sync::Arc<nexdb_lsm::Block>>,
@@ -316,7 +317,7 @@ impl LsmColumnScan {
     fn check_excluded(
         handle: &RunHandle,
         b: usize,
-        raw: &RawColumnBlock,
+        raw: &RawGroup,
         specs: &[ColumnSpec],
         range: Option<&ValueRange>,
     ) -> Result<()> {

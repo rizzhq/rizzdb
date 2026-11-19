@@ -547,17 +547,20 @@ impl std::fmt::Debug for Compaction {
 
 impl Compaction {
     /// Writes the outputs of a row-tree compaction in `format` (Phase 15: column-primary
-    /// tables), with the column block bounds; the key tree's outputs stay entries-format.
+    /// tables); the key tree's outputs stay entries-format. Phase 25a (decision 3): the group
+    /// bounds by output level, `bounds[0]` (shallow) for level 0 and `bounds[1]` (deep) for a
+    /// rewrite into level 1 and below.
     #[must_use]
     pub fn with_format(
         mut self,
         format: crate::colblock::BlockFormat,
-        max_block_entries: usize,
-        column_block_bytes: usize,
+        bounds: [crate::group::GroupBounds; 2],
     ) -> Self {
         self.options.format = format;
-        self.options.max_block_entries = max_block_entries;
-        self.options.column_block_bytes = column_block_bytes;
+        let b = bounds[usize::from(self.plan.output_level >= 1)];
+        self.options.group_entries = b.group_entries;
+        self.options.group_bytes = b.group_bytes;
+        self.options.max_group_entries = b.max_group_entries;
         self
     }
 

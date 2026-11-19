@@ -14,8 +14,8 @@ use crate::files::{
 };
 use crate::manifest::{
     AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MANIFEST_V2_UNSUPPORTED,
-    MANIFEST_V3_UNSUPPORTED, MANIFEST_V4_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode, ManifestV2,
-    SystemEntry, TableComponent,
+    MANIFEST_V3_UNSUPPORTED, MANIFEST_V4_UNSUPPORTED, MANIFEST_V5_UNSUPPORTED, MAX_MANIFEST_LEN,
+    ManifestDecode, ManifestV2, SystemEntry, TableComponent,
 };
 pub use crate::manifest::{
     MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
@@ -849,7 +849,8 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
             if message.ends_with(MANIFEST_V1_UNSUPPORTED)
                 || message.ends_with(MANIFEST_V2_UNSUPPORTED)
                 || message.ends_with(MANIFEST_V3_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V4_UNSUPPORTED) =>
+                || message.ends_with(MANIFEST_V4_UNSUPPORTED)
+                || message.ends_with(MANIFEST_V5_UNSUPPORTED) =>
         {
             return Err(Error::DatabaseExists);
         }

@@ -1188,27 +1188,65 @@ fn rewrite(vfs: &SimVfs, name: &str, f: impl FnOnce(&mut Vec<u8>)) {
 /// holding data, and neither adds, removes or changes a file.
 #[test]
 fn databases_before_phase_22_are_refused() {
-    refuses_older_generation(2, FORMAT_3, "a database written before Phase 22");
+    refuses_older_generation(2, Some(FORMAT_3), "a database written before Phase 22");
 }
 
 /// Phase 23 exit criterion 9 (format gate): the same for a format 3 manifest and a format 4
 /// segment (payload format 3), "a database written before Phase 23".
 #[test]
 fn databases_before_phase_23_are_refused() {
-    refuses_older_generation(3, FORMAT_4, "a database written before Phase 23");
+    refuses_older_generation(3, Some(FORMAT_4), "a database written before Phase 23");
 }
 
 /// Phase 24b exit 4 (format gate): the same for a format 4 manifest and a format 5 segment
 /// (payload format 4), "a database written before Phase 24b".
 #[test]
 fn databases_before_phase_24b_are_refused() {
-    refuses_older_generation(4, FORMAT_5, "a database written before Phase 24b");
+    refuses_older_generation(4, Some(FORMAT_5), "a database written before Phase 24b");
+}
+
+/// Phase 25a exit 1 (format generation A; decision 13): a format 5 manifest is refused with
+/// `Unsupported` naming the file and "a database written before Phase 25a", and nothing is
+/// deleted. The WAL segment and payload formats do not change in Phase 25a.
+#[test]
+fn manifest_v5_is_refused_and_nothing_deleted() {
+    refuses_older_generation(5, None, "a database written before Phase 25a");
+}
+
+/// Phase 25a exit 1: a v7 (or newer) manifest is a newer binary's: refused with `Unsupported`
+/// and nothing deleted.
+#[test]
+fn manifest_v7_is_refused() {
+    let vfs = current_database(7);
+    let manifest = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .max()
+        .unwrap();
+    rewrite(&vfs, &manifest, |data| {
+        data[7] = 7;
+        let body = data.len() - 4;
+        let crc = crc32c::crc32c(&data[..body]);
+        data[body..].copy_from_slice(&crc.to_le_bytes());
+    });
+    let files = snapshot(&vfs);
+    match open(&vfs) {
+        Err(Error::Unsupported { message }) => {
+            assert!(message.contains("manifest format 7"), "{message}");
+        }
+        Err(e) => panic!("expected Unsupported, got {e:?}"),
+        Ok(_) => panic!("expected Unsupported, got an engine"),
+    }
+    assert_eq!(snapshot(&vfs), files, "open removed nothing");
 }
 
 /// A database of this binary rewritten to manifest format `manifest_format`, one rewritten to
 /// segment format `segment_format`, and a manifest-less directory of a genuine `segment_format`
-/// segment are each refused with `Unsupported` naming the file and `phase`, and nothing changes.
-fn refuses_older_generation(manifest_format: u8, segment_format: u8, phase: &str) {
+/// segment are each refused with `Unsupported` naming the file and `phase`, and nothing changes
+/// (`segment_format` `None`: a generation that kept the segment format, only the manifest).
+fn refuses_older_generation(manifest_format: u8, segment_format: Option<u8>, phase: &str) {
     // The unmodified fixture opens: the refusals below are the old formats', nothing else.
     assert!(open(&current_database(7)).is_ok());
 
@@ -1221,38 +1259,37 @@ fn refuses_older_generation(manifest_format: u8, segment_format: u8, phase: &str
         .max()
         .unwrap();
     rewrite(&vfs, &manifest, |data| {
-        assert_eq!(data[..8], *b"NXMAN\0\0\x05", "this binary writes format 5");
+        assert_eq!(data[..8], *b"NXMAN\0\0\x06", "this binary writes format 6");
         data[7] = manifest_format;
         let body = data.len() - 4;
         let crc = crc32c::crc32c(&data[..body]);
         data[body..].copy_from_slice(&crc.to_le_bytes());
     });
 
-    let segments = current_database(7);
-    let first = nexdb_log::wal::list_segments(&segments).unwrap()[0]
-        .1
-        .clone();
-    rewrite(&segments, &first, |data| {
-        let header = SegmentHeader::parse(data).unwrap();
-        assert_eq!(header.format, SEGMENT_FORMAT);
-        let old = SegmentHeader {
-            format: segment_format,
-            ..header
-        };
-        data[..HEADER_LEN].copy_from_slice(&old.encode());
-    });
+    let mut cases = vec![(vfs, manifest)];
+    if let Some(segment_format) = segment_format {
+        let segments = current_database(7);
+        let first = nexdb_log::wal::list_segments(&segments).unwrap()[0]
+            .1
+            .clone();
+        rewrite(&segments, &first, |data| {
+            let header = SegmentHeader::parse(data).unwrap();
+            assert_eq!(header.format, SEGMENT_FORMAT);
+            let old = SegmentHeader {
+                format: segment_format,
+                ..header
+            };
+            data[..HEADER_LEN].copy_from_slice(&old.encode());
+        });
+        cases.push((segments, first));
+        // Without a manifest, a genuine old segment (written by the fixture writer) names the
+        // older database (review L4 of Phase 22).
+        let manifestless = SimVfs::new(7);
+        write_wal(&manifestless, &history()[..4], 4, segment_format, 0).unwrap();
+        cases.push((manifestless, segment_name(Timestamp::new(1))));
+    }
 
-    // Without a manifest, a genuine old segment (written by the fixture writer) names the
-    // older database (review L4 of Phase 22).
-    let manifestless = SimVfs::new(7);
-    write_wal(&manifestless, &history()[..4], 4, segment_format, 0).unwrap();
-    let old_first = segment_name(Timestamp::new(1));
-
-    for (vfs, file) in [
-        (&vfs, &manifest),
-        (&segments, &first),
-        (&manifestless, &old_first),
-    ] {
+    for (vfs, file) in &cases {
         let files = snapshot(vfs);
         match open(vfs) {
             Err(Error::Unsupported { message }) => assert!(

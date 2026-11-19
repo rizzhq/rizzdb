@@ -85,8 +85,8 @@ fn entries() -> impl Strategy<Value = Vec<Entry>> {
 fn options(max_entries: usize, column_bytes: usize) -> RunOptions {
     RunOptions {
         format: format(),
-        max_block_entries: max_entries,
-        column_block_bytes: column_bytes,
+        group_entries: max_entries,
+        group_bytes: column_bytes,
         ..RunOptions::default()
     }
 }
@@ -161,7 +161,13 @@ proptest! {
             let raw = h.read_raw(b).unwrap();
             let keys = raw.decode_keys().unwrap();
             h.check_keys(b, &keys).unwrap();
-            prop_assert!(keys.sequences.len() <= max_entries);
+            // Phase 25a: a group passes `group_entries` only by its last sequence (it splits
+            // between sequences).
+            let n = keys.sequences.len();
+            if n > max_entries {
+                let last = keys.sequences[n - 1];
+                prop_assert!(keys.sequences[max_entries - 1..].iter().all(|s| *s == last));
+            }
             let zones = h.zones(b).unwrap();
             let mut z = 0;
             for (c, spec) in specs().iter().enumerate() {

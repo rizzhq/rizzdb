@@ -2005,8 +2005,8 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Implemented (note 1; pre runs pending) | `2738aa4` |
 | A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Implemented (note 2) | `01cc135` |
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Implemented (note 3; the rule does not fire; the 1 % profile waits for `p25-pre`) | `357c4a8` |
-| A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Implemented (note 4) | |
-| A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Pending | |
+| A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Implemented (note 4) | `203cdb6` |
+| A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Implemented (note 5; two tests deferred, see note) | |
 | A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5) | A4 | Pending | |
 | A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Pending | |
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign; projected total in a note | A6a | Pending | |
@@ -2388,6 +2388,76 @@ Clarifications made during implementation (added by implementation commits).
      `gather_only_read_trusts_the_base_under_the_crc`, `check_modes` (G1, G6–G9, G11–G14 by
      mode; G10 is A8's) and `golden_bytes_per_encoding` (FOR, FOR with NULLs, `q = 0`, FLOAT,
      BOOL, DICT `I64` and Text, PLAIN Text and Json, by hand).
+
+5. **Item A4: run format 2** (`crates/nexdb-lsm/src/group.rs`, new; `run.rs`, `colblock.rs`,
+   `compact.rs`; `nexdb-txn`'s `LsmConfig` and the interim scan; generation A in `nexdb-log`).
+   - **Groups are the run's blocks.** A format-2 run keeps the 13b layout: one index entry per
+     group (`last_key`, `last_ts`, offset, length), `block_count` groups, and the directory block
+     where Phase 15's zone block was (footer bytes 24–28). So every reader of blocks (point reads,
+     `multi_get`, `RunCursor`, `MergeCursor`) works on groups unchanged. Until item A5's chunk
+     cache, a group is cached decoded whole (`Block::decode_group`: `CheckedGroup`, every slot
+     decoded with every check, rows materialized on first access, charged at decode), and the
+     interim scan reads it raw (`RunHandle::read_raw` → `RawGroup`, whole slots per group:
+     `decode_keys`, `decode_column`). `merge_all`'s adaptation is that interim scan: colscan's
+     types changed from `RawColumnBlock` to `RawGroup` and nothing else, so it decodes whole slots
+     per group with no per-scan `FusedCheck` (R3-L5).
+   - **The checks.** Open: G0 (header byte 17 = 1 under a column format is "G0: format 1 column
+     run"), G2 per entry and against its neighbour and index entry, G1's group length = Σ
+     `chunk_len`, `Σ entries = props.entries` and `Σ distinct − continues = props.distinct_keys`;
+     the 13b check `props.entries ≤ blocks × MAX_BLOCK_ENTRIES` stays for entries runs only.
+     Decode: G3–G5 in `RawGroup::decode_keys` (and G4 across groups, a continuation included, by
+     the index bounds of `RunHandle::check_keys`), the chunk rules through `crate::encoding`, and
+     G13/G15 for zones at every decode: `decode_column` completes a fused check over the whole
+     chunk with the directory's zone (PLAIN Text and Json through `check_zone`).
+   - **`clean` with continuation flags** (a clarification): a group whose counts are equal but
+     that continues or is continued is not clean, since G2 says "`clean` excludes `continues` and
+     `continued`" (such a group has a kinds chunk). So `clean` is set iff `distinct = entries =
+     puts` and neither flag is set.
+   - **Phase 16 widths inside a sequence** (a clarification): a group's puts have one slot count,
+     as Phase 15's blocks did. A put of another width closes the group: at a sequence boundary as
+     an ordinary close, and inside a sequence (versions of one row written before and after an
+     `ADD COLUMN`) with the continuation flags, like the hard cap.
+   - **Writer and bounds.** `RunOptions` has `group_entries`, `group_bytes` and
+     `max_group_entries` in place of `max_block_entries` and `column_block_bytes`; `RunWriter::new`
+     refuses a bound outside `[group_entries, 2^20]` before creating the file. `LsmConfig` has
+     `group_entries: [4 096, 65 536]`, `group_bytes: [64 KiB, 512 KiB]` and `max_group_entries:
+     2^20` (tiny `[16, 64]`, `[1 KiB, 4 KiB]`, 128), and `LsmConfig::validate` (called by
+     `Engine::create` and `Engine::open`) refuses an engine with `max_group_entries` below the
+     deep target or above 2^20. Flushes, spills and backfills use the shallow bounds;
+     `Compaction::with_format` takes both and picks the deep ones for an output level ≥ 1. The
+     debug check of the directory runs in `GroupBuilder::finish` (every group re-decoded and
+     checked against its entry), not in `RunWriter::finish`.
+   - **The estimate on the bench's schemas** (`estimate_closes_groups_deterministically`, with
+     the bench's value generators replicated): `order_lines` shallow 4 096, deep 39 939 (spec ≈
+     38 500; ≈ 250 groups at 10 M lines); `sel_col` shallow 1 926 and deep 15 086 (spec ≈ 1 830
+     and 14 600–14 900: the replica's `sel` and `f` are a little narrower than the spec's
+     assumption).
+   - **Generation A:** `MANIFEST_V6_MAGIC`; a v5 manifest is refused with `Unsupported` ("manifest
+     v5, a database written before Phase 25a"), nothing deleted; v7 and newer are refused as a
+     newer binary's. The WAL segment and the payload formats are unchanged.
+     `refuses_older_generation` takes an optional segment format.
+   - **Crash campaign:** the spec asks for none at A4, so a 300-run local `release-checked`
+     campaign was run (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and
+     column-primary storage × 0 % and 50 % async): 300 passed, 0 failed.
+   - **Not done in A4 (for the review):** compaction copying by index (`Column::push_from`
+     without `Row`s) and its test `compaction_copies_values_without_rows`: compactions still copy
+     through the materialized rows of the cached group, as Phase 15 blocks did. Also
+     `run_cursor_holds_one_group` (the memory bound by the counting allocator): a cursor holds one
+     `Block`, which is one group, but no allocator test was written.
+   - **Tests:** `crates/nexdb-lsm/tests/row_groups.rs` (`groups_split_between_sequences`,
+     `a_hot_sequence_stays_in_one_group`, `a_sequence_above_the_bound_continues`,
+     `continuation_starts_when_the_group_reaches_the_bound`, `tiny_settings_continue_at_128`,
+     `max_group_entries_below_the_deep_target_is_refused`, `no_group_exceeds_max_group_entries`
+     with the directory recomputed from every group's chunks, `estimate_closes_groups_deterministically`,
+     `row_group_golden_bytes` (the directory of a clean group, a continued one with a tombstone
+     and its continuation, by hand), `format_1_column_run_is_corrupt_under_v6`,
+     `group_rules_reject` (G1, G2 ×7, G3, G4, G5, G13 by the directory's zone));
+     `crates/nexdb-txn/tests/column_tables.rs`
+     (`deep_rewrites_use_the_deep_target_and_trivial_moves_keep_shallow_groups`,
+     `max_group_entries_below_the_deep_target_is_refused`); `crates/nexdb-txn/tests/recovery_v2.rs`
+     (`manifest_v5_is_refused_and_nothing_deleted`, `manifest_v7_is_refused`). The Phase 15
+     column-block tests that tested format 1 only were removed with it; the shared zone and
+     packing tests stay. The existing scan, column-table and run tests pass through format 2.
 
 ## Review log
 

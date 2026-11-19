@@ -61,8 +61,8 @@ fn storage_of(e: &Engine, t: TableId) -> TableStorage {
     e.begin().table_def(t).unwrap().storage
 }
 
-/// The format byte (header byte 17) of every run file in the directory: 1 for a column-format
-/// row run, 0 for entries runs.
+/// The format byte (header byte 17) of every run file in the directory: 2 for a column-format
+/// row run (run format 2, Phase 25a), 0 for entries runs.
 fn run_formats(vfs: &SimVfs) -> Vec<u8> {
     vfs.list()
         .unwrap()
@@ -97,7 +97,10 @@ fn row_storage_column_writes_column_runs_and_reopens() {
     e.maintain_storage();
     e.checkpoint().unwrap();
     let formats = run_formats(&vfs);
-    assert!(formats.contains(&1), "a column-format row run: {formats:?}");
+    assert!(
+        formats.contains(&2),
+        "a column-format (format 2) row run: {formats:?}"
+    );
     assert!(
         formats.contains(&0),
         "the key tree's entries runs: {formats:?}"
@@ -296,7 +299,7 @@ fn new_types_through_every_storage() {
         e.maintain_storage();
         e.checkpoint().unwrap();
         if storage == RowStorage::Column {
-            assert!(run_formats(&vfs).contains(&1), "a column-format row run");
+            assert!(run_formats(&vfs).contains(&2), "a column-format row run");
         }
         let check = |e: &Engine| {
             let tx = e.begin_read_only();
@@ -458,4 +461,60 @@ fn scan_counters_on_todays_merge() {
     assert_eq!(e.begin_read_only().get_many(t, &ids).unwrap().len(), 3);
     let n = e.lsm_stats().point_values_decoded - decoded;
     assert!(n >= 3 * 2 && n.is_multiple_of(2), "{n}");
+}
+
+/// Phase 25a item A4 (decision 3; finding M5): a flush writes shallow groups, a trivial move
+/// into level 1 keeps them (known limit), and `lsm_compact_all`'s rewrite into level 1 writes
+/// deep groups. Group bounds 16 / 64 entries, as under tiny settings.
+#[test]
+fn deep_rewrites_use_the_deep_target_and_trivial_moves_keep_shallow_groups() {
+    let vfs = SimVfs::new(41);
+    let mut lsm = LsmConfig::standard();
+    lsm.group_entries = [16, 64];
+    lsm.group_bytes = [1 << 20, 1 << 20];
+    lsm.max_group_entries = 128;
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Column,
+        lsm,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (t, _) = e.create_table(table("c")).unwrap();
+    put(&e, t, 0..320, "x");
+    e.checkpoint_flushing().unwrap();
+    let flushed = e.lsm_group_histogram(t).unwrap();
+    assert_eq!(flushed[4], 20, "groups of 16 entries: {flushed:?}");
+    assert_eq!(flushed.iter().sum::<u64>(), 20);
+    e.lsm_drain_level0(t).unwrap();
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 0);
+    assert_eq!(
+        e.lsm_group_histogram(t).unwrap(),
+        flushed,
+        "a trivial move keeps them"
+    );
+    e.lsm_compact_all(t).unwrap();
+    let deep = e.lsm_group_histogram(t).unwrap();
+    assert_eq!(deep[6], 5, "groups of 64 entries: {deep:?}");
+    assert_eq!(deep.iter().sum::<u64>(), 5);
+    assert_eq!(rows(&e, t).len(), 320);
+}
+
+/// Phase 25a item A4 (R3-M5): an engine with `max_group_entries` below the deep target, or
+/// above 2^20, is refused.
+#[test]
+fn max_group_entries_below_the_deep_target_is_refused() {
+    for max in [32, (1 << 20) + 1] {
+        let mut lsm = LsmConfig::standard();
+        lsm.group_entries = [16, 64];
+        lsm.max_group_entries = max;
+        let cfg = EngineConfig {
+            row_storage: RowStorage::Column,
+            lsm,
+            ..EngineConfig::default()
+        };
+        match Engine::create(Arc::new(SimVfs::new(1)), cfg) {
+            Err(Error::Unsupported { message }) => assert!(message.contains("max_group_entries")),
+            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+        }
+    }
 }
