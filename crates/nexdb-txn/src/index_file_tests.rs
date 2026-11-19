@@ -199,7 +199,7 @@ fn fresh_image(e: &Engine, column: usize, ts: Timestamp, upto: u64) -> WriterIma
             .map(|(id, row)| (id.sequence, &row.values()[column])),
     );
     let mut bitmaps: BTreeMap<Value, Vec<u64>> = BTreeMap::new();
-    for (v, b) in root.bitmaps.iter() {
+    for (v, b) in root.position(0).bitmaps.iter() {
         bitmaps.insert(v.clone(), b.iter().collect());
     }
     WriterImage {
@@ -572,11 +572,15 @@ fn a_large_index_file_round_trips_across_read_slices() {
     );
     let mut original_dirty = BTreeMap::new();
     for seq in (0..20_000_u64).step_by(7) {
-        root.dirty.insert(seq);
+        crate::index::position_mut(&mut root.positions, 0)
+            .dirty
+            .insert(seq);
         let extra = &values[((seq + 1) % 10_000) as usize];
-        let mut b = root.bitmaps.get(extra).unwrap().clone();
+        let mut b = root.position(0).bitmaps.get(extra).unwrap().clone();
         b.insert(seq);
-        root.bitmaps.insert(extra.clone(), b);
+        crate::index::position_mut(&mut root.positions, 0)
+            .bitmaps
+            .insert(extra.clone(), b);
         original_dirty.insert(
             seq,
             [values[(seq % 10_000) as usize].clone(), extra.clone()]
@@ -597,11 +601,20 @@ fn a_large_index_file_round_trips_across_read_slices() {
     for (v, seqs) in &image.bitmaps {
         assert_eq!(
             seqs,
-            &root.bitmaps.get(v).unwrap().iter().collect::<Vec<_>>()
+            &root
+                .position(0)
+                .bitmaps
+                .get(v)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>()
         );
     }
     assert_eq!(image.dirty_values, original_dirty);
-    assert_eq!(image.unknown, root.dirty.iter().collect::<Vec<_>>());
+    assert_eq!(
+        image.unknown,
+        root.position(0).dirty.iter().collect::<Vec<_>>()
+    );
     assert_eq!(image.latest.len(), 20_000 - original_dirty.len());
     assert_eq!((image.lower, image.rows), (Timestamp::new(5), 20_000));
     // `heap_bytes` counts at least the latest-value pages (5 × 16 KiB) and the interned and

@@ -785,7 +785,7 @@ acceptance test exists and fails without the change.
 | 1 | Core: `Bands` (with `admits`), `band_of`, `BitmapColumn`, `IndexKind::Bitmap { columns }` (about 100 mechanical lines, counted), `IndexDef` validation; `create_bitmap_index` refusing multi-column and banded definitions before the append (M3) | Core tests, Decimal scale and precision included; refusal-before-append test (the WAL holds no `CreateIndex`); full DoD | 0 | Implemented (note 2) | |
 | 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Implemented (note 3) | |
 | 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Implemented (note 4) | |
-| 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Pending | |
+| 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Implemented (note 5) | |
 | 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Pending | |
 | 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Pending | |
 | 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Pending | |
@@ -1085,6 +1085,28 @@ Clarifications made during implementation (added by implementation commits).
      `nexdb-query`'s caller evaluation (`Counter::fold`, `Fetch`, `Scan`) and the planner's
      resolution are item 8. Until then only the unlogged test entry creates a banded index,
      and no test reads one through those paths.
+5. **Item 4a.** The root holds positions; the writer and every reader use position 0.
+   - **`PositionRoot { bitmaps, dirty, dirty_by_ts }`** (`index.rs`) is what one index's root
+     held, with `heap_bytes`. **`IndexRoot { positions, lower, rows }`**: `positions` is a
+     `std::sync::Arc<[PositionRoot]>`, not `crate::sync::Arc`. It is plain shared data and
+     no synchronization point, and loom's `Arc` has no `make_mut` for slices. `lower` and
+     `rows` stay index-wide. `IndexRoot::empty(n, lower)`, `position(p)`, and `heap_bytes` as
+     the positions' sum; `position_mut(&mut positions, p)` (`Arc::make_mut`) is the writer's
+     write access.
+   - **Publication:** the writer still publishes `Arc::new(Root::Live(root.clone()))`, which
+     now clones one `Arc`. Its first write after a publication copies the positions slice
+     (each position's maps are persistent, so that is O(positions) `Arc` clones and one
+     allocation) instead of the three maps' heads at the publication.
+   - **Readers** (`facets.rs`, the lookups, counts and estimates of `index.rs`,
+     `index_dirty_len`, the index file writer, the size trigger, `select_batch`) read
+     `position(0)`. Items 4b, 4c and 7 make them per position. The writer creates its root
+     with the definition's position count (one until item 4b).
+   - **Test:** `root_heap_bytes_are_counted_per_position`. A root's heap bytes are its
+     positions' sum, a two-position root counts both, and a published root keeps its bits
+     after the writer's next commit (the copy on write). Every existing index test passes on
+     the one-position root (the mechanical `root.position(0)` and `positions[0]` rewrites in
+     `index.rs`, `facets.rs`, `accessors.rs`, `index_file.rs`, the loom read-guard model and
+     the tests).
 
 ## Review log
 

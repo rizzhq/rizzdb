@@ -102,13 +102,10 @@ fn raise_and_keep_need_the_entry_the_capture_read() {
 
 /// An index root for `Write` captures (its content is not read here).
 fn dummy_root() -> crate::persist::RepRoot {
-    crate::persist::RepRoot::Index(std::sync::Arc::new(crate::index::IndexRoot {
-        bitmaps: crate::pmap::PMap::default(),
-        dirty: crate::pbitmap::PBitmap::new(),
-        dirty_by_ts: crate::pmap::PMap::default(),
-        lower: Timestamp::ZERO,
-        rows: 0,
-    }))
+    crate::persist::RepRoot::Index(std::sync::Arc::new(crate::index::IndexRoot::empty(
+        1,
+        Timestamp::ZERO,
+    )))
 }
 
 #[test]
