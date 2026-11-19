@@ -122,7 +122,7 @@ impl EngineInner {
     fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
         let capture = self.capture_checkpoint(kind)?;
         {
-            let (manifest, _rank) = lock_manifest(&self.manifest);
+            let (mut manifest, _rank) = lock_manifest(&self.manifest);
             let current = manifest.current();
             // P0 rule, extended by 13a step 3 and Phase 14 ("No-op rule"): a checkpoint at an
             // unchanged state is a no-op; a representation that attached since the manifest
@@ -135,7 +135,9 @@ impl EngineInner {
                     .iter()
                     .all(|r| derived_unchanged(r, current, capture.header.visible_ts))
             {
-                return Ok(());
+                // Phase 25a (review of A1–A2, M2): frozen orphans of a quiet reopen wait for
+                // an install; with nothing else to install, a copy of the current manifest.
+                return manifest.install_for_deferred();
             }
         }
         let hook = self

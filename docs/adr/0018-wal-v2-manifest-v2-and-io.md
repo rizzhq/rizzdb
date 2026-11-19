@@ -195,6 +195,9 @@ decision log row 22).
   belong to no in-memory owner: recovery loaded only the chosen manifest's files. LevelDB keeps
   the same rule: its obsolete-file removal spares `pending_outputs_` and every file of every
   live version (`db/db_impl.cc`).
-- **Retries.** The deferred set is kept until a scan actually runs. An install while deletions
-  are suspended keeps it, and a failed delete suspends deletions and keeps the remaining names
-  for the next successful install.
+- **Retries.** The deferred set is kept until a scan actually runs: an install while deletions
+  are suspended keeps it. A checkpoint with nothing else to install installs a copy of the
+  current manifest while the set waits, so the scan runs at the process's first checkpoint.
+  The scan itself is attempted once (Phase 25a review of items A1–A2, M1): a failed delete drops
+  the remaining names, which the next recovery reports again, and does not suspend the general
+  deletions, since the frozen names belong to no manifest a restart could choose.
