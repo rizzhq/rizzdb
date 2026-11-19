@@ -1225,6 +1225,21 @@ Clarifications made during implementation (added by implementation commits).
      each keeps its newest bit. The loom model's `setup` now builds through `setup_with`
      (columns, positions, first row), and `commit_row`, `prune_position` and `code_at` are
      its per-position steps.
+   - **Review of item 4c:**
+     - **Medium:** the loom test passed with a no-op install of position 1. After the joins it
+       now asserts that position 1 has no bit for band 0, unless the batch selected nothing
+       (commit 4 moved row 0 in `D_1`'s order first) or the install skipped row 0 (commit 4
+       changed it after the keep-set capture). A row that keeps a stale bit, or was skipped,
+       stays in `D_1`, and `lower` was raised unless nothing was selected.
+       `Model::prune_position` returns the rows its batch selected. The coordinator's "band
+       0 removed in every interleaving" does not hold for those two orders (both correct, the
+       row stays dirty), so the assertion names them. The mutant that makes position 1's
+       install a no-op now fails (checked). The reader's `root.lower <= at` (tautological) is
+       now `root.lower == 2`: only the root before the install covers 2.
+     - `prunes_run_per_position_with_their_own_trigger` asserts `check_superset` at the pin.
+     - The doc comments of `maintain_index`, the idle-trigger test, `PRUNE_TRIGGER_MIN` and
+       `IndexStats::size_prunes` say the trigger is per position, and `size_prunes` counts
+       one per task step that prunes.
    - **Cut checkpoint (decision 10):** `A = git diff --shortstat 4e9fcd7..<item 4c's
      commit> -- crates/` = **3 427 insertions** (32 files, 650 deletions; review fixes: none
      yet, the review round after 4a–4c has not run). Per item, by commit: 1 560, 2 781, 3 559,
@@ -1282,6 +1297,10 @@ Clarifications made during implementation (added by implementation commits).
 | 4a | agent review (low) | `IndexRoot::heap_bytes` missed the positions slice | Counted (note 6) |
 | 4a | agent review (low) | Nothing kept the index-file writer to one position | `debug_assert_eq!` until item 6 (note 6) |
 | 4b | agent review (nit) | A comment said stock 9 → 8 | 1 → 8 (note 6) |
+| 4c | agent review (medium) | The two-position loom test passed with a no-op install of position 1 | Asserts band 0's bit gone unless nothing was selected or the row was skipped (then it stays in `D_1`), and `lower` raised; the mutant fails (note 7) |
+| 4c | agent review (low) | `check_superset` at the pin unasserted | `assert!` (note 7) |
+| 4c | agent review (low) | Tautological `root.lower <= at` in the loom reader | `root.lower == 2` (note 7) |
+| 4c | agent review (nit) | Doc comments still said one trigger per index; `size_prunes` doc | Per position; one per task step (note 7) |
 
 ## Retro
 
