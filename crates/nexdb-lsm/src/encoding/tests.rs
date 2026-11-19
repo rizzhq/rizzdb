@@ -604,3 +604,124 @@ fn check_modes() {
     // G14: trailing bytes.
     structural(resealed(&good, |b| b.push(0)), ints, 2, "G14");
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Review of A3–A4 (L3): `PackedU64::gallop` from any start equals `partition_point` on
+    /// the decoded values, for any non-decreasing array (repeats, one value, wide gaps).
+    #[test]
+    fn gallop_equals_partition_point(
+        mut values in proptest::collection::vec(
+            prop_oneof![0u64..8, 0u64..1_000, any::<u64>()],
+            0..300,
+        ),
+        from_seed in any::<usize>(),
+        probes in proptest::collection::vec(any::<u64>(), 1..8),
+    ) {
+        values.sort_unstable();
+        let mut bytes = Vec::new();
+        PackedU64::encode(&values, &mut bytes);
+        let k = PackedU64::full(bytes.into(), values.len()).unwrap();
+        let from = from_seed % (values.len() + 1);
+        let mut targets = probes;
+        targets.extend(values.iter().copied());
+        targets.extend(values.iter().map(|v| v.saturating_add(1)));
+        for v in targets {
+            let want = from + values[from..].partition_point(|x| *x < v);
+            prop_assert_eq!(k.gallop(from, v).unwrap(), want, "from {} v {}", from, v);
+        }
+    }
+}
+
+/// Review of A3–A4 (L4): PLAIN offsets at a width above the byte count's are G7 at the full
+/// check and at the fused `finish`, and accepted structurally (the values are the same).
+#[test]
+fn plain_offsets_need_the_minimal_width() {
+    let text = spec(DataType::Text, false);
+    let values = [Value::text("a"), Value::text("bc")];
+    let (e, good) = encode(text, &values);
+    assert_eq!(e, Encoding::Plain);
+    // Offsets [0, 1, 3] at width 3 (minimal is 2): 9 bits, two bytes instead of one.
+    let wide = resealed(&good, |b| {
+        b.truncate(2);
+        b.extend_from_slice(&le(0));
+        b.push(3);
+        pack([0u64, 1, 3], 3, b);
+        b.extend_from_slice(b"abc");
+    });
+    let c = ValueChunk::structural(wide.clone(), text, 2).unwrap();
+    assert_eq!(decoded(&c), values);
+    let e = ValueChunk::full(wide, text, 2).unwrap_err();
+    assert!(e.starts_with("G7") && e.contains("not minimal"), "{e}");
+    let mut f = FusedCheck::new(&c);
+    c.decode_range(0..2, &mut Column::empty(DataType::Text), Some(&mut f))
+        .unwrap();
+    let e = f.finish(&c, None).unwrap_err();
+    assert!(e.starts_with("G7"), "{e}");
+}
+
+/// Review of A3–A4 (L4): when DICT and PLAIN encode to the same length, the writer chooses
+/// DICT (ties FOR, FLOAT, BOOL < RLE < DICT < PLAIN).
+#[test]
+fn dict_wins_a_tie_with_plain() {
+    let text = spec(DataType::Text, false);
+    let mut found = None;
+    'search: for k in 1..6usize {
+        for len in 1..12usize {
+            for reps in 1..12usize {
+                let values: Vec<Value> = (0..k * reps)
+                    .map(|j| {
+                        Value::text(&format!("{}", (b'a' + (j % k) as u8) as char).repeat(len))
+                    })
+                    .collect();
+                let lens = candidate_lengths(text, &column(DataType::Text, &values));
+                let of = |e: Encoding| lens.iter().find(|(x, _)| *x == e).map(|(_, l)| *l);
+                if of(Encoding::Dict).is_some() && of(Encoding::Dict) == of(Encoding::Plain) {
+                    found = Some(values);
+                    break 'search;
+                }
+            }
+        }
+    }
+    let values = found.expect("a DICT/PLAIN tie in the searched shapes");
+    let (e, bytes) = encode(text, &values);
+    assert_eq!(e, Encoding::Dict, "{values:?}");
+    let c = ValueChunk::full(bytes, text, u32::try_from(values.len()).unwrap()).unwrap();
+    assert_eq!(decoded(&c), values);
+}
+
+/// Review of A3–A4 (L6): a slice whose decode fails part-way abandons the fused check, so it
+/// can never complete over values it did not fold (fails before: `begin` moved the next
+/// expected slot before decoding, and the check read as complete).
+#[test]
+fn a_failed_slice_abandons_the_fused_check() {
+    let s = spec(DataType::Int64, false);
+    let (_, bytes) = encode(s, &[i(0), i(3)]);
+    // Base u64::MAX - 1: slot 0 decodes, slot 1 overflows (G7 at the value).
+    let bad = resealed(&bytes, |b| b[2..10].copy_from_slice(&le(u64::MAX - 1)));
+    let c = ValueChunk::structural(bad, s, 2).unwrap();
+    let mut f = FusedCheck::new(&c);
+    let mut col = Column::empty(DataType::Int64);
+    assert!(
+        c.decode_range(0..2, &mut col, Some(&mut f))
+            .unwrap_err()
+            .starts_with("G7")
+    );
+    assert!(!f.complete(&c) && !f.alive());
+    assert_eq!(
+        f.finish(&c, None).unwrap_err(),
+        "fused check incomplete".to_owned()
+    );
+    // A slice that succeeds still advances it.
+    let (_, good) = encode(s, &[i(0), i(3)]);
+    let c = ValueChunk::structural(good, s, 2).unwrap();
+    let mut f = FusedCheck::new(&c);
+    c.decode_range(0..1, &mut Column::empty(DataType::Int64), Some(&mut f))
+        .unwrap();
+    assert!(f.alive() && !f.complete(&c));
+    c.decode_range(1..2, &mut Column::empty(DataType::Int64), Some(&mut f))
+        .unwrap();
+    assert!(f.complete(&c));
+    f.finish(&c, None).unwrap();
+}
