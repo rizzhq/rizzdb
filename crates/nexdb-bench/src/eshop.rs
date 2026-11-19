@@ -2055,9 +2055,19 @@ pub struct AnalyticsReport {
     pub histogram: Vec<u64>,
     /// Peak resident set of the process at the end, KiB (Linux `VmHWM`; 0 elsewhere).
     pub peak_rss_kib: u64,
+    /// Phase 25 (item A0, exit 3; review M1): bytes of `order_lines`' row-tree run files after
+    /// the compaction (`LsmStatus::row_run_bytes`), and every tree's (`run_bytes`).
+    pub run_bytes: [u64; 2],
 }
 
 impl AnalyticsReport {
+    /// Phase 25 (item A0, exit 3): run-file bytes per line, the row tree's and every tree's.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn bytes_per_row(&self) -> [f64; 2] {
+        self.run_bytes
+            .map(|b| b as f64 / u64::try_from(self.lines).unwrap_or(0).max(1) as f64)
+    }
+
     /// Phase 25 (item A0, exit 3): the report's counter lines, per query: the capture, values
     /// decoded per row, and Q3's selected fraction (rows emitted over rows examined).
     pub fn counter_lines(&self) -> String {
@@ -2068,9 +2078,13 @@ impl AnalyticsReport {
         #[allow(clippy::cast_precision_loss)]
         let f = self.scan[2].rows_emitted as f64 / self.scan[2].rows_examined.max(1) as f64;
         out.push_str(&format!(
-            "Q3 selected fraction: {f:.4}\norder_lines group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}\npeak rss: {} MiB\n",
+            "Q3 selected fraction: {f:.4}\norder_lines group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}\npeak rss: {} MiB\nbytes per row on disk: {:.2} (row tree, {} bytes), {:.2} (every tree, {} bytes)\n",
             self.histogram,
-            self.peak_rss_kib >> 10
+            self.peak_rss_kib >> 10,
+            self.bytes_per_row()[0],
+            self.run_bytes[0],
+            self.bytes_per_row()[1],
+            self.run_bytes[1]
         ));
         out
     }
@@ -2177,6 +2191,8 @@ pub fn analytics(
         engine.checkpoint().expect("checkpoint");
         report.compact = t1.elapsed();
         report.histogram = engine.lsm_group_histogram(t).unwrap_or_default();
+        let status = engine.lsm_status(t).unwrap_or_default();
+        report.run_bytes = [status.row_run_bytes, status.run_bytes];
     }
     report.caches_dropped = drop_caches();
     let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));

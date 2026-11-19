@@ -159,9 +159,10 @@ thread_local! {
     static CAPTURES: RefCell<Vec<ScanStats>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Adds `s` to every open capture of this thread.
+/// Adds `s` to every open capture of this thread. A scan dropped while the thread's locals are
+/// being destroyed records nothing (`try_with`).
 fn record(s: &ScanStats) {
-    CAPTURES.with(|c| {
+    let _ = CAPTURES.try_with(|c| {
         for open in c.borrow_mut().iter_mut() {
             open.add(s);
         }

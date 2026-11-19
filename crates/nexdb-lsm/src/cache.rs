@@ -118,8 +118,9 @@ pub struct CacheStats {
     /// projected decode counts too) by the runs reading through this cache.
     pub entry_values_decoded: u64,
     /// Phase 25 (item A0): values of column-format blocks decoded by the runs reading through
-    /// this cache (point reads, `multi_get`, fetches, cursors). A Phase 15 column block
-    /// decodes and checks whole: its puts × slots, counted at its decode.
+    /// this cache on the point path (point reads, `multi_get`, fetches; not scan cursors,
+    /// compactions or columnar scans). A Phase 15 column block decodes and checks whole: its
+    /// puts × slots, counted at its decode.
     pub column_values_decoded: u64,
 }
 

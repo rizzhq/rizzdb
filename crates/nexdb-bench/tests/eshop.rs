@@ -552,9 +552,17 @@ fn eshop_analytics_completes_at_small_scale() {
     );
     assert!(lines_text.contains("Q2 (rows_bulk + rows_skipped) / rows_examined: 0.0000"));
     assert!(report.peak_rss_kib > 0);
-    // Every line in exactly one group.
-    let groups: u64 = report.histogram.iter().sum();
-    assert!(groups > 0, "{:?}", report.histogram);
+    // Every line in exactly one group: the bins hold the table's `lines` entries,
+    // Σ n_k 2^k ≤ lines < Σ n_k 2^(k+1); a Phase 15 block holds at most 1 024 entries.
+    let h = &report.histogram;
+    let low: u64 = h.iter().enumerate().map(|(k, n)| n << k).sum();
+    let high: u64 = h.iter().enumerate().map(|(k, n)| n << (k + 1)).sum();
+    assert!(low <= n && n < high, "{h:?}");
+    assert!(h[11..].iter().all(|b| *b == 0), "{h:?}");
+    // Bytes per row on disk (exit 3): the row tree's runs, within every tree's.
+    let [rows_b, all_b] = report.bytes_per_row();
+    assert!(rows_b > 1.0 && rows_b <= all_b, "{rows_b} {all_b}");
+    assert!(report.counter_lines().contains("bytes per row on disk: "));
     // The scan oracle: every line read back through the row path, summed here.
     let vfs = Arc::new(nexdb_log::StdVfs::new(&dir).expect("dir"));
     let engine =
@@ -636,6 +644,50 @@ fn eshop_paced_analytics_runs_at_its_rate() {
     assert!(text.contains("analytics (rows_bulk + rows_skipped) / rows_examined"));
     assert!(text.contains("order_lines group-size histogram"));
     assert!(report.lines_histogram.iter().sum::<u64>() > 0);
+}
+
+/// Phase 25 (item A0; review L2): far above the thread's capacity, a paced analytics thread
+/// skips slots instead of bursting: the queries and the skipped slots together are the window's
+/// slots (rate × window), some are skipped, and a query's latency from its scheduled start is
+/// its service time (it starts at the next slot after the previous one ended).
+#[test]
+fn eshop_paced_analytics_skips_above_its_capacity() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 1_000, 13);
+    let (rate, seconds) = (20_000.0, 2.0);
+    let opts = eshop::EshopOpts {
+        products: 1_000,
+        clients: 1,
+        rate: Some(20.0),
+        seconds,
+        warmup: 0.5,
+        seed: 13,
+        analytics_rate: Some(rate),
+        ..eshop::EshopOpts::default()
+    };
+    let report = eshop::run(&engine, &shop, &opts);
+    let st = &report
+        .ops
+        .iter()
+        .find(|(o, _)| *o == eshop::Op::Analytics)
+        .expect("analytics ran")
+        .1;
+    #[allow(clippy::cast_precision_loss)]
+    let slots = (st.count + report.analytics_skipped) as f64;
+    let expected = rate * report.seconds;
+    assert!(
+        (slots - expected).abs() <= 0.05 * expected,
+        "{} queries + {} skipped against {expected}",
+        st.count,
+        report.analytics_skipped
+    );
+    assert!(report.analytics_skipped > 0);
+    assert!(
+        st.latency[0] <= st.service[0] + std::time::Duration::from_millis(1),
+        "latency p50 {:?} against service p50 {:?}",
+        st.latency[0],
+        st.service[0]
+    );
 }
 
 /// Review of Phase 24b items 9–10 (L4): the bands' bounds, pinned by hand. Six products of
