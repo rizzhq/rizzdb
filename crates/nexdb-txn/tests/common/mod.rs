@@ -639,7 +639,11 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
 
 /// Phase 15: column blocks of at most 16 entries or 256 bytes, so the small tables of the
 /// crash and campaign tests write column runs of several blocks (no effect on entries runs).
+/// Phase 25a (review of A3–A4, L7): `max_group_entries` 16 (the deep target, its lowest
+/// valid value), so a row with more than 16 versions in one run continues across groups and
+/// continuations run end to end in the model and crash tests.
 pub fn small_column_blocks(cfg: &mut nexdb_txn::EngineConfig) {
     cfg.lsm.group_entries = [16, 16];
     cfg.lsm.group_bytes = [256, 256];
+    cfg.lsm.max_group_entries = 16;
 }

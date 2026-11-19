@@ -1742,8 +1742,13 @@ Tests by area:
     (`filter_evaluations`);
   - `structural_reads_use_checked_addition` (G16: a planted overflowing base is G7, not a
     panic or a wrapped value);
-  - `fused_check_folds_contiguous_slices` (`FusedCheck` over slices of 1, 7 and 1 024 slots
-    equals a whole-chunk full check, and a gap abandons it);
+  - `fused_check_folds_contiguous_slices` (**A6b**, with its planted violations; R4-L4,
+    review of A3–A4 L1): `FusedCheck` over slices of 1, 7 and 1 024 slots equals a
+    whole-chunk full check, and a gap abandons it. A3 has the folds over slices of 1, 7 and
+    the rest in `round_trip_every_encoding`, and `a_failed_slice_abandons_the_fused_check`
+    (L6);
+  - review of A3–A4: `gallop_equals_partition_point` (L3), `plain_offsets_need_the_minimal_width`
+    and `dict_wins_a_tie_with_plain` (L4);
   - `writer_chooses_the_smallest_encoding`;
   - `check_modes` (one case per G6–G13 rule and mode);
   - `structural_check_bounds_every_access` (a fuzz test: random bytes under a valid CRC never
@@ -1752,8 +1757,12 @@ Tests by area:
   - golden bytes per encoding.
 - **Groups and runs** (`crates/nexdb-lsm/tests/run_format.rs`, `column_runs.rs`, A4; exit 1):
   - formats: `row_group_golden_bytes` (clean, tombstones, versions, NULLs, short slots, a
-    continuation); `group_rules_reject` (one case per G0–G5, G14, G15); the open-check cases of
-    finding M1;
+    continuation); `group_rules_reject` (one case per G1–G5, G14 and G13, with the
+    continuation pairing, a continued last group and G7 on a key chunk; G0 is
+    `format_1_column_run_is_corrupt_under_v6`; G15 has no separate case, since every field it
+    covers is checked by G3–G5 or G13 at decode and `clean` follows from G2: review of A3–A4,
+    L1); the open-check cases of finding M1 (`open_checks_reject_the_sums`, L1);
+    `a_full_span_does_not_overflow` (L5); `group_estimate_is_constant_per_entry` (H1);
   - group boundaries: `groups_split_between_sequences` (fails before);
     `a_hot_sequence_stays_in_one_group`; `a_sequence_above_the_bound_continues` (with
     a lowered `max_group_entries` = 64 with `group_entries` 16/64; R3-M5);
@@ -1761,8 +1770,10 @@ Tests by area:
     R2-M2); `tiny_settings_continue_at_128`, `max_group_entries_below_the_deep_target_is_refused`, `no_group_exceeds_max_group_entries` (R2-M3);
   - group sizes and the writer: `deep_rewrites_use_the_deep_target`;
     `trivial_moves_keep_shallow_groups`; `estimate_closes_groups_deterministically`;
-    `directory_is_exact_after_flush_compaction_and_spill`;
-  - cursors: `run_cursor_holds_one_group` (memory bound by the counting allocator) and
+    `directory_is_exact_after_flush_compaction_and_spill` (through the engine, in
+    `crates/nexdb-txn/tests/column_tables.rs`; L1);
+  - cursors (**moved to A5**, coordinator, review of A3–A4 M3; required before A6b's crash
+    campaign): `run_cursor_holds_one_group` (memory bound by the counting allocator) and
     `compaction_copies_values_without_rows`;
   - `format_1_column_run_is_corrupt_under_v6`.
 - **Format generation A** (`crates/nexdb-log`, `crates/nexdb-txn/tests/recovery_v2.rs`, A4):
@@ -1783,6 +1794,10 @@ Tests by area:
     = needed slots when `max_ts ≤ T`, and 1 + needed slots when the timestamps must be read;
   - `rowid_range_across_a_continuation` (`LsmRowScan` through `RunCursor`; R2-M3);
   - `compaction_and_gc_copy_a_continued_sequence` (R2-M3);
+  - `run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4
+    (coordinator, review of A3–A4 M3): a `RunCursor` over a format-2 run holds one decoded
+    group (the counting allocator), and a compaction copies values by index with
+    `Column::push_from`, building no `Row` (fails before);
   - `cold_column_table_fits_the_cache_at_encoded_size`.
 - **Scan** (`crates/nexdb-txn/src/lsm/colscan_tests.rs`, A6–A7; exit 2):
   - `scan_equals_merge_all`: exit 2's property test, with entries-format and memtable-only
@@ -2007,9 +2022,9 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Implemented (note 3; the rule does not fire; the 1 % profile waits for `p25-pre`) | `357c4a8` |
 | A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Implemented (note 4) | `203cdb6` |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Implemented (note 5; two tests deferred, see note) | `d68c23c` |
-| A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5) | A4 | Pending | |
+| A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5); **`run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4 and required here** (compaction copying by index, cursors holding one group's chunks; coordinator, review of A3–A4 M3) | A4 | Pending | |
 | A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Pending | |
-| A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign; projected total in a note | A6a | Pending | |
+| A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Pending | |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending | |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Pending | |
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Pending | |
@@ -2170,6 +2185,20 @@ separate a format from its reader.
 - Memtable and entries-format sources are always merged per entry. Row-primary LSM tables gain
   only the typed merge.
 - A sequence that is still open when its group reaches `max_group_entries` continues into the next group, and is always merged (R2-M2).
+- **A width change fragments groups** (review of A3–A4, M2; coordinator: the format is not
+  changed in Phase 25a). A group's puts have one slot count (note 5), so a put of another
+  width closes the group: inside a sequence as a continuation, between sequences as a boundary
+  close. After `ADD COLUMN` plus random updates (the reviewer's scenario), a run holds, for
+  each updated row, its new version (the new width) above the old one (the old width), and
+  the rows between them only the old width. Each updated row then costs a boundary close
+  before its new version and a continuation after it, so the run's groups shrink towards one
+  updated row each until a compaction below the version horizon drops the old versions. Each
+  group pays its directory entry and per-chunk overhead, and a group holding a continuation is
+  not clean. **`continued` therefore no longer implies a
+  full group** (`entries = max_group_entries`): a continuation also follows a width change, at
+  any size. Items A5 and A6a must not rely on it (the point read's and the fetch's step across
+  `continued` groups, the scan's continued-sequence routing and its memory bound take a
+  continued group of any size).
 - After Phase 25b, a row-primary table has no column copy. Column-primary storage at creation is
   the only way to get a column layout, and conversion stays deferred.
 - RLE (if not cut) applies to `I64` and `Bool` only; Text runs use DICT.
@@ -2443,7 +2472,43 @@ Clarifications made during implementation (added by implementation commits).
      without `Row`s) and its test `compaction_copies_values_without_rows`: compactions still copy
      through the materialized rows of the cached group, as Phase 15 blocks did. Also
      `run_cursor_holds_one_group` (the memory bound by the counting allocator): a cursor holds one
-     `Block`, which is one group, but no allocator test was written.
+     `Block`, which is one group, but no allocator test was written. **Coordinator (review of
+     A3–A4, M3): both move to A5 and are required there, before A6b's crash campaign.**
+     Until A5, two stated properties do not hold. The compaction's ≈ 20 MB bound ("Row
+     cursors over format 2") is not met, since a cursor's `Block` holds the group decoded with
+     its rows materialized. Cache isolation is not met either: `RunCursor` reads through
+     `RunHandle::block_for_scan` (`run.rs:1871–1888`, `block_as` with `eager`), which inserts
+     every compaction input group into the block cache, decoded whole, where it
+     displaces the point reads' groups.
+   - **Decision (review of A3–A4, M2; coordinator): the width-change fragmentation is
+     deferred.** The format is unchanged in Phase 25a: a put of another width still closes its
+     group (a continuation inside a sequence). The scenario and its consequence, that
+     `continued` no longer implies a full group, are in Known limits, for items A5 and A6a.
+   - **Review fixes of A3–A4.** The estimate keeps running extremes of the sequences and
+     timestamps, so it costs O(slots) a call instead of a fold over the group's entries
+     (H1): 262 144 one-version entries at the deep bounds took 6.46 s to write (13.67 s with
+     `RunWriter::bytes` per entry, as a compaction calls it) and take 0.115 s (0.112 s) after,
+     release, with unchanged goldens; debug builds count the estimate's work
+     (`GroupBuilder::estimate_work`, `group_estimate_is_constant_per_entry`). G2 refuses a
+     continued last group (M1). The cache path's `CheckedGroup::check` decodes the key chunks
+     with `PackedU64::full` (`RawGroup::decode_keys_full`; the scan's `decode_keys` stays
+     structural; L2). The span checks of G2 and `GroupMeta::dense` use checked arithmetic
+     (L5). A `FusedCheck` moves its next expected slot only after a slice has been folded
+     whole, and a slice that fails abandons it (L6). `small_column_blocks` in the engine
+     tests sets `max_group_entries` to 16 (L7). On its own that produced no continuation:
+     counted at `GroupBuilder::finish`, the column model differential and the crash tests
+     using the helper (`checkpoint.rs`, `lsm_campaign.rs`, `lsm_storage.rs`) write no row
+     with more than 16 versions into one run, since without a reader the flush keeps one
+     version per row. So `a_column_compaction_of_a_continued_sequence_crashed_at_every_operation`
+     (`lsm_campaign.rs`) pins a reader through two flushes, writes 40 versions of one row
+     (continued at 16) and crashes the compaction at each of its 21 operations. The bench's
+     `crash` loop keeps its own bounds (standard groups; its seeds are tuned), so the local
+     300-run campaign after these fixes (seeds 1000–1049 × reference, LSM and column-primary
+     storage × 0 % and 50 % async, `release-checked`) ran the same workload as A4's: 300
+     passed, 0 failed. `CheckedGroup::recomputed_meta` (test support)
+     is the directory oracle of `no_group_exceeds_max_group_entries` and
+     `directory_is_exact_after_flush_compaction_and_spill`; `Engine::lsm_row_runs` (test only)
+     hands the latter the row tree's runs.
    - **Tests:** `crates/nexdb-lsm/tests/row_groups.rs` (`groups_split_between_sequences`,
      `a_hot_sequence_stays_in_one_group`, `a_sequence_above_the_bound_continues`,
      `continuation_starts_when_the_group_reaches_the_bound`, `tiny_settings_continue_at_128`,
@@ -2451,7 +2516,10 @@ Clarifications made during implementation (added by implementation commits).
      with the directory recomputed from every group's chunks, `estimate_closes_groups_deterministically`,
      `row_group_golden_bytes` (the directory of a clean group, a continued one with a tombstone
      and its continuation, by hand), `format_1_column_run_is_corrupt_under_v6`,
-     `group_rules_reject` (G1, G2 ×7, G3, G4, G5, G13 by the directory's zone));
+     `group_rules_reject` (G1, G2 ×7, G3, G4, G5, G13 by the directory's zone; with the review
+     of A3–A4: the continuation pairing ×2, a continued last group, G13 for a PLAIN Text slot,
+     G14, G7 on a key chunk on the cache path), `open_checks_reject_the_sums`,
+     `a_full_span_does_not_overflow`, `group_estimate_is_constant_per_entry`);
      `crates/nexdb-txn/tests/column_tables.rs`
      (`deep_rewrites_use_the_deep_target_and_trivial_moves_keep_shallow_groups`,
      `max_group_entries_below_the_deep_target_is_refused`); `crates/nexdb-txn/tests/recovery_v2.rs`
@@ -2566,6 +2634,17 @@ the work item becomes `Reviewed`.
 | A1 | review of A1–A2 (L2, low) | The `!stranded` check is dead under the bound; `install_edit`'s `Ok` unasserted; the crash test's assertion was tautological; test locations differed from the plan | The check stays as defense in depth with a comment, and the test plan records why no stranded case is built; `an_unremovable_frozen_orphan_does_not_stop_cleanup` asserts the flush's `Ok` and swap; the crash test requires every surviving frozen name in the reopen's `orphans_kept` or `orphans_deleted`; the test plan lists the tests where they are |
 | A2 | review of A1–A2 (L3, low) | `facet_plan_only` could let the plan be optimized away and skipped the guard silently | The plan is `black_box`ed; the doc says it skips the read guard and is measurement only |
 | A2 | review of A1–A2 (L4, low) | `facet_plan_measure_completes_at_small_scale` asserted a timing order | Replaced by non-timing checks (every figure measured, the rule's formula) |
+| A4 | review of A3–A4 (H1, high) | Group building was quadratic: `GroupBuilder::estimate` folded every sequence and timestamp, and ran per new sequence from `close_before` and again from `RunWriter::bytes` (`group.rs:416–447`, `run.rs:843`, `compact.rs:712`); 262 144 deep entries took 6.9 s | Running sequence and timestamp extremes, updated in `push`, make the estimate O(slots); goldens unchanged. 262 144 one-version entries at the deep bounds: 6.46 s → 0.115 s to write, 13.67 s → 0.112 s with `bytes()` per entry (release). Debug builds count the estimate's work (`GroupBuilder::estimate_work`); `group_estimate_is_constant_per_entry` bounds it at `1 + slots` a call (note 5) |
+| A4 | review of A3–A4 (M1, medium) | G2 accepted a last group flagged `continued` (`decode_directory`, `group.rs:271–319`) | Refused after the loop ("G2: the last group is continued"); a case in `group_rules_reject` (fails before) |
+| A4 | review of A3–A4 (M2, medium) | A width change closes a group inside a sequence, so `ADD COLUMN` plus random updates fragments groups | Coordinator: the format is not changed now. Known limits states the scenario and that `continued` no longer implies a full group, for A5 and A6a; note 5 records the deferral |
+| A4 | review of A3–A4 (M3, medium) | `compaction_copies_values_without_rows` and `run_cursor_holds_one_group` were deferred without an owner | Coordinator: both move to A5 and are required there, before A6b's crash campaign (work items A5 and A6b, test plan). Note 5 says that until then the ≈ 20 MB compaction bound and cache isolation do not hold, since `block_for_scan` inserts compaction inputs into the cache (`run.rs:1871–1888`) |
+| A4 | review of A3–A4 (L1, low) | Missing tests: the directory's exactness after flush, compaction and spill; G14 and G15 in `group_rules_reject`; the open checks' sums; `fused_check_folds_contiguous_slices` unpinned | `directory_is_exact_after_flush_compaction_and_spill` (`column_tables.rs`, through `Engine::lsm_row_runs` and `CheckedGroup::recomputed_meta`, with continuations, tombstones and a replay's spills); a G14 case; G15 documented as unable to fail after G2 (its fields are checked by G3–G5 and G13; `clean` follows from G2), in the test's doc and the test plan; `open_checks_reject_the_sums` (Σ entries and Σ distinct at open and through `decode_directory`); the fold test pinned to A6b in the test plan |
+| A4 | review of A3–A4 (L2, low) | The cache path decoded key chunks structurally although `CheckedGroup` claims every check (`RawGroup::decode_keys`, `group.rs:708–710`) | `RawGroup::decode_keys_full` (`PackedU64::full`) on the cache path; the scan's `decode_keys` stays structural. A `group_rules_reject` case: a key chunk whose base is not the minimum decodes for the scan and is G7 on the cache path (fails before) |
+| A3 | review of A3–A4 (L3, low) | No property test of `PackedU64::gallop` | `gallop_equals_partition_point`: random non-decreasing arrays, any start, probes at, between and beyond the values |
+| A3, A4 | review of A3–A4 (L4, low) | Untested: PLAIN offsets' minimal width (`encoding.rs:1055`), the DICT/PLAIN tie-break (`encoding.rs:1336`), the continues/continued pairing (`group.rs:250`), the PLAIN Text G13 zone check at decode | `plain_offsets_need_the_minimal_width` (full check and fused `finish`), `dict_wins_a_tie_with_plain` (a tie found by search, then encoded); two pairing cases and a PLAIN Text zone case in `group_rules_reject` |
+| A4 | review of A3–A4 (L5, low) | The span `last_seq − first_seq + 1` could overflow (`group.rs:101`, `:242`) | Checked arithmetic in `GroupMeta::dense` and G2; `a_full_span_does_not_overflow` (fails before: a debug overflow panic) |
+| A3 | review of A3–A4 (L6, low) | `FusedCheck::begin` advanced `next` before decoding, so a slice that failed part-way left the check looking complete (`encoding.rs:478`) | `next` moves after the slice is folded whole; a failed slice abandons the check. `a_failed_slice_abandons_the_fused_check` (fails before) |
+| A4 | review of A3–A4 (L7, low) | The engine tests' `small_column_blocks` kept `max_group_entries` at the default, so no continuation ran end to end | `max_group_entries` 16. That alone produced none (the workloads keep one version per row and run), so `a_column_compaction_of_a_continued_sequence_crashed_at_every_operation` adds a pinned reader and 40 versions of one row; the 300-run local campaign was rerun (note 5) |
 
 ## Retro
 

@@ -619,6 +619,10 @@ pub trait LsmProbe: Send + Sync {
     /// A read error of a block.
     fn group_histogram(&self) -> Result<Vec<u64>>;
 
+    /// The row tree's runs in the published root, level 0 first (tests: the directory's
+    /// exactness, review of A3–A4 L1).
+    fn row_runs(&self) -> Vec<Arc<nexdb_lsm::RunHandle>>;
+
     /// The table's trees, the row tree first (Phase 23 item 6a).
     fn trees(&self) -> Vec<Tree>;
 

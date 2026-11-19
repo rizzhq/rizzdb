@@ -121,6 +121,20 @@ impl EngineInner {
         self.with_lsm_probe(table, |l| l.group_histogram())?
     }
 
+    /// **Test only:** the run handles of `table`'s row tree in the published root, level 0
+    /// first (the directory's exactness after flushes, compactions and spills).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table.
+    #[doc(hidden)]
+    pub fn lsm_row_runs(
+        &self,
+        table: TableId,
+    ) -> Result<Vec<std::sync::Arc<nexdb_lsm::RunHandle>>> {
+        self.with_lsm_probe(table, |l| l.row_runs())
+    }
+
     /// **Test only:** the LSM counters of `table` (`None`: not an LSM table).
     #[doc(hidden)]
     pub fn lsm_status(&self, table: TableId) -> Option<LsmStatus> {
