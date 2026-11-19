@@ -125,10 +125,15 @@ impl IndexRoot {
         &self.positions[p]
     }
 
-    /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the sum of its
-    /// positions' ([`PositionRoot::heap_bytes`]).
+    /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the positions
+    /// slice's allocation and the sum of its positions' ([`PositionRoot::heap_bytes`]).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.positions.iter().map(PositionRoot::heap_bytes).sum()
+        self.positions.len() * std::mem::size_of::<PositionRoot>()
+            + self
+                .positions
+                .iter()
+                .map(PositionRoot::heap_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -4040,7 +4045,7 @@ mod tests {
             )
         };
         let (ins0, sk0) = counters(&e);
-        // A stock patch (9 → 8: the same band) on that row.
+        // A stock patch (1 → 8: the same band) on that row.
         let mut tx = e.begin();
         tx.update_columns(T, rid, &[(ColumnId::new(7), Value::Int64(8))])
             .unwrap();
@@ -4060,52 +4065,155 @@ mod tests {
         );
         assert_eq!(dirty_lens(&e), [0, 0, 0, 0, 0, 1, 0]);
         check_writer(&e);
-        // The same rule in `replay_exact`: a stock patch replayed into the attached writer's
-        // twin leaves position price untouched (no image needed).
+        // The same rule in `replay_exact` (review of items 4a–4b): a stock patch replayed into
+        // the attached writer leaves position price exactly as it was, by value (bitmaps, D,
+        // dirty codes, latest values) and `dirty_since`, both for the row in `D_price` and for
+        // a row outside it (key 2), while stock replays its crossing.
+        let patch = |row_id: RowId, stock_value: i64| RowMutation {
+            table: T,
+            row_id,
+            op: MutationOp::Patch {
+                base_ts: e.visible_ts(),
+                slots: vec![(ColumnId::new(7), Value::Int64(stock_value))],
+            },
+        };
+        let (other, _) = e.begin().get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
         let record = CommitRecord {
             commit_ts: e.visible_ts().next(),
             txn_id: nexdb_core::TxnId::new(999),
             catalog_version: nexdb_core::CatalogVersion::new(1),
-            mutations: vec![RowMutation {
-                table: T,
-                row_id: rid,
-                op: MutationOp::Patch {
-                    base_ts: e.visible_ts(),
-                    slots: vec![(ColumnId::new(7), Value::Int64(0))],
-                },
-            }],
+            mutations: vec![patch(rid, 0), patch(other, 0)],
         };
         with_writer(&e, |w| {
-            let price_before = (
-                w.positions[price].dirty_values.clone(),
-                w.positions[price].dirty_since.clone(),
-                w.root.positions[price]
-                    .bitmaps
-                    .iter()
-                    .map(|(v, b)| (v.clone(), b.iter().collect::<Vec<_>>()))
-                    .collect::<Vec<_>>(),
-            );
-            w.replay_exact(&record, &[None]).unwrap();
-            let price_after = (
-                w.positions[price].dirty_values.clone(),
-                w.positions[price].dirty_since.clone(),
-                w.root.positions[price]
-                    .bitmaps
-                    .iter()
-                    .map(|(v, b)| (v.clone(), b.iter().collect::<Vec<_>>()))
-                    .collect::<Vec<_>>(),
-            );
-            assert_eq!(price_after, price_before, "replay: price untouched");
-            // Stock crossed to band 0 in the replay (outside D_stock: exact).
-            assert_eq!(
-                w.positions[stock]
-                    .latest
-                    .get(seq)
-                    .map(|c| w.positions[stock].codes.value(c).clone()),
-                Some(Value::Int64(0))
-            );
+            let price_state = |w: &IndexWriter| {
+                (
+                    w.image_at(price, 64),
+                    w.positions[price].dirty_since.clone(),
+                )
+            };
+            let before = price_state(w);
+            assert!(before.0.dirty.contains(&seq) && !before.0.dirty.contains(&other.sequence));
+            w.replay_exact(&record, &[None, None]).unwrap();
+            assert_eq!(price_state(w), before, "replay: price untouched");
+            // Stock crossed to band 0 for both rows in the replay.
+            for s in [seq, other.sequence] {
+                assert_eq!(
+                    w.image_at(stock, 64).latest.get(&s),
+                    Some(&Value::Int64(0)),
+                    "row {s}"
+                );
+            }
         });
         drop(pin);
+    }
+
+    /// Phase 24b (review of items 4a–4b): a two-position writer (`cat` banded at `[1]`, `w`)
+    /// built at `Tb`, then `replay_exact` of every later commit (puts, deletes, inserts and
+    /// patches of either column, without images) and the settle, equals a fresh build at
+    /// `visible_ts` at both positions.
+    #[test]
+    fn two_positions_replay_and_settle_equal_a_fresh_build() {
+        let vfs = std::sync::Arc::new(SimVfs::new(12));
+        let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        let row = |k: i64, cat: i64, w: i64| {
+            Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
+        };
+        for k in 0..10 {
+            let mut tx = e.begin();
+            tx.insert(T, row(k, k % 3, k % 4)).unwrap();
+            tx.commit().unwrap();
+        }
+        let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
+        e.create_bitmap_index_unlogged(
+            "i",
+            T,
+            &[
+                nexdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(bands),
+                },
+                nexdb_core::BitmapColumn::plain(ColumnId::new(2)),
+            ],
+        )
+        .unwrap();
+        let build = |e: &Engine, at: Timestamp| {
+            let mut w = IndexBuild {
+                shared: shared(e),
+                stats: e.index_stats.clone(),
+                limit: u32::MAX - 1,
+            }
+            .build(e, at)
+            .unwrap();
+            let w: &mut IndexWriter = w.as_any_mut().downcast_mut().unwrap();
+            std::mem::replace(
+                w,
+                IndexWriter::new(shared(e), e.index_stats.clone(), T, 1, at),
+            )
+        };
+        let tb = e.visible_ts();
+        let mut w = build(&e, tb);
+        let mut rng = ChaCha8Rng::seed_from_u64(12);
+        for _ in 0..60 {
+            let mut tx = e.begin();
+            let k = rng.random_range(0..14_i64);
+            match tx.get_by_pk(T, &[Value::Int64(k)]).unwrap() {
+                None => {
+                    tx.insert(T, row(k, rng.random_range(0..3), rng.random_range(0..4)))
+                        .unwrap();
+                }
+                Some((rid, _)) => match rng.random_range(0..4) {
+                    0 => tx.delete(T, rid).unwrap(),
+                    1 => tx
+                        .update_columns(
+                            T,
+                            rid,
+                            &[(ColumnId::new(1), Value::Int64(rng.random_range(0..3)))],
+                        )
+                        .unwrap(),
+                    2 => tx
+                        .update_columns(
+                            T,
+                            rid,
+                            &[(ColumnId::new(2), Value::Int64(rng.random_range(0..4)))],
+                        )
+                        .unwrap(),
+                    _ => tx
+                        .update(
+                            T,
+                            rid,
+                            row(k, rng.random_range(0..3), rng.random_range(0..4)),
+                        )
+                        .unwrap(),
+                },
+            }
+            tx.commit().unwrap();
+        }
+        let records = nexdb_log::wal::read_wal(&*vfs, tb).unwrap().entries;
+        for entry in &records {
+            if let Record::Commit(c) = &entry.record {
+                w.replay_exact(c, &vec![None; c.mutations.len()]).unwrap();
+            }
+        }
+        let ts = e.visible_ts();
+        let authority = e.table(T).unwrap().reader.clone();
+        w.settle_loaded(&*authority, ts, 4, SettlePath::Auto)
+            .unwrap();
+        let fresh = build(&e, ts);
+        for p in 0..2 {
+            w.check_rules_at(p, 64);
+            assert_eq!(w.image_at(p, 64), fresh.image_at(p, 64), "position {p}");
+        }
     }
 
     /// Phase 24b item 4a: a root's heap bytes are the sum of its positions', a position's
@@ -4123,13 +4231,17 @@ mod tests {
         let root = shared(&e).rep.covered(&e.locks, e.visible_ts()).unwrap();
         let one = root.position(0).heap_bytes();
         assert!(one > 0);
-        assert_eq!(root.heap_bytes(), one);
+        let slot = std::mem::size_of::<PositionRoot>();
+        assert_eq!(root.heap_bytes(), slot + one);
         let two = IndexRoot {
             positions: vec![root.position(0).clone(), PositionRoot::default()].into(),
             lower: root.lower,
             rows: root.rows,
         };
-        assert_eq!(two.heap_bytes(), one + PositionRoot::default().heap_bytes());
+        assert_eq!(
+            two.heap_bytes(),
+            2 * slot + one + PositionRoot::default().heap_bytes()
+        );
         assert_eq!(IndexRoot::empty(3, Timestamp::ZERO).positions.len(), 3);
         // The published root keeps its bits after the writer's next commit.
         let before: Vec<u64> = root
