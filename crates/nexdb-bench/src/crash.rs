@@ -128,6 +128,13 @@ pub struct CrashStats {
     pub builds_resumed: usize,
     /// Phase 23: side inserts refused by a building unique `side(v)` (`UniqueViolation`).
     pub unique_refusals: usize,
+    /// Phase 24b (review of items 5–6): acknowledged side updates (of `v`, of `w`, or both)
+    /// and deletes, so codes change at both positions of `side_v` and `w` crosses bands.
+    pub side_updates: usize,
+    /// Side deletes acknowledged.
+    pub side_deletes: usize,
+    /// Recoveries that loaded `side_v` (two positions, one banded) from its index file.
+    pub side_v_loaded: usize,
     /// Phase 23: ready ordered indexes checked against a fresh build after recoveries.
     pub ordered_checked: usize,
     /// Phase 23: entries of those indexes checked.
@@ -413,6 +420,42 @@ fn side_row(key: i64) -> nexdb_core::Row {
     ])
 }
 
+/// A commit timestamp as the side table's key.
+fn ts_key(ts: nexdb_core::Timestamp) -> i64 {
+    i64::try_from(ts.get()).expect("timestamp fits i64")
+}
+
+/// Phase 24b (review of items 5–6): one commit's side write, by commit timestamp: an insert of
+/// [`side_row`] of the timestamp, an update of an earlier key (`v`, `w` or both; `None`: kept),
+/// or its delete.
+#[derive(Clone, Copy, Debug)]
+enum SideWrite {
+    Insert,
+    Update(i64, Option<i64>, Option<i64>),
+    Delete(i64),
+}
+
+/// The side table's live rows `key → (v, w)` after `writes` (by commit timestamp).
+fn side_state(writes: &BTreeMap<i64, SideWrite>) -> BTreeMap<i64, (i64, i64)> {
+    let mut rows = BTreeMap::new();
+    for (ts, w) in writes {
+        match *w {
+            SideWrite::Insert => {
+                rows.insert(*ts, (ts % SIDE_VALUES, ts % SIDE_W_VALUES));
+            }
+            SideWrite::Update(k, v, w) => {
+                let row = rows.get_mut(&k).expect("an update of a live side row");
+                row.0 = v.unwrap_or(row.0);
+                row.1 = w.unwrap_or(row.1);
+            }
+            SideWrite::Delete(k) => {
+                rows.remove(&k);
+            }
+        }
+    }
+    rows
+}
+
 /// Phase 24b item 6: the side table, `(k, v, w)`.
 fn side_table() -> nexdb_core::TableDefInput {
     let mut def = small_table("side");
@@ -469,9 +512,10 @@ fn cold_row() -> nexdb_core::Row {
 }
 
 /// The side table's rows and index, and the cold table's rows, after a recovery. Phase 24b
-/// item 6: the recovered `side_v` equals a fresh build at both positions (bitmaps, D and
-/// latest codes; `Engine::check_bitmap_index_fresh`).
-fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) {
+/// item 6: the recovered `side_v` equals a fresh build at both positions (its whole image
+/// but `lower`, and its bit counters; `Engine::check_bitmap_index_fresh`). `side` is the
+/// expected live rows `k → (v, w)` ([`side_state`]).
+fn check_side_tables(engine: &Engine, t: SideTables, side: &BTreeMap<i64, (i64, i64)>) {
     let ts = engine.visible_ts();
     assert!(
         engine.wait_for_index(t.side_index, ts, Duration::from_secs(60)),
@@ -488,7 +532,12 @@ fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) 
         .map(|(_, row)| row)
         .collect();
     rows.sort_by(|a, b| a.values()[0].cmp(&b.values()[0]));
-    let expected: Vec<nexdb_core::Row> = side_keys.iter().map(|k| side_row(*k)).collect();
+    let expected: Vec<nexdb_core::Row> = side
+        .iter()
+        .map(|(k, (v, w))| {
+            nexdb_core::Row::new(vec![Value::Int64(*k), Value::Int64(*v), Value::Int64(*w)])
+        })
+        .collect();
     assert_eq!(rows, expected, "side table at {ts}");
     for v in 0..SIDE_VALUES {
         let found: BTreeSet<i64> = tx
@@ -500,10 +549,10 @@ fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) 
                 other => panic!("side key {other:?}"),
             })
             .collect();
-        let want: BTreeSet<i64> = side_keys
+        let want: BTreeSet<i64> = side
             .iter()
-            .copied()
-            .filter(|k| k % SIDE_VALUES == v)
+            .filter(|(_, (sv, _))| *sv == v)
+            .map(|(k, _)| *k)
             .collect();
         assert_eq!(found, want, "side index lookup of {v} at {ts}");
     }
@@ -1006,9 +1055,10 @@ pub fn crash_loop_durability(
     // Phase 21: which driver commits also write the side table; a separate stream, so the
     // driver's own choices stay as they were.
     let mut side_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5151_dead_beef);
-    // The side table's keys (the timestamps of the commits that wrote it), acknowledged or in
-    // flight; after a recovery, those at or below its `visible_ts`.
-    let mut side_keys = BTreeSet::new();
+    // The side table's writes by commit timestamp, acknowledged or in flight; after a
+    // recovery, those at or below its `visible_ts` (review of items 5–6: inserts, updates of
+    // `v` and `w`, deletes).
+    let mut side_writes: BTreeMap<i64, SideWrite> = BTreeMap::new();
     let mut next_id = rows;
     let mut stats = CrashStats::default();
     let mut checked = 0;
@@ -1230,20 +1280,73 @@ pub fn crash_loop_durability(
             }
             // Phase 21: a multi-table transaction (single driver: the commit's timestamp is
             // the next one).
-            let mut side_key = side_rng
-                .random_bool(0.3)
-                .then(|| i64::try_from(acknowledged.next().get()).expect("timestamp fits i64"));
-            if let Some(k) = side_key {
-                match tx.insert(side_tables.side, side_row(k)) {
-                    Ok(_) => {}
+            // Review of items 5–6: half of the side writes insert, the others update `w`
+            // (crossing the bands at 3 and 10), `v`, both, or delete a live row.
+            let mut side_write = side_rng.random_bool(0.3).then(|| {
+                let live = side_state(&side_writes);
+                let pick = |rng: &mut ChaCha8Rng| {
+                    let n = rng.random_range(0..live.len());
+                    *live.keys().nth(n).expect("a live key")
+                };
+                match side_rng.random_range(0..10) {
+                    _ if live.is_empty() => SideWrite::Insert,
+                    0..5 => SideWrite::Insert,
+                    5 => SideWrite::Update(
+                        pick(&mut side_rng),
+                        None,
+                        Some(side_rng.random_range(0..SIDE_W_VALUES)),
+                    ),
+                    6 => SideWrite::Update(
+                        pick(&mut side_rng),
+                        Some(side_rng.random_range(0..SIDE_VALUES)),
+                        None,
+                    ),
+                    7 => SideWrite::Update(
+                        pick(&mut side_rng),
+                        Some(side_rng.random_range(0..SIDE_VALUES)),
+                        Some(side_rng.random_range(0..SIDE_W_VALUES)),
+                    ),
+                    _ => SideWrite::Delete(pick(&mut side_rng)),
+                }
+            });
+            if let Some(write) = side_write {
+                let key = ts_key(acknowledged.next());
+                let written = match write {
+                    SideWrite::Insert => tx.insert(side_tables.side, side_row(key)).map(|_| ()),
+                    SideWrite::Update(k, v, w) => {
+                        match tx.get_by_pk(side_tables.side, &[Value::Int64(k)]) {
+                            Ok(Some((rid, _))) => {
+                                let mut slots = Vec::new();
+                                if let Some(v) = v {
+                                    slots.push((nexdb_core::ColumnId::new(1), Value::Int64(v)));
+                                }
+                                if let Some(w) = w {
+                                    slots.push((nexdb_core::ColumnId::new(2), Value::Int64(w)));
+                                }
+                                tx.update_columns(side_tables.side, rid, &slots)
+                            }
+                            Ok(None) => panic!("side row {k} missing"),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    SideWrite::Delete(k) => {
+                        match tx.get_by_pk(side_tables.side, &[Value::Int64(k)]) {
+                            Ok(Some((rid, _))) => tx.delete(side_tables.side, rid),
+                            Ok(None) => panic!("side row {k} missing"),
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                match written {
+                    Ok(()) => {}
                     // Phase 23: a run-time unique `side(v)` (building, before its validation
                     // fails it) refuses a repeated `v`; the transaction goes on without it.
                     Err(Error::UniqueViolation { .. }) => {
-                        side_key = None;
+                        side_write = None;
                         stats.unique_refusals += 1;
                     }
                     Err(Error::Io { .. }) if vfs.halted() => break 'run,
-                    Err(e) => panic!("side insert: {e:?}"),
+                    Err(e) => panic!("side write: {e:?}"),
                 }
             }
             // Phase 22: the lines of this commit, or a patch of an earlier line.
@@ -1297,7 +1400,14 @@ pub fn crash_loop_durability(
                 Ok(Some(ts)) => {
                     assert_eq!(ts, acknowledged.next(), "dense commits");
                     acknowledged = ts;
-                    side_keys.extend(side_key);
+                    if let Some(w) = side_write {
+                        side_writes.insert(ts_key(ts), w);
+                        match w {
+                            SideWrite::Update(..) => stats.side_updates += 1,
+                            SideWrite::Delete(_) => stats.side_deletes += 1,
+                            SideWrite::Insert => {}
+                        }
+                    }
                     line_writes.extend(line_write.map(|w| (order, w)));
                     stats.item_patches += item_patches;
                     match line_write {
@@ -1322,7 +1432,9 @@ pub fn crash_loop_durability(
                 Ok(None) => {}
                 Err(Error::CommitOutcomeUnknown) => {
                     stats.unknown_outcomes += 1;
-                    side_keys.extend(side_key);
+                    if let Some(w) = side_write {
+                        side_writes.insert(ts_key(acknowledged.next()), w);
+                    }
                     line_writes.extend(line_write.map(|w| (order, w)));
                     in_flight = Some(Commit {
                         ts: acknowledged.next(),
@@ -1410,6 +1522,10 @@ pub fn crash_loop_durability(
             stats.recoveries_loading += 1;
             stats.representations_loaded += loaded.len();
         }
+        // Review of items 5–6: `side_v` (two positions, one banded) loaded from its file.
+        if loaded.contains(&nexdb_log::manifest::RepKey::Index(side_tables.side_index)) {
+            stats.side_v_loaded += 1;
+        }
         assert_eq!(
             engine.checkpoint_stats().derived_mismatches,
             0,
@@ -1475,8 +1591,8 @@ pub fn crash_loop_durability(
         );
         check_representations(&engine, &contents);
         let recovered_key = i64::try_from(recovered.get()).expect("timestamp fits i64");
-        side_keys.retain(|k| *k <= recovered_key);
-        check_side_tables(&engine, side_tables, &side_keys);
+        side_writes.retain(|ts, _| *ts <= recovered_key);
+        check_side_tables(&engine, side_tables, &side_state(&side_writes));
         line_writes.retain(|ts, _| *ts <= recovered_key);
         stats.lines_checked += check_lines(&engine, lines, &line_writes);
         // Phase 23: the run-time index as recovered (an unknown create outcome, a failed

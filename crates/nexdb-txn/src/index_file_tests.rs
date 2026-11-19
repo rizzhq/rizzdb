@@ -2103,9 +2103,17 @@ fn two_position_files_and_their_rules() {
             .unwrap();
     w.check_rules(3);
     assert_eq!(w.image(3).unknown, vec![2]);
-    // X2: the footer below the sum (seen at position 1) and above it (at the end).
+    // X2: the footer below position 0's count alone (rejected while the sum grows, before
+    // position 1 is read), below the sum (seen at position 1) and above it (at the end).
     for (footer, reason) in [
-        (2, "X2: value_count sum 4, footer count 2"),
+        (
+            1,
+            "X2: value_count sum 2 at position 0 above footer count 1",
+        ),
+        (
+            2,
+            "X2: value_count sum 4 at position 1 above footer count 2",
+        ),
         (5, "X2: value_count sum 4, footer count 5"),
     ] {
         let c = Craft {
@@ -2140,6 +2148,66 @@ fn two_position_files_and_their_rules() {
         read_craft(&c, &expect),
         "X5: position 1: value 1 Int64(2) is not a band of 0..=1",
     );
+    // Code review of item 6: the reader's rules at position 1. X6: three values where the
+    // banded position has at most two (checked before they are decoded); X7: an empty chunk;
+    // X8: a value's row and a row of D at or above `next_sequence`; X5: values out of order;
+    // X11: position 1's type.
+    for (values, dirty, footer, reason) in [
+        (
+            &[(0, &[0, 2][..]), (1, &[1, 2][..]), (2, &[][..])][..],
+            &[2][..],
+            5,
+            "X6: position 1: 3 values above the code limit 2",
+        ),
+        (
+            &[(0, &[][..]), (1, &[1, 2][..])][..],
+            &[2][..],
+            4,
+            "X7: position 1: bitmap of value 0: chunk 0 empty",
+        ),
+        (
+            &[(0, &[0, 5][..]), (1, &[1, 2][..])][..],
+            &[2][..],
+            4,
+            "X8: position 1: bitmap of value 0: chunk 0 holds a row at or above next_sequence 3",
+        ),
+        (
+            &[(0, &[0, 2][..]), (1, &[1, 2][..])][..],
+            &[2, 7][..],
+            4,
+            "X8: position 1: D: chunk 0 holds a row at or above next_sequence 3",
+        ),
+        (
+            &[(1, &[1, 2][..]), (0, &[0, 2][..])][..],
+            &[2][..],
+            4,
+            "X5: position 1: value 1 not strictly ascending",
+        ),
+    ] {
+        let c = Craft {
+            trailing: second_position(values, dirty, 1),
+            footer_count: Some(footer),
+            ..craft.clone()
+        };
+        rejects(read_craft(&c, &expect), reason);
+    }
+    let mut c = craft.clone();
+    c.trailing[4] = p0_type_tag(DataType::Text);
+    rejects(read_craft(&c, &expect), "X11: position 1: column or type");
+    // X10 across the positions (code review of item 6): `rows` 2 fits each position's own
+    // bounds (position 0: 2 clean, 1 in D; position 1: 1 clean, 1 in D), but row 0, clean
+    // with a bit at position 0, has neither a bit nor D at position 1.
+    let c = Craft {
+        rows: 2,
+        trailing: second_position(&[(0, &[2]), (1, &[1, 2])], &[2], 1),
+        ..craft.clone()
+    };
+    let loaded = read_craft(&c, &expect).unwrap();
+    match LoadedIndexWriter::from_loaded(shared(), std::sync::Arc::default(), u32::MAX - 1, loaded)
+    {
+        Err(e) => assert!(e.starts_with("X10: position 1: row 0, clean"), "{e}"),
+        Ok(_) => panic!("expected the cross-position X10"),
+    }
     // X9 and X10 at position 1, in the inversion.
     for (values, dirty, reason) in [
         (

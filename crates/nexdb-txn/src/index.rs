@@ -1557,6 +1557,29 @@ impl LoadedIndexWriter {
             );
             position_mut(&mut w.root.positions, p).dirty = dirty;
         }
+        // X10 across the positions (code review of item 6): every position holds the same live
+        // rows, so a row clean with a bit at one position (live) has a bit or is in D at every
+        // other. Set operations on whole containers: O(chunks), not O(rows).
+        if w.root.positions.len() > 1 {
+            use crate::pbitmap::Candidates;
+            let mut clean_somewhere = Candidates::new();
+            let mut covered: Vec<Candidates> = Vec::with_capacity(w.root.positions.len());
+            for p in 0..w.root.positions.len() {
+                let position = w.root.position(p);
+                let with_bit = Candidates::or_of(position.bitmaps.iter().map(|(_, b)| b));
+                let dirty = Candidates::or_of([&position.dirty]);
+                clean_somewhere = clean_somewhere.or(&with_bit.and_not(&dirty));
+                covered.push(with_bit.or(&dirty));
+            }
+            for (q, covered) in covered.iter().enumerate() {
+                if let Some(seq) = clean_somewhere.and_not(covered).iter().next() {
+                    return Err(format!(
+                        "X10: position {q}: row {seq}, clean with a bit at another position, \
+                         has no bit and is not in D"
+                    ));
+                }
+            }
+        }
         w.root.rows = rows;
         Ok(Self { writer: w })
     }
@@ -2016,10 +2039,13 @@ impl SyncBuild for IndexBuild {
 
 impl EngineInner {
     /// **Test support** (Phase 24b item 6, the crash loop): the attached writer of bitmap
-    /// index `i` equals a fresh build of its table at `visible_ts` at every position: its
-    /// bitmaps, D and latest codes (by value). Call it with no commit in flight (the build
-    /// reads the table at `visible_ts` before the comparison takes the commit section; a
-    /// commit between them is reported as a moved `visible_ts`).
+    /// index `i` equals a fresh build of its table at `visible_ts`: the same number of
+    /// positions, and at each its whole image except `lower` (bitmaps, D, the dirty rows'
+    /// values, latest and unresolved codes by value, the root's row count) and its bit
+    /// counters. Call it with no commit in flight (the build reads the table at `visible_ts`
+    /// before the comparison takes the commit section; a commit between them is reported as a
+    /// moved `visible_ts`), and only where D is exact: with no commit since the recovery (or
+    /// the last full prune), since a commit's D keeps rows a fresh build has clean.
     ///
     /// # Errors
     ///
@@ -2055,12 +2081,26 @@ impl EngineInner {
             .flat_map(|p| p.latest.pages.keys().copied())
             .max()
             .map_or(0, |page| (page + 1) * PAGE as u64);
+        if writer.positions.len() != fresh.positions.len()
+            || writer.root.positions.len() != fresh.root.positions.len()
+        {
+            return Err(format!(
+                "index {i}: the writer has {} positions, a fresh build {}",
+                writer.positions.len(),
+                fresh.positions.len()
+            ));
+        }
         for p in 0..fresh.positions.len() {
-            let (got, want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
-            if (&got.bitmaps, &got.dirty, &got.latest) != (&want.bitmaps, &want.dirty, &want.latest)
-            {
+            let (mut got, mut want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
+            // `lower` is the only part that may differ: the build covers from `ts`.
+            (got.lower, want.lower) = (Timestamp::default(), Timestamp::default());
+            let counters = |w: &IndexWriter| (w.positions[p].bits, w.positions[p].expected_bits);
+            if got != want || counters(writer) != counters(fresh) {
                 return Err(format!(
-                    "index {i} position {p} at {ts}: the writer {got:?} differs from a fresh build {want:?}"
+                    "index {i} position {p} at {ts}: the writer {got:?} (bits {:?}) differs \
+                     from a fresh build {want:?} (bits {:?})",
+                    counters(writer),
+                    counters(fresh)
                 ));
             }
         }
