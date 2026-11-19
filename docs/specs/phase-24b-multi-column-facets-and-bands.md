@@ -787,7 +787,7 @@ acceptance test exists and fails without the change.
 | 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Implemented (note 4) | |
 | 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Implemented (note 5) | |
 | 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Implemented (note 6) | |
-| 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Pending | |
+| 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Implemented (note 7) | |
 | 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Pending | |
 | 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Pending | |
 | 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Pending | |
@@ -1153,6 +1153,45 @@ Clarifications made during implementation (added by implementation commits).
      untouched and crosses stock). `check_writer` and `check_superset` (`index.rs` tests)
      check every position. **Deferred to item 7:** exit 2's "a facet request that counts
      color and filters on category fetches no row" needs reads over positions.
+7. **Item 4c.** The prune per position, and the cut checkpoint.
+   - **Trigger:** the index task's size trigger is per position (`|D_p| > max(4 096,
+     rows / 8)`), and `maintain_index` prunes only the large positions (one `size_prunes`
+     count per task step that prunes). GC's `prune_indexes` and `prune_index` run one pass
+     per position, in order (`prune_position`).
+   - **A pass of position `p`:** `select_batch(root, p, …)` from `D_p`'s order; keep-sets by
+     `row_keeps_bounded(…, p, …)` (`p`'s column and default, mapped to its bands, item 3);
+     `install_prune(p, …)` into the one root. The pass's cursor belongs to `p`, so two
+     positions' installs never interleave within one install. An install raises the
+     index-wide `lower` (`interpret_at`, unchanged), which only narrows coverage. The
+     authority's prune point is per table, so every position reads the same `pruned_at`.
+   - **Tests:** `prunes_run_per_position_with_their_own_trigger` (a two-position index,
+     `w` banded at `[10]`: 4 200 rows cross bands in `w`, three change `cat`. A prune under
+     a pin keeps both bands of a crossing row. At the version horizon the index task prunes
+     only `D_w` (`D_cat` of three rows is below its trigger), leaving only the latest band,
+     and the install raises the index-wide `lower`. GC's pass then empties both).
+     `two_positions_match_a_model_of_one_dirty_set_each` (item 4b) now checks every
+     position after each prune: `D_p` stays within the model's, keeps the rows changed after
+     the horizon, empties without a pin, and its `dirty_since` equals the model's.
+   - **Loom** (exit 7, round 1 L5 and M5, round 2 L1):
+     `loom_two_positions_prune_one_while_a_commit_changes_the_other` (`cat`, `n` banded at
+     `[10]`; row 0 in `D_1` with both bands). The prune of position 1 runs in parallel with a
+     commit that changes position 0 and keeps position 1's band, and with a reader at
+     snapshot 2, between the old and the new `lower`. The reader either gets a covering root
+     where both positions are a superset at 2 and exact where clean, or `NotCovered` with a
+     coverage `lower` above 2. Afterwards both positions are exact or dirty at 3 and 4, and
+     each keeps its newest bit. The loom model's `setup` now builds through `setup_with`
+     (columns, positions, first row), and `commit_row`, `prune_position` and `code_at` are
+     its per-position steps.
+   - **Cut checkpoint (decision 10):** `A = git diff --shortstat 4e9fcd7..<item 4c's
+     commit> -- crates/` = **3 427 insertions** (32 files, 650 deletions; review fixes: none
+     yet, the review round after 4a–4c has not run). Per item, by commit: 1 560, 2 781, 3 559,
+     4a 300, 4b 964, 4c 372 (3 536 in sum; the range counts lines rewritten by a later item
+     once). Projection `A ÷ 5 230 × 12 100` = **≈ 7 930**, below 14 500 (and `A` below
+     ≈ 6 270): **the rule does not fire, and the full scope continues.** `A` lies below the
+     expected 4 700–5 600. Two reasons, both to read against at the next checkpoints: exit
+     1's sites in `facets.rs` and `nexdb-query` and their tests come in items 7 and 8 as the
+     work items order them, and the review rounds of items 1–3 and 4a–4c, which Phase 24
+     found to add the most lines, have not run yet.
 
 ## Review log
 
