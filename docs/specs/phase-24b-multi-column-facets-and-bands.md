@@ -1501,6 +1501,14 @@ Clarifications made during implementation (added by implementation commits).
     - **Campaign** (local, `release-checked`, `crash --rows 300 --iterations 2`): seeds
       1000–1199 × reference, LSM, column-primary × `--async-percent 0` and `50`:
       **1 200 runs, 0 failures**, each recovery running the band-count check.
+    - **Review of items 9–10:** the engine target counts the facet index's scan fallbacks
+      apart (`facet_index_fallbacks`), and the facet differential requires 0 (M1): with the
+      `row_keeps_bounded` keep-sets mutant (raw values instead of bands) the index is
+      disconnected and rebuilt, 27 reads fell back to the model's banding, and the test now
+      fails. The cross-check's non-vacuity check requires D at every position (L1), and it
+      runs its D and count checks right after complete GC prunes, half of them with the
+      pinned and an older snapshot kept (the horizon stays below them), the older snapshot
+      also read across commits (L2).
 13. **Item 10.** The e-shop's post shape (`crates/nexdb-bench/src/eshop.rs`).
     - **Schema:** `products` drops `price_band` and `stock_band`; `stock` moves from slot 8
       to 7 and every later column down by one (`p::STOCK = 7`). One index
@@ -1539,6 +1547,18 @@ Clarifications made during implementation (added by implementation commits).
       `wal bytes/commit` 198 (pre 209, reported); in-stock fraction 0.899; 0 `NotCovered`
       fallbacks. The pre figures are `p24b-pre-1`'s paced run (120 s on the gateway VM),
       so only the per-operation lines compare.
+    - **Review of items 9–10:** per position, the engine counts prune installs and the rows
+      they clean (`IndexShared::prune_installs`, `rows_cleaned`;
+      `Engine::index_prunes_by_position`, `#[doc(hidden)]`). The e-shop report adds the change
+      ratio per position (dirty inserts over dirty inserts plus unchanged skips), the prune
+      installs and rows cleaned per position over the window, and a `facet positions json:`
+      line with these figures (the e-shop report had no JSON before; reported, not gated; M2).
+      `facet_sel_multi_completes_and_equals_single_column_indexes` asserts the shapes
+      (`FacetSelPoint::bitmap_positions`: `[3]` with `--multi`, `[1, 1, 1]` without; the
+      `multi && false` mutant fails; L3). `facet_bands_are_pinned_at_their_bounds` sets prices
+      on bounds and one cent below (50.00 and 49.99, 10.00 and 9.99, 500.00 and 499.99) and
+      stocks 0, 1, 2, with the counts written out; the stock bound `[2]` and `money(c + 1)`
+      bound mutants fail (L4). The patch-size test pins the price patch at 37 bytes (L5).
     - **DoD** (items 9 and 10 together): every step passed on the first run, `NEXDB_LSM_TINY`
       included (nextest 920 s, tiny 876 s).
 
@@ -1610,6 +1630,13 @@ Clarifications made during implementation (added by implementation commits).
 | 7 | agent review (low, optional) | The pinned differential lost its random seeds | `n / 10` random seeds per storage, not counted (note 11) |
 | 9 | implementation (deviation) | Facet reads after a drop need ops generated while the index is dropped | After a `DropFacet`, a tenth of the `lines` facet ops still address the facet index (all targets answer `NotCovered`); the facet differential counts over a fixed seed set (note 12) |
 | 10 | implementation (deviation) | The emulation's `index_scan` read single-column indexes the post shape drops | One-condition `bitmap_scan` of the brand or category position, bands computed by the client; report labels kept, entries per position (note 13) |
+| 9 | agent review (medium) | Facet-index reads could pass through the scan fallback unseen (a keep-sets mutant passed) | Facet-index fallbacks counted apart and required 0; the mutant fails (note 12) |
+| 10 | agent review (medium) | The price-position dirty-insert line partly measures the prune cadence | Change ratio, prune installs and rows cleaned per position in the report, text and a JSON line; the gate unchanged (note 13) |
+| 9 | agent review (low) | The cross-check's non-vacuity check was vacuous | D required at every position (note 12) |
+| 9 | agent review (low) | The cross-check never checked right after a prune with snapshots kept | Checks after complete prunes, half with the pinned and an older snapshot kept (note 12) |
+| 10 | agent review (low) | `--multi`'s shape was not asserted | `FacetSelPoint::bitmap_positions` asserted; mutant fails (note 13) |
+| 10 | agent review (low) | The e-shop tests did not pin the bands' bounds | Hand-computed rows on and one cent below bounds, stock 1; both bound mutants fail (note 13) |
+| 10 | agent review (low) | The price patch's size was not pinned | 37 bytes (note 13) |
 
 ## Retro
 

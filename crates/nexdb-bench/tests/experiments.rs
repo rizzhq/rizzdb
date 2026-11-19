@@ -361,6 +361,12 @@ fn facet_sel_completes_at_small_scale() {
 fn facet_sel_multi_completes_and_equals_single_column_indexes() {
     let multi = facet_sel_at_small_scale(true);
     let single = experiments::facet_sel(20_000, 1, 3, false).expect("facet-sel");
+    // Review of items 9–10 (L3): the shapes themselves.
+    assert!(multi.iter().all(|p| p.bitmap_positions == [3]), "{multi:?}");
+    assert!(
+        single.iter().all(|p| p.bitmap_positions == [1, 1, 1]),
+        "{single:?}"
+    );
     assert_eq!(multi.len(), single.len());
     for (m, s) in multi.iter().zip(&single) {
         assert_eq!(

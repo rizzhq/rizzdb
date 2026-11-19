@@ -150,6 +150,22 @@ impl EngineInner {
         )
     }
 
+    /// **Measurement only** (Phase 24b, review of items 9–10, M2): per position, prune
+    /// installs into the index's root and the rows they took out of D, since the index was
+    /// registered (`None`: no such index).
+    #[doc(hidden)]
+    pub fn index_prunes_by_position(&self, i: IndexId) -> Option<Vec<[u64; 2]>> {
+        let s = self.index_state(i)?;
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        Some(
+            s.prune_installs
+                .iter()
+                .zip(&s.rows_cleaned)
+                .map(|(a, b)| [load(a), load(b)])
+                .collect(),
+        )
+    }
+
     /// **Measurement only:** [`Self::index_unchanged_skips`] per position (Phase 24b).
     #[doc(hidden)]
     pub fn index_unchanged_skips_by_position(&self, i: IndexId) -> Option<Vec<u64>> {

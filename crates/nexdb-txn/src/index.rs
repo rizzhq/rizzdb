@@ -179,6 +179,12 @@ pub(crate) struct IndexShared {
     /// counted, nor skips of a private writer (handover catch-up and attach tail) while the
     /// index is not `Attached`.
     pub unchanged_skips: Vec<std::sync::atomic::AtomicU64>,
+    /// Phase 24b (review of items 9–10, M2), per position: prune installs into the root and
+    /// the rows they took out of `D_p`, since the index was registered or the engine opened
+    /// (measurement; Relaxed).
+    pub prune_installs: Vec<std::sync::atomic::AtomicU64>,
+    /// See [`Self::prune_installs`].
+    pub rows_cleaned: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl IndexShared {
@@ -206,6 +212,8 @@ impl IndexShared {
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_inserts: counters(),
             unchanged_skips: counters(),
+            prune_installs: counters(),
+            rows_cleaned: counters(),
             positions,
         }
     }
@@ -732,6 +740,8 @@ pub(crate) struct Installed {
     pub changed: bool,
     /// Whether a bit was removed or a row left D (the index task's progress).
     pub pruned: bool,
+    /// Rows that left D.
+    pub rows_cleaned: u64,
 }
 
 impl IndexWriter {
@@ -1038,6 +1048,7 @@ impl IndexWriter {
                 self.positions[p].dirty_since.remove(&seq);
                 self.positions[p].dirty_values.remove(&seq);
                 bump(&stats.rows_cleaned, 1);
+                done.rows_cleaned += 1;
                 done.changed = true;
                 done.pruned = true;
             }
@@ -2307,6 +2318,9 @@ impl EngineInner {
             pruned |= done.pruned;
             self.sync_stats
                 .record_prune_install(done.codes, done.containers, done.nodes);
+            shared.prune_installs[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            shared.rows_cleaned[p]
+                .fetch_add(done.rows_cleaned, std::sync::atomic::Ordering::Relaxed);
             drop(guard); // retired roots are dropped here, outside the commit mutex
             cursor = next;
             between();
