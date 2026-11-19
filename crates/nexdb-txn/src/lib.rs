@@ -48,6 +48,7 @@ pub mod registry;
 pub mod repr;
 mod retention;
 mod root;
+mod scan_stats;
 mod stats;
 mod storage;
 mod stream;
@@ -87,6 +88,7 @@ pub use root::Lifecycle;
 /// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
 /// callers of Phase 11 item 7).
 pub use root::Lifecycle as SyncLifecycle;
+pub use scan_stats::{ScanStats, capture_scan_stats};
 pub use storage::LsmStats;
 pub use stream::{Published, Subscription};
 pub use synchronous::{SyncStats, WaitHistogram};

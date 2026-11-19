@@ -109,6 +109,31 @@ suite_facets-multi() {
   suite_facets
 }
 
+# Phase 25a (exits 3-6, 8, 9, 13): the same in the pre and the post runs. lsm-reads runs the
+# reference, LSM and column-primary tables (the column-primary and ids-only kinds); latency is
+# index-only (decision 8); the e-shop closed loop, then paced at 180 ops/s with the analytics
+# thread paced at 5 queries/s (decision 16); facet-sel (sel_col and sel_proj compacted, decision
+# 17); write amplification at 100 commits/s; the analytics comparison with DuckDB.
+suite_columns() {
+  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
+    --representations index
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
+    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}" --analytics-rate 5
+  run_cmd facet-sel "$BIN/nexdb-experiment" facet-sel --rows 1000000 --iterations 5
+  run_cmd wa-lsm-100 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+    --commit-rate 100
+  suite_analytics
+}
+
+# Phase 25a (exit 9, decision log row 5): the analytics comparison at 50 M lines. The gateway
+# passes no environment to the VM, so the suite sets NEXDB_LINES itself (row 26).
+suite_analytics-50m() {
+  local NEXDB_LINES=50000000
+  suite_analytics
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv

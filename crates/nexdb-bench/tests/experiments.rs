@@ -88,6 +88,33 @@ fn latency_runs_complete_at_small_scale() {
     }
 }
 
+/// Phase 25 (item A0, decision 8): `latency --representations index` creates the index and no
+/// projection: the projection applies nothing, the index applies every commit, and the index
+/// facet counts are answered.
+#[test]
+fn latency_index_only_creates_no_projection() {
+    let r = experiments::latency(
+        5_000,
+        Duration::from_secs(2),
+        1_000.0,
+        1,
+        true,
+        experiments::LatencyMode::IndexOnly,
+    );
+    assert!(r.single_row_commit.1 > 0);
+    assert_eq!(r.sync.applies[0], 0, "no projection");
+    assert!(r.sync.applies[1] > 0, "the index applies");
+    assert!(
+        r.ops
+            .get("index facet count (Zipf category)")
+            .is_some_and(|(_, n)| *n > 0),
+        "{:?}",
+        r.ops.keys()
+    );
+    assert!(!r.ops.contains_key("column aggregate scan"));
+    assert_eq!(r.not_covered.values().sum::<usize>(), 0);
+}
+
 /// The latency run records its storage and WAL segment size and the commit-section anatomy
 /// (Phase 13b item 2a): with LSM tables and 1 MiB segments every second yields a window, and
 /// the commit holds are taken apart.

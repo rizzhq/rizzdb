@@ -608,6 +608,67 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.scan_range_unguarded(t, range))
     }
 
+    /// **Measurement only** (Phase 25 item A0, the `lsm-reads` kind "key range of 100, ids
+    /// only"): [`Txn::scan_range`]'s committed rows projected to `columns` (the storage may
+    /// decode only those slots of a stored row), in the storage's key order, as one batch.
+    /// It measures the share of the row-image decode in a key range read (decision 6).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the transaction has writes to `t` (no overlay is applied);
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    #[doc(hidden)]
+    pub fn scan_range_columns(
+        &self,
+        t: TableId,
+        range: &KeyRange,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if self
+            .writes
+            .range((t, RowId::new(0))..)
+            .next()
+            .is_some_and(|((wt, _), _)| *wt == t)
+        {
+            return Err(Error::Unsupported {
+                message: "scan_range_columns in a transaction that wrote the table".to_owned(),
+            });
+        }
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            crate::chunked::column_positions(&def, columns, None)?;
+            let mut out = Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| nexdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            };
+            if range.is_empty() {
+                return Ok(out);
+            }
+            let mut cursor = authority.reader.key_range(
+                self.snapshot.read_ts,
+                range,
+                crate::table::Projection::Columns { def: &def, columns },
+            )?;
+            loop {
+                let chunk = cursor.next_chunk(self.engine.work_batch())?;
+                if let crate::table::Fetched::Columns(b) = chunk.fetched {
+                    for j in 0..b.row_ids.len() {
+                        out.row_ids.push(b.row_ids[j]);
+                        for (col, src) in out.columns.iter_mut().zip(&b.columns) {
+                            col.push_from(src, j);
+                        }
+                    }
+                }
+                if !chunk.more {
+                    return Ok(out);
+                }
+            }
+        })
+    }
+
     /// The table's visible rows at the snapshot as a batch of `columns` (table columns, in this
     /// order), keeping rows whose `filter` column lies in its range, with the write-set overlay
     /// (Phase 15; the planner's `Scan::TableColumns`): [`Txn::table_columns`] collected into

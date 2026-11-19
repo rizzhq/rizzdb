@@ -117,6 +117,10 @@ pub struct CacheStats {
     /// Phase 21: put values of entries-format blocks decoded (lazily, on first access; a
     /// projected decode counts too) by the runs reading through this cache.
     pub entry_values_decoded: u64,
+    /// Phase 25 (item A0): values of column-format blocks decoded by the runs reading through
+    /// this cache (point reads, `multi_get`, fetches, cursors). A Phase 15 column block
+    /// decodes and checks whole: its puts × slots, counted at its decode.
+    pub column_values_decoded: u64,
 }
 
 /// A sharded LRU cache of decoded data blocks with byte charges.
@@ -132,6 +136,8 @@ pub struct BlockCache {
     filter_false_positives: AtomicU64,
     /// Lazy value decodes of the blocks read through this cache (shared with the blocks).
     entry_values_decoded: std::sync::Arc<AtomicU64>,
+    /// [`CacheStats::column_values_decoded`].
+    column_values_decoded: AtomicU64,
     /// Returns true where a lookup is forbidden (the engine's commit section; debug builds
     /// assert it is false at every `get` and `insert`).
     forbidden: Option<fn() -> bool>,
@@ -171,6 +177,7 @@ impl BlockCache {
             filter_negatives: AtomicU64::new(0),
             filter_false_positives: AtomicU64::new(0),
             entry_values_decoded: std::sync::Arc::default(),
+            column_values_decoded: AtomicU64::new(0),
             forbidden: None,
         }
     }
@@ -292,7 +299,14 @@ impl BlockCache {
             filter_negatives: self.filter_negatives.load(Ordering::Relaxed),
             filter_false_positives: self.filter_false_positives.load(Ordering::Relaxed),
             entry_values_decoded: self.entry_values_decoded.load(Ordering::Relaxed),
+            column_values_decoded: self.column_values_decoded.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts `n` values of a column-format block decoded by a run reading through this cache
+    /// ([`CacheStats::column_values_decoded`]; measurement).
+    pub(crate) fn count_column_values(&self, n: u64) {
+        self.column_values_decoded.fetch_add(n, Ordering::Relaxed);
     }
 
     /// The counter the blocks a run reads through this cache count their lazy value decodes

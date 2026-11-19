@@ -718,6 +718,27 @@ pub fn background_engine_for(
     representations: bool,
     opts: &LatencyOptions,
 ) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+    background_engine_reps(
+        rows,
+        seed,
+        lock_stats,
+        if representations {
+            crate::workload::Representations::Both
+        } else {
+            crate::workload::Representations::None
+        },
+        opts,
+    )
+}
+
+/// [`background_engine_for`] with the representations `reps` (Phase 25 item A0).
+pub fn background_engine_reps(
+    rows: i64,
+    seed: u64,
+    lock_stats: bool,
+    reps: crate::workload::Representations,
+    opts: &LatencyOptions,
+) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
     let executor = ThreadExecutor::new();
     let vfs = Arc::new(SimVfs::new(seed));
     let mut config = nexdb_txn::EngineConfig {
@@ -729,7 +750,7 @@ pub fn background_engine_for(
         config.durable.segment_size = size;
     }
     let engine = Engine::create(vfs.clone(), config).expect("create");
-    crate::workload::setup_with(&engine, rows, seed, representations);
+    crate::workload::setup_reps(&engine, rows, seed, reps);
     (engine, executor, vfs)
 }
 
@@ -746,6 +767,11 @@ pub enum LatencyMode {
     /// The control run: no projection and no index (readers do point reads only), to
     /// attribute the commit-latency delta of the synchronous representations.
     Control,
+    /// Phase 25 (item A0, decision 8; `--representations index`): the standard run with the
+    /// index and no projection. The readers' forced column aggregate needs the projection,
+    /// so its share of the reads is a point read, as in the control run; the index facet
+    /// counts stay. The gated latency run of Phases 25a and 25b, the same in pre and post.
+    IndexOnly,
 }
 
 /// Storage and WAL settings of a latency run (Phase 13b items 2a and 8).
@@ -1506,9 +1532,15 @@ pub fn latency_with(
     opts: &LatencyOptions,
 ) -> Latencies {
     let representations = mode != LatencyMode::Control;
+    // Phase 25 (item A0): the index-only run has no projection.
+    let projection = !matches!(mode, LatencyMode::Control | LatencyMode::IndexOnly);
     let heavy = mode == LatencyMode::Heavy;
-    let (engine, executor, vfs) =
-        background_engine_for(rows, seed, lock_stats, representations, opts);
+    let reps = match mode {
+        LatencyMode::Control => crate::workload::Representations::None,
+        LatencyMode::IndexOnly => crate::workload::Representations::IndexOnly,
+        LatencyMode::Standard | LatencyMode::Heavy => crate::workload::Representations::Both,
+    };
+    let (engine, executor, vfs) = background_engine_reps(rows, seed, lock_stats, reps, opts);
     let mut first_new_id = rows;
     if opts.storage.is_lsm() {
         // The load's flush and compaction debt is not the workload's (Phase 13b item 8).
@@ -1552,7 +1584,7 @@ pub fn latency_with(
         // The harness measures attached representations only (Phase 11 spec).
         assert_eq!(
             engine.projection_lifecycle(PROJECTION),
-            Some(nexdb_txn::Lifecycle::Attached)
+            projection.then_some(nexdb_txn::Lifecycle::Attached)
         );
         assert_eq!(
             engine.index_lifecycle(INDEX),
@@ -1725,7 +1757,7 @@ pub fn latency_with(
                                 execute(&tx, &q.force_access_path(AccessPath::Index)),
                             );
                         }
-                        9 if representations => {
+                        9 if projection => {
                             let q = Query::table("items")
                                 .group_by(["category"])
                                 .agg(sum("value"))
@@ -1818,7 +1850,7 @@ pub fn latency_with(
                     backlogs.lock().expect("backlogs").1.push(versions);
                     last_versions = Instant::now();
                 }
-                if representations && last_compact.elapsed() >= Duration::from_secs(10) {
+                if projection && last_compact.elapsed() >= Duration::from_secs(10) {
                     engine.compact(PROJECTION);
                     last_compact = Instant::now();
                 }
@@ -2393,6 +2425,34 @@ pub fn lsm_reads(
         clustered.len(),
         Box::new(|tx, i, _| tx.get_many(ITEMS, &clustered[i]).expect("read").len()),
     ));
+    // Phase 25 (item A0, exit 6; decision 6): the key range of 100 projected to the key
+    // column, beside the whole-row kind, so the share of the row-image decode is measured.
+    kinds.push((
+        "key range of 100, ids only",
+        ops,
+        Box::new(|tx, i, _| {
+            let range = nexdb_model::history::value_range(
+                &tx.table_def(ITEMS).expect("def"),
+                std::ops::Bound::Included(Value::Int64(present[i])),
+                std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
+            );
+            tx.scan_range_columns(ITEMS, &range, &[nexdb_core::ColumnId::ZERO])
+                .expect("range")
+                .row_ids
+                .len()
+        }),
+    ));
+    // Phase 25 (item A0, exit 8): a column-primary table runs only its kinds (point by key,
+    // reported cold and gated warm; the `RowId` range of 10 000; the ids-only key range).
+    let column = storage == nexdb_txn::RowStorage::Column;
+    if column {
+        kinds.retain(|(name, ..)| {
+            matches!(
+                *name,
+                "point by key" | "RowId range of 10 000" | "key range of 100, ids only"
+            )
+        });
+    }
     // RowIds and categories of the present keys, read before any timed pass.
     let (rids, categories): (Vec<nexdb_core::RowId>, Vec<Value>) = {
         let (cfg, executor) = config();
@@ -2435,6 +2495,17 @@ pub fn lsm_reads(
         }
         drop(engine);
         assert!(executor.panics().is_empty());
+    }
+    if column {
+        #[allow(clippy::cast_precision_loss)]
+        for (pass, r) in reports.iter_mut().enumerate() {
+            let [hits, misses] = cache_totals[pass];
+            r.cache_hit_rate = hits as f64 / (hits + misses).max(1) as f64;
+            let b = bloom_totals[pass];
+            r.bloom = (b, b[2] as f64 / (b[1] + b[2]).max(1) as f64);
+            println!("{r:#?}");
+        }
+        return reports.into_iter().collect();
     }
     // Phase 23 (exit 11, "Measurement"): after the existing kinds, so they ran without it,
     // the ordered index `(category, id)` is built by backfill and the index read kinds run on
@@ -3408,6 +3479,20 @@ pub fn facet_sel(
         engine.lsm_drain_level0(*t).expect("level-0 drain");
     }
     settle_storage(&engine);
+    engine.checkpoint_flushing().expect("checkpoint");
+    // Phase 25 (item A0, decision 17; finding R2-H2): `sel_col` and `sel_proj`'s row tree are
+    // rewritten once (`lsm_compact_all`: every run into level 1 and below), in pre and post,
+    // so post's `sel_col` reads deep groups and pre a settled Phase 15 layout; `sel_row` stays
+    // as Phase 24b measured it (row 27(b)'s repeat). The projection does not read the row tree.
+    for (kind, name, t, ..) in &tables {
+        if *kind != "row" {
+            engine.lsm_compact_all(*t).expect("compact all");
+            println!(
+                "facet-sel: {name} compacted (lsm_compact_all); group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}",
+                engine.lsm_group_histogram(*t).unwrap_or_default()
+            );
+        }
+    }
     engine.checkpoint_flushing().expect("checkpoint");
     println!(
         "facet-sel: {} tables of {rows} rows loaded, indexed and settled in {:?}",

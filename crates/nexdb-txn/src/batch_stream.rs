@@ -49,6 +49,9 @@ pub struct BatchStream<'t> {
     finished: bool,
     yielded: bool,
     batches: usize,
+    /// Phase 25 (item A0): the stream's counters (`stream_rows_*`), added to the engine's
+    /// and this thread's captures when the stream drops.
+    stats: crate::ScanStats,
 }
 
 impl std::fmt::Debug for BatchStream<'_> {
@@ -106,6 +109,18 @@ impl<'t> BatchStream<'t> {
                 )
             }
         };
+        Ok(Self::over(txn, t, def, columns, filter, cursor))
+    }
+
+    /// A stream of `columns` of `t` over `cursor`, with `txn`'s own writes of `t` overlaid.
+    fn over(
+        txn: &'t Txn<'t>,
+        t: TableId,
+        def: &'t TableDef,
+        columns: Vec<ColumnId>,
+        filter: Option<&'t ValueRange>,
+        cursor: Box<dyn ChunkedRead + 't>,
+    ) -> Self {
         let own = txn
             .writes
             .range((t, RowId::new(0))..)
@@ -113,7 +128,7 @@ impl<'t> BatchStream<'t> {
             .map(|((_, id), op)| (*id, op))
             .collect();
         let current = empty_batch(def, &columns);
-        Ok(Self {
+        Self {
             txn,
             table: t,
             def,
@@ -129,7 +144,38 @@ impl<'t> BatchStream<'t> {
             finished: false,
             yielded: false,
             batches: 0,
-        })
+            stats: crate::ScanStats::default(),
+        }
+    }
+
+    /// **Measurement only** (Phase 25 item A0, "the per-row `BatchStream::pull` cost"): a
+    /// stream of `columns` of `t` whose cursor hands out `chunks` as they are, one per
+    /// `next_chunk` call, each with its last row id as `examined_through`, so draining it
+    /// times the stream's own work (today's per-row copy) without a storage read.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`.
+    #[doc(hidden)]
+    pub fn replay(
+        txn: &'t Txn<'t>,
+        t: TableId,
+        columns: &[ColumnId],
+        chunks: Vec<Batch>,
+    ) -> Result<Self> {
+        let def = txn
+            .catalog
+            .catalog
+            .table_def(txn.snapshot.catalog_version, t)?;
+        crate::chunked::column_positions(def, columns, None)?;
+        Ok(Self::over(
+            txn,
+            t,
+            def,
+            columns.to_vec(),
+            None,
+            Box::new(Replay(chunks.into())),
+        ))
     }
 
     /// The batches returned so far.
@@ -199,6 +245,7 @@ impl<'t> BatchStream<'t> {
                     for (col, src) in self.current.columns.iter_mut().zip(&batch.columns) {
                         col.push_from(src, j);
                     }
+                    self.stats.stream_rows_per_row += 1;
                     self.full_check();
                 }
             }
@@ -206,6 +253,7 @@ impl<'t> BatchStream<'t> {
                 for (id, _, row) in rows {
                     self.merge_own(Some(id), false);
                     if !self.written(id) {
+                        self.stats.stream_rows_per_row += 1;
                         self.push_row(id, &row);
                     }
                 }
@@ -218,6 +266,30 @@ impl<'t> BatchStream<'t> {
             self.merge_own(Some(through), true);
         }
         Ok(())
+    }
+}
+
+impl Drop for BatchStream<'_> {
+    fn drop(&mut self) {
+        self.txn.engine.lsm_env.counters.scan.add(&self.stats);
+    }
+}
+
+/// [`BatchStream::replay`]'s cursor: the given chunks, in order.
+struct Replay(VecDeque<Batch>);
+
+impl ChunkedRead for Replay {
+    fn next_chunk(&mut self, max: usize) -> Result<crate::table::ReadChunk> {
+        crate::chunked::check_chunk_max(max)?;
+        let batch = self.0.pop_front().unwrap_or(Batch {
+            row_ids: Vec::new(),
+            columns: Vec::new(),
+        });
+        Ok(crate::table::ReadChunk {
+            examined_through: batch.row_ids.last().copied(),
+            fetched: Fetched::Columns(batch),
+            more: !self.0.is_empty(),
+        })
     }
 }
 

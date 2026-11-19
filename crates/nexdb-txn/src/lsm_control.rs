@@ -109,6 +109,18 @@ impl EngineInner {
         self.lsm_env.cache.stats()
     }
 
+    /// **Measurement only** (Phase 25 item A0; exits 3, 4 and 9): the group-size histogram of
+    /// `table`'s row tree: `out[k]` groups hold `2^k ≤ entries < 2^(k + 1)` entries (one
+    /// group is one block before run format 2). It reads every block of the tree.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table; a read error.
+    #[doc(hidden)]
+    pub fn lsm_group_histogram(&self, table: TableId) -> Result<Vec<u64>> {
+        self.with_lsm_probe(table, |l| l.group_histogram())?
+    }
+
     /// **Test only:** the LSM counters of `table` (`None`: not an LSM table).
     #[doc(hidden)]
     pub fn lsm_status(&self, table: TableId) -> Option<LsmStatus> {

@@ -167,6 +167,11 @@ pub struct EshopOpts {
     pub seed: u64,
     /// Whether the dedicated analytics thread runs.
     pub analytics: bool,
+    /// Phase 25 (item A0, decision 16; `--analytics-rate R`): the analytics thread starts its
+    /// queries at `R` per second from a fixed start, its latency counted from the scheduled
+    /// start; a query whose slot passed while the previous one still ran is **skipped**, not
+    /// bursted (the next one starts at the next slot after now). `None`: the thread loops.
+    pub analytics_rate: Option<f64>,
     /// Test mode: each client runs exactly this many operations, cycling through every
     /// operation of the mix (no warm-up, no time limit), and analytics runs once.
     pub ops: Option<usize>,
@@ -182,6 +187,7 @@ impl Default for EshopOpts {
             rate: None,
             seed: 18,
             analytics: true,
+            analytics_rate: None,
             ops: None,
         }
     }
@@ -1233,6 +1239,18 @@ pub struct EshopReport {
     /// Phase 24b item 0 (exit 5): products in stock (`stock_band = 1`, counted through the
     /// stock-band index) over all products, after the run.
     pub in_stock_fraction: f64,
+    /// Phase 25 (item A0): the analytics thread's rate (`None`: unpaced).
+    pub analytics_rate: Option<f64>,
+    /// Phase 25 (item A0, finding R2-L10): analytics slots skipped in the measured window
+    /// because the previous query still ran.
+    pub analytics_skipped: u64,
+    /// Phase 25 (item A0, exit 4): the scan counters of the measured analytics queries, summed
+    /// from per-query captures (`nexdb_txn::capture_scan_stats`), so `check_stock` and other
+    /// threads' scans are excluded.
+    pub analytics_scan: nexdb_txn::ScanStats,
+    /// Phase 25 (item A0, exit 4): `order_lines`' group-size histogram after the run
+    /// (`Engine::lsm_group_histogram`; empty if it is not an LSM table).
+    pub lines_histogram: Vec<u64>,
 }
 
 /// The run's cumulative counters, sampled at the measured window's ends.
@@ -1270,6 +1288,9 @@ struct Samples {
     rows_fetched: HashMap<Op, (u64, u64)>,
     /// Phase 24b item 0: indexes the recorded facet operations' requests name.
     facet_indexes: u64,
+    /// Phase 25 (item A0): analytics slots skipped, and the recorded queries' scan counters.
+    analytics_skipped: u64,
+    analytics_scan: nexdb_txn::ScanStats,
 }
 
 impl Samples {
@@ -1300,6 +1321,8 @@ impl Samples {
 
     fn merge(&mut self, other: Samples) {
         self.facet_indexes += other.facet_indexes;
+        self.analytics_skipped += other.analytics_skipped;
+        self.analytics_scan.add(&other.analytics_scan);
         for (op, mut v) in other.lat {
             self.lat.entry(op).or_default().append(&mut v);
         }
@@ -1500,16 +1523,53 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             let (measuring, stop) = (&measuring, &stop);
             handles.push(scope.spawn(move || {
                 let mut samples = Samples::default();
+                // Phase 25 (item A0): slot k starts at `first + k × interval`.
+                let paced = opts
+                    .analytics_rate
+                    .filter(|r| *r > 0.0 && opts.ops.is_none())
+                    .map(|r| (Instant::now(), Duration::from_secs_f64(1.0 / r)));
+                let mut slot: u32 = 0;
                 loop {
-                    let t0 = Instant::now();
+                    let scheduled = match paced {
+                        Some((first, interval)) => {
+                            let at = first + interval * slot;
+                            let now = Instant::now();
+                            if at > now {
+                                std::thread::sleep(at - now);
+                            }
+                            at
+                        }
+                        None => Instant::now(),
+                    };
+                    let started = Instant::now();
                     let today = now_ms(start) / DAY_MS;
-                    std::hint::black_box(revenue_since(engine, today - 6));
-                    if measuring.load(Ordering::Relaxed) || opts.ops.is_some() {
-                        let d = t0.elapsed();
-                        samples.record(Op::Analytics, d, d, &Outcome::Done);
+                    let ((), scan) = nexdb_txn::capture_scan_stats(|| {
+                        std::hint::black_box(revenue_since(engine, today - 6));
+                    });
+                    let recorded = measuring.load(Ordering::Relaxed) || opts.ops.is_some();
+                    if recorded {
+                        samples.record(
+                            Op::Analytics,
+                            scheduled.elapsed(),
+                            started.elapsed(),
+                            &Outcome::Done,
+                        );
+                        samples.analytics_scan.add(&scan);
                     }
                     if opts.ops.is_some() || stop.load(Ordering::Relaxed) {
                         break;
+                    }
+                    if let Some((first, interval)) = paced {
+                        // Skip, not burst: the next slot after now.
+                        let due = u32::try_from(
+                            (first.elapsed().as_nanos() / interval.as_nanos().max(1)) + 1,
+                        )
+                        .unwrap_or(u32::MAX);
+                        let next = due.max(slot + 1);
+                        if recorded {
+                            samples.analytics_skipped += u64::from(next - slot - 1);
+                        }
+                        slot = next;
                     }
                 }
                 samples
@@ -1570,6 +1630,10 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         stock_commits: e1.changes[1] - e0.changes[1],
         facet_root_captures: e1.captures - e0.captures,
         in_stock_fraction: in_stock_fraction(engine, s),
+        analytics_rate: opts.analytics_rate,
+        analytics_skipped: all.analytics_skipped,
+        analytics_scan: all.analytics_scan,
+        lines_histogram: engine.lsm_group_histogram(s.lines).unwrap_or_default(),
         ..EshopReport::default()
     };
     let mut total = 0;
@@ -1798,6 +1862,31 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         report.index_apply_per_commit[2]
     );
     let _ = writeln!(out, "representations: {}", report.representation_bytes);
+    // Phase 25 (item A0, exit 4): the analytics thread's pacing and its queries' scan counters
+    // (per-query captures), per query next to the absolute counts; `order_lines`' groups.
+    let analytics = report
+        .ops
+        .iter()
+        .find(|(o, _)| *o == Op::Analytics)
+        .map_or(0, |(_, st)| st.count);
+    let _ = writeln!(
+        out,
+        "analytics: {}, {analytics} queries measured, analytics skipped {}",
+        report
+            .analytics_rate
+            .map_or("unpaced".to_owned(), |r| format!("paced at {r}/s")),
+        report.analytics_skipped
+    );
+    out.push_str(&analytics_scan_lines(
+        "analytics",
+        &report.analytics_scan,
+        analytics,
+    ));
+    let _ = writeln!(
+        out,
+        "order_lines group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}",
+        report.lines_histogram
+    );
     let _ = writeln!(
         out,
         "{:<13} {:>9} {:>10} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} {:>8}",
@@ -1857,6 +1946,30 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
     out
 }
 
+/// Phase 25 (item A0; exits 3 and 4): the scan counters of `queries` queries of one kind, in
+/// all and per query, then the ratios the gates read: `(rows_bulk + rows_skipped) /
+/// rows_examined` and values decoded per row examined.
+pub fn analytics_scan_lines(name: &str, s: &nexdb_txn::ScanStats, queries: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let per = |v: u64, d: u64| v as f64 / d.max(1) as f64;
+    let per_query = nexdb_txn::ScanStats::NAMES
+        .iter()
+        .zip(s.values())
+        .map(|(n, v)| format!("{n} {:.1}", per(v, queries)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{name} scan counters (sum over {queries}): {}
+{name} scan counters per query: {per_query}
+{name} (rows_bulk + rows_skipped) / rows_examined: {:.4}, values decoded per row examined: {:.4}, rows emitted per row examined: {:.4}
+",
+        s.line(),
+        per(s.rows_bulk + s.rows_skipped, s.rows_examined),
+        per(s.values_decoded, s.rows_examined),
+        per(s.rows_emitted, s.rows_examined),
+    )
+}
+
 /// Builds an engine configuration for the e-shop (`order_lines` column-primary).
 pub fn config(base: nexdb_txn::EngineConfig) -> nexdb_txn::EngineConfig {
     nexdb_txn::EngineConfig {
@@ -1910,6 +2023,11 @@ fn analytics_line(i: i64, rng: &mut impl Rng, category: &Zipf) -> [i64; 8] {
     ]
 }
 
+/// Q3's day literal in `eshop-analytics` (the last seven days of the data).
+pub fn analytics_from_day() -> i64 {
+    BASE_MS / DAY_MS - 6
+}
+
 /// The analytics comparison's report.
 #[derive(Debug, Default)]
 pub struct AnalyticsReport {
@@ -1930,6 +2048,49 @@ pub struct AnalyticsReport {
     /// Q1's total and a checksum of Q2 and Q3 (sum of category * sum), for the DuckDB
     /// cross-check.
     pub checks: [i128; 3],
+    /// Phase 25 (item A0, exit 3): Q1–Q3's scan counters, captured per query
+    /// (`nexdb_txn::capture_scan_stats`) on the last warm run.
+    pub scan: [nexdb_txn::ScanStats; 3],
+    /// Phase 25 (item A0): the group-size histogram of `order_lines` after the compaction.
+    pub histogram: Vec<u64>,
+    /// Peak resident set of the process at the end, KiB (Linux `VmHWM`; 0 elsewhere).
+    pub peak_rss_kib: u64,
+}
+
+impl AnalyticsReport {
+    /// Phase 25 (item A0, exit 3): the report's counter lines, per query: the capture, values
+    /// decoded per row, and Q3's selected fraction (rows emitted over rows examined).
+    pub fn counter_lines(&self) -> String {
+        let mut out = String::new();
+        for (q, s) in self.scan.iter().enumerate() {
+            out.push_str(&analytics_scan_lines(&format!("Q{}", q + 1), s, 1));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let f = self.scan[2].rows_emitted as f64 / self.scan[2].rows_examined.max(1) as f64;
+        out.push_str(&format!(
+            "Q3 selected fraction: {f:.4}\norder_lines group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}\npeak rss: {} MiB\n",
+            self.histogram,
+            self.peak_rss_kib >> 10
+        ));
+        out
+    }
+}
+
+/// The process's peak resident set in KiB (`VmHWM` of `/proc/self/status`; 0 elsewhere).
+pub fn peak_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("VmHWM:")?
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+        })
+        .unwrap_or(0)
 }
 
 fn checksum(rows: &[(i64, i64)]) -> i128 {
@@ -1962,7 +2123,7 @@ pub fn analytics(
     let category = Zipf::new(500, 1.1);
     let mut report = AnalyticsReport {
         lines,
-        from_day: BASE_MS / DAY_MS - 6,
+        from_day: analytics_from_day(),
         ..AnalyticsReport::default()
     };
     let cfg = || config(nexdb_txn::EngineConfig::default());
@@ -2015,6 +2176,7 @@ pub fn analytics(
         engine.lsm_compact_all(t).expect("compact");
         engine.checkpoint().expect("checkpoint");
         report.compact = t1.elapsed();
+        report.histogram = engine.lsm_group_histogram(t).unwrap_or_default();
     }
     report.caches_dropped = drop_caches();
     let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
@@ -2035,7 +2197,10 @@ pub fn analytics(
     }
     for q in 0..3 {
         report.warm[q] = (0..3).map(|_| tx_time(q).0).min().expect("runs");
+        // Phase 25 (item A0): one more warm run, captured (untimed).
+        report.scan[q] = nexdb_txn::capture_scan_stats(|| tx_time(q)).1;
     }
+    report.peak_rss_kib = peak_rss_kib();
     report.checks = [
         results[0].first().map_or(0, |&(_, s)| i128::from(s)),
         checksum(&results[1]),

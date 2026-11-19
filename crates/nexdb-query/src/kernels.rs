@@ -312,6 +312,26 @@ fn group_hashed<K: Eq + Hash>(
     group_by(col, rows, key, |k, next| *map.entry(k).or_insert(next))
 }
 
+thread_local! {
+    /// Phase 25 (item A0; spec "Executor", finding M12): the `Vec<Value>` group keys this
+    /// thread's aggregations built (test-only reading, [`group_key_values`]). Today a batch
+    /// builds one per local group (one per row for several key columns), and the aggregator
+    /// one more per new global group.
+    static GROUP_KEY_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` group keys built ([`GROUP_KEY_VALUES`]).
+pub(crate) fn count_group_keys(n: usize) {
+    GROUP_KEY_VALUES.with(|c| c.set(c.get() + n as u64));
+}
+
+/// **Test and measurement only:** the `Vec<Value>` group keys the calling thread's
+/// aggregations have built so far (Phase 25 spec, "Executor": `GROUP_KEY_VALUES`).
+#[doc(hidden)]
+pub fn group_key_values() -> u64 {
+    GROUP_KEY_VALUES.with(std::cell::Cell::get)
+}
+
 /// Assigns groups for one column: `slot(key, next)` returns the key's group, `next` if new.
 /// NULL is one group of its own.
 fn group_by<K>(
@@ -335,6 +355,7 @@ fn group_by<K>(
         }
         group_of.push(g);
     }
+    count_group_keys(keys.len());
     (keys, group_of)
 }
 
@@ -345,6 +366,7 @@ fn group_values(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u3
     let mut group_of = Vec::with_capacity(rows.len());
     for &r in rows {
         let key: Vec<Value> = columns.iter().map(|c| c.get(r)).collect();
+        count_group_keys(1);
         let g = match index.get(&key) {
             Some(g) => *g,
             None => {

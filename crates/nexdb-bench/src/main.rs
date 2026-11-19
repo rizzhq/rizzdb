@@ -179,6 +179,8 @@ fn eshop(seed: u64) {
         clients: usize::try_from(arg("--clients", 8)).expect("clients"),
         rate: str_arg("--rate").map(|r| r.parse().expect("--rate")),
         analytics: arg("--analytics", 1) != 0,
+        // Phase 25 (item A0): `--analytics-rate R` paces the analytics thread.
+        analytics_rate: str_arg("--analytics-rate").map(|r| r.parse().expect("--analytics-rate")),
         seed,
         ..eshop::EshopOpts::default()
     };
@@ -207,6 +209,7 @@ fn eshop_analytics(seed: u64) {
         seed,
     );
     println!("{report:#?}");
+    print!("{}", report.counter_lines());
     if let Some(csv) = csv {
         // The runner feeds these to the DuckDB CLI (same literal, same order).
         let sql = std::path::Path::new(&dir).join("duckdb-load.sql");
@@ -289,8 +292,14 @@ fn main() {
                     .and_then(|i| args.get(i + 1))
                     .map(String::as_str)
             };
-            let mode = match (value("--maintenance"), arg("--representations", 1)) {
-                (_, 0) => experiments::LatencyMode::Control,
+            // Phase 25 (item A0, decision 8): `--representations index`, the index without
+            // the projection.
+            let mode = match (value("--maintenance"), value("--representations")) {
+                (_, Some("0")) => experiments::LatencyMode::Control,
+                (_, Some("index")) => experiments::LatencyMode::IndexOnly,
+                (_, Some(other)) if other != "1" => {
+                    panic!("--representations 0|1|index, not {other}")
+                }
                 (Some("heavy"), _) => experiments::LatencyMode::Heavy,
                 (None | Some("standard"), _) => experiments::LatencyMode::Standard,
                 (Some(other), _) => panic!("--maintenance standard|heavy, not {other}"),
@@ -339,7 +348,12 @@ fn main() {
         }
         Some("lsm-reads") => {
             let ops = usize::try_from(arg("--ops", 20_000)).expect("ops");
-            for storage in [nexdb_txn::RowStorage::Reference, nexdb_txn::RowStorage::Lsm] {
+            // Phase 25 (item A0): and a column-primary table (its own kinds only).
+            for storage in [
+                nexdb_txn::RowStorage::Reference,
+                nexdb_txn::RowStorage::Lsm,
+                nexdb_txn::RowStorage::Column,
+            ] {
                 experiments::lsm_reads(rows(), ops, seed, storage);
             }
         }
@@ -371,12 +385,23 @@ fn main() {
         }
         Some("eshop") => eshop(seed),
         Some("eshop-analytics") => eshop_analytics(seed),
+        Some("scan-costs") => {
+            // Phase 25 item A0 (local only): the analytics cost model's constants.
+            let dir = str_arg("--dir").expect("--dir <empty directory>");
+            let costs = nexdb_bench::scan_costs::scan_costs(
+                std::path::Path::new(&dir),
+                i64::try_from(arg("--lines", 2_000_000)).expect("lines"),
+                usize::try_from(arg("--reps", 7)).expect("reps"),
+                seed,
+            );
+            println!("{costs:#?}");
+        }
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

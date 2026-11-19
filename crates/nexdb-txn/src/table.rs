@@ -611,6 +611,14 @@ pub trait LsmProbe: Send + Sync {
     /// The table's LSM counters.
     fn status(&self) -> LsmStatus;
 
+    /// Phase 25 (item A0): the row tree's groups by entries, in powers of two (see
+    /// `Engine::lsm_group_histogram`).
+    ///
+    /// # Errors
+    ///
+    /// A read error of a block.
+    fn group_histogram(&self) -> Result<Vec<u64>>;
+
     /// The table's trees, the row tree first (Phase 23 item 6a).
     fn trees(&self) -> Vec<Tree>;
 

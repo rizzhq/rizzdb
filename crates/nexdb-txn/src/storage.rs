@@ -136,6 +136,8 @@ pub(crate) struct StorageCounters {
     pub column_values_decoded: StdAtomicU64,
     /// Phase 15: value slots a columnar scan skipped (zone maps excluded their block).
     pub column_values_skipped: StdAtomicU64,
+    /// Phase 25 (item A0): the scan and stream counters behind [`LsmStats::scan`].
+    pub scan: crate::scan_stats::ScanCounters,
     /// A checkpoint was requested (an entry-less table with `l0_trigger` uninstalled runs).
     pub checkpoint_requested: StdAtomicBool,
     /// Heap bytes of every LSM table's memtables (active and frozen, corrupt tables
@@ -262,6 +264,13 @@ pub struct LsmStats {
     /// Phase 21: put values of entries-format row blocks decoded (lazily, on first access; a
     /// projected decode counts too), through the engine's block cache.
     pub entry_values_decoded: u64,
+    /// Phase 25 (item A0): values of column-format blocks decoded on the cached read path
+    /// (point reads, `multi_get`, fetches, row cursors; through the engine's block cache).
+    /// Today a block decodes whole: its puts × slots at its decode.
+    pub point_values_decoded: u64,
+    /// Phase 25 (item A0): the table-columns scans' and batch streams' counters, summed
+    /// (Phase 25 spec, "Scan"; [`crate::capture_scan_stats`] for one query's).
+    pub scan: crate::ScanStats,
 }
 
 impl StorageCounters {
@@ -305,6 +314,8 @@ impl StorageCounters {
             column_values_skipped: self.column_values_skipped.load(RELAXED),
             // Filled from the block cache by `EngineInner::lsm_stats`.
             entry_values_decoded: 0,
+            point_values_decoded: 0,
+            scan: self.scan.snapshot(),
         }
     }
 }
@@ -366,8 +377,10 @@ impl EngineInner {
 
     /// Engine-wide LSM storage counters.
     pub fn lsm_stats(&self) -> LsmStats {
+        let cache = self.lsm_env.cache.stats();
         LsmStats {
-            entry_values_decoded: self.lsm_env.cache.stats().entry_values_decoded,
+            entry_values_decoded: cache.entry_values_decoded,
+            point_values_decoded: cache.column_values_decoded,
             ..self.lsm_env.counters.snapshot()
         }
     }

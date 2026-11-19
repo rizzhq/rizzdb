@@ -270,8 +270,8 @@ Following row 23's lesson:
        work batch (finding R2-H1).
    - **Reported:** check work (`values_checked_fused`, `chunks_checked_structural`,
      `crc_bytes`); the **group-size histogram** (entries per group in powers of two, finding M5);
-     Q1 warm against DuckDB (cost model ≈ 58.5 ms, 5.9 × the baseline, and ≈ 52.5 ms, 5.3 ×,
-     with word-wise unpacking; R4-M2); cold Q1–Q3; load and compaction time; bytes per
+     Q1 warm against DuckDB (cost model ≈ 54.5 ms, 5.5 × the baseline, and ≈ 48.5 ms, 4.9 ×,
+     with word-wise unpacking; R4-M2, updated by A0's note 1); cold Q1–Q3; load and compaction time; bytes per
      row on disk; peak RSS. Pre prints the counter lines that today's counters give.
 4. **E-shop** (gateway, suite `columns`; the e-shop's `order_lines` is column-primary).
    - **Paced (180 ops/s, analytics thread paced at 5 queries/s in pre and post; finding M10).** The
@@ -842,6 +842,27 @@ is merged by today's rules first. The three cases (move-through, bulk append, pe
 
 `finish` orders groups by key, as today. MIN and MAX of `I64` and `F64` accumulate typed. No
 public signature changes; results and `explain` are unchanged.
+
+**The per-batch typed aggregation kernel** (coordinator, A0 escalation; mandatory, not on the cut
+list; implementation note 1). Item A0 measured today's fold at 5.3–6.2 ns a row without grouping:
+every row updates the one group's count and sum through memory, a store-to-load chain. For
+`COUNT`, `SUM` and `AVG` over `I64` (and `F64`) inputs, the fold becomes a kernel per batch:
+- **Typed state per group slot.** A `GroupIndex::I64` key's slot is `key − base` into typed
+  arrays of sums and counts, grown when a key falls outside them (a predictable branch, no
+  pre-pass over the batch). No `Vec<usize>` of rows and no `group_of` vector is built when the
+  batch has no residual filter.
+- **Independent accumulators.** Each slot holds `L` lanes (row `i` goes to lane `i mod L`; `L`
+  between 4 and 8, fixed by A9's measurement), so consecutive rows of one group do not chain
+  through one counter. Sums accumulate in `i64` lanes and are merged into the group's `i128`
+  state before they could overflow: a bound from the input's type (`Decimal(p, s)`:
+  `|units| < 10^p`) or, for `Int64`, from the batch's values; at the latest once per batch.
+- **Counts by batch length** where the batch has no residual filter and no NULL in the
+  aggregated columns (one group: `rows += len`); otherwise per row, into the lanes.
+- Batches with a residual filter, NULLs or other key types keep today's per-row path over
+  `rows`.
+- Tests: `typed_kernel_equals_value_fold` (a property test over keys, NULL patterns, filters,
+  batch sizes 1–8 192 and overflowing `Int64` sums, against today's fold kept as the oracle) and
+  `group_key_values` as above.
 
 Test-only counter `GROUP_KEY_VALUES` (thread-local): the `Vec<Value>` keys built. It is at most
 the number of groups for a typed key (finding M12; fails before, where it is batches × local
@@ -1465,22 +1486,25 @@ Crash points: before the first remove, between removes, before `sync_dir`.
     becoming thousands of tiny batches.
   - **Bulk append.** Otherwise, and still with no own write in range, `pull` appends the chunk
     column by column with `Column::append` (data and validity by `extend_from_slice`, row ids
-    included) up to `stream_batch_rows`, at ≈ 0.5 ns a value.
+    included) up to `stream_batch_rows`, at ≈ 1.2 ns a value (A0's replica).
   - **Per-row path.** A chunk with an own write in range keeps today's path.
   - Neither of the first two is a lever, and neither is on the cut list.
   - **Which case Q1–Q3 hit.** Q1 and Q2 return every row, so their chunks carry `work_batch` =
     1 024 rows and **move through**: no copy, but ≈ 9 800 batches of 1 024 rows reach the
     executor. Q3 keeps ≈ 19 rows a chunk, so its chunks are **bulk-appended** into 8 192-row
     batches (≈ 24 batches).
-  - **The copy case for Q1 and Q2** (if a chunk does not move through) costs ≈ 0.5 ns a value:
-    Q2 copies 2 slots plus the row ids, 3 × 10 M values ≈ **15 ms**; Q1 copies 2 × 10 M ≈
-    **10 ms**. In exchange the executor sees ≈ 1 220 batches instead of ≈ 9 800. Both cases are
+  - **The copy case for Q1 and Q2** (if a chunk does not move through) costs ≈ 1.2 ns a value:
+    Q2 copies 2 slots plus the row ids, 3 × 10 M values ≈ **36 ms**; Q1 copies 2 × 10 M ≈
+    **24 ms**. In exchange the executor sees ≈ 1 220 batches instead of ≈ 9 800. Both cases are
     in the tables below.
-- **Executor.** Per row, `fold` builds `rows` (`Vec<usize>`, from `select`) and `group_of`: about
-  1.5 ns a row with grouping, about 1 ns without. Per batch, it allocates and maps local groups
-  to global ones: about 1.5 µs with grouping, about 0.5 µs without.
-- **Provisional constants** (R3-H1, R4-M3). A0's local measurements (exit 3) update the tables
-  below before A3 starts.
+- **Executor.** A9's per-batch typed kernel (A0 escalation, coordinator): about 1.5 ns a row with
+  grouping (the replica's 1.0–1.3 ns plus ≈ 0.2 ns for the no-NULL and no-filter checks) and
+  about 0.6 ns without (0.3–0.5 ns plus the checks). Today's fold measured 5.3–6.2 ns without
+  grouping (note 1). Per batch: about 1.5 µs with grouping, about 0.5 µs without (Q1 measured
+  0.24–0.43 µs).
+- **Constants** (R3-H1, R4-M3). A0's local measurements updated the tables below (note 1): the
+  executor per row (with A9's kernel), the bulk append at 1.2 ns a value, and the per-call cost
+  kept at 1.5 µs (not resolvable on today's code; ≈ 0.31 µs measured at `work_batch` 64).
 - **Checks.** Warm means the OS page cache: scans do not fill the block cache (decision 5). Every
   chunk read is structurally checked, and contiguous slices complete the fused check.
 
@@ -1502,16 +1526,18 @@ instead of 1. A10 applies it above 2.6 × on its protocol and escalates above 2.
 | fused checks, 2 × 10 M at ≈ 0.5 ns | 10 ms | 10 ms |
 | validity fill (memset) and the chunk's batch | 5 ms | 5 ms |
 | row ids computed (dense), 10 M at ≈ 0.3 ns | 3 ms | 3 ms |
-| executor per row: `rows`, `group_of`, direct-array grouping, `i128` sums | 15 ms | 15 ms |
+| executor per row: A9's per-batch typed kernel (≈ 1.5 ns) | 15 ms | 15 ms |
 | executor per batch: ≈ 9 800 batches at ≈ 1.5 µs | 15 ms | 15 ms |
 | per-group work: 260 groups × 2 chunks | 1 ms | 1 ms |
 | ≈ 9 800 `next_chunk` calls at ≈ 1.5 µs | 15 ms | 15 ms |
 | stream: move-through, ≈ 9 800 batch moves | 0.5 ms | 0.5 ms |
 | **Total** | **94 ms, 2.6 ×** | **82 ms, 2.3 ×** |
 
-- **The copy case** changes two rows: the stream becomes 15 ms (the bulk append, R4-H1), and the
-  executor per batch becomes ≈ 1 220 × 1.5 µs ≈ 2 ms. That gives **95.5 ms (2.65 ×)** and
-  **83.5 ms (2.3 ×)**.
+- **The copy case** changes two rows: the stream becomes 36 ms (the bulk append at 1.2 ns a value,
+  R4-H1, note 1), and the executor per batch becomes ≈ 1 220 × 1.5 µs ≈ 2 ms. That gives
+  **116.5 ms (3.2 ×)** and **104.5 ms (2.9 ×)**: the move-through is what keeps Q2 under the gate.
+- **Sensitivity** (note 1): the kernel's noisy runs (≈ 2.0 ns a row) add 5 ms (99 and 87 ms, 2.75 ×
+  and 2.4 ×); a `next_chunk` at today's 0.31 µs would save 12 ms.
 - The gate is 3 × DuckDB's 36 ms (108 ms).
 - Today's per-row copy (10–21 ns a row) would add 100–210 ms.
 
@@ -1525,9 +1551,9 @@ instead of 1. A10 applies it above 2.6 × on its protocol and escalates above 2.
 | gather 2 × 190 000 values; row ids computed | 1.5 ms | 1.5 ms |
 | group 190 000 rows | 1 ms | 1 ms |
 | ≈ 9 800 `next_chunk` calls | 15 ms | 15 ms |
-| stream: bulk append of 3 × 190 000 values and ≈ 24 executor batches | 0.5 ms | 0.5 ms |
+| stream: bulk append of 3 × 190 000 values at 1.2 ns and ≈ 24 executor batches | 0.7 ms | 0.7 ms |
 | selection vectors, per-group work (260 groups × 3 chunks) | 3 ms | 3 ms |
-| **Total** | **50 ms, 1.6 ×** | **44 ms, 1.4 ×** (DuckDB 32 ms) |
+| **Total** | **50 ms, 1.6 ×** | **44 ms, 1.4 ×** (DuckDB 32 ms; 50.2 and 44.2 ms with the measured bulk append) |
 
 `day` is random per line, so zones skip nothing. The previous draft's Q3 column was mis-summed
 (its rows totalled 61 ms, not the stated 55; R4-M1). It also read the sequences, which dense
@@ -1543,15 +1569,16 @@ groups no longer do.
 | fused checks | 5 ms | 5 ms |
 | validity fill and the chunk's batch | 3 ms | 3 ms |
 | row ids computed (dense) | 3 ms | 3 ms |
-| executor per row: `rows`, typed `i128` sum | 10 ms | 10 ms |
+| executor per row: A9's kernel, one group, counted by batch length (≈ 0.6 ns) | 6 ms | 6 ms |
 | executor per batch: ≈ 9 800 at ≈ 0.5 µs | 5 ms | 5 ms |
 | per-group work | 0.5 ms | 0.5 ms |
 | ≈ 9 800 `next_chunk` calls | 15 ms | 15 ms |
 | stream: move-through | 0.5 ms | 0.5 ms |
-| **Total** | **58.5 ms, 5.9 ×** | **52.5 ms, 5.3 ×** (DuckDB 10 ms) |
+| **Total** | **54.5 ms, 5.5 ×** | **48.5 ms, 4.9 ×** (DuckDB 10 ms) |
 
-The copy case changes two rows: the stream becomes 10 ms, and the executor per batch becomes
-≈ 1 220 × 0.5 µs ≈ 0.6 ms. That gives **63.6 ms** and **57.6 ms**. Q1 is reported, not gated.
+The copy case changes two rows: the stream becomes 24 ms (1.2 ns a value), and the executor per
+batch becomes ≈ 1 220 × 0.5 µs ≈ 0.6 ms. That gives **73.6 ms** and **67.6 ms**. Q1 is reported,
+not gated. Without A9's kernel (today's fold, 5.3–6.2 ns a row) Q1 would be ≈ 100–110 ms.
 
 **What the model assumes:** no merge (exit 3's deterministic lines check it); scalar unpacking at
 about 1 ns a value (0.4 ns word-wise); a fused check at about 0.5 ns a value. If Q2 misses, the
@@ -1918,6 +1945,12 @@ They are to be summarized in a P2 decision-log row on approval.
     stream (exit 2's `own_writes_over_bulk_slices`), which belongs under A6's `ultra` review
     with the scan.
 19. **Phase 25b's analytics gate is ≤ 1.1 ×** (coordinator, R2-L12).
+20. **A0's escalation: the executor's fold is fixed in A9, the scan is unchanged** (coordinator,
+    2026-11-19; note 1). A9 gains a mandatory per-batch typed aggregation kernel (+≈ 120 lines,
+    not on the cut list). The replica gate (Q2 shape ≤ 1.6 ns a row, and Q2 with word-wise
+    unpacking ≤ 2.6 × DuckDB on the recomputed model) was met; below 2.8 × but above 2.6 × would
+    have gone back to the coordinator, above 2.8 × to the user. The four measurement-only
+    additions of note 1 are accepted. The per-call `next_chunk` constant stays 1.5 µs.
 
 ## Open questions
 
@@ -1942,7 +1975,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Pending | |
+| A0 | Bench pre: suites `columns` and `analytics-50m`; `latency --representations index`; `eshop --analytics-rate` (skip, not burst); `facet-sel` calling `lsm_compact_all` on `sel_col` and `sel_proj`'s row tree; column-primary `lsm-reads` kinds; ids-only key range; **every new counter on today's code** (`values_boxed`, `rows_*`, `groups_*`, `GROUP_KEY_VALUES`, `capture_scan_stats`; R2-L11); histogram lines; local RSS check at 5 M lines; **local measurement of today's per-row `BatchStream::pull`, the executor's per-row `rows`/`group_of`, the per-`next_chunk` cost (excluding per-row work: `work_batch` 1 024 against 65 536) and an `extend_from_slice` replica (`i64` plus `Vec<bool>`); the cost model updated from them in a note before A3 starts, and escalation before A3 if it then exceeds 2.8 × with word-wise unpacking** (R3-H1, R4-M3); runs `p25-pre-1..3` | Bench tests and dry runs; pre runs in the bucket with kernels; the 1 % repeat read (exit 6); RSS projection noted; the cost-model note | Phase 24b closed | Implemented (note 1; pre runs pending) | |
 | A1 | **deep** Runtime orphan scan over a frozen set (row 22; H1) | Item A1's tests in the test plan; DoD | A0 | Pending | |
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Pending | |
 | A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Pending | |
@@ -1952,7 +1985,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign; projected total in a note | A6a | Pending | |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending | |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Pending | |
-| A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX | Executor tests, including the key counter; Q1–Q3 explain unchanged | A7 | Pending | |
+| A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Pending | |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Pending | |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
@@ -1984,13 +2017,14 @@ lines separate.
 
 | Item | A0 | A1 | A2 | A3 | A4 | A5 | A6a | A6b | A7 | A8 | A9 | A10 | B1 | B2 | B3 | B4 | B5 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Lines | 530 | 200 | 120 | 700 | 940 (+200) | 500 | 730 | 340 | 320 | 250 | 380 | 270 | 150 | 400 | 250 | 250 (+200) | 650 |
+| Lines | 530 | 200 | 120 | 700 | 940 (+200) | 500 | 730 | 340 | 320 | 250 | 500 | 270 | 150 | 400 | 250 | 250 (+200) | 650 |
 
 A4 and A6a are above the 500-line item guide. A4 holds the format and its interim scan, which
 must land together; A6a is the scan core, reviewed at `ultra`. Splitting either further would
 separate a format from its reader.
 
-- **Phase 25a: ≈ 5 280 non-mechanical plus 200 mechanical.** Phases 23, 24 and 24b inserted 3.1 ×,
+- **Phase 25a: ≈ 5 280 non-mechanical plus 200 mechanical** (≈ 5 400 with A9's kernel, decision
+  20; the cut rule's figures below are left as approved, since A9 lands after its checkpoint). Phases 23, 24 and 24b inserted 3.1 ×,
   2.6 × and 2.1 × their estimates; 24b's figure is 8 368 inserted lines in `b0a9849^..2574915`
   against ≈ 3 800 non-mechanical plus 300 mechanical. At 2.1–3.1 ×, Phase 25a inserts **≈ 11 300–16 570
   lines**: above L, and 1.35–2.0 × 24b's 8 368 (finding R2-L13).
@@ -2019,7 +2053,8 @@ separate a format from its reader.
   2. A7's per-entry DICT `select` (≈ 120 of A7's 320; ≈ −370). `select` stays per decoded value,
      and late materialization of the other columns stays. `dict_select_evaluates_each_entry_once`
      is recorded as cut;
-  3. A9's typed MIN/MAX and its Fx-map fallback (≈ 120 of A9's 380; ≈ −370; coordinator, R3-L7).
+  3. A9's typed MIN/MAX and its Fx-map fallback (≈ 120 of A9's 500; ≈ −370; coordinator, R3-L7).
+     A9's per-batch typed kernel is not on the list (A0 escalation).
      MIN/MAX keep the `Value` path, and a batch whose keys span more than 65 536 values uses
      today's map. Q1–Q3 use neither.
 
@@ -2041,7 +2076,9 @@ separate a format from its reader.
   - Today's per-row stream copy alone (10–21 ns a row in the reviewer's replica) would take
     100–210 ms.
   - With dense groups and A6b's move-through as baseline, Q2's model is 94 ms (2.6 ×), and
-    82 ms (2.3 ×) with word-wise unpacking. The copy case is 95.5 and 83.5 ms (R4-H1, R4-H2).
+    82 ms (2.3 ×) with word-wise unpacking. The copy case is 116.5 and 104.5 ms (R4-H1, R4-H2;
+    A0's measured bulk append, note 1), so the move-through carries Q2.
+  - Both rest on A9's per-batch typed kernel (decision 20): today's fold would add ≈ 45–50 ms.
   - The margin to the 3 × gate (108 ms) is 14–26 ms.
   - The constants are provisional. A0's local measurement updates the model before A3, and
     escalates if it is then above 2.8 × with the lever (R4-M3).
@@ -2115,6 +2152,96 @@ separate a format from its reader.
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+1. **Item A0: the bench, the counters, and the cost model's constants measured locally; an
+   escalation resolved by the coordinator** (exit 3, R3-H1, R4-M3; decision 20).
+   - **Counters on today's code** (`crates/nexdb-txn/src/scan_stats.rs`). `ScanStats` holds the
+     whole counter table of "Scan", summed into `LsmStats::scan`; `capture_scan_stats` captures
+     the scans and streams that end on the calling thread (captures nest). Today every sequence
+     is merged (`rows_merged = rows_examined`), a "chunk" is one column or entries block, run
+     cells count in `values_boxed` and memtable cells in `mem_values`, every stream row is
+     `stream_rows_per_row`, and `filter_evaluations` counts the merge's `matches` calls. The
+     format-2 and check counters stay 0. `GROUP_KEY_VALUES` (`nexdb_query::group_key_values`)
+     counts the keys of each batch's local groups and one per new global group.
+   - **Additions the spec did not name, accepted by the coordinator:**
+     - `LsmStats::point_values_decoded` and `CacheStats::column_values_decoded`: values of
+       column blocks decoded on the cached read path (today a block's puts × slots), for A5's
+       `multi_get_decodes_only_found_ids`;
+     - `Engine::lsm_group_histogram`: the row tree's groups by entries in powers of two (one
+       block is one group before format 2), measurement only;
+     - `Txn::scan_range_columns` (`#[doc(hidden)]`, measurement only): the ids-only key range;
+       it applies no overlay and refuses a transaction that wrote the table;
+     - `BatchStream::replay` (`#[doc(hidden)]`, measurement only): a stream over given chunks.
+   - **Bench.** `latency --representations index` (`LatencyMode::IndexOnly`: the index without
+     the projection; the readers' forced column aggregate, which needs the projection, becomes a
+     point read). `eshop --analytics-rate R` (skip, not burst; `analytics skipped`, per-query
+     captures, the `order_lines` histogram). `facet-sel` compacts `sel_col` and `sel_proj`.
+     `lsm-reads` runs a column-primary table (its point by key, `RowId` range of 10 000 and
+     ids-only kinds) and the ids-only kind on every storage. `eshop-analytics` prints the
+     per-query counters, values decoded per row, Q3's selected fraction, the histogram and the
+     peak RSS (`VmHWM`). Suites `columns` and `analytics-50m`.
+   - **Measurements** (`nexdb-experiment scan-costs`, `crates/nexdb-bench/src/scan_costs.rs`,
+     local only): release build, 4 vCPU at 2.1 GHz, the `eshop-analytics` table at 2 M lines
+     (compacted, reopened, page cache warm). Two runs, medians of 7 and 9; ranges are the two
+     runs.
+     - **Today's per-row `BatchStream::pull`** (`BatchStream::replay` over the scan's own
+       chunks, no storage read): 7.9–10.5 ns a row for `[amount]`, 14.2–17.2 ns for
+       `[category, amount]`. The reviewer's 10–21 ns is confirmed. The whole stream (today's
+       merge plus pull) is 105–144 and 159–179 ns a row.
+     - **The per-`next_chunk` cost is not resolvable at `work_batch` 1 024 against 65 536** on
+       today's code: −0.96 and −12.5 µs a call, because the effect (≈ 1 920 calls, ≈ 3 ms at
+       1.5 µs) is below the single runs' spread (267–453 ms). At 64 against 65 536 (sixteen
+       times the calls) it is **≈ 0.31 µs** for today's call, a floor for the new scan's. The
+       model keeps 1.5 µs (coordinator).
+     - **The executor** (the real `execute` over recorded batches of 8 192 and 1 024 rows):
+       Q1 (no grouping) 5.3–6.2 ns a row and 0.24–0.43 µs a batch; Q2 today 12.7–20.1 ns a row
+       and 32–48 µs a batch (the global `BTreeMap<Vec<Value>>`; 116 298 group keys over 245
+       batches). A replica of the fold attributes Q1's cost to the counts and sums loops (2.2
+       and 2.4 ns a row): every row updates the one group's counters through memory.
+     - **`extend_from_slice` replica** (`i64` plus `Vec<bool>`, chunks of 1 024 into batches of
+       8 192): 1.18–1.23 ns a value. The model's bulk-append and copy rows now use 1.2 ns.
+     - Q1–Q3 end to end on today's code at 2 M lines, warm: 223–288, 390–411, 308–465 ms.
+   - **Escalation and its resolution.** With the measured executor (a post-A9 replica of today's
+     fold structure, 3.7 ns a row for Q2), Q2 came to ≈ 116 ms (3.2 ×) and ≈ 104 ms (2.9 ×)
+     with word-wise unpacking, above 2.8 ×: A0 escalated. The coordinator decided to fix the
+     fold in A9 with a mandatory per-batch typed kernel and to leave the scan as it is
+     (decision 20), gated on a replica.
+   - **The kernel replica** (scratchpad `a0rep/k5.rs`, safe Rust, the release build's baseline
+     x86-64 target; Q2's shape: ≈ 10 M rows, `category` Zipf(500, 1.1) with the top category at
+     19 %, an `i64` sum; batches cycled over a 64 Ki-row working set, as a just-decoded batch is
+     cache resident; checked against an oracle). A persistent typed state per key slot
+     (`key − base`, grown on a branch), `L` lanes per slot, `i64` sums flushed into `i128`
+     before they could overflow (the `Decimal(14, 2)` bound), counts in `u32` lanes:
+     - **Q2, 1 024-row batches, with per-group counts: 1.1–1.3 ns a row in quiet runs** (lanes
+       1–8; minima 1.0–1.2), up to ≈ 2.0 ns in the VM's noisy runs; 0.9–1.3 ns at 8 192 rows;
+       without per-group counts 1.0–1.3 ns;
+     - **Q1** (one group, counts by batch length): 0.3–0.5 ns a row;
+     - the pre-passes it avoids: a min/max and largest-|v| pass costs 1.35 ns a row on this
+       target (no 64-bit vector min/max), so the key range comes from the growing state, and
+       the overflow bound from the type (or, for `Int64`, from the batch);
+     - variants that did not pay: a per-batch merge over the 500-slot span (7.4 ns a row at
+       1 024 rows), `i128` lanes (2.3–4.5 ns), and the min/max pre-pass (+1.35 ns).
+
+     **The gate (≤ 1.6 ns a row for Q2) is met**: ≈ 1.3 ns, plus ≈ 0.2 ns for the no-NULL and
+     no-filter checks, gives the model's 1.5 ns.
+   - **Model, recomputed** (the cost-model tables above):
+     - **Q2:** executor per row 15 ms (1.5 ns), the rest as before: **94 ms (2.6 ×), 82 ms
+       (2.3 ×) with word-wise unpacking**, at most 2.6 ×, so the work proceeds. The copy case
+       with the measured 1.2 ns a value: 116.5 and 104.5 ms (3.2 × and 2.9 ×), so the
+       move-through is what keeps Q2 under the gate. Sensitivity: kernel at 2.0 ns, +5 ms
+       (2.75 ×, 2.4 ×); `next_chunk` at 0.31 µs, −12 ms.
+     - **Q3:** bulk append at 1.2 ns, +0.2 ms: 50 ms (1.6 ×) and 44 ms (1.4 ×).
+     - **Q1:** executor per row 6 ms (0.6 ns): 54.5 ms (5.5 ×) and 48.5 ms (4.9 ×); copy case 73.6
+       and 67.6 ms.
+   - **The local RSS check at 5 M lines** (`eshop-analytics --lines 5000000`, this machine):
+     peak RSS **1 178 MiB** (`VmHWM`); load 849 s, compaction 7.9 s; 25 382 groups (blocks) of
+     128–255 entries; warm Q1–Q3 450, 997 and 704 ms, cold 807, 847 and 849 ms; values decoded
+     per row 1.00, 2.00 and 2.93, Q3's selected fraction 0.0193, `rows_bulk` 0 (today's
+     counters). Linear in the lines (Phase 18's 10 M peaked at 2.3 GiB, the same slope), 50 M
+     projects to **≈ 11.5 GiB, below the 12 GiB threshold**, so the run stays at 50 M (Risks),
+     with a margin of about 0.5 GiB on the 16 GB machine.
+   - **A9's spec** gains the kernel ("Executor", the A9 row, the size table at 500 lines, the cut
+     list's note), decision 20 and a review-log row.
 
 ## Review log
 
@@ -2207,6 +2334,7 @@ the work item becomes `Reviewed`.
 | spec | agent review round 4 (R4-L7, low) | ADR 0034 gaps | Decision 5 adds the release check on decode; Consequences lists density's trusted fields; G2 (and ADR decision 2) add `first_seq ≤ last_key` and `last_key − first_seq + 1 ≥ distinct` |
 | spec | agent review round 4 (R4-L8, low) | A10's protocol was loose | The median of 5 warm runs against DuckDB 1.1.3 on one thread on the same CSV; word-wise unpacking above 2.6 ×; escalation above 2.8 × after it |
 | spec | agent review round 4 (R4-L9, low) | The tiny-group memory case and the merge's output positions | The tiny case moves to A6a with the flush. The merge reserves output positions (a placeholder value and its validity), and the flush fills them |
+| A0 | A0 escalation (coordinator) | A0's measured executor fold (5.3–6.2 ns a row without grouping, 3.7 ns in a post-A9 replica for Q2) put Q2 at ≈ 2.9 × DuckDB with word-wise unpacking, above A0's 2.8 × escalation line (note 1) | Coordinator: the scan is unchanged; A9 gains a mandatory per-batch typed aggregation kernel (lanes, `i64` sums merged before overflow, counts by batch length), not on the cut list (decision 20). Its replica reached ≈ 1.3 ns a row on Q2's shape (gate 1.6 ns), so the model is back at 94 / 82 ms (2.6 × / 2.3 ×); the bulk append is 1.2 ns a value, the copy case 116.5 / 104.5 ms; `next_chunk` stays 1.5 µs. The four measurement-only additions are accepted |
 
 ## Retro
 
