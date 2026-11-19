@@ -249,6 +249,11 @@ fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, 
 /// three are conservative: their frames, format or salt are not checked, and [`read_wal`]
 /// refuses or reports them, so a caller must not treat the segment as empty.
 pub(crate) fn segment_holds_data(data: &[u8]) -> bool {
+    // Phase 24b (review of items 2–3): a newer binary's segment, which `read_wal` refuses,
+    // holds data as far as this binary knows (so `Engine::create` never deletes it).
+    if newer_segment_format(data).is_some() {
+        return true;
+    }
     match SegmentHeader::parse(data) {
         Some(h) if h.format == FORMAT_1 && disguised_format_2(data) => true,
         Some(h) if h.format == FORMAT_1 => data[HEADER_LEN_V1..].iter().any(|b| *b != 0),
@@ -2194,7 +2199,18 @@ mod tests {
                 ),
                 other => panic!("expected Unsupported, got {other:?}"),
             }
+            // Review of items 2–3: a directory holding it holds data (no create deletes it).
+            assert!(crate::checkpoint::holds_data(&vfs, &vfs.list().unwrap()).unwrap());
         }
+        // A newer segment holds data: `Engine::create` (`holds_data`) never deletes it.
+        let newer = SegmentHeader {
+            format: 7,
+            ..SegmentHeader::new(Timestamp::new(1), 9)
+        }
+        .encode();
+        let mut zeros = newer.clone();
+        zeros.extend_from_slice(&[0; 40]);
+        assert!(segment_holds_data(&newer) && segment_holds_data(&zeros));
         // A high format byte under an invalid header CRC, then zeros: a torn last segment.
         let vfs = SimVfs::new(2);
         crate::testing::write_segment(&vfs, &[rec(1, 10)], SEGMENT_FORMAT, 0, None).unwrap();
@@ -2208,6 +2224,7 @@ mod tests {
         let mut f = vfs.create(&segment_name(Timestamp::new(2))).unwrap();
         f.append(&torn).unwrap();
         f.sync().unwrap();
+        assert!(!segment_holds_data(&torn), "a torn header holds no data");
         assert_eq!(
             timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
             vec![1]

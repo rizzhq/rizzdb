@@ -678,7 +678,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
 }
 
 /// Encodes a record payload in `format`. Format 1 is written only by tests (the P0 writer
-/// kept for compatibility tests).
+/// kept for compatibility tests). The older formats 2 to 4 are written only by the format-gate
+/// fixtures, with this binary's layout of every record kind (a bitmap `CreateIndex` in payload
+/// format 5's positions layout, for instance): those payloads are never decoded, only refused
+/// by their format byte (decision D2), so their layouts are not kept (review of items 2–3).
 pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     let mut w = Writer::new();
     w.u8(format);

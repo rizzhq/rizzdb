@@ -416,8 +416,10 @@ impl EngineInner {
     /// # Errors
     ///
     /// As [`EngineInner::create_bitmap_index`], without the refusal of a banded position.
-    #[doc(hidden)]
-    pub fn create_bitmap_index_unlogged(
+    /// Review of items 2–3: compiled for the crate's tests only, so no other code can publish
+    /// an unlogged index.
+    #[cfg(test)]
+    pub(crate) fn create_bitmap_index_unlogged(
         &self,
         name: &str,
         table: TableId,
