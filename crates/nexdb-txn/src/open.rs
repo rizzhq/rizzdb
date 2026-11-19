@@ -192,10 +192,7 @@ impl EngineInner {
             .map(|(_, (def, _))| {
                 let shared = recovered_indexes.remove(&def.id).unwrap_or_else(|| {
                     let table = &meta.tables[&def.table].def;
-                    Arc::new(index::IndexShared::new(
-                        def.clone(),
-                        table.default_of(def.bitmap_column()).clone(),
-                    ))
+                    Arc::new(index::IndexShared::of(def.clone(), table))
                 });
                 (def.id, shared)
             })

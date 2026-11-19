@@ -786,7 +786,7 @@ acceptance test exists and fails without the change.
 | 2 | Format generation: `MANIFEST_V5_MAGIC`, `SEGMENT_FORMAT = 6`, `FORMAT_VERSION = 5`, `NXIDX` v2 magic; kind 1 with positions and bands in the codec; **the full v2 index-file body with `position_count = 1`** (footer sum, X5, X6, X11; M2, M3); refusal of v4 and of newer formats (a newer segment only with a valid format-6 header CRC; round 2 M1, torn-header test); a v1 index file rebuilt (M1); catalog replay of bad bands as a corruption error; fixtures (about 200 lines, counted) | Golden bytes; format-gate tests (nothing deleted); v1-file rebuild test; one-position round trip and corruption tests; full DoD | 1 | Implemented (note 3) | |
 | 3 | Bands in the writer, one position: every M5 site of the writer and its readers (exit 1's table), defaults by band, dirty on change by band; test-only entry | Exit 1's tests, one per site | 2 | Implemented (note 4) | |
 | 4a | Positions in the root: `PositionRoot`, `IndexRoot { positions, lower, rows }`, readers adapted, index-wide `lower` | Every existing index test passes on the one-position root; root heap bytes per position | 3 | Implemented (note 5) | |
-| 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Pending | |
+| 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Implemented (note 6) | |
 | 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Pending | |
 | 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Pending | |
 | 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Pending | |
@@ -1107,6 +1107,52 @@ Clarifications made during implementation (added by implementation commits).
      the one-position root (the mechanical `root.position(0)` and `positions[0]` rewrites in
      `index.rs`, `facets.rs`, `accessors.rs`, `index_file.rs`, the loom read-guard model and
      the tests).
+6. **Item 4b.** One writer with one state per position.
+   - **`PositionState`** (`index.rs`) holds what the writer held for its one column: the
+     column slot, codes, latest values, `dirty_since`, `dirty_values`, `bits` and
+     `expected_bits`. `IndexWriter { shared, stats, table, root, positions }`. The row
+     helpers (`set_bit`, `clear_bit`, `row_expected`, `touched`, `debug_check_row`,
+     `codes_with_bits`, `names_column`, `code_limit`) take the position. `node_copies` and
+     `tables_bytes` sum over the positions. The root's `rows` is index-wide: every position
+     applies an insert and a delete, so their latest-value counts agree.
+   - **Apply** (spec "Apply"): `apply_mutation` returns at once for a patch whose slots name
+     none of the index's columns (no image read). Otherwise `apply_position(p, …)` runs per
+     position: `unchanged(p, a)` skips a position whose column a patch does not name, with
+     nothing compared, refreshed, moved or counted (review round 1 H2). Then the
+     dirty-on-change test runs against `D_p` and `latest_p`, counting `unchanged_skips[p]`.
+     The writer counts one `apply_commits` per commit record (unchanged), and publishes one
+     root.
+   - **Replay and settle:** `replay_exact` tests each position's column per mutation
+     (`replay_position`). `settle_loaded` settles each position (`settle_position`, one
+     authority pass per position), sums the report, and sets the index-wide `lower` and
+     `rows`. `from_loaded` loads position 0 (a file holds one position until item 6).
+   - **`IndexShared`:** `positions`, per-position `defaults` and `default_codes`, and
+     per-position counters `dirty_inserts` and `unchanged_skips`. `IndexShared::of(def,
+     table)` takes the defaults from the table. `code_of(p, v)`, `row_code(p, row)`. The
+     engine's `index_dirty_inserts` and `index_unchanged_skips` are the sums.
+     `index_dirty_inserts_by_position` and `index_unchanged_skips_by_position` are new
+     (`#[doc(hidden)]`).
+   - **Build:** the handover build reads each row once and loads every position
+     (`IndexWriter::load(seq, row)`). New counter `IndexStats::build_rows_read`, one per row
+     read.
+   - **The prune** works on position 0 for now (`row_keeps_bounded(…, p, …)` and
+     `install_prune(p, …)` take the position; the pass passes 0). Item 4c makes the trigger,
+     the batch and the install per position. Readers still read position 0 (item 7).
+     `index_dirty_len` is position 0's.
+   - **Test-only entry:** `create_bitmap_index_unlogged` now takes any valid definition
+     (several positions).
+   - **Tests:** `two_positions_match_a_model_of_one_dirty_set_each` (three storages:
+     `cat` banded at `[1]` and `w` unbanded; inserts, deletes, puts and patches of either
+     column; a model of one D per position, one skip and insert counter per position,
+     `dirty_since` of `D_1`, one apply per commit, `check_writer` and the superset rule per
+     position, at pins; prunes of position 0). `seven_positions_one_scan_one_apply_and_the_patch_rule`
+     (seven positions, price and stock banded: `build_rows_read` equals the 40 visible rows;
+     a price crossing dirties only `D_price`, as one apply; a stock patch on that row leaves
+     `D_price`, its `dirty_since`, `dirty_by_ts` and the price counters unchanged while stock
+     counts its in-band skip; `replay_exact` of a stock patch leaves position price
+     untouched and crosses stock). `check_writer` and `check_superset` (`index.rs` tests)
+     check every position. **Deferred to item 7:** exit 2's "a facet request that counts
+     color and filters on category fetches no row" needs reads over positions.
 
 ## Review log
 

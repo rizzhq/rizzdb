@@ -126,10 +126,7 @@ pub(crate) fn load(
     for (&i, (def, _)) in catalog.bitmap_indexes() {
         states.indexes.insert(i, {
             let table = &catalog.tables[&def.table].def;
-            Arc::new(IndexShared::new(
-                def.clone(),
-                table.default_of(def.bitmap_column()).clone(),
-            ))
+            Arc::new(IndexShared::of(def.clone(), table))
         });
     }
     let started = now();
