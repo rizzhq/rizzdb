@@ -56,6 +56,9 @@ pub struct EngineTarget<'e> {
     /// Phase 24: facet ops whose snapshot an involved index did not cover (answered from the
     /// scan, as `facets_by_scan` does for `Facets`).
     pub facet_fallbacks: usize,
+    /// Phase 24b (review of items 9–10, M1): those fallbacks on the `lines` facet index, kept
+    /// apart so a test can require none (a fallback answers from the model's own banding).
+    pub facet_index_fallbacks: usize,
     /// Phase 24 (review of items 7–8b, L6): engine-answered `lines` counts over both indexes
     /// while exactly one of them had a non-empty dirty set (one index rechecks, the other
     /// does not).
@@ -114,6 +117,7 @@ impl<'e> EngineTarget<'e> {
             lines_facet: None,
             facet_reads: 0,
             facet_fallbacks: 0,
+            facet_index_fallbacks: 0,
             lines_one_dirty: 0,
             lines_rebuilds: 0,
             lines_reads_after_rebuild: 0,
@@ -556,6 +560,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             .collect();
         if !self.facet_covers(facet, &positions, txn.snapshot().read_ts) {
             self.facet_fallbacks += 1;
+            self.facet_index_fallbacks += usize::from(facet == FacetTable::LinesFacet);
             let rows = txn.scan(table)?;
             return Ok(nexdb_model::history::facet_counts_of(
                 &rows, facet, filters, selections, counts,
@@ -599,6 +604,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         let slot = |p: u8| facet.columns()[usize::from(p)];
         if !self.facet_covers(facet, &positions, txn.snapshot().read_ts) {
             self.facet_fallbacks += 1;
+            self.facet_index_fallbacks += usize::from(facet == FacetTable::LinesFacet);
             return Ok(txn
                 .scan(table)?
                 .into_iter()
