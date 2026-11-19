@@ -76,7 +76,9 @@ pub struct HistoryConfig {
     /// Phase 24 (item 7): probability that a generated `Scan` becomes a filtered facet count
     /// ([`Op::FacetCounts`]) or a bitmap scan ([`Op::BitmapQuery`]) over the history's bitmap
     /// indexes: `items(category)`, and with `lines_ratio` also `lines(sku)` and `lines(day)`.
-    /// With 0 no extra random number is drawn.
+    /// Phase 24b (exit 7): with `lines_ratio`, also the `lines` facet index's positions
+    /// ([`FacetTable::LinesFacet`]), created and dropped by [`Op::CreateFacet`] and
+    /// [`Op::DropFacet`] (`facet_ratio / 40` per step). With 0 no extra random number is drawn.
     pub facet_ratio: f64,
 }
 
@@ -184,6 +186,8 @@ pub struct LineSpec {
     pub day: i32,
     /// `at` (microseconds), `None` = NULL.
     pub at: Option<i64>,
+    /// Phase 24b: `placed` (microseconds, NOT NULL; banded in the `lines` facet index).
+    pub placed: i64,
 }
 
 /// The `lines` table's skus (embedded NULs, shared prefixes, the empty string).
@@ -205,6 +209,7 @@ impl LineSpec {
             Value::date_days(self.day).unwrap(),
             self.at
                 .map_or(Value::Null, |us| Value::timestamp_micros(us).unwrap()),
+            Value::timestamp_micros(self.placed).unwrap(),
         ])
     }
 }
@@ -268,13 +273,17 @@ pub enum PatchTarget {
 
 /// Phase 24 (item 7): the table of a facet op and its bitmap-indexed columns: `items`
 /// (`category`) or `lines` (`sku`, `day`; both NOT NULL, so `lines` requests span two
-/// indexes).
+/// indexes). Phase 24b (exit 7): `LinesFacet`, the five positions of the `lines` facet index
+/// (`sku`, and `qty`, `price`, `day` and `placed` banded at [`facet_bounds`]), created and
+/// dropped by [`Op::CreateFacet`] and [`Op::DropFacet`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FacetTable {
     /// `items`, index on `category`.
     Items,
     /// `lines`, indexes on `sku` and `day`.
     Lines,
+    /// `lines`, the facet index's positions.
+    LinesFacet,
 }
 
 impl FacetTable {
@@ -283,8 +292,62 @@ impl FacetTable {
         match self {
             FacetTable::Items => &[1],
             FacetTable::Lines => &[2, 5],
+            FacetTable::LinesFacet => &[2, 3, 4, 5, 7],
         }
     }
+
+    /// The code a row's value `v` has at position `p`: the value, or at a banded position of
+    /// the facet index its band, by the model's own search ([`band_of`]).
+    pub fn code(self, p: u8, v: &Value) -> Value {
+        match self {
+            FacetTable::LinesFacet => match facet_bounds(p) {
+                Some(bounds) => Value::Int64(band_of(&bounds, v)),
+                None => v.clone(),
+            },
+            _ => v.clone(),
+        }
+    }
+
+    /// The `lines` table holds this facet's columns.
+    pub fn on_lines(self) -> bool {
+        self != FacetTable::Items
+    }
+}
+
+/// Phase 24b: the bounds of position `p` of the `lines` facet index (`None`: unbanded):
+/// `qty` (`Int64`) at 0, 5, 10; `price` (`Decimal(12, 2)`) at 0.00, 50.00, 100.00; `day`
+/// (`Date`) at day 0 and 7; `placed` (`Timestamp`) at 0 s and 50 s.
+///
+/// # Panics
+///
+/// Never (the bounds are valid values).
+pub fn facet_bounds(p: u8) -> Option<Vec<Value>> {
+    Some(match p {
+        1 => vec![Value::Int64(0), Value::Int64(5), Value::Int64(10)],
+        2 => [0, 5_000, 10_000]
+            .iter()
+            .map(|c| Value::decimal(*c, 2).unwrap())
+            .collect(),
+        3 => vec![Value::date_days(0).unwrap(), Value::date_days(7).unwrap()],
+        4 => vec![
+            Value::timestamp_micros(0).unwrap(),
+            Value::timestamp_micros(50_000_000).unwrap(),
+        ],
+        _ => return None,
+    })
+}
+
+/// Phase 24b: the band of `v` under `bounds` by a linear search (the number of bounds at or
+/// below it; `Value` order is SQL order for the bandable types), independent of
+/// `Bands::band_of`.
+pub fn band_of(bounds: &[Value], v: &Value) -> i64 {
+    let mut n = 0;
+    for b in bounds {
+        if b <= v {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Phase 24: one condition of a facet op: a position in [`FacetTable::columns`] and the values
@@ -306,7 +369,8 @@ pub fn facet_counts_of(
     counts: &[u8],
 ) -> FacetAnswer {
     let slot = |p: u8| table.columns()[usize::from(p)];
-    let holds = |row: &Row, (p, vs): &FacetCond| vs.contains(&row.values()[slot(*p)]);
+    let code = |row: &Row, p: u8| table.code(p, &row.values()[slot(p)]);
+    let holds = |row: &Row, (p, vs): &FacetCond| vs.contains(&code(row, *p));
     let filtered = |row: &Row| filters.iter().all(|f| holds(row, f));
     let matched = rows
         .iter()
@@ -323,7 +387,7 @@ pub fn facet_counts_of(
                         .filter(|s| s.0 != c)
                         .all(|s| holds(row, s))
                 {
-                    *out.entry(row.values()[slot(c)].clone()).or_default() += 1;
+                    *out.entry(code(row, c)).or_default() += 1;
                 }
             }
             out.into_iter().collect()
@@ -481,6 +545,11 @@ pub enum Op {
         table: FacetTable,
         conds: Vec<FacetCond>,
     },
+    /// Phase 24b (exit 7): creates the `lines` facet index ([`FacetTable::LinesFacet`]) and
+    /// waits until it is ready (DDL).
+    CreateFacet,
+    /// Phase 24b: drops the latest `lines` facet index (DDL).
+    DropFacet,
 }
 
 /// Phase 23: an ordered-index read's bounds as values (`Op::IndexRead`): the entries whose
@@ -625,7 +694,9 @@ impl Op {
             | Op::AlterItems { .. }
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
-            | Op::DropItemsProjection => {
+            | Op::DropItemsProjection
+            | Op::CreateFacet
+            | Op::DropFacet => {
                 return None;
             }
         })
@@ -714,7 +785,8 @@ pub fn items_table() -> TableDefInput {
 pub const LINES: &str = "lines";
 
 /// Phase 22: `lines(order_id Int64, line Int64, sku Text, qty Int64, price Decimal(12, 2),
-/// day Date, at Timestamp NULL)` keyed `(order_id, line)`.
+/// day Date, at Timestamp NULL, placed Timestamp)` keyed `(order_id, line)` (Phase 24b:
+/// `placed`, NOT NULL, so it can be banded; review round 1 L4).
 ///
 /// # Panics
 ///
@@ -735,6 +807,7 @@ pub fn lines_table() -> TableDefInput {
             col("price", DataType::decimal(12, 2).unwrap(), false),
             col("day", DataType::Date, false),
             col("at", DataType::Timestamp, true),
+            col("placed", DataType::Timestamp, false),
         ],
         primary_key: vec![ColumnId::ZERO, ColumnId::new(1)],
     }
@@ -820,6 +893,7 @@ fn gen_line_spec(rng: &mut ChaCha8Rng) -> LineSpec {
         at: rng
             .random_bool(0.8)
             .then(|| rng.random_range(-5..100) * 1_000_000),
+        placed: rng.random_range(-5..100) * 1_000_000,
     }
 }
 
@@ -833,15 +907,15 @@ fn gen_line_patch(rng: &mut ChaCha8Rng) -> Vec<(u16, Value)> {
             0 => vec![(3, Value::Int64(1)), (1, Value::Int64(9))],
             1 => vec![(4, Value::text("x"))],
             2 => vec![(2, Value::Null)],
-            3 => vec![(7, Value::Int64(1))],
+            3 => vec![(8, Value::Int64(1))],
             4 => vec![(3, Value::Int64(1)), (3, Value::Int64(2))],
             _ => Vec::new(),
         };
     }
     let row = gen_line_spec(rng).to_row(0, 0);
-    let mut slots: Vec<u16> = (2..7).filter(|_| rng.random_bool(0.4)).collect();
+    let mut slots: Vec<u16> = (2..8).filter(|_| rng.random_bool(0.4)).collect();
     if slots.is_empty() {
-        slots.push(rng.random_range(2..7));
+        slots.push(rng.random_range(2..8));
     }
     if rng.random_bool(0.5) {
         slots.reverse();
@@ -1174,9 +1248,22 @@ fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8)
 /// Phase 24 (item 7): a facet op on `items` or (with `lines_ratio`) `lines`: values from the
 /// generated domains plus one no row holds; 0–2 filters, selections on distinct positions,
 /// some counted positions, at least one index involved.
-fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+///
+/// Phase 24b: while the generator's `lines` facet index is live (`facet` is `Some(true)`),
+/// half of the `lines` ops address its positions, with band numbers `0..=len` at its banded
+/// ones; after its drop (`Some(false)`), a tenth (every target answers `NotCovered`).
+fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, facet: Option<bool>) -> Op {
     let table = if cfg.lines_ratio > 0.0 && rng.random_bool(0.6) {
-        FacetTable::Lines
+        let share = match facet {
+            Some(true) => 0.5,
+            Some(false) => 0.1,
+            None => 0.0,
+        };
+        if share > 0.0 && rng.random_bool(share) {
+            FacetTable::LinesFacet
+        } else {
+            FacetTable::Lines
+        }
     } else {
         FacetTable::Items
     };
@@ -1186,10 +1273,14 @@ fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
             i if i < CATEGORIES.len() => Value::text(CATEGORIES[i]),
             _ => Value::text("none"),
         },
-        (FacetTable::Lines, 0) => match rng.random_range(0..=SKUS.len()) {
+        (FacetTable::Lines | FacetTable::LinesFacet, 0) => match rng.random_range(0..=SKUS.len()) {
             i if i < SKUS.len() => Value::text(SKUS[i]),
             _ => Value::text("none"),
         },
+        (FacetTable::LinesFacet, p) => {
+            let len = facet_bounds(p).expect("a banded position").len();
+            Value::Int64(rng.random_range(0..=i64::try_from(len).expect("few")))
+        }
         _ => Value::date_days(rng.random_range(-4..13)).expect("a date"),
     };
     let cond = |rng: &mut ChaCha8Rng, p: u8| -> FacetCond {
@@ -1235,9 +1326,9 @@ fn gen_facet_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     }
 }
 
-fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, facet: Option<bool>) -> Op {
     if cfg.facet_ratio > 0.0 && rng.random_bool(cfg.facet_ratio) {
-        return gen_facet_op(rng, cfg, txn);
+        return gen_facet_op(rng, cfg, txn, facet);
     }
     if cfg.get_many_ratio > 0.0 && rng.random_bool(cfg.get_many_ratio) {
         return Op::GetMany {
@@ -1585,7 +1676,17 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     let mut live = [false; 4];
     let mut projection_dropped = false;
     let slots = if cfg.lines_ratio > 0.0 { 4 } else { 2 };
+    // Phase 24b: the generator's view of the `lines` facet index (ops address it only while
+    // it is live here; an older snapshot may still predate it or see it dropped).
+    let mut facet_live: Option<bool> = None;
     loop {
+        if cfg.facet_ratio > 0.0 && cfg.lines_ratio > 0.0 && rng.random_bool(cfg.facet_ratio / 40.0)
+        {
+            let live = facet_live != Some(true);
+            facet_live = Some(live);
+            ops.push(if live { Op::CreateFacet } else { Op::DropFacet });
+            continue;
+        }
         if cfg.ordered_ratio > 0.0 && rng.random_bool(cfg.ordered_ratio / 16.0) {
             if cfg.projection_ratio > 0.0 && !projection_dropped && rng.random_bool(0.1) {
                 projection_dropped = true;
@@ -1692,7 +1793,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
             if rng.random_range(0..100) < 70 {
                 Op::GetByPk { txn, key }
             } else {
-                scan_op(&mut rng, cfg, txn)
+                scan_op(&mut rng, cfg, txn, facet_live)
             }
         } else {
             match rng.random_range(0..100) {
@@ -1713,7 +1814,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
                 },
                 55..70 => Op::Delete { txn, key },
                 70..90 => Op::GetByPk { txn, key },
-                _ => scan_op(&mut rng, cfg, txn),
+                _ => scan_op(&mut rng, cfg, txn, facet_live),
             }
         };
         ops.push(op);
@@ -1915,6 +2016,25 @@ pub trait HistoryTarget {
     fn drop_items_projection(&mut self) -> Result<(), Error> {
         panic!("this history target has no drops")
     }
+    /// Phase 24b: creates the `lines` facet index ([`FacetTable::LinesFacet`]: `sku`, and
+    /// `qty`, `price`, `day`, `placed` banded at [`facet_bounds`]) and waits until it is ready.
+    /// Default: panics.
+    ///
+    /// # Errors
+    ///
+    /// The DDL's errors.
+    fn create_facet(&mut self, lines: TableId) -> Result<(), Error> {
+        let _ = lines;
+        panic!("this history target has no facet index")
+    }
+    /// Phase 24b: drops the latest `lines` facet index. Default: panics.
+    ///
+    /// # Errors
+    ///
+    /// The DDL's errors.
+    fn drop_facet(&mut self) -> Result<(), Error> {
+        panic!("this history target has no facet index")
+    }
     /// Phase 24: creates the bitmap indexes on `lines(sku)` and `lines(day)` (DDL, in this
     /// order). Default: panics (histories without `facet_ratio`).
     fn create_lines_indexes(&mut self, lines: TableId) {
@@ -2109,6 +2229,13 @@ impl HistoryTarget for Model {
             self.note_bitmap_index();
         }
     }
+    fn create_facet(&mut self, _lines: TableId) -> Result<(), Error> {
+        self.create_facet_index();
+        Ok(())
+    }
+    fn drop_facet(&mut self) -> Result<(), Error> {
+        self.drop_facet_index()
+    }
     fn facet_counts_filtered(
         &mut self,
         txn: &ModelTxn,
@@ -2118,6 +2245,9 @@ impl HistoryTarget for Model {
         selections: &[FacetCond],
         counts: &[u8],
     ) -> Result<FacetAnswer, Error> {
+        if facet == FacetTable::LinesFacet {
+            txn.facet_check(self, table)?;
+        }
         let rows = txn.scan(self, table)?;
         Ok(facet_counts_of(&rows, facet, filters, selections, counts))
     }
@@ -2128,6 +2258,9 @@ impl HistoryTarget for Model {
         facet: FacetTable,
         conds: &[FacetCond],
     ) -> Result<Vec<(RowId, Row)>, Error> {
+        if facet == FacetTable::LinesFacet {
+            txn.facet_check(self, table)?;
+        }
         let slot = |p: u8| facet.columns()[usize::from(p)];
         Ok(txn
             .scan(self, table)?
@@ -2135,7 +2268,7 @@ impl HistoryTarget for Model {
             .filter(|(_, row)| {
                 conds
                     .iter()
-                    .all(|(p, vs)| vs.contains(&row.values()[slot(*p)]))
+                    .all(|(p, vs)| vs.contains(&facet.code(*p, &row.values()[slot(*p)])))
             })
             .collect())
     }
@@ -2374,9 +2507,8 @@ pub fn execute_steps<T: HistoryTarget>(
             Op::UpdateColumns { target, .. } => matches!(target, PatchTarget::Lines { .. }),
             Op::Query { query, .. } => query.table == LINES,
             Op::CreateOrdered { slot } => ordered_slot(*slot).0 == LINES,
-            Op::FacetCounts { table, .. } | Op::BitmapQuery { table, .. } => {
-                *table == FacetTable::Lines
-            }
+            Op::FacetCounts { table, .. } | Op::BitmapQuery { table, .. } => table.on_lines(),
+            Op::CreateFacet | Op::DropFacet => true,
             _ => false,
         })
         .then(|| target.create_table(lines_table()).unwrap().0);
@@ -2474,6 +2606,8 @@ pub fn execute_steps<T: HistoryTarget>(
                 }
                 Op::DropOrdered { slot } => Some(target.drop_ordered(*slot)),
                 Op::DropItemsProjection => Some(target.drop_items_projection()),
+                Op::CreateFacet => Some(target.create_facet(lines.expect("lines"))),
+                Op::DropFacet => Some(target.drop_facet()),
                 _ => None,
             };
             if let Some(r) = ddl {
@@ -2576,7 +2710,7 @@ pub fn execute_steps<T: HistoryTarget>(
             } => {
                 let t = match facet {
                     FacetTable::Items => table,
-                    FacetTable::Lines => lines.expect("lines"),
+                    FacetTable::Lines | FacetTable::LinesFacet => lines.expect("lines"),
                 };
                 target
                     .facet_counts_filtered(&open[&id], t, *facet, filters, selections, counts)
@@ -2591,7 +2725,7 @@ pub fn execute_steps<T: HistoryTarget>(
             } => {
                 let t = match facet {
                     FacetTable::Items => table,
-                    FacetTable::Lines => lines.expect("lines"),
+                    FacetTable::Lines | FacetTable::LinesFacet => lines.expect("lines"),
                 };
                 target
                     .bitmap_query(&open[&id], t, *facet, conds)
@@ -2801,7 +2935,9 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::AlterItems { .. }
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
-            | Op::DropItemsProjection => {
+            | Op::DropItemsProjection
+            | Op::CreateFacet
+            | Op::DropFacet => {
                 unreachable!("handled above")
             }
         };
@@ -3091,6 +3227,8 @@ mod tests {
                     | Op::CreateOrdered { .. }
                     | Op::DropOrdered { .. }
                     | Op::DropItemsProjection
+                    | Op::CreateFacet
+                    | Op::DropFacet
                     | Op::IndexRead { .. }
                     | Op::GetByUnique { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {

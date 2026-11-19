@@ -48,6 +48,9 @@ pub struct EngineTarget<'e> {
     pub async_commits: usize,
     /// Phase 24: the bitmap indexes on `lines(sku)` and `lines(day)`, once created.
     pub lines_indexes: Option<[IndexId; 2]>,
+    /// Phase 24b: the latest `lines` facet index, its create commit, and whether it is
+    /// dropped.
+    pub lines_facet: Option<(IndexId, Timestamp, bool)>,
     /// Phase 24: facet ops answered by the engine's filtered counts or bitmap scan.
     pub facet_reads: usize,
     /// Phase 24: facet ops whose snapshot an involved index did not cover (answered from the
@@ -108,6 +111,7 @@ impl<'e> EngineTarget<'e> {
             async_commits: 0,
             ordered_slots: std::collections::BTreeMap::new(),
             lines_indexes: None,
+            lines_facet: None,
             facet_reads: 0,
             facet_fallbacks: 0,
             lines_one_dirty: 0,
@@ -121,11 +125,32 @@ impl<'e> EngineTarget<'e> {
         match facet {
             FacetTable::Items => vec![ITEMS_INDEX],
             FacetTable::Lines => self.lines_indexes.expect("the lines indexes").to_vec(),
+            FacetTable::LinesFacet => vec![self.lines_facet.expect("a facet index").0; 5],
+        }
+    }
+
+    /// Phase 24b: the index position of `facet`'s position `p`.
+    fn facet_at(&self, facet: FacetTable, p: u8) -> nexdb_txn::IndexColumn {
+        let index = self.facet_indexes(facet)[usize::from(p)];
+        match facet {
+            FacetTable::LinesFacet => nexdb_txn::IndexColumn::new(index, p),
+            _ => index.into(),
         }
     }
 
     /// Phase 24: whether every index of `positions` covers `ts` (waiting for maintenance).
+    /// Phase 24b: the facet index answers by itself (`UnknownIndex` before its creation,
+    /// `NotCovered` once dropped, as the model predicts); while it is live and the snapshot is
+    /// not older than its creation, this waits for it as for the others.
     fn facet_covers(&self, facet: FacetTable, positions: &[u8], ts: Timestamp) -> bool {
+        if facet == FacetTable::LinesFacet {
+            let (id, created, dropped) = self.lines_facet.expect("a facet index");
+            return dropped
+                || ts < created
+                || self
+                    .engine
+                    .wait_for_index(id, ts, std::time::Duration::from_secs(5));
+        }
         let indexes = self.facet_indexes(facet);
         positions.iter().all(|p| {
             self.engine.wait_for_index(
@@ -137,11 +162,8 @@ impl<'e> EngineTarget<'e> {
     }
 
     fn facet_select(&self, facet: FacetTable, (p, values): &FacetCond) -> nexdb_txn::FacetSelect {
-        nexdb_txn::FacetSelect::new(
-            self.facet_indexes(facet)[usize::from(*p)],
-            0,
-            values.clone(),
-        )
+        let at = self.facet_at(facet, *p);
+        nexdb_txn::FacetSelect::new(at.index, at.position, values.clone())
     }
 
     /// Whether to run storage work now (splitmix64 of a counter: deterministic per history).
@@ -482,6 +504,41 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             .create_index("lines_day", lines, ColumnId::new(5));
         self.lines_indexes = Some([sku.unwrap().0, day.unwrap().0]);
     }
+    fn create_facet(&mut self, lines: TableId) -> Result<(), Error> {
+        let positions: Vec<nexdb_core::BitmapColumn> = FacetTable::LinesFacet
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(p, c)| nexdb_core::BitmapColumn {
+                column: ColumnId::new(u16::try_from(*c).unwrap()),
+                bands: nexdb_model::history::facet_bounds(u8::try_from(p).unwrap()).map(|b| {
+                    let ty = match &b[0] {
+                        Value::Int64(_) => nexdb_core::DataType::Int64,
+                        Value::Decimal(_) => nexdb_core::DataType::decimal(12, 2).unwrap(),
+                        Value::Date(_) => nexdb_core::DataType::Date,
+                        _ => nexdb_core::DataType::Timestamp,
+                    };
+                    nexdb_core::Bands::new(ty, b).unwrap()
+                }),
+            })
+            .collect();
+        let (id, ts) = self
+            .engine
+            .create_bitmap_index("lines_facet", lines, &positions)?;
+        assert!(self.engine.wait_for_index(
+            id,
+            self.engine.visible_ts(),
+            std::time::Duration::from_secs(60)
+        ));
+        self.lines_facet = Some((id, ts, false));
+        Ok(())
+    }
+    fn drop_facet(&mut self) -> Result<(), Error> {
+        let (id, ts, _) = self.lines_facet.expect("a facet index");
+        self.engine.drop_index(id)?;
+        self.lines_facet = Some((id, ts, true));
+        Ok(())
+    }
     fn facet_counts_filtered(
         &mut self,
         txn: &Txn<'e>,
@@ -516,7 +573,6 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 self.lines_one_dirty += usize::from(dirty[0] != dirty[1]);
             }
         }
-        let indexes = self.facet_indexes(facet);
         let request = nexdb_txn::FacetRequest {
             table,
             filters: filters
@@ -527,10 +583,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 .iter()
                 .map(|c| self.facet_select(facet, c))
                 .collect(),
-            counts: counts
-                .iter()
-                .map(|p| indexes[usize::from(*p)].into())
-                .collect(),
+            counts: counts.iter().map(|p| self.facet_at(facet, *p)).collect(),
         };
         let got = txn.facet_counts_filtered(&request)?;
         Ok((got.matched, got.columns))
@@ -552,7 +605,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
                 .filter(|(_, row)| {
                     conds
                         .iter()
-                        .all(|(p, vs)| vs.contains(&row.values()[slot(*p)]))
+                        .all(|(p, vs)| vs.contains(&facet.code(*p, &row.values()[slot(*p)])))
                 })
                 .collect());
         }

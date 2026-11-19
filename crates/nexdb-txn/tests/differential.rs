@@ -177,7 +177,9 @@ fn batched_reads_match_the_model_on_every_storage() {
 /// `lines(day)`, mixed with `lines` and `items` writes, patches, GC, index rebuilds and (in a
 /// third of the histories) `items` DDL, equal the model, which counts its own rows with the
 /// disjunctive rule, on reference, LSM and column tables. Requests with no counted column
-/// check `matched`.
+/// check `matched`. Phase 24b item 9 (exit 7): also the `lines` facet index (`sku` and four
+/// banded positions of four types), created and dropped by the history, read by band
+/// numbers; the model bands its own rows. The kinds are counted over a fixed seed set.
 #[test]
 fn facet_histories_match_the_model_on_every_storage() {
     // About a quarter of three local runs' smallest counts (50 and 584).
@@ -200,8 +202,16 @@ fn facet_histories_match_the_model_on_every_storage() {
     // lines reads after a `lines(sku)` rebuild.
     let (mut one_dirty, mut rebuilds, mut after_rebuild) = (0, 0, 0);
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    // Phase 24b (exit 7): the kinds below are counted over a fixed seed set (deterministic,
+    // as Phase 24 item 1's), then a tenth as many random seeds are checked, not counted.
+    let fixed = seed::fixed_seeds(150, FACET_COVERAGE_MASTER);
+    let counted: std::collections::BTreeSet<u64> = fixed.iter().copied().collect();
+    let seeds = match seed::env_seed() {
+        Some(s) => vec![s],
+        None => fixed.into_iter().chain(seed::history_seeds(15)).collect(),
+    };
     for cfg in [reference_config(), config(), column_config()] {
-        seed::for_each_seed(150, |s| {
+        seed::for_seeds(seeds.clone(), |s| {
             let history = if s.is_multiple_of(3) { &ddl } else { &plain };
             let ops = generate(s, history);
             let expected = execute(&mut Model::new(), &ops);
@@ -210,7 +220,61 @@ fn facet_histories_match_the_model_on_every_storage() {
             let actual = execute(&mut target, &ops);
             for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
                 assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
+                if !counted.contains(&s) {
+                    continue;
+                }
                 let kind = match (&ops[i], b) {
+                    // Phase 24b: the `lines` facet index's DDL and reads.
+                    (Op::CreateFacet, OpResult::Altered) => "create facet",
+                    (Op::DropFacet, OpResult::Altered) => "drop facet",
+                    (
+                        Op::FacetCounts {
+                            table: FacetTable::LinesFacet,
+                            filters,
+                            selections,
+                            counts,
+                            ..
+                        },
+                        OpResult::FacetCounts { matched, .. },
+                    ) if *matched > 0
+                        && filters
+                            .iter()
+                            .chain(selections)
+                            .map(|(p, _)| *p)
+                            .chain(counts.iter().copied())
+                            .any(|p| p > 0) =>
+                    {
+                        "facet index counts with a banded position"
+                    }
+                    (
+                        Op::BitmapQuery {
+                            table: FacetTable::LinesFacet,
+                            ..
+                        },
+                        OpResult::Rows(rows),
+                    ) if !rows.is_empty() => "facet index bitmap scan with rows",
+                    (
+                        Op::FacetCounts {
+                            table: FacetTable::LinesFacet,
+                            ..
+                        }
+                        | Op::BitmapQuery {
+                            table: FacetTable::LinesFacet,
+                            ..
+                        },
+                        OpResult::Failed(Error::NotCovered { .. }),
+                    ) => "facet index read after its drop",
+                    (
+                        Op::FacetCounts {
+                            table: FacetTable::LinesFacet,
+                            ..
+                        }
+                        | Op::BitmapQuery {
+                            table: FacetTable::LinesFacet,
+                            ..
+                        },
+                        OpResult::Failed(Error::UnknownIndex { .. }),
+                    ) => "facet index read before its creation",
                     (
                         Op::FacetCounts {
                             table: FacetTable::Lines,
@@ -264,8 +328,16 @@ fn facet_histories_match_the_model_on_every_storage() {
          {one_dirty}, lines rebuilds {rebuilds}, reads after one {after_rebuild}"
     );
     if seed::env_seed().is_none() {
-        assert_eq!(seen.len(), 5, "every kind: {seen:?}");
-        assert!(seen.values().all(|n| *n >= 20), "{seen:?}");
+        assert_eq!(seen.len(), 11, "every kind: {seen:?}");
+        assert!(
+            seen.iter().all(|(k, n)| *n
+                >= if k.starts_with("facet") || k.ends_with("facet") {
+                    5
+                } else {
+                    20
+                }),
+            "each kind over the fixed set (master {FACET_COVERAGE_MASTER:#x}): {seen:?}"
+        );
         assert!(
             reads > 10 * fallbacks.max(1),
             "{reads} engine reads, {fallbacks} fallbacks"
@@ -276,6 +348,10 @@ fn facet_histories_match_the_model_on_every_storage() {
         );
     }
 }
+
+/// The master seed of `facet_histories_match_the_model_on_every_storage`'s fixed coverage set
+/// (Phase 24b item 9).
+const FACET_COVERAGE_MASTER: u64 = 0x24b9;
 
 /// Phase 22 item 10 (exit 7): histories with the `lines` table (composite key `(order_id,
 /// line)`, `Decimal(12, 2)`, `Date`, nullable `Timestamp`): inserts, full updates, deletes,

@@ -1,0 +1,317 @@
+//! Phase 24b item 9 (exit 7, the cross-check): on random histories, a seven-position index
+//! with two banded positions (the post e-shop's shape) and seven single-column indexes over
+//! client-maintained derived band columns (the pre shape) give equal counts and equal
+//! per-position dirty sets after every commit, on the reference, LSM and column-primary
+//! storages. The client computes the derived bands with its own bound search.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nexdb_core::{
+    Bands, BitmapColumn, ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value,
+};
+use nexdb_log::SimVfs;
+use nexdb_txn::{Engine, EngineConfig, FacetRequest, FacetSelect, IndexColumn, RowStorage, Txn};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+/// `brand`, `category`, `color`, `size`, `material` (slots 1–5, value domains), `price`
+/// (`Decimal(14, 2)`, slot 6), `stock` (slot 7), `price_band` and `stock_band` (slots 8–9,
+/// maintained by the client).
+const PLAIN: [i64; 5] = [4, 3, 5, 3, 3];
+const PRICE: usize = 6;
+const STOCK: usize = 7;
+const PRICE_BAND: usize = 8;
+const STOCK_BAND: usize = 9;
+/// Price bounds in cents.
+const PRICE_BOUNDS: [i64; 6] = [1_000, 2_000, 5_000, 10_000, 20_000, 50_000];
+const STOCK_BOUNDS: [i64; 1] = [1];
+
+fn band(bounds: &[i64], v: i64) -> i64 {
+    let mut n = 0;
+    for b in bounds {
+        if *b <= v {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn money() -> DataType {
+    DataType::decimal(14, 2).unwrap()
+}
+
+fn slot(c: usize) -> ColumnId {
+    ColumnId::new(u16::try_from(c).unwrap())
+}
+
+fn table() -> TableDefInput {
+    let names = [
+        "id",
+        "brand",
+        "category",
+        "color",
+        "size",
+        "material",
+        "price",
+        "stock",
+        "price_band",
+        "stock_band",
+    ];
+    TableDefInput {
+        name: "products".to_owned(),
+        columns: names
+            .iter()
+            .enumerate()
+            .map(|(c, n)| ColumnDef {
+                name: (*n).to_owned(),
+                data_type: if c == PRICE { money() } else { DataType::Int64 },
+                nullable: false,
+            })
+            .collect(),
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+/// A row with its derived bands.
+fn row(k: i64, plain: [i64; 5], cents: i64, stock: i64) -> Row {
+    let mut values = vec![Value::Int64(k)];
+    values.extend(plain.iter().map(|v| Value::Int64(*v)));
+    values.push(Value::decimal(cents, 2).unwrap());
+    values.push(Value::Int64(stock));
+    values.push(Value::Int64(band(&PRICE_BOUNDS, cents)));
+    values.push(Value::Int64(band(&STOCK_BOUNDS, stock)));
+    Row::new(values)
+}
+
+fn random_row(rng: &mut ChaCha8Rng, k: i64) -> Row {
+    let plain = std::array::from_fn(|c| rng.random_range(0..PLAIN[c]));
+    row(
+        k,
+        plain,
+        rng.random_range(0..60_000),
+        rng.random_range(0..4),
+    )
+}
+
+/// One write of key `k`: an insert if absent, else a delete, a full update, a price patch
+/// (with `price_band`), a stock patch (with `stock_band`) or a patch of one plain column.
+fn write(tx: &mut Txn<'_>, t: TableId, rng: &mut ChaCha8Rng, k: i64) {
+    let Some((id, _)) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() else {
+        tx.insert(t, random_row(rng, k)).unwrap();
+        return;
+    };
+    match rng.random_range(0..10) {
+        0 => tx.delete(t, id).unwrap(),
+        1 => tx.update(t, id, random_row(rng, k)).unwrap(),
+        2..=4 => {
+            let cents = rng.random_range(0..60_000);
+            tx.update_columns(
+                t,
+                id,
+                &[
+                    (slot(PRICE), Value::decimal(cents, 2).unwrap()),
+                    (slot(PRICE_BAND), Value::Int64(band(&PRICE_BOUNDS, cents))),
+                ],
+            )
+            .unwrap();
+        }
+        5..=7 => {
+            let stock = rng.random_range(0..4);
+            tx.update_columns(
+                t,
+                id,
+                &[
+                    (slot(STOCK), Value::Int64(stock)),
+                    (slot(STOCK_BAND), Value::Int64(band(&STOCK_BOUNDS, stock))),
+                ],
+            )
+            .unwrap();
+        }
+        _ => {
+            let c = rng.random_range(0..5);
+            let v = rng.random_range(0..PLAIN[c]);
+            tx.update_columns(t, id, &[(slot(c + 1), Value::Int64(v))])
+                .unwrap();
+        }
+    }
+}
+
+/// The seven-position index and the seven single-column indexes (position `p`'s column, or
+/// its derived band column for `price` and `stock`).
+fn engine(storage: RowStorage, seed: u64) -> (Engine, TableId, IndexId, [IndexId; 7]) {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(seed)),
+        EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    let bands = |ty, b: &[i64], money: bool| {
+        Bands::new(
+            ty,
+            b.iter()
+                .map(|v| {
+                    if money {
+                        Value::decimal(*v, 2).unwrap()
+                    } else {
+                        Value::Int64(*v)
+                    }
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let mut positions: Vec<BitmapColumn> = (1..=5).map(|c| BitmapColumn::plain(slot(c))).collect();
+    positions.push(BitmapColumn {
+        column: slot(PRICE),
+        bands: Some(bands(money(), &PRICE_BOUNDS, true)),
+    });
+    positions.push(BitmapColumn {
+        column: slot(STOCK),
+        bands: Some(bands(DataType::Int64, &STOCK_BOUNDS, false)),
+    });
+    let (facets, _) = e.create_bitmap_index("facets", t, &positions).unwrap();
+    let singles: [IndexId; 7] = std::array::from_fn(|p| {
+        let c = if p < 5 { p + 1 } else { PRICE_BAND + p - 5 };
+        e.create_index(&format!("f{p}"), t, slot(c)).unwrap().0
+    });
+    for i in std::iter::once(facets).chain(singles) {
+        assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    }
+    (e, t, facets, singles)
+}
+
+/// A random request over positions (`(p, codes)` per filter and selection, counted
+/// positions), as the same request on the facet index and on the single-column indexes.
+fn requests(
+    rng: &mut ChaCha8Rng,
+    t: TableId,
+    facets: IndexId,
+    singles: &[IndexId; 7],
+) -> [FacetRequest; 2] {
+    let codes = |rng: &mut ChaCha8Rng, p: usize| -> Vec<Value> {
+        let n = match p {
+            5 => 6,
+            6 => 1,
+            _ => PLAIN[p] - 1,
+        };
+        (0..rng.random_range(1..=2))
+            .map(|_| Value::Int64(rng.random_range(0..=n)))
+            .collect()
+    };
+    let filters: Vec<(usize, Vec<Value>)> = (0..rng.random_range(0..=2))
+        .map(|_| {
+            let p = rng.random_range(0..7);
+            (p, codes(rng, p))
+        })
+        .collect();
+    let mut selections: Vec<(usize, Vec<Value>)> = Vec::new();
+    for p in 0..7 {
+        if rng.random_bool(0.3) {
+            let vs = codes(rng, p);
+            selections.push((p, vs));
+        }
+    }
+    let mut counts: Vec<usize> = (0..7).filter(|_| rng.random_bool(0.5)).collect();
+    if counts.is_empty() {
+        counts.push(rng.random_range(0..7));
+    }
+    let request = |at: &dyn Fn(usize) -> IndexColumn| FacetRequest {
+        table: t,
+        filters: filters
+            .iter()
+            .map(|(p, vs)| FacetSelect::new(at(*p).index, at(*p).position, vs.clone()))
+            .collect(),
+        selections: selections
+            .iter()
+            .map(|(p, vs)| FacetSelect::new(at(*p).index, at(*p).position, vs.clone()))
+            .collect(),
+        counts: counts.iter().map(|p| at(*p)).collect(),
+    };
+    [
+        request(&|p| IndexColumn::new(facets, u8::try_from(p).unwrap())),
+        request(&|p| singles[p].into()),
+    ]
+}
+
+macro_rules! on_storages {
+    ($($name:ident),* $(,)?) => {$(
+        mod $name {
+            #[test]
+            fn reference() {
+                super::$name(nexdb_txn::RowStorage::Reference);
+            }
+            #[test]
+            fn lsm() {
+                super::$name(nexdb_txn::RowStorage::Lsm);
+            }
+            #[test]
+            fn column() {
+                super::$name(nexdb_txn::RowStorage::Column);
+            }
+        }
+    )*};
+}
+
+/// The cross-check: after every commit of a random history (and after GC and maintenance
+/// passes), each position's D of the seven-position index equals the D of the matching
+/// single-column index, and random requests count the same on both shapes (bands against
+/// derived columns), at the current snapshot and at one pinned before the commit.
+fn a_banded_index_equals_single_indexes_over_derived_columns(storage: RowStorage) {
+    nexdb_model::seed::for_each_seed(3, |seed| {
+        let (e, t, facets, singles) = engine(storage, seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (mut dirty_seen, mut nonzero) = (BTreeMap::<usize, usize>::new(), 0);
+        for commit in 0..60 {
+            let pinned = e.begin_read_only();
+            let mut tx = e.begin();
+            for _ in 0..rng.random_range(1..=5) {
+                let k = rng.random_range(0..40);
+                write(&mut tx, t, &mut rng, k);
+            }
+            tx.commit().unwrap();
+            if rng.random_bool(0.1) {
+                drop(pinned);
+                e.gc();
+                while e.maintain() != nexdb_txn::Step::Idle {}
+                continue;
+            }
+            for (p, single) in singles.iter().enumerate() {
+                let d = e.index_dirty_rows(facets, p).unwrap();
+                assert_eq!(
+                    d,
+                    e.index_dirty_rows(*single, 0).unwrap(),
+                    "{storage:?} seed {seed} commit {commit}: D of position {p}"
+                );
+                *dirty_seen.entry(p).or_default() += usize::from(!d.is_empty());
+            }
+            let current = e.begin_read_only();
+            for q in 0..4 {
+                let [banded, derived] = requests(&mut rng, t, facets, &singles);
+                for (txn, what) in [(&current, "current"), (&pinned, "pinned")] {
+                    let a = txn.facet_counts_filtered(&banded).unwrap();
+                    let b = txn.facet_counts_filtered(&derived).unwrap();
+                    assert_eq!(
+                        (a.matched, &a.columns),
+                        (b.matched, &b.columns),
+                        "{storage:?} seed {seed} commit {commit} q {q} {what}: {banded:?}"
+                    );
+                    nonzero += usize::from(a.matched > 0);
+                }
+            }
+        }
+        // Not vacuous: every position had rows in D at some commit, and requests matched.
+        assert!(
+            dirty_seen.len() == 7 && nonzero > 50,
+            "seed {seed}: positions with D {dirty_seen:?}, {nonzero} non-empty"
+        );
+    });
+}
+
+on_storages!(a_banded_index_equals_single_indexes_over_derived_columns);

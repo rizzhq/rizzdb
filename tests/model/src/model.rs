@@ -96,6 +96,9 @@ pub struct Model {
     pub(crate) projection_dropped: bool,
     /// Phase 23: whether the history created the `items` projection.
     pub(crate) projection_created: bool,
+    /// Phase 24b: the `lines` facet indexes, in creation order: id, the catalog version that
+    /// created it, and the one that dropped it.
+    facets: Vec<(IndexId, CatalogVersion, Option<CatalogVersion>)>,
 }
 
 /// Net effect of a transaction's writes to one row.
@@ -266,6 +269,37 @@ impl Model {
     /// Phase 23: a bitmap index created outside the model (its id is taken).
     pub fn note_bitmap_index(&mut self) {
         self.next_index_id += 1;
+    }
+
+    /// Phase 24b: creates the `lines` facet index (one DDL commit; ready at once, as the
+    /// engine target waits for it).
+    pub fn create_facet_index(&mut self) {
+        let id = IndexId::new(self.next_index_id);
+        self.record_other_ddl();
+        self.note_bitmap_index();
+        self.facets.push((id, self.latest_catalog_version(), None));
+    }
+
+    /// Phase 24b: drops the latest `lines` facet index (one DDL commit).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` if there is none or it is dropped already.
+    pub fn drop_facet_index(&mut self) -> Result<()> {
+        let version = self.latest_catalog_version().next();
+        match self.facets.last_mut() {
+            Some((_, _, dropped @ None)) => {
+                *dropped = Some(version);
+            }
+            Some((id, ..)) => return Err(Error::UnknownIndex { index: *id }),
+            None => {
+                return Err(Error::UnknownIndex {
+                    index: IndexId::ZERO,
+                });
+            }
+        }
+        self.record_other_ddl();
+        Ok(())
     }
 
     /// Phase 23: creates ordered index `columns` (`unique`) of `table` and builds it at once:
@@ -949,6 +983,32 @@ impl ModelTxn {
             entries.truncate(n);
         }
         Ok(entries)
+    }
+
+    /// Phase 24b: whether the latest `lines` facet index answers at this snapshot, as the
+    /// engine's facet reads do: `UnknownIndex` if the snapshot's catalog does not hold it
+    /// (created later), `NotCovered` once it is dropped (its state is gone; Phase 23 rule).
+    ///
+    /// # Errors
+    ///
+    /// As described; `UnknownIndex` for index 0 if no facet index was ever created.
+    pub fn facet_check(&self, m: &Model, table: TableId) -> Result<()> {
+        let Some((id, created, dropped)) = m.facets.last() else {
+            return Err(Error::UnknownIndex {
+                index: IndexId::ZERO,
+            });
+        };
+        if *created > self.snapshot.catalog_version {
+            return Err(Error::UnknownIndex { index: *id });
+        }
+        if dropped.is_some() {
+            return Err(Error::NotCovered {
+                table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
+            });
+        }
+        Ok(())
     }
 
     /// Phase 23: the columns of ordered index `index` as its entries encode them at the

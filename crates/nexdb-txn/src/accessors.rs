@@ -109,6 +109,14 @@ impl EngineInner {
         Some(root.position(0).dirty.len())
     }
 
+    /// **Test support** (Phase 24b item 9, the cross-check): the rows of D at position `p` of
+    /// bitmap index `i`, ascending (`None` while not attached or for a position it lacks).
+    #[doc(hidden)]
+    pub fn index_dirty_rows(&self, i: IndexId, p: usize) -> Option<Vec<u64>> {
+        let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
+        (p < root.positions.len()).then(|| root.position(p).dirty.iter().collect())
+    }
+
     /// **Measurement only:** rows that entered an index's dirty set D since it was registered,
     /// rebuilds and handover catch-up included (`None`: no such index; Phase 22 item 0, exit 6).
     #[doc(hidden)]

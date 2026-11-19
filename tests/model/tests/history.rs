@@ -176,7 +176,9 @@ impl Shadow {
             | Op::AlterItems { .. }
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
-            | Op::DropItemsProjection => unreachable!("handled above"),
+            | Op::DropItemsProjection
+            | Op::CreateFacet
+            | Op::DropFacet => unreachable!("handled above"),
             Op::ScanRange { .. }
             | Op::GetMany { .. }
             | Op::ScanProjection { .. }

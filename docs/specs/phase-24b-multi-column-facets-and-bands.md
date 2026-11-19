@@ -792,7 +792,7 @@ acceptance test exists and fails without the change.
 | 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Implemented (note 9) | |
 | 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Implemented (note 10) | |
 | 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Implemented (note 11) | |
-| 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Pending | |
+| 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Implemented (note 12) | |
 | 10 | E-shop post: `products_facets` with Decimal price bounds, derived columns dropped (column ids shifted), band selection and counts; the suite's `--multi` run | Post-equals-emulation; `check_stock`; patch-size test; exit 5's deterministic lines locally | 9 | Pending | |
 | 11 | Measurement: `p24b-post-1..3` (and a control if the kernel changed); `docs/experiments/phase-24b-results.md` | Exits 5, 6 and 8 met, or each miss recorded and taken back to design | 10 | Pending | |
 
@@ -1459,6 +1459,48 @@ Clarifications made during implementation (added by implementation commits).
       passed (1 145 tests), as did every other step, `NEXDB_LSM_TINY` included. The crash
       loop's workload is unchanged (its facet request only gained `position: 0`), so no
       campaign was run.
+12. **Item 9.** The model's `lines` facet index, the crash loop's band counts, the cross-check.
+    - **Model** (`tests/model`): `lines` gains `placed Timestamp NOT NULL` (slot 7;
+      `LineSpec::placed`, drawn like `at`; patches may name it). As accepted, earlier model
+      seeds no longer reproduce. `FacetTable::LinesFacet` addresses the five positions of
+      the `lines` facet index: `sku`, then `qty` (`Int64`, bounds 0, 5, 10), `price`
+      (`Decimal(12, 2)`, 0.00, 50.00, 100.00), `day` (`Date`, days 0 and 7) and `placed`
+      (`Timestamp`, 0 s and 50 s), all banded (`facet_bounds`). New DDL ops `CreateFacet`
+      (create and wait for the index) and `DropFacet`, generated at `facet_ratio / 40` per
+      step while `lines` is used. `FacetCounts` and `BitmapQuery` on `LinesFacet` carry band
+      numbers `0..=len`. The model computes codes with its own linear search
+      (`history::band_of`, never `Bands::band_of`). It predicts the engine's errors:
+      `UnknownIndex` when the snapshot's catalog predates the latest facet index, and
+      `NotCovered` once that index is dropped (`ModelTxn::facet_check`). While the index is
+      live, half of the generated `lines` facet ops address it; after a drop, a tenth do.
+    - **Engine target** (`crates/nexdb-txn/tests/common/mod.rs`): `create_facet` builds the
+      index from `facet_bounds` with `create_bitmap_index` and waits for it; `drop_facet`
+      drops it. Requests address `(index, p)` (`facet_at`); a live index that does not cover
+      an old snapshot falls back to the scan, as for the single-column indexes.
+    - **Differential** (`facet_histories_match_the_model_on_every_storage`): counted over a
+      fixed seed set (`fixed_seeds(150, 0x24b9)`), then 15 random seeds checked but not
+      counted. Six new kinds, each ≥ 5: create facet (837), drop facet (600), facet counts
+      with a banded position (45), facet bitmap scans with rows (45), reads after the drop
+      (30), reads before the creation (33); the Phase 24 kinds stay ≥ 20. The other
+      differential tests pass with the changed histories (the pinned ordered-index set's
+      smallest count stays 15).
+    - **Crash loop** (`check_side_band_counts`): after every recovery,
+      `facet_counts_filtered` over `side_v` with a random filter on `v` (position 0) and a
+      random band selection on `w` (position 1), counting both, equals the row store's
+      counts with the check's own bound search, and `bands` holds `[3, 10]`. Its generator
+      is seeded from the recovered timestamp, so the workload is unchanged (seed 31:
+      4 446 commits, 395 side updates, as before) and the pins hold.
+    - **Cross-check** (`crates/nexdb-txn/tests/facet_cross_check.rs`, three storages): a
+      seven-position index (brand, category, color, size, material, `price` `Decimal(14, 2)`
+      banded at six bounds, `stock` banded at `[1]`) and seven single-column indexes over
+      client-maintained `price_band` and `stock_band`. After every commit of a random history
+      (inserts, updates, price, stock and plain patches, deletes; complete GC prunes now and
+      then), each position's D equals the matching single index's D
+      (`Engine::index_dirty_rows`, `#[doc(hidden)]`), and random requests give equal counts at
+      the current and a pinned snapshot.
+    - **Campaign** (local, `release-checked`, `crash --rows 300 --iterations 2`): seeds
+      1000–1199 × reference, LSM, column-primary × `--async-percent 0` and `50`:
+      **1 200 runs, 0 failures**, each recovery running the band-count check.
 
 ## Review log
 
@@ -1526,6 +1568,7 @@ Clarifications made during implementation (added by implementation commits).
 | 7 | agent review (low) | `BitmapScan` and `Estimate::rows` docs said "index" | "Position" (note 11) |
 | 8 | agent review (low, optional) | `explain_facets` on `Scan` did not name the band columns' positions | `Bands` line (note 11) |
 | 7 | agent review (low, optional) | The pinned differential lost its random seeds | `n / 10` random seeds per storage, not counted (note 11) |
+| 9 | implementation (deviation) | Facet reads after a drop need ops generated while the index is dropped | After a `DropFacet`, a tenth of the `lines` facet ops still address the facet index (all targets answer `NotCovered`); the facet differential counts over a fixed seed set (note 12) |
 
 ## Retro
 
