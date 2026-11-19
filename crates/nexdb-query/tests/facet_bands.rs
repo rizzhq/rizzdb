@@ -17,7 +17,7 @@ use nexdb_core::{
     TableId, Value,
 };
 use nexdb_log::SimVfs;
-use nexdb_query::{FacetPath, FacetQuery, Scan, execute, explain, explain_facets, facets};
+use nexdb_query::{FacetBy, FacetPath, FacetQuery, Scan, execute, explain, explain_facets, facets};
 use nexdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -210,7 +210,7 @@ fn random_query(rng: &mut ChaCha8Rng) -> FacetQuery {
 /// addresses `name` by band.
 fn code(q: &FacetQuery, row: &[Value], name: &str) -> Value {
     let v = row[slot(name)].clone();
-    match (q.banded.iter().any(|b| b == name), &v) {
+    match (q.banded().contains(&name), &v) {
         (true, Value::Int64(n)) => Value::Int64(band(bounds(name).unwrap(), *n)),
         _ => v,
     }
@@ -257,14 +257,14 @@ fn oracle(tx: &Txn<'_>, q: &FacetQuery) -> Answer {
     let meets = |row: &[Value], skip: Option<&str>| {
         q.selections
             .iter()
-            .filter(|(c, _)| Some(c.as_str()) != skip)
-            .all(|(c, values)| values.contains(&code(q, row, c)))
+            .filter(|(c, ..)| Some(c.as_str()) != skip)
+            .all(|(c, values, _)| values.contains(&code(q, row, c)))
     };
     let matched = rows.iter().filter(|r| meets(r, None)).count();
     let columns = q
         .counts
         .iter()
-        .map(|c| {
+        .map(|(c, _)| {
             let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
             for r in rows.iter().filter(|r| meets(r, Some(c))) {
                 *counts.entry(code(q, r, c)).or_default() += 1;
@@ -275,8 +275,8 @@ fn oracle(tx: &Txn<'_>, q: &FacetQuery) -> Answer {
     let bands = q
         .counts
         .iter()
-        .map(|c| {
-            q.banded.contains(c).then(|| {
+        .map(|(c, by)| {
+            (*by == FacetBy::Band).then(|| {
                 bounds(c)
                     .unwrap()
                     .iter()
@@ -297,8 +297,75 @@ fn answer(got: nexdb_txn::FacetCounts) -> Answer {
     (got.matched, got.columns, bands)
 }
 
-/// Every path for `q` answers like the oracle (a forced path that cannot answer `q` refuses
-/// it); returns the automatic path and the forced paths that answered.
+/// Whether a column has a bitmap index position for `by` in [`engine`]'s indexes: every
+/// column but `stock` unbanded, `price` and `stock` banded.
+fn has_position(name: &str, by: FacetBy) -> bool {
+    match by {
+        FacetBy::Value => name != "stock",
+        FacetBy::Band => bounds(name).is_some(),
+    }
+}
+
+/// Whether a top-level filter conjunct is a bitmap condition: an equality or an `OR` of
+/// equalities on one column with an unbanded position that `q` does not use by band.
+fn is_condition(q: &FacetQuery, e: &Expr) -> bool {
+    fn equalities<'e>(e: &'e Expr, out: &mut Vec<&'e str>) -> bool {
+        match e {
+            Expr::Or(a, b) => equalities(a, out) && equalities(b, out),
+            Expr::Cmp(nexdb_core::query::CmpOp::Eq, a, b) => match (&**a, &**b) {
+                (Expr::Column(c), Expr::Literal(_)) => {
+                    out.push(c);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    let mut columns = Vec::new();
+    equalities(e, &mut columns)
+        && columns.windows(2).all(|w| w[0] == w[1])
+        && has_position(columns[0], FacetBy::Value)
+        && !q.banded().contains(&columns[0])
+}
+
+/// The top-level conjuncts of `q`'s filter.
+fn conjuncts(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::And(a, b) => {
+            let mut out = conjuncts(a);
+            out.extend(conjuncts(b));
+            out
+        }
+        e => vec![e],
+    }
+}
+
+/// Whether forced `path` can answer `q` (the test's own rule): `Scan` always; `Fetch` when
+/// every selection and count has a position; `Bitmap` when also every filter conjunct is a
+/// bitmap condition (no residual).
+fn answerable(q: &FacetQuery, path: FacetPath) -> bool {
+    let positions = q
+        .selections
+        .iter()
+        .map(|(c, _, by)| (c, *by))
+        .chain(q.counts.iter().map(|(c, by)| (c, *by)))
+        .all(|(c, by)| has_position(c, by));
+    match path {
+        FacetPath::Scan => true,
+        FacetPath::Fetch => positions,
+        FacetPath::Bitmap => {
+            positions
+                && q.filter
+                    .as_ref()
+                    .is_none_or(|f| conjuncts(f).into_iter().all(|e| is_condition(q, e)))
+        }
+    }
+}
+
+/// Every path for `q` answers like the oracle, and a forced path refuses `q` exactly when the
+/// test's rule says it cannot answer it (review of items 7–8, L2); returns the automatic path
+/// and the forced paths that answered.
 fn check(tx: &Txn<'_>, q: &FacetQuery, what: &str) -> (FacetPath, Vec<FacetPath>) {
     let want = oracle(tx, q);
     let (got, auto) = facets(tx, q).unwrap();
@@ -306,8 +373,9 @@ fn check(tx: &Txn<'_>, q: &FacetQuery, what: &str) -> (FacetPath, Vec<FacetPath>
     let mut answered = Vec::new();
     for path in [FacetPath::Bitmap, FacetPath::Fetch, FacetPath::Scan] {
         match facets(tx, &q.clone().force(path)) {
-            Err(Error::InvalidQuery { .. }) if path != FacetPath::Scan => {}
+            Err(Error::InvalidQuery { .. }) if !answerable(q, path) => {}
             got => {
+                assert!(answerable(q, path), "{what} {path:?} answered: {q:?}");
                 let (got, by) = got.unwrap();
                 assert_eq!(by, path, "{what}");
                 assert_eq!(answer(got), want, "{what} {path:?}: {q:?}");
@@ -363,7 +431,7 @@ fn band_queries_equal_the_oracle_on_every_path(storage: RowStorage) {
                 for (txn, what) in [(&pinned, "pinned"), (&tx, "own")] {
                     let what = format!("{storage:?} seed {seed} round {round} q {q} {what}");
                     let (_, answered) = check(txn, &query, &what);
-                    if !query.banded.is_empty() && answered.len() == 3 {
+                    if !query.banded().is_empty() && answered.len() == 3 {
                         banded_on_all += 1;
                     }
                 }
@@ -547,5 +615,54 @@ fn explain_facets_names_positions_and_bands() {
     assert_eq!(
         explain_facets(&tx, &raw).unwrap(),
         "Facets Fetch products counts=[brand] est=0\n  Positions products_facets[0] brand\n  Filter (price = 10)\n"
+    );
+}
+
+/// Review of items 7–8 (M1): one query uses a column by value or by band, never both. A raw
+/// selection with a band count, a raw count with a band selection, and a raw and a band count
+/// of one column are `InvalidQuery` on every path (before, the first read the value 1 as band
+/// 1, the second counted bands for a raw count, the third counted twice).
+#[test]
+fn a_column_used_by_value_and_by_band_is_refused() {
+    let (e, _) = engine(RowStorage::Reference, 4);
+    let tx = e.begin();
+    for q in [
+        FacetQuery::table("p")
+            .select("stock", vec![Value::Int64(1)])
+            .count("a")
+            .count_bands("stock"),
+        FacetQuery::table("p")
+            .count("price")
+            .select_bands("price", vec![0]),
+        FacetQuery::table("p").count_bands("price").count("price"),
+    ] {
+        for force in [
+            None,
+            Some(FacetPath::Bitmap),
+            Some(FacetPath::Fetch),
+            Some(FacetPath::Scan),
+        ] {
+            let q = match force {
+                Some(p) => q.clone().force(p),
+                None => q.clone(),
+            };
+            match facets(&tx, &q) {
+                Err(Error::InvalidQuery { message }) => {
+                    assert!(message.contains("both by value and by band"), "{message}");
+                }
+                other => panic!("{q:?}: {other:?}"),
+            }
+        }
+    }
+    // One way per column is fine, also when a raw filter names the band-counted column.
+    let q = FacetQuery::table("p")
+        .filter(col("price").lt(lit(50_i64)))
+        .select_bands("stock", vec![1])
+        .count_bands("price");
+    assert_eq!(answer(facets(&tx, &q).unwrap().0), oracle(&tx, &q));
+    assert_eq!(
+        explain_facets(&tx, &q.force(FacetPath::Scan)).unwrap(),
+        "Facets Scan p counts=[price bands] (forced)\n  Selections stock bands in (1)\n  \
+         Bands f[1] price bands(4), f[2] stock bands(2)\n  Filter (price < 50)\n"
     );
 }

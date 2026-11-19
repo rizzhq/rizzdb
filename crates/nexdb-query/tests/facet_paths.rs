@@ -253,14 +253,14 @@ fn oracle(tx: &Txn<'_>, q: &FacetQuery) -> (usize, Vec<Vec<(Value, usize)>>) {
     let meets = |row: &[Value], skip: Option<&str>| {
         q.selections
             .iter()
-            .filter(|(c, _)| Some(c.as_str()) != skip)
-            .all(|(c, values)| values.contains(&row[slot(c)]))
+            .filter(|(c, ..)| Some(c.as_str()) != skip)
+            .all(|(c, values, _)| values.contains(&row[slot(c)]))
     };
     let matched = rows.iter().filter(|r| meets(r, None)).count();
     let columns = q
         .counts
         .iter()
-        .map(|c| {
+        .map(|(c, _)| {
             let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
             for r in rows.iter().filter(|r| meets(r, Some(c))) {
                 *counts.entry(r[slot(c)].clone()).or_default() += 1;
@@ -271,7 +271,63 @@ fn oracle(tx: &Txn<'_>, q: &FacetQuery) -> (usize, Vec<Vec<(Value, usize)>>) {
     (matched, columns)
 }
 
-/// Every path for `q` answers like the oracle; returns the automatic path.
+/// The top-level conjuncts of a filter.
+fn conjuncts(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::And(a, b) => {
+            let mut out = conjuncts(a);
+            out.extend(conjuncts(b));
+            out
+        }
+        e => vec![e],
+    }
+}
+
+/// Whether a conjunct is a bitmap condition: an equality or an `OR` of equalities on one
+/// indexed column.
+fn is_condition(e: &Expr) -> bool {
+    fn equalities<'e>(e: &'e Expr, out: &mut Vec<&'e str>) -> bool {
+        match e {
+            Expr::Or(a, b) => equalities(a, out) && equalities(b, out),
+            Expr::Cmp(CmpOp::Eq, a, b) => match (&**a, &**b) {
+                (Expr::Column(c), Expr::Literal(v)) if *v != Value::Null => {
+                    out.push(c);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    let mut columns = Vec::new();
+    equalities(e, &mut columns)
+        && columns.windows(2).all(|w| w[0] == w[1])
+        && INDEXED.contains(&slot(columns[0]))
+}
+
+/// Whether forced `path` can answer `q` (the test's own rule, review of items 7–8, L2):
+/// `Scan` always; `Fetch` when every selected and counted column is indexed and the request
+/// names an index (a condition, selection or count); `Bitmap` when also no conjunct is
+/// residual.
+fn answerable(q: &FacetQuery, path: FacetPath) -> bool {
+    let conds: Vec<&Expr> = q.filter.as_ref().map(conjuncts).unwrap_or_default();
+    let indexed = q
+        .selections
+        .iter()
+        .map(|(c, ..)| c)
+        .chain(q.counts.iter().map(|(c, _)| c))
+        .all(|c| INDEXED.contains(&slot(c)));
+    let names_index =
+        !q.selections.is_empty() || !q.counts.is_empty() || conds.iter().any(|e| is_condition(e));
+    match path {
+        FacetPath::Scan => true,
+        FacetPath::Fetch => indexed && names_index,
+        FacetPath::Bitmap => indexed && names_index && conds.iter().all(|e| is_condition(e)),
+    }
+}
+
+/// Every path for `q` answers like the oracle, and a forced path refuses `q` exactly when
+/// [`answerable`] says it cannot answer it; returns the automatic path.
 fn check(tx: &Txn<'_>, q: &FacetQuery, what: &str) -> FacetPath {
     let want = oracle(tx, q);
     let (got, auto) = facets(tx, q).unwrap();
@@ -284,8 +340,9 @@ fn check(tx: &Txn<'_>, q: &FacetQuery, what: &str) -> FacetPath {
         match facets(tx, &q.clone().force(path)) {
             // A path that cannot answer `q` (a residual on `Bitmap`, a column without a
             // bitmap index, or no index at all) refuses it.
-            Err(Error::InvalidQuery { .. }) if path != FacetPath::Scan => {}
+            Err(Error::InvalidQuery { .. }) if !answerable(q, path) => {}
             got => {
+                assert!(answerable(q, path), "{what} {path:?} answered: {q:?}");
                 let (got, answered) = got.unwrap();
                 assert_eq!(answered, path, "{what}");
                 assert_eq!((got.matched, got.columns), want, "{what} {path:?}: {q:?}");
