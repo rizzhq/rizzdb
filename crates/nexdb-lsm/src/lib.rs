@@ -11,6 +11,7 @@ pub mod colblock;
 pub mod compact;
 pub mod encoding;
 pub mod flush;
+pub mod group;
 pub mod hash;
 pub mod iter;
 pub mod key;

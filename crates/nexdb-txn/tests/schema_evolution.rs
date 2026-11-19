@@ -510,8 +510,8 @@ fn lsm_and_column_tables_evolve_like_the_reference() {
 
 fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
     let mut lsm = nexdb_txn::LsmConfig::tiny();
-    lsm.max_block_entries = 16;
-    lsm.column_block_bytes = 256;
+    lsm.group_entries = [16, 16];
+    lsm.group_bytes = [256, 256];
     let cfg = EngineConfig {
         row_storage: storage,
         lsm,
@@ -739,8 +739,8 @@ fn a_drop_before_a_reopen_is_removed_after_it() {
 fn ddl_crashed_at_every_operation() {
     for storage in [RowStorage::Lsm, RowStorage::Column] {
         let mut lsm = nexdb_txn::LsmConfig::tiny();
-        lsm.max_block_entries = 16;
-        lsm.column_block_bytes = 256;
+        lsm.group_entries = [16, 16];
+        lsm.group_bytes = [256, 256];
         let cfg = EngineConfig {
             row_storage: storage,
             lsm,

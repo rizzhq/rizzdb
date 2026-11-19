@@ -1,0 +1,652 @@
+//! Phase 25a item A4: run format 2's row groups (exit 1; test plan "Groups and runs"): group
+//! boundaries and continuations, the hard cap, the estimate's determinism, the exact directory,
+//! the directory's golden bytes, one rejection per group rule, and the refusal of a format-1
+//! column run.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nexdb_core::{DataType, Error, Row, TableId, Timestamp, Value};
+use nexdb_log::files::{FileId, FileKind, file_name};
+use nexdb_log::manifest::RunRef;
+use nexdb_log::{SimVfs, Vfs};
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec, Zone, zoned};
+use nexdb_lsm::encoding::PackedU64;
+use nexdb_lsm::group::{CheckedGroup, GroupMeta, MAX_GROUP_ENTRIES};
+use nexdb_lsm::key::row_key;
+use nexdb_lsm::run::encode_row_value;
+use nexdb_lsm::{RunCursor, RunHandle, RunOptions, RunValue, RunWriter, Seek, Tree, key_hash};
+use proptest::prelude::*;
+
+const TABLE: TableId = TableId::new(7);
+
+type Entry = (u64, u64, Option<Row>);
+
+fn spec(data_type: DataType, nullable: bool) -> ColumnSpec {
+    ColumnSpec {
+        data_type,
+        nullable,
+    }
+}
+
+fn specs() -> Arc<[ColumnSpec]> {
+    vec![spec(DataType::Int64, false), spec(DataType::Text, true)].into()
+}
+
+fn row(n: i64) -> Row {
+    Row::new(vec![Value::Int64(n), Value::text(&format!("v{}", n % 7))])
+}
+
+fn options(group_entries: usize, group_bytes: usize, max: usize) -> RunOptions {
+    RunOptions {
+        format: BlockFormat::Columns(specs()),
+        group_entries,
+        group_bytes,
+        max_group_entries: max,
+        ..RunOptions::default()
+    }
+}
+
+fn write_with(vfs: &dyn Vfs, specs: Arc<[ColumnSpec]>, entries: &[Entry], o: RunOptions) -> RunRef {
+    let slots = u32::try_from(specs.len()).unwrap();
+    let o = RunOptions {
+        format: BlockFormat::Columns(specs),
+        ..o
+    };
+    let mut w = RunWriter::new(vfs, FileId(5), Tree::Rows, TABLE, slots, o).unwrap();
+    for (s, t, r) in entries {
+        let v = r.as_ref().map(encode_row_value);
+        w.push(&row_key(*s), Timestamp::new(*t), v.as_deref())
+            .unwrap();
+    }
+    w.finish().unwrap()
+}
+
+fn write(vfs: &dyn Vfs, entries: &[Entry], o: RunOptions) -> RunRef {
+    write_with(vfs, specs(), entries, o)
+}
+
+fn open_with(
+    vfs: &dyn Vfs,
+    run: &RunRef,
+    specs: Arc<[ColumnSpec]>,
+) -> nexdb_core::Result<RunHandle> {
+    RunHandle::open_format(vfs, run, Tree::Rows, TABLE, &BlockFormat::Columns(specs))
+}
+
+fn open(vfs: &dyn Vfs, run: &RunRef) -> nexdb_core::Result<RunHandle> {
+    open_with(vfs, run, specs())
+}
+
+fn collect(h: &Arc<RunHandle>) -> Vec<Entry> {
+    let mut c = RunCursor::seek(h.clone(), Seek::First).unwrap();
+    let mut out = Vec::new();
+    while let Some(e) = c.entry() {
+        let seq = u64::from_be_bytes(e.key.try_into().unwrap());
+        let r = e.value.map(|v| match v {
+            RunValue::Row(r) => r.clone(),
+            RunValue::Owner(_) => panic!("a row tree"),
+        });
+        out.push((seq, e.ts.get(), r));
+        c.advance().unwrap();
+    }
+    out
+}
+
+/// `versions` versions (ts descending) of each sequence in `seqs`.
+fn versions(seqs: impl IntoIterator<Item = u64>, versions: u64) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for s in seqs {
+        for v in 0..versions {
+            out.push((s, 1_000 - v, Some(row(i64::try_from(s * 10 + v).unwrap()))));
+        }
+    }
+    out
+}
+
+/// Every group's directory entry, and their sizes.
+fn groups(h: &RunHandle) -> Vec<GroupMeta> {
+    h.groups().to_vec()
+}
+
+/// Exit 1 (fails before: Phase 15 blocks closed at 1 024 entries inside a sequence): groups
+/// split only between sequences, at `group_entries`.
+#[test]
+fn groups_split_between_sequences() {
+    let vfs = SimVfs::new(1);
+    let entries = versions(0..200, 3);
+    let run = write(&vfs, &entries, options(16, 1 << 20, 1 << 10));
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    let g = groups(&h);
+    assert!(g.len() > 10);
+    for w in g.windows(2) {
+        assert!(w[0].last_seq < w[1].first_seq, "{w:?}");
+        assert!(!w[0].continued && !w[1].continues);
+    }
+    // 16 entries reached inside the sixth sequence: the group takes all 18.
+    assert!(g[..g.len() - 1].iter().all(|m| m.entries == 18), "{g:?}");
+    assert_eq!(collect(&h), entries);
+}
+
+/// A sequence with more versions than the target stays in one group.
+#[test]
+fn a_hot_sequence_stays_in_one_group() {
+    let vfs = SimVfs::new(1);
+    let mut entries = versions([1], 300);
+    entries.extend(versions(2..10, 1));
+    let run = write(&vfs, &entries, options(16, 1 << 20, 1 << 10));
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    let g = groups(&h);
+    assert_eq!(g[0].entries, 300);
+    assert_eq!((g[0].first_seq, g[0].last_seq), (1, 1));
+    assert_eq!(collect(&h), entries);
+}
+
+/// R2-M3 (lowered bound 64, targets 16): a sequence above the bound continues across groups
+/// with both flags, every group at most the bound; cursors and point reads see every version.
+#[test]
+fn a_sequence_above_the_bound_continues() {
+    let vfs = SimVfs::new(1);
+    let mut entries = versions([1], 200);
+    entries.extend(versions(2..4, 2));
+    let run = write(&vfs, &entries, options(16, 1 << 20, 64));
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    let g = groups(&h);
+    assert_eq!(
+        g.iter().map(|m| m.entries).collect::<Vec<_>>()[..4],
+        [64, 64, 64, 8 + 4]
+    );
+    assert!(g[0].continued && !g[0].continues);
+    assert!(g[1].continues && g[1].continued);
+    assert!(g[3].continues && !g[3].continued);
+    assert!(g.iter().all(|m| !m.clean || (!m.continues && !m.continued)));
+    assert_eq!(collect(&h), entries);
+    let key = row_key(1);
+    for at in [1_000u64, 950, 870, 805, 801] {
+        let got = h.get(&key, key_hash(&key), Timestamp::new(at)).unwrap();
+        assert_eq!(got.map(|(t, _)| t.get()), Some(at), "at {at}");
+    }
+}
+
+/// R2-M2: a hot sequence that follows other entries continues once the group's entries reach
+/// the bound, whatever share of them that sequence holds.
+#[test]
+fn continuation_starts_when_the_group_reaches_the_bound() {
+    let vfs = SimVfs::new(1);
+    let mut entries = versions(0..50, 1);
+    entries.extend(versions([50], 40));
+    let run = write(&vfs, &entries, options(64, 1 << 20, 64));
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    let g = groups(&h);
+    assert_eq!(g[0].entries, 64);
+    assert!(g[0].continued, "{g:?}");
+    assert_eq!((g[1].first_seq, g[1].entries), (50, 26));
+    assert!(g[1].continues);
+    assert_eq!(collect(&h), entries);
+}
+
+/// R3-M5: tiny settings (16 and 64, the bound 128) continue at 128.
+#[test]
+fn tiny_settings_continue_at_128() {
+    let vfs = SimVfs::new(1);
+    let entries = versions([7], 300);
+    for target in [16, 64] {
+        let run = write(&vfs, &entries, options(target, 1 << 10, 128));
+        let h = open(&vfs, &run).unwrap();
+        let sizes: Vec<u32> = groups(&h).iter().map(|m| m.entries).collect();
+        assert_eq!(sizes, [128, 128, 44], "target {target}");
+        vfs.remove(&file_name(FileId(5), FileKind::Run)).unwrap();
+    }
+}
+
+/// R3-M5: a bound below the target, or above the format's 2^20, is refused.
+#[test]
+fn max_group_entries_below_the_deep_target_is_refused() {
+    let vfs = SimVfs::new(1);
+    for o in [
+        options(64, 1 << 10, 32),
+        options(16, 1 << 10, MAX_GROUP_ENTRIES + 1),
+    ] {
+        match RunWriter::new(&vfs, FileId(9), Tree::Rows, TABLE, 2, o) {
+            Err(Error::Unsupported { message }) => assert!(message.contains("max_group_entries")),
+            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+fn entries_strategy() -> impl Strategy<Value = Vec<Entry>> {
+    proptest::collection::vec(
+        (
+            0u64..60,
+            1u64..40,
+            proptest::option::weighted(0.85, 0i64..1_000),
+        ),
+        1..400,
+    )
+    .prop_map(|raw| {
+        let map: BTreeMap<(u64, std::cmp::Reverse<u64>), Option<Row>> = raw
+            .into_iter()
+            .map(|(s, t, v)| ((s, std::cmp::Reverse(t)), v.map(row)))
+            .collect();
+        map.into_iter().map(|((s, t), r)| (s, t.0, r)).collect()
+    })
+}
+
+/// The directory entry recomputed from a group's chunks.
+fn recomputed(g: &CheckedGroup, specs: &[ColumnSpec], m: &GroupMeta) -> GroupMeta {
+    let k = &g.keys;
+    let n = k.sequences.len();
+    let distinct = 1
+        + (1..n)
+            .filter(|i| k.sequences[*i] != k.sequences[i - 1])
+            .count();
+    let puts = k.puts.iter().filter(|p| **p).count();
+    let mut zones = Vec::new();
+    for (c, col) in g.columns.iter().enumerate() {
+        if zoned(specs[c].data_type) {
+            let present: Vec<Value> = (0..col.len())
+                .map(|j| col.get(j))
+                .filter(|v| *v != Value::Null)
+                .collect();
+            let refs: Vec<&Value> = present.iter().collect();
+            zones.push(Zone::of(
+                &refs,
+                u32::try_from(col.len() - present.len()).unwrap(),
+            ));
+        }
+    }
+    GroupMeta {
+        first_seq: k.sequences[0],
+        last_seq: k.sequences[n - 1],
+        entries: u32::try_from(n).unwrap(),
+        distinct: u32::try_from(distinct).unwrap(),
+        puts: u32::try_from(puts).unwrap(),
+        clean: distinct == n && puts == n && !m.continues && !m.continued,
+        continues: m.continues,
+        continued: m.continued,
+        min_ts: *k.ts.iter().min().unwrap(),
+        max_ts: *k.ts.iter().max().unwrap(),
+        slots: u16::try_from(g.columns.len()).unwrap(),
+        chunk_lens: m.chunk_lens.clone(),
+        zones: zones.into(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// R2-M3: no group exceeds `max_group_entries`; and the directory is exact (exit 1): every
+    /// group's entry equals the one recomputed from its chunks; the run round-trips.
+    #[test]
+    fn no_group_exceeds_max_group_entries(
+        entries in entries_strategy(),
+        (target, max) in prop_oneof![Just((2usize, 2usize)), Just((4, 8)), Just((16, 16)), Just((16, 64))],
+        bytes in prop_oneof![Just(64usize), Just(1 << 20)],
+    ) {
+        let vfs = SimVfs::new(1);
+        let run = write(&vfs, &entries, options(target, bytes, max));
+        let h = Arc::new(open(&vfs, &run).unwrap());
+        for (i, m) in h.groups().iter().enumerate() {
+            prop_assert!(m.entries as usize <= max);
+            let block = h.read_block(i).unwrap();
+            let g = block.column_block().unwrap();
+            prop_assert_eq!(&recomputed(g, &specs(), m), m);
+        }
+        prop_assert_eq!(collect(&h), entries);
+    }
+}
+
+/// `order_lines`'s and `sel_col`'s schemas with values like the bench's.
+/// A schema and its row generator.
+type Schema = (Arc<[ColumnSpec]>, Box<dyn Fn(u64) -> Row>);
+
+fn bench_schemas() -> [Schema; 2] {
+    let money = DataType::decimal(14, 2).unwrap();
+    let lines: Arc<[ColumnSpec]> = vec![
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(money, false),
+        spec(money, false),
+        spec(DataType::Date, false),
+    ]
+    .into();
+    let mix = |i: u64, k: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11) % k;
+    let line = move |i: u64| {
+        let qty = 1 + mix(i, 3);
+        let price = 300 + mix(i ^ 1, 79_700);
+        Row::new(vec![
+            Value::Int64(i64::try_from(i / 3).unwrap()),
+            Value::Int64(i64::try_from(i % 3).unwrap()),
+            Value::Int64(i64::try_from(mix(i ^ 2, 200_000)).unwrap()),
+            Value::Int64(i64::try_from(mix(i ^ 3, 500)).unwrap()),
+            Value::Int64(i64::try_from(qty).unwrap()),
+            Value::decimal(i64::try_from(price).unwrap(), 2).unwrap(),
+            Value::decimal(i64::try_from(qty * price).unwrap(), 2).unwrap(),
+            Value::date_days(i32::try_from(20_000 - mix(i ^ 4, 365)).unwrap()).unwrap(),
+        ])
+    };
+    let sel: Arc<[ColumnSpec]> = vec![
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Int64, false),
+        spec(DataType::Text, false),
+    ]
+    .into();
+    let sel_row = move |i: u64| {
+        let id = i64::try_from(i).unwrap();
+        Row::new(vec![
+            Value::Int64(id),
+            Value::Int64(i64::try_from(mix(i, 7)).unwrap()),
+            Value::Int64(i64::try_from(mix(i ^ 1, 2)).unwrap()),
+            Value::Int64(i64::try_from(mix(i ^ 2, 20)).unwrap()),
+            Value::Int64(i64::try_from(mix(i ^ 3, 2)).unwrap()),
+            Value::text(&format!("row {id:>9} of the sweep")),
+        ])
+    };
+    [(lines, Box::new(line)), (sel, Box::new(sel_row))]
+}
+
+/// Decision 3 and R3-L1: the estimate closes groups deterministically: `order_lines` at the
+/// shallow target's 4 096 entries and deep near 38 500, `sel_col` near 1 830 and 14 600–14 900
+/// (the spec's table, give or take the generator), the same sizes on every write.
+#[test]
+fn estimate_closes_groups_deterministically() {
+    let [(lines, line), (sel, sel_row)] = bench_schemas();
+    let size_of = |s: &Arc<[ColumnSpec]>, make: &dyn Fn(u64) -> Row, n: u64, deep: bool| {
+        let vfs = SimVfs::new(1);
+        let k = usize::from(deep);
+        let o = RunOptions {
+            group_entries: nexdb_lsm::run::DEFAULT_GROUP_ENTRIES[k],
+            group_bytes: nexdb_lsm::run::DEFAULT_GROUP_BYTES[k],
+            ..RunOptions::default()
+        };
+        let entries: Vec<Entry> = (1..=n).map(|i| (i, 3, Some(make(i)))).collect();
+        let run = write_with(&vfs, s.clone(), &entries, o);
+        let h = open_with(&vfs, &run, s.clone()).unwrap();
+        h.groups().iter().map(|m| m.entries).collect::<Vec<u32>>()
+    };
+    let shallow_lines = size_of(&lines, &*line, 20_000, false);
+    assert!(
+        shallow_lines[..4].iter().all(|e| *e == 4_096),
+        "{shallow_lines:?}"
+    );
+    let deep_lines = size_of(&lines, &*line, 45_000, true);
+    assert!((30_000..=45_000).contains(&deep_lines[0]), "{deep_lines:?}");
+    let shallow_sel = size_of(&sel, &*sel_row, 10_000, false);
+    assert!((1_700..=1_950).contains(&shallow_sel[0]), "{shallow_sel:?}");
+    let deep_sel = size_of(&sel, &*sel_row, 16_000, true);
+    assert!((13_500..=15_500).contains(&deep_sel[0]), "{deep_sel:?}");
+    assert_eq!(
+        size_of(&sel, &*sel_row, 16_000, true),
+        deep_sel,
+        "deterministic"
+    );
+    eprintln!(
+        "order_lines: shallow {}, deep {}; sel_col: shallow {}, deep {}",
+        shallow_lines[0], deep_lines[0], shallow_sel[0], deep_sel[0]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Golden bytes and rejections
+
+/// The run's file bytes.
+fn content(vfs: &SimVfs) -> Vec<u8> {
+    let f = vfs.open(&file_name(FileId(5), FileKind::Run)).unwrap();
+    f.read_all().unwrap()
+}
+
+/// The directory block's range in a run file.
+fn dir_range(bytes: &[u8]) -> std::ops::Range<usize> {
+    let footer = bytes.len() - 64;
+    let len = u32::from_le_bytes(bytes[footer + 24..footer + 28].try_into().unwrap()) as usize;
+    footer - len..footer
+}
+
+/// `bytes` with the meta CRC and the footer CRC recomputed, written back; the new `RunRef`.
+fn resealed(vfs: &SimVfs, run: &RunRef, mut bytes: Vec<u8>) -> RunRef {
+    let footer = bytes.len() - 64;
+    let index_at = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
+    let meta_crc = crc32c::crc32c(&bytes[index_at..footer]);
+    bytes[footer + 40..footer + 44].copy_from_slice(&meta_crc.to_le_bytes());
+    let crc = crc32c::crc32c(&bytes[footer..footer + 60]);
+    bytes[footer + 60..footer + 64].copy_from_slice(&crc.to_le_bytes());
+    let name = file_name(FileId(5), FileKind::Run);
+    vfs.remove(&name).unwrap();
+    let mut f = vfs.create(&name).unwrap();
+    f.append(&bytes).unwrap();
+    f.sync().unwrap();
+    let mut r = run.clone();
+    r.file.footer_crc = crc;
+    r
+}
+
+/// Rewrites one chunk of group 0 (its CRC recomputed) at `range` in the file.
+fn rechunked(bytes: &mut [u8], range: std::ops::Range<usize>, chunk: &[u8]) {
+    assert_eq!(chunk.len(), range.len());
+    bytes[range].copy_from_slice(chunk);
+}
+
+fn le(v: u64) -> [u8; 8] {
+    v.to_le_bytes()
+}
+
+/// Exit 1 (golden bytes, by hand): the directory of a clean group of two sequences and one of
+/// two versions with a tombstone, continuing across a lowered bound, and their key chunks.
+#[test]
+fn row_group_golden_bytes() {
+    let vfs = SimVfs::new(1);
+    let s: Arc<[ColumnSpec]> = vec![spec(DataType::Int64, false)].into();
+    let r = |n: i64| Some(Row::new(vec![Value::Int64(n)]));
+    // Group 0: (10, 5, 7), (11, 5, 8): clean. Group 1: (12, 9, 1), (12, 8, tombstone),
+    // continued at the bound 2; group 2: (12, 7, 3), continues.
+    let entries: Vec<Entry> = vec![
+        (10, 5, r(7)),
+        (11, 5, r(8)),
+        (12, 9, r(1)),
+        (12, 8, None),
+        (12, 7, r(3)),
+    ];
+    let o = RunOptions {
+        format: BlockFormat::Columns(s.clone()),
+        group_entries: 2,
+        group_bytes: 1 << 20,
+        max_group_entries: 2,
+        ..RunOptions::default()
+    };
+    let run = write_with(&vfs, s.clone(), &entries, o);
+    let bytes = content(&vfs);
+    let mut want = vec![3, 0, 0, 0]; // group_count
+    // Group 0: first_seq 10, entries 2, distinct 2, puts 2, clean, ts 5..5, 1 slot.
+    want.extend_from_slice(&le(10));
+    want.extend_from_slice(&[2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1]);
+    want.extend_from_slice(&le(5));
+    want.extend_from_slice(&le(5));
+    want.extend_from_slice(&[1, 0]);
+    // Chunk lengths: sequences 1 + 9 + 1 + 4, timestamps 1 + 9 + 0 + 4, no kinds, the slot
+    // 2 + 9 + 1 + 4.
+    for l in [15u32, 14, 0, 16] {
+        want.extend_from_slice(&l.to_le_bytes());
+    }
+    // The slot's zone: 0 NULLs, values, 7 and 8.
+    want.extend_from_slice(&[0, 0, 0, 0, 1]);
+    want.extend_from_slice(&7i64.to_le_bytes());
+    want.extend_from_slice(&8i64.to_le_bytes());
+    // Group 1: first_seq 12, entries 2, distinct 1, puts 1, continued (bit 2), ts 8..9.
+    want.extend_from_slice(&le(12));
+    want.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4]);
+    want.extend_from_slice(&le(8));
+    want.extend_from_slice(&le(9));
+    want.extend_from_slice(&[1, 0]);
+    // Sequences 1 + 9 + 0 + 4, timestamps 1 + 9 + 1 + 4, kinds 1 + 4, the slot 2 + 9 + 0 + 4.
+    for l in [14u32, 15, 5, 15] {
+        want.extend_from_slice(&l.to_le_bytes());
+    }
+    want.extend_from_slice(&[0, 0, 0, 0, 1]);
+    want.extend_from_slice(&1i64.to_le_bytes());
+    want.extend_from_slice(&1i64.to_le_bytes());
+    // Group 2: first_seq 12, entries 1, distinct 1, puts 1, continues (bit 1), ts 7..7.
+    want.extend_from_slice(&le(12));
+    want.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2]);
+    want.extend_from_slice(&le(7));
+    want.extend_from_slice(&le(7));
+    want.extend_from_slice(&[1, 0]);
+    for l in [14u32, 14, 5, 15] {
+        want.extend_from_slice(&l.to_le_bytes());
+    }
+    want.extend_from_slice(&[0, 0, 0, 0, 1]);
+    want.extend_from_slice(&3i64.to_le_bytes());
+    want.extend_from_slice(&3i64.to_le_bytes());
+    assert_eq!(&bytes[dir_range(&bytes)], &want[..]);
+    // Group 0's key chunks, by hand: FOR [10, 11] = base 10, width 1, 0b10; [5, 5] = base 5,
+    // width 0.
+    let g0 = 32..32 + 15 + 14;
+    let mut keys = vec![1];
+    keys.extend_from_slice(&le(10));
+    keys.extend_from_slice(&[1, 0b10]);
+    keys.extend_from_slice(&crc32c::crc32c(&keys).to_le_bytes());
+    let mut ts = vec![1];
+    ts.extend_from_slice(&le(5));
+    ts.push(0);
+    ts.extend_from_slice(&crc32c::crc32c(&ts).to_le_bytes());
+    assert_eq!(&bytes[g0], &[keys, ts].concat()[..]);
+    // Group 1's kinds chunk: put, tombstone → 0b01.
+    let h = Arc::new(open_with(&vfs, &run, s).unwrap());
+    let g1 = h.groups()[1].chunk_range(nexdb_lsm::group::ChunkId::Kinds);
+    let at = 32 + h.groups()[0].encoded_len();
+    assert_eq!(&bytes[at + g1.start..at + g1.end - 4], &[0b01]);
+    assert_eq!(collect(&h), entries);
+}
+
+/// G0 (decision 13): a format-1 column run (Phase 15's) is `StorageCorrupted` naming G0.
+#[test]
+fn format_1_column_run_is_corrupt_under_v6() {
+    let vfs = SimVfs::new(1);
+    let run = write(&vfs, &versions(0..4, 1), options(16, 1 << 20, 64));
+    let mut bytes = content(&vfs);
+    bytes[17] = 1;
+    let name = file_name(FileId(5), FileKind::Run);
+    vfs.remove(&name).unwrap();
+    vfs.create(&name).unwrap().append(&bytes).unwrap();
+    match open(&vfs, &run) {
+        Err(Error::StorageCorrupted { reason, .. }) => {
+            assert!(reason.starts_with("G0"), "{reason}")
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+fn corrupt_reason(r: nexdb_core::Result<impl Sized>) -> String {
+    match r {
+        Err(Error::StorageCorrupted { reason, .. }) => reason,
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("accepted"),
+    }
+}
+
+/// One rejection per group rule (G1–G5, G13 through the directory's zone, G15's clean flag):
+/// the directory is rewritten under recomputed meta and footer CRCs, a chunk under its own CRC.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn group_rules_reject() {
+    // Group 0: sequences 0..4 once (clean); group 1: sequence 4 with three versions.
+    let mut entries = versions(0..4, 1);
+    entries.extend(versions([4], 3));
+    let setup = || {
+        let vfs = SimVfs::new(1);
+        let run = write(&vfs, &entries, options(4, 1 << 20, 64));
+        let bytes = content(&vfs);
+        (vfs, run, bytes)
+    };
+    let dir_at = |b: &[u8]| dir_range(b).start + 4;
+    // Directory offsets of group 0's fields.
+    let (first_seq, n, distinct, flags, slots_at) = (0, 8, 12, 20, 37);
+    type Edit = Box<dyn Fn(&mut Vec<u8>, usize)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        ("G2", Box::new(move |b, d| b[d + flags] |= 8)),
+        (
+            "G2",
+            Box::new(move |b, d| b[d + n..d + n + 4].copy_from_slice(&0u32.to_le_bytes())),
+        ),
+        ("G2", Box::new(move |b, d| b[d + flags] ^= 1)), // clean cleared
+        ("G2", Box::new(move |b, d| b[d + flags] |= 2)), // the first group continues
+        (
+            "G2",
+            Box::new(move |b, d| b[d + first_seq..d + first_seq + 8].copy_from_slice(&le(9))),
+        ),
+        ("G2", Box::new(move |b, d| b[d + slots_at] = 3)),
+        (
+            "G1",
+            Box::new(move |b, d| {
+                let at = d + slots_at + 2;
+                let l = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+                b[at..at + 4].copy_from_slice(&(l + 1).to_le_bytes());
+            }),
+        ),
+        (
+            "G2",
+            Box::new(move |b, d| {
+                b[d + distinct..d + distinct + 4].copy_from_slice(&3u32.to_le_bytes());
+            }),
+        ),
+    ];
+    for (rule, edit) in cases {
+        let (vfs, run, mut bytes) = setup();
+        let d = dir_at(&bytes);
+        edit(&mut bytes, d);
+        let run = resealed(&vfs, &run, bytes);
+        let r = corrupt_reason(open(&vfs, &run));
+        assert!(r.contains(rule), "{rule}: {r}");
+    }
+    // Chunk rules, read at decode: G3 (a sequence that decreases), G4 (timestamps that do not
+    // descend within a sequence), G5 (the kinds' puts), the zone (G13).
+    let (vfs, run, bytes) = setup();
+    let h = open(&vfs, &run).unwrap();
+    let g = h.groups().to_vec();
+    let base1 = 32 + g[0].encoded_len();
+    drop(h);
+    let decode_err = |bytes: Vec<u8>| {
+        let run = resealed(&vfs, &run, bytes);
+        let h = open(&vfs, &run).unwrap();
+        let e = h.read_block(0).err().or_else(|| h.read_block(1).err());
+        match e {
+            Some(Error::StorageCorrupted { reason, .. }) => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    // G3: group 0's sequences [0, 1, 2, 3] → [0, 2, 1, 3] at the same width (the ends kept).
+    let mut b = bytes.clone();
+    let seqs = g[0].chunk_range(nexdb_lsm::group::ChunkId::Sequences);
+    let mut chunk = Vec::new();
+    PackedU64::encode(&[0, 2, 1, 3], &mut chunk);
+    rechunked(&mut b, 32 + seqs.start..32 + seqs.end, &chunk);
+    assert!(decode_err(b).starts_with("G3"));
+    // G4: group 1's timestamps [1000, 999, 998] → [1000, 1000, 998].
+    let mut b = bytes.clone();
+    let ts = g[1].chunk_range(nexdb_lsm::group::ChunkId::Timestamps);
+    let mut chunk = Vec::new();
+    PackedU64::encode(&[1_000, 1_000, 998], &mut chunk);
+    rechunked(&mut b, base1 + ts.start..base1 + ts.end, &chunk);
+    assert!(decode_err(b).starts_with("G4"));
+    // G5: group 1's kinds [1, 1, 1] → [1, 0, 1].
+    let mut b = bytes.clone();
+    let kinds = g[1].chunk_range(nexdb_lsm::group::ChunkId::Kinds);
+    let mut chunk = vec![0b101];
+    chunk.extend_from_slice(&crc32c::crc32c(&[0b101]).to_le_bytes());
+    rechunked(&mut b, base1 + kinds.start..base1 + kinds.end, &chunk);
+    assert!(decode_err(b).starts_with("G5"));
+    // G13 through the directory: group 0's Int64 zone minimum 0 → -1 (not tight).
+    let mut b = bytes.clone();
+    let d = dir_at(&b);
+    let zone_min = d + slots_at + 2 + 4 * 5 + 5;
+    b[zone_min..zone_min + 8].copy_from_slice(&(-1i64).to_le_bytes());
+    let r = decode_err(b);
+    assert!(r.contains("G13"), "{r}");
+}

@@ -520,7 +520,7 @@ fn byte_level_rules_are_named() {
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
     rejects(&bad, "CRC mismatch");
-    for format in [2, 3, 4, 6] {
+    for format in [2, 3, 4, 5] {
         let mut bad = good.clone();
         bad[7] = format;
         rejects(&resealed(bad), "magic");
@@ -821,10 +821,14 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let m = base();
     let good = m.encode().unwrap();
     let name = manifest_name(5);
-    assert_eq!(good[..8], MANIFEST_V5_MAGIC);
-    let mut format6 = good.clone();
-    format6[7] = 6;
-    let format6 = resealed(format6);
+    assert_eq!(good[..8], MANIFEST_V6_MAGIC);
+    let mut format7 = good.clone();
+    format7[7] = 7;
+    let format7 = resealed(format7);
+    // Phase 25a (decision 13): a format 5 manifest (before Phase 25a) is refused, never read.
+    let mut format5 = good.clone();
+    format5[..8].copy_from_slice(&MANIFEST_V5_MAGIC);
+    let format5 = resealed(format5);
     // Phase 24b (decision D2): a format 4 manifest (before Phase 24b) is refused, never read.
     let mut format4 = good.clone();
     format4[..8].copy_from_slice(&MANIFEST_V4_MAGIC);
@@ -876,7 +880,8 @@ fn unknown_versions_are_unsupported_not_invalid() {
         (&format2, MANIFEST_V2_UNSUPPORTED),
         (&format3, MANIFEST_V3_UNSUPPORTED),
         (&format4, MANIFEST_V4_UNSUPPORTED),
-        (&format6, "manifest format 6"),
+        (&format5, MANIFEST_V5_UNSUPPORTED),
+        (&format7, "manifest format 7"),
         (&kind_version, "entry 2: unknown kind_version 2 of kind 3"),
         (&kind, "entry 4: unknown kind 9"),
         (&kind6, "entry 4: unknown kind 6"),

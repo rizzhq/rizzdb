@@ -162,8 +162,10 @@ fn column_block_charge_bounds_the_materialized_size() {
     })
     .collect();
     let vfs = SimVfs::new(1);
+    // Phase 25a: groups of at most 1 024 entries, so the run holds several.
     let options = RunOptions {
         format: BlockFormat::Columns(specs.clone()),
+        group_entries: 1_024,
         ..RunOptions::default()
     };
     let mut w = RunWriter::new(&vfs, FileId(1), Tree::Rows, TableId::new(1), 5, options).unwrap();

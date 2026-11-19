@@ -31,9 +31,13 @@ pub const MANIFEST_V3_MAGIC: [u8; 8] = *b"NXMAN\0\0\x03";
 /// Format 4 manifest magic (Phase 23): recognized and refused (a database written before Phase
 /// 24b).
 pub const MANIFEST_V4_MAGIC: [u8; 8] = *b"NXMAN\0\0\x04";
-/// Format 5 manifest magic (Phase 24b): the format this binary writes and reads, in format 2's
-/// layout (a database of Phase 24b's formats: payload format 5, index file version 2).
+/// Format 5 manifest magic (Phase 24b): recognized and refused (a database written before Phase
+/// 25a: its column runs are Phase 15's format 1).
 pub const MANIFEST_V5_MAGIC: [u8; 8] = *b"NXMAN\0\0\x05";
+/// Format 6 manifest magic (Phase 25a, format generation A): the format this binary writes and
+/// reads, in format 2's layout (a database of Phase 25a's formats: column runs of run format 2,
+/// payload format 5, index file version 2).
+pub const MANIFEST_V6_MAGIC: [u8; 8] = *b"NXMAN\0\0\x06";
 /// The `kind_version` of every format 2 entry kind written by this binary.
 pub const ENTRY_KIND_VERSION: u8 = 1;
 /// Largest valid format 2 manifest.
@@ -534,13 +538,19 @@ pub const MANIFEST_V3_UNSUPPORTED: &str = "manifest v3, a database written befor
 pub const MANIFEST_V4_UNSUPPORTED: &str = "manifest v4, a database written before Phase 24b, \
      which this binary no longer reads (decision D2)";
 
+/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 5 manifest (a database
+/// written before Phase 25a, decision D2; Phase 25 decision 13).
+pub const MANIFEST_V5_UNSUPPORTED: &str = "manifest v5, a database written before Phase 25a, \
+     which this binary no longer reads (decision D2)";
+
 /// Whether an [`ManifestDecode::Unsupported`] reason is one of an older binary's manifest
-/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V4_UNSUPPORTED`]), not a newer one's.
+/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V5_UNSUPPORTED`]), not a newer one's.
 pub fn is_old_manifest_reason(reason: &str) -> bool {
     reason == MANIFEST_V1_UNSUPPORTED
         || reason == MANIFEST_V2_UNSUPPORTED
         || reason == MANIFEST_V3_UNSUPPORTED
         || reason == MANIFEST_V4_UNSUPPORTED
+        || reason == MANIFEST_V5_UNSUPPORTED
 }
 
 /// What decoding a manifest file found.
@@ -552,7 +562,7 @@ pub enum ManifestDecode {
     Invalid(String),
     /// CRC-valid, but written by a newer binary (an unknown format byte, or an entry with an
     /// unknown kind or `kind_version`), a format 1 manifest ([`MANIFEST_V1_UNSUPPORTED`]) or a
-    /// format 2 to 4 manifest ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V4_UNSUPPORTED`]).
+    /// format 2 to 5 manifest ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V5_UNSUPPORTED`]).
     /// Recovery must not fall back past it (an older manifest may name files the newer one
     /// already retired), so it fails.
     Unsupported(String),
@@ -584,7 +594,8 @@ impl AnyManifest {
             2 => ManifestDecode::Unsupported(MANIFEST_V2_UNSUPPORTED.to_owned()),
             3 => ManifestDecode::Unsupported(MANIFEST_V3_UNSUPPORTED.to_owned()),
             4 => ManifestDecode::Unsupported(MANIFEST_V4_UNSUPPORTED.to_owned()),
-            5 => {
+            5 => ManifestDecode::Unsupported(MANIFEST_V5_UNSUPPORTED.to_owned()),
+            6 => {
                 if let Some(reason) = unsupported_entry(body) {
                     return ManifestDecode::Unsupported(reason);
                 }
@@ -844,7 +855,7 @@ impl ManifestV2 {
     /// The encoding without any rule check.
     fn serialize(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(&MANIFEST_V5_MAGIC);
+        w.raw(&MANIFEST_V6_MAGIC);
         w.u64(self.n);
         w.u64(self.checkpoint_ts.get());
         w.u64(self.next_file_id.0);
@@ -942,7 +953,7 @@ impl ManifestV2 {
         }
         let body = check_crc(data).ok_or("CRC mismatch")?;
         let mut r = Reader::new(body);
-        if r.bytes(8)? != MANIFEST_V5_MAGIC {
+        if r.bytes(8)? != MANIFEST_V6_MAGIC {
             return Err("magic".to_owned());
         }
         let n = r.u64()?;

@@ -313,6 +313,7 @@ impl Engine {
 
     /// Creates a database in an empty directory.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
         let counters = std::sync::Arc::<storage::StorageCounters>::default();
         let vfs = checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
@@ -349,6 +350,7 @@ impl Engine {
     /// component file that is not what its manifest recorded, `Unsupported` for an LSM
     /// component (Phase 13b), and the re-persist checkpoint's errors.
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
         Ok(Self::start(recovery::open(vfs, config)?))
     }

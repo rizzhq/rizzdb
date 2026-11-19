@@ -61,8 +61,8 @@ fn config(storage: RowStorage) -> EngineConfig {
             run_target_bytes: 16 << 10,
             l0_trigger: 2,
             // Only column blocks read these.
-            max_block_entries: 16,
-            column_block_bytes: 256,
+            group_entries: [16, 16],
+            group_bytes: [256, 256],
             ..LsmConfig::default()
         },
         ..EngineConfig::default()

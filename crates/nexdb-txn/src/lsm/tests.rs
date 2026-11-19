@@ -58,8 +58,8 @@ fn tiny() -> LsmConfig {
         l0_trigger: 2,
         memtable_bytes: Some(2_048),
         // Phase 15: column runs of several blocks (as the 128-byte entry blocks).
-        max_block_entries: 4,
-        column_block_bytes: 128,
+        group_entries: [4, 4],
+        group_bytes: [128, 128],
         ..LsmConfig::default()
     }
 }

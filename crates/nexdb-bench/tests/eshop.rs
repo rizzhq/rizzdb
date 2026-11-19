@@ -553,12 +553,13 @@ fn eshop_analytics_completes_at_small_scale() {
     assert!(lines_text.contains("Q2 (rows_bulk + rows_skipped) / rows_examined: 0.0000"));
     assert!(report.peak_rss_kib > 0);
     // Every line in exactly one group: the bins hold the table's `lines` entries,
-    // Σ n_k 2^k ≤ lines < Σ n_k 2^(k+1); a Phase 15 block holds at most 1 024 entries.
+    // Σ n_k 2^k ≤ lines < Σ n_k 2^(k+1); after `lsm_compact_all` the groups are deep (Phase
+    // 25a: 30 000 lines are one group, below the deep target of 65 536).
     let h = &report.histogram;
     let low: u64 = h.iter().enumerate().map(|(k, n)| n << k).sum();
     let high: u64 = h.iter().enumerate().map(|(k, n)| n << (k + 1)).sum();
     assert!(low <= n && n < high, "{h:?}");
-    assert!(h[11..].iter().all(|b| *b == 0), "{h:?}");
+    assert!(h[..12].iter().all(|b| *b == 0), "deep groups: {h:?}");
     // Bytes per row on disk (exit 3): the row tree's runs, within every tree's.
     let [rows_b, all_b] = report.bytes_per_row();
     assert!(rows_b > 1.0 && rows_b <= all_b, "{rows_b} {all_b}");
