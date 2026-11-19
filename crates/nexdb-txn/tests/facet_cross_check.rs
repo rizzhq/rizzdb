@@ -259,28 +259,43 @@ macro_rules! on_storages {
     )*};
 }
 
-/// The cross-check: after every commit of a random history (and after GC and maintenance
-/// passes), each position's D of the seven-position index equals the D of the matching
-/// single-column index, and random requests count the same on both shapes (bands against
-/// derived columns), at the current snapshot and at one pinned before the commit.
+/// The cross-check: after every commit of a random history (and right after complete GC
+/// prunes, some with the snapshots below dropped, some with them kept), each position's D of
+/// the seven-position index equals the D of the matching single-column index, and random
+/// requests count the same on both shapes (bands against derived columns), at the current
+/// snapshot, at one pinned before the commit and at an older one kept across commits.
 fn a_banded_index_equals_single_indexes_over_derived_columns(storage: RowStorage) {
     nexdb_model::seed::for_each_seed(3, |seed| {
         let (e, t, facets, singles) = engine(storage, seed);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let (mut dirty_seen, mut nonzero) = (BTreeMap::<usize, usize>::new(), 0);
-        for commit in 0..60 {
-            let pinned = e.begin_read_only();
+        // An older snapshot, kept across several commits and some prunes (review of items
+        // 9–10, L2).
+        let mut older = Some(e.begin_read_only());
+        let (mut pruned_with_pins, mut pruned_free) = (0, 0);
+        for commit in 0..80 {
+            let mut pinned = Some(e.begin_read_only());
             let mut tx = e.begin();
             for _ in 0..rng.random_range(1..=5) {
                 let k = rng.random_range(0..40);
                 write(&mut tx, t, &mut rng, k);
             }
             tx.commit().unwrap();
-            if rng.random_bool(0.1) {
-                drop(pinned);
+            if rng.random_bool(0.15) {
+                // A complete GC prune, with the snapshots dropped (D can empty) or kept (the
+                // horizon stays below them); the checks below run right after it.
+                if rng.random_bool(0.5) {
+                    pinned = None;
+                    older = None;
+                    pruned_free += 1;
+                } else {
+                    pruned_with_pins += 1;
+                }
                 e.gc();
                 while e.maintain() != nexdb_txn::Step::Idle {}
-                continue;
+            }
+            if older.is_none() || rng.random_bool(0.1) {
+                older = Some(e.begin_read_only());
             }
             for (p, single) in singles.iter().enumerate() {
                 let d = e.index_dirty_rows(facets, p).unwrap();
@@ -294,7 +309,12 @@ fn a_banded_index_equals_single_indexes_over_derived_columns(storage: RowStorage
             let current = e.begin_read_only();
             for q in 0..4 {
                 let [banded, derived] = requests(&mut rng, t, facets, &singles);
-                for (txn, what) in [(&current, "current"), (&pinned, "pinned")] {
+                let snapshots = [
+                    Some((&current, "current")),
+                    pinned.as_ref().map(|p| (p, "pinned")),
+                    older.as_ref().map(|o| (o, "older")),
+                ];
+                for (txn, what) in snapshots.into_iter().flatten() {
                     let a = txn.facet_counts_filtered(&banded).unwrap();
                     let b = txn.facet_counts_filtered(&derived).unwrap();
                     assert_eq!(
@@ -306,9 +326,14 @@ fn a_banded_index_equals_single_indexes_over_derived_columns(storage: RowStorage
                 }
             }
         }
-        // Not vacuous: every position had rows in D at some commit, and requests matched.
         assert!(
-            dirty_seen.len() == 7 && nonzero > 50,
+            pruned_with_pins > 0 && pruned_free > 0,
+            "seed {seed}: prunes with snapshots kept {pruned_with_pins}, without {pruned_free}"
+        );
+        // Not vacuous (review of items 9–10, L1): every position had rows in D at some
+        // commit, and requests matched.
+        assert!(
+            (0..7).all(|p| dirty_seen.get(&p).is_some_and(|n| *n > 0)) && nonzero > 50,
             "seed {seed}: positions with D {dirty_seen:?}, {nonzero} non-empty"
         );
     });

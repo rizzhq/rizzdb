@@ -197,7 +197,7 @@ fn facet_histories_match_the_model_on_every_storage() {
         ddl_ratio: 0.02,
         ..plain.clone()
     };
-    let (mut reads, mut fallbacks) = (0, 0);
+    let (mut reads, mut fallbacks, mut index_fallbacks) = (0, 0, 0);
     // Review of items 7–8b (L6): lines counts with one index dirty and the other clean, and
     // lines reads after a `lines(sku)` rebuild.
     let (mut one_dirty, mut rebuilds, mut after_rebuild) = (0, 0, 0);
@@ -318,6 +318,7 @@ fn facet_histories_match_the_model_on_every_storage() {
             }
             reads += target.facet_reads;
             fallbacks += target.facet_fallbacks;
+            index_fallbacks += target.facet_index_fallbacks;
             one_dirty += target.lines_one_dirty;
             rebuilds += target.lines_rebuilds;
             after_rebuild += target.lines_reads_after_rebuild;
@@ -325,7 +326,15 @@ fn facet_histories_match_the_model_on_every_storage() {
     }
     eprintln!(
         "{seen:#?} engine reads {reads}, scan fallbacks {fallbacks}, one index dirty \
-         {one_dirty}, lines rebuilds {rebuilds}, reads after one {after_rebuild}"
+         {one_dirty}, lines rebuilds {rebuilds}, reads after one {after_rebuild}, facet index \
+         fallbacks {index_fallbacks}"
+    );
+    // Review of items 9–10 (M1): the facet index answers every read the model expects it to
+    // (no read may fall back to the scan, whose answer is the model's own banding: a
+    // disconnected or rebuilt facet index would otherwise pass unseen).
+    assert_eq!(
+        index_fallbacks, 0,
+        "facet index reads answered by the scan fallback"
     );
     if seed::env_seed().is_none() {
         assert_eq!(seen.len(), 11, "every kind: {seen:?}");
