@@ -175,7 +175,7 @@ file is removed. A format 2 header whose format byte is corrupted to 1 stays `Wa
 format 1 segments covered by every component of a database upgraded earlier are not read. The
 entry types keep `file` optional (no manifest format change).
 
-### Amendment note (Phase 25a spec, proposed 2026-11-19; takes effect when that spec is approved)
+### Amendment note (Phase 25a spec, accepted 2026-11-19)
 
 Amendment 2's "orphan deletion runs at recovery only" gains one runtime case
 ([Phase 25 spec](../specs/phase-25-column-format-v2-and-projections-retired.md), item A1; P2

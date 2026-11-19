@@ -1,6 +1,6 @@
 # 0035. Resident column projections retired: column-primary tables and secondary indexes instead
 
-- **Status:** Proposed (revised after review round 1, 2026-11-19)
+- **Status:** Proposed (revised after review round 1, 2026-11-19); decided at Phase 25a's close by exit 5's D4 precondition
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part B, Phase 25b)
 - **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
