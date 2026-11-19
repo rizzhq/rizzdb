@@ -177,30 +177,31 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 19 tears a group, loses an `Async` suffix, checkpoints (Phase 23
-/// item 11, ordered indexes in the driver: the first of 0–19; the code review of items 8c and
-/// 8d had pinned 32, Phase 22 item 8d 3, item 2 24, Phase 21 item 4c 25).
+/// Reference storage: seed 34 tears a group, loses an `Async` suffix, checkpoints (Phase 24b
+/// item 6, the side table's `w` and two-position `side_v`: the first of 0–34; Phase 23 item 11
+/// had pinned 19, the code review of items 8c and 8d 32, Phase 22 item 8d 3, item 2 24, Phase
+/// 21 item 4c 25).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 19,
+    seed: 34,
     torn: true,
 };
-/// Reference storage, preallocated: seed 5 tears (inside the zeros' sectors), loses,
-/// checkpoints (Phase 23 item 11: the first of 0–5; the code review of items 8c and 8d had
-/// pinned 11, item 8d 6, item 2 1, before it 18, and 0 before Phase 21 item 4c).
+/// Reference storage, preallocated: seed 13 tears (inside the zeros' sectors), loses,
+/// checkpoints (Phase 24b item 6: the first of 0–13; Phase 23 item 11 had pinned 5, the code
+/// review of items 8c and 8d 11, item 8d 6, item 2 1, before it 18, and 0 before Phase 21
+/// item 4c).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 5,
+    seed: 13,
     torn: true,
 };
-/// LSM storage: seed 81 tears a group, loses an `Async` suffix and checkpoints (Phase 23 item
-/// 11, ordered indexes in the driver: the first of 0–81; item 6b had pinned 72, the code
-/// review of items 8c and 8d 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear
-/// before it).
+/// LSM storage: seed 75 tears a group, loses an `Async` suffix and checkpoints (Phase 24b item
+/// 6: the first of 0–75; Phase 23 item 11 had pinned 81, item 6b 72, the code review of items
+/// 8c and 8d 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear before it).
 const PIN_LSM: Pinned = Pinned {
-    seed: 81,
+    seed: 75,
     torn: true,
 };
-/// LSM storage, preallocated: seed 26 tears, loses, checkpoints (Phase 23 item 11: the first
-/// of 0–26; the code review of items 8c and 8d had pinned 21, item 8d 8, item 2 18, before it
+/// LSM storage, preallocated: seed 26 tears, loses, checkpoints (Phase 24b item 6 and Phase 23
+/// item 11: the first of 0–26; the code review of items 8c and 8d had pinned 21, item 8d 8, item 2 18, before it
 /// 33, and 16 before Phase 21 item 4c).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
     seed: 26,

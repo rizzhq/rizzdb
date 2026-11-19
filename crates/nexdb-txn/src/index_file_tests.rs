@@ -166,9 +166,11 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
         index: i,
         table: def.table,
         next_sequence,
-        column: def.bitmap_column(),
-        data_type,
-        bands: None,
+        positions: vec![crate::index_file::PositionHeader {
+            column: def.bitmap_column(),
+            data_type,
+            bands: def.bitmap_positions()[0].bands.clone(),
+        }],
         schema_columns: SLOTS,
     }
 }
@@ -176,7 +178,7 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
 fn expect(e: &Engine, i: IndexId, data_type: DataType, replay_from: Timestamp) -> IndexFileExpect {
     IndexFileExpect {
         def: e.index_state(i).unwrap().def.clone(),
-        data_type,
+        data_types: vec![data_type],
         column_slots: SLOTS,
         replay_from,
         max_codes: u32::MAX - 1,
@@ -1035,15 +1037,21 @@ fn x5_values_ascending_and_typed() {
     let e = test_engine();
     let mut c = valid();
     c.values.swap(0, 1);
-    rejects(load_craft(&e, &c), "X5: value 1 not strictly ascending");
+    rejects(
+        load_craft(&e, &c),
+        "X5: position 0: value 1 not strictly ascending",
+    );
     let mut c = valid();
     c.values[1].0 = Value::text("a");
-    rejects(load_craft(&e, &c), "X5: value 1 not strictly ascending");
+    rejects(
+        load_craft(&e, &c),
+        "X5: position 0: value 1 not strictly ascending",
+    );
     let mut c = valid();
     c.values[0].0 = Value::Int64(1);
     rejects(
         load_craft(&e, &c),
-        "X5: value 0 Int64(1) is not of type Text",
+        "X5: position 0: value 0 Int64(1) is not of type Text",
     );
     // NULL is allowed (ADR 0008) and sorts first.
     let mut c = valid();
@@ -1073,7 +1081,7 @@ fn x6_the_code_limit_is_checked_before_interning() {
             ..expect(&e, IndexId::new(1), DataType::Text, Timestamp::new(6))
         },
     );
-    rejects(result, "X6: 2 values above the code limit 1");
+    rejects(result, "X6: position 0: 2 values above the code limit 1");
 }
 
 /// Phase 24b (exit 4): rule X11, the positions against the definition (one position read).
@@ -1125,7 +1133,7 @@ fn banded() -> (IndexFileExpect, Craft) {
     };
     let expect = IndexFileExpect {
         def,
-        data_type: DataType::Int64,
+        data_types: vec![DataType::Int64],
         column_slots: SLOTS,
         replay_from: Timestamp::new(6),
         max_codes: u32::MAX - 1,
@@ -1156,27 +1164,30 @@ fn read_craft(craft: &Craft, expect: &IndexFileExpect) -> Result<LoadedIndex> {
 fn banded_positions_x5_x6_and_x11() {
     let (expect, craft) = banded();
     let loaded = read_craft(&craft, &expect).unwrap();
-    assert_eq!(loaded.header.bands, expect.def.bitmap_positions()[0].bands);
-    assert_eq!(loaded.values.len(), 2);
+    assert_eq!(
+        loaded.header.positions[0].bands,
+        expect.def.bitmap_positions()[0].bands
+    );
+    assert_eq!(loaded.positions[0].values.len(), 2);
     let mut c = craft.clone();
     c.values[1].0 = Value::Int64(3);
     rejects(
         read_craft(&c, &expect),
-        "X5: value 1 Int64(3) is not a band of 0..=2",
+        "X5: position 0: value 1 Int64(3) is not a band of 0..=2",
     );
     let mut c = craft.clone();
     c.values[0].0 = Value::Int64(-1);
-    rejects(read_craft(&c, &expect), "X5: value 0 Int64(-1)");
+    rejects(read_craft(&c, &expect), "X5: position 0: value 0 Int64(-1)");
     let mut c = craft.clone();
     c.values[1].0 = Value::text("x");
-    rejects(read_craft(&c, &expect), "X5: value 1 Text");
+    rejects(read_craft(&c, &expect), "X5: position 0: value 1 Text");
     let mut c = craft.clone();
     c.values = (0..4)
         .map(|v| (Value::Int64(v), bitmap(&[(0, &[0])])))
         .collect();
     rejects(
         read_craft(&c, &expect),
-        "X6: 4 values above the code limit 3",
+        "X6: position 0: 4 values above the code limit 3",
     );
     let mut c = craft.clone();
     c.bounds[1] = Value::Int64(11);
@@ -1198,7 +1209,7 @@ fn banded_positions_x5_x6_and_x11() {
         (DataType::Timestamp, Value::timestamp_micros(-1).unwrap()),
     ] {
         let mut expect = expect.clone();
-        expect.data_type = ty;
+        expect.data_types = vec![ty];
         let nexdb_core::IndexKind::Bitmap { columns } = &mut expect.def.kind else {
             unreachable!()
         };
@@ -1215,11 +1226,11 @@ fn banded_positions_x5_x6_and_x11() {
         c.type_extra = type_bytes[1..].to_vec();
         let loaded = read_craft(&c, &expect).unwrap();
         assert_eq!(
-            loaded.header.bands,
+            loaded.header.positions[0].bands,
             expect.def.bitmap_positions()[0].bands,
             "{ty:?}"
         );
-        assert_eq!(loaded.header.data_type, ty);
+        assert_eq!(loaded.header.positions[0].data_type, ty);
     }
     // A bound with an unknown value tag.
     let mut c = craft.clone();
@@ -1235,7 +1246,7 @@ fn banded_positions_x5_x6_and_x11() {
     let file = f.finish(0).unwrap();
     rejects(
         read_index_file(&files, &names(&files), &file, &expect),
-        "X11: band bound 0",
+        "X11: position 0: band bound 0",
     );
 }
 
@@ -1254,19 +1265,28 @@ fn x7_bitmap_structure() {
     };
     let mut c = valid();
     c.values[0].1 = raw_bitmap(&[]);
-    rejects(load_craft(&e, &c), "X7: bitmap of value 0: no chunk");
+    rejects(
+        load_craft(&e, &c),
+        "X7: position 0: bitmap of value 0: no chunk",
+    );
     let mut c = valid();
     c.next_sequence = 1 << 20;
     c.values[0].1 = bitmap(&[(1, &[0]), (1, &[2])]);
-    rejects(load_craft(&e, &c), "X7: bitmap of value 0: chunk keys not");
+    rejects(
+        load_craft(&e, &c),
+        "X7: position 0: bitmap of value 0: chunk keys not",
+    );
     let mut c = valid();
     c.values[0].1 = bitmap(&[(0, &[0, 2]), (1, &[])]);
-    rejects(load_craft(&e, &c), "X7: bitmap of value 0: chunk 1 empty");
+    rejects(
+        load_craft(&e, &c),
+        "X7: position 0: bitmap of value 0: chunk 1 empty",
+    );
     let mut c = valid();
     c.values[1].1 = raw_bitmap(&[(0, roaring(&[1, 2, 1 << 16]))]);
     rejects(
         load_craft(&e, &c),
-        "X7: bitmap of value 1: chunk 0 holds 65536",
+        "X7: position 0: bitmap of value 1: chunk 0 holds 65536",
     );
     let mut c = valid();
     let mut bytes = roaring(&[1, 2]);
@@ -1274,11 +1294,11 @@ fn x7_bitmap_structure() {
     c.values[1].1 = raw_bitmap(&[(0, bytes)]);
     rejects(
         load_craft(&e, &c),
-        "X7: bitmap of value 1: chunk 0: Roaring bytes not consumed",
+        "X7: position 0: bitmap of value 1: chunk 0: Roaring bytes not consumed",
     );
     let mut c = valid();
     c.dirty = raw_bitmap(&[(0, vec![1, 2, 3, 4, 5])]);
-    rejects(load_craft(&e, &c), "X7: D: chunk 0:");
+    rejects(load_craft(&e, &c), "X7: position 0: D: chunk 0:");
 }
 
 /// Portable Roaring bytes without run containers (cookie 12346) from `(key, values)`
@@ -1360,11 +1380,14 @@ fn x7_a_chunk_is_one_roaring_container_of_key_zero() {
         c.values[0].1 = raw_bitmap(&[(0, bytes.clone())]);
         rejects(
             load_craft(&e, &c),
-            &format!("X7: bitmap of value 0: chunk 0{reason}"),
+            &format!("X7: position 0: bitmap of value 0: chunk 0{reason}"),
         );
         let mut c = valid();
         c.dirty = raw_bitmap(&[(0, bytes)]);
-        rejects(load_craft(&e, &c), &format!("X7: D: chunk 0{reason}"));
+        rejects(
+            load_craft(&e, &c),
+            &format!("X7: position 0: D: chunk 0{reason}"),
+        );
     }
     // One run container of key 0 holding row 2: a valid D.
     let mut c = valid();
@@ -1675,14 +1698,14 @@ fn x8_rows_below_next_sequence() {
                 ..valid()
             },
         ),
-        "X8: bitmap of value 0: chunk 0 holds a row at or above next_sequence 2",
+        "X8: position 0: bitmap of value 0: chunk 0 holds a row at or above next_sequence 2",
     );
     let mut c = valid();
     c.dirty = bitmap(&[(0, &[2]), (1, &[0])]);
-    rejects(load_craft(&e, &c), "X8: D: chunk 1");
+    rejects(load_craft(&e, &c), "X8: position 0: D: chunk 1");
     let mut c = valid();
     c.dirty = bitmap(&[(u64::MAX >> 15, &[0])]);
-    rejects(load_craft(&e, &c), "X8: D:");
+    rejects(load_craft(&e, &c), "X8: position 0: D:");
 }
 
 #[test]
@@ -1691,7 +1714,10 @@ fn x9_a_clean_row_has_at_most_one_bit() {
     let mut c = valid();
     c.dirty = bitmap(&[]);
     c.rows = 2;
-    rejects(load_craft(&e, &c), "X9: clean row 2 has bits for");
+    rejects(
+        load_craft(&e, &c),
+        "X9: position 0: clean row 2 has bits for",
+    );
 }
 
 #[test]
@@ -1700,11 +1726,11 @@ fn x10_the_row_count() {
     // Clean rows with a bit: 0 and 1; |D| = 1.
     rejects(
         load_craft(&e, &Craft { rows: 1, ..valid() }),
-        "X10: rows 1 outside [2, 2 + |D| 1]",
+        "X10: position 0: rows 1 outside [2, 2 + |D| 1]",
     );
     rejects(
         load_craft(&e, &Craft { rows: 4, ..valid() }),
-        "X10: rows 4 outside",
+        "X10: position 0: rows 4 outside",
     );
     load_craft(&e, &Craft { rows: 2, ..valid() }).unwrap();
 }
@@ -1837,7 +1863,7 @@ fn fixture_index_files_load_as_the_model() {
         &entry.file,
         &IndexFileExpect {
             def: index,
-            data_type: DataType::Int64,
+            data_types: vec![DataType::Int64],
             column_slots: 2,
             replay_from: entry.replay_from,
             max_codes: u32::MAX - 1,
@@ -1914,10 +1940,8 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
     let next_sequence = 12;
     let files = SimVfs::new(2);
     let at = e.visible_ts();
-    let header = IndexFileHeader {
-        bands: Some(bands),
-        ..header(&e, b, DataType::Int64, next_sequence)
-    };
+    let header = header(&e, b, DataType::Int64, next_sequence);
+    assert_eq!(header.positions[0].bands, Some(bands));
     let (original, root) = with_writer(&e, b, |w| {
         w.check_rules(next_sequence);
         (w.image(next_sequence), w.root().clone())
@@ -1925,7 +1949,7 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
     assert_eq!(original.dirty.len(), 2, "the crossing and the delete");
     let file = write_index_file(&files, FileId(4), &header, &root).unwrap();
     let (loaded, read) = load(&e, &files, b, DataType::Int64, &file, at).unwrap();
-    assert_eq!(read.bands, header.bands);
+    assert_eq!(read.positions, header.positions);
     assert_round_trip(&original, &loaded.image(next_sequence));
     for v in loaded.image(next_sequence).bitmaps.keys() {
         assert!(matches!(v, Value::Int64(0..=2)), "a band number: {v:?}");
@@ -1991,4 +2015,309 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
         w.check_rules(next_sequence);
         assert_eq!(w.image(next_sequence).latest, expected.latest);
     });
+}
+
+/// Phase 24b item 6: the second position of [`two_positions`]: `cat` (slot 1, `Int64`) banded
+/// at `[1]`, rows 0 in band 0 and 1 in band 1, row 2 in D with bits for both, in the file's
+/// layout (column, type, bounds, values, D).
+fn second_position(values: &[(i64, &[u32])], dirty: &[u32], column: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(column);
+    w.u8(p0_type_tag(DataType::Int64));
+    w.u8(1);
+    put_value(&mut w, &Value::Int64(1));
+    w.u32(u32::try_from(values.len()).unwrap());
+    let mut out = w.into_bytes();
+    for (v, rows) in values {
+        let mut w = Writer::new();
+        put_value(&mut w, &Value::Int64(*v));
+        out.extend_from_slice(&w.into_bytes());
+        out.extend_from_slice(&bitmap(&[(0, rows)]));
+    }
+    if dirty.is_empty() {
+        out.extend_from_slice(&bitmap(&[]));
+    } else {
+        out.extend_from_slice(&bitmap(&[(0, dirty)]));
+    }
+    out
+}
+
+/// A two-position definition of index 1 (`tag` unbanded, `cat` banded at `[1]`) and its valid
+/// crafted file: [`valid`]'s first position, then [`second_position`].
+fn two_positions() -> (IndexFileExpect, Craft) {
+    let def = IndexDef {
+        id: IndexId::new(1),
+        name: "two".to_owned(),
+        table: TableId::ZERO,
+        kind: nexdb_core::IndexKind::Bitmap {
+            columns: vec![
+                nexdb_core::BitmapColumn::plain(ColumnId::new(2)),
+                nexdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(
+                        nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap(),
+                    ),
+                },
+            ],
+        },
+    };
+    let expect = IndexFileExpect {
+        def,
+        data_types: vec![DataType::Text, DataType::Int64],
+        column_slots: SLOTS,
+        replay_from: Timestamp::new(6),
+        max_codes: u32::MAX - 1,
+    };
+    let craft = Craft {
+        position_count: 2,
+        trailing: second_position(&[(0, &[0, 2]), (1, &[1, 2])], &[2], 1),
+        footer_count: Some(4),
+        ..valid()
+    };
+    (expect, craft)
+}
+
+/// Phase 24b item 6 (exit 4): a file of two positions reads both; X2 is the footer count
+/// against the sum of the positions' value counts; X11 checks the position count and each
+/// position's column, type and bands; X5 applies per position; the inversion's X9 and X10
+/// apply per position.
+#[test]
+fn two_position_files_and_their_rules() {
+    let (expect, craft) = two_positions();
+    let loaded = read_craft(&craft, &expect).unwrap();
+    assert_eq!(loaded.positions.len(), 2);
+    assert_eq!(loaded.header.positions[1].column, ColumnId::new(1));
+    assert_eq!(
+        loaded.header.positions[1].bands,
+        expect.def.bitmap_positions()[1].bands
+    );
+    assert_eq!(loaded.positions[1].values.len(), 2);
+    let shared = || {
+        crate::sync::Arc::new(crate::index::IndexShared::new(
+            expect.def.clone(),
+            vec![Value::Null, Value::Null],
+        ))
+    };
+    let w =
+        LoadedIndexWriter::from_loaded(shared(), std::sync::Arc::default(), u32::MAX - 1, loaded)
+            .unwrap();
+    w.check_rules(3);
+    assert_eq!(w.image(3).unknown, vec![2]);
+    // X2: the footer below the sum (seen at position 1) and above it (at the end).
+    for (footer, reason) in [
+        (2, "X2: value_count sum 4, footer count 2"),
+        (5, "X2: value_count sum 4, footer count 5"),
+    ] {
+        let c = Craft {
+            footer_count: Some(footer),
+            ..craft.clone()
+        };
+        rejects(read_craft(&c, &expect), reason);
+    }
+    // X11: the count, and position 1's column and bands.
+    let c = Craft {
+        position_count: 1,
+        trailing: Vec::new(),
+        footer_count: None,
+        ..craft.clone()
+    };
+    rejects(read_craft(&c, &expect), "X11: 1 positions, index 1 has 2");
+    let c = Craft {
+        trailing: second_position(&[(0, &[0, 2]), (1, &[1, 2])], &[2], 3),
+        ..craft.clone()
+    };
+    rejects(read_craft(&c, &expect), "X11: position 1: column or type");
+    let mut c = craft.clone();
+    // The bound 1 replaced by 2 (its `Int64` payload after column, type, count and tag).
+    c.trailing[4 + 1 + 1 + 1] = 2;
+    rejects(read_craft(&c, &expect), "X11: position 1: bands");
+    // X5 at position 1: a band above 1.
+    let c = Craft {
+        trailing: second_position(&[(0, &[0, 2]), (2, &[1, 2])], &[2], 1),
+        ..craft.clone()
+    };
+    rejects(
+        read_craft(&c, &expect),
+        "X5: position 1: value 1 Int64(2) is not a band of 0..=1",
+    );
+    // X9 and X10 at position 1, in the inversion.
+    for (values, dirty, reason) in [
+        (
+            &[(0, &[0, 1, 2][..]), (1, &[1, 2][..])][..],
+            &[2][..],
+            "X9: position 1: clean row 1",
+        ),
+        (
+            &[(0, &[0][..]), (1, &[1][..])][..],
+            &[][..],
+            "X10: position 1: rows 3",
+        ),
+    ] {
+        let c = Craft {
+            trailing: second_position(values, dirty, 1),
+            ..craft.clone()
+        };
+        let loaded = read_craft(&c, &expect).unwrap();
+        match LoadedIndexWriter::from_loaded(
+            shared(),
+            std::sync::Arc::default(),
+            u32::MAX - 1,
+            loaded,
+        ) {
+            Err(e) => assert!(e.starts_with(reason), "{e}"),
+            Ok(_) => panic!("expected {reason}"),
+        }
+    }
+}
+
+/// Phase 24b item 6 (exit 4): a seven-position index (two banded) with rows of D at several
+/// positions written to a file and loaded back equals the writer at every position (codes of
+/// the banded positions are band numbers); the loaded writer's replay of the later commits
+/// (patches of single positions, puts, deletes, inserts) and its settle, by every path, equal
+/// a fresh build at every position.
+#[test]
+fn a_seven_position_index_file_round_trips_replays_and_settles() {
+    let vfs = std::sync::Arc::new(SimVfs::new(17));
+    let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let names_ = [
+        "id", "brand", "category", "color", "size", "material", "price", "stock",
+    ];
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "p".to_owned(),
+            columns: names_.iter().map(|n| col(n)).collect(),
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let bands = |b: &[i64]| {
+        nexdb_core::Bands::new(
+            DataType::Int64,
+            b.iter().map(|v| Value::Int64(*v)).collect(),
+        )
+        .unwrap()
+    };
+    let mut positions: Vec<nexdb_core::BitmapColumn> = (1..=5)
+        .map(|c| nexdb_core::BitmapColumn::plain(ColumnId::new(c)))
+        .collect();
+    positions.push(nexdb_core::BitmapColumn {
+        column: ColumnId::new(6),
+        bands: Some(bands(&[100, 200])),
+    });
+    positions.push(nexdb_core::BitmapColumn {
+        column: ColumnId::new(7),
+        bands: Some(bands(&[1])),
+    });
+    let row = |k: i64, price: i64, stock: i64| {
+        Row::new(
+            [k, k % 3, k % 5, k % 7, k % 2, k % 4, price, stock]
+                .map(Value::Int64)
+                .to_vec(),
+        )
+    };
+    let mut tx = e.begin();
+    for k in 0..30 {
+        tx.insert(t, row(k, 20 * k, k % 4)).unwrap();
+    }
+    tx.commit().unwrap();
+    let (i, _) = e.create_bitmap_index("facets", t, &positions).unwrap();
+    while e.maintain() != crate::Step::Idle {}
+    let patch = |e: &Engine, k: i64, column: u16, v: i64| {
+        let mut tx = e.begin();
+        let (rid, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
+        tx.update_columns(t, rid, &[(ColumnId::new(column), Value::Int64(v))])
+            .unwrap();
+        tx.commit().unwrap();
+    };
+    let pin = e.begin_read_only();
+    patch(&e, 1, 6, 450); // price crosses
+    patch(&e, 2, 7, 0); // stock crosses
+    patch(&e, 3, 3, 6); // color changes
+    patch(&e, 4, 6, 85); // price in band
+    let upto = 40;
+    let def = e.index_state(i).unwrap().def.clone();
+    let table = e.begin().table_def(t).unwrap().clone();
+    let header = IndexFileHeader {
+        written_at: e.visible_ts(),
+        index: i,
+        table: t,
+        next_sequence: 30,
+        positions: IndexFileHeader::positions_of(&def, &table),
+        schema_columns: 8,
+    };
+    let (originals, root) = with_writer(&e, i, |w| {
+        w.check_rules(upto);
+        (
+            (0..7).map(|p| w.image_at(p, upto)).collect::<Vec<_>>(),
+            w.root().clone(),
+        )
+    });
+    assert!(originals[5].dirty.contains(&1) && originals[6].dirty.contains(&2));
+    assert!(originals[2].dirty.contains(&3) && originals[0].dirty.is_empty());
+    let files = SimVfs::new(4);
+    let at = e.visible_ts();
+    let file = write_index_file(&files, FileId(9), &header, &root).unwrap();
+    let expect = IndexFileExpect {
+        def: def.clone(),
+        data_types: vec![DataType::Int64; 7],
+        column_slots: 8,
+        replay_from: at,
+        max_codes: u32::MAX - 1,
+    };
+    let load = || {
+        LoadedIndexWriter::from_file(
+            e.index_state(i).unwrap(),
+            e.index_stats.clone(),
+            &files,
+            &names(&files),
+            &file,
+            &expect,
+        )
+        .unwrap()
+        .0
+    };
+    let loaded = load();
+    for (p, original) in originals.iter().enumerate() {
+        assert_round_trip(original, &loaded.writer_image_at(p, upto));
+    }
+    drop(pin);
+    patch(&e, 1, 6, 10); // price back
+    patch(&e, 5, 7, 0); // stock crosses
+    patch(&e, 6, 1, 9); // brand
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(t, &[Value::Int64(7)]).unwrap().unwrap();
+    tx.delete(t, rid).unwrap();
+    tx.insert(t, row(31, 300, 5)).unwrap();
+    tx.commit().unwrap();
+    let records: Vec<_> = nexdb_log::wal::read_wal(&*vfs, at)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect();
+    let authority = e.table(t).unwrap().reader.clone();
+    let ts = e.visible_ts();
+    let fresh = {
+        use crate::handover::SyncBuild;
+        let mut w = crate::index::IndexBuild::for_tests(&e, i)
+            .build(&e, ts)
+            .unwrap();
+        let w: &mut IndexWriter = w.as_any_mut().downcast_mut().unwrap();
+        (0..7).map(|p| w.image_at(p, upto)).collect::<Vec<_>>()
+    };
+    for path in [SettlePath::Auto, SettlePath::Points, SettlePath::Scan] {
+        let mut w = load();
+        for record in &records {
+            w.apply_replay(record).unwrap();
+        }
+        let (w, _) = w.settle(&*authority, ts, 4, path).unwrap();
+        w.check_rules(upto);
+        for (p, fresh) in fresh.iter().enumerate() {
+            assert_eq!(&w.image_at(p, upto), fresh, "{path:?} position {p}");
+        }
+    }
 }

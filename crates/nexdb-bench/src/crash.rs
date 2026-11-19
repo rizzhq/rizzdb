@@ -398,23 +398,57 @@ struct SideTables {
 
 /// Values of the side table's indexed column `v`: the key modulo this.
 const SIDE_VALUES: i64 = 7;
+/// Phase 24b item 6: values of the side table's `w`, the key modulo this, banded at
+/// [`SIDE_W_BOUNDS`] in `side_v`'s second position.
+const SIDE_W_VALUES: i64 = 13;
+/// The bounds of `w`'s bands in `side_v` (bands 0, 1, 2).
+const SIDE_W_BOUNDS: [i64; 2] = [3, 10];
 
-/// The side table's row of `key` (written by the commit at timestamp `key`).
+/// The side table's row of `key` (written by the commit at timestamp `key`): `(k, v, w)`.
 fn side_row(key: i64) -> nexdb_core::Row {
-    nexdb_core::Row::new(vec![Value::Int64(key), Value::Int64(key % SIDE_VALUES)])
+    nexdb_core::Row::new(vec![
+        Value::Int64(key),
+        Value::Int64(key % SIDE_VALUES),
+        Value::Int64(key % SIDE_W_VALUES),
+    ])
+}
+
+/// Phase 24b item 6: the side table, `(k, v, w)`.
+fn side_table() -> nexdb_core::TableDefInput {
+    let mut def = small_table("side");
+    def.columns.push(nexdb_core::ColumnDef {
+        name: "w".to_owned(),
+        data_type: nexdb_core::DataType::Int64,
+        nullable: false,
+    });
+    def
 }
 
 /// Creates the side and cold tables and the side index, and writes the cold table's only row
 /// (Phase 21).
 fn setup_side_tables(engine: &Engine) -> SideTables {
-    let (side, _) = engine
-        .create_table(small_table("side"))
-        .expect("side table");
+    let (side, _) = engine.create_table(side_table()).expect("side table");
     let (cold, _) = engine
         .create_table(small_table("cold"))
         .expect("cold table");
+    // Phase 24b item 6: two positions, `v` and `w` banded.
+    let bands = nexdb_core::Bands::new(
+        nexdb_core::DataType::Int64,
+        SIDE_W_BOUNDS.iter().map(|b| Value::Int64(*b)).collect(),
+    )
+    .expect("side bands");
     let (side_index, _) = engine
-        .create_index("side_v", side, nexdb_core::ColumnId::new(1))
+        .create_bitmap_index(
+            "side_v",
+            side,
+            &[
+                nexdb_core::BitmapColumn::plain(nexdb_core::ColumnId::new(1)),
+                nexdb_core::BitmapColumn {
+                    column: nexdb_core::ColumnId::new(2),
+                    bands: Some(bands),
+                },
+            ],
+        )
         .expect("side index");
     let mut tx = engine.begin();
     tx.insert(cold, cold_row()).expect("cold row");
@@ -434,13 +468,18 @@ fn cold_row() -> nexdb_core::Row {
     nexdb_core::Row::new(vec![Value::Int64(0), Value::Int64(7)])
 }
 
-/// The side table's rows and index, and the cold table's rows, after a recovery.
+/// The side table's rows and index, and the cold table's rows, after a recovery. Phase 24b
+/// item 6: the recovered `side_v` equals a fresh build at both positions (bitmaps, D and
+/// latest codes; `Engine::check_bitmap_index_fresh`).
 fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) {
     let ts = engine.visible_ts();
     assert!(
         engine.wait_for_index(t.side_index, ts, Duration::from_secs(60)),
         "side index rebuilt"
     );
+    if let Err(e) = engine.check_bitmap_index_fresh(t.side_index) {
+        panic!("side_v after the recovery at {ts}: {e}");
+    }
     let tx = engine.begin();
     let mut rows: Vec<nexdb_core::Row> = tx
         .scan(t.side)

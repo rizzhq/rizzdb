@@ -789,7 +789,7 @@ acceptance test exists and fails without the change.
 | 4b | Writer per position: `PositionState`, one apply, the per-position patch rule (H2) live and in `replay_exact`, per-position D and counters, one build scan; test-only multi-column entry | Exit 2's writer tests; the stock-patch-on-price-dirty-row test; `build_rows_read`; one apply per commit; `check_rules` per position | 4a | Implemented (note 6) | |
 | 4c | Prune per position: triggers, cursor, keep-sets by band, install into the one root raising the index-wide `lower`; loom two-position variant with the reader between lowers (M5); **the cut checkpoint** (decision 10) | Per-position prune tests; band-crossing keep-sets; loom; the projected total and the outcome in a note | 4b | Implemented (note 7) | |
 | 5 | DDL: multi-column and banded `create_bitmap_index` logged, unpersisted (`persistable = false`, so `decide_capture` returns `RebuildRequired`: kind 4 at checkpoints, no `.idx`), rebuilt at open (M4, round 2 M2); `drop_column` by any position | Regular and help checkpoint, then reopen (kind 4 entry, no file, counts equal); full DoD | 4c | Implemented (note 8) | |
-| 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Pending | |
+| 6 | Index file v2 for several positions and banded positions: lift the one-position rule and `persistable` for both (round 2 L3); loaded writer per position; **crash loop: side table `w`, two-position `side_v`, per-position loaded-equals-fresh-build check after every recovery** (H3) | Seven-position round trip; settle equals a fresh build; X1–X11 corruption tests; recovery tests; a local campaign of the crash loop | 5 | Implemented (note 9) | |
 | 7 | Reads over positions: `FacetSelect`/`IndexColumn`, one capture per index, band rechecks (`evaluate`/`meets`), `facet_plan` band validation, estimates by position, `FacetCounts::bands`; `Reader` methods | Exit 3's engine property test against the band oracle; capture counter; errors | 6 | Pending | |
 | 8 | Query: `(index, position)` resolution, `select_bands`/`count_bands`, band evaluation in `Counter::fold` and on `Fetch`/`Scan`, `explain` (non-first position golden) | Exit 3's query tests; goldens; Q1–Q3 unchanged | 7 | Pending | |
 | 9 | Model and crash loop: `lines.placed` and the `lines` facet index with four banded types, `CreateFacet`/`DropFacet`, position ops; the crash loop's facet-count check over `side_v`; cross-check test | Exit 7's differential and campaign (1 200 runs); cross-check | 8 | Pending | |
@@ -1276,6 +1276,51 @@ Clarifications made during implementation (added by implementation commits).
      1's refusal test: invalid definitions are `InvalidSchema` with nothing appended; two
      columns, banded, and both are logged and survive a crash reopen; `DROP COLUMN` of the
      second position's column is `ColumnInUse`).
+9. **Item 6.** Index files of several and of banded positions; the crash loop's two-position
+   `side_v`.
+   - **Index file v2 for every position** (`index_file.rs`): `IndexFileHeader::positions`
+     (`PositionHeader { column, data_type, bands }`, built by `positions_of(def, table)`),
+     `IndexFileExpect::data_types` (one per position) and `LoadedIndex::positions`
+     (`LoadedPosition { values, dirty }`). The writer writes each position's header, values
+     and D; the footer `count` is the sum. The reader checks X11 (the count, then each
+     position's column, type and bands), X2 as the running sum against the footer (above it
+     at any position, or unequal at the end), and X5, X6, X7 and X8 per position; the reasons
+     name the position. `from_loaded` inverts each position (X6, X9, X10 per position). The
+     one-position rule (item 2) and the writer's one-position assertion (review of 4a–4b)
+     are lifted.
+   - **Persistable** (round 2 L3): both halves lifted together. `persist::Inputs::persistable`
+     and its check in `decide_capture` are removed, so multi-column and banded indexes are
+     persisted like any other (help checkpoints still never write).
+   - **Test support:** `testing::write_derived_file` writes every position by code
+     (`index::exact_root_codes`), and `check_derived_files` checks every position of a
+     loaded file by code. `WriterImage` and `IndexWriter::image_at` are compiled outside
+     tests. `Engine::check_bitmap_index_fresh(i)` (`#[doc(hidden)]`) compares the attached
+     writer with a fresh build at `visible_ts` at every position (bitmaps, D, latest codes).
+   - **Crash loop** (round 1 H3; `crates/nexdb-bench/src/crash.rs`): the side table is `(k,
+     v, w)` with `w = k mod 13`, and `side_v` is `(v, w banded at [3, 10])`. After every
+     recovery, `check_side_tables` runs `check_bitmap_index_fresh` on `side_v`
+     (loaded-equals-fresh-build per position) before its lookups and filtered counts. The
+     async crash loops' pinned seeds moved with the workload and were searched again from 0
+     (`release-checked`, `crash --rows 300 --iterations 2 --async-percent 50`): reference 34,
+     reference preallocated 13, LSM 75, LSM preallocated 26 (unchanged).
+   - **Tests:** `two_position_files_and_their_rules` (`index_file_tests.rs`: a crafted two-
+     position file, `tag` and `cat` banded at `[1]`, reads both positions; X2 with a footer
+     below and above the sum; X11 with one position, position 1's column and bounds; X5 at
+     position 1; X9 and X10 at position 1 in the inversion).
+     `a_seven_position_index_file_round_trips_replays_and_settles` (seven positions, two
+     banded, rows of D at three positions: the loaded writer equals the original at every
+     position; replay of patches of single positions, puts, deletes and inserts, then the
+     settle by every path, equals a fresh build at every position).
+     `multi_column_and_banded_index_files_load_at_open` (`index.rs`, item 5's test with the
+     rule lifted: a regular and a flushing checkpoint persist both indexes with rows of D at
+     both positions; a help checkpoint writes no file; a crash reopen loads both without a
+     rebuild, replays the tail, and equals the row store at every position).
+   - **Campaign** (local, `release-checked`, `nexdb-experiment crash --rows 300 --iterations
+     2`): seeds 1000–1099 per storage (reference, LSM, column-primary), `--async-percent 0`
+     and `50`: **600 runs, 0 failures**. Each recovery checks `side_v` against a fresh build
+     at both positions; for example, seed 1000 loads persisted representations in both
+     recoveries (4 loaded) on reference and LSM storage. Item 9's 1 200-run campaign follows
+     with its facet-count check.
 
 ## Review log
 
