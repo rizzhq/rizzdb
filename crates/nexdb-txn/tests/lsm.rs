@@ -171,18 +171,28 @@ fn assert_only_referenced_runs(vfs: &SimVfs, e: &EngineInner) {
     }
 }
 
-/// The crash state behind a flaky `checkpoints_flushes_and_compactions_run_concurrently`: a
-/// compaction installs after the last checkpoint's cleanup (its inputs retired, still on
-/// disk) and nothing follows; the reopen replays nothing, writes no manifest and so keeps
-/// the inputs as reported orphans; the next recovery that writes a manifest deletes them.
-#[test]
-fn retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest() {
-    let vfs = SimVfs::new(9);
-    let cfg = config(RowStorage::Lsm, 1 << 20);
-    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
-    let (t, _) = e.create_table(table("t")).unwrap();
-    e.checkpoint().unwrap();
-    // Interleaved keys: the key tree's runs overlap (no trivial move).
+/// After an install, no orphan a reopen froze (`orphans_kept`) survives (Phase 25a item A1:
+/// the runtime orphan scan), besides `assert_only_referenced_runs`.
+fn assert_no_kept_orphan_survives(vfs: &SimVfs, e: &EngineInner) {
+    assert_only_referenced_runs(vfs, e);
+    let names = vfs.list().unwrap();
+    for kept in &e.recovery_report().orphans_kept {
+        assert!(
+            !names.contains(kept),
+            "frozen orphan {kept} survived the install"
+        );
+    }
+}
+
+/// Three interleaved flushes of `t` (the trees' level-0 runs overlap: no trivial move), a
+/// checkpoint naming them, then `compactions` compactions installed after it: their inputs
+/// are retired but still on disk. Returns those runs' names.
+fn retired_after_the_last_cleanup(
+    e: &Engine,
+    vfs: &SimVfs,
+    t: TableId,
+    compactions: usize,
+) -> Vec<String> {
     for round in 0..3 {
         let mut tx = e.begin();
         for k in 0..10 {
@@ -193,38 +203,204 @@ fn retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest
         assert!(e.lsm_flush(t).unwrap());
     }
     e.checkpoint().unwrap();
-    while e.lsm_compact(t).unwrap() {}
-    let referenced: std::collections::BTreeSet<String> = e
-        .current_manifest()
-        .files()
-        .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
-        .collect();
-    let retired: Vec<String> = vfs
-        .list()
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.ends_with(".run") && !referenced.contains(n))
-        .collect();
+    let retired = || -> Vec<String> {
+        let referenced: std::collections::BTreeSet<String> = e
+            .current_manifest()
+            .files()
+            .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
+            .collect();
+        vfs.list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.ends_with(".run") && !referenced.contains(n))
+            .collect()
+    };
+    // At least `compactions`, and on until one retired inputs (a trivial move retires none).
+    let mut done = 0;
+    while done < compactions || retired().is_empty() {
+        assert!(e.lsm_compact(t).unwrap(), "a compaction to install");
+        done += 1;
+    }
+    let retired = retired();
     assert!(
         !retired.is_empty(),
         "the compaction's inputs await a cleanup"
     );
+    retired
+}
+
+/// Decision log row 22 (Phase 25a item A1; fails before): a compaction installs after the last
+/// checkpoint's cleanup (its inputs retired, still on disk) and nothing follows; the reopen
+/// replays nothing, writes no manifest and reports the inputs as kept orphans, which it freezes;
+/// the process's first install (a checkpoint) deletes them.
+#[test]
+fn retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen() {
+    let vfs = SimVfs::new(9);
+    let cfg = config(RowStorage::Lsm, 1 << 20);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    let retired = retired_after_the_last_cleanup(&e, &vfs, t, 1);
+    while e.lsm_compact(t).unwrap() {}
     drop(e);
     let e = Engine::open(shared(&vfs), cfg.clone()).unwrap();
     let report = e.recovery_report().clone();
     assert!(!report.checkpointed && report.replayed == 0, "{report:?}");
-    assert_eq!(report.orphans_kept, retired);
+    assert!(
+        retired.iter().all(|r| report.orphans_kept.contains(r)),
+        "{report:?}"
+    );
+    let names = vfs.list().unwrap();
+    assert!(
+        retired.iter().all(|r| names.contains(r)),
+        "kept until an install"
+    );
+    // A checkpoint with nothing to name installs nothing; a commit makes it install.
     e.checkpoint().unwrap();
-    assert_only_referenced_runs(&vfs, &e);
-    // A recovery that writes a manifest deletes them.
+    assert!(
+        retired.iter().all(|r| vfs.list().unwrap().contains(r)),
+        "no install yet"
+    );
     insert(&e, t, 100..101);
+    e.checkpoint().unwrap();
+    let names = vfs.list().unwrap();
+    assert!(
+        retired.iter().all(|r| !names.contains(r)),
+        "deleted at the first install"
+    );
+    assert!(e.checkpoint_stats().runtime_orphans_deleted >= retired.len() as u64);
+    assert_no_kept_orphan_survives(&vfs, &e);
     drop(e);
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     let report = e.recovery_report().clone();
-    assert!(report.checkpointed, "{report:?}");
-    assert_eq!(report.orphans_deleted, retired);
-    assert!(report.orphans_kept.is_empty());
+    assert!(
+        report.orphans_kept.is_empty() && report.orphans_deleted.is_empty(),
+        "{report:?}"
+    );
     assert_eq!(keys_of(&e, t).len(), 31);
+}
+
+/// Phase 25a item A1 (finding H1): the frozen set never holds a run a live reader's root holds.
+/// After a quiet reopen with frozen orphans, a stream holds the root across the process's first
+/// install, a compaction that retires runs of the chosen manifest. The first install deletes
+/// the frozen orphans and spares the retired inputs: their files survive while the stream
+/// holds them, and the stream completes with every row. A fresh orphan scan at the install
+/// would have listed (and deleted) those inputs.
+#[test]
+fn runtime_orphan_scan_spares_runs_a_reader_holds() {
+    let vfs = SimVfs::new(10);
+    let cfg = config(RowStorage::Lsm, 1 << 20);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    // Overlapping level-0 runs in both trees (the same rows updated, so the row tree's
+    // ranges overlap too), named by a checkpoint: the chosen manifest's runs.
+    insert(&e, t, 0..20);
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    for round in 0..2 {
+        let ids = ids_of(&e, t);
+        let mut tx = e.begin();
+        for k in 0..20 {
+            let v = Value::text(&format!("u{round}"));
+            tx.update(t, ids[&k], Row::new(vec![Value::Int64(k), v]))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    e.checkpoint().unwrap();
+    let next = e.current_manifest().next_file_id;
+    drop(e);
+    // An orphan below the lease (a run a crash left unnamed).
+    let highest = nexdb_log::checkpoint::highest_file_id(&vfs.list().unwrap()).unwrap();
+    let orphan_id = nexdb_log::files::FileId(highest.0 + 1);
+    assert!(orphan_id < next);
+    let orphan = nexdb_log::files::file_name(orphan_id, nexdb_log::files::FileKind::Run);
+    vfs.create(&orphan)
+        .unwrap()
+        .append(b"left by a crash")
+        .unwrap();
+    vfs.sync_dir().unwrap();
+    let frozen = vec![orphan];
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let report = e.recovery_report().clone();
+    assert!(!report.checkpointed && report.replayed == 0, "{report:?}");
+    assert_eq!(report.orphans_kept, frozen);
+    let chosen: std::collections::BTreeSet<String> = e
+        .current_manifest()
+        .files()
+        .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
+        .filter(|n| n.ends_with(".run"))
+        .collect();
+    let tx = e.begin_read_only();
+    let columns = [ColumnId::ZERO, ColumnId::new(1)];
+    let mut stream = tx.table_columns(t, &columns, None).unwrap();
+    // The first install of this process: a compaction retiring runs of the chosen manifest.
+    assert!(e.lsm_compact(t).unwrap());
+    let now: std::collections::BTreeSet<String> = e
+        .current_manifest()
+        .files()
+        .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
+        .collect();
+    let held: Vec<&String> = chosen.iter().filter(|n| !now.contains(*n)).collect();
+    assert!(
+        !held.is_empty(),
+        "the compaction retired runs of the chosen manifest"
+    );
+    let names = vfs.list().unwrap();
+    assert!(
+        frozen.iter().all(|f| !names.contains(f)),
+        "frozen orphans deleted"
+    );
+    assert!(held.iter().all(|h| names.contains(*h)), "held runs spared");
+    insert(&e, t, 400..401);
+    e.checkpoint().unwrap(); // an install and its cleanup while the stream holds them
+    let names = vfs.list().unwrap();
+    assert!(held.iter().all(|h| names.contains(*h)), "still held");
+    let mut rows = 0;
+    for b in stream.by_ref() {
+        rows += b.unwrap().row_ids.len();
+    }
+    assert_eq!(rows, 20);
+    drop(stream);
+    drop(tx);
+    insert(&e, t, 500..501);
+    e.checkpoint().unwrap();
+    let names = vfs.list().unwrap();
+    assert!(
+        held.iter().all(|h| !names.contains(*h)),
+        "retired once released"
+    );
+}
+
+/// Phase 25a item A1 (R2-M4): an LSM install (`install_edit`, here a flush) is the first
+/// install that runs the deferred scan.
+#[test]
+fn deferred_scan_runs_at_an_lsm_install() {
+    let vfs = SimVfs::new(11);
+    let cfg = config(RowStorage::Lsm, 1 << 20);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    let frozen = retired_after_the_last_cleanup(&e, &vfs, t, 1);
+    drop(e);
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    assert!(!e.recovery_report().checkpointed);
+    let installs = e.checkpoint_stats().installs;
+    insert(&e, t, 200..205);
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    assert!(
+        e.checkpoint_stats().installs > installs,
+        "the flush installed"
+    );
+    let names = vfs.list().unwrap();
+    assert!(frozen.iter().all(|f| !names.contains(f)));
+    assert_eq!(
+        e.checkpoint_stats().runtime_orphans_deleted,
+        e.recovery_report().orphans_kept.len() as u64
+    );
 }
 
 /// The lost-run scenario end to end (review of 13b item 1, finding 1): an entry-less table T;
@@ -550,7 +726,8 @@ fn checkpoints_flushes_and_compactions_run_concurrently() {
     let e = Engine::open(shared(&crashed), cfg).unwrap();
     assert_eq!(e.begin_read_only().scan(t).unwrap(), before);
     e.checkpoint().unwrap();
-    assert_only_referenced_runs(&crashed, &e);
+    // Phase 25a item A1 (R3-L4): no orphan the reopen froze survives the checkpoint.
+    assert_no_kept_orphan_survives(&crashed, &e);
 }
 
 /// Spec "Replay": a WAL tail longer than several memtables spills during replay (runs

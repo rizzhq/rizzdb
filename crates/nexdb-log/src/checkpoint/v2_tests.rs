@@ -1477,3 +1477,164 @@ fn holds_data_uses_the_segment_salt() {
     vfs.overwrite(&name, resalted);
     assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Phase 25a item A1: the runtime orphan scan over a frozen set
+// ---------------------------------------------------------------------------------------------
+
+/// A database with one checkpoint and two orphans (allocated, written, never installed, as a
+/// crash after a compaction's outputs leaves them), recovered through `vfs` (over `sim`)
+/// without writing a manifest: the recovered checkpointer with recovery's `orphans_kept` frozen
+/// (`defer_orphans`), and the orphans' names.
+fn quietly_reopened(vfs: Arc<dyn Vfs>, sim: &SimVfs) -> (Checkpointer, Vec<String>) {
+    let mut c = bootstrap(shared(sim), None).unwrap();
+    let mut log = Vec::new();
+    checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
+    let mut orphans = Vec::new();
+    for _ in 0..2 {
+        let id = c.allocate().unwrap();
+        synth_file(sim, FileKind::Table, id, 0).unwrap();
+        orphans.push(file_name(id, FileKind::Table));
+    }
+    sim.sync_dir().unwrap();
+    drop(c);
+    let names = sim.list().unwrap();
+    let mut r = Checkpointer::recovered(vfs, v2(sim), &names, None);
+    let kept = r.orphans().unwrap();
+    assert_eq!(kept, orphans);
+    r.defer_orphans(kept.into_iter().collect());
+    (r, orphans)
+}
+
+fn reopened(sim: &SimVfs) -> (Checkpointer, Vec<String>) {
+    quietly_reopened(shared(sim), sim)
+}
+
+fn listed(sim: &SimVfs, name: &str) -> bool {
+    sim.list().unwrap().iter().any(|n| n == name)
+}
+
+/// Decision log row 22 (fails before): the frozen orphans of a quiet reopen are deleted at the
+/// process's first successful install, counted in `runtime_orphans_deleted`.
+#[test]
+fn frozen_orphans_are_removed_after_the_first_install() {
+    let sim = SimVfs::new(41);
+    let (mut r, orphans) = reopened(&sim);
+    assert!(orphans.iter().all(|o| listed(&sim, o)));
+    let mut log = Vec::new();
+    checkpoint(&mut r, 3, &[0], false, &mut log).unwrap();
+    assert!(
+        orphans.iter().all(|o| !listed(&sim, o)),
+        "deleted at the install"
+    );
+    assert_eq!(r.stats().runtime_orphans_deleted, 2);
+    assert!(r.deferred_orphans().is_empty());
+    assert_exact(&sim, r.current());
+}
+
+/// R2-M4: a lease extension writes a manifest without `install`: the frozen names wait.
+#[test]
+fn extend_lease_does_not_run_the_deferred_scan() {
+    let sim = SimVfs::new(42);
+    let (mut r, orphans) = reopened(&sim);
+    r.extend_lease(3).unwrap();
+    assert!(r.is_durable());
+    assert!(orphans.iter().all(|o| listed(&sim, o)));
+    assert_eq!(r.deferred_orphans().len(), 2);
+    let mut log = Vec::new();
+    checkpoint(&mut r, 3, &[], false, &mut log).unwrap();
+    assert!(orphans.iter().all(|o| !listed(&sim, o)));
+}
+
+/// Each frozen name is re-checked at the install: a name the current manifest references, one
+/// at or above the id bound, and one that is not id-named are dropped without deletion; the
+/// orphans go.
+#[test]
+fn deferred_scan_rechecks_each_name() {
+    let sim = SimVfs::new(43);
+    let (mut r, orphans) = reopened(&sim);
+    let referenced = file_name(
+        r.current().tables[&tid(0)].files().next().unwrap().1.id,
+        FileKind::Table,
+    );
+    let above = file_name(FileId(9_000), FileKind::Table);
+    synth_file(&sim, FileKind::Table, FileId(9_000), 0).unwrap();
+    sim.create("notes.txt").unwrap();
+    sim.sync_dir().unwrap();
+    r.defer_orphans([referenced.clone(), above.clone(), "notes.txt".to_owned()].into());
+    let mut log = Vec::new();
+    checkpoint(&mut r, 3, &[1], false, &mut log).unwrap();
+    assert!(orphans.iter().all(|o| !listed(&sim, o)));
+    assert_eq!(r.stats().runtime_orphans_deleted, 2);
+    assert!(
+        listed(&sim, &referenced),
+        "table 0's file is still referenced"
+    );
+    assert!(listed(&sim, &above) && listed(&sim, "notes.txt"));
+    assert!(r.deferred_orphans().is_empty(), "dropped, not kept");
+    sim.remove(&above).unwrap();
+    sim.remove("notes.txt").unwrap();
+    assert_exact(&sim, r.current());
+}
+
+/// R2-M4: a failed install keeps the set; the next successful install deletes it.
+#[test]
+fn deferred_scan_survives_a_failed_install() {
+    let sim = SimVfs::new(44);
+    let vfs = FaultVfs::new(&sim);
+    let (mut r, orphans) = quietly_reopened(Arc::new(vfs.clone()), &sim);
+    let mut log = Vec::new();
+    let mut created = Vec::new();
+    let next = write_synthetic(&mut r, 3, &[0], false, &mut created, &mut log).unwrap();
+    vfs.faults().sync_dir_failures = 1;
+    assert!(r.install(next).is_err());
+    r.retire_queue().retire_all(created);
+    assert!(orphans.iter().all(|o| listed(&sim, o)));
+    assert_eq!(r.deferred_orphans().len(), 2);
+    checkpoint(&mut r, 4, &[0], false, &mut log).unwrap();
+    assert!(orphans.iter().all(|o| !listed(&sim, o)));
+    assert_eq!(r.stats().runtime_orphans_deleted, 2);
+}
+
+/// R3-M4: a failed remove inside the scan is swallowed: `install` returns `Ok` with the version
+/// swapped, deletions are suspended and every name stays for the next successful install.
+#[test]
+fn deferred_scan_keeps_names_after_a_failed_remove() {
+    let sim = SimVfs::new(45);
+    let vfs = FaultVfs::new(&sim);
+    let (mut r, orphans) = quietly_reopened(Arc::new(vfs.clone()), &sim);
+    vfs.faults().remove_prefix = Some(orphans[1].clone());
+    let before = r.current().n;
+    let mut log = Vec::new();
+    let mut created = Vec::new();
+    let next = write_synthetic(&mut r, 3, &[0], false, &mut created, &mut log).unwrap();
+    r.install(next).expect("the install succeeds");
+    assert!(r.current().n > before, "the version is swapped");
+    assert!(r.deletions_suspended());
+    assert_eq!(r.deferred_orphans().len(), 2, "both names kept");
+    assert!(listed(&sim, &orphans[1]));
+    assert_eq!(r.stats().runtime_orphans_deleted, 0);
+    vfs.faults().remove_prefix = None;
+    checkpoint(&mut r, 4, &[0], false, &mut log).unwrap();
+    assert!(orphans.iter().all(|o| !listed(&sim, o)));
+    assert_eq!(r.stats().runtime_orphans_deleted, 2);
+    assert!(r.deferred_orphans().is_empty());
+}
+
+/// The scan runs once: an unreferenced file below the bound that appears later is not deleted
+/// by later installs (only recovery's orphan scan may delete it).
+#[test]
+fn deferred_scan_runs_once() {
+    let sim = SimVfs::new(46);
+    let (mut r, _) = reopened(&sim);
+    let mut log = Vec::new();
+    checkpoint(&mut r, 3, &[0], false, &mut log).unwrap();
+    assert_eq!(r.stats().runtime_orphans_deleted, 2);
+    let late = file_name(FileId(2), FileKind::Table);
+    synth_file(&sim, FileKind::Table, FileId(2), 0).unwrap();
+    sim.sync_dir().unwrap();
+    checkpoint(&mut r, 4, &[0], false, &mut log).unwrap();
+    checkpoint(&mut r, 5, &[0], false, &mut log).unwrap();
+    assert!(listed(&sim, &late));
+    assert_eq!(r.stats().runtime_orphans_deleted, 2);
+}
