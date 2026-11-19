@@ -98,3 +98,20 @@ Recorded with the [Phase 20 spec](../specs/phase-20-commit-pipeline.md) (ADR 002
    recent-change table) and for publish steps, no longer across the WAL `sync_data`, except a
    rollover's sync of the old segment and a drain's own sync (`durable_ts < assigned_ts` when a
    non-commit holder takes the section). Both are commit-section I/O on the WAL, as before.
+
+### Amendment note (Phase 25a spec, proposed 2026-11-19; takes effect when that spec is approved)
+
+ADR 0034 changes two of the work items listed under "Decision"
+([Phase 25 spec](../specs/phase-25-column-format-v2-and-projections-retired.md), items A4 and A6):
+
+- **Compaction.** The item "one block of at most 1 024 rows for compaction" becomes, for format-2
+  column runs, one step: at most one input group decoded per source plus one output group
+  closed. A group closes at 65 536 entries at the deep target. It can exceed that only by the
+  entries of its last sequence, and never exceeds `max_group_entries` (≤ 2^20), which bounds the
+  step. Flush and compaction steps hold no lock
+  that the commit section waits for: the `nexdb-lsm` crate takes none, and the install is the
+  manifest switch. The change affects maintenance pacing only, not the invariant. The "segment
+  builds" item goes with projections in Phase 25b (ADR 0035).
+- **Read holds.** A column-primary scan's chunk under the transaction's read guard examines at
+  most `work_batch` units. A unit is one row chain, or one group skipped whole by its zone. A
+  skip reads no chunk, so its cost per unit is constant.

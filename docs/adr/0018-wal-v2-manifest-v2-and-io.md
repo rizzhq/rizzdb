@@ -174,3 +174,27 @@ format (the manifest checked first), and `create` refuses its directory as one h
 file is removed. A format 2 header whose format byte is corrupted to 1 stays `WalCorrupted`, and
 format 1 segments covered by every component of a database upgraded earlier are not read. The
 entry types keep `file` optional (no manifest format change).
+
+### Amendment note (Phase 25a spec, proposed 2026-11-19; takes effect when that spec is approved)
+
+Amendment 2's "orphan deletion runs at recovery only" gains one runtime case
+([Phase 25 spec](../specs/phase-25-column-format-v2-and-projections-retired.md), item A1; P2
+decision log row 22).
+
+- **When.** A recovery that wrote no manifest, and saw no manifest numbered above the chosen
+  one, reports its orphans as kept. It also **freezes their names**.
+- **What runs.** At the process's first successful checkpoint `install` (not at
+  `extend_lease`), the checkpointer deletes **only those frozen names**. Before deleting, it
+  re-checks each name: not referenced by the current manifest, not `stranded`, still id-named
+  and below `min(next_file_id, first_id, chosen_next_file_id)`.
+- **Why the set is frozen.** The set is never recomputed at runtime. Runtime cleanup still
+  deletes only the files that their owners retired. A fresh scan at an install would see the
+  runs that this process's compactions retired from the chosen manifest. Those runs are no
+  longer referenced by the new manifest, but live readers' roots still hold them, so deleting
+  them would break README invariant 6 and ADR 0015's readable old roots. The frozen names
+  belong to no in-memory owner: recovery loaded only the chosen manifest's files. LevelDB keeps
+  the same rule: its obsolete-file removal spares `pending_outputs_` and every file of every
+  live version (`db/db_impl.cc`).
+- **Retries.** The deferred set is kept until a scan actually runs. An install while deletions
+  are suspended keeps it, and a failed delete suspends deletions and keeps the remaining names
+  for the next successful install.

@@ -44,6 +44,8 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0031](0031-bitmap-dirty-only-on-change.md) | Bitmap indexes: a row becomes dirty only when its indexed value changes | Accepted (Phase 24) |
 | [0032](0032-filtered-facet-counts-and-bitmap-selection.md) | Filtered facet counts and bitmap selection in the planner | Accepted (Phase 24) |
 | [0033](0033-multi-column-bitmap-indexes-and-bands.md) | Bitmap indexes over several columns, and numeric bands | Accepted (Phase 24b) |
+| [0034](0034-column-run-format-v2-and-no-merge-scan.md) | Column run format 2: row groups, typed encodings and a scan that merges only overlaps | Proposed (Phase 25a) |
+| [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Proposed (Phase 25b) |
 
 ## Reviews
 
