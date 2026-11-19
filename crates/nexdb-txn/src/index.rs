@@ -148,13 +148,13 @@ pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
 pub(crate) struct IndexShared {
     /// The index definition.
     pub def: IndexDef,
-    /// Phase 16: the indexed column's default (`TableDef::default_of`): the value of a stored
-    /// row too short to hold the column (fixed: an index is on a live slot).
-    pub default: Value,
-    /// Phase 24b: the index's position (its column and bands; one position until item 4a).
-    pub position: nexdb_core::BitmapColumn,
-    /// Phase 24b (M5): the code of `default` at the position (its band if banded).
-    pub default_code: Value,
+    /// Phase 24b: the definition's positions (columns and bands).
+    pub positions: Vec<nexdb_core::BitmapColumn>,
+    /// Phase 16, per position: its column's default (`TableDef::default_of`), the value of a
+    /// stored row too short to hold the column (fixed: an index is on live slots).
+    pub defaults: Vec<Value>,
+    /// Phase 24b (M5), per position: the code of its default (its band if banded).
+    pub default_codes: Vec<Value>,
     /// Root cell, `applied`, lifecycle, epoch.
     pub rep: RepShared<IndexRoot>,
     /// **Test only:** runs between a prune batch's selection and its keep-set capture.
@@ -162,52 +162,82 @@ pub(crate) struct IndexShared {
     /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
     pub tables_bytes: std::sync::atomic::AtomicU64,
-    /// Rows that entered the dirty set D since the index was registered or the engine opened,
-    /// across rebuilds (`Engine::index_dirty_inserts`; measurement, Phase 22 item 0; Relaxed).
-    pub dirty_inserts: std::sync::atomic::AtomicU64,
-    /// Phase 24 (ADR 0031): mutations the attached writer skipped because they keep the row's
-    /// value, since the index was registered or the engine opened, across rebuilds
-    /// (`Engine::index_unchanged_skips`; measurement; Relaxed). Patches that do not name the
-    /// column are not counted, nor skips of a private writer (handover catch-up and attach
-    /// tail) while the index is not `Attached`.
-    pub unchanged_skips: std::sync::atomic::AtomicU64,
+    /// Per position: rows that entered its dirty set `D_p` since the index was registered or
+    /// the engine opened, across rebuilds (`Engine::index_dirty_inserts` sums them;
+    /// measurement, Phase 22 item 0 and Phase 24b; Relaxed).
+    pub dirty_inserts: Vec<std::sync::atomic::AtomicU64>,
+    /// Phase 24 (ADR 0031), per position: mutations the attached writer skipped at the
+    /// position because they keep the row's code there, since the index was registered or
+    /// the engine opened, across rebuilds (`Engine::index_unchanged_skips` sums them;
+    /// measurement; Relaxed). Patches that do not name the position's column are not
+    /// counted, nor skips of a private writer (handover catch-up and attach tail) while the
+    /// index is not `Attached`.
+    pub unchanged_skips: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl IndexShared {
-    /// A `Registered` index with an empty root; `default` is the indexed column's default
-    /// (what rows stored before the column's `ADD` hold in it, Phase 16).
-    pub fn new(def: IndexDef, default: Value) -> Self {
-        let position = def.bitmap_positions()[0].clone();
-        let default_code = position.code_of(&default);
+    /// A `Registered` index with an empty root; `defaults` are its positions' column defaults
+    /// (what rows stored before a column's `ADD` hold in it, Phase 16).
+    pub fn new(def: IndexDef, defaults: Vec<Value>) -> Self {
+        let positions = def.bitmap_positions().to_vec();
+        debug_assert_eq!(positions.len(), defaults.len(), "one default per position");
+        let default_codes = positions
+            .iter()
+            .zip(&defaults)
+            .map(|(p, d)| p.code_of(d))
+            .collect();
+        let counters = || {
+            (0..positions.len())
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect()
+        };
         Self {
             def,
-            default,
-            position,
-            default_code,
+            defaults,
+            default_codes,
             rep: RepShared::new(LockClass::Index),
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
-            dirty_inserts: std::sync::atomic::AtomicU64::new(0),
-            unchanged_skips: std::sync::atomic::AtomicU64::new(0),
+            dirty_inserts: counters(),
+            unchanged_skips: counters(),
+            positions,
         }
     }
 
-    /// Phase 24b (M5): the code a value of the position's column has at the position, its
-    /// band if the position is banded (borrowed when unbanded).
-    pub(crate) fn code_of<'v>(&self, v: &'v Value) -> Cow<'v, Value> {
-        match &self.position.bands {
+    /// [`Self::new`] with the defaults of `table`, the index's table.
+    pub fn of(def: IndexDef, table: &nexdb_core::TableDef) -> Self {
+        let defaults = def
+            .bitmap_positions()
+            .iter()
+            .map(|p| table.default_of(p.column).clone())
+            .collect();
+        Self::new(def, defaults)
+    }
+
+    /// Phase 24b (M5): the code a value of position `p`'s column has at `p`, its band if `p`
+    /// is banded (borrowed when unbanded).
+    pub(crate) fn code_of<'v>(&self, p: usize, v: &'v Value) -> Cow<'v, Value> {
+        match &self.positions[p].bands {
             None => Cow::Borrowed(v),
             Some(b) => Cow::Owned(b.band_value(v)),
         }
     }
 
-    /// Phase 24b (M5): the code of a stored row at the position: its column's value or band,
-    /// [`Self::default_code`] for a row too short to hold the column (Phase 16).
-    pub(crate) fn row_code<'r>(&'r self, row: &'r Row) -> Cow<'r, Value> {
-        match row.values().get(self.position.column.index()) {
-            Some(v) => self.code_of(v),
-            None => Cow::Borrowed(&self.default_code),
+    /// Phase 24b (M5): the code of a stored row at position `p`: its column's value or band,
+    /// the default's code for a row too short to hold the column (Phase 16).
+    pub(crate) fn row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
+        match row.values().get(self.positions[p].column.index()) {
+            Some(v) => self.code_of(p, v),
+            None => Cow::Borrowed(&self.default_codes[p]),
         }
+    }
+
+    /// The sum of per-position counters.
+    pub(crate) fn sum(counters: &[std::sync::atomic::AtomicU64]) -> u64 {
+        counters
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
     }
 
     /// `[lower, visible]` while `Attached` with a live root and `lower ≤ visible`, else `None`
@@ -283,6 +313,9 @@ pub struct IndexStats {
     /// `Txn::facet_candidates_estimate`, one per root (the planner's plan-time cost; a query
     /// the primary-key or ordered-index rule answers captures none).
     pub estimate_captures: AtomicUsize,
+    /// Phase 24b (exit 2): rows the handover builds read from their table, once per row for
+    /// every position of an index (one build scan).
+    pub build_rows_read: AtomicUsize,
     /// Phase 24b item 0 (a measurement counter): index roots captured by the reads that build
     /// facet sets (`Txn::facet_counts_filtered`, `Txn::bitmap_scan`, `Txn::facet_candidates`
     /// and their `try_` forms), one per involved index and call; not the estimates' captures.
@@ -320,16 +353,17 @@ pub(crate) struct Keeps {
 pub(crate) fn row_keeps_bounded(
     authority: &dyn Gc,
     shared: &IndexShared,
+    p: usize,
     horizon: Timestamp,
     batch: &[u64],
     max: usize,
 ) -> Result<Keeps> {
     let ids: Vec<RowId> = batch.iter().map(|seq| RowId::new(*seq)).collect();
-    let def = &shared.def;
+    let position = &shared.positions[p];
     let retained =
-        authority.retained_values(horizon, def.bitmap_column(), &shared.default, &ids, max)?;
+        authority.retained_values(horizon, position.column, &shared.defaults[p], &ids, max)?;
     // Phase 24b (M5): a banded position keeps the bands of the retained values, its codes.
-    let to_codes = |keep: RetainedValues| match &shared.position.bands {
+    let to_codes = |keep: RetainedValues| match &position.bands {
         None => keep,
         Some(b) => RetainedValues {
             values: keep.values.iter().map(|v| b.band_value(v)).collect(),
@@ -561,15 +595,27 @@ impl LatestValues {
 }
 
 /// The single writer of one index (commit section once attached; private during the
-/// handover).
+/// handover). Phase 24b (ADR 0033 decision 2): one writer for every position, with one
+/// [`PositionState`] per position and the one root.
 pub(crate) struct IndexWriter {
     shared: Arc<IndexShared>,
     stats: std::sync::Arc<IndexStats>,
-    /// The table and the indexed column.
+    /// The table.
     table: TableId,
-    column: usize,
     /// The next root; `Arc::new(Root::Live(root.clone()))` publishes it (O(1)).
     root: IndexRoot,
+    /// Per position, in the definition's order.
+    positions: Vec<PositionState>,
+    /// **Test only:** panics in a prune install after its first bit removal.
+    #[cfg(test)]
+    install_panic: bool,
+}
+
+/// One position's writer state (Phase 24b): what one index's writer held before, beside the
+/// position's part of the root.
+pub(crate) struct PositionState {
+    /// The position's column slot.
+    column: usize,
     codes: ValueCodes,
     latest: LatestValues,
     /// D with the last commit that touched each row.
@@ -585,9 +631,6 @@ pub(crate) struct IndexWriter {
     /// builds assert `bits == expected_bits` after every touched row: the global form of the
     /// row rules, cheap for any number of values (code review of item 4, L4).
     expected_bits: u64,
-    /// **Test only:** panics in a prune install after its first bit removal.
-    #[cfg(test)]
-    install_panic: bool,
 }
 
 /// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
@@ -691,20 +734,26 @@ impl IndexWriter {
         limit: u32,
         lower: Timestamp,
     ) -> Self {
-        let column = shared.def.bitmap_column().index();
-        let positions = shared.def.bitmap_positions().len();
+        let positions: Vec<PositionState> = shared
+            .def
+            .bitmap_positions()
+            .iter()
+            .map(|position| PositionState {
+                column: position.column.index(),
+                codes: ValueCodes::new(limit),
+                latest: LatestValues::default(),
+                dirty_since: BTreeMap::new(),
+                dirty_values: BTreeMap::new(),
+                bits: 0,
+                expected_bits: 0,
+            })
+            .collect();
         Self {
             shared,
             stats,
             table,
-            column,
-            root: IndexRoot::empty(positions, lower),
-            codes: ValueCodes::new(limit),
-            latest: LatestValues::default(),
-            dirty_since: BTreeMap::new(),
-            dirty_values: BTreeMap::new(),
-            bits: 0,
-            expected_bits: 0,
+            root: IndexRoot::empty(positions.len(), lower),
+            positions,
             #[cfg(test)]
             install_panic: false,
         }
@@ -715,50 +764,56 @@ impl IndexWriter {
     /// ([`ValueCodes::value`]), never a caller's copy: a re-added value would otherwise keep a
     /// second `Arc<str>` in the value map that `heap_bytes` does not count (code review of item
     /// 6, L7).
-    fn set_bit(&mut self, code: u32, seq: u64) -> u64 {
+    fn set_bit(&mut self, p: usize, code: u32, seq: u64) -> u64 {
         let (copied, added) = insert_bit(
-            &mut position_mut(&mut self.root.positions, 0).bitmaps,
-            self.codes.value(code),
+            &mut position_mut(&mut self.root.positions, p).bitmaps,
+            self.positions[p].codes.value(code),
             seq,
         );
-        self.bits += u64::from(added);
+        self.positions[p].bits += u64::from(added);
         copied
     }
 
     /// Clears `seq`'s bit for `v`, counting it; returns the containers copied.
-    fn clear_bit(&mut self, v: &Value, seq: u64) -> u64 {
+    fn clear_bit(&mut self, p: usize, v: &Value, seq: u64) -> u64 {
         let (copied, removed) = remove_bit(
-            &mut position_mut(&mut self.root.positions, 0).bitmaps,
+            &mut position_mut(&mut self.root.positions, p).bitmaps,
             v,
             seq,
         );
-        self.bits -= u64::from(removed);
+        self.positions[p].bits -= u64::from(removed);
         copied
     }
 
     /// The bits the row rules require of `seq` (see `expected_bits`).
-    fn row_expected(&self, seq: u64) -> u64 {
-        match self.dirty_values.get(&seq) {
+    fn row_expected(&self, p: usize, seq: u64) -> u64 {
+        match self.positions[p].dirty_values.get(&seq) {
             Some(codes) => codes.len() as u64,
-            None => u64::from(self.latest.get(seq).is_some()),
+            None => u64::from(self.positions[p].latest.get(seq).is_some()),
         }
     }
 
     /// After a change of row `seq` that required `before` bits ([`IndexWriter::row_expected`]
     /// before the change): updates `expected_bits` and runs the debug checks of the row.
-    fn touched(&mut self, seq: u64, before: u64) {
-        self.expected_bits = self.expected_bits + self.row_expected(seq) - before;
-        self.debug_check_row(seq);
+    fn touched(&mut self, p: usize, seq: u64, before: u64) {
+        self.positions[p].expected_bits =
+            self.positions[p].expected_bits + self.row_expected(p, seq) - before;
+        self.debug_check_row(p, seq);
     }
 
-    /// The build's row `seq` with `value` at `Tb`: an exact bit, not dirty.
-    fn load(&mut self, seq: u64, value: &Value) {
-        let before = self.row_expected(seq);
-        let code = self.codes.intern(value);
-        self.set_bit(code, seq);
-        self.latest.set(seq, Some(code));
-        self.root.rows = self.latest.rows();
-        self.expected_bits = self.expected_bits + self.row_expected(seq) - before;
+    /// The build's row `seq` (Phase 24b: one row read for every position) at `Tb`: an exact
+    /// bit per position, not dirty.
+    fn load(&mut self, seq: u64, row: &Row) {
+        let shared = Arc::clone(&self.shared);
+        for p in 0..self.positions.len() {
+            let before = self.row_expected(p, seq);
+            let code = self.positions[p].codes.intern(&shared.row_code(p, row));
+            self.set_bit(p, code, seq);
+            self.positions[p].latest.set(seq, Some(code));
+            self.positions[p].expected_bits =
+                self.positions[p].expected_bits + self.row_expected(p, seq) - before;
+        }
+        self.root.rows = self.positions[0].latest.rows();
     }
 
     /// Applies one mutation of a commit at `ts` (Phase 11 spec, "Apply"): the row joins D with
@@ -769,46 +824,65 @@ impl IndexWriter {
     ///
     /// Phase 24 (ADR 0031): a mutation that keeps the row's value ([`Self::unchanged`])
     /// changes nothing (not D, not the codes, not `dirty_inserts`).
+    ///
+    /// Phase 24b (spec "Apply", review round 1 H2): a patch that names none of the index's
+    /// columns reads no image and changes nothing; otherwise each position is applied in
+    /// turn by [`Self::apply_position`], a position whose column the patch does not name
+    /// being skipped with no comparison.
     fn apply_mutation(&mut self, ts: Timestamp, a: &Applied<'_>) -> u64 {
-        if self.unchanged(a) {
+        if let MutationOp::Patch { slots, .. } = &a.mutation.op
+            && !(0..self.positions.len()).any(|p| self.patch_names(p, slots))
+        {
+            return 0;
+        }
+        (0..self.positions.len())
+            .map(|p| self.apply_position(p, ts, a))
+            .sum()
+    }
+
+    /// [`Self::apply_mutation`] at position `p`: the row joins `D_p` with its old code, moves
+    /// to `ts` in `D_p`'s order, and a put sets its bit and adds the code; nothing if the
+    /// mutation keeps the position's code ([`Self::unchanged`]). Returns the containers
+    /// copied.
+    fn apply_position(&mut self, p: usize, ts: Timestamp, a: &Applied<'_>) -> u64 {
+        if self.unchanged(p, a) {
             return 0;
         }
         let seq = a.mutation.row_id.sequence;
-        let before = self.row_expected(seq);
+        let before = self.row_expected(p, seq);
         let mut containers = 0;
-        if !self.dirty_since.contains_key(&seq) {
-            let old: BTreeSet<u32> = self.latest.get(seq).into_iter().collect();
-            self.dirty_values.insert(seq, old);
-            let before = self.root.positions[0].dirty.copies().containers;
-            position_mut(&mut self.root.positions, 0).dirty.insert(seq);
-            containers += self.root.positions[0].dirty.copies().containers - before;
-            self.shared
-                .dirty_inserts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.positions[p].dirty_since.contains_key(&seq) {
+            let old: BTreeSet<u32> = self.positions[p].latest.get(seq).into_iter().collect();
+            self.positions[p].dirty_values.insert(seq, old);
+            let before = self.root.positions[p].dirty.copies().containers;
+            position_mut(&mut self.root.positions, p).dirty.insert(seq);
+            containers += self.root.positions[p].dirty.copies().containers - before;
+            self.shared.dirty_inserts[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(previous) = self.dirty_since.insert(seq, ts) {
-            position_mut(&mut self.root.positions, 0)
+        if let Some(previous) = self.positions[p].dirty_since.insert(seq, ts) {
+            position_mut(&mut self.root.positions, p)
                 .dirty_by_ts
                 .remove(&(previous, seq));
         }
-        position_mut(&mut self.root.positions, 0)
+        position_mut(&mut self.root.positions, p)
             .dirty_by_ts
             .insert((ts, seq), ());
         match a.row {
             Some(row) => {
                 let shared = Arc::clone(&self.shared);
-                let code = self.codes.intern(&shared.row_code(row));
-                containers += self.set_bit(code, seq);
-                self.dirty_values
+                let code = self.positions[p].codes.intern(&shared.row_code(p, row));
+                containers += self.set_bit(p, code, seq);
+                self.positions[p]
+                    .dirty_values
                     .get_mut(&seq)
                     .expect("a dirty row has a value set")
                     .insert(code);
-                self.latest.set(seq, Some(code));
+                self.positions[p].latest.set(seq, Some(code));
             }
-            None => self.latest.set(seq, None),
+            None => self.positions[p].latest.set(seq, None),
         }
-        self.root.rows = self.latest.rows();
-        self.touched(seq, before);
+        self.root.rows = self.positions[p].latest.rows();
+        self.touched(p, seq, before);
         containers
     }
 
@@ -832,6 +906,7 @@ impl IndexWriter {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_prune(
         &mut self,
+        p: usize,
         horizon: Timestamp,
         rows: &[(Timestamp, u64)],
         keeps: &Keeps,
@@ -856,7 +931,7 @@ impl IndexWriter {
         for &key in rows {
             let (_, seq) = key;
             let in_row = resume.take();
-            let Some(&since) = self.dirty_since.get(&seq) else {
+            let Some(&since) = self.positions[p].dirty_since.get(&seq) else {
                 after = Some(key); // already clean
                 continue;
             };
@@ -884,10 +959,10 @@ impl IndexWriter {
                 }
                 None => None,
             };
-            let before = self.row_expected(seq);
+            let before = self.row_expected(p, seq);
             let mut stopped = false;
             loop {
-                let next = self.dirty_values.get(&seq).and_then(|codes| {
+                let next = self.positions[p].dirty_values.get(&seq).and_then(|codes| {
                     let lower = last.map_or(Bound::Unbounded, Bound::Excluded);
                     codes.range((lower, Bound::Unbounded)).next().copied()
                 });
@@ -899,15 +974,15 @@ impl IndexWriter {
                 items += 1;
                 done.codes += 1;
                 last = Some(code);
-                let value = self.codes.value(code).clone();
+                let value = self.positions[p].codes.value(code).clone();
                 if keep.values.contains(&value) {
                     if keep.latest.as_ref() != Some(&value) {
                         kept_for_older += 1;
                     }
                     continue;
                 }
-                done.containers += self.clear_bit(&value, seq);
-                if let Some(codes) = self.dirty_values.get_mut(&seq) {
+                done.containers += self.clear_bit(p, &value, seq);
+                if let Some(codes) = self.positions[p].dirty_values.get_mut(&seq) {
                     codes.remove(&code);
                 }
                 bump(&stats.bits_pruned, 1);
@@ -923,8 +998,8 @@ impl IndexWriter {
             // Codes kept by an earlier install of this pass (the in-row cursor split the row)
             // were judged against an older keep-set: the row is clean only if this keep-set
             // keeps every code still listed (code review of items 6 and 7, finding 1).
-            let codes = &self.codes;
-            let all_kept = self
+            let codes = &self.positions[p].codes;
+            let all_kept = self.positions[p]
                 .dirty_values
                 .get(&seq)
                 .is_none_or(|left| left.iter().all(|c| keep.values.contains(codes.value(*c))));
@@ -934,7 +1009,7 @@ impl IndexWriter {
                 stopped = true; // the D removal goes to the next install
             }
             if stopped {
-                self.touched(seq, before);
+                self.touched(p, seq, before);
                 let in_row = InRow { key, since, last };
                 return (
                     PruneCursor {
@@ -946,19 +1021,19 @@ impl IndexWriter {
             }
             if clean {
                 items += 1;
-                let before = self.root.positions[0].dirty.copies().containers;
-                position_mut(&mut self.root.positions, 0).dirty.remove(seq);
-                done.containers += self.root.positions[0].dirty.copies().containers - before;
-                position_mut(&mut self.root.positions, 0)
+                let before = self.root.positions[p].dirty.copies().containers;
+                position_mut(&mut self.root.positions, p).dirty.remove(seq);
+                done.containers += self.root.positions[p].dirty.copies().containers - before;
+                position_mut(&mut self.root.positions, p)
                     .dirty_by_ts
                     .remove(&(since, seq));
-                self.dirty_since.remove(&seq);
-                self.dirty_values.remove(&seq);
+                self.positions[p].dirty_since.remove(&seq);
+                self.positions[p].dirty_values.remove(&seq);
                 bump(&stats.rows_cleaned, 1);
                 done.changed = true;
                 done.pruned = true;
             }
-            self.touched(seq, before);
+            self.touched(p, seq, before);
             after = Some(key);
         }
         (
@@ -979,20 +1054,27 @@ impl IndexWriter {
         done
     }
 
-    /// `PMap` nodes copied so far by the root's maps (cumulative).
+    /// `PMap` nodes copied so far by the root's maps, over every position (cumulative).
     fn node_copies(&self) -> u64 {
-        self.root.positions[0].bitmaps.copies()
-            + self.root.positions[0].dirty.copies().nodes
-            + self.root.positions[0].dirty_by_ts.copies()
+        self.root
+            .positions
+            .iter()
+            .map(|r| r.bitmaps.copies() + r.dirty.copies().nodes + r.dirty_by_ts.copies())
+            .sum()
     }
 
     /// The codes `seq` has a bit for (one pass over the bitmaps: tests and debug checks).
-    fn codes_with_bits(&self, seq: u64) -> BTreeSet<u32> {
-        self.root.positions[0]
+    fn codes_with_bits(&self, p: usize, seq: u64) -> BTreeSet<u32> {
+        self.root.positions[p]
             .bitmaps
             .iter()
             .filter(|(_, bits)| bits.contains(seq))
-            .map(|(v, _)| self.codes.code_of(v).expect("a value with bits has a code"))
+            .map(|(v, _)| {
+                self.positions[p]
+                    .codes
+                    .code_of(v)
+                    .expect("a value with bits has a code")
+            })
             .collect()
     }
 
@@ -1004,21 +1086,22 @@ impl IndexWriter {
     /// at most that many values (the check walks the value map); for any size, the global
     /// count `bits == expected_bits`, which an extra bit of any row breaks. The test helper
     /// [`IndexWriter::check_rules`] checks the full rules for every row.
-    fn debug_check_row(&self, seq: u64) {
+    fn debug_check_row(&self, p: usize, seq: u64) {
         if !cfg!(debug_assertions) {
             return;
         }
         assert_eq!(
-            self.bits, self.expected_bits,
+            self.positions[p].bits, self.positions[p].expected_bits,
             "row {seq}: total bits = clean rows with a latest value + Σ |dirty codes|"
         );
         let latest: BTreeSet<u32>;
-        let expected = if self.root.positions[0].dirty.contains(seq) {
-            self.dirty_values
+        let expected = if self.root.positions[p].dirty.contains(seq) {
+            self.positions[p]
+                .dirty_values
                 .get(&seq)
                 .expect("a dirty row has a code set")
         } else {
-            latest = self.latest.get(seq).into_iter().collect();
+            latest = self.positions[p].latest.get(seq).into_iter().collect();
             &latest
         };
         // Bounded per call: a hot row can hold tens of thousands of codes.
@@ -1027,15 +1110,15 @@ impl IndexWriter {
         }
         for code in expected {
             assert!(
-                self.root.positions[0]
+                self.root.positions[p]
                     .bitmaps
-                    .get(self.codes.value(*code))
+                    .get(self.positions[p].codes.value(*code))
                     .is_some_and(|b| b.contains(seq)),
                 "row {seq}: code {code} has no bit"
             );
         }
-        if self.root.positions[0].bitmaps.len() <= ROW_CHECK_VALUES {
-            assert_eq!(&self.codes_with_bits(seq), expected, "row {seq}: bits");
+        if self.root.positions[p].bitmaps.len() <= ROW_CHECK_VALUES {
+            assert_eq!(&self.codes_with_bits(p, seq), expected, "row {seq}: bits");
         }
     }
 
@@ -1057,36 +1140,48 @@ impl IndexWriter {
     /// skip of the second kind counts one [`IndexShared::unchanged_skips`] (attached writer only). Only the live
     /// writer applies it: [`Self::replay_exact`] uses step 1 only (a loaded writer's D is the
     /// file's, and its unresolved latest values never equal).
-    fn unchanged(&self, a: &Applied<'_>) -> bool {
-        if !self.names_column(a.mutation) {
+    ///
+    /// Phase 24b: per position `p` (its code, its D, its counter `unchanged_skips[p]`); a
+    /// patch that does not name `p`'s column is unchanged at `p` with nothing counted (review
+    /// round 1 H2).
+    fn unchanged(&self, p: usize, a: &Applied<'_>) -> bool {
+        if !self.names_column(p, a.mutation) {
             return true;
         }
         let seq = a.mutation.row_id.sequence;
-        if self.dirty_values.contains_key(&seq) {
+        if self.positions[p].dirty_values.contains_key(&seq) {
             return false;
         }
-        let (Some(latest), Some(row)) = (self.latest.get(seq), a.row) else {
+        let (Some(latest), Some(row)) = (self.positions[p].latest.get(seq), a.row) else {
             return false;
         };
-        let same = self.codes.code_of(&self.shared.row_code(row)) == Some(latest);
+        let same = self.positions[p]
+            .codes
+            .code_of(&self.shared.row_code(p, row))
+            == Some(latest);
         // Counted only for the attached writer (review of items 1–2, L5): the handover's
         // private catch-up and attach tail re-apply commits to build a writer, and their skips
         // are not skips of the live index.
         if same && self.shared.rep.lifecycle() == Lifecycle::Attached {
-            self.shared
-                .unchanged_skips
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.shared.unchanged_skips[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         same
     }
 
     /// Whether a mutation names the indexed column: a put or a delete, or a patch whose slots
     /// hold it (step 1 of [`Self::unchanged`]; Phase 22 exit 6).
-    fn names_column(&self, m: &nexdb_log::RowMutation) -> bool {
+    fn names_column(&self, p: usize, m: &nexdb_log::RowMutation) -> bool {
         match &m.op {
-            MutationOp::Patch { slots, .. } => slots.iter().any(|(c, _)| c.index() == self.column),
+            MutationOp::Patch { slots, .. } => self.patch_names(p, slots),
             MutationOp::Put(_) | MutationOp::Delete => true,
         }
+    }
+
+    /// Whether a patch's `slots` name position `p`'s column.
+    fn patch_names(&self, p: usize, slots: &[(ColumnId, Value)]) -> bool {
+        slots
+            .iter()
+            .any(|(c, _)| c.index() == self.positions[p].column)
     }
 
     /// The replay-exact apply of one record ([`LoadedIndexWriter::apply_replay`]; only a
@@ -1101,6 +1196,9 @@ impl IndexWriter {
     /// column takes its new value from the record, so it needs no after-image (`images[i]`
     /// may be `None`: a record replayed only for derived components). Phase 24: the rest of
     /// the dirty-on-change rule is not applied here (ADR 0031 decision 3).
+    ///
+    /// Phase 24b: per position, each first testing whether the mutation names its column
+    /// (review round 1 H2: a patch of another column leaves the position untouched).
     fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let table = self.table;
@@ -1111,48 +1209,14 @@ impl IndexWriter {
             .zip(images)
             .filter(|(m, _)| m.table == table)
         {
-            if !self.names_column(m) {
-                continue;
-            }
-            let seq = m.row_id.sequence;
-            let before = self.row_expected(seq);
-            // Phase 24b (M5): the slot's or the image's code (band) at the position.
-            let shared = Arc::clone(&self.shared);
-            let value = match &m.op {
-                MutationOp::Patch { slots, .. } => slots
-                    .iter()
-                    .find(|(col, _)| col.index() == self.column)
-                    .map(|(_, v)| shared.code_of(v)),
-                _ => Applied::new(m, image.as_ref(), None)
-                    .row
-                    .map(|row| shared.row_code(row)),
-            };
-            let new = match value {
-                Some(value) => Some(
-                    self.codes
-                        .try_intern(&value)
-                        .ok_or_else(|| self.code_limit("replay"))?,
-                ),
-                None => None,
-            };
-            if let Some(codes) = self.dirty_values.get_mut(&seq) {
-                if let Some(code) = new {
-                    codes.insert(code);
-                    self.set_bit(code, seq);
-                }
-            } else {
-                let old = self.latest.get(seq);
-                if let Some(old) = old.filter(|o| Some(*o) != new) {
-                    let value = self.codes.value(old).clone();
-                    self.clear_bit(&value, seq);
-                }
-                if let Some(code) = new {
-                    self.set_bit(code, seq);
+            let mut named = false;
+            for p in 0..self.positions.len() {
+                if self.names_column(p, m) {
+                    named = true;
+                    self.replay_position(p, m, image.as_ref())?;
                 }
             }
-            self.latest.set(seq, new);
-            self.touched(seq, before);
-            if first {
+            if named && first {
                 injection_point(); // `inject_rep_panic` at a replayed ts (Phase 14 item 6)
                 first = false;
             }
@@ -1160,19 +1224,73 @@ impl IndexWriter {
         Ok(())
     }
 
+    /// [`Self::replay_exact`] of mutation `m` (which names `p`'s column) at position `p`.
+    fn replay_position(
+        &mut self,
+        p: usize,
+        m: &nexdb_log::RowMutation,
+        image: Option<&Row>,
+    ) -> Result<()> {
+        {
+            let seq = m.row_id.sequence;
+            let before = self.row_expected(p, seq);
+            // Phase 24b (M5): the slot's or the image's code (band) at the position.
+            let shared = Arc::clone(&self.shared);
+            let value = match &m.op {
+                MutationOp::Patch { slots, .. } => slots
+                    .iter()
+                    .find(|(col, _)| col.index() == self.positions[p].column)
+                    .map(|(_, v)| shared.code_of(p, v)),
+                _ => Applied::new(m, image, None)
+                    .row
+                    .map(|row| shared.row_code(p, row)),
+            };
+            let new = match value {
+                Some(value) => Some(
+                    self.positions[p]
+                        .codes
+                        .try_intern(&value)
+                        .ok_or_else(|| self.code_limit(p, "replay"))?,
+                ),
+                None => None,
+            };
+            if let Some(codes) = self.positions[p].dirty_values.get_mut(&seq) {
+                if let Some(code) = new {
+                    codes.insert(code);
+                    self.set_bit(p, code, seq);
+                }
+            } else {
+                let old = self.positions[p].latest.get(seq);
+                if let Some(old) = old.filter(|o| Some(*o) != new) {
+                    let value = self.positions[p].codes.value(old).clone();
+                    self.clear_bit(p, &value, seq);
+                }
+                if let Some(code) = new {
+                    self.set_bit(p, code, seq);
+                }
+            }
+            self.positions[p].latest.set(seq, new);
+            self.touched(p, seq, before);
+        }
+        Ok(())
+    }
+
     /// The error of a replay or settle (`during`) that would exceed the code limit (code
     /// reviews of item 4, L3, and item 6, L3).
-    fn code_limit(&self, during: &str) -> Error {
+    fn code_limit(&self, p: usize, during: &str) -> Error {
         Error::Unsupported {
             message: format!(
                 "engine limit: index {} interns at most {} distinct values ({during})",
-                self.shared.def.id, self.codes.limit
+                self.shared.def.id, self.positions[p].codes.limit
             ),
         }
     }
 
     /// The end-of-replay settle ([`LoadedIndexWriter::settle`]; only a loaded, unsettled
     /// writer runs it).
+    ///
+    /// Phase 24b: per position ([`Self::settle_position`]), then the index-wide `lower` and
+    /// `rows`; the report sums the positions'.
     fn settle_loaded(
         &mut self,
         authority: &dyn TableReader,
@@ -1180,11 +1298,33 @@ impl IndexWriter {
         work_batch: usize,
         path: SettlePath,
     ) -> Result<Settled> {
-        let unknown: Vec<u64> = self
+        let mut total = Settled::default();
+        for p in 0..self.positions.len() {
+            let s = self.settle_position(p, authority, visible_ts, work_batch, path)?;
+            total.rows += s.rows;
+            total.resolved += s.resolved;
+            total.scanned |= s.scanned;
+            total.scan_chunks += s.scan_chunks;
+        }
+        self.root.lower = visible_ts;
+        self.root.rows = self.positions[0].latest.rows();
+        Ok(total)
+    }
+
+    /// [`Self::settle_loaded`] at position `p` (its D, codes and latest values).
+    fn settle_position(
+        &mut self,
+        p: usize,
+        authority: &dyn TableReader,
+        visible_ts: Timestamp,
+        work_batch: usize,
+        path: SettlePath,
+    ) -> Result<Settled> {
+        let unknown: Vec<u64> = self.positions[p]
             .dirty_values
             .keys()
             .copied()
-            .filter(|seq| self.latest.is_unknown(*seq))
+            .filter(|seq| self.positions[p].latest.is_unknown(*seq))
             .collect();
         let limit = work_batch.max(usize::try_from(self.root.rows / 64).unwrap_or(usize::MAX));
         let scanned = match path {
@@ -1208,12 +1348,13 @@ impl IndexWriter {
                 scan_chunks += 1;
                 for (id, _, row) in &chunk.fetched.into_rows() {
                     while let Some(seq) = pending.next_if(|s| *s < id.sequence) {
-                        self.latest.set(seq, None); // not live at visible_ts
+                        self.positions[p].latest.set(seq, None); // not live at visible_ts
                     }
                     if pending.next_if_eq(&id.sequence).is_some() {
-                        let code = self.codes.try_intern(&shared.row_code(row));
-                        let code = code.ok_or_else(|| self.code_limit("end-of-replay settle"))?;
-                        self.latest.set(id.sequence, Some(code));
+                        let code = self.positions[p].codes.try_intern(&shared.row_code(p, row));
+                        let code =
+                            code.ok_or_else(|| self.code_limit(p, "end-of-replay settle"))?;
+                        self.positions[p].latest.set(id.sequence, Some(code));
                     }
                 }
                 if !chunk.more {
@@ -1221,44 +1362,49 @@ impl IndexWriter {
                 }
             }
             for seq in pending {
-                self.latest.set(seq, None);
+                self.positions[p].latest.set(seq, None);
             }
         } else {
             for &seq in &unknown {
                 let row = authority.get(visible_ts, RowId::new(seq))?;
                 let code = match row {
                     Some(r) => Some(
-                        self.codes
-                            .try_intern(&shared.row_code(&r))
-                            .ok_or_else(|| self.code_limit("end-of-replay settle"))?,
+                        self.positions[p]
+                            .codes
+                            .try_intern(&shared.row_code(p, &r))
+                            .ok_or_else(|| self.code_limit(p, "end-of-replay settle"))?,
                     ),
                     None => None,
                 };
-                self.latest.set(seq, code);
+                self.positions[p].latest.set(seq, code);
             }
         }
-        let settled = self.root.positions[0].dirty.len();
-        for (seq, codes) in std::mem::take(&mut self.dirty_values) {
-            let latest = self.latest.get(seq);
-            debug_assert!(!self.latest.is_unknown(seq), "row {seq} resolved");
+        let settled = self.root.positions[p].dirty.len();
+        for (seq, codes) in std::mem::take(&mut self.positions[p].dirty_values) {
+            let latest = self.positions[p].latest.get(seq);
+            debug_assert!(
+                !self.positions[p].latest.is_unknown(seq),
+                "row {seq} resolved"
+            );
             for code in codes.into_iter().filter(|c| Some(*c) != latest) {
-                let value = self.codes.value(code).clone();
-                self.clear_bit(&value, seq);
+                let value = self.positions[p].codes.value(code).clone();
+                self.clear_bit(p, &value, seq);
             }
             if let Some(code) = latest {
                 // Present already (superset at the file's point, or set by replay); kept
                 // idempotent so that a settled row is exact whatever the file held.
-                self.set_bit(code, seq);
+                self.set_bit(p, code, seq);
             }
         }
-        position_mut(&mut self.root.positions, 0).dirty = PBitmap::new();
-        position_mut(&mut self.root.positions, 0).dirty_by_ts = PMap::new();
-        self.dirty_since.clear();
-        self.root.lower = visible_ts;
-        self.root.rows = self.latest.rows();
+        position_mut(&mut self.root.positions, p).dirty = PBitmap::new();
+        position_mut(&mut self.root.positions, p).dirty_by_ts = PMap::new();
+        self.positions[p].dirty_since.clear();
         // D is empty: every row needs exactly the bit of its latest value.
-        self.expected_bits = self.latest.rows();
-        debug_assert_eq!(self.bits, self.expected_bits, "settled: bits = rows");
+        self.positions[p].expected_bits = self.positions[p].latest.rows();
+        debug_assert_eq!(
+            self.positions[p].bits, self.positions[p].expected_bits,
+            "settled: bits = rows"
+        );
         Ok(Settled {
             rows: settled,
             resolved: unknown.len() as u64,
@@ -1279,10 +1425,15 @@ impl IndexWriter {
     /// `dirty_values` entry (its set counted with one code; Phase 14 item 5b: computed at
     /// every publication, so it may not walk D).
     pub(crate) fn tables_bytes(&self) -> usize {
-        self.latest.heap_bytes()
-            + self.codes.heap_bytes()
-            + self.dirty_since.len() * 64
-            + self.dirty_values.len() * 100
+        self.positions
+            .iter()
+            .map(|p| {
+                p.latest.heap_bytes()
+                    + p.codes.heap_bytes()
+                    + p.dirty_since.len() * 64
+                    + p.dirty_values.len() * 100
+            })
+            .sum()
     }
 
     /// The root the writer would publish (the checkpoint's index file source).
@@ -1333,37 +1484,43 @@ impl LoadedIndexWriter {
             dirty,
         } = loaded;
         let mut w = IndexWriter::new(shared, stats, header.table, limit, lower);
-        if values.len() > w.codes.limit as usize {
+        // An index file holds one position (Phase 24b item 2; X11 checked it).
+        debug_assert_eq!(w.positions.len(), 1, "a one-position file");
+        if values.len() > w.positions[0].codes.limit as usize {
             return Err(format!(
                 "X6: {} values above the code limit {}",
                 values.len(),
-                w.codes.limit
+                w.positions[0].codes.limit
             ));
         }
         let mut clean_with_bit = 0_u64;
         for (value, bitmap) in values {
-            let code = w.codes.intern(&value);
+            let code = w.positions[0].codes.intern(&value);
             for seq in bitmap.iter() {
                 if dirty.contains(seq) {
-                    w.dirty_values.entry(seq).or_default().insert(code);
-                } else if let Some(other) = w.latest.get(seq) {
+                    w.positions[0]
+                        .dirty_values
+                        .entry(seq)
+                        .or_default()
+                        .insert(code);
+                } else if let Some(other) = w.positions[0].latest.get(seq) {
                     return Err(format!(
                         "X9: clean row {seq} has bits for {:?} and {value:?}",
-                        w.codes.value(other)
+                        w.positions[0].codes.value(other)
                     ));
                 } else {
-                    w.latest.set(seq, Some(code));
+                    w.positions[0].latest.set(seq, Some(code));
                     clean_with_bit += 1;
                 }
             }
-            w.bits += bitmap.len();
+            w.positions[0].bits += bitmap.len();
             position_mut(&mut w.root.positions, 0)
                 .bitmaps
                 .insert(value, bitmap);
         }
         for seq in dirty.iter() {
-            w.dirty_values.entry(seq).or_default();
-            w.latest.set_unknown(seq);
+            w.positions[0].dirty_values.entry(seq).or_default();
+            w.positions[0].latest.set_unknown(seq);
         }
         if rows < clean_with_bit || rows > clean_with_bit + dirty.len() {
             return Err(format!(
@@ -1372,13 +1529,14 @@ impl LoadedIndexWriter {
             ));
         }
         // Every bit is a clean row's latest value or one of its D row's dirty codes.
-        w.expected_bits = clean_with_bit
-            + w.dirty_values
+        w.positions[0].expected_bits = clean_with_bit
+            + w.positions[0]
+                .dirty_values
                 .values()
                 .map(|codes| codes.len() as u64)
                 .sum::<u64>();
         debug_assert_eq!(
-            w.bits, w.expected_bits,
+            w.positions[0].bits, w.positions[0].expected_bits,
             "the inversion accounts for every bit"
         );
         position_mut(&mut w.root.positions, 0).dirty = dirty;
@@ -1475,7 +1633,9 @@ impl LoadedIndexWriter {
 
     /// Lowers the code limit (L3 tests: the settle's first new value exceeds it).
     pub(crate) fn set_code_limit(&mut self, limit: u32) {
-        self.writer.codes.limit = limit;
+        for p in &mut self.writer.positions {
+            p.codes.limit = limit;
+        }
     }
 }
 
@@ -1501,29 +1661,46 @@ pub(crate) struct WriterImage {
 
 #[cfg(all(test, not(loom)))]
 impl IndexWriter {
-    /// The writer's state by value, for rows below `upto`.
+    /// The writer's state by value at position 0, for rows below `upto`.
     pub(crate) fn image(&self, upto: u64) -> WriterImage {
+        self.image_at(0, upto)
+    }
+
+    /// The writer's state by value at position `p` (Phase 24b), for rows below `upto`.
+    pub(crate) fn image_at(&self, p: usize, upto: u64) -> WriterImage {
         WriterImage {
             bitmaps: self
                 .root
-                .position(0)
+                .position(p)
                 .bitmaps
                 .iter()
                 .map(|(v, b)| (v.clone(), b.iter().collect()))
                 .collect(),
-            dirty: self.root.positions[0].dirty.iter().collect(),
-            dirty_values: self
+            dirty: self.root.positions[p].dirty.iter().collect(),
+            dirty_values: self.positions[p]
                 .dirty_values
                 .iter()
                 .map(|(seq, codes)| {
-                    let values = codes.iter().map(|c| self.codes.value(*c).clone());
+                    let values = codes
+                        .iter()
+                        .map(|c| self.positions[p].codes.value(*c).clone());
                     (*seq, values.collect())
                 })
                 .collect(),
             latest: (0..upto)
-                .filter_map(|seq| Some((seq, self.codes.value(self.latest.get(seq)?).clone())))
+                .filter_map(|seq| {
+                    Some((
+                        seq,
+                        self.positions[p]
+                            .codes
+                            .value(self.positions[p].latest.get(seq)?)
+                            .clone(),
+                    ))
+                })
                 .collect(),
-            unknown: (0..upto).filter(|s| self.latest.is_unknown(*s)).collect(),
+            unknown: (0..upto)
+                .filter(|s| self.positions[p].latest.is_unknown(*s))
+                .collect(),
             lower: self.root.lower,
             rows: self.root.rows,
         }
@@ -1533,14 +1710,21 @@ impl IndexWriter {
     /// plus: D = `dirty_values`' keys, `dirty_since` empty or equal to D, a dirty row's known
     /// latest value among its codes, no unresolved latest value outside D.
     pub(crate) fn check_rules(&self, upto: u64) {
+        for p in 0..self.positions.len() {
+            self.check_rules_at(p, upto);
+        }
+    }
+
+    /// [`Self::check_rules`] at position `p` (Phase 24b).
+    pub(crate) fn check_rules_at(&self, p: usize, upto: u64) {
         // Every value-map key is the interned value: one string per value (code review of
         // item 6, L7).
-        for (v, _) in self.root.positions[0].bitmaps.iter() {
-            let code = self
+        for (v, _) in self.root.positions[p].bitmaps.iter() {
+            let code = self.positions[p]
                 .codes
                 .code_of(v)
                 .expect("a value with bits is interned");
-            let interned = self.codes.value(code);
+            let interned = self.positions[p].codes.value(code);
             let text = |v: &Value| match v {
                 Value::Text(s) => Some(s.as_ptr()),
                 Value::Json(j) => Some(j.as_str().as_ptr()),
@@ -1552,28 +1736,41 @@ impl IndexWriter {
                 "{v:?}: the key is the interned string"
             );
         }
-        let dirty: Vec<u64> = self.root.positions[0].dirty.iter().collect();
-        assert_eq!(dirty, self.dirty_values.keys().copied().collect::<Vec<_>>());
+        let dirty: Vec<u64> = self.root.positions[p].dirty.iter().collect();
+        assert_eq!(
+            dirty,
+            self.positions[p]
+                .dirty_values
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        );
         assert!(
-            self.dirty_since.is_empty()
-                || dirty == self.dirty_since.keys().copied().collect::<Vec<_>>(),
+            self.positions[p].dirty_since.is_empty()
+                || dirty
+                    == self.positions[p]
+                        .dirty_since
+                        .keys()
+                        .copied()
+                        .collect::<Vec<_>>(),
             "dirty_since"
         );
         for seq in 0..upto {
-            let bits = self.codes_with_bits(seq);
-            match self.dirty_values.get(&seq) {
+            let bits = self.codes_with_bits(p, seq);
+            match self.positions[p].dirty_values.get(&seq) {
                 Some(codes) => {
                     assert_eq!(&bits, codes, "row {seq} of D: bits = dirty codes");
-                    if let Some(code) = self.latest.get(seq) {
+                    if let Some(code) = self.positions[p].latest.get(seq) {
                         assert!(codes.contains(&code), "row {seq}: latest not in codes");
                     }
                 }
                 None => {
                     assert!(
-                        !self.latest.is_unknown(seq),
+                        !self.positions[p].latest.is_unknown(seq),
                         "row {seq} unresolved outside D"
                     );
-                    let latest: BTreeSet<u32> = self.latest.get(seq).into_iter().collect();
+                    let latest: BTreeSet<u32> =
+                        self.positions[p].latest.get(seq).into_iter().collect();
                     assert_eq!(bits, latest, "clean row {seq}: bits = latest value");
                 }
             }
@@ -1754,8 +1951,9 @@ impl SyncBuild for IndexBuild {
         loop {
             let chunk = cursor.next_chunk(engine.work_batch())?;
             for (id, _, row) in &chunk.fetched.into_rows() {
-                // Phase 24b (M5): the row's code (band) at the position.
-                writer.load(id.sequence, &self.shared.row_code(row));
+                // Phase 24b: one row read for every position (M5: their codes or bands).
+                writer.load(id.sequence, row);
+                bump(&self.stats.build_rows_read, 1);
             }
             if !chunk.more {
                 break;
@@ -1872,7 +2070,8 @@ impl EngineInner {
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
             // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
             // of this batch was installed; the next pass selects it again.
-            let Ok(keeps) = row_keeps_bounded(&*authority.gc, shared, horizon, &seqs, max) else {
+            let Ok(keeps) = row_keeps_bounded(&*authority.gc, shared, 0, horizon, &seqs, max)
+            else {
                 bump(&self.index_stats.prune_read_errors, 1);
                 return pruned;
             };
@@ -1897,6 +2096,7 @@ impl EngineInner {
                     .flatten()
                     .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>())?;
                 let (next, done) = writer.install_prune(
+                    0,
                     horizon,
                     rows,
                     &keeps,
@@ -2542,41 +2742,43 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
-        // Phase 24b: by code (band) at the index's position.
+        // Phase 24b: by code (band) at every position of the index.
         let shared = shared(e);
-        for (id, row) in &committed {
-            let value = &*shared.row_code(row);
-            assert!(
-                root.position(0)
-                    .bitmaps
-                    .get(value)
-                    .is_some_and(|b| b.contains(id.sequence)),
-                "{id:?} = {value:?} missing at {ts}"
-            );
-        }
-        for (value, bits) in root.position(0).bitmaps.iter() {
-            assert!(!bits.is_empty(), "an empty bitmap stays in the map");
-            for seq in bits.iter().filter(|s| !root.position(0).dirty.contains(*s)) {
-                let row = committed.get(&RowId::new(seq));
+        for p in 0..shared.positions.len() {
+            for (id, row) in &committed {
+                let value = &*shared.row_code(p, row);
                 assert!(
-                    row.is_some_and(|r| *shared.row_code(r) == *value),
-                    "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
+                    root.position(p)
+                        .bitmaps
+                        .get(value)
+                        .is_some_and(|b| b.contains(id.sequence)),
+                    "{id:?} = {value:?} missing at {ts}"
                 );
             }
+            for (value, bits) in root.position(p).bitmaps.iter() {
+                assert!(!bits.is_empty(), "an empty bitmap stays in the map");
+                for seq in bits.iter().filter(|s| !root.position(p).dirty.contains(*s)) {
+                    let row = committed.get(&RowId::new(seq));
+                    assert!(
+                        row.is_some_and(|r| *shared.row_code(p, r) == *value),
+                        "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
+                    );
+                }
+            }
+            let by_ts: Vec<u64> = root
+                .position(p)
+                .dirty_by_ts
+                .iter()
+                .map(|((_, s), ())| *s)
+                .collect();
+            let mut sorted = by_ts.clone();
+            sorted.sort_unstable();
+            assert_eq!(
+                sorted,
+                root.position(p).dirty.iter().collect::<Vec<_>>(),
+                "D and its order"
+            );
         }
-        let by_ts: Vec<u64> = root
-            .position(0)
-            .dirty_by_ts
-            .iter()
-            .map(|((_, s), ())| *s)
-            .collect();
-        let mut sorted = by_ts.clone();
-        sorted.sort_unstable();
-        assert_eq!(
-            sorted,
-            root.position(0).dirty.iter().collect::<Vec<_>>(),
-            "D and its order"
-        );
         true
     }
 
@@ -2586,40 +2788,57 @@ mod tests {
     /// bits are exactly its latest value (Phase 14 item 4: equality, was ⊆).
     fn check_writer(e: &Engine) {
         let ts = e.visible_ts();
-        let rows: BTreeMap<u64, Value> =
+        let all =
             crate::table::read_all(&*e.table(T).unwrap().reader, ts, crate::locks::WORK_BOUND)
-                .unwrap()
-                .into_iter()
-                .map(|(id, row)| (id.sequence, shared(e).row_code(&row).into_owned()))
+                .unwrap();
+        let positions = shared(e).positions.len();
+        for p in 0..positions {
+            let rows: BTreeMap<u64, Value> = all
+                .iter()
+                .map(|(id, row)| (id.sequence, shared(e).row_code(p, row).into_owned()))
                 .collect();
-        with_writer(e, |w| {
-            let max = rows.keys().max().copied().unwrap_or(0) + 64;
-            for seq in 0..max {
+            with_writer(e, |w| {
+                let max = rows.keys().max().copied().unwrap_or(0) + 64;
+                for seq in 0..max {
+                    assert_eq!(
+                        w.positions[p]
+                            .latest
+                            .get(seq)
+                            .map(|c| w.positions[p].codes.value(c).clone()),
+                        rows.get(&seq).cloned(),
+                        "latest of {seq}"
+                    );
+                }
+                assert_eq!(w.positions[p].latest.rows(), rows.len() as u64);
+                assert_eq!(w.root.rows, rows.len() as u64);
+                let dirty: Vec<u64> = w.positions[p].dirty_since.keys().copied().collect();
                 assert_eq!(
-                    w.latest.get(seq).map(|c| w.codes.value(c).clone()),
-                    rows.get(&seq).cloned(),
-                    "latest of {seq}"
+                    dirty,
+                    w.positions[p]
+                        .dirty_values
+                        .keys()
+                        .copied()
+                        .collect::<Vec<_>>()
                 );
-            }
-            assert_eq!(w.latest.rows(), rows.len() as u64);
-            assert_eq!(w.root.rows, rows.len() as u64);
-            let dirty: Vec<u64> = w.dirty_since.keys().copied().collect();
-            assert_eq!(dirty, w.dirty_values.keys().copied().collect::<Vec<_>>());
-            assert_eq!(dirty, w.root.positions[0].dirty.iter().collect::<Vec<_>>());
-            let by_ts: BTreeSet<(Timestamp, u64)> =
-                w.dirty_since.iter().map(|(s, t)| (*t, *s)).collect();
-            assert_eq!(
-                by_ts,
-                w.root.positions[0]
-                    .dirty_by_ts
+                assert_eq!(dirty, w.root.positions[p].dirty.iter().collect::<Vec<_>>());
+                let by_ts: BTreeSet<(Timestamp, u64)> = w.positions[p]
+                    .dirty_since
                     .iter()
-                    .map(|(k, ())| *k)
-                    .collect()
-            );
-            // Phase 14 item 4: a dirty row's bits are exactly its dirty codes (which include
-            // its latest value), a clean row's exactly its latest value.
-            w.check_rules(max);
-        });
+                    .map(|(s, t)| (*t, *s))
+                    .collect();
+                assert_eq!(
+                    by_ts,
+                    w.root.positions[p]
+                        .dirty_by_ts
+                        .iter()
+                        .map(|(k, ())| *k)
+                        .collect()
+                );
+                // Phase 14 item 4: a dirty row's bits are exactly its dirty codes (which include
+                // its latest value), a clean row's exactly its latest value.
+                w.check_rules_at(p, max);
+            });
+        }
     }
 
     fn put(e: &EngineInner, key: i64, cat: i64) -> Timestamp {
@@ -2712,7 +2931,7 @@ mod tests {
                     _ => {
                         let horizon = e.horizons().version;
                         let before: BTreeMap<u64, Timestamp> =
-                            with_writer(&e, |w| w.dirty_since.clone());
+                            with_writer(&e, |w| w.positions[0].dirty_since.clone());
                         let visible = e.visible_ts();
                         prune_pass(&e, horizon, || {
                             for pin in &pins {
@@ -2730,6 +2949,7 @@ mod tests {
                         let keeps = row_keeps_bounded(
                             &*e.table(T).unwrap().gc,
                             &shared(&e),
+                            0,
                             horizon,
                             &all,
                             usize::MAX,
@@ -2746,7 +2966,7 @@ mod tests {
                             })
                             .collect();
                         assert_eq!(
-                            with_writer(&e, |w| w.dirty_since.clone()),
+                            with_writer(&e, |w| w.positions[0].dirty_since.clone()),
                             expected,
                             "seed {seed}"
                         );
@@ -2783,10 +3003,11 @@ mod tests {
         drop(root);
         assert_eq!(batch.len(), 1);
         let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
-        let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, horizon, &seqs, 8).unwrap();
+        let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, 0, horizon, &seqs, 8).unwrap();
         put(&e, 1, 2); // after C, applied before the install
         let (_, done) = with_writer(&e, |w| {
             w.install_prune(
+                0,
                 horizon,
                 &batch,
                 &keeps,
@@ -2846,9 +3067,9 @@ mod tests {
         let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
         drop(root);
         let seq = batch[0].1;
-        let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, horizon, &[seq], 8).unwrap();
+        let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, 0, horizon, &[seq], 8).unwrap();
         let (cursor, done) = with_writer(&e, |w| {
-            w.install_prune(horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
+            w.install_prune(0, horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
         });
         assert_eq!(done.codes, 1, "code 0 (11) kept");
         assert!(cursor.in_row.is_some(), "split inside the row");
@@ -2859,7 +3080,7 @@ mod tests {
             rows: BTreeMap::new(),
         };
         let (_, done) = with_writer(&e, |w| {
-            w.install_prune(horizon, &batch, &reclaimed, cursor, 1, 64)
+            w.install_prune(0, horizon, &batch, &reclaimed, cursor, 1, 64)
         });
         assert_eq!(done.codes, 1, "code 1 (10) removed");
         with_writer(&e, |w| {
@@ -2920,7 +3141,9 @@ mod tests {
         prune_pass(&e, horizon, || {
             installs += 1;
             let root = s.rep.covered(&e.locks, e.visible_ts()).unwrap();
-            let left = with_writer(&e, |w| w.dirty_values.get(&0).map(BTreeSet::len));
+            let left = with_writer(&e, |w| {
+                w.positions[0].dirty_values.get(&0).map(BTreeSet::len)
+            });
             assert_eq!(
                 root.position(0).dirty.contains(0),
                 left.is_some(),
@@ -3273,8 +3496,9 @@ mod tests {
                     .min()
                     .unwrap_or_else(|| e.visible_ts());
                 prune_pass(&e, horizon, || {});
-                let after: BTreeSet<u64> =
-                    with_writer(&e, |w| w.dirty_values.keys().copied().collect());
+                let after: BTreeSet<u64> = with_writer(&e, |w| {
+                    w.positions[0].dirty_values.keys().copied().collect()
+                });
                 assert!(
                     after.iter().all(|seq| d.contains_key(seq)),
                     "{storage:?} seed {seed}: D after the prune within the model's"
@@ -3290,8 +3514,9 @@ mod tests {
                 }
                 d.retain(|seq, _| after.contains(seq));
             }
-            let dirty: BTreeSet<u64> =
-                with_writer(&e, |w| w.dirty_values.keys().copied().collect());
+            let dirty: BTreeSet<u64> = with_writer(&e, |w| {
+                w.positions[0].dirty_values.keys().copied().collect()
+            });
             assert_eq!(
                 dirty,
                 d.keys().copied().collect::<BTreeSet<_>>(),
@@ -3339,6 +3564,391 @@ mod tests {
             "{storage:?} seed {seed}: {kept} kept, {changed} changed, {other} other-column \
              patches, {multi} multi-row commits, {checked_pins} pinned checks"
         );
+    }
+
+    /// Phase 24b (exit 2, item 4b): a two-position index (`cat` banded at `[1]`, then `w`
+    /// unbanded) against a model with one D per position, on every storage: each position
+    /// applies only when its own code changes (a put, a patch naming its column, an insert or
+    /// a delete); a patch of the other position's column leaves it untouched with nothing
+    /// counted (review round 1 H2); the per-position dirty-insert and skip counters equal the
+    /// model's; one apply per commit; `check_writer` and the superset rule hold per position,
+    /// at the visible snapshot and at pins. Prunes (at position 0 until item 4c) keep the
+    /// rows changed after their horizon.
+    #[test]
+    fn two_positions_match_a_model_of_one_dirty_set_each() {
+        use crate::RowStorage;
+        for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+            nexdb_model::seed::for_each_seed(4, |seed| two_position_history(storage, seed));
+        }
+    }
+
+    fn two_position_history(storage: crate::RowStorage, seed: u64) {
+        let e = Engine::create(
+            std::sync::Arc::new(SimVfs::new(seed)),
+            EngineConfig {
+                row_storage: storage,
+                stream_capacity: 8,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
+        e.create_bitmap_index_unlogged(
+            "i",
+            T,
+            &[
+                nexdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(bands),
+                },
+                nexdb_core::BitmapColumn::plain(ColumnId::new(2)),
+            ],
+        )
+        .unwrap();
+        attach(&e);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        // The model: key -> (RowId, [cat band, w]); per position D (sequence -> ts) and the
+        // counters.
+        let band = |cat: i64| i64::from(cat >= 1);
+        let mut live: BTreeMap<i64, (RowId, [i64; 2])> = BTreeMap::new();
+        let mut d: [BTreeMap<u64, Timestamp>; 2] = Default::default();
+        let (mut inserts, mut skips) = ([0_u64; 2], [0_u64; 2]);
+        let by_position = |e: &Engine| {
+            let v = |x: Vec<u64>| [x[0], x[1]];
+            (
+                v(e.index_dirty_inserts_by_position(I).unwrap()),
+                v(e.index_unchanged_skips_by_position(I).unwrap()),
+            )
+        };
+        let (inserts0, skips0) = by_position(&e);
+        let row = |k: i64, cat: i64, w: i64| {
+            Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
+        };
+        let mut pins: Vec<crate::Txn<'_>> = Vec::new();
+        let (mut one_named, mut both, mut checked_pins) = (0, 0, 0);
+        for _ in 0..200 {
+            let applies0 = e.index_stats.apply_commits.load(StdRelaxed);
+            let mut tx = e.begin();
+            let mut keys: Vec<i64> = (0..rng.random_range(1..=3))
+                .map(|_| rng.random_range(0..24_i64))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            // Per position, the rows the commit applies.
+            let mut applied: [Vec<u64>; 2] = Default::default();
+            for k in keys {
+                let (cat, w) = (rng.random_range(0..3_i64), rng.random_range(0..3_i64));
+                match (live.get(&k).copied(), rng.random_range(0..10)) {
+                    (None, _) => {
+                        let id = tx.insert(T, row(k, cat, w)).unwrap();
+                        live.insert(k, (id, [band(cat), w]));
+                        applied[0].push(id.sequence);
+                        applied[1].push(id.sequence);
+                    }
+                    (Some((id, _)), 0) => {
+                        tx.delete(T, id).unwrap();
+                        live.remove(&k);
+                        applied[0].push(id.sequence);
+                        applied[1].push(id.sequence);
+                    }
+                    (Some((id, old)), n) => {
+                        // 1–3: patch `cat` only; 4–6: patch `w` only; 7–9: a full put.
+                        let new = match n {
+                            1..=3 => {
+                                tx.update_columns(T, id, &[(ColumnId::new(1), Value::Int64(cat))])
+                                    .unwrap();
+                                one_named += 1;
+                                [Some(band(cat)), None]
+                            }
+                            4..=6 => {
+                                tx.update_columns(T, id, &[(ColumnId::new(2), Value::Int64(w))])
+                                    .unwrap();
+                                one_named += 1;
+                                [None, Some(w)]
+                            }
+                            _ => {
+                                tx.update(T, id, row(k, cat, w)).unwrap();
+                                both += 1;
+                                [Some(band(cat)), Some(w)]
+                            }
+                        };
+                        let mut codes = old;
+                        for p in 0..2 {
+                            let Some(code) = new[p] else {
+                                continue; // not named: untouched, nothing counted
+                            };
+                            codes[p] = code;
+                            if d[p].contains_key(&id.sequence) || old[p] != code {
+                                applied[p].push(id.sequence);
+                            } else {
+                                skips[p] += 1;
+                            }
+                        }
+                        live.insert(k, (id, codes));
+                    }
+                }
+            }
+            let ts = tx.commit().unwrap().unwrap();
+            assert_eq!(
+                e.index_stats.apply_commits.load(StdRelaxed) - applies0,
+                1,
+                "{storage:?} seed {seed}: one apply per commit"
+            );
+            for p in 0..2 {
+                for seq in &applied[p] {
+                    if d[p].insert(*seq, ts).is_none() {
+                        inserts[p] += 1;
+                    }
+                }
+            }
+            if pins.len() < 3 && rng.random_bool(0.1) {
+                pins.push(e.begin_read_only());
+            }
+            if !pins.is_empty() && rng.random_bool(0.25) {
+                pins.swap_remove(rng.random_range(0..pins.len()));
+            }
+            if rng.random_bool(0.2) {
+                let horizon = pins
+                    .iter()
+                    .map(|p| p.snapshot().read_ts)
+                    .min()
+                    .unwrap_or_else(|| e.visible_ts());
+                prune_pass(&e, horizon, || {});
+                let after: BTreeSet<u64> = with_writer(&e, |w| {
+                    w.positions[0].dirty_values.keys().copied().collect()
+                });
+                assert!(
+                    d[0].iter()
+                        .filter(|(_, t)| **t > horizon)
+                        .all(|(seq, _)| after.contains(seq)),
+                    "{storage:?} seed {seed}: rows changed after the horizon stay in D_0"
+                );
+                d[0].retain(|seq, _| after.contains(seq));
+            }
+            for p in 0..2 {
+                let dirty: BTreeSet<u64> = with_writer(&e, |w| {
+                    w.positions[p].dirty_values.keys().copied().collect()
+                });
+                assert_eq!(
+                    dirty,
+                    d[p].keys().copied().collect::<BTreeSet<_>>(),
+                    "{storage:?} seed {seed}: D_{p}"
+                );
+                // D_p's order: each row at its newest applied change.
+                let since: BTreeMap<u64, Timestamp> =
+                    with_writer(&e, |w| w.positions[p].dirty_since.clone());
+                if p == 1 {
+                    assert_eq!(since, d[1], "{storage:?} seed {seed}: dirty_since of D_1");
+                }
+            }
+            let (ins, sk) = by_position(&e);
+            for p in 0..2 {
+                assert_eq!(
+                    ins[p] - inserts0[p],
+                    inserts[p],
+                    "{storage:?} seed {seed}: inserts {p}"
+                );
+                assert_eq!(
+                    sk[p] - skips0[p],
+                    skips[p],
+                    "{storage:?} seed {seed}: skips {p}"
+                );
+            }
+            check_writer(&e);
+            assert!(check_superset(&e, e.visible_ts()));
+            for pin in &pins {
+                checked_pins += usize::from(check_superset(&e, pin.snapshot().read_ts));
+            }
+        }
+        assert!(
+            one_named >= 30 && both >= 20 && checked_pins >= 5,
+            "{storage:?} seed {seed}: {one_named} one-column patches, {both} puts, \
+             {checked_pins} pinned checks"
+        );
+    }
+
+    /// Phase 24b (exit 2, item 4b): a seven-position index (two banded) built by one scan
+    /// (`build_rows_read` equals the table's visible rows), one apply per commit, and the
+    /// per-position patch rule (review round 1 H2): a patch of `stock` on a row in `D_price`
+    /// leaves `D_price`, the row's `dirty_since` and `dirty_by_ts` key at `price` and the
+    /// `price` counters unchanged, live and through `replay_exact`.
+    #[test]
+    fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
+        let e =
+            Engine::create(std::sync::Arc::new(SimVfs::new(7)), EngineConfig::default()).unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        // id, brand, category, color, size, material, price, stock
+        let names = [
+            "id", "brand", "category", "color", "size", "material", "price", "stock",
+        ];
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: names.iter().map(|n| col(n)).collect(),
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        let bands = |b: &[i64]| {
+            nexdb_core::Bands::new(
+                DataType::Int64,
+                b.iter().map(|v| Value::Int64(*v)).collect(),
+            )
+            .unwrap()
+        };
+        let mut positions: Vec<nexdb_core::BitmapColumn> = (1..=5)
+            .map(|c| nexdb_core::BitmapColumn::plain(ColumnId::new(c)))
+            .collect();
+        positions.push(nexdb_core::BitmapColumn {
+            column: ColumnId::new(6),
+            bands: Some(bands(&[100, 200])),
+        });
+        positions.push(nexdb_core::BitmapColumn {
+            column: ColumnId::new(7),
+            bands: Some(bands(&[1])),
+        });
+        let (price, stock) = (5, 6);
+        let row = |k: i64, price: i64, stock: i64| {
+            Row::new(
+                [k, k % 3, k % 5, k % 7, k % 2, k % 4, price, stock]
+                    .map(Value::Int64)
+                    .to_vec(),
+            )
+        };
+        for k in 0..40 {
+            let mut tx = e.begin();
+            tx.insert(T, row(k, 50 * k, k % 10)).unwrap();
+            tx.commit().unwrap();
+        }
+        let read0 = e.index_stats.build_rows_read.load(StdRelaxed);
+        e.create_bitmap_index_unlogged("facets", T, &positions)
+            .unwrap();
+        attach(&e);
+        assert_eq!(
+            e.index_stats.build_rows_read.load(StdRelaxed) - read0,
+            40,
+            "one build scan for seven positions"
+        );
+        check_writer(&e);
+        // Key 1's price crosses (50 → 250: band 0 → 2) under a pin: D_price holds it.
+        let pin = e.begin_read_only();
+        let applies0 = e.index_stats.apply_commits.load(StdRelaxed);
+        let mut tx = e.begin();
+        let (rid, _) = tx.get_by_pk(T, &[Value::Int64(1)]).unwrap().unwrap();
+        tx.update_columns(T, rid, &[(ColumnId::new(6), Value::Int64(250))])
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(e.index_stats.apply_commits.load(StdRelaxed) - applies0, 1);
+        let seq = rid.sequence;
+        let at_price = |e: &Engine| {
+            with_writer(e, |w| {
+                (
+                    w.positions[price].dirty_since.get(&seq).copied(),
+                    w.root.positions[price]
+                        .dirty_by_ts
+                        .iter()
+                        .map(|(k, ())| *k)
+                        .collect::<Vec<_>>(),
+                    w.positions[price].dirty_values.get(&seq).cloned(),
+                )
+            })
+        };
+        let dirty_lens = |e: &Engine| {
+            with_writer(e, |w| {
+                w.positions
+                    .iter()
+                    .map(|p| p.dirty_values.len())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(dirty_lens(&e), [0, 0, 0, 0, 0, 1, 0], "only D_price");
+        let before = at_price(&e);
+        let counters = |e: &Engine| {
+            (
+                e.index_dirty_inserts_by_position(I).unwrap(),
+                e.index_unchanged_skips_by_position(I).unwrap(),
+            )
+        };
+        let (ins0, sk0) = counters(&e);
+        // A stock patch (9 → 8: the same band) on that row.
+        let mut tx = e.begin();
+        tx.update_columns(T, rid, &[(ColumnId::new(7), Value::Int64(8))])
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            at_price(&e),
+            before,
+            "D_price, dirty_since and dirty_by_ts unchanged"
+        );
+        let (ins1, sk1) = counters(&e);
+        assert_eq!(ins1, ins0, "no row entered any D");
+        assert_eq!(sk1[price], sk0[price], "no skip counted at price");
+        assert_eq!(
+            sk1[stock],
+            sk0[stock] + 1,
+            "the in-band stock patch skipped at stock"
+        );
+        assert_eq!(dirty_lens(&e), [0, 0, 0, 0, 0, 1, 0]);
+        check_writer(&e);
+        // The same rule in `replay_exact`: a stock patch replayed into the attached writer's
+        // twin leaves position price untouched (no image needed).
+        let record = CommitRecord {
+            commit_ts: e.visible_ts().next(),
+            txn_id: nexdb_core::TxnId::new(999),
+            catalog_version: nexdb_core::CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: T,
+                row_id: rid,
+                op: MutationOp::Patch {
+                    base_ts: e.visible_ts(),
+                    slots: vec![(ColumnId::new(7), Value::Int64(0))],
+                },
+            }],
+        };
+        with_writer(&e, |w| {
+            let price_before = (
+                w.positions[price].dirty_values.clone(),
+                w.positions[price].dirty_since.clone(),
+                w.root.positions[price]
+                    .bitmaps
+                    .iter()
+                    .map(|(v, b)| (v.clone(), b.iter().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>(),
+            );
+            w.replay_exact(&record, &[None]).unwrap();
+            let price_after = (
+                w.positions[price].dirty_values.clone(),
+                w.positions[price].dirty_since.clone(),
+                w.root.positions[price]
+                    .bitmaps
+                    .iter()
+                    .map(|(v, b)| (v.clone(), b.iter().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(price_after, price_before, "replay: price untouched");
+            // Stock crossed to band 0 in the replay (outside D_stock: exact).
+            assert_eq!(
+                w.positions[stock]
+                    .latest
+                    .get(seq)
+                    .map(|c| w.positions[stock].codes.value(c).clone()),
+                Some(Value::Int64(0))
+            );
+        });
+        drop(pin);
     }
 
     /// Phase 24b item 4a: a root's heap bytes are the sum of its positions', a position's
@@ -3604,7 +4214,11 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(shared(&e).default_code, Value::Int64(1), "7 is in band 1");
+        assert_eq!(
+            shared(&e).default_codes[0],
+            Value::Int64(1),
+            "7 is in band 1"
+        );
         attach(&e);
         let mut tx = e.begin();
         tx.insert(T, Row::new(vec![Value::Int64(9), Value::Int64(2)]))
@@ -3646,8 +4260,15 @@ mod tests {
         check_writer(&e);
         put(&e, 1, 7); // changes
         assert_eq!(counts(&e), (1, i0 + 1, s0 + 1));
-        let since =
-            |e: &Engine| with_writer(e, |w| w.dirty_since.values().copied().collect::<Vec<_>>());
+        let since = |e: &Engine| {
+            with_writer(e, |w| {
+                w.positions[0]
+                    .dirty_since
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+        };
         let before = since(&e);
         let ts = put(&e, 1, 7); // same value, already in D: applied as before
         assert_eq!(counts(&e), (1, i0 + 1, s0 + 1));
@@ -3903,14 +4524,14 @@ mod tests {
         let ts = put(&e, 1, 1_000);
         with_writer(&e, |w| {
             assert!(w.root.positions[0].bitmaps.len() > ROW_CHECK_VALUES);
-            assert_eq!(w.bits, w.expected_bits);
+            assert_eq!(w.positions[0].bits, w.positions[0].expected_bits);
             // Row 0 (clean, value 0) gains a bit for value 5 behind the writer's back.
             insert_bit(
                 &mut position_mut(&mut w.root.positions, 0).bitmaps,
                 &Value::Int64(5),
                 0,
             );
-            w.bits += 1;
+            w.positions[0].bits += 1;
             // Touching row 1 (its row check alone cannot see row 0) trips the global count.
             let m = RowMutation {
                 table: T,
@@ -3991,11 +4612,12 @@ pub(crate) mod loom_tests {
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
             let keeps =
-                row_keeps_bounded(&*self.store.table(T).gc, &self.shared, horizon, &seqs, 8)
+                row_keeps_bounded(&*self.store.table(T).gc, &self.shared, 0, horizon, &seqs, 8)
                     .unwrap();
             let mut writer = lock(&self.section);
             let mut retired = Retired::default();
             let (_, done) = writer.install_prune(
+                0,
                 horizon,
                 &batch[..keeps.examined],
                 &keeps,
@@ -4071,7 +4693,7 @@ pub(crate) mod loom_tests {
                 columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
             },
         };
-        let shared = Arc::new(IndexShared::new(def, Value::Null));
+        let shared = Arc::new(IndexShared::new(def, vec![Value::Null]));
         let locks = LockStats::default();
         let mut writer = IndexWriter::new(
             shared.clone(),
@@ -4080,7 +4702,7 @@ pub(crate) mod loom_tests {
             u32::MAX - 1,
             Timestamp::new(2),
         );
-        writer.load(0, &Value::text("a"));
+        writer.load(0, &Row::new(vec![Value::Int64(0), Value::text("a")]));
         writer.attach(&locks, &mut Retired::default(), Timestamp::new(2));
         let model = Arc::new(Model {
             store,

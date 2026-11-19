@@ -112,10 +112,32 @@ impl EngineInner {
     /// rebuilds and handover catch-up included (`None`: no such index; Phase 22 item 0, exit 6).
     #[doc(hidden)]
     pub fn index_dirty_inserts(&self, i: IndexId) -> Option<u64> {
+        Some(crate::index::IndexShared::sum(
+            &self.index_state(i)?.dirty_inserts,
+        ))
+    }
+
+    /// **Measurement only:** [`Self::index_dirty_inserts`] per position (Phase 24b).
+    #[doc(hidden)]
+    pub fn index_dirty_inserts_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
         Some(
             self.index_state(i)?
                 .dirty_inserts
-                .load(std::sync::atomic::Ordering::Relaxed),
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .collect(),
+        )
+    }
+
+    /// **Measurement only:** [`Self::index_unchanged_skips`] per position (Phase 24b).
+    #[doc(hidden)]
+    pub fn index_unchanged_skips_by_position(&self, i: IndexId) -> Option<Vec<u64>> {
+        Some(
+            self.index_state(i)?
+                .unchanged_skips
+                .iter()
+                .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                .collect(),
         )
     }
 
@@ -124,11 +146,9 @@ impl EngineInner {
     /// such index; Phase 24 exit 1).
     #[doc(hidden)]
     pub fn index_unchanged_skips(&self, i: IndexId) -> Option<u64> {
-        Some(
-            self.index_state(i)?
-                .unchanged_skips
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
+        Some(crate::index::IndexShared::sum(
+            &self.index_state(i)?.unchanged_skips,
+        ))
     }
 
     /// Run-wide index counters.

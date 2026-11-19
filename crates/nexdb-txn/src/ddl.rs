@@ -411,8 +411,7 @@ impl EngineInner {
     /// current catalog version and `visible_ts` (no commit, no catalog record, no new version)
     /// and is built through the handover like any other. Nothing durable names it: the
     /// engine must not checkpoint, reopen or create another index afterwards (the durable
-    /// catalog would disagree). Returns the index and the current `visible_ts`. Until the
-    /// writer has positions, an index of several positions is `Unsupported`.
+    /// catalog would disagree). Returns the index and the current `visible_ts`.
     ///
     /// # Errors
     ///
@@ -471,12 +470,8 @@ impl EngineInner {
                 return Err(Error::TableExists { name: def.name });
             }
             // Carried rule M3: no logged form before its format and recovery rule; the
-            // unlogged test form takes one banded or unbanded position.
-            let supported = if logged {
-                def.is_plain_bitmap()
-            } else {
-                def.bitmap_positions().len() == 1
-            };
+            // unlogged test form takes any valid definition (Phase 24b items 3 and 4b).
+            let supported = !logged || def.is_plain_bitmap();
             if !supported {
                 return Err(Error::Unsupported {
                     message: format!(
@@ -485,7 +480,11 @@ impl EngineInner {
                     ),
                 });
             }
-            let default = table_def.default_of(def.bitmap_column()).clone();
+            let default: Vec<Value> = def
+                .bitmap_positions()
+                .iter()
+                .map(|p| table_def.default_of(p.column).clone())
+                .collect();
             let version = if logged { latest.next() } else { latest };
             (def, version, default)
         };
