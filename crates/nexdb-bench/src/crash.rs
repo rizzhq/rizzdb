@@ -553,6 +553,7 @@ fn check_side_tables(engine: &Engine, t: SideTables, side: &BTreeMap<i64, (i64, 
     // Phase 24 item 7 (exit 6): filtered counts over `side_v` (one value no row holds).
     let values: Vec<Value> = (0..=SIDE_VALUES).map(Value::Int64).collect();
     check_filtered_counts(&tx, t.side, t.side_index, 1, &values, ts.get() ^ 0x5eed);
+    check_side_band_counts(&tx, t, ts.get() ^ 0xba4d);
     let rows: Vec<nexdb_core::Row> = tx
         .scan(t.cold)
         .expect("cold scan")
@@ -560,6 +561,72 @@ fn check_side_tables(engine: &Engine, t: SideTables, side: &BTreeMap<i64, (i64, 
         .map(|(_, row)| row)
         .collect();
     assert_eq!(rows, vec![cold_row()], "cold table at {ts}");
+}
+
+/// Phase 24b item 9 (exit 7): after a recovery, `facet_counts_filtered` over both positions
+/// of `side_v`, with a random filter on `v` (position 0; 1–3 values, one may hold no row) and a
+/// random band selection on `w` (position 1; 1–2 of bands 0..=2), counting both positions,
+/// equals counting the row store's rows at the same snapshot, with bands from the check's own
+/// bound search; `FacetCounts::bands` gives `w`'s bounds.
+fn check_side_band_counts(tx: &nexdb_txn::Txn<'_>, t: SideTables, seed: u64) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let filter: Vec<i64> = (0..rng.random_range(1..=3))
+        .map(|_| rng.random_range(0..=SIDE_VALUES))
+        .collect();
+    let bands: Vec<i64> = (0..rng.random_range(1..=2))
+        .map(|_| rng.random_range(0..=2))
+        .collect();
+    let ints = |vs: &[i64]| vs.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>();
+    let i = t.side_index;
+    let got = tx
+        .facet_counts_filtered(&nexdb_txn::FacetRequest {
+            table: t.side,
+            filters: vec![nexdb_txn::FacetSelect::new(i, 0, ints(&filter))],
+            selections: vec![nexdb_txn::FacetSelect::new(i, 1, ints(&bands))],
+            counts: vec![
+                nexdb_txn::IndexColumn::new(i, 0),
+                nexdb_txn::IndexColumn::new(i, 1),
+            ],
+        })
+        .expect("band counts after recovery");
+    let band = |w: i64| {
+        let mut n = 0;
+        for b in SIDE_W_BOUNDS {
+            if b <= w {
+                n += 1;
+            }
+        }
+        n
+    };
+    let (mut matched, mut by_v, mut by_band) = (0, BTreeMap::new(), BTreeMap::new());
+    for (_, row) in tx.scan(t.side).expect("side scan") {
+        let (Value::Int64(v), Value::Int64(w)) = (&row.values()[1], &row.values()[2]) else {
+            panic!("side row {row:?}")
+        };
+        if !filter.contains(v) {
+            continue;
+        }
+        let selected = bands.contains(&band(*w));
+        // Each position's counts leave out its own selection (disjunctive).
+        *by_band.entry(Value::Int64(band(*w))).or_insert(0_usize) += 1;
+        if selected {
+            matched += 1;
+            *by_v.entry(Value::Int64(*v)).or_insert(0_usize) += 1;
+        }
+    }
+    assert_eq!(
+        (got.matched, got.columns),
+        (
+            matched,
+            vec![by_v.into_iter().collect(), by_band.into_iter().collect()]
+        ),
+        "side_v band counts after recovery: filter v {filter:?}, bands of w {bands:?}"
+    );
+    assert_eq!(
+        got.bands[1].as_ref().map(|b| b.bounds().to_vec()),
+        Some(ints(&SIDE_W_BOUNDS)),
+        "side_v's w bounds"
+    );
 }
 
 /// Phase 22 item 8d: the order-lines table `lines(order Int64, line Int64, price Decimal(12,2),
