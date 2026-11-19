@@ -3733,6 +3733,12 @@ impl crate::table::LsmProbe for LsmAuthority {
     fn group_histogram(&self) -> Result<Vec<u64>> {
         LsmAuthority::group_histogram(self)
     }
+    fn row_runs(&self) -> Vec<std::sync::Arc<nexdb_lsm::RunHandle>> {
+        let root = self.load();
+        (0..LEVELS)
+            .flat_map(|l| root.version.rows().level(l).to_vec())
+            .collect()
+    }
     fn trees(&self) -> Vec<Tree> {
         LsmAuthority::trees(self)
     }

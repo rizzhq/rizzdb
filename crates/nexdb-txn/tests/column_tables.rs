@@ -518,3 +518,80 @@ fn max_group_entries_below_the_deep_target_is_refused() {
         }
     }
 }
+
+/// Every group of `t`'s row runs equals its directory entry recomputed from its chunks;
+/// returns the groups and the continued ones.
+fn assert_directory_exact(e: &Engine, t: TableId, at: &str) -> (usize, usize) {
+    let (mut groups, mut continued) = (0, 0);
+    for run in e.lsm_row_runs(t).unwrap() {
+        let nexdb_lsm::colblock::BlockFormat::Columns(specs) = run.format() else {
+            panic!("{at}: an entries run in a column-primary row tree");
+        };
+        for (i, m) in run.groups().iter().enumerate() {
+            let block = run.read_block(i).unwrap();
+            let g = block.column_block().expect("a row group");
+            assert_eq!(&g.recomputed_meta(specs, m), m, "{at}: group {i}");
+            groups += 1;
+            continued += usize::from(m.continued);
+        }
+    }
+    (groups, continued)
+}
+
+/// Phase 25a item A4 (exit 1; review of A3–A4, L1): the directory is exact after a flush, a
+/// compaction into the deep level and a replay's spill: every group's entry equals the one
+/// recomputed from its chunks, with versions, tombstones and continued sequences (a pinned
+/// reader keeps a hot row's 150 versions, above `max_group_entries` = 64).
+#[test]
+fn directory_is_exact_after_flush_compaction_and_spill() {
+    let vfs = SimVfs::new(43);
+    let cfg = || {
+        let mut c = config(RowStorage::Column);
+        c.lsm.l0_stop = 1_000; // no helper checkpoint: the WAL tail stays long
+        c.lsm.max_group_entries = 64;
+        c.lsm.memtable_bytes = Some(64 << 10); // the hot row's versions in one memtable
+        c
+    };
+    let e = Engine::create(shared(&vfs), cfg()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    let pin = e.begin_read_only();
+    put(&e, t, 0..200, "a");
+    for v in 0..150 {
+        put(&e, t, 7..8, &format!("hot{v}"));
+    }
+    let mut tx = e.begin();
+    for k in 100..120 {
+        let (id, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
+        tx.delete(t, id).unwrap();
+    }
+    tx.commit().unwrap();
+    e.checkpoint_flushing().unwrap();
+    let (flushed, cont) = assert_directory_exact(&e, t, "flush");
+    assert!(
+        flushed > 1 && cont > 0,
+        "{flushed} groups, {cont} continued"
+    );
+    e.lsm_compact_all(t).unwrap();
+    let (compacted, cont) = assert_directory_exact(&e, t, "compaction");
+    assert!(
+        compacted > 0 && cont > 0,
+        "{compacted} groups, {cont} continued"
+    );
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 0);
+    drop(pin);
+    // A tail of several memtables, spilled by the replay.
+    for round in 0..30 {
+        put(&e, t, 0..100, &format!("r{round}"));
+    }
+    let want = rows(&e, t);
+    drop(e);
+    let e = Engine::open(shared(&vfs), cfg()).unwrap();
+    assert!(e.recovery_report().replayed > 0);
+    let status = e.lsm_status(t).unwrap();
+    assert!(status.row_runs[0] > 0, "the replay spilled: {status:?}");
+    assert_eq!(status.spills_skipped, 0);
+    let (all, _) = assert_directory_exact(&e, t, "spill");
+    assert!(all > compacted);
+    assert_eq!(rows(&e, t), want);
+}

@@ -98,7 +98,12 @@ impl GroupMeta {
     /// Whether the group's sequences are `first_seq, first_seq + 1, …` (clean and as many as
     /// the span): positions can be computed (items A5 and A6a).
     pub fn dense(&self) -> bool {
-        self.clean && self.last_seq - self.first_seq + 1 == u64::from(self.entries)
+        self.clean
+            && self
+                .last_seq
+                .checked_sub(self.first_seq)
+                .and_then(|d| d.checked_add(1))
+                == Some(u64::from(self.entries))
     }
 
     /// The group's length on disk.
@@ -239,7 +244,10 @@ impl GroupMeta {
                 self.first_seq, self.last_seq
             ));
         }
-        if self.last_seq - self.first_seq + 1 < u64::from(self.distinct) {
+        // Checked (review of A3–A4, L5): a span of 2^64 sequences overflows a `u64`, and
+        // holds any `distinct`.
+        let span = (self.last_seq - self.first_seq).checked_add(1);
+        if span.is_some_and(|s| s < u64::from(self.distinct)) {
             return Err("G2: more distinct sequences than the span".to_owned());
         }
         match prev {
@@ -301,6 +309,13 @@ pub fn decode_directory(
             ));
         }
         out.push(m);
+    }
+    if out.last().is_some_and(|m| m.continued) {
+        // G2 (review of A3–A4, M1): a continuation pairs with a next group in the same run.
+        return Err(format!(
+            "group {}: G2: the last group is continued",
+            count - 1
+        ));
     }
     if at != bytes.len() {
         return Err("G2: directory not consumed".to_owned());
@@ -369,12 +384,21 @@ pub struct GroupBuilder {
     /// Per slot, the puts' values.
     slots: Vec<Column>,
     continues: bool,
-    /// Running estimate state.
+    /// Running estimate state: the key arrays' extremes (so the estimate is O(slots), not
+    /// O(entries); review of A3–A4, H1), distinct sequences, a tombstone or version seen.
+    seq_min: u64,
+    seq_max: u64,
+    ts_min: u64,
+    ts_max: u64,
     distinct: usize,
     not_clean: bool,
     i64_range: Vec<Option<(u64, u64)>>,
     text_bytes: Vec<usize>,
     nonnull: Vec<usize>,
+    /// Debug builds: the units of work [`GroupBuilder::estimate`] has done, one per entry or
+    /// slot it visits (`group_estimate_is_constant_per_entry`; review of A3–A4, H1).
+    #[cfg(debug_assertions)]
+    estimate_work: std::sync::atomic::AtomicU64,
 }
 
 impl GroupBuilder {
@@ -389,12 +413,27 @@ impl GroupBuilder {
             ts: Vec::new(),
             puts: Vec::new(),
             continues: false,
+            seq_min: u64::MAX,
+            seq_max: 0,
+            ts_min: u64::MAX,
+            ts_max: 0,
             distinct: 0,
             not_clean: false,
             i64_range: vec![None; n],
             text_bytes: vec![0; n],
             nonnull: vec![0; n],
+            #[cfg(debug_assertions)]
+            estimate_work: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Debug builds: the units of work the estimate has done since the builder was made (one
+    /// per entry or slot visited; it never folds the entries, so this grows by `1 + slots` a
+    /// call).
+    #[cfg(debug_assertions)]
+    pub fn estimate_work(&self) -> u64 {
+        self.estimate_work
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Entries pushed.
@@ -412,19 +451,21 @@ impl GroupBuilder {
         self.sequences.last().copied()
     }
 
-    /// The estimate (bytes) of the spec's "Writing a group".
+    /// The estimate (bytes) of the spec's "Writing a group", from running state: O(slots).
     pub fn estimate(&self) -> usize {
         let n = self.len();
         if n == 0 {
             return 0;
         }
-        let span = |v: &[u64]| {
-            let (lo, hi) = v
-                .iter()
-                .fold((u64::MAX, 0), |(a, b), x| (a.min(*x), b.max(*x)));
-            usize::from(crate::colblock::width_of(hi - lo))
-        };
-        let mut est = (n * (span(&self.sequences) + span(&self.ts))).div_ceil(8) + 18;
+        #[cfg(debug_assertions)]
+        self.estimate_work.fetch_add(
+            1 + self.slot_count() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let span = |lo: u64, hi: u64| usize::from(crate::colblock::width_of(hi - lo));
+        let mut est = (n * (span(self.seq_min, self.seq_max) + span(self.ts_min, self.ts_max)))
+            .div_ceil(8)
+            + 18;
         if self.not_clean {
             est += n.div_ceil(8) + 4;
         }
@@ -525,6 +566,10 @@ impl GroupBuilder {
         } else {
             self.distinct += 1;
         }
+        self.seq_min = self.seq_min.min(sequence);
+        self.seq_max = self.seq_max.max(sequence);
+        self.ts_min = self.ts_min.min(ts.get());
+        self.ts_max = self.ts_max.max(ts.get());
         self.sequences.push(sequence);
         self.ts.push(ts.get());
         self.puts.push(row.is_some());
@@ -600,8 +645,8 @@ impl GroupBuilder {
             clean,
             continues,
             continued,
-            min_ts: Timestamp::new(self.ts.iter().copied().min().unwrap_or(0)),
-            max_ts: Timestamp::new(self.ts.iter().copied().max().unwrap_or(0)),
+            min_ts: Timestamp::new(self.ts_min),
+            max_ts: Timestamp::new(self.ts_max),
             slots: u16::try_from(s).expect("slots fit"),
             chunk_lens: lens.into(),
             zones: zones.into(),
@@ -625,6 +670,10 @@ impl GroupBuilder {
         }
         self.s = None;
         self.continues = continued;
+        self.seq_min = u64::MAX;
+        self.seq_max = 0;
+        self.ts_min = u64::MAX;
+        self.ts_max = 0;
         self.distinct = 0;
         self.not_clean = false;
         self.i64_range.iter_mut().for_each(|r| *r = None);
@@ -697,18 +746,38 @@ impl RawGroup {
     }
 
     /// Decodes the sequences, timestamps and kinds (G3, G4 within the group, G5; G15 for the
-    /// directory fields they describe).
+    /// directory fields they describe), the key chunks structurally checked (scans; G7's
+    /// full part is trusted under their CRCs).
     ///
     /// # Errors
     ///
     /// The violated rule.
     pub fn decode_keys(&self) -> Result<BlockKeys, String> {
+        self.decode_keys_checked(false)
+    }
+
+    /// [`RawGroup::decode_keys`] with the key chunks fully checked (G7's full part: base the
+    /// minimum, width minimal, padding 0; the cache path, review of A3–A4 L2).
+    ///
+    /// # Errors
+    ///
+    /// The violated rule.
+    pub fn decode_keys_full(&self) -> Result<BlockKeys, String> {
+        self.decode_keys_checked(true)
+    }
+
+    fn decode_keys_checked(&self, full: bool) -> Result<BlockKeys, String> {
         let m = &self.meta;
         let n = m.entries as usize;
-        let seqs = PackedU64::structural(self.chunk(ChunkId::Sequences), n)
-            .map_err(|e| format!("sequences: {e}"))?;
-        let tss = PackedU64::structural(self.chunk(ChunkId::Timestamps), n)
-            .map_err(|e| format!("timestamps: {e}"))?;
+        let check = if full {
+            PackedU64::full
+        } else {
+            PackedU64::structural
+        };
+        let seqs =
+            check(self.chunk(ChunkId::Sequences), n).map_err(|e| format!("sequences: {e}"))?;
+        let tss =
+            check(self.chunk(ChunkId::Timestamps), n).map_err(|e| format!("timestamps: {e}"))?;
         let mut sequences = Vec::with_capacity(n);
         let mut ts = Vec::with_capacity(n);
         for i in 0..n {
@@ -844,7 +913,7 @@ impl CheckedGroup {
     /// The first violated rule.
     pub fn check(bytes: Arc<[u8]>, specs: &[ColumnSpec], meta: &GroupMeta) -> Result<Self, String> {
         let raw = RawGroup::new(bytes, meta.clone())?;
-        let keys = raw.decode_keys()?;
+        let keys = raw.decode_keys_full()?;
         let mut columns = Vec::with_capacity(raw.slots());
         for (c, spec) in specs.iter().enumerate().take(raw.slots()) {
             columns.push(raw.decode_column(c, *spec, meta.zone(specs, c))?);
@@ -865,6 +934,47 @@ impl CheckedGroup {
             columns,
             put_of,
         })
+    }
+
+    /// **Test support** (the directory's exactness, exit 1): the directory entry recomputed
+    /// from the group's decoded chunks, independently of the writer. The continuation flags
+    /// and the chunk lengths are taken from `meta` (they describe neighbours and the layout).
+    #[doc(hidden)]
+    pub fn recomputed_meta(&self, specs: &[ColumnSpec], meta: &GroupMeta) -> GroupMeta {
+        let k = &self.keys;
+        let n = k.sequences.len();
+        let distinct = 1
+            + (1..n)
+                .filter(|i| k.sequences[*i] != k.sequences[i - 1])
+                .count();
+        let puts = k.puts.iter().filter(|p| **p).count();
+        let mut zones = Vec::new();
+        for (c, col) in self.columns.iter().enumerate() {
+            if zoned(specs[c].data_type) {
+                let present: Vec<Value> = (0..col.len())
+                    .map(|j| col.get(j))
+                    .filter(|v| *v != Value::Null)
+                    .collect();
+                let refs: Vec<&Value> = present.iter().collect();
+                let nulls = u32::try_from(col.len() - present.len()).expect("fits");
+                zones.push(Zone::of(&refs, nulls));
+            }
+        }
+        GroupMeta {
+            first_seq: k.sequences[0],
+            last_seq: k.sequences[n - 1],
+            entries: u32::try_from(n).expect("≤ 2^20"),
+            distinct: u32::try_from(distinct).expect("≤ 2^20"),
+            puts: u32::try_from(puts).expect("≤ 2^20"),
+            clean: distinct == n && puts == n && !meta.continues && !meta.continued,
+            continues: meta.continues,
+            continued: meta.continued,
+            min_ts: *k.ts.iter().min().expect("a group holds an entry"),
+            max_ts: *k.ts.iter().max().expect("a group holds an entry"),
+            slots: u16::try_from(self.columns.len()).expect("slots fit"),
+            chunk_lens: meta.chunk_lens.clone(),
+            zones: zones.into(),
+        }
     }
 
     /// Whether entry `i` is a put.

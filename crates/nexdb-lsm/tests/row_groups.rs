@@ -12,9 +12,12 @@ use nexdb_core::{DataType, Error, Row, TableId, Timestamp, Value};
 use nexdb_log::files::{FileId, FileKind, file_name};
 use nexdb_log::manifest::RunRef;
 use nexdb_log::{SimVfs, Vfs};
-use nexdb_lsm::colblock::{BlockFormat, ColumnSpec, Zone, zoned};
-use nexdb_lsm::encoding::PackedU64;
-use nexdb_lsm::group::{CheckedGroup, GroupMeta, MAX_GROUP_ENTRIES};
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
+use nexdb_lsm::encoding::{Encoding, PackedU64};
+use nexdb_lsm::group::{
+    ChunkId, Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, decode_directory,
+    encode_directory,
+};
 use nexdb_lsm::key::row_key;
 use nexdb_lsm::run::encode_row_value;
 use nexdb_lsm::{RunCursor, RunHandle, RunOptions, RunValue, RunWriter, Seek, Tree, key_hash};
@@ -234,46 +237,6 @@ fn entries_strategy() -> impl Strategy<Value = Vec<Entry>> {
     })
 }
 
-/// The directory entry recomputed from a group's chunks.
-fn recomputed(g: &CheckedGroup, specs: &[ColumnSpec], m: &GroupMeta) -> GroupMeta {
-    let k = &g.keys;
-    let n = k.sequences.len();
-    let distinct = 1
-        + (1..n)
-            .filter(|i| k.sequences[*i] != k.sequences[i - 1])
-            .count();
-    let puts = k.puts.iter().filter(|p| **p).count();
-    let mut zones = Vec::new();
-    for (c, col) in g.columns.iter().enumerate() {
-        if zoned(specs[c].data_type) {
-            let present: Vec<Value> = (0..col.len())
-                .map(|j| col.get(j))
-                .filter(|v| *v != Value::Null)
-                .collect();
-            let refs: Vec<&Value> = present.iter().collect();
-            zones.push(Zone::of(
-                &refs,
-                u32::try_from(col.len() - present.len()).unwrap(),
-            ));
-        }
-    }
-    GroupMeta {
-        first_seq: k.sequences[0],
-        last_seq: k.sequences[n - 1],
-        entries: u32::try_from(n).unwrap(),
-        distinct: u32::try_from(distinct).unwrap(),
-        puts: u32::try_from(puts).unwrap(),
-        clean: distinct == n && puts == n && !m.continues && !m.continued,
-        continues: m.continues,
-        continued: m.continued,
-        min_ts: *k.ts.iter().min().unwrap(),
-        max_ts: *k.ts.iter().max().unwrap(),
-        slots: u16::try_from(g.columns.len()).unwrap(),
-        chunk_lens: m.chunk_lens.clone(),
-        zones: zones.into(),
-    }
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
@@ -292,7 +255,7 @@ proptest! {
             prop_assert!(m.entries as usize <= max);
             let block = h.read_block(i).unwrap();
             let g = block.column_block().unwrap();
-            prop_assert_eq!(&recomputed(g, &specs(), m), m);
+            prop_assert_eq!(&g.recomputed_meta(&specs(), m), m);
         }
         prop_assert_eq!(collect(&h), entries);
     }
@@ -519,7 +482,7 @@ fn row_group_golden_bytes() {
     assert_eq!(&bytes[g0], &[keys, ts].concat()[..]);
     // Group 1's kinds chunk: put, tombstone → 0b01.
     let h = Arc::new(open_with(&vfs, &run, s).unwrap());
-    let g1 = h.groups()[1].chunk_range(nexdb_lsm::group::ChunkId::Kinds);
+    let g1 = h.groups()[1].chunk_range(ChunkId::Kinds);
     let at = 32 + h.groups()[0].encoded_len();
     assert_eq!(&bytes[at + g1.start..at + g1.end - 4], &[0b01]);
     assert_eq!(collect(&h), entries);
@@ -551,8 +514,17 @@ fn corrupt_reason(r: nexdb_core::Result<impl Sized>) -> String {
     }
 }
 
-/// One rejection per group rule (G1–G5, G13 through the directory's zone, G15's clean flag):
-/// the directory is rewritten under recomputed meta and footer CRCs, a chunk under its own CRC.
+/// One rejection per group rule: G1, G2 (with the continuation pairing and a continued last
+/// group, review of A3–A4 M1 and L4), G3, G4, G5, G7 for a key chunk on the cache path (L2),
+/// G13 through the directory's zone (for a FOR slot and a PLAIN Text one, L4) and G14. The
+/// directory is rewritten under recomputed meta and footer CRCs, a chunk under its own CRC.
+///
+/// G15 has no case of its own: the directory fields it covers are each checked against the
+/// chunks by another rule when those are decoded (`first_seq` and the last sequence by G3,
+/// `min_ts`/`max_ts` by G4, `puts` by G5, the zones by G13), and `clean` is then implied by G2
+/// (set iff the directory's counts are equal and no flag is set) with G3 and G5. Its decode
+/// check of `clean` is defense in depth and cannot fail after G2. G15's dense-group sequences
+/// rule is the scan's (item A6a).
 #[test]
 #[allow(clippy::too_many_lines)]
 fn group_rules_reject() {
@@ -566,8 +538,15 @@ fn group_rules_reject() {
         (vfs, run, bytes)
     };
     let dir_at = |b: &[u8]| dir_range(b).start + 4;
-    // Directory offsets of group 0's fields.
+    // Directory offsets of group 0's fields, and of group 1's entry.
     let (first_seq, n, distinct, flags, slots_at) = (0, 8, 12, 20, 37);
+    let g1_at = {
+        let (vfs, run, _) = setup();
+        let h = open(&vfs, &run).unwrap();
+        let mut e = Vec::new();
+        h.groups()[0].encode(&mut e);
+        e.len()
+    };
     type Edit = Box<dyn Fn(&mut Vec<u8>, usize)>;
     let cases: Vec<(&str, Edit)> = vec![
         ("G2", Box::new(move |b, d| b[d + flags] |= 8)),
@@ -582,6 +561,24 @@ fn group_rules_reject() {
             Box::new(move |b, d| b[d + first_seq..d + first_seq + 8].copy_from_slice(&le(9))),
         ),
         ("G2", Box::new(move |b, d| b[d + slots_at] = 3)),
+        // L4: the pairing of `continues` with the previous group's `continued` and equal
+        // sequences: group 1 continues (first_seq 4 after 3, group 0 not continued).
+        (
+            "with continues true",
+            Box::new(move |b, d| b[d + g1_at + flags] |= 2),
+        ),
+        // ... and an equal sequence without the flags (group 1's first_seq 3 after 3).
+        (
+            "with continues false",
+            Box::new(move |b, d| {
+                b[d + g1_at + first_seq..d + g1_at + first_seq + 8].copy_from_slice(&le(3));
+            }),
+        ),
+        // M1: the last group is continued.
+        (
+            "the last group is continued",
+            Box::new(move |b, d| b[d + g1_at + flags] |= 4),
+        ),
         (
             "G1",
             Box::new(move |b, d| {
@@ -623,21 +620,21 @@ fn group_rules_reject() {
     };
     // G3: group 0's sequences [0, 1, 2, 3] → [0, 2, 1, 3] at the same width (the ends kept).
     let mut b = bytes.clone();
-    let seqs = g[0].chunk_range(nexdb_lsm::group::ChunkId::Sequences);
+    let seqs = g[0].chunk_range(ChunkId::Sequences);
     let mut chunk = Vec::new();
     PackedU64::encode(&[0, 2, 1, 3], &mut chunk);
     rechunked(&mut b, 32 + seqs.start..32 + seqs.end, &chunk);
     assert!(decode_err(b).starts_with("G3"));
     // G4: group 1's timestamps [1000, 999, 998] → [1000, 1000, 998].
     let mut b = bytes.clone();
-    let ts = g[1].chunk_range(nexdb_lsm::group::ChunkId::Timestamps);
+    let ts = g[1].chunk_range(ChunkId::Timestamps);
     let mut chunk = Vec::new();
     PackedU64::encode(&[1_000, 1_000, 998], &mut chunk);
     rechunked(&mut b, base1 + ts.start..base1 + ts.end, &chunk);
     assert!(decode_err(b).starts_with("G4"));
     // G5: group 1's kinds [1, 1, 1] → [1, 0, 1].
     let mut b = bytes.clone();
-    let kinds = g[1].chunk_range(nexdb_lsm::group::ChunkId::Kinds);
+    let kinds = g[1].chunk_range(ChunkId::Kinds);
     let mut chunk = vec![0b101];
     chunk.extend_from_slice(&crc32c::crc32c(&[0b101]).to_le_bytes());
     rechunked(&mut b, base1 + kinds.start..base1 + kinds.end, &chunk);
@@ -649,4 +646,160 @@ fn group_rules_reject() {
     b[zone_min..zone_min + 8].copy_from_slice(&(-1i64).to_le_bytes());
     let r = decode_err(b);
     assert!(r.contains("G13"), "{r}");
+    // G13 for a PLAIN Text slot (exempt from the fused G13, checked by `check_zone` at the
+    // decode; L4): group 0's Text zone minimum "v0" → "v/" (not tight).
+    let h = open(&vfs, &resealed(&vfs, &run, bytes.clone())).unwrap();
+    let text = specs()[1];
+    assert_eq!(
+        h.read_raw(0).unwrap().slot(1, text).unwrap().encoding(),
+        Encoding::Plain
+    );
+    drop(h);
+    let mut b = bytes.clone();
+    let text_min = d + slots_at + 2 + 4 * 5 + 21 + 6;
+    assert_eq!(&b[text_min..text_min + 2], b"v0");
+    b[text_min + 1] = b'/';
+    let r = decode_err(b);
+    assert!(r.contains("G13"), "{r}");
+    // G14: group 0's sequences chunk at width 0 with its packed byte left over (same length).
+    let mut b = bytes.clone();
+    let mut chunk = vec![1];
+    chunk.extend_from_slice(&le(0));
+    chunk.extend_from_slice(&[0, 0]);
+    chunk.extend_from_slice(&crc32c::crc32c(&chunk).to_le_bytes());
+    rechunked(&mut b, 32 + seqs.start..32 + seqs.end, &chunk);
+    let r = decode_err(b);
+    assert!(r.contains("G14"), "{r}");
+    // G7 on the cache path (L2): group 1's timestamps [1000, 999, 998] with base 997 (deltas
+    // 3, 2, 1 at width 2, the same values): a scan's structural decode accepts them, the cache
+    // path's full check does not.
+    let mut b = bytes.clone();
+    let mut chunk = vec![1];
+    chunk.extend_from_slice(&le(997));
+    chunk.extend_from_slice(&[2, 3 | (2 << 2) | (1 << 4)]);
+    chunk.extend_from_slice(&crc32c::crc32c(&chunk).to_le_bytes());
+    rechunked(&mut b, base1 + ts.start..base1 + ts.end, &chunk);
+    let run2 = resealed(&vfs, &run, b);
+    let h = open(&vfs, &run2).unwrap();
+    let keys = h.read_raw(1).unwrap().decode_keys().unwrap();
+    assert_eq!(
+        keys.ts.iter().map(|t| t.get()).collect::<Vec<_>>(),
+        [1_000, 999, 998]
+    );
+    match h.read_block(1) {
+        Err(Error::StorageCorrupted { reason, .. }) => {
+            assert!(reason.contains("G7"), "{reason}");
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// The open checks of finding M1 (review of A3–A4, L1): `Σ entries = props.entries` and
+/// `Σ distinct − continues = props.distinct_keys`, through a rewritten directory at open and
+/// through `decode_directory` directly.
+#[test]
+fn open_checks_reject_the_sums() {
+    // Group 0: sequences 0..4 (clean); group 1: sequence 4 three times and 5 once (4
+    // entries, 2 distinct).
+    let mut entries = versions(0..4, 1);
+    entries.extend(versions([4], 3));
+    entries.extend(versions([5], 1));
+    let vfs = SimVfs::new(1);
+    let run = write(&vfs, &entries, options(4, 1 << 20, 64));
+    let bytes = content(&vfs);
+    let h = open(&vfs, &run).unwrap();
+    let g = groups(&h);
+    assert_eq!((g[1].entries, g[1].distinct), (4, 2));
+    let mut e = Vec::new();
+    g[0].encode(&mut e);
+    let g1 = dir_range(&bytes).start + 4 + e.len();
+    drop(h);
+    // Group 1's entries 4 → 5 (still consistent within the entry): Σ entries 9 ≠ 8.
+    let mut b = bytes.clone();
+    b[g1 + 8..g1 + 12].copy_from_slice(&5u32.to_le_bytes());
+    let r = corrupt_reason(open(&vfs, &resealed(&vfs, &run, b)));
+    assert!(r.contains("Σ entries"), "{r}");
+    // Group 1's distinct 2 → 1: Σ distinct 5 ≠ 6.
+    let mut b = bytes.clone();
+    b[g1 + 12..g1 + 16].copy_from_slice(&1u32.to_le_bytes());
+    let r = corrupt_reason(open(&vfs, &resealed(&vfs, &run, b)));
+    assert!(r.contains("Σ distinct"), "{r}");
+    // Directly, with a continuation (whose shared sequence counts once).
+    let mut dir = Vec::new();
+    for m in &g {
+        m.encode(&mut dir);
+    }
+    let mut block = Vec::new();
+    encode_directory(&dir, g.len(), &mut block);
+    let last: Vec<u64> = g.iter().map(|m| m.last_seq).collect();
+    let lens: Vec<u32> = g
+        .iter()
+        .map(|m| u32::try_from(m.encoded_len()).unwrap())
+        .collect();
+    let s = specs();
+    assert!(decode_directory(&block, &s, &last, &lens, 8, 6).is_ok());
+    let e = decode_directory(&block, &s, &last, &lens, 9, 6).unwrap_err();
+    assert!(e.contains("Σ entries"), "{e}");
+    let e = decode_directory(&block, &s, &last, &lens, 8, 7).unwrap_err();
+    assert!(e.contains("Σ distinct"), "{e}");
+}
+
+/// Review of A3–A4 (L5): a group spanning every sequence (`first_seq` 0, last `u64::MAX`)
+/// neither overflows the span in G2 nor in `dense`.
+#[test]
+fn a_full_span_does_not_overflow() {
+    let m = GroupMeta {
+        first_seq: 0,
+        last_seq: u64::MAX,
+        entries: 2,
+        distinct: 2,
+        puts: 2,
+        clean: true,
+        continues: false,
+        continued: false,
+        min_ts: Timestamp::new(1),
+        max_ts: Timestamp::new(1),
+        slots: 0,
+        chunk_lens: vec![20, 14, 0].into(),
+        zones: Vec::new().into(),
+    };
+    assert!(!m.dense());
+    let mut dir = Vec::new();
+    m.encode(&mut dir);
+    let mut block = Vec::new();
+    encode_directory(&dir, 1, &mut block);
+    let got = decode_directory(&block, &[], &[u64::MAX], &[34], 2, 2).unwrap();
+    assert_eq!(got, [m]);
+}
+
+/// Review of A3–A4 (H1): the estimate is computed from running state, so building a deep
+/// group costs O(slots) per entry, not O(entries) (262 144 entries took 6.5 s before and
+/// 0.12 s after, release). Debug builds count the estimate's work: one unit per entry or slot
+/// it visits.
+#[cfg(debug_assertions)]
+#[test]
+fn group_estimate_is_constant_per_entry() {
+    let s: Arc<[ColumnSpec]> =
+        vec![spec(DataType::Int64, false), spec(DataType::Text, true)].into();
+    let bounds = GroupBounds {
+        group_entries: 65_536,
+        group_bytes: usize::MAX,
+        max_group_entries: MAX_GROUP_ENTRIES,
+    };
+    let mut b = GroupBuilder::new(s);
+    let n: u64 = 20_000;
+    for seq in 0..n {
+        let r = row(i64::try_from(seq).unwrap());
+        assert_eq!(b.close_before(seq, Some(2), &bounds), Close::No);
+        b.push(seq, Timestamp::new(1_000 + seq % 3), Some(&r))
+            .unwrap();
+        let _ = b.estimate();
+    }
+    // Two estimates per entry (`close_before` and the writer's `bytes`), each 1 + 2 slots.
+    let work = b.estimate_work();
+    assert!(work <= 2 * n * 3, "estimate work {work} for {n} entries");
+    // The running extremes are the directory's timestamps.
+    let (_, meta) = b.finish(false);
+    assert_eq!(meta.min_ts.get(), 1_000);
+    assert_eq!(meta.max_ts.get(), 1_002);
 }

@@ -278,6 +278,54 @@ fn a_column_merge_compaction_crashed_at_every_operation() {
     );
 }
 
+/// Phase 25a (review of A3–A4, L7): the column merge compaction of a level-0 run in which a
+/// row's 40 versions (kept by a reader pinned through both flushes) continue across groups at
+/// `max_group_entries` = 16, crashed at every operation. The pin is released before the
+/// compaction, which reads the continuation through its cursor and drops the old versions.
+#[test]
+fn a_column_compaction_of_a_continued_sequence_crashed_at_every_operation() {
+    let mut cfg = config(RowStorage::Column);
+    common::small_column_blocks(&mut cfg);
+    let fixture = || {
+        let vfs = SimVfs::new(35);
+        let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        e.checkpoint().unwrap();
+        let pin = e.begin_read_only();
+        insert(&e, t, 0..40, "a");
+        assert!(e.lsm_freeze(t).unwrap() && e.lsm_flush(t).unwrap());
+        for v in 0..40 {
+            change(&e, t, [3], Some(&format!("v{v}")));
+        }
+        change(&e, t, 10..20, None);
+        assert!(e.lsm_freeze(t).unwrap() && e.lsm_flush(t).unwrap());
+        drop(pin);
+        let continued = e
+            .lsm_row_runs(t)
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.groups().to_vec())
+            .filter(|m| m.continued)
+            .count();
+        assert!(continued >= 2, "the hot row continues: {continued}");
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    crash_at_every_operation(
+        "column compaction of a continued sequence",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.lsm_compact(TableId::ZERO);
+        },
+        &|e| {
+            let s = e.lsm_status(TableId::ZERO).unwrap();
+            assert_eq!(s.row_runs[0], 0, "merged into level 1: {s:?}");
+            assert!(s.row_runs[1] >= 1);
+        },
+    );
+}
+
 /// A trivial move: key-disjoint insert-only level-0 runs move to level 1 by a manifest edit
 /// only (no run is written).
 #[test]
