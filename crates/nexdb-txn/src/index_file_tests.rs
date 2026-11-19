@@ -168,6 +168,7 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
         next_sequence,
         column: def.bitmap_column(),
         data_type,
+        bands: None,
         schema_columns: SLOTS,
     }
 }
@@ -614,7 +615,7 @@ fn a_large_index_file_round_trips_across_read_slices() {
     );
 }
 
-// ---- Crafted files (valid CRCs): every rule X1–X10 ----
+// ---- Crafted files (valid CRCs): every rule X1–X11 (body version 2, one position) ----
 
 /// The body of a crafted file.
 #[derive(Clone)]
@@ -628,6 +629,11 @@ struct Craft {
     schema_columns: u32,
     lower: u64,
     rows: u64,
+    /// Phase 24b: `position_count` and the position's bounds (`band_count` is their number).
+    position_count: u8,
+    /// Bytes after `type_tag` (a decimal's precision and scale).
+    type_extra: Vec<u8>,
+    bounds: Vec<Value>,
     /// `None`: `values.len()`.
     value_count: Option<u32>,
     values: Vec<(Value, Vec<u8>)>,
@@ -678,6 +684,9 @@ fn valid() -> Craft {
         schema_columns: SLOTS,
         lower: 4,
         rows: 3,
+        position_count: 1,
+        type_extra: Vec::new(),
+        bounds: Vec::new(),
         value_count: None,
         values: vec![
             (Value::text("a"), bitmap(&[(0, &[0, 2])])),
@@ -696,11 +705,19 @@ impl Craft {
         w.u32(self.index);
         w.u32(self.table);
         w.u64(self.next_sequence);
-        w.u32(self.column);
-        w.u8(self.type_tag);
         w.u32(self.schema_columns);
         w.u64(self.lower);
         w.u64(self.rows);
+        w.u8(self.position_count);
+        w.u32(self.column);
+        w.u8(self.type_tag);
+        for b in &self.type_extra {
+            w.u8(*b);
+        }
+        w.u8(u8::try_from(self.bounds.len()).unwrap());
+        for b in &self.bounds {
+            put_value(&mut w, b);
+        }
         w.u32(self.count());
         let mut out = w.into_bytes();
         for (v, b) in &self.values {
@@ -837,8 +854,8 @@ fn x1_the_body_crc() {
         .unwrap()
         .read_at(0, file.len as usize)
         .unwrap();
-    // `rows` is the last fixed field before value_count: flip its high byte.
-    bytes[HEADER_LEN + FIXED_LEN - 4 - 1] ^= 0x40;
+    // `rows` is the last fixed field before position_count: flip its high byte.
+    bytes[HEADER_LEN + FIXED_LEN - 1 - 1] ^= 0x40;
     files.remove(&name).unwrap();
     let mut f = files.create(&name).unwrap();
     f.append(&bytes).unwrap();
@@ -877,7 +894,7 @@ fn x2_body_consumed_exactly_and_the_footer_count() {
                 ..valid()
             },
         ),
-        "X2: value_count 2, footer count 3",
+        "X2: value_count sum 2, footer count 3",
     );
     let mut cut = valid();
     cut.values.truncate(1);
@@ -930,28 +947,28 @@ fn x3_identity() {
                 column: 1,
                 ..valid()
             },
-            "X3: column or type",
+            "X11: position 0: column or type",
         ),
         (
             Craft {
                 column: 1 << 16 | 2,
                 ..valid()
             },
-            "X3: column or type",
+            "X11: position 0: column or type",
         ),
         (
             Craft {
                 type_tag: p0_type_tag(DataType::Int64),
                 ..valid()
             },
-            "X3: column or type",
+            "X11: position 0: column or type",
         ),
         (
             Craft {
                 type_tag: 9,
                 ..valid()
             },
-            "X3: column or type",
+            "X11: position 0: column or type",
         ),
         (
             Craft {
@@ -1044,6 +1061,169 @@ fn x6_the_code_limit_is_checked_before_interning() {
         },
     );
     rejects(result, "X6: 2 values above the code limit 1");
+}
+
+/// Phase 24b (exit 4): rule X11, the positions against the definition (one position read).
+#[test]
+fn x11_positions_columns_types_and_bands() {
+    let e = test_engine();
+    for (craft, reason) in [
+        (
+            Craft {
+                position_count: 0,
+                ..valid()
+            },
+            "X11: 0 positions, index 1 has 1",
+        ),
+        (
+            Craft {
+                position_count: 2,
+                ..valid()
+            },
+            "X11: 2 positions, index 1 has 1",
+        ),
+        (
+            Craft {
+                bounds: vec![Value::text("m")],
+                ..valid()
+            },
+            "X11: position 0: bands",
+        ),
+    ] {
+        rejects(load_craft(&e, &craft), reason);
+    }
+}
+
+/// A banded definition of index 1 on column 2 at `[1, 10]` (bands 0, 1, 2), and a crafted
+/// valid file of it: rows 0 and 1 in band 0 and 2, row 2 in D with bits for both.
+fn banded() -> (IndexFileExpect, Craft) {
+    let bands =
+        nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1), Value::Int64(10)]).unwrap();
+    let def = IndexDef {
+        id: IndexId::new(1),
+        name: "banded".to_owned(),
+        table: TableId::ZERO,
+        kind: nexdb_core::IndexKind::Bitmap {
+            columns: vec![nexdb_core::BitmapColumn {
+                column: ColumnId::new(2),
+                bands: Some(bands),
+            }],
+        },
+    };
+    let expect = IndexFileExpect {
+        def,
+        data_type: DataType::Int64,
+        column_slots: SLOTS,
+        replay_from: Timestamp::new(6),
+        max_codes: u32::MAX - 1,
+    };
+    let craft = Craft {
+        type_tag: p0_type_tag(DataType::Int64),
+        bounds: vec![Value::Int64(1), Value::Int64(10)],
+        values: vec![
+            (Value::Int64(0), bitmap(&[(0, &[0, 2])])),
+            (Value::Int64(2), bitmap(&[(0, &[1, 2])])),
+        ],
+        ..valid()
+    };
+    (expect, craft)
+}
+
+/// Reads `craft` with `expect` (rules X1–X8 and X11; no writer).
+fn read_craft(craft: &Craft, expect: &IndexFileExpect) -> Result<LoadedIndex> {
+    let files = SimVfs::new(3);
+    let file = craft.write(&files);
+    read_index_file(&files, &names(&files), &file, expect)
+}
+
+/// Phase 24b (exit 4, review round 1 M3): a banded position's file reads with its bands; X5
+/// wants `Int64` band numbers in `0..=band_count`, X6 at most `band_count + 1` values, X11 the
+/// definition's bounds.
+#[test]
+fn banded_positions_x5_x6_and_x11() {
+    let (expect, craft) = banded();
+    let loaded = read_craft(&craft, &expect).unwrap();
+    assert_eq!(loaded.header.bands, expect.def.bitmap_positions()[0].bands);
+    assert_eq!(loaded.values.len(), 2);
+    let mut c = craft.clone();
+    c.values[1].0 = Value::Int64(3);
+    rejects(
+        read_craft(&c, &expect),
+        "X5: value 1 Int64(3) is not a band of 0..=2",
+    );
+    let mut c = craft.clone();
+    c.values[0].0 = Value::Int64(-1);
+    rejects(read_craft(&c, &expect), "X5: value 0 Int64(-1)");
+    let mut c = craft.clone();
+    c.values[1].0 = Value::text("x");
+    rejects(read_craft(&c, &expect), "X5: value 1 Text");
+    let mut c = craft.clone();
+    c.values = (0..4)
+        .map(|v| (Value::Int64(v), bitmap(&[(0, &[0])])))
+        .collect();
+    rejects(
+        read_craft(&c, &expect),
+        "X6: 4 values above the code limit 3",
+    );
+    let mut c = craft.clone();
+    c.bounds[1] = Value::Int64(11);
+    rejects(read_craft(&c, &expect), "X11: position 0: bands");
+    let mut c = craft.clone();
+    c.bounds.pop();
+    rejects(read_craft(&c, &expect), "X11: position 0: bands");
+    // An unbanded file under the banded definition, and the other way round.
+    let c = Craft {
+        bounds: Vec::new(),
+        ..craft.clone()
+    };
+    rejects(read_craft(&c, &expect), "X11: position 0: bands");
+    // Every bound type a banded position can have reads back (decimal, date, timestamp tags).
+    let money = DataType::decimal(14, 2).unwrap();
+    for (ty, bound) in [
+        (money, Value::decimal(1_000, 2).unwrap()),
+        (DataType::Date, Value::date_days(3).unwrap()),
+        (DataType::Timestamp, Value::timestamp_micros(-1).unwrap()),
+    ] {
+        let mut expect = expect.clone();
+        expect.data_type = ty;
+        let nexdb_core::IndexKind::Bitmap { columns } = &mut expect.def.kind else {
+            unreachable!()
+        };
+        columns[0].bands = Some(nexdb_core::Bands::new(ty, vec![bound.clone()]).unwrap());
+        let mut type_tag = Writer::new();
+        put_data_type(&mut type_tag, ty);
+        let type_bytes = type_tag.into_bytes();
+        let mut c = Craft {
+            bounds: vec![bound],
+            values: vec![(Value::Int64(1), bitmap(&[(0, &[0, 1, 2])]))],
+            ..craft.clone()
+        };
+        c.type_tag = type_bytes[0];
+        c.type_extra = type_bytes[1..].to_vec();
+        let loaded = read_craft(&c, &expect).unwrap();
+        assert_eq!(
+            loaded.header.bands,
+            expect.def.bitmap_positions()[0].bands,
+            "{ty:?}"
+        );
+        assert_eq!(loaded.header.data_type, ty);
+    }
+    // A bound with an unknown value tag.
+    let mut c = craft.clone();
+    c.bounds.clear();
+    let mut bytes = c.body();
+    // After the fixed fields, the column and the Int64 type tag: band_count 1, then tag 9.
+    let at = FIXED_LEN + 4 + 1;
+    bytes.truncate(at);
+    bytes.extend_from_slice(&[1, 9]);
+    let files = SimVfs::new(3);
+    let mut f = SmallFileWriter::create(&files, FileKind::Index, FileId(7)).unwrap();
+    f.append(&bytes).unwrap();
+    let file = f.finish(0).unwrap();
+    rejects(
+        read_index_file(&files, &names(&files), &file, &expect),
+        "X11: band bound 0",
+    );
 }
 
 #[test]

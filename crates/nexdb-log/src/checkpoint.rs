@@ -14,8 +14,8 @@ use crate::files::{
 };
 use crate::manifest::{
     AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MANIFEST_V2_UNSUPPORTED,
-    MANIFEST_V3_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode, ManifestV2, SystemEntry,
-    TableComponent,
+    MANIFEST_V3_UNSUPPORTED, MANIFEST_V4_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode, ManifestV2,
+    SystemEntry, TableComponent,
 };
 pub use crate::manifest::{
     MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
@@ -24,7 +24,7 @@ pub use crate::manifest::{
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::vfs::Vfs;
 use crate::wal::{
-    FORMAT_2, FORMAT_3, FORMAT_4, SegmentHeader, is_format_1_segment, list_segments,
+    FORMAT_2, FORMAT_3, FORMAT_4, FORMAT_5, SegmentHeader, is_format_1_segment, list_segments,
     old_format_unsupported, segment_holds_data,
 };
 
@@ -106,9 +106,10 @@ pub fn legacy_database(vfs: &dyn Vfs, names: &[String]) -> Result<Option<Error>>
         if is_format_1_segment(&data) && segment_holds_data(&data) {
             return Ok(Some(legacy_unsupported(&segment, "WAL format 1")));
         }
-        // Phases 22 and 23: a format 2, 3 or 4 segment holding data is an older database's too.
+        // Phases 22, 23 and 24b: a format 2 to 5 segment holding data is an older database's
+        // too.
         if let Some(h) = SegmentHeader::parse(&data)
-            && matches!(h.format, FORMAT_2 | FORMAT_3 | FORMAT_4)
+            && matches!(h.format, FORMAT_2 | FORMAT_3 | FORMAT_4 | FORMAT_5)
             && segment_holds_data(&data)
         {
             return Ok(old_format_unsupported(&segment, h.format));
@@ -753,7 +754,8 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
         Err(Error::Unsupported { message })
             if message.ends_with(MANIFEST_V1_UNSUPPORTED)
                 || message.ends_with(MANIFEST_V2_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V3_UNSUPPORTED) =>
+                || message.ends_with(MANIFEST_V3_UNSUPPORTED)
+                || message.ends_with(MANIFEST_V4_UNSUPPORTED) =>
         {
             return Err(Error::DatabaseExists);
         }

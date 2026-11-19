@@ -270,6 +270,7 @@ pub(crate) fn write_rep_file(
                 next_sequence: table.next_sequence,
                 column: def.bitmap_column(),
                 data_type: table.def.columns[def.bitmap_column().index()].data_type,
+                bands: def.bitmap_positions()[0].bands.clone(),
                 schema_columns: u32::try_from(table.def.columns.len())
                     .expect("column slots fit a u32"),
             };
