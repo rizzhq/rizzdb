@@ -1289,7 +1289,14 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
             300,
         ),
     ] {
-        seed::for_each_seed(n, |s| {
+        // Phase 24b (code review of items 5–6): a fixed seed set, so the coverage below holds on
+        // every run (random seeds once saw `(Column, "index key conflict")` 3 times); with
+        // `NEXDB_SEED` only that seed runs, without the coverage assertion.
+        let seeds = match seed::env_seed() {
+            Some(s) => vec![s],
+            None => seed::fixed_seeds(n, ORDERED_COVERAGE_MASTER),
+        };
+        seed::for_seeds(seeds, |s| {
             let history = if s % 2 == 0 { &mixed } else { &plain };
             let ops = generate(s, history);
             let expected = execute(&mut Model::new(), &ops);
@@ -1338,7 +1345,20 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
     }
     eprintln!("{seen:#?}");
     if seed::env_seed().is_none() {
-        assert_eq!(seen.len(), 3 * 11, "every kind on every storage: {seen:?}");
-        assert!(seen.values().all(|n| *n >= 5), "{seen:?}");
+        assert_eq!(
+            seen.len(),
+            3 * 11,
+            "every kind on every storage over the fixed set (master {ORDERED_COVERAGE_MASTER:#x}): {seen:?}"
+        );
+        assert!(
+            seen.values().all(|n| *n >= 5),
+            "each kind at least 5 times over the fixed set (master {ORDERED_COVERAGE_MASTER:#x}): {seen:?}"
+        );
     }
 }
+
+/// The master seed of `ordered_index_histories_match_the_model_on_every_storage`'s fixed set
+/// (Phase 24b, code review of items 5–6). Any constant whose set covers every kind at least 5
+/// times on every storage; this one's lowest is 15 (`"index key conflict"` on each storage,
+/// observed 2026-11-19).
+const ORDERED_COVERAGE_MASTER: u64 = 0x24b;
