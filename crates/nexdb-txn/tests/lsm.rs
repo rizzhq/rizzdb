@@ -255,12 +255,6 @@ fn retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reop
         retired.iter().all(|r| names.contains(r)),
         "kept until an install"
     );
-    // A checkpoint with nothing to name installs nothing; a commit makes it install.
-    e.checkpoint().unwrap();
-    assert!(
-        retired.iter().all(|r| vfs.list().unwrap().contains(r)),
-        "no install yet"
-    );
     insert(&e, t, 100..101);
     e.checkpoint().unwrap();
     let names = vfs.list().unwrap();
@@ -371,6 +365,132 @@ fn runtime_orphan_scan_spares_runs_a_reader_holds() {
     assert!(
         held.iter().all(|h| !names.contains(*h)),
         "retired once released"
+    );
+}
+
+/// A settled table `t` (20 rows, checkpointed) and one run file planted below the lease, as a
+/// crash leaves an unnamed run: the orphan's name.
+fn settled_with_a_planted_orphan(vfs: &SimVfs, cfg: &EngineConfig) -> (TableId, String) {
+    let e = Engine::create(shared(vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    insert(&e, t, 0..20);
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    e.checkpoint().unwrap();
+    let next = e.current_manifest().next_file_id;
+    drop(e);
+    let highest = nexdb_log::checkpoint::highest_file_id(&vfs.list().unwrap()).unwrap();
+    let id = nexdb_log::files::FileId(highest.0 + 1);
+    assert!(id < next);
+    let orphan = nexdb_log::files::file_name(id, nexdb_log::files::FileKind::Run);
+    vfs.create(&orphan)
+        .unwrap()
+        .append(b"left by a crash")
+        .unwrap();
+    vfs.sync_dir().unwrap();
+    (t, orphan)
+}
+
+/// Review of A1–A2 (M2): after a quiet reopen, a checkpoint with no commit (nothing else to
+/// install) installs a copy of the manifest, so the frozen orphans go at once.
+#[test]
+fn a_checkpoint_without_commits_deletes_the_frozen_orphans() {
+    let vfs = SimVfs::new(12);
+    let cfg = config(RowStorage::Lsm, 1 << 20);
+    let (t, orphan) = settled_with_a_planted_orphan(&vfs, &cfg);
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let report = e.recovery_report().clone();
+    assert!(!report.checkpointed && report.replayed == 0, "{report:?}");
+    assert_eq!(report.orphans_kept, vec![orphan.clone()]);
+    let n = e.current_manifest().n;
+    e.checkpoint().unwrap();
+    assert!(!vfs.list().unwrap().contains(&orphan));
+    assert_eq!(e.checkpoint_stats().runtime_orphans_deleted, 1);
+    assert_eq!(e.current_manifest().n, n + 1);
+    // Nothing frozen any more: the next checkpoint is a no-op again.
+    e.checkpoint().unwrap();
+    assert_eq!(e.current_manifest().n, n + 1);
+    assert_eq!(keys_of(&e, t).len(), 20);
+}
+
+/// A `SimVfs` whose `remove` of one name always fails.
+#[derive(Clone)]
+struct FailRemove {
+    sim: SimVfs,
+    name: String,
+}
+
+impl Vfs for FailRemove {
+    fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        self.sim.create(name)
+    }
+    fn open(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        self.sim.open(name)
+    }
+    fn list(&self) -> nexdb_core::Result<Vec<String>> {
+        self.sim.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> nexdb_core::Result<()> {
+        self.sim.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> nexdb_core::Result<()> {
+        if name == self.name {
+            return Err(Error::Io {
+                op: "remove",
+                file: name.to_owned(),
+                message: "injected".to_owned(),
+            });
+        }
+        self.sim.remove(name)
+    }
+    fn sync_dir(&self) -> nexdb_core::Result<()> {
+        self.sim.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.sim.random_u64()
+    }
+}
+
+/// Review of A1–A2 (M1, L2): a frozen name that cannot be removed. The first install, an LSM
+/// flush (`install_edit`), returns `Ok` with the version swapped; the scan is attempted once
+/// and the name dropped, and the general deletions are not suspended: later checkpoints delete
+/// old manifests. The next recovery reports the name again.
+#[test]
+fn an_unremovable_frozen_orphan_does_not_stop_cleanup() {
+    let sim = SimVfs::new(13);
+    let cfg = config(RowStorage::Lsm, 1 << 20);
+    let (t, orphan) = settled_with_a_planted_orphan(&sim, &cfg);
+    let vfs = FailRemove {
+        sim: sim.clone(),
+        name: orphan.clone(),
+    };
+    let e = Engine::open(Arc::new(vfs), cfg.clone()).unwrap();
+    assert_eq!(e.recovery_report().orphans_kept, vec![orphan.clone()]);
+    let n = e.current_manifest().n;
+    insert(&e, t, 20..25);
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).expect("install_edit returns Ok"));
+    assert!(e.current_manifest().n > n, "the version is swapped");
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 2);
+    assert!(sim.list().unwrap().contains(&orphan));
+    for k in 0..5 {
+        insert(&e, t, 100 + k..101 + k);
+        e.checkpoint().unwrap();
+    }
+    let manifests = sim
+        .list()
+        .unwrap()
+        .iter()
+        .filter(|n| nexdb_log::checkpoint::parse_manifest_name(n).is_some())
+        .count();
+    assert_eq!(manifests, 1, "old manifests deleted");
+    assert_eq!(e.checkpoint_stats().runtime_orphans_deleted, 0);
+    drop(e);
+    let e = Engine::open(shared(&sim), cfg).unwrap();
+    let r = e.recovery_report();
+    assert!(
+        r.orphans_kept.contains(&orphan) || r.orphans_deleted.contains(&orphan),
+        "{r:?}"
     );
 }
 

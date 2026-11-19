@@ -361,8 +361,11 @@ Following row 23's lesson:
      - At the first successful install, the checkpointer deletes only the frozen names, each
        re-checked first: not referenced by the current manifest, not stranded, and below
        `min(next_file_id, first_id, chosen_next_file_id)`.
-     - A failed install keeps the set. A failed delete suspends deletions and keeps the rest of
-       the set for the next successful install.
+     - A failed install keeps the set. The scan is attempted once: a failed delete drops the
+       rest of the set, left for the next recovery, and does not suspend deletions (review of
+       A1–A2, M1).
+     - With frozen names waiting and nothing else to install, `Engine::checkpoint` installs a
+       copy of the current manifest (review of A1–A2, M2).
      - Tests (item A1):
        - `retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest`
          (`crates/nexdb-txn/tests/lsm.rs:179`) is **rewritten** as
@@ -1373,16 +1376,26 @@ compactions reach `install` through `install_edit` (`crates/nexdb-txn/src/lsm.rs
 `m.install(next)`). It does not cover `extend_lease`, a manifest copy written on allocation and
 recovery paths, which calls `write_manifest` directly. On the first successful install:
 1. a **failed install keeps the set**: the hook does not run. A successful install lifts any
-   suspension of deletions first, as today, so the scan always runs at the first success;
+   suspension of deletions first, as today, so the scan always runs at the first success.
+   **A checkpoint with nothing else to install** (the no-op rule) installs a copy of the current
+   manifest while frozen names wait (`Checkpointer::install_for_deferred`; review of A1–A2,
+   M2), so a quiet reopen's orphans go at the process's first checkpoint;
 2. for each frozen name: delete it only if it is still absent from the current manifest's files,
    not `stranded`, still id-named, and its id is below `min(current.next_file_id, first_id,
-   chosen_next_file_id)`. Names that fail a check are dropped from the set without deletion;
+   chosen_next_file_id)`. Names that fail a check are dropped from the set without deletion.
+   (A stranded id was allocated by this checkpointer, so it is at or above `first_id` and the
+   bound excludes it already; the check stays as defense in depth.);
 3. `sync_dir`; clear the set; add the count to `runtime_orphans_deleted`;
-4. a failed remove or `sync_dir` suspends deletions, as `remove_orphans` does, and keeps the
-   remaining names. **The hook's errors are swallowed** (R3-M4): the manifest is installed, so
-   `install` (and `install_edit`) return `Ok` and the version is swapped. The names wait for the
-   next successful install. Test `deferred_scan_keeps_names_after_a_failed_remove` asserts the
-   `Ok` of both and the swapped version.
+4. **the scan is attempted once** (review of A1–A2, M1): a failed remove drops the names from
+   it on, and a failed `sync_dir` leaves the removed ones uncounted; the next recovery reports
+   whatever is still on disk again. It does **not** suspend the general deletions: the frozen
+   names belong to no manifest a restart could choose, so the cleanup's guarantees do not rest
+   on them (a persistently unremovable name would otherwise stop every cleanup for good).
+   **The hook's errors are swallowed** (R3-M4): the manifest is installed, so `install` (and
+   `install_edit`) return `Ok` and the version is swapped. Tests
+   `deferred_scan_drops_names_after_a_failed_remove` (`install`) and
+   `an_unremovable_frozen_orphan_does_not_stop_cleanup` (`install_edit`, then cleanup under
+   the persistent fault) assert it.
 
 **Why not rescan** (the defect of the first draft). This process's compactions retire runs of the
 chosen manifest. The next manifest does not reference them, but live readers' roots still hold
@@ -1821,28 +1834,38 @@ Tests by area:
   - `typed_grouping_builds_one_key_per_group` (`GROUP_KEY_VALUES ≤ groups`; fails before);
   - `q1_q3_explain_unchanged`;
   - the query differential, unchanged.
-- **Orphans** (A1; exit 6):
+- **Orphans** (A1; exit 6; locations as implemented, note 2):
   - `crates/nexdb-log/src/checkpoint/v2_tests.rs`:
-    - `frozen_orphans_are_removed_after_the_first_install` (fails before);
+    - `frozen_orphans_are_removed_after_the_first_install` (fails before: to compile, as
+      `defer_orphans` is new; the assertion-level "fails before" is the `tests/lsm.rs` test);
     - `extend_lease_does_not_run_the_deferred_scan`;
-    - `deferred_scan_rechecks_each_name` (a name the current manifest now references, or one
-      stranded, is kept);
+    - `deferred_scan_rechecks_each_name` (a referenced name, one at or above the bound and one
+      not id-named are dropped undeleted; a stranded id is covered by the bound, so no
+      stranded case is constructed);
     - `deferred_scan_survives_a_failed_install` (R2-M4; replaces the vacuous suspended case);
-    - `deferred_scan_runs_at_an_lsm_install` (an `install_edit` is the first install; R2-M4);
-    - `deferred_scan_keeps_names_after_a_failed_remove`: `install` and `install_edit` return
-      `Ok` and the version is swapped (R3-M4);
-    - `deferred_scan_waits_when_a_newer_manifest_was_seen`;
+    - `deferred_scan_drops_names_after_a_failed_remove`: `install` returns `Ok`, the version is
+      swapped, deletions are not suspended, ten more installs under the persistent fault delete
+      the old manifests, and the next recovery reports the name (R3-M4; review of A1–A2, M1);
+    - `install_for_deferred_runs_the_scan_without_other_changes` (review of A1–A2, M2);
     - `deferred_scan_runs_once`;
-  - `crates/nexdb-log/tests/recovery_v2.rs`: `crash_during_the_runtime_orphan_scan`, with a crash
-    at each crash point. The next recovery's result must be legal, with no referenced file
-    deleted;
-  - `crates/nexdb-txn/tests/checkpoint.rs`:
-    - in `crates/nexdb-txn/tests/lsm.rs:179`,
-      `retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest` is
-      rewritten as `retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen`
+  - `crates/nexdb-log/tests/recovery_v2.rs`:
+    - `quiet_reopen_defers_its_orphans_to_the_first_install`;
+    - `deferred_scan_waits_when_a_newer_manifest_was_seen` (recovery's rule);
+    - `crash_during_the_runtime_orphan_scan`, with a crash at every operation of the scan's
+      install: the next recovery opens with the committed state, and every frozen name the
+      crash left is in its `orphans_kept` or `orphans_deleted`;
+  - `crates/nexdb-txn/tests/lsm.rs`:
+    - `retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest`
+      (formerly at line 179) is rewritten as
+      `retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen`
       (fails before; R2-M4);
     - `runtime_orphan_scan_spares_runs_a_reader_holds` (fails on the first draft's design);
-    - `checkpoints_flushes_and_compactions_run_concurrently`, tightened.
+    - `deferred_scan_runs_at_an_lsm_install` (an `install_edit` is the first install; R2-M4);
+    - `a_checkpoint_without_commits_deletes_the_frozen_orphans` (review of A1–A2, M2);
+    - `an_unremovable_frozen_orphan_does_not_stop_cleanup` (`install_edit`'s `Ok`; review of
+      A1–A2, M1, L2);
+    - `checkpoints_flushes_and_compactions_run_concurrently`, tightened: no frozen orphan
+      survives the next install.
 - **`facet_plan`** (A2; exit 6): if the rule fires, `facet_plan_allocates_at_most_four` (counting
   allocator; fails before). The facet tests are unchanged.
 - **Correctness suites** (exit 7):
@@ -2275,16 +2298,19 @@ Clarifications made during implementation (added by implementation commits).
      referenced by the current manifest, is stranded, or is at or above
      `min(current.next_file_id, first_id, chosen_next_file_id)`, removes the rest
      (`remove_tolerant`), then `sync_dir`, and adds the count to `runtime_orphans_deleted` and
-     `deleted`. A failed remove or `sync_dir` suspends deletions and keeps **every** surviving
-     name (those removed before the failure are not durably gone; a later "not found" counts as
-     removed); the error is swallowed, so `install` and `install_edit` return `Ok`. The scan runs
-     once: the set is never refilled at runtime.
+     `deleted`. The scan is attempted once (review of A1–A2, M1): it removes up to the first
+     failed remove and drops the rest, does not suspend deletions, and counts nothing when the
+     `sync_dir` fails; the next recovery reports what is left. The error is swallowed, so
+     `install` and `install_edit` return `Ok`. The set is never refilled at runtime.
    - **Recovery** (`recovery::finish`): it reports `orphans_kept` as before, and calls
      `defer_orphans` exactly when it wrote no manifest, saw no newer manifest and the list is
      non-empty.
-   - **A checkpoint with nothing to name installs nothing**, so after a quiet reopen the first
-     install is the first checkpoint after a commit, or an LSM flush or compaction
-     (`install_edit`). The rewritten `tests/lsm.rs` test commits before its checkpoint.
+   - **A checkpoint with nothing else to name** installs a copy of the current manifest while
+     frozen names wait (`Checkpointer::install_for_deferred`, called from the engine's no-op
+     rule; review of A1–A2, M2), so a quiet reopen's orphans go at the first checkpoint even
+     without a commit. Before this fix the first install was the first checkpoint after a
+     commit, or an LSM flush or compaction, and the tightened concurrent test failed about once
+     in 300 tiny runs.
    - **Tests and where they are.** `crates/nexdb-log/src/checkpoint/v2_tests.rs`:
      `frozen_orphans_are_removed_after_the_first_install`,
      `extend_lease_does_not_run_the_deferred_scan`, `deferred_scan_rechecks_each_name` (a
@@ -2435,6 +2461,11 @@ the work item becomes `Reviewed`.
 | A0 | review of A0 (L7, low) | `record()` could panic during thread-local destruction | `try_with` |
 | A0 | review of A0 (L8, low) | The 50 M run's RSS projection was taken on pre code | Note 1: rechecked on A10's code before the run; the run requests `hours: 4` |
 | A0 | review of A0 (L9, low) | A1's fails-before test would fail on a compile error | `CheckpointStats::runtime_orphans_deleted` lands in A0 (always 0) |
+| A1 | review of A1–A2 (M1, medium) | A persistently unremovable frozen name suspended every deletion for good (`checkpoint.rs` `remove_deferred` with the engine's cleanup): 10 checkpoints left 12 manifests, `deleted = 0` | The scan is attempted once: a failed remove drops the remaining names (left to the next recovery) and never suspends the general deletions. Spec "The runtime orphan scan" step 4, exit 6, the ADR 0018 note and note 2 amended; `deferred_scan_drops_names_after_a_failed_remove` (ten installs under the fault, old manifests deleted, the next recovery reports the name) and `an_unremovable_frozen_orphan_does_not_stop_cleanup` |
+| A1 | review of A1–A2 (M2, medium) | The tightened concurrent test failed about 1 in 300 tiny runs: a quiet reopen's orphans waited for a real install, which a checkpoint with nothing dirty never made (also L1) | The engine's no-op rule calls `Checkpointer::install_for_deferred`: with frozen names waiting it installs a copy of the current manifest; spec step 1 and note 2; tests `install_for_deferred_runs_the_scan_without_other_changes` and `a_checkpoint_without_commits_deletes_the_frozen_orphans`; 300 tiny runs of the concurrent test, 0 failures (note 2) |
+| A1 | review of A1–A2 (L2, low) | The `!stranded` check is dead under the bound; `install_edit`'s `Ok` unasserted; the crash test's assertion was tautological; test locations differed from the plan | The check stays as defense in depth with a comment, and the test plan records why no stranded case is built; `an_unremovable_frozen_orphan_does_not_stop_cleanup` asserts the flush's `Ok` and swap; the crash test requires every surviving frozen name in the reopen's `orphans_kept` or `orphans_deleted`; the test plan lists the tests where they are |
+| A2 | review of A1–A2 (L3, low) | `facet_plan_only` could let the plan be optimized away and skipped the guard silently | The plan is `black_box`ed; the doc says it skips the read guard and is measurement only |
+| A2 | review of A1–A2 (L4, low) | `facet_plan_measure_completes_at_small_scale` asserted a timing order | Replaced by non-timing checks (every figure measured, the rule's formula) |
 
 ## Retro
 

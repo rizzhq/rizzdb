@@ -334,6 +334,23 @@ impl Checkpointer {
         self.deferred.extend(names);
     }
 
+    /// Review of A1–A2 (M2): when frozen names wait, installs a copy of the current manifest
+    /// (which runs the runtime orphan scan) and cleans up, so a quiet reopen's orphans go at
+    /// the first checkpoint even with nothing else to install. A no-op without frozen names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Checkpointer::install`].
+    pub fn install_for_deferred(&mut self) -> Result<()> {
+        if self.deferred.is_empty() {
+            return Ok(());
+        }
+        let next = self.current.clone();
+        self.install(next)?;
+        self.cleanup();
+        Ok(())
+    }
+
     /// The frozen orphan names still waiting for a successful install (tests).
     pub fn deferred_orphans(&self) -> &BTreeSet<String> {
         &self.deferred
@@ -538,8 +555,11 @@ impl Checkpointer {
     /// id-named, unreferenced by the current manifest, not stranded and below
     /// `min(current.next_file_id, first_id, chosen_next_file_id)`; names that fail a check
     /// leave the set undeleted. Then `sync_dir`, the set cleared and the count added to
-    /// [`CheckpointStats::runtime_orphans_deleted`]. A failed remove or `sync_dir` suspends
-    /// deletions and keeps the names not yet durably removed for the next successful install.
+    /// [`CheckpointStats::runtime_orphans_deleted`]. The scan is attempted once (review of
+    /// A1–A2, M1): a failed remove or `sync_dir` drops the remaining names, which the next
+    /// recovery reports again, and does **not** suspend the general deletions: the frozen names
+    /// belong to no manifest a restart could choose, so the cleanup's guarantees do not depend
+    /// on them.
     fn remove_deferred(&mut self) {
         if self.deferred.is_empty() || self.suspended || !self.durable {
             return;
@@ -557,6 +577,9 @@ impl Checkpointer {
             .into_iter()
             .filter(|n| {
                 parse_file_name(n).is_some_and(|(id, _)| {
+                    // `stranded` ids were allocated by this checkpointer, so they are at or
+                    // above `first_id` and the bound already excludes them; the check stays as
+                    // defense in depth.
                     id.0 < below && !referenced.contains(&id) && !self.stranded.contains(&id)
                 })
             })
@@ -565,19 +588,18 @@ impl Checkpointer {
         if doomed.is_empty() {
             return;
         }
-        // A failed remove: the names removed before it are not durably gone either, so every
-        // name stays (a later "not found" counts as removed).
-        if doomed
+        // Removes up to the first failure; the names from it on are dropped (the set is already
+        // empty), left on disk for the next recovery's orphan scan.
+        let removed = doomed
             .iter()
-            .any(|n| remove_tolerant(vfs.as_ref(), n).is_err())
-            || vfs.sync_dir().is_err()
-        {
-            self.deferred.extend(doomed);
-            self.suspended = true;
-            return;
+            .take_while(|n| remove_tolerant(vfs.as_ref(), n).is_ok())
+            .count();
+        // Removed but not followed by a successful `sync_dir`: possibly back after a crash,
+        // and then the next recovery's orphans again; not counted.
+        if removed > 0 && vfs.sync_dir().is_ok() {
+            self.stats.deleted += removed as u64;
+            self.stats.runtime_orphans_deleted += removed as u64;
         }
-        self.stats.deleted += doomed.len() as u64;
-        self.stats.runtime_orphans_deleted += doomed.len() as u64;
     }
 
     fn next_manifest_number(&self, names: &[String]) -> u64 {

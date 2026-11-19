@@ -1596,29 +1596,64 @@ fn deferred_scan_survives_a_failed_install() {
     assert_eq!(r.stats().runtime_orphans_deleted, 2);
 }
 
-/// R3-M4: a failed remove inside the scan is swallowed: `install` returns `Ok` with the version
-/// swapped, deletions are suspended and every name stays for the next successful install.
+/// R3-M4, and the review of A1–A2 (M1): a failed remove inside the scan is swallowed:
+/// `install` returns `Ok` with the version swapped. The scan is attempted once: the names
+/// from the failed one on are dropped (left for the next recovery), and the general deletions
+/// are **not** suspended, so under a persistent fault later installs keep deleting old
+/// manifests while the name stays on disk, and the next recovery reports it again.
 #[test]
-fn deferred_scan_keeps_names_after_a_failed_remove() {
+fn deferred_scan_drops_names_after_a_failed_remove() {
     let sim = SimVfs::new(45);
     let vfs = FaultVfs::new(&sim);
     let (mut r, orphans) = quietly_reopened(Arc::new(vfs.clone()), &sim);
     vfs.faults().remove_prefix = Some(orphans[1].clone());
-    let before = r.current().n;
+    let previous = r.current().clone();
     let mut log = Vec::new();
     let mut created = Vec::new();
     let next = write_synthetic(&mut r, 3, &[0], false, &mut created, &mut log).unwrap();
     r.install(next).expect("the install succeeds");
-    assert!(r.current().n > before, "the version is swapped");
-    assert!(r.deletions_suspended());
-    assert_eq!(r.deferred_orphans().len(), 2, "both names kept");
+    assert!(r.current().n > previous.n, "the version is swapped");
+    r.retire_replaced(&previous);
+    assert!(!r.deletions_suspended(), "general deletions go on");
+    assert!(r.deferred_orphans().is_empty(), "attempted once");
+    assert!(!listed(&sim, &orphans[0]) && listed(&sim, &orphans[1]));
+    assert_eq!(r.stats().runtime_orphans_deleted, 1);
+    // Ten more installs under the persistent fault: cleanup keeps deleting old manifests.
+    r.cleanup();
+    for at in 4..14 {
+        checkpoint(&mut r, at, &[0], false, &mut log).unwrap();
+    }
+    let manifests = sim
+        .list()
+        .unwrap()
+        .iter()
+        .filter(|n| parse_manifest_name(n).is_some())
+        .count();
+    assert_eq!(manifests, 1, "only the current manifest is left");
+    assert!(r.stats().deleted > 10);
     assert!(listed(&sim, &orphans[1]));
-    assert_eq!(r.stats().runtime_orphans_deleted, 0);
-    vfs.faults().remove_prefix = None;
-    checkpoint(&mut r, 4, &[0], false, &mut log).unwrap();
+    assert_eq!(r.stats().runtime_orphans_deleted, 1);
+    // The next recovery reports it again.
+    let names = sim.list().unwrap();
+    let next = Checkpointer::recovered(shared(&sim), v2(&sim), &names, None);
+    assert_eq!(next.orphans().unwrap(), vec![orphans[1].clone()]);
+}
+
+/// Review of A1–A2 (M2): with frozen names waiting, `install_for_deferred` installs a copy of
+/// the current manifest, which runs the scan; without them it writes nothing.
+#[test]
+fn install_for_deferred_runs_the_scan_without_other_changes() {
+    let sim = SimVfs::new(47);
+    let (mut r, orphans) = reopened(&sim);
+    let before = r.current().clone();
+    r.install_for_deferred().unwrap();
     assert!(orphans.iter().all(|o| !listed(&sim, o)));
-    assert_eq!(r.stats().runtime_orphans_deleted, 2);
-    assert!(r.deferred_orphans().is_empty());
+    assert_eq!(r.current().n, before.n + 1);
+    assert_eq!(r.current().files().count(), before.files().count());
+    let n = r.current().n;
+    r.install_for_deferred().unwrap();
+    assert_eq!(r.current().n, n, "nothing frozen: a no-op");
+    assert_exact(&sim, r.current());
 }
 
 /// The scan runs once: an unreferenced file below the bound that appears later is not deleted

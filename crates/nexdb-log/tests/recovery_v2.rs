@@ -1540,18 +1540,26 @@ fn crash_during_the_runtime_orphan_scan() {
             }
             crashes += 1;
             let crashed = vfs.crash(seed);
+            let survivors: Vec<String> = crashed
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| orphans.contains(n))
+                .collect();
             let db = open(&crashed).unwrap();
             let state = db.state().clone();
             assert!(
                 state == model(&records, 17) || state == model(&records, 16),
                 "op {k}, seed {seed}"
             );
-            let names = crashed.list().unwrap();
-            let extra: Vec<&String> = names
-                .iter()
-                .filter(|n| n.ends_with(".tbl") && orphans.contains(n))
-                .collect();
-            assert!(extra.len() <= orphans.len(), "op {k}");
+            // Every frozen name the crash left is the reopen's again: deleted or kept.
+            let r = db.recovery_report();
+            for s in &survivors {
+                assert!(
+                    r.orphans_kept.contains(s) || r.orphans_deleted.contains(s),
+                    "op {k}, seed {seed}: {s} unreported: {r:?}"
+                );
+            }
         }
     }
     assert!(crashes > 0);
