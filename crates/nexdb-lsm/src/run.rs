@@ -1850,6 +1850,12 @@ impl RunHandle {
         }
         let block = Arc::new(self.read_block_as(i, eager)?);
         if let Some(cache) = &self.cache {
+            // Phase 25 (item A0): a column block read for a point read, `multi_get` or a fetch
+            // (not a scan cursor's or a compaction's eager read) is decoded and checked whole.
+            if !eager && let Some(c) = block.column_block() {
+                let puts = c.keys.puts.iter().filter(|p| **p).count();
+                cache.count_column_values((puts * c.raw.slots()) as u64);
+            }
             cache.insert(self.id(), offset, block.clone());
         }
         Ok(block)
@@ -2060,15 +2066,8 @@ impl RunHandle {
         let bytes = self.read_block_bytes(i)?;
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
-                let block =
-                    Block::decode_columns(bytes.into(), specs, self.zones.get(i).map(|z| &**z))
-                        .map_err(corrupt)?;
-                // Phase 25 (item A0): the whole block is decoded and checked here.
-                if let (Some(cache), Some(c)) = (&self.cache, block.column_block()) {
-                    let puts = c.keys.puts.iter().filter(|p| **p).count();
-                    cache.count_column_values((puts * c.raw.slots()) as u64);
-                }
-                block
+                Block::decode_columns(bytes.into(), specs, self.zones.get(i).map(|z| &**z))
+                    .map_err(corrupt)?
             }
             _ => {
                 let decode = if eager {

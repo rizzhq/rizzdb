@@ -3285,6 +3285,9 @@ pub struct FacetSelPoint {
     /// Phase 24b (review of items 9–10, L3): the table's bitmap indexes as their position
     /// counts (`[1, 1, 1]` for three single-column indexes, `[3]` with `--multi`).
     pub bitmap_positions: Vec<usize>,
+    /// Phase 25 (item A0, decision 17): compactions installed by the table's
+    /// `lsm_compact_all` after the load (0 for `row`, which is not compacted).
+    pub compactions_after_load: u64,
 }
 
 impl FacetSelPoint {
@@ -3484,9 +3487,12 @@ pub fn facet_sel(
     // rewritten once (`lsm_compact_all`: every run into level 1 and below), in pre and post,
     // so post's `sel_col` reads deep groups and pre a settled Phase 15 layout; `sel_row` stays
     // as Phase 24b measured it (row 27(b)'s repeat). The projection does not read the row tree.
+    let mut compacted: Vec<(&str, u64)> = Vec::new();
     for (kind, name, t, ..) in &tables {
         if *kind != "row" {
+            let before = engine.lsm_stats().compactions;
             engine.lsm_compact_all(*t).expect("compact all");
+            compacted.push((*kind, engine.lsm_stats().compactions - before));
             println!(
                 "facet-sel: {name} compacted (lsm_compact_all); group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}",
                 engine.lsm_group_histogram(*t).unwrap_or_default()
@@ -3717,6 +3723,10 @@ pub fn facet_sel(
                         .filter(|i| !i.is_ordered())
                         .map(|i| i.bitmap_positions().len())
                         .collect(),
+                    compactions_after_load: compacted
+                        .iter()
+                        .find(|(k, _)| *k == *kind)
+                        .map_or(0, |(_, n)| *n),
                 };
                 #[allow(clippy::cast_precision_loss)]
                 let share = selected as f64 * 100.0 / rows as f64;

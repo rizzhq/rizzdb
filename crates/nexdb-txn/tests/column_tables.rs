@@ -426,9 +426,23 @@ fn scan_counters_on_todays_merge() {
     let total = e.lsm_stats().scan.since(&before);
     assert_eq!(total.rows_examined, 3 * 320);
     assert_eq!(total.stream_rows_per_row, 320 + 70 + 320);
-    // At least one block, every entry of the tree in one.
+    // One histogram entry per block of the row tree, and the bins hold its 300 entries:
+    // Σ n_k 2^k ≤ 300 < Σ n_k 2^(k+1), with at most 16 entries a block (tiny settings).
     let histogram = e.lsm_group_histogram(t).unwrap();
-    assert!(histogram.iter().sum::<u64>() >= 1, "{histogram:?}");
+    let status = e.lsm_status(t).unwrap();
+    assert_eq!(histogram.iter().sum::<u64>(), status.row_blocks as u64);
+    let low: u64 = histogram.iter().enumerate().map(|(k, n)| n << k).sum();
+    let high: u64 = histogram
+        .iter()
+        .enumerate()
+        .map(|(k, n)| n << (k + 1))
+        .sum();
+    assert!(low <= 300 && 300 < high, "{histogram:?}");
+    assert!(histogram[5..].iter().all(|n| *n == 0), "{histogram:?}");
+    assert!(
+        histogram[4] >= 300 / 16 - 1,
+        "mostly full blocks of 16: {histogram:?}"
+    );
     let ids: Vec<_> = tx
         .scan(t)
         .unwrap()

@@ -137,6 +137,9 @@ suite_analytics-50m() {
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
+  # Phase 25a (exit 3, bytes per row on disk): the database directory's bytes after the run.
+  if [ -n "$DRY" ]; then echo "analytics-du: du -sb /mnt/nvme/analytics";
+  else du -sb /mnt/nvme/analytics > "$OUT/analytics-du.txt" 2>&1; upload; fi
   duckdb_side
 }
 

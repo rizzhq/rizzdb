@@ -264,8 +264,8 @@ pub struct LsmStats {
     /// Phase 21: put values of entries-format row blocks decoded (lazily, on first access; a
     /// projected decode counts too), through the engine's block cache.
     pub entry_values_decoded: u64,
-    /// Phase 25 (item A0): values of column-format blocks decoded on the cached read path
-    /// (point reads, `multi_get`, fetches, row cursors; through the engine's block cache).
+    /// Phase 25 (item A0): values of column-format blocks decoded on the point path (point
+    /// reads, `multi_get`, fetches; not scan cursors, compactions or columnar scans).
     /// Today a block decodes whole: its puts × slots at its decode.
     pub point_values_decoded: u64,
     /// Phase 25 (item A0): the table-columns scans' and batch streams' counters, summed

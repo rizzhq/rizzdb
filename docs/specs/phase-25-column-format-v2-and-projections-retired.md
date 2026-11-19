@@ -854,12 +854,16 @@ every row updates the one group's count and sum through memory, a store-to-load 
 - **Independent accumulators.** Each slot holds `L` lanes (row `i` goes to lane `i mod L`; `L`
   between 4 and 8, fixed by A9's measurement), so consecutive rows of one group do not chain
   through one counter. Sums accumulate in `i64` lanes and are merged into the group's `i128`
-  state before they could overflow: a bound from the input's type (`Decimal(p, s)`:
-  `|units| < 10^p`) or, for `Int64`, from the batch's values; at the latest once per batch.
-- **Counts by batch length** where the batch has no residual filter and no NULL in the
-  aggregated columns (one group: `rows += len`); otherwise per row, into the lanes.
-- Batches with a residual filter, NULLs or other key types keep today's per-row path over
-  `rows`.
+  state before they could overflow. **The bound comes from the input's type, with no pre-pass
+  over the batch** (A0 measured a min/max pass at 1.35 ns a row): a `Decimal(p, s)` input has
+  `|units| < 10^p`, so its lanes are flushed every `⌊2^62 / 10^p⌋` rows; an `Int64` input has
+  no type bound, so its lane adds are `checked_add`, and an add that would overflow flushes
+  that lane into the `i128` state and retries (a predictable branch). Counts accumulate in
+  `u32` lanes, flushed with the sums.
+- **One NULL rule:** a batch with a residual filter, or with a NULL in its key or in an
+  aggregated column, takes today's per-row path over `rows`; every other batch takes the
+  kernel. With one group (no `GROUP BY`) the kernel counts by batch length (`rows += len`).
+  Other key types also keep today's path.
 - Tests: `typed_kernel_equals_value_fold` (a property test over keys, NULL patterns, filters,
   batch sizes 1–8 192 and overflowing `Int64` sums, against today's fold kept as the oracle) and
   `group_key_values` as above.
@@ -2240,6 +2244,24 @@ Clarifications made during implementation (added by implementation commits).
      counters). Linear in the lines (Phase 18's 10 M peaked at 2.3 GiB, the same slope), 50 M
      projects to **≈ 11.5 GiB, below the 12 GiB threshold**, so the run stays at 50 M (Risks),
      with a margin of about 0.5 GiB on the 16 GB machine.
+   - **The ids-only kind's caveat** (review of A0, L1). On an LSM row table it does not isolate
+     the row-image decode: the projected decode (`value_columns`) is not memoized in the
+     cached block, while the whole-row kind's lazy decode is, so a warm whole-row pass reuses
+     decoded rows the ids-only pass decodes again. The results read the pair with that caveat:
+     the difference bounds the decode's share from below on warm passes.
+   - **Bytes per row on disk** (review of A0, M1): `eshop-analytics` reports `order_lines`'
+     run-file bytes after the compaction per line, the row tree's and every tree's
+     (`LsmStatus::row_run_bytes`, `run_bytes`); `suite_analytics` also records `du -sb` of the
+     database directory (`analytics-du.txt`).
+   - **`CheckpointStats::runtime_orphans_deleted`** lands here (always 0), so A1's
+     `frozen_orphans_are_removed_after_the_first_install` fails on an assertion.
+   - **`point_values_decoded`** counts only the point path (`RunHandle::block`: point reads,
+     `multi_get`, fetches), not the eager reads of scan cursors and compactions
+     (`block_for_scan`), so A5's `multi_get_decodes_only_found_ids` reads only its own work.
+   - **The 50 M run's memory** is rechecked on A10's code (a local 5 M-line `eshop-analytics`
+     and its peak RSS, in A10's note) before `p25-analytics-50m-1`, which falls back to 25 M if
+     the projection exceeds 12 GiB. The run requests `hours: 4` from the gateway (about
+     85 minutes expected, the VM's 4-hour limit).
    - **A9's spec** gains the kernel ("Executor", the A9 row, the size table at 500 lines, the cut
      list's note), decision 20 and a review-log row.
 
@@ -2335,6 +2357,16 @@ the work item becomes `Reviewed`.
 | spec | agent review round 4 (R4-L8, low) | A10's protocol was loose | The median of 5 warm runs against DuckDB 1.1.3 on one thread on the same CSV; word-wise unpacking above 2.6 ×; escalation above 2.8 × after it |
 | spec | agent review round 4 (R4-L9, low) | The tiny-group memory case and the merge's output positions | The tiny case moves to A6a with the flush. The merge reserves output positions (a placeholder value and its validity), and the flush fills them |
 | A0 | A0 escalation (coordinator) | A0's measured executor fold (5.3–6.2 ns a row without grouping, 3.7 ns in a post-A9 replica for Q2) put Q2 at ≈ 2.9 × DuckDB with word-wise unpacking, above A0's 2.8 × escalation line (note 1) | Coordinator: the scan is unchanged; A9 gains a mandatory per-batch typed aggregation kernel (lanes, `i64` sums merged before overflow, counts by batch length), not on the cut list (decision 20). Its replica reached ≈ 1.3 ns a row on Q2's shape (gate 1.6 ns), so the model is back at 94 / 82 ms (2.6 × / 2.3 ×); the bulk append is 1.2 ns a value, the copy case 116.5 / 104.5 ms; `next_chunk` stays 1.5 µs. The four measurement-only additions are accepted |
+| A0 | review of A0 (M1, medium) | Exit 3's "bytes per row on disk" was never reported | `AnalyticsReport::run_bytes` and `bytes_per_row` (row tree and every tree, `LsmStatus` after the compaction), printed in the counter lines; `du -sb` of the analytics directory in `suite_analytics`; asserted in `eshop_analytics_completes_at_small_scale` (note 1) |
+| A0 | review of A0 (L1, low) | The ids-only kind does not isolate the row-image decode on LSM (the projected decode is not memoized, the lazy whole-row one is) | Caveat in note 1; results read the pair with it |
+| A0 | review of A0 (L2, low) | The skip path was untested | `eshop_paced_analytics_skips_above_its_capacity`: at 20 000/s, queries + skipped within 5 % of rate × window, skipped > 0, latency p50 ≤ service p50 + 1 ms |
+| A0 | review of A0 (L3, low) | The histogram tests did not check the bins (`column_tables.rs`, `tests/eshop.rs`) | Both tests check Σ n_k 2^k ≤ entries < Σ n_k 2^(k+1) against the known entry count, the empty high bins, and (tiny) the block count and full blocks of 16 |
+| A0 | review of A0 (L4, low) | No test of the column-primary `lsm-reads` kinds or the ids-only kind; facet-sel's compaction unasserted | `item_8_harnesses_complete_at_small_scale` checks the ids-only kind on every storage and the column table's three kinds; `FacetSelPoint::compactions_after_load`, asserted > 0 for `sel_col` and `sel_proj` and 0 for `sel_row` |
+| A0 | review of A0 (L5, low) | `point_values_decoded` counted scan-cursor and compaction reads | Counted in `RunHandle::block_as` for non-eager reads only (note 1) |
+| A0 | review of A0 (L6, low) | A9's kernel text implied a pre-pass for the bound and had two NULL rules | "Executor": the bound from the type (`checked_add` and a lane flush for `Int64`), one NULL rule |
+| A0 | review of A0 (L7, low) | `record()` could panic during thread-local destruction | `try_with` |
+| A0 | review of A0 (L8, low) | The 50 M run's RSS projection was taken on pre code | Note 1: rechecked on A10's code before the run; the run requests `hours: 4` |
+| A0 | review of A0 (L9, low) | A1's fails-before test would fail on a compile error | `CheckpointStats::runtime_orphans_deleted` lands in A0 (always 0) |
 
 ## Retro
 

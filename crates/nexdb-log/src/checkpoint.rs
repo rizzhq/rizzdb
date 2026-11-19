@@ -184,6 +184,10 @@ pub struct CheckpointStats {
     /// the release fallback installs `rebuild-required` instead; Phase 14, code review of
     /// item 5b, L2). Tests and the crash loop assert it stays 0.
     pub derived_mismatches: u64,
+    /// Phase 25a (item A1; landed by item A0 so A1's tests fail on an assertion): names of
+    /// recovery's frozen `orphans_kept` set deleted at this process's first successful install
+    /// (the runtime orphan scan). 0 until item A1.
+    pub runtime_orphans_deleted: u64,
 }
 
 impl CheckpointStats {

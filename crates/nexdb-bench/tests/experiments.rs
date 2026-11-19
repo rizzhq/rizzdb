@@ -202,7 +202,39 @@ fn item_8_harnesses_complete_at_small_scale() {
             if storage == nexdb_txn::RowStorage::Lsm {
                 assert!(by_key.blocks_per_op >= 1.0, "{r:?}");
             }
+            // Phase 25 (item A0): the ids-only key range returns the rows the whole-row kind
+            // returns.
+            let ids = r.reads["key range of 100, ids only"].rows_per_op;
+            assert!(
+                ids > 50.0 && (ids - r.reads["key range of 100"].rows_per_op).abs() < f64::EPSILON,
+                "{r:?}"
+            );
         }
+    }
+    // Phase 25 (item A0, exit 8): a column-primary table runs only its kinds.
+    let reports = experiments::lsm_reads(5_000, 200, 1, nexdb_txn::RowStorage::Column);
+    assert_eq!(reports.len(), 2);
+    for r in &reports {
+        let mut kinds: Vec<&str> = r.reads.keys().copied().collect();
+        kinds.sort_unstable();
+        assert_eq!(
+            kinds,
+            [
+                "RowId range of 10 000",
+                "key range of 100, ids only",
+                "point by key"
+            ],
+            "{r:?}"
+        );
+        assert!((r.reads["point by key"].rows_per_op - 1.0).abs() < f64::EPSILON);
+        assert!(
+            r.reads["key range of 100, ids only"].rows_per_op > 50.0,
+            "{r:?}"
+        );
+        assert!(
+            r.reads["RowId range of 10 000"].rows_per_op > 1_000.0,
+            "{r:?}"
+        );
     }
     let tail = experiments::help_tail(20_000, 1);
     assert_eq!(tail.all.1, 20_000);
@@ -415,6 +447,15 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
         "conversions outside the three check passes"
     );
     for p in &points {
+        // Phase 25 (item A0, decision 17): `sel_col` and `sel_proj` were compacted after the
+        // load (`lsm_compact_all` installed rewrites), `sel_row` was not.
+        assert_eq!(
+            p.compactions_after_load > 0,
+            p.table != "row",
+            "{}: {} compactions",
+            p.table,
+            p.compactions_after_load
+        );
         // Item 9: the index path (`bitmap`, or `fetch` with the residual), the scan and the
         // automatic choice, whose path is reported.
         let index_path = if p.sweep == "counts+residual" {
