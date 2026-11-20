@@ -15,12 +15,15 @@ use nexdb_lsm::group::ChunkId;
 /// A column-primary fixture with groups closing at `target` entries and continuing at `max`,
 /// memtables that never freeze on their own.
 fn fixture(target: usize, max: usize) -> (Fixture, RefAuthority) {
-    let config = LsmConfig {
+    fixture_with(LsmConfig {
         group_entries: [target, target],
         group_bytes: [1 << 20, 1 << 20],
         max_group_entries: max,
         ..roomy()
-    };
+    })
+}
+
+fn fixture_with(config: LsmConfig) -> (Fixture, RefAuthority) {
     let f = Fixture::with_def(
         config,
         TableDef {
@@ -41,7 +44,22 @@ struct H {
 
 impl H {
     fn new(target: usize, max: usize) -> Self {
-        let (f, r) = fixture(target, max);
+        Self::over(fixture(target, max))
+    }
+
+    /// Item A7: groups closing at `target` entries, and runs that never split (one run a
+    /// level), so a compacted table is one group of one run.
+    fn single_run(target: usize) -> Self {
+        Self::over(fixture_with(LsmConfig {
+            group_entries: [target, target],
+            group_bytes: [1 << 20, 1 << 20],
+            max_group_entries: target,
+            run_target_bytes: 1 << 30,
+            ..roomy()
+        }))
+    }
+
+    fn over((f, r): (Fixture, RefAuthority)) -> Self {
         // The table's manifest entry (compactions need one).
         f.checkpoint(0);
         Self { f, r, now: 0 }
@@ -999,18 +1017,19 @@ fn scan_fuses_the_check_across_slices() {
     );
     assert!(rule_of(&results[2]).contains("G7"), "{results:?}");
 
-    // A gathered chunk (`v` at the rows a filter keeps): its check is abandoned, its planted
+    // A gathered chunk (`v` at the rows a filter keeps; since A7 the filter keeps fewer than
+    // an eighth of each slice, so `v` is gathered): its check is abandoned, its planted
     // violation not reported (the chunk stays structurally checked); the filter's completes.
     let h = checked_table();
     plant_unused_entry(&h);
     let some_keys = ValueRange {
         column: ColumnId::ZERO,
         lower: Bound::Included(Value::Int64(100)),
-        upper: Bound::Excluded(Value::Int64(2_900)),
+        upper: Bound::Excluded(Value::Int64(200)),
     };
     let (results, s) = chunk_results(&h, &V, Some(&some_keys));
     let rows: usize = results.into_iter().map(Result::unwrap).sum();
-    assert_eq!(rows, 2_800);
+    assert_eq!(rows, 100);
     assert_eq!((s.fused_abandoned, s.values_checked_fused), (1, 3_000));
 }
 
@@ -1095,11 +1114,11 @@ fn cached_full_chunks_count_as_values_checked_cached() {
         ),
         (2 * 3_000, 0, 0, 0, 0)
     );
-    // A cached chunk read with a gap (a filter's gathers) counts nothing.
+    // A cached chunk read with a gap (a sparse filter's gathers, A7) counts nothing.
     let some_keys = ValueRange {
         column: ColumnId::ZERO,
         lower: Bound::Included(Value::Int64(100)),
-        upper: Bound::Unbounded,
+        upper: Bound::Excluded(Value::Int64(200)),
     };
     let (_, s) = chunk_results(&h, &V, Some(&some_keys));
     assert_eq!(
@@ -1132,4 +1151,103 @@ fn a_cached_chunk_decoded_with_a_gap_counts_nothing() {
         ),
         (0, 0, 0, 0)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Item A7: late materialization of a slice (the spec's "Late materialization of a slice").
+
+/// Keys `[0, keep)`: the filter of the late-materialization tests.
+fn keys_below(keep: i64) -> ValueRange {
+    ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(0)),
+        upper: Bound::Excluded(Value::Int64(keep)),
+    }
+}
+
+/// One compacted group of `rows` rows with `versions` versions each (`versions = 1`: a clean,
+/// dense group, scanned in bulk; more: a local slice whose candidates are each row's newest
+/// put, so `n = rows` and `R = (rows − 1) × versions + 1`).
+fn versioned_group(rows: i64, versions: u64) -> H {
+    let mut h = H::single_run(4_096);
+    let seqs = h.insert(0..rows);
+    for v in 1..versions {
+        h.commit(
+            seqs.iter()
+                .zip(0..rows)
+                .map(|(s, k)| put(*s, row(k, v)))
+                .collect(),
+        );
+    }
+    h.compact();
+    let runs = h.f.lsm.load().version.rows().level(1).to_vec();
+    assert_eq!(runs.len(), 1);
+    let g = runs[0].groups().to_vec();
+    assert_eq!(g.len(), 1);
+    assert_eq!(
+        u64::from(g[0].entries),
+        u64::try_from(rows).unwrap() * versions
+    );
+    h
+}
+
+/// Item A7 (finding M9; fails before: A6a decoded the filter over a bulk slice's range and
+/// gathered every other slot, and gathered a local slice's filter): the exact
+/// `values_decoded = F + Σ_{other output slots} (R if 8k ≥ n, else k)`, with `F = R` if
+/// `8n ≥ R` else `n`, on both sides of each rule, on bulk and local slices, with and without
+/// the filter column as an output (its kept values come from step 1, not counted again). The
+/// fold cases: a slot decoded over a whole chunk's range completes its fused check, a gathered
+/// one is abandoned.
+#[test]
+fn late_materialization_decodes_the_kept_rows() {
+    // (what, rows, versions, keep, n, R)
+    let cases: [(&str, i64, u64, i64, u64, u64); 8] = [
+        ("bulk, 8k = n: decoded", 800, 1, 100, 800, 800),
+        // Rule 1 at its edge: 8 rows of 9 versions, R = 7 × 9 + 1 = 64 = 8n.
+        ("local, 8n = R: selected, 8k = n: decoded", 8, 9, 1, 8, 64),
+        // And past it: 9 rows of 9 versions, R = 8 × 9 + 1 = 73 = 8n + 1.
+        (
+            "local, 8n + 1 = R: gathered, 8k ≥ n: decoded",
+            9,
+            9,
+            2,
+            9,
+            73,
+        ),
+        ("bulk, 8k < n: gathered", 800, 1, 99, 800, 800),
+        ("local, 8n ≥ R, 8k = n: decoded", 80, 2, 10, 80, 159),
+        ("local, 8n ≥ R, 8k < n: gathered", 80, 2, 9, 80, 159),
+        ("local, 8n < R, 8k = n: decoded", 80, 9, 10, 80, 712),
+        ("local, 8n < R, 8k < n: gathered", 80, 9, 9, 80, 712),
+    ];
+    for (what, rows, versions, keep, n, r) in cases {
+        let h = versioned_group(rows, versions);
+        let filter = keys_below(keep);
+        let k = u64::try_from(keep).unwrap();
+        let f = if 8 * n >= r { r } else { n };
+        let other = if 8 * k >= n { r } else { k };
+        let t = ts(h.now);
+        // `v` alone (the filter slot `k` read for the filter only), then `k` and `v`.
+        for (columns, want_decoded) in [(&V[..], f + other), (&KV[..], f + other)] {
+            let (got, s) = counters(&h, t, columns, Some(&filter), 1_000);
+            assert_eq!(got.len(), usize::try_from(keep).unwrap(), "{what}");
+            assert_eq!(s.values_decoded, want_decoded, "{what} {columns:?}");
+            assert_eq!(s.rows_examined, n, "{what}");
+            // Fold cases (one chunk per slot; a check completes only over the whole chunk).
+            let puts = u64::try_from(rows).unwrap() * versions;
+            let whole = r == puts;
+            let decoded_f = f == r && whole;
+            let decoded_v = other == r && whole;
+            let completed = u64::from(decoded_f) + u64::from(decoded_v);
+            assert_eq!(
+                s.values_checked_fused,
+                completed * puts,
+                "{what} {columns:?}"
+            );
+            assert_eq!(s.fused_abandoned, 2 - completed, "{what} {columns:?}");
+        }
+        // Without a filter: every output slot decoded over the range.
+        let (_, s) = counters(&h, t, &KV, None, 1_000);
+        assert_eq!(s.values_decoded, 2 * r, "{what}, no filter");
+    }
 }
