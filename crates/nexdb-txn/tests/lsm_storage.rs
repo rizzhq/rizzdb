@@ -1200,6 +1200,48 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     assert_eq!(keys_of(&e, t).len(), 9);
 }
 
+/// A stalled commit of a poisoned engine fails with `Poisoned` at once instead of waiting
+/// `stall_timeout` for storage progress (its commit section would fail it with `Poisoned`
+/// anyway): with the device halted, a commit to another table poisons the engine; a commit to
+/// a table with `max_frozen` frozen memtables, whose help flush fails, then returns without
+/// the clock moving. (`representations_load_after_crash` waited 60 s per commit after its
+/// halt.)
+#[test]
+fn a_stalled_commit_of_a_poisoned_engine_fails_at_once() {
+    let clock = SimClock::new();
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    let vfs = SimVfs::new(26);
+    let e = Arc::new(Engine::create(Arc::new(vfs.clone()), cfg).unwrap());
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let (u, _) = e.create_table(table("u")).unwrap();
+    for k in 0..2 {
+        insert(&e, t, k * 4..k * 4 + 4);
+        assert!(e.lsm_freeze(t).unwrap());
+    }
+    vfs.halt_after(0);
+    let mut tx = e.begin();
+    tx.insert(u, row(0)).unwrap();
+    assert!(tx.commit().is_err(), "the halted device fails the commit");
+    assert!(e.poisoned(), "a failed commit poisons the engine");
+    let e2 = e.clone();
+    let committer = std::thread::spawn(move || {
+        let mut tx = e2.begin();
+        tx.insert(t, row(-1)).unwrap();
+        tx.commit()
+    });
+    let start = std::time::Instant::now();
+    while !committer.is_finished() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let prompt = committer.is_finished();
+    clock.advance(Duration::from_secs(61)); // ends a wait for the stall (before the fix)
+    let err = committer.join().unwrap().unwrap_err();
+    assert!(prompt, "the commit did not wait for the stall: {err:?}");
+    assert!(matches!(err, Error::Poisoned), "{err:?}");
+    assert_eq!(e.lsm_stats().stall_timeouts, 0);
+}
+
 /// Waits (real time, at most 10 s) until `f` holds.
 fn eventually(what: &str, f: impl Fn() -> bool) {
     let start = std::time::Instant::now();
