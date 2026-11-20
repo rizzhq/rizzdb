@@ -61,6 +61,8 @@ pub struct ScanCosts {
     pub executor_ms: [[f64; 2]; 2],
     /// `GROUP_KEY_VALUES` of one Q2 run over 8 192-row batches.
     pub q2_group_keys: u64,
+    /// Phase 25a item A9: the rows of Q2's replay (8 192-row batches) the typed kernel folded.
+    pub q2_kernel_rows: u64,
     /// The `extend_from_slice` replica per value (`i64` and its validity bit).
     pub extend_per_value: f64,
     /// Q1–Q3 end to end (warm), ms.
@@ -174,6 +176,36 @@ fn rechunk(batches: &[Batch], rows: usize) -> Vec<Batch> {
                 }
             }
             out.push(c);
+            from = to;
+        }
+    }
+    out
+}
+
+/// `batches` concatenated and cut again into batches of `rows` rows (the last shorter): since
+/// Phase 25a item A6b's move-through a drained stream already yields 1 024-row batches, so the
+/// executor's per-row and per-batch costs are separated over 8 192-row and 1 024-row sets.
+fn regroup(batches: &[Batch], rows: usize) -> Vec<Batch> {
+    let mut out: Vec<Batch> = Vec::new();
+    for b in batches {
+        let mut from = 0;
+        while from < b.row_ids.len() {
+            if out.last().is_none_or(|l| l.row_ids.len() == rows) {
+                out.push(Batch {
+                    row_ids: Vec::with_capacity(rows),
+                    columns: b
+                        .columns
+                        .iter()
+                        .map(|c| nexdb_core::Column::with_capacity(c.data_type(), rows))
+                        .collect(),
+                });
+            }
+            let last = out.last_mut().expect("a batch");
+            let to = (from + rows - last.row_ids.len()).min(b.row_ids.len());
+            last.row_ids.extend_from_slice(&b.row_ids[from..to]);
+            for (dst, src) in last.columns.iter_mut().zip(&b.columns) {
+                dst.append(src, from..to);
+            }
             from = to;
         }
     }
@@ -325,8 +357,9 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
     // The executor over recorded batches of 8 192 and 1 024 rows.
     let from_day = crate::eshop::analytics_from_day();
     for (k, q) in queries(from_day).iter().take(2).enumerate() {
-        let (batches, _) = drain(&tx, t, &shapes[k]);
-        let small = rechunk(&batches, 1_024);
+        let (drained, _) = drain(&tx, t, &shapes[k]);
+        let batches = regroup(&drained, 8_192);
+        let small = regroup(&drained, 1_024);
         let counts = [batches.len() as f64, small.len() as f64];
         let mut times = [Vec::new(), Vec::new()];
         for _ in 0..reps {
@@ -336,6 +369,7 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
                     batches: RefCell::new(set.clone()),
                 };
                 let keys0 = nexdb_query::group_key_values();
+                let kernel0 = nexdb_query::kernel_rows();
                 let t0 = Instant::now();
                 let r = nexdb_query::execute(
                     &reader,
@@ -347,6 +381,7 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
                 std::hint::black_box(r);
                 if k == 1 && i == 0 {
                     out.q2_group_keys = nexdb_query::group_key_values() - keys0;
+                    out.q2_kernel_rows = nexdb_query::kernel_rows() - kernel0;
                 }
             }
         }

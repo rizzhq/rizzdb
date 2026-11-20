@@ -17,7 +17,7 @@ mod reader;
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{FacetBy, FacetPath, FacetQuery, explain_facets, facets};
 #[doc(hidden)]
-pub use kernels::group_key_values;
+pub use kernels::{group_key_values, kernel_rows};
 pub use plan::{BITMAP_MAX_FRACTION_COLUMN, BITMAP_MAX_FRACTION_ROW, BitmapCond, Plan, Scan, plan};
 pub use reader::{Batches, Reader};
 

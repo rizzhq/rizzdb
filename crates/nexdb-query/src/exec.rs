@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 
 use nexdb_core::query::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
 use nexdb_core::{
-    Batch, Column, ColumnVec, DataType, Error, F64, PhysicalType, Result, ResultBatch, Row, RowId,
-    Value,
+    Batch, Column, ColumnId, ColumnVec, DataType, Error, F64, PhysicalType, Result, ResultBatch,
+    Row, RowId, Value,
 };
 
-use crate::kernels::{Layout, Sums, accumulate, cmp_slots, group, select};
+use crate::kernels::{Kernel, Layout, Sums, accumulate, cmp_slots, group, select};
 use crate::plan::{Plan, Scan, plan};
 use crate::reader::{Batches, Reader};
 
@@ -230,6 +230,11 @@ struct Aggregator<'q> {
     sums: Vec<Vec<Sums>>,
     /// Per aggregate, per group (`MIN`, `MAX`; `Null`: no non-NULL input yet).
     extremes: Vec<Vec<Value>>,
+    /// Phase 25a item A9: the typed kernel, when the query's shape allows it (no key or one
+    /// `I64` key; only `COUNT`, and `SUM`/`AVG` of `I64` inputs), merged at `finish`.
+    kernel: Option<Kernel>,
+    /// The aggregates the kernel sums (`SUM`, `AVG`), in kernel order.
+    summed: Vec<usize>,
 }
 
 impl<'q> Aggregator<'q> {
@@ -241,9 +246,29 @@ impl<'q> Aggregator<'q> {
             counts: Vec::new(),
             sums: vec![Vec::new(); q.aggs.len()],
             extremes: vec![Vec::new(); q.aggs.len()],
+            kernel: None,
+            summed: Vec::new(),
         };
         if q.group_by.is_empty() {
             a.group_index(Vec::new());
+        }
+        // The kernel's shape: no key or one `I64` key; `COUNT` of anything, `SUM` and `AVG`
+        // of `I64` inputs (`F64` sums keep today's row order; MIN/MAX keep the `Value` path).
+        let key_ok = match q.group_by.as_slice() {
+            [] => true,
+            [_] => q.output[0].1.physical() == PhysicalType::I64,
+            _ => false,
+        };
+        let aggs_ok = q.aggs.iter().all(|agg| match (agg.func, agg.column) {
+            (AggFunc::Count, _) => true,
+            (AggFunc::Sum | AggFunc::Avg, Some(_)) => agg.input.physical() == PhysicalType::I64,
+            _ => false,
+        });
+        if key_ok && aggs_ok {
+            a.summed = (0..q.aggs.len())
+                .filter(|i| matches!(q.aggs[*i].func, AggFunc::Sum | AggFunc::Avg))
+                .collect();
+            a.kernel = Some(Kernel::new(!q.group_by.is_empty(), a.summed.len()));
         }
         a
     }
@@ -266,8 +291,61 @@ impl<'q> Aggregator<'q> {
         g
     }
 
-    /// Folds the selected `rows` of `batch`.
+    /// Folds the selected `rows` of `batch`: by the typed kernel when every row is selected
+    /// and the key and aggregated columns hold no NULL (spec "Executor": one NULL rule),
+    /// otherwise by today's per-row fold ([`Aggregator::fold_rows`]).
     fn fold(&mut self, layout: &Layout<'_>, batch: &Batch, rows: &[usize]) {
+        if rows.len() == batch.len() {
+            self.fold_all(layout, batch);
+        } else {
+            self.fold_rows(layout, batch, rows);
+        }
+    }
+
+    /// Folds every row of `batch` (no residual filter): the kernel, then today's fold for the
+    /// rows it left (a NULL, another type, a key beyond the typed array's span).
+    fn fold_all(&mut self, layout: &Layout<'_>, batch: &Batch) {
+        let n = batch.len();
+        let done = match &mut self.kernel {
+            Some(kernel) if n > 0 => {
+                let q = self.q;
+                let int = |c| match &layout.column(batch, c).data {
+                    ColumnVec::Int64(v) => Some(v.as_slice()),
+                    _ => None,
+                };
+                let no_nulls = |c| crate::kernels::all_valid(&layout.column(batch, c).validity);
+                let key = q.group_by.first().copied();
+                // Each aggregated column once (`COUNT(v)` and `SUM(v)` read one column).
+                let mut counted: Vec<ColumnId> =
+                    q.aggs.iter().filter_map(|agg| agg.column).collect();
+                counted.sort_unstable();
+                counted.dedup();
+                let counted_ok = counted.into_iter().all(no_nulls);
+                let keys = key.map(int);
+                let inputs: Option<Vec<&[i64]>> = self
+                    .summed
+                    .iter()
+                    .map(|a| int(q.aggs[*a].column.expect("a summed column")))
+                    .collect();
+                match (keys, inputs) {
+                    (Some(None), _) | (_, None) => 0,
+                    (keys, Some(inputs)) if counted_ok && key.is_none_or(no_nulls) => {
+                        kernel.fold(keys.flatten(), &inputs, n)
+                    }
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        };
+        crate::kernels::count_kernel_rows(done);
+        if done < n {
+            let rest: Vec<usize> = (done..n).collect();
+            self.fold_rows(layout, batch, &rest);
+        }
+    }
+
+    /// Today's per-row fold of the selected `rows` of `batch` (the kernel's oracle).
+    fn fold_rows(&mut self, layout: &Layout<'_>, batch: &Batch, rows: &[usize]) {
         let q = self.q;
         let group_of: Vec<u32> = if q.group_by.is_empty() {
             vec![0; rows.len()]
@@ -314,8 +392,38 @@ impl<'q> Aggregator<'q> {
         }
     }
 
+    /// Adds the kernel's slots to their groups (each typed key becomes a `Value` once, here).
+    fn merge_kernel(&mut self) {
+        let Some(kernel) = self.kernel.take() else {
+            return;
+        };
+        let q = self.q;
+        for t in kernel.totals() {
+            let g = if q.group_by.is_empty() {
+                0
+            } else {
+                let key = Value::from_physical(q.output[0].1, nexdb_core::Physical::I64(t.key));
+                self.group_index(vec![key])
+            } as usize;
+            let rows = i64::try_from(t.rows).expect("rows fit i64");
+            self.counts[g] += usize::try_from(t.rows).expect("rows fit usize");
+            let mut summed = t.sums.iter();
+            for (a, agg) in q.aggs.iter().enumerate() {
+                if agg.column.is_none() {
+                    continue;
+                }
+                let s = &mut self.sums[a][g];
+                s.non_null += rows;
+                if matches!(agg.func, AggFunc::Sum | AggFunc::Avg) {
+                    s.int += *summed.next().expect("a summed aggregate");
+                }
+            }
+        }
+    }
+
     /// The output: groups in key order, then `ORDER BY` and `LIMIT`; one slot per group.
-    fn finish(self) -> Result<(Option<ResultBatch>, Moves)> {
+    fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
+        self.merge_kernel();
         let q = self.q;
         let n = self.keys.len();
         // Output columns in output order: group keys (per group, not per row), then aggregates.
@@ -449,8 +557,13 @@ fn run_stream(
         for batch in stream {
             let batch = batch?;
             batches += 1;
-            let sel = select(plan.residual.as_ref(), &batch, layout);
-            a.fold(layout, &batch, &sel);
+            // No residual: every row, without a selection vector (item A9).
+            if plan.residual.is_some() {
+                let sel = select(plan.residual.as_ref(), &batch, layout);
+                a.fold(layout, &batch, &sel);
+            } else {
+                a.fold_all(layout, &batch);
+            }
         }
         let (out, moves) = a.finish()?;
         return Ok((out, moves, batches.max(1)));
@@ -561,6 +674,10 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
 pub fn execute(reader: &impl Reader, query: &Query) -> Result<ResultSet> {
     execute_traced(reader, query).map(|(r, _)| r)
 }
+
+#[cfg(test)]
+#[path = "exec_kernel_tests.rs"]
+mod kernel_tests;
 
 #[cfg(test)]
 mod tests {
