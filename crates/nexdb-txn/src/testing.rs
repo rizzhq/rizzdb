@@ -1141,3 +1141,9 @@ pub fn persisted_derived(
         .map(|(k, _)| *k)
         .collect())
 }
+
+/// **Test only** (Phase 25a item A6a): runs `f` with this thread's table-columns scans of LSM
+/// tables on the Phase 15 merge (`merge_all`, the oracle of exit 2).
+pub fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
+    crate::lsm::with_merge_all_scan(f)
+}

@@ -371,6 +371,14 @@ fn new_types_through_every_storage() {
 #[test]
 #[allow(clippy::disallowed_methods)] // a second reader thread, outside the engine
 fn scan_counters_on_todays_merge() {
+    // Phase 25a item A6a: today's merge is kept as the oracle (`merge_all`); this thread's
+    // scans run on it (the other thread's scan below runs the new scan, which examines the
+    // same sequences).
+    nexdb_txn::testing::with_merge_all_scan(scan_counters_on_the_phase_15_merge);
+}
+
+#[allow(clippy::disallowed_methods)] // a second reader thread, outside the engine
+fn scan_counters_on_the_phase_15_merge() {
     let vfs = SimVfs::new(31);
     let e = Engine::create(shared(&vfs), config(RowStorage::Column)).unwrap();
     let (t, _) = e.create_table(table("c")).unwrap();

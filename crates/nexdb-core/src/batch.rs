@@ -288,6 +288,29 @@ impl Column {
 }
 
 impl Column {
+    /// Overwrites slot `i` with slot `j` of `src` (same logical type), data and validity, by a
+    /// typed copy: no `Value` is built (Phase 25a item A6a: the scan fills the output
+    /// positions it reserved for merge winners). A `Dict` source writes its string into a
+    /// `Text` target.
+    ///
+    /// # Panics
+    ///
+    /// If `i` or `j` is out of range, or the target is a `Dict` column or of another
+    /// physical type.
+    pub fn set_from(&mut self, i: usize, src: &Column, j: usize) {
+        debug_assert_eq!(self.data_type, src.data_type, "same type");
+        match (&mut self.data, &src.data) {
+            (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v[i] = s[j],
+            (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v[i] = s[j],
+            (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v[i] = s[j],
+            (ColumnVec::Text(v), ColumnVec::Text(s)) => v[i] = s[j].clone(),
+            (ColumnVec::Text(v), ColumnVec::Dict(d)) => v[i] = d.string(d.codes[j]).clone(),
+            (ColumnVec::Json(v), ColumnVec::Json(s)) => v[i] = s[j].clone(),
+            (t, s) => panic!("set_from of {s:?} into {t:?}"),
+        }
+        self.validity[i] = src.validity[j];
+    }
+
     /// The column's logical type ([`ColumnVec::Dict`] holds [`DataType::Text`]).
     pub fn data_type(&self) -> DataType {
         self.data_type

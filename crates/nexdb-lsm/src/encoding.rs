@@ -828,7 +828,12 @@ impl ValueChunk {
         self.checked
     }
 
-    /// The encoding.
+    /// The slot's column spec.
+    pub fn spec(&self) -> ColumnSpec {
+        self.spec
+    }
+
+    /// The encoding byte.
     pub fn encoding(&self) -> Encoding {
         self.encoding
     }
