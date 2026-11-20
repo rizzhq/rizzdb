@@ -281,10 +281,19 @@ fn a_banded_index_equals_single_indexes_over_derived_columns(storage: RowStorage
                 write(&mut tx, t, &mut rng, k);
             }
             tx.commit().unwrap();
-            if rng.random_bool(0.15) {
+            // Both prune kinds are forced once if the random history has none by then (a
+            // seed without a free prune failed the coverage check below about 1 run in 40).
+            let force_pins = commit == 19 && pruned_with_pins == 0;
+            let force_free = commit == 39 && pruned_free == 0;
+            if rng.random_bool(0.15) || force_pins || force_free {
                 // A complete GC prune, with the snapshots dropped (D can empty) or kept (the
                 // horizon stays below them); the checks below run right after it.
-                if rng.random_bool(0.5) {
+                let free = if force_pins || force_free {
+                    force_free
+                } else {
+                    rng.random_bool(0.5)
+                };
+                if free {
                     pinned = None;
                     older = None;
                     pruned_free += 1;
