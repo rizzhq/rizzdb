@@ -247,19 +247,21 @@ fn a_limit_without_order_by_stops_pulling() {
     assert_eq!(result.to_rows()[0], vec![Value::Int64(99_999)]);
 }
 
-/// Phase 25 (item A0; spec "Executor", finding M12): `GROUP_KEY_VALUES` counts the
-/// `Vec<Value>` group keys built, on today's executor: one per local group of each batch, and
-/// one per new global group (100 batches of 10 categories: 100 × 10 + 10). Phase 25a's
-/// typed index (item A9) brings it to at most the number of groups.
+/// Phase 25 (items A0 and A9; spec "Executor", finding M12): `GROUP_KEY_VALUES` counts the
+/// `Vec<Value>` group keys built. Today's executor built one per local group of each batch and
+/// one per new global group (100 batches of 10 categories: 100 × 10 + 10); since A9 a typed
+/// `Int64` key builds one per group (fails before), and every row goes through the kernel.
 #[test]
-fn group_key_values_counts_todays_keys() {
+fn group_key_values_counts_one_key_per_group() {
     let r = Synthetic::new(100_000, 1_000);
     let q = Query::table("t")
         .group_by(["cat"])
         .agg(sum("v"))
         .force_access_path(AccessPath::TableColumns);
     let before = nexdb_query::group_key_values();
+    let rows = nexdb_query::kernel_rows();
     let (result, _) = execute_traced(&r, &q).unwrap();
     assert_eq!(result.to_rows().len(), 10);
-    assert_eq!(nexdb_query::group_key_values() - before, 100 * 10 + 10);
+    assert_eq!(nexdb_query::group_key_values() - before, 10);
+    assert_eq!(nexdb_query::kernel_rows() - rows, 100_000);
 }

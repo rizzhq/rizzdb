@@ -320,6 +320,24 @@ thread_local! {
     static GROUP_KEY_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Phase 25a item A9: the rows this thread's aggregations folded by the typed kernel
+    /// (test and measurement reading, [`kernel_rows`]).
+    static KERNEL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` rows folded by the kernel ([`KERNEL_ROWS`]).
+pub(crate) fn count_kernel_rows(n: usize) {
+    KERNEL_ROWS.with(|c| c.set(c.get() + n as u64));
+}
+
+/// **Test and measurement only:** the rows the calling thread's aggregations folded by the
+/// typed kernel so far (Phase 25a item A9).
+#[doc(hidden)]
+pub fn kernel_rows() -> u64 {
+    KERNEL_ROWS.with(std::cell::Cell::get)
+}
+
 /// Counts `n` group keys built ([`GROUP_KEY_VALUES`]).
 pub(crate) fn count_group_keys(n: usize) {
     GROUP_KEY_VALUES.with(|c| c.set(c.get() + n as u64));
@@ -604,6 +622,265 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Lanes per group slot of the typed aggregation kernel (row `i` goes to lane `i mod LANES`).
+pub(crate) const LANES: usize = 8;
+
+/// The most key values a typed group array spans ([`Kernel`]); a batch with a key outside it
+/// takes today's path from that row on (the Fx-map fallback was cut, spec note 9).
+pub(crate) const MAX_SPAN: usize = 65_536;
+
+/// Phase 25a item A9: the per-batch typed aggregation kernel's state (spec "Executor", "The
+/// per-batch typed aggregation kernel"). It serves `COUNT`, `SUM` and `AVG` over `I64` inputs
+/// with no `GROUP BY` or with one `I64` key, for batches without NULLs in the key and the
+/// aggregated columns whose every row is selected; every other batch takes today's per-row
+/// fold, and [`Kernel::merge`] adds this state to the groups at the end.
+///
+/// - **Typed slots.** A key's slot is `key − base` in arrays grown to cover the keys seen (at
+///   most [`MAX_SPAN`] values; a key that would widen it further stops the kernel for the rest
+///   of the batch). Without `GROUP BY` there is one slot and the counts are the batch lengths.
+/// - **Lanes.** Each slot has [`LANES`] independent `u64` counts and `i64` sums, so consecutive
+///   rows of one group do not chain through one counter.
+/// - **No overflow.** A lane add is `checked_add`; one that would overflow moves the lane into
+///   the slot's `i128` spill and restarts the lane at the value (a predictable branch, no
+///   pre-pass over the batch).
+#[derive(Debug)]
+pub(crate) struct Kernel {
+    /// Whether the kernel groups by one key (else one slot).
+    grouped: bool,
+    /// The key of slot 0.
+    pub(crate) base: i64,
+    /// Slots covered (`base .. base + slots`).
+    pub(crate) slots: usize,
+    /// Per slot × lane: rows.
+    counts: Vec<u64>,
+    /// Per summed aggregate (in `sum_aggs` order), per slot × lane: the `i64` sums.
+    sums: Vec<Vec<i64>>,
+    /// Per summed aggregate, per slot: what overflowing lanes moved out.
+    spill: Vec<Vec<i128>>,
+}
+
+/// One slot's totals ([`Kernel::totals`]): its key, rows, and per summed aggregate the sum.
+pub(crate) struct SlotTotals {
+    pub key: i64,
+    pub rows: u64,
+    pub sums: Vec<i128>,
+}
+
+impl Kernel {
+    /// A kernel for `summed` aggregates with sums, grouping by one key if `grouped`.
+    pub(crate) fn new(grouped: bool, summed: usize) -> Self {
+        let slots = usize::from(!grouped);
+        Self {
+            grouped,
+            base: 0,
+            slots,
+            counts: vec![0; slots * LANES],
+            sums: vec![vec![0; slots * LANES]; summed],
+            spill: vec![vec![0; slots]; summed],
+        }
+    }
+
+    /// Folds every row of a batch: `keys` (the group column's values, when grouped) and the
+    /// summed columns' values `inputs` (all of one length, no NULLs). Returns the rows folded:
+    /// all, or the first `i` when row `i`'s key would widen the slots past [`MAX_SPAN`] (the
+    /// caller folds the rest by today's path).
+    pub(crate) fn fold(&mut self, keys: Option<&[i64]>, inputs: &[&[i64]], len: usize) -> usize {
+        let Some(keys) = keys else {
+            debug_assert!(!self.grouped);
+            self.counts[0] += len as u64;
+            for (a, v) in inputs.iter().enumerate() {
+                let sums = &mut self.sums[a][..LANES];
+                let spill = &mut self.spill[a][0];
+                let (chunks, rest) = v.as_chunks::<LANES>();
+                for chunk in chunks {
+                    for (lane, x) in sums.iter_mut().zip(chunk) {
+                        add(lane, *x, spill);
+                    }
+                }
+                for (lane, x) in sums.iter_mut().zip(rest) {
+                    add(lane, *x, spill);
+                }
+            }
+            return len;
+        };
+        debug_assert!(self.grouped);
+        let mut from = 0;
+        loop {
+            let stop = match inputs {
+                [v] => grouped_one(
+                    keys,
+                    v,
+                    from,
+                    self.base,
+                    self.slots,
+                    &mut self.counts,
+                    &mut self.sums[0],
+                    &mut self.spill[0],
+                ),
+                _ => self.grouped_any(keys, inputs, from),
+            };
+            if stop == len {
+                return len;
+            }
+            if !self.grow(keys[stop]) {
+                return stop;
+            }
+            from = stop;
+        }
+    }
+
+    /// The grouped fold of rows `from..` with any number of summed inputs; returns the first
+    /// row whose key lies outside the slots (or the length).
+    fn grouped_any(&mut self, keys: &[i64], inputs: &[&[i64]], from: usize) -> usize {
+        for (j, &key) in keys[from..].iter().enumerate() {
+            let i = from + j;
+            let s = (key as u64).wrapping_sub(self.base as u64);
+            if s >= self.slots as u64 {
+                return i;
+            }
+            let s = s as usize;
+            let at = s * LANES + i % LANES;
+            self.counts[at] += 1;
+            for (a, v) in inputs.iter().enumerate() {
+                add(&mut self.sums[a][at], v[i], &mut self.spill[a][s]);
+            }
+        }
+        keys.len()
+    }
+
+    /// Widens the slots to cover `key` (doubling, at most [`MAX_SPAN`] values); `false` if the
+    /// span would exceed it.
+    fn grow(&mut self, key: i64) -> bool {
+        let (lo, hi) = if self.slots == 0 {
+            (i128::from(key), i128::from(key))
+        } else {
+            let base = i128::from(self.base);
+            let top = base + self.slots as i128 - 1;
+            (base.min(i128::from(key)), top.max(i128::from(key)))
+        };
+        let span = hi - lo + 1;
+        if span > MAX_SPAN as i128 {
+            return false;
+        }
+        let want = span.max((2 * self.slots as i128).min(MAX_SPAN as i128));
+        // Extend towards the new key: down if it lies below, else up; within `i64`.
+        let mut new_lo = if i128::from(key) < i128::from(self.base) || self.slots == 0 {
+            hi - want + 1
+        } else {
+            lo
+        };
+        new_lo = new_lo.max(i128::from(i64::MIN));
+        let new_hi = (new_lo + want - 1).min(i128::from(i64::MAX));
+        let new_lo = new_lo.min(lo);
+        let slots = usize::try_from(new_hi - new_lo + 1).expect("at most MAX_SPAN");
+        let old = self.slots;
+        let shift = if old == 0 {
+            0
+        } else {
+            usize::try_from(i128::from(self.base) - new_lo).expect("the new range covers the old")
+        };
+        let move_lanes = |v: &mut Vec<i64>| {
+            let mut n = vec![0; slots * LANES];
+            n[shift * LANES..(shift + old) * LANES].copy_from_slice(&v[..old * LANES]);
+            *v = n;
+        };
+        let mut counts = vec![0; slots * LANES];
+        counts[shift * LANES..(shift + old) * LANES].copy_from_slice(&self.counts[..old * LANES]);
+        self.counts = counts;
+        for s in &mut self.sums {
+            move_lanes(s);
+        }
+        for s in &mut self.spill {
+            let mut n = vec![0; slots];
+            n[shift..shift + old].copy_from_slice(&s[..old]);
+            *s = n;
+        }
+        self.base = i64::try_from(new_lo).expect("within i64");
+        self.slots = slots;
+        true
+    }
+
+    /// The slots with rows: their key, rows and exact sums (lanes and spill).
+    pub(crate) fn totals(&self) -> Vec<SlotTotals> {
+        (0..self.slots)
+            .filter_map(|s| {
+                let lanes = s * LANES..(s + 1) * LANES;
+                let rows: u64 = self.counts[lanes.clone()].iter().sum();
+                (rows > 0).then(|| SlotTotals {
+                    key: self.base.wrapping_add(s as i64),
+                    rows,
+                    sums: (0..self.sums.len())
+                        .map(|a| {
+                            self.spill[a][s]
+                                + self.sums[a][lanes.clone()]
+                                    .iter()
+                                    .map(|x| i128::from(*x))
+                                    .sum::<i128>()
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// [`Kernel::grouped_any`] for one summed input (Q2's shape), on borrowed slices. Not
+/// inlined: inlined into `Kernel::fold` the loop measured about twice as slow (A9's
+/// measurement, note 11).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn grouped_one(
+    keys: &[i64],
+    v: &[i64],
+    from: usize,
+    base: i64,
+    slots: usize,
+    counts: &mut [u64],
+    sums: &mut [i64],
+    spill: &mut [i128],
+) -> usize {
+    // Sliced, not `skip`ped, and the row index formed only where it is used: these forms
+    // measured about twice as fast as `enumerate().skip(from)` (A9's measurement, note 11).
+    let (keys, v) = (&keys[from..], &v[from..]);
+    for (j, (&key, &x)) in keys.iter().zip(v).enumerate() {
+        let s = (key as u64).wrapping_sub(base as u64);
+        if s >= slots as u64 {
+            return from + j;
+        }
+        let at = (s as usize) * LANES + ((from + j) & (LANES - 1));
+        counts[at] += 1;
+        let lane = &mut sums[at];
+        match lane.checked_add(x) {
+            Some(y) => *lane = y,
+            None => {
+                spill[s as usize] += i128::from(*lane);
+                *lane = x;
+            }
+        }
+    }
+    from + keys.len()
+}
+
+/// Whether no slot is NULL: a branch-free fold per 64 slots (it vectorizes; an early-exit
+/// `all` costs about 0.3 ns a row, a third of the kernel).
+pub(crate) fn all_valid(validity: &[bool]) -> bool {
+    validity
+        .chunks(64)
+        .all(|c| c.iter().fold(true, |a, &b| a & b))
+}
+
+/// `*lane += x`, moving the lane into `spill` first if the add would overflow.
+#[inline]
+fn add(lane: &mut i64, x: i64, spill: &mut i128) {
+    match lane.checked_add(x) {
+        Some(y) => *lane = y,
+        None => {
+            *spill += i128::from(*lane);
+            *lane = x;
         }
     }
 }
