@@ -546,9 +546,9 @@ fn eshop_analytics_completes_at_small_scale() {
     eprintln!("{}", report.counter_lines());
     let slots: Vec<u64> = report.scan.iter().map(|s| s.values_decoded).collect();
     assert_eq!(&slots[..2], &[n, 2 * n]);
-    // Q3 decodes its filter's `day` over every line, then its three output slots (`day`,
-    // `category`, `amount`) at the kept lines (after the emitted count below; A7's late
-    // materialization reuses the filter's decoded values).
+    // Q3 decodes its filter's `day` over every line, then gathers its two other output slots
+    // (`category`, `amount`) at the kept lines (fewer than an eighth of each slice); since
+    // item A7 the output `day` comes from the filter's decoded values, not decoded again.
     assert_eq!(
         (report.scan[0].rows_emitted, report.scan[1].rows_emitted),
         (n, n)
@@ -579,8 +579,8 @@ fn eshop_analytics_completes_at_small_scale() {
     assert!(f > 0 && f < n / 10, "Q3 keeps about 7 of 365 days: {f}");
     assert_eq!(
         slots[2],
-        n + 3 * f,
-        "Q3: the filter over every line, three slots kept"
+        n + 2 * f,
+        "Q3: the filter over every line, two slots gathered at the kept lines (A7)"
     );
     let lines_text = report.counter_lines();
     assert!(

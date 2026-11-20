@@ -669,95 +669,137 @@ impl LsmColumnScan {
 
     // ----- emission -------------------------------------------------------------------
 
-    /// Emits the puts `puts` (ascending) of source `i`'s loaded group, with their positions'
-    /// row ids, keeping those that pass the filter: the filter slot first (`select` over a
-    /// contiguous range, else `gather`), then every output slot at the kept puts.
+    /// Emits the candidates `puts` (ascending put indices) of source `i`'s loaded group, with
+    /// their positions' row ids, keeping those that pass the filter: late materialization of a
+    /// slice (the spec's "Late materialization of a slice"; item A7). With `n` candidates, put
+    /// range `R` (from the first candidate to the last) and `k` kept rows:
+    /// 1. the filter slot: if `8n ≥ R`, its values are decoded over `R` (folded into its check)
+    ///    and tested, then intersected with the candidates (`F = R`); otherwise the candidates'
+    ///    values are gathered and tested (`F = n`);
+    /// 2. each other output slot: if `8k ≥ n`, decoded over `R` (folded) and the kept rows taken
+    ///    from it (`R` values); otherwise gathered at the kept rows (`k` values);
+    /// 3. the filter slot as an output takes its kept values from step 1 (not counted again);
+    /// 4. row ids are the sequences at the kept positions.
+    ///
+    /// Without a filter `k = n`, so every output slot is decoded over `R`. `select` stays per
+    /// decoded value (A7's per-entry DICT `select` was cut, note 9).
     fn emit_puts(
         &mut self,
         i: usize,
         puts: &[u32],
         positions: &[usize],
-        contiguous: bool,
         out: &mut Out,
     ) -> Result<()> {
         if puts.is_empty() {
             return Ok(());
         }
-        // The filter: which of `puts` pass (indices into `puts`).
-        let mut kept: Vec<usize> = (0..puts.len()).collect();
-        if let Some((k, range)) = self.filter.clone() {
-            match self.slot(i, k)? {
+        let n = puts.len();
+        let r = puts[0] as usize..puts[n - 1] as usize + 1;
+        // Step 1: which candidates pass (indices into `puts`), and the filter slot's values.
+        let mut kept: Vec<usize> = (0..n).collect();
+        let mut filtered: Option<(usize, Decoded)> = None;
+        if let Some((fk, range)) = self.filter.clone() {
+            match self.slot(i, fk)? {
                 SlotRead::Constant(v) => {
                     // Not excluded (else no emission): a constant that passes.
                     debug_assert!(range.matches(&v), "an excluding constant emits nothing");
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    let mut sel = Vec::new();
-                    if contiguous {
-                        let within = puts[0] as usize..puts[puts.len() - 1] as usize + 1;
-                        self.stats.values_decoded += within.len() as u64;
-                        self.stats.scan.filter_evaluations +=
-                            self.folded(i, k, vc, within.clone(), |fused| {
-                                vc.select(&range, within, &mut sel, fused)
-                            })?;
-                        let first = puts[0];
-                        kept = sel.iter().map(|j| (j - first) as usize).collect();
-                    } else {
-                        let mut col = Column::with_capacity(vc.spec().data_type, puts.len());
-                        vc.gather(puts, &mut col)
-                            .map_err(|r| self.corrupt_in(i, &r))?;
-                        self.stats.values_decoded += puts.len() as u64;
-                        kept.clear();
-                        for (x, _) in puts.iter().enumerate() {
-                            if !col.validity[x] {
-                                continue;
-                            }
-                            self.stats.scan.filter_evaluations += 1;
-                            if range.matches(&col.get(x)) {
-                                kept.push(x);
+                    kept.clear();
+                    if 8 * n >= r.len() {
+                        let col = self.decode_over(i, fk, vc, &r)?;
+                        // `select` over the range: every value decoded is tested.
+                        let mut pass = vec![false; r.len()];
+                        for (j, ok) in pass.iter_mut().enumerate() {
+                            if col.validity[j] {
+                                self.stats.scan.filter_evaluations += 1;
+                                *ok = range.matches(&col.get(j));
                             }
                         }
+                        kept.extend((0..n).filter(|x| pass[puts[*x] as usize - r.start]));
+                        filtered = Some((fk, Decoded::Range(col)));
+                    } else {
+                        let mut col = Column::with_capacity(vc.spec().data_type, n);
+                        vc.gather(puts, &mut col)
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        self.stats.values_decoded += n as u64;
+                        for x in 0..n {
+                            if col.validity[x] {
+                                self.stats.scan.filter_evaluations += 1;
+                                if range.matches(&col.get(x)) {
+                                    kept.push(x);
+                                }
+                            }
+                        }
+                        filtered = Some((fk, Decoded::Candidates(col)));
                     }
                 }
             }
         }
-        let kept_puts: Vec<u32> = kept.iter().map(|x| puts[*x]).collect();
+        // Step 4: the row ids.
         for x in &kept {
             out.row_ids.push(row_id(self.seq(i, positions[*x])?));
         }
-        self.stats.scan.rows_emitted += kept.len() as u64;
-        // A contiguous range without a filter is decoded whole, folding each output slot's
-        // check; a selection is gathered (its checks are left with a gap).
-        let whole = (contiguous && self.filter.is_none())
-            .then(|| puts[0] as usize..puts[puts.len() - 1] as usize + 1);
-        for k in 0..self.columns {
-            match self.slot(i, k)? {
+        let k = kept.len();
+        self.stats.scan.rows_emitted += k as u64;
+        // The kept rows' offsets in the put range, and whether they are all of it.
+        let at_range: Vec<usize> = kept.iter().map(|x| puts[*x] as usize - r.start).collect();
+        let whole = k == r.len();
+        for c in 0..self.columns {
+            // Step 3: the filter slot's kept values from step 1.
+            if let Some((fk, decoded)) = &filtered
+                && *fk == c
+            {
+                let picked = match decoded {
+                    Decoded::Range(col) if whole => col.clone(),
+                    Decoded::Range(col) => col.gather(&at_range),
+                    Decoded::Candidates(col) => col.gather(&kept),
+                };
+                out.columns[c].append(&picked, 0..picked.len());
+                continue;
+            }
+            match self.slot(i, c)? {
                 SlotRead::Constant(v) => {
-                    for _ in 0..kept_puts.len() {
-                        out.columns[k].push(&v);
+                    for _ in 0..k {
+                        out.columns[c].push(&v);
                     }
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    if let Some(r) = &whole {
-                        let col = &mut out.columns[k];
-                        // `folded` borrows the scan: decode into a column moved out and back.
-                        let mut taken = std::mem::replace(col, Column::empty(vc.spec().data_type));
-                        let res = self.folded(i, k, vc, r.clone(), |fused| {
-                            vc.decode_range(r.clone(), &mut taken, fused)
-                        });
-                        out.columns[k] = taken;
-                        res?;
+                    if k > 0 && 8 * k >= n {
+                        // Step 2, dense enough: decoded over the range, the kept rows taken.
+                        let col = self.decode_over(i, c, vc, &r)?;
+                        let picked = if whole { col } else { col.gather(&at_range) };
+                        out.columns[c].append(&picked, 0..picked.len());
                     } else {
-                        vc.gather(&kept_puts, &mut out.columns[k])
-                            .map_err(|r| self.corrupt_in(i, &r))?;
+                        // Step 2, sparse: gathered at the kept rows.
+                        let kept_puts: Vec<u32> = kept.iter().map(|x| puts[*x]).collect();
+                        vc.gather(&kept_puts, &mut out.columns[c])
+                            .map_err(|reason| self.corrupt_in(i, &reason))?;
+                        self.stats.values_decoded += k as u64;
                     }
-                    self.stats.values_decoded += kept_puts.len() as u64;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Scan slot `k`'s chunk `vc` in source `i`'s loaded group decoded over the put range `r`,
+    /// folded into the slot's check (`values_decoded += |r|`).
+    fn decode_over(
+        &mut self,
+        i: usize,
+        k: usize,
+        vc: &ValueChunk,
+        r: &std::ops::Range<usize>,
+    ) -> Result<Column> {
+        let mut col = Column::with_capacity(vc.spec().data_type, r.len());
+        self.folded(i, k, vc, r.clone(), |fused| {
+            vc.decode_range(r.clone(), &mut col, fused)
+        })?;
+        self.stats.values_decoded += r.len() as u64;
+        Ok(col)
     }
 
     /// Runs `read` (a `decode_range` or `select` of the contiguous puts `r` of scan slot `k`'s
@@ -1248,7 +1290,7 @@ impl LsmColumnScan {
             self.count_group(i, true);
             let puts: Vec<u32> = (p..q).map(|x| u32::try_from(x).expect("≤ 2^20")).collect();
             let positions: Vec<usize> = (p..q).collect();
-            self.emit_puts(i, &puts, &positions, true, out)?;
+            self.emit_puts(i, &puts, &positions, out)?;
         } else {
             // Local: per sequence its newest entry `≤ T` decides.
             self.stats.scan.rows_local += distinct as u64;
@@ -1273,7 +1315,7 @@ impl LsmColumnScan {
                     x += 1;
                 }
             }
-            self.emit_puts(i, &puts, &positions, false, out)?;
+            self.emit_puts(i, &puts, &positions, out)?;
         }
         self.stats.scan.rows_examined += distinct as u64;
         let Source::Groups(g) = &mut self.sources[i] else {
@@ -1352,6 +1394,14 @@ impl LsmColumnScan {
             }
         }
     }
+}
+
+/// The filter slot's values decoded by step 1 of late materialization.
+enum Decoded {
+    /// Over the put range (index: put − the range's start).
+    Range(Column),
+    /// At the candidates (index: the candidate's).
+    Candidates(Column),
 }
 
 /// What a scan slot reads in a group: its chunk, or a constant (Phase 16).
