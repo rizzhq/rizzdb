@@ -676,13 +676,15 @@ impl LsmColumnScan {
     /// 1. the filter slot: if `8n ≥ R`, its values are decoded over `R` (folded into its check)
     ///    and tested, then intersected with the candidates (`F = R`); otherwise the candidates'
     ///    values are gathered and tested (`F = n`);
-    /// 2. each other output slot: if `8k ≥ n`, decoded over `R` (folded) and the kept rows taken
-    ///    from it (`R` values); otherwise gathered at the kept rows (`k` values);
+    /// 2. each other output slot: if `8k ≥ R`, decoded over `R` (folded) and the kept rows taken
+    ///    from it (`R` values); otherwise gathered at the kept rows (`k` values; the coordinator,
+    ///    review of A7: `8k ≥ n` decoded `R ≫ n` values for a local slice of many versions);
     /// 3. the filter slot as an output takes its kept values from step 1 (not counted again);
     /// 4. row ids are the sequences at the kept positions.
     ///
-    /// Without a filter `k = n`, so every output slot is decoded over `R`. `select` stays per
-    /// decoded value (A7's per-entry DICT `select` was cut, note 9).
+    /// Without a filter `k = n`: an output slot is decoded over `R` if `8n ≥ R` (always for a
+    /// bulk slice, `R = n`), else gathered at the candidates. `select` stays per decoded value
+    /// (A7's per-entry DICT `select` was cut, note 9).
     fn emit_puts(
         &mut self,
         i: usize,
@@ -767,8 +769,9 @@ impl LsmColumnScan {
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    if k > 0 && 8 * k >= n {
-                        // Step 2, dense enough: decoded over the range, the kept rows taken.
+                    if 8 * k >= r.len() {
+                        // Step 2, dense enough in the range (so never for `k = 0`): decoded
+                        // over it, the kept rows taken.
                         let col = self.decode_over(i, c, vc, &r)?;
                         let picked = if whole { col } else { col.gather(&at_range) };
                         out.columns[c].append(&picked, 0..picked.len());
