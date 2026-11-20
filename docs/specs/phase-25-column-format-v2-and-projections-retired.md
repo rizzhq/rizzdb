@@ -192,8 +192,8 @@ Following row 23's lesson:
      - an excluded slice counts its **sequences**, not its positions, in `rows_skipped`
        (finding R2-L6).
    - **Late materialization** (finding M9). For a slice with `n` candidates, filter decoding `F`,
-     `k` kept rows and put range `R`, `values_decoded = F + Σ_{other output slots} (k if k < n/8,
-     else R)`. The terms are defined under
+     `k` kept rows and put range `R`, `values_decoded = F + Σ_{other output slots} (k if k < R/8,
+     else R)` (rule 2 as amended in the review of A7). The terms are defined under
      ["Late materialization of a slice"](#late-materialization-of-a-slice). The test checks the
      exact count on bulk and local slices, with and without the filter column as an output. DICT
      and RLE filter chunks evaluate `ValueRange::matches` once per dictionary entry or run,
@@ -1275,13 +1275,16 @@ With a pushed-down filter on slot `f`:
 1. If `n ≥ R / 8`, `select` runs over the put range (`F = R` values decoded, fused-checked for a
    whole chunk) and is intersected with the candidates. Otherwise the candidates' `f` values are
    gathered and tested (`F = n`).
-2. Each other output slot: if `k ≥ n / 8`, `decode_range` over the put range (`R` values) and
-   gather; otherwise `gather` at the `k` kept rows (`k` values).
+2. Each other output slot: if `k ≥ R / 8`, `decode_range` over the put range (`R` values) and
+   gather; otherwise `gather` at the `k` kept rows (`k` values). (Coordinator, review of A7:
+   the draft's `k ≥ n / 8` decoded `R ≫ n` values for a local slice of many versions a row,
+   such as a hot row of 1 000 versions. For a bulk slice `R = n`, so nothing changes there.)
 3. If `f` is also an output slot, its kept values come from step 1's decoded values (not counted
    again). If step 1 gathered, they come from that gather.
 4. Row ids are the sequences at the kept positions (not value slots).
 
-Without a filter: `k = n`, and every output slot is decoded over `R`.
+Without a filter: `k = n`, so an output slot is decoded over `R` if `n ≥ R / 8` (always for a
+bulk slice) and gathered at the `n` candidates otherwise (review of A7).
 
 Batches are cut at `stream_batch_rows` (8 192), so a large group yields several batches. The
 filter is applied exactly once per row; the executor's residual does not repeat the pushed-down
@@ -2910,10 +2913,12 @@ Clarifications made during implementation (added by implementation commits).
       filter slot over `R` when `8n ≥ R` (`F = R`, folded into the slot's fused check, then
       every decoded non-NULL value tested, as `select` does, and intersected with the
       candidates), else gathers it at the candidates (`F = n`); step 2 decodes every other
-      output slot over `R` when `8k ≥ n` (`R` values, folded) and takes the kept rows from it,
-      else gathers the `k` kept rows; step 3 takes the filter slot's output from step 1's
+      output slot over `R` when `8k ≥ R` (`R` values, folded) and takes the kept rows from it,
+      else gathers the `k` kept rows (amended by the coordinator in the review of A7, item 2;
+      first implemented as `8k ≥ n`); step 3 takes the filter slot's output from step 1's
       values (`Decoded::Range` or `Decoded::Candidates`), not counted again; `k = 0` decodes
-      nothing for the output slots. Without a filter every output slot is decoded over `R`.
+      nothing for the output slots. Without a filter (`k = n`) an output slot is decoded over
+      `R` if `8n ≥ R`, else gathered at the candidates.
     - **`select` per decoded value.** The scan decodes the filter's range with
       `decode_range` and evaluates each value (the counts of A6a's `ValueChunk::select`), so
       step 3 can reuse the values; nothing depends on a DICT chunk's entry order, which is
@@ -2925,7 +2930,11 @@ Clarifications made during implementation (added by implementation commits).
       column read only for the filter and as an output (the same count), the exact
       `values_decoded`, and the fold cases (a slot decoded over its whole chunk completes its
       check, `values_checked_fused`; one gathered or decoded over part of the chunk is
-      abandoned). Without a filter both slots are decoded over `R`. The eshop Q3 pin is now
+      abandoned). After the review of A7: step 2's amended edge on local slices (8 rows of 9
+      versions, `R = 64`: 8 kept decoded, 7 gathered; `R = 159`: 20 kept decoded, 19 and 10
+      gathered), the exact `filter_evaluations`, a filter on the nullable text column whose
+      newest versions are NULL for some rows, through both branches of step 1, and the
+      unfiltered scan decoding over `R` only when `8n ≥ R`. The eshop Q3 pin is now
       `n + 2f` (the output `day` reuses the filter's values; `category` and `amount` are
       gathered, fewer than an eighth of each slice kept). Two A6b tests
       (`scan_fuses_the_check_across_slices`' gathered case,
@@ -3086,6 +3095,12 @@ the work item becomes `Reviewed`.
 | A6b | review of A6b (3, pre-existing) | `filtered_counts_over_an_index_built_online` failed about 1 run in 150 on column and LSM storage, origin/main too: the online build takes its snapshot after the writer's first commits, so the `visible_ts()` sampled when `create_index` returns can lie below the index's coverage (`maintenance.rs:345`), and `wait_for_index` returns `false` at once | `index_on` retries with a fresh `visible_ts()` (up to 10 times). 300 runs of the test (three storages each): 0 failures |
 | A6b | review of A6b (4, low) | (a) a correct debug assertion was removed on a wrong claim; (b) no test of a cached chunk decoded with a gap; (c) the `append` property test never took the `Dict` fast path; (d) no chunk at exactly the move-through size, no test of `begin_sequence` in `push_columns`; (e) `crc_bytes` understates; (f) A7 must not rely on the DICT order before `finish` | (a) restored, note 8 corrected; (b) `a_cached_chunk_decoded_with_a_gap_counts_nothing` (a point read fills the cache, a memtable entry inside the group: nothing counted); (c) the property test builds a `Dict` target over the source's dictionary `Arc`; (d) a 2-row chunk case in `bulk_append_equals_per_row_pull` (moved), `last_sequence_bytes_is_the_same_through_push_columns`; (e), (f) in note 8. Mutations, each caught: a cached chunk advancing past a gap, cached chunks counted as abandoned, no `begin_sequence` in `push_columns`, move-through at `>` instead of `≥`, `append` copying extra codes and a wrong validity in the fast path (both through the property test) |
 | A6b | review of A6b, DoD | The DoD and the column run after the fixes | At `cc68559`/`a5ed391`: nextest 1 259 passed (1 skipped), doc tests, loom, docs, fmt, disallowed pass; clippy failed on two conversions in the new long-sequence test (fixed in `a5ed391`, then clean); the tiny run stopped at `swaps_install_under_saturation` (`projection_tests.rs:625`, its 10 s deadline under saturation: load-sensitive, unrelated) and passed on the one rerun (1 259 passed); the `NEXDB_STORAGE=column` run 1 259 passed. No campaign: the format, the scan and the stream are unchanged beyond the restored debug assertion |
+| A7 | review of A7 (1, medium) | Step 1's gather branch was untested for NULL filter values: a mutation letting a NULL pass survived every `nexdb-txn` test (`colscan.rs`, the `else` of step 1) | `late_materialization_decodes_the_kept_rows` filters the nullable text column, version `v` of key `k` written as `row(k, 9k + v)` so some newest versions are NULL, with 9 versions a row (gathered) and 2 (decoded): the rows are the non-NULL newest versions. The mutation now fails |
+| A7 | review of A7 (2, coordinator decision) | Rule 2's `8k ≥ n` decoded `R ≫ n` values for a local slice of many versions a row (a hot row, or no filter at all) | Rule 2 is `8k ≥ R` (spec rule text, the exit-2 formula and note 10 amended); without a filter a local slice with `R > 8n` gathers at the candidates. Bulk slices are unchanged and the eshop pin stays `n + 2f`. Cases on both sides of the new edge (`R = 64`: 8 and 7 kept; `R = 159`: 20, 19 and 10); mutations `>` for `≥` and `n` for `R` fail |
+| A7 | review of A7 (3, low) | The two A6b tests switched to sparse filters lost their dense cases | Kept as extra cases: a dense filter reports the planted G8 through step 2 (`scan_fuses_the_check_across_slices`) and counts both cached chunks (`cached_full_chunks_count_as_values_checked_cached`) |
+| A7 | review of A7 (4, low) | `filter_evaluations` was not asserted | Asserted exactly: the non-NULL values of `R` when step 1 decodes, of the `n` candidates when it gathers; mutations counting NULLs in either branch fail |
+| A7 | review of A7 (5, optional) | A redundant `k > 0 &&` | Dropped: `8k ≥ R` excludes `k = 0` (commented). Mutation check after the review: 16 of 16 caught (the 12 of note 10 with step 2's new form, NULLs passing, NULLs counted in each branch, step 2 at `n`) |
+| A7 | review of A7, DoD | The DoD, the column run and the campaign after the fixes | At `97cf732`: nextest and the tiny run 1 260 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `NEXDB_STORAGE=column` run 1 260 passed; no rerun. The read path changed (rule 2), so the 300-run `release-checked` campaign: 300 passed, 0 failed |
 
 ## Retro
 
