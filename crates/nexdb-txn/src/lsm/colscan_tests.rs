@@ -1017,6 +1017,19 @@ fn scan_fuses_the_check_across_slices() {
     );
     assert!(rule_of(&results[2]).contains("G7"), "{results:?}");
 
+    // The dense counterpart (review of A7, 3): a filter keeping most rows of each slice
+    // decodes `v` over the slice's range (step 2), folding its check: G8 at the last slice.
+    let h = checked_table();
+    plant_unused_entry(&h);
+    let most_keys = ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(100)),
+        upper: Bound::Excluded(Value::Int64(2_900)),
+    };
+    let (results, _) = chunk_results(&h, &V, Some(&most_keys));
+    assert!(matches!(results[..2], [Ok(924), Ok(1_024)]), "{results:?}");
+    assert!(rule_of(&results[2]).contains("G8"), "{results:?}");
+
     // A gathered chunk (`v` at the rows a filter keeps; since A7 the filter keeps fewer than
     // an eighth of each slice, so `v` is gathered): its check is abandoned, its planted
     // violation not reported (the chunk stays structurally checked); the filter's completes.
@@ -1114,6 +1127,19 @@ fn cached_full_chunks_count_as_values_checked_cached() {
         ),
         (2 * 3_000, 0, 0, 0, 0)
     );
+    // A dense filter (review of A7, 3): both slots decoded contiguously over every slice, so
+    // both cached chunks count.
+    let most_keys = ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(100)),
+        upper: Bound::Unbounded,
+    };
+    let (_, s) = chunk_results(&h, &V, Some(&most_keys));
+    assert_eq!(
+        (s.values_checked_cached, s.fused_abandoned),
+        (2 * 3_000, 0),
+        "the filter's and the output's chunks"
+    );
     // A cached chunk read with a gap (a sparse filter's gathers, A7) counts nothing.
     let some_keys = ValueRange {
         column: ColumnId::ZERO,
@@ -1167,15 +1193,16 @@ fn keys_below(keep: i64) -> ValueRange {
 
 /// One compacted group of `rows` rows with `versions` versions each (`versions = 1`: a clean,
 /// dense group, scanned in bulk; more: a local slice whose candidates are each row's newest
-/// put, so `n = rows` and `R = (rows − 1) × versions + 1`).
-fn versioned_group(rows: i64, versions: u64) -> H {
+/// put, so `n = rows` and `R = (rows − 1) × versions + 1`); version `v` of key `k` is
+/// `row(k, value(k, v))`.
+fn versioned_group(rows: i64, versions: u64, value: impl Fn(i64, u64) -> u64) -> H {
     let mut h = H::single_run(4_096);
-    let seqs = h.insert(0..rows);
-    for v in 1..versions {
+    let seqs: Vec<u64> = (0..rows).map(|_| h.sequence()).collect();
+    for v in 0..versions {
         h.commit(
             seqs.iter()
                 .zip(0..rows)
-                .map(|(s, k)| put(*s, row(k, v)))
+                .map(|(s, k)| put(*s, row(k, value(k, v))))
                 .collect(),
         );
     }
@@ -1193,45 +1220,56 @@ fn versioned_group(rows: i64, versions: u64) -> H {
 
 /// Item A7 (finding M9; fails before: A6a decoded the filter over a bulk slice's range and
 /// gathered every other slot, and gathered a local slice's filter): the exact
-/// `values_decoded = F + Σ_{other output slots} (R if 8k ≥ n, else k)`, with `F = R` if
-/// `8n ≥ R` else `n`, on both sides of each rule, on bulk and local slices, with and without
-/// the filter column as an output (its kept values come from step 1, not counted again). The
-/// fold cases: a slot decoded over a whole chunk's range completes its fused check, a gathered
-/// one is abandoned.
+/// `values_decoded = F + Σ_{other output slots} (R if 8k ≥ R, else k)` (rule 2 as amended by
+/// the coordinator in the review of A7), with `F = R` if `8n ≥ R` else `n`, and the exact
+/// `filter_evaluations` (the non-NULL values of `R`, or of the `n` candidates), on both sides
+/// and at the edge of each rule, on bulk and local slices, with and without the filter column
+/// as an output (its kept values come from step 1, not counted again). The fold cases: a slot
+/// decoded over a whole chunk's range completes its fused check, a gathered one is abandoned.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn late_materialization_decodes_the_kept_rows() {
     // (what, rows, versions, keep, n, R)
-    let cases: [(&str, i64, u64, i64, u64, u64); 8] = [
-        ("bulk, 8k = n: decoded", 800, 1, 100, 800, 800),
-        // Rule 1 at its edge: 8 rows of 9 versions, R = 7 × 9 + 1 = 64 = 8n.
-        ("local, 8n = R: selected, 8k = n: decoded", 8, 9, 1, 8, 64),
-        // And past it: 9 rows of 9 versions, R = 8 × 9 + 1 = 73 = 8n + 1.
+    let cases: [(&str, i64, u64, i64, u64, u64); 10] = [
+        ("bulk, 8k = R: decoded", 800, 1, 100, 800, 800),
+        ("bulk, 8k < R: gathered", 800, 1, 99, 800, 800),
+        // Rule 1 at its edge: 8 rows of 9 versions, R = 7 × 9 + 1 = 64 = 8n; rule 2 at its
+        // edge there too: 8k = R with every row kept, 8k = R − 8 with 7.
+        ("local, 8n = R: selected, 8k = R: decoded", 8, 9, 8, 8, 64),
+        ("local, 8n = R: selected, 8k < R: gathered", 8, 9, 7, 8, 64),
+        // Past rule 1's edge: 9 rows of 9 versions, R = 8 × 9 + 1 = 73 = 8n + 1.
+        ("local, 8n + 1 = R: gathered, 8k < R", 9, 9, 2, 9, 73),
+        // Rule 2 near its edge with R = 159: 8 × 20 = 160 ≥ R, 8 × 19 = 152 < R.
+        ("local, 8n ≥ R, 8k ≥ R: decoded", 80, 2, 20, 80, 159),
+        ("local, 8n ≥ R, 8k < R: gathered", 80, 2, 19, 80, 159),
+        // A6b's `8k ≥ n` would decode here (8 × 10 = n), the amended rule gathers.
+        ("local, 8n ≥ R, 8k = n < R: gathered", 80, 2, 10, 80, 159),
+        ("local, 8n < R, 8k = n: gathered", 80, 9, 10, 80, 712),
         (
-            "local, 8n + 1 = R: gathered, 8k ≥ n: decoded",
+            "local, 8n < R, every row kept: gathered",
+            80,
             9,
-            9,
-            2,
-            9,
-            73,
+            80,
+            80,
+            712,
         ),
-        ("bulk, 8k < n: gathered", 800, 1, 99, 800, 800),
-        ("local, 8n ≥ R, 8k = n: decoded", 80, 2, 10, 80, 159),
-        ("local, 8n ≥ R, 8k < n: gathered", 80, 2, 9, 80, 159),
-        ("local, 8n < R, 8k = n: decoded", 80, 9, 10, 80, 712),
-        ("local, 8n < R, 8k < n: gathered", 80, 9, 9, 80, 712),
     ];
     for (what, rows, versions, keep, n, r) in cases {
-        let h = versioned_group(rows, versions);
+        let h = versioned_group(rows, versions, |k, v| {
+            if v == 0 { u64::try_from(k).unwrap() } else { v }
+        });
         let filter = keys_below(keep);
         let k = u64::try_from(keep).unwrap();
         let f = if 8 * n >= r { r } else { n };
-        let other = if 8 * k >= n { r } else { k };
+        let other = if 8 * k >= r { r } else { k };
         let t = ts(h.now);
         // `v` alone (the filter slot `k` read for the filter only), then `k` and `v`.
-        for (columns, want_decoded) in [(&V[..], f + other), (&KV[..], f + other)] {
+        for columns in [&V[..], &KV[..]] {
             let (got, s) = counters(&h, t, columns, Some(&filter), 1_000);
             assert_eq!(got.len(), usize::try_from(keep).unwrap(), "{what}");
-            assert_eq!(s.values_decoded, want_decoded, "{what} {columns:?}");
+            assert_eq!(s.values_decoded, f + other, "{what} {columns:?}");
+            // `k` is NOT NULL: every value step 1 reads is tested once.
+            assert_eq!(s.filter_evaluations, f, "{what} {columns:?}");
             assert_eq!(s.rows_examined, n, "{what}");
             // Fold cases (one chunk per slot; a check completes only over the whole chunk).
             let puts = u64::try_from(rows).unwrap() * versions;
@@ -1246,8 +1284,62 @@ fn late_materialization_decodes_the_kept_rows() {
             );
             assert_eq!(s.fused_abandoned, 2 - completed, "{what} {columns:?}");
         }
-        // Without a filter: every output slot decoded over the range.
+        // Without a filter (`k = n`): decoded over the range if `8n ≥ R`, else gathered at the
+        // candidates.
         let (_, s) = counters(&h, t, &KV, None, 1_000);
-        assert_eq!(s.values_decoded, 2 * r, "{what}, no filter");
+        let each = if 8 * n >= r { r } else { n };
+        assert_eq!(s.values_decoded, 2 * each, "{what}, no filter");
+    }
+
+    // A filter on the nullable text column (review of A7, 1 and 4): version `v` of key `k` is
+    // `row(k, 9k + v)`, NULL when `9k + v ≡ 0 (mod 5)`, so some rows' newest version is NULL.
+    // NULL never passes, and only non-NULL values are evaluated: of `R` when step 1 decodes
+    // (2 versions a row), of the candidates when it gathers (9 versions a row).
+    let value = |k: i64, v: u64| u64::try_from(k).unwrap() * 9 + v;
+    let text = ValueRange {
+        column: ColumnId::new(1),
+        // Every non-NULL text passes.
+        lower: Bound::Included(Value::text("")),
+        upper: Bound::Unbounded,
+    };
+    for (versions, decodes) in [(2u64, true), (9, false)] {
+        let rows = 80i64;
+        let h = versioned_group(rows, versions, value);
+        let t = ts(h.now);
+        // Put `p` of the range is key `p / V`'s version `V − 1 − p % V` (newest first).
+        let r = (rows - 1) * i64::try_from(versions).unwrap() + 1;
+        let v_of = |p: i64| {
+            let vs = i64::try_from(versions).unwrap();
+            value(p / vs, u64::try_from(vs - 1 - p % vs).unwrap())
+        };
+        let non_null = |ps: &mut dyn Iterator<Item = i64>| ps.filter(|p| v_of(*p) % 5 != 0).count();
+        let newest: Vec<i64> = (0..rows)
+            .map(|k| k * i64::try_from(versions).unwrap())
+            .collect();
+        let nulls = newest.iter().filter(|p| v_of(**p) % 5 == 0).count();
+        assert!(nulls > 0, "some newest versions are NULL");
+        let want_evals = if decodes {
+            non_null(&mut (0..r))
+        } else {
+            non_null(&mut newest.iter().copied())
+        };
+        let (got, s) = counters(&h, t, &KV, Some(&text), 1_000);
+        assert_eq!(
+            got.len(),
+            80 - nulls,
+            "every non-NULL newest version passes"
+        );
+        assert_eq!(
+            s.filter_evaluations, want_evals as u64,
+            "{versions} versions"
+        );
+        let f = if decodes { r } else { rows };
+        let k = i64::try_from(got.len()).unwrap();
+        let other = if 8 * k >= r { r } else { k };
+        assert_eq!(
+            s.values_decoded,
+            u64::try_from(f + other).unwrap(),
+            "{versions} versions"
+        );
     }
 }
