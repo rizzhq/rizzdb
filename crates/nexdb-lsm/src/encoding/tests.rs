@@ -623,6 +623,7 @@ proptest! {
         let mut bytes = Vec::new();
         PackedU64::encode(&values, &mut bytes);
         let k = PackedU64::full(bytes.into(), values.len()).unwrap();
+        prop_assert_eq!(&k.to_vec().unwrap(), &values);
         let from = from_seed % (values.len() + 1);
         let mut targets = probes;
         targets.extend(values.iter().copied());
@@ -724,4 +725,15 @@ fn a_failed_slice_abandons_the_fused_check() {
         .unwrap();
     assert!(f.complete(&c));
     f.finish(&c, None).unwrap();
+}
+
+/// Item A5: `PackedU64::to_vec` (a run cursor's keys) checks the addition (G16): a planted
+/// overflowing base is G7, not a wrapped value.
+#[test]
+fn key_to_vec_uses_checked_addition() {
+    let mut bytes = Vec::new();
+    PackedU64::encode(&[0, 3], &mut bytes);
+    let bad = resealed(&bytes, |b| b[1..9].copy_from_slice(&le(u64::MAX - 1)));
+    let k = PackedU64::structural(bad, 2).unwrap();
+    assert!(k.to_vec().unwrap_err().starts_with("G7"));
 }

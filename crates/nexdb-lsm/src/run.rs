@@ -1186,6 +1186,15 @@ enum Values {
         block: Box<CheckedGroup>,
         cells: Box<[std::sync::OnceLock<Option<RunValue>>]>,
     },
+    /// Phase 25a item A5: a row group read by a row-read cursor through the chunk cache: the
+    /// keys unpacked, the slots as cached checked chunks, each row built from them on first
+    /// access (`ValueChunk::get`; a fully checked chunk hands out every value).
+    Chunks {
+        /// Put index of each entry (`u32::MAX` for a tombstone).
+        put_of: Box<[u32]>,
+        slots: Box<[Arc<CheckedChunk>]>,
+        cells: Box<[std::sync::OnceLock<Option<RunValue>>]>,
+    },
 }
 
 /// Heap bytes of an `Arc<str>` of `len` bytes (counts, then the bytes, padded to 8).
@@ -1432,7 +1441,7 @@ impl Block {
     pub fn column_block(&self) -> Option<&CheckedGroup> {
         match &self.values {
             Values::Lazy { block, .. } => Some(block),
-            Values::Eager(_) | Values::LazyEntries { .. } => None,
+            Values::Eager(_) | Values::LazyEntries { .. } | Values::Chunks { .. } => None,
         }
     }
 
@@ -1449,6 +1458,7 @@ impl Block {
             Values::Eager(v) => v[i].is_some(),
             Values::LazyEntries { ranges, .. } => ranges[i].is_some(),
             Values::Lazy { block, .. } => block.is_put(i),
+            Values::Chunks { put_of, .. } => put_of[i] != u32::MAX,
         }
     }
 
@@ -1525,6 +1535,28 @@ impl Block {
                         ROWS_MATERIALIZED.with(|n| n.set(n.get() + 1));
                     }
                     row
+                })
+                .as_ref()),
+            Values::Chunks {
+                put_of,
+                slots,
+                cells,
+            } => Ok(cells[i]
+                .get_or_init(|| {
+                    let j = put_of[i];
+                    (j != u32::MAX).then(|| {
+                        RunValue::Row(Row::new(
+                            slots
+                                .iter()
+                                .map(|c| {
+                                    c.slot().get(j as usize).unwrap_or_else(|e| {
+                                        debug_assert!(false, "a full chunk's value: {e}");
+                                        Value::Null
+                                    })
+                                })
+                                .collect(),
+                        ))
+                    })
                 })
                 .as_ref()),
         }
@@ -1953,6 +1985,82 @@ impl RunHandle {
     /// As [`RunHandle::block`].
     pub fn block_for_scan(&self, i: usize) -> Result<Arc<Block>> {
         self.block_as(i, true)
+    }
+
+    /// The block a run cursor loads (item A5). An entries run's: [`RunHandle::block_for_scan`].
+    /// A format-2 group: for an `isolated` cursor (compaction and GC inputs) read from the file
+    /// and checked whole, neither looked up nor inserted (coordinator, after the review of
+    /// A3–A4 M3); for a row-read cursor built from the cached checked chunks (keys unpacked,
+    /// rows built on first access), which it shares with point reads.
+    fn block_for_cursor(&self, i: usize, isolated: bool) -> Result<Arc<Block>> {
+        if !self.grouped() {
+            return self.block_for_scan(i);
+        }
+        if isolated {
+            return Ok(Arc::new(self.read_block_as(i, true)?));
+        }
+        Ok(Arc::new(self.group_from_chunks(i)?))
+    }
+
+    /// Group `g` as a block of cached chunks (row-read cursors): its sequences, timestamps and
+    /// kinds unpacked, its slots held as checked chunks. Not counted in `chunks_read` (the
+    /// point path's counter).
+    fn group_from_chunks(&self, g: usize) -> Result<Block> {
+        let m = &self.groups[g];
+        let n = m.entries as usize;
+        let corrupt = |r: String| self.corrupt_block(g, r);
+        let seqs = self.chunk_as(g, ChunkId::Sequences, false)?;
+        let tss = self.chunk_as(g, ChunkId::Timestamps, false)?;
+        let kinds = if m.clean {
+            None
+        } else {
+            Some(self.chunk_as(g, ChunkId::Kinds, false)?)
+        };
+        let mut keys = Vec::with_capacity(8 * n);
+        let mut key_ends = Vec::with_capacity(n);
+        let ts = tss.keys().to_vec().map_err(corrupt)?;
+        let mut put_of = Vec::with_capacity(n);
+        let mut j = 0u32;
+        for (i, s) in seqs
+            .keys()
+            .to_vec()
+            .map_err(corrupt)?
+            .into_iter()
+            .enumerate()
+        {
+            keys.extend_from_slice(&row_key(s));
+            key_ends.push(u32::try_from(keys.len()).expect("a group's keys fit a u32"));
+            if kinds.as_ref().is_none_or(|k| k.kinds().is_put(i)) {
+                put_of.push(j);
+                j += 1;
+            } else {
+                put_of.push(u32::MAX);
+            }
+        }
+        let slots = (0..m.slots)
+            .map(|c| self.chunk_as(g, ChunkId::Slot(c), false))
+            .collect::<Result<Vec<_>>>()?;
+        let block = Block {
+            encoded_len: m.encoded_len(),
+            keys: keys.into(),
+            key_ends: key_ends.into(),
+            ts: ts.into(),
+            values: Values::Chunks {
+                put_of: put_of.into(),
+                slots: slots.into(),
+                cells: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+            },
+            charge: 0,
+            grown: std::sync::atomic::AtomicU64::new(0),
+        };
+        let last = n - 1;
+        self.check_bounds(
+            g,
+            (block.key(0), block.ts(0)),
+            (block.key(last), block.ts(last)),
+        )
+        .map_err(|r| corrupt(r.into()))?;
+        Ok(block)
     }
 
     fn block_as(&self, i: usize, eager: bool) -> Result<Arc<Block>> {
@@ -2938,6 +3046,8 @@ impl<'a> EntryRef<'a> {
 #[derive(Debug)]
 pub struct RunCursor {
     run: Arc<RunHandle>,
+    /// Phase 25a: a compaction's or GC rewrite's input, which reads without the cache.
+    isolated: bool,
     /// The block the cursor is in (`block_count` at the end).
     block_index: usize,
     block: Option<Arc<Block>>,
@@ -2951,8 +3061,24 @@ pub struct RunCursor {
 impl RunCursor {
     /// A cursor at the first entry that `to` selects (at the end if there is none).
     pub fn seek(run: Arc<RunHandle>, to: Seek<'_>) -> Result<Self> {
+        Self::seek_as(run, to, false)
+    }
+
+    /// [`RunCursor::seek`] for a compaction's or a GC rewrite's input (Phase 25a item A5): a
+    /// format-2 group is read from the file and checked whole, outside the cache, and its
+    /// entries expose their columns ([`EntryRef::columns`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunCursor::seek`].
+    pub fn seek_isolated(run: Arc<RunHandle>, to: Seek<'_>) -> Result<Self> {
+        Self::seek_as(run, to, true)
+    }
+
+    pub(crate) fn seek_as(run: Arc<RunHandle>, to: Seek<'_>, isolated: bool) -> Result<Self> {
         let before = to.before();
         let mut c = Self {
+            isolated,
             block_index: run.index.count,
             run,
             block: None,
@@ -2961,7 +3087,7 @@ impl RunCursor {
             scanned: matches!(to, Seek::First).then_some(0),
         };
         if let Some(b) = c.run.index.search(&before) {
-            let block = c.run.block_for_scan(b)?;
+            let block = c.run.block_for_cursor(b, isolated)?;
             c.pos = block.search(&before);
             debug_assert!(c.pos < block.len(), "the block's last entry is not before");
             c.block_index = b;
@@ -2977,7 +3103,7 @@ impl RunCursor {
     pub fn entry(&self) -> Option<EntryRef<'_>> {
         let block = self.block.as_ref()?;
         let (key, ts) = (block.key(self.pos), block.ts(self.pos));
-        if block.column_block().is_some() {
+        if self.run.grouped() {
             return Some(EntryRef {
                 key,
                 ts,
@@ -2993,7 +3119,7 @@ impl RunCursor {
     /// `StorageCorrupted` naming the run and the block.
     fn check_value(&self) -> Result<()> {
         if let Some(block) = &self.block
-            && block.column_block().is_none()
+            && !self.run.grouped()
         {
             block
                 .value(self.pos)
@@ -3020,7 +3146,7 @@ impl RunCursor {
         self.pos = 0;
         self.block_index += 1;
         if self.block_index < self.run.index.count {
-            self.block = Some(self.run.block_for_scan(self.block_index)?);
+            self.block = Some(self.run.block_for_cursor(self.block_index, self.isolated)?);
             self.check_value()?;
         }
         #[cfg(debug_assertions)]

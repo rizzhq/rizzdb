@@ -180,6 +180,8 @@ pub struct LevelCursor {
     /// The run the cursor is in (`runs.len()` at the end).
     at: usize,
     cursor: Option<RunCursor>,
+    /// Phase 25a: a compaction's input (run cursors outside the cache).
+    isolated: bool,
 }
 
 impl LevelCursor {
@@ -190,6 +192,10 @@ impl LevelCursor {
     ///
     /// A block's `StorageCorrupted` or `Io`.
     pub fn new(runs: Vec<Arc<RunHandle>>, from: Bound<&[u8]>) -> Result<Self> {
+        Self::new_as(runs, from, false)
+    }
+
+    fn new_as(runs: Vec<Arc<RunHandle>>, from: Bound<&[u8]>, isolated: bool) -> Result<Self> {
         let (at, seek) = match from {
             Bound::Unbounded => (0, Seek::First),
             Bound::Included(k) => (
@@ -205,9 +211,10 @@ impl LevelCursor {
             runs,
             at,
             cursor: None,
+            isolated,
         };
         if let Some(run) = c.runs.get(at) {
-            c.cursor = Some(RunCursor::seek(run.clone(), seek)?);
+            c.cursor = Some(RunCursor::seek_as(run.clone(), seek, isolated)?);
             c.skip_ended()?;
         }
         Ok(c)
@@ -218,7 +225,7 @@ impl LevelCursor {
         while self.cursor.as_ref().is_some_and(|c| c.entry().is_none()) {
             self.at += 1;
             self.cursor = match self.runs.get(self.at) {
-                Some(run) => Some(RunCursor::seek(run.clone(), Seek::First)?),
+                Some(run) => Some(RunCursor::seek_as(run.clone(), Seek::First, self.isolated)?),
                 None => None,
             };
         }
@@ -359,7 +366,9 @@ impl MergeCursor {
     }
 
     /// A merge of single runs (newest first, e.g. level-0 inputs) followed by sorted levels
-    /// (each a list of disjoint runs by key), from the first entry (compaction inputs).
+    /// (each a list of disjoint runs by key), from the first entry (compaction inputs). Phase
+    /// 25a: its run cursors are isolated ([`RunCursor::seek_isolated`]): they read format-2
+    /// groups outside the cache and expose their columns.
     ///
     /// # Errors
     ///
@@ -367,13 +376,17 @@ impl MergeCursor {
     pub fn over_runs(runs: &[Arc<RunHandle>], levels: &[Vec<Arc<RunHandle>>]) -> Result<Self> {
         let mut sources = Vec::with_capacity(runs.len() + levels.len());
         for run in runs {
-            sources.push(Source::Run(RunCursor::seek(run.clone(), Seek::First)?));
+            sources.push(Source::Run(RunCursor::seek_isolated(
+                run.clone(),
+                Seek::First,
+            )?));
         }
         for level in levels {
             if !level.is_empty() {
-                sources.push(Source::Level(LevelCursor::new(
+                sources.push(Source::Level(LevelCursor::new_as(
                     level.clone(),
                     Bound::Unbounded,
+                    true,
                 )?));
             }
         }

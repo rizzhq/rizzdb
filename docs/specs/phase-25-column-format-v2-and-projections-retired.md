@@ -2572,16 +2572,29 @@ Clarifications made during implementation (added by implementation commits).
      none. A non-clean group's kinds give put or tombstone and the put index (the rank).
      Values come from `ValueChunk::get`; a slot at or beyond the group's reads as absent (the
      default), as before.
-   - **Cursors** (coordinator, after the review of A3–A4 M3): compaction and GC inputs, like
-     every `RunCursor` over format 2, read their group from the file in one read, check it whole
-     and neither look it up nor insert it. (They do not peek the chunk cache: a cursor needs
-     every chunk of its group, and a group partly cached would need a second assembly path.)
-     `EntryRef` exposes a group entry by index: `value()` (now a method) builds the row on
-     first use, `columns()` hands out the group's columns and the put index; a compaction
-     copies them with `RunWriter::push_columns` / `GroupBuilder::push_columns`
-     (`Column::push_from`, the `data_bytes` property from `value_len` per value), so no `Row`
-     is built (`rows_materialized`, a test counter, stays 0). `read_raw` (the interim scan)
-     now always reads the file. Entries runs are unchanged.
+   - **Cursors** (coordinator, after the review of A3–A4 M3). A run cursor over format 2 has
+     two modes:
+     - **isolated** (`RunCursor::seek_isolated`; every cursor of `MergeCursor::over_runs`:
+       compaction and GC inputs, and the backfill's spill merge): it reads its group from the
+       file in one read, checks it whole and neither looks it up nor inserts it. It does not
+       peek the chunk cache: it needs every chunk of its group, and a partly cached group would
+       need a second assembly path. Its entries expose the group's columns and the put index
+       (`EntryRef::columns`); a compaction copies them with `RunWriter::push_columns` /
+       `GroupBuilder::push_columns` (`Column::push_from`; the `data_bytes` property from
+       `value_len` per value), so no `Row` is built (`rows_materialized`, a test counter, stays
+       0);
+     - **row reads** (`RunCursor::seek`: `LsmRowScan`, `versions`, the debug order check):
+       the group is built from the cached checked chunks (`chunk`, not counted in
+       `chunks_read`): the sequences and timestamps unpacked (`PackedU64::to_vec`, one
+       sequential pass), the kinds, the slots held as chunks, each row built from them on first
+       access (`ValueChunk::get`). These cursors share the chunks point reads cache.
+
+     A first draft read every cursor's group from the file. Row reads then decoded and checked
+     a whole group at every seek, so `workload_matches_the_shadow_oracle` under
+     `NEXDB_STORAGE=column` slowed from ≈ 5 s to 48–136 s and missed its coverage in 60 s
+     (the DoD's column run). With the two modes it takes 5–11.5 s locally (5 runs; ≈ 5 s
+     before A5). `EntryRef::value` is now a method. `read_raw` (the interim scan) always reads
+     the file. Entries runs are unchanged.
    - **Measured:** `cold_column_table_fits_the_cache_at_encoded_size` holds 1 M `sel_col` rows
      in 67 deep groups: the lookup chunks 4.17 MB (bound 8 MiB, estimate ≈ 4.1 MB) and all
      chunks 33.3 MB (bound 48 MiB, estimate ≈ 34 MB). `run_cursor_holds_one_group`: a cursor
@@ -2608,8 +2621,8 @@ Clarifications made during implementation (added by implementation commits).
        `nexdb-memory build-transient` self-test warmed the cache so that the scan's blocks were
        not counted in a build's transient. A format-2 cursor now holds its decoded group
        outside the cache, by design ("Row cursors over format 2"), so the bound gains a
-       measured term: one decoded group (the largest, rows built) per run of the column-primary
-       row tree (0 for entries runs). At 100 000 rows the term is 1 502 KiB and the builds are
+       measured term: one decoded group (the largest, rows built: an upper bound of what a
+       row-read cursor holds) per run of the column-primary row tree (0 for entries runs). At 100 000 rows the term is 1 502 KiB and the builds are
        within bounds and flat.
      - `crashes_in_every_build_step`: the column storage's operation counts moved, and seed 23
        left the flag step without a halt (the sweep is sensitive to them). Seed 24 covers every
