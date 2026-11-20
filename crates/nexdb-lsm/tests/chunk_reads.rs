@@ -612,4 +612,182 @@ fn compaction_inputs_do_not_fill_the_cache() {
         &out_cache,
     );
     assert_eq!(resident(&warm), before);
+    // Review of A5 (4): a level-0 compaction with a non-empty overlap level (its level
+    // cursor isolated too), over warm runs.
+    let vfs3 = SimVfs::new(3);
+    let (runs, _) = two_runs(&vfs3, &warm);
+    fetch(
+        &runs[0],
+        &(0..400).step_by(29).collect::<Vec<_>>(),
+        50,
+        Some(&[0, 1]),
+    );
+    fetch(
+        &runs[1],
+        &(0..400).step_by(31).collect::<Vec<_>>(),
+        50,
+        Some(&[0, 2]),
+    );
+    let before = resident(&warm);
+    let mut l = vec![Vec::new(); nexdb_lsm::LEVELS];
+    l[0] = vec![runs[0].clone()];
+    l[1] = vec![runs[1].clone()];
+    let levels = Levels::new(Tree::Rows, TABLE, l).unwrap();
+    let plan = Picker::level0(&levels, Timestamp::new(1)).unwrap();
+    assert_eq!(plan.overlaps.len(), 1, "the level-1 run overlaps");
+    run_compaction(&vfs3, plan, &out_cache);
+    assert_eq!(resident(&warm), before);
+}
+
+/// Review of A5 (1): a compaction's output groups pass every chunk rule on the cache path,
+/// G13 included, with NULLs and with a slot nulled by data removal (`with_nulled`): the zones
+/// of the copied columns count NULLs, never their placeholder values, and the directory
+/// equals the one recomputed from the chunks.
+#[test]
+fn compaction_outputs_pass_the_chunk_rules() {
+    use nexdb_lsm::group::ChunkId;
+    let vfs = SimVfs::new(1);
+    let cache = new_cache();
+    let (runs, _) = two_runs(&vfs, &cache);
+    let mut l = vec![Vec::new(); nexdb_lsm::LEVELS];
+    l[0] = runs;
+    let levels = Levels::new(Tree::Rows, TABLE, l).unwrap();
+    let plan = Picker::level0(&levels, Timestamp::new(1)).unwrap();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500);
+    let mut job = Compaction::new(plan, &CompactionConfig::default())
+        .with_format(
+            BlockFormat::Columns(specs()),
+            [bounds(16, 16), bounds(64, 64)],
+        )
+        .with_nulled(vec![2]);
+    while !job.is_done() {
+        job.step(&vfs, &mut || {
+            Ok(FileId(
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ))
+        })
+        .unwrap();
+    }
+    let out = job.finish();
+    assert!(out.stats.values_nulled > 0);
+    for r in &out.edit.added {
+        let h = open(&vfs, r, &new_cache());
+        for (g, m) in h.groups().iter().enumerate() {
+            let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
+            if !m.clean {
+                ids.push(ChunkId::Kinds);
+            }
+            ids.extend((0..m.slots).map(ChunkId::Slot));
+            for c in ids {
+                h.chunk(g, c)
+                    .unwrap_or_else(|e| panic!("group {g} chunk {c:?}: {e:?}"));
+            }
+            let block = h.read_block(g).unwrap();
+            let checked = block.column_block().unwrap();
+            assert_eq!(&checked.recomputed_meta(&specs(), m), m);
+            assert!(
+                (0..checked.columns[2].len()).all(|j| !checked.columns[2].validity[j]),
+                "slot 2 nulled"
+            );
+        }
+    }
+}
+
+/// Review of A5 (2): `Levels::versions` (GC's `retained_values`) reads a format-2 run by the
+/// point path: per key the chunks of the groups holding it, however large they are (no group
+/// is rebuilt), every version newest first, across a continuation.
+#[test]
+fn versions_read_the_point_path() {
+    let vfs = SimVfs::new(1);
+    let mut cost = Vec::new();
+    for (id, target) in [(1u64, 64usize), (2, 4_096)] {
+        let entries: Vec<Entry> = sorted(
+            (0..8_000u64)
+                .map(|s| (s, 5, Some(row(s))))
+                .chain((0..3u64).map(|v| (4_000, 10 + v, Some(row(v)))))
+                .collect(),
+        );
+        let cache = new_cache();
+        let h = open(
+            &vfs,
+            &write(&vfs, id, &entries, bounds(target, target)),
+            &cache,
+        );
+        let mut l = vec![Vec::new(); nexdb_lsm::LEVELS];
+        l[0] = vec![h];
+        let levels = Levels::new(Tree::Rows, TABLE, l).unwrap();
+        let key = row_key(4_000);
+        let before = chunks(&cache);
+        let got = levels.versions(&key, key_hash(&key)).unwrap();
+        cost.push(chunks(&cache) - before);
+        let want: Vec<(u64, Option<Row>)> = entries
+            .iter()
+            .filter(|(s, _, _)| *s == 4_000)
+            .map(|(_, t, r)| (*t, r.clone()))
+            .collect();
+        let got: Vec<(u64, Option<Row>)> = got.iter().map(|(t, v)| (t.get(), as_row(v))).collect();
+        assert_eq!(got, want);
+    }
+    // Sequences, timestamps, kinds and the three slots: the same for groups of 64 and 4 096.
+    assert_eq!(cost, [6, 6]);
+    // A continued sequence: its 60 versions across groups of 16.
+    let vfs = SimVfs::new(2);
+    let cache = new_cache();
+    let (runs, all) = two_runs(&vfs, &cache);
+    let mut l = vec![Vec::new(); nexdb_lsm::LEVELS];
+    l[0] = runs;
+    let levels = Levels::new(Tree::Rows, TABLE, l).unwrap();
+    let key = row_key(999);
+    let got = levels.versions(&key, key_hash(&key)).unwrap();
+    let want: Vec<u64> = all.iter().filter(|e| e.0 == 999).map(|e| e.1).collect();
+    assert_eq!(got.iter().map(|(t, _)| t.get()).collect::<Vec<_>>(), want);
+    assert_eq!(want.len(), 60);
+}
+
+/// Review of A5 (8): a point read without the timestamp (`RunHandle::get_value`, the
+/// row-tree reads of `TableReader::get` and `get_by_key`) on a clean group with `max_ts ≤ T`
+/// reads no timestamps: the slots on a dense group, the sequences too on a non-dense one.
+#[test]
+fn untimed_point_read_reads_no_timestamps() {
+    let vfs = SimVfs::new(1);
+    let dense: Vec<Entry> = (0..64).map(|s| (s, 10 + s, Some(row(s)))).collect();
+    let gaps: Vec<Entry> = (0..64).map(|s| (3 * s, 10 + s, Some(row(3 * s)))).collect();
+    for (id, entries, seq, cost) in [(1, &dense, 21u64, 3u64), (2, &gaps, 63, 4)] {
+        let cache = new_cache();
+        let h = open(&vfs, &write(&vfs, id, entries, bounds(16, 16)), &cache);
+        let key = row_key(seq);
+        let got = h
+            .get_value(&key, key_hash(&key), Timestamp::new(1_000))
+            .unwrap()
+            .unwrap();
+        assert_eq!(as_row(&got), Some(row(seq)));
+        assert_eq!(chunks(&cache), cost, "seq {seq}");
+    }
+}
+
+/// Review of A5 (6): dropping a run handle evicts every chunk it cached, the last slot's
+/// included.
+#[test]
+fn dropping_a_run_evicts_its_chunks() {
+    use nexdb_lsm::group::ChunkId;
+    let vfs = SimVfs::new(1);
+    let mut entries: Vec<Entry> = (0..200u64).map(|s| (s, 5, Some(row(s)))).collect();
+    entries.push((300, 9, None));
+    let cache = new_cache();
+    let h = open(&vfs, &write(&vfs, 1, &entries, bounds(16, 16)), &cache);
+    for (g, m) in h.groups().iter().enumerate() {
+        let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
+        if !m.clean {
+            ids.push(ChunkId::Kinds);
+        }
+        ids.extend((0..m.slots).map(ChunkId::Slot));
+        for c in ids {
+            h.chunk(g, c).unwrap();
+        }
+    }
+    let s = cache.stats();
+    assert!(s.blocks > 3 * h.groups().len() as u64 && s.bytes > 0);
+    drop(h);
+    let s = cache.stats();
+    assert_eq!((s.bytes, s.blocks), (0, 0));
 }

@@ -378,16 +378,21 @@ fn async_commit_then_checkpoint_then_crash_opens() {
 /// Phase 23 item 11 (exit 9): a crash at every operation of an ordered-index build, unique
 /// (failing over duplicates) and not, on every storage: each recovery resumes the build to a
 /// ready index equal to a fresh build, or to the unique build's failure, and its orphan scan
-/// leaves no file outside the manifest. The halts land in every build step (observed
-/// 2026-11-17, debug, seed 23: scan 1 026, install 77, flag 1, validation 9, `IndexReady` 1;
-/// Phase 25a item A5 moved the column storage's operation counts (its run cursors read groups
-/// from the file, its point reads chunks through the cache), so seed 23 left the flag step
-/// without a halt; seed 24, observed 2026-11-20: scan 1 187, install 63, flag 1, validation 1,
-/// `IndexReady` 2;
-/// the reference storage's index is complete when added, so its builds have the flag,
-/// validation and `IndexReady` only, in memory but the commits).
+/// leaves no file outside the manifest. The halts land in every build step by construction
+/// (review of A5, 9): the workload's interleaving depends on the seed alone, so every run is
+/// the same up to its halt and the stride-1 sweep halts in each of the build's operations,
+/// and a commit follows every step that enters a phase, so the flag step (no I/O of its own)
+/// holds operations too. Seeds 23 to 28 all cover every step, also under `NEXDB_LSM_TINY=1`
+/// (`NEXDB_SEED` picks the seed; observed 2026-11-20, debug, seed 23: scan 1 238, install
+/// 72, flag 5, validation 13, `IndexReady` 7; the reference storage's index is complete when
+/// added, so its builds have the flag, validation and `IndexReady` only, in memory but the
+/// commits).
 #[test]
 fn crashes_in_every_build_step() {
+    let seed = std::env::var("NEXDB_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(23);
     let mut halts = [0; 6];
     let mut orphans_deleted = 0;
     for storage in [
@@ -396,7 +401,7 @@ fn crashes_in_every_build_step() {
         nexdb_txn::RowStorage::Column,
     ] {
         for unique in [false, true] {
-            let stats = nexdb_bench::crash::build_crash_points(400, storage, unique, 1, 24);
+            let stats = nexdb_bench::crash::build_crash_points(400, storage, unique, 1, seed);
             eprintln!("{storage:?} unique {unique}: {stats:?}");
             assert!(stats.crashes > 0, "{stats:?}");
             if unique {
@@ -415,8 +420,9 @@ fn crashes_in_every_build_step() {
     }
     assert!(
         halts[1..].iter().all(|n| *n > 0),
-        "halts per build step: {halts:?}"
+        "seed {seed}: halts per build step: {halts:?}"
     );
+    assert!(halts[3] >= 1, "seed {seed}: the flag step: {halts:?}");
     assert!(
         orphans_deleted > 0,
         "recoveries deleted the crashed builds' spills"

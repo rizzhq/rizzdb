@@ -850,3 +850,228 @@ fn cold_column_table_fits_the_cache_at_encoded_size() {
     let s = cache.stats();
     assert_eq!(s.bytes, all, "every chunk is resident");
 }
+
+// ---------------------------------------------------------------------------------------------
+// The chunk path's rules (review of A5, 1)
+
+/// The rule a chunk read through the cache (`RunHandle::chunk`) reports for `bytes`, and the
+/// one a fetch of `seq` at `at` (projected to `slots`) reports.
+fn chunk_and_fetch_errors(
+    vfs: &SimVfs,
+    run: &RunRef,
+    s: Arc<[ColumnSpec]>,
+    bytes: Vec<u8>,
+    (g, c): (usize, ChunkId),
+    (seq, at, slots): (u64, u64, &[usize]),
+) -> (String, String) {
+    // An empty projection asks for the whole row (and its timestamp).
+    let slots = (!slots.is_empty()).then_some(slots);
+    let run = resealed(vfs, run, bytes);
+    let open = || {
+        Arc::new(
+            open_with(vfs, &run, s.clone())
+                .unwrap()
+                .with_cache(Arc::new(nexdb_lsm::BlockCache::new(1 << 20))),
+        )
+    };
+    let h = open();
+    let chunk = corrupt_reason(h.chunk(g, c));
+    let h = open();
+    let key = row_key(seq);
+    let refs = [&key[..]];
+    let mut out = vec![None];
+    let fetch = corrupt_reason(h.get_sorted(
+        &refs,
+        &[key_hash(&key)],
+        &[0],
+        Timestamp::new(at),
+        slots,
+        &mut out,
+    ));
+    (chunk, fetch)
+}
+
+/// `bytes` with chunk `c` of group `g` (of `groups`) rewritten by `edit` on its body, its CRC
+/// recomputed (same length).
+fn edit_chunk(
+    bytes: &mut [u8],
+    groups: &[GroupMeta],
+    (g, c): (usize, ChunkId),
+    edit: impl FnOnce(&mut Vec<u8>),
+) {
+    let base = 32
+        + groups[..g]
+            .iter()
+            .map(GroupMeta::encoded_len)
+            .sum::<usize>();
+    let r = groups[g].chunk_range(c);
+    let range = base + r.start..base + r.end;
+    let mut body = bytes[range.start..range.end - 4].to_vec();
+    edit(&mut body);
+    body.extend_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+    rechunked(bytes, range, &body);
+}
+
+/// Review of A5 (1): every rule a chunk read checks, through the cache (`RunHandle::chunk`)
+/// and through a fetch (`get_sorted`), each reason starting with its rule: G3; G4 within a
+/// sequence, against the index's last timestamp and across a continuation; G5; and on a slot
+/// G7 (a non-minimal base, and an overflowing one: G16's checked addition reports G7), G8 (an
+/// unused dictionary entry), G9, G11, G12 and G13. G10 (RLE) is item A8's.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn chunk_reads_check_every_rule() {
+    // Group 0: sequences 0..4 once (clean); group 1: sequence 4 with three versions.
+    let mut entries = versions(0..4, 1);
+    entries.extend(versions([4], 3));
+    let vfs = SimVfs::new(1);
+    let run = write(&vfs, &entries, options(4, 1 << 20, 64));
+    let bytes = content(&vfs);
+    let g = open(&vfs, &run).unwrap().groups().to_vec();
+    let check = |rule: &str, b: Vec<u8>, at: (usize, ChunkId), fetch: (u64, u64, &[usize])| {
+        let (chunk, fetched) = chunk_and_fetch_errors(&vfs, &run, specs(), b, at, fetch);
+        assert!(chunk.starts_with(rule), "{rule} (chunk): {chunk}");
+        assert!(fetched.starts_with(rule), "{rule} (fetch): {fetched}");
+    };
+    // G3: group 1's sequences [4, 4, 4] (base 4, width 0) → [5, 5, 5]: the ends differ.
+    let mut b = bytes.clone();
+    edit_chunk(&mut b, &g, (1, ChunkId::Sequences), |body| {
+        body[1..9].copy_from_slice(&le(5));
+    });
+    check("G3", b, (1, ChunkId::Sequences), (4, 2_000, &[0]));
+    // G4 within a sequence: group 1's timestamps [1000, 999, 998] → [1000, 1000, 998].
+    let mut b = bytes.clone();
+    let mut chunk = Vec::new();
+    PackedU64::encode(&[1_000, 1_000, 998], &mut chunk);
+    edit_chunk(&mut b, &g, (1, ChunkId::Timestamps), |body| {
+        *body = chunk[..chunk.len() - 4].to_vec();
+    });
+    check("G4", b, (1, ChunkId::Timestamps), (4, 999, &[0]));
+    // G5: group 1's kinds [1, 1, 1] → [1, 0, 1].
+    let mut b = bytes.clone();
+    edit_chunk(&mut b, &g, (1, ChunkId::Kinds), |body| body[0] = 0b101);
+    check("G5", b, (1, ChunkId::Kinds), (4, 999, &[0]));
+    // Slot 0 (FOR) of group 0: a base one below the minimum (G7, full check only).
+    let mut b = bytes.clone();
+    // The values 0, 10, 20, 30 kept: base − 1 with deltas 1, 11, 21, 31 at width 5.
+    edit_chunk(&mut b, &g, (0, ChunkId::Slot(0)), |body| {
+        let base = u64::from_le_bytes(body[2..10].try_into().unwrap());
+        assert_eq!(body[10], 5);
+        body.truncate(2);
+        body.extend_from_slice(&le(base - 1));
+        body.push(5);
+        nexdb_lsm::colblock::pack([1u64, 11, 21, 31], 5, body);
+    });
+    check("G7", b.clone(), (0, ChunkId::Slot(0)), (1, 2_000, &[0]));
+    // ... while a scan's structural read accepts it.
+    let h = open(&vfs, &resealed(&vfs, &run, b)).unwrap();
+    assert!(h.chunk_for_scan(0, ChunkId::Slot(0)).is_ok());
+    // An overflowing base (G16: checked addition, reported as G7).
+    let mut b = bytes.clone();
+    edit_chunk(&mut b, &g, (0, ChunkId::Slot(0)), |body| {
+        body[2..10].copy_from_slice(&le(u64::MAX - 3));
+    });
+    check("G7", b, (0, ChunkId::Slot(0)), (1, 2_000, &[0]));
+    // Slot 1 (PLAIN Text, nullable) of group 0: a nulls byte 2 (G11), a first offset 1 (G9),
+    // invalid UTF-8 (G12).
+    let mut b = bytes.clone();
+    edit_chunk(&mut b, &g, (0, ChunkId::Slot(1)), |body| body[1] = 2);
+    check("G11", b, (0, ChunkId::Slot(1)), (1, 2_000, &[1]));
+    let mut b = bytes.clone();
+    edit_chunk(&mut b, &g, (0, ChunkId::Slot(1)), |body| body[2] = 1);
+    check("G9", b, (0, ChunkId::Slot(1)), (1, 2_000, &[1]));
+    let mut b = bytes.clone();
+    edit_chunk(&mut b, &g, (0, ChunkId::Slot(1)), |body| {
+        let n = body.len();
+        body[n - 1] = 0xFF;
+    });
+    check("G12", b, (0, ChunkId::Slot(1)), (1, 2_000, &[1]));
+    // G13: group 0's Int64 zone minimum 0 → -1 in the directory (not tight).
+    let mut b = bytes.clone();
+    let zone_min = dir_range(&b).start + 4 + 37 + 2 + 4 * 5 + 5;
+    b[zone_min..zone_min + 8].copy_from_slice(&(-1i64).to_le_bytes());
+    check("G13", b, (0, ChunkId::Slot(0)), (1, 2_000, &[0]));
+
+    // G4 against the index: one group of (0, ts 5), (1, ts 9) → timestamps [9, 5]: the
+    // extremes stand, the last differs from the index entry's.
+    let vfs = SimVfs::new(1);
+    let two: Vec<Entry> = vec![(0, 5, Some(row(0))), (1, 9, Some(row(1)))];
+    let run2 = write(&vfs, &two, options(4, 1 << 20, 64));
+    let mut b = content(&vfs);
+    let g2 = open(&vfs, &run2).unwrap().groups().to_vec();
+    let mut chunk = Vec::new();
+    PackedU64::encode(&[9, 5], &mut chunk);
+    edit_chunk(&mut b, &g2, (0, ChunkId::Timestamps), |body| {
+        *body = chunk[..chunk.len() - 4].to_vec();
+    });
+    let (c, f) = chunk_and_fetch_errors(
+        &vfs,
+        &run2,
+        specs(),
+        b,
+        (0, ChunkId::Timestamps),
+        (1, 10, &[]),
+    );
+    assert!(c.starts_with("G4") && c.contains("index"), "{c}");
+    assert!(f.starts_with("G4") && f.contains("index"), "{f}");
+
+    // G4 across a continuation: sequence 1's 20 versions continue at 16; group 1's timestamps
+    // [84, 83, 82, 81] (base 81) → [85, 84, 83, 82] (base 82), its first equal to group 0's
+    // last, with the directory's extremes moved along.
+    let vfs = SimVfs::new(1);
+    let hot: Vec<Entry> = (0..20u64)
+        .map(|v| (1, 100 - v, Some(row(i64::try_from(v).unwrap()))))
+        .collect();
+    let run3 = write(&vfs, &hot, options(16, 1 << 20, 16));
+    let mut b = content(&vfs);
+    let g3 = open(&vfs, &run3).unwrap().groups().to_vec();
+    assert!(g3[1].continues && g3[1].min_ts.get() == 81);
+    edit_chunk(&mut b, &g3, (1, ChunkId::Timestamps), |body| {
+        body[1..9].copy_from_slice(&le(82));
+    });
+    let mut e = Vec::new();
+    g3[0].encode(&mut e);
+    let min_ts = dir_range(&b).start + 4 + e.len() + 8 + 12 + 1;
+    b[min_ts..min_ts + 8].copy_from_slice(&le(82));
+    b[min_ts + 8..min_ts + 16].copy_from_slice(&le(85));
+    let (c, f) = chunk_and_fetch_errors(
+        &vfs,
+        &run3,
+        specs(),
+        b,
+        (1, ChunkId::Timestamps),
+        (1, 83, &[0]),
+    );
+    assert!(c.starts_with("G4") && c.contains("continuation"), "{c}");
+    assert!(f.starts_with("G4") && f.contains("continuation"), "{f}");
+
+    // G8: a DICT slot with an unused entry (eight values of two, every code set to 0).
+    let vfs = SimVfs::new(1);
+    let s: Arc<[ColumnSpec]> = vec![spec(DataType::Int64, false)].into();
+    let r = |n: i64| Some(Row::new(vec![Value::Int64(n)]));
+    let dict: Vec<Entry> = (0..8u64)
+        .map(|i| (i, 5, r(if i % 2 == 0 { 0 } else { 1_000_000_000 })))
+        .collect();
+    let o = RunOptions {
+        format: BlockFormat::Columns(s.clone()),
+        group_entries: 16,
+        group_bytes: 1 << 20,
+        max_group_entries: 16,
+        ..RunOptions::default()
+    };
+    let run4 = write_with(&vfs, s.clone(), &dict, o);
+    let mut b = content(&vfs);
+    let h = open_with(&vfs, &run4, s.clone()).unwrap();
+    assert_eq!(
+        h.read_raw(0).unwrap().slot(0, s[0]).unwrap().encoding(),
+        Encoding::Dict
+    );
+    let g4 = h.groups().to_vec();
+    drop(h);
+    edit_chunk(&mut b, &g4, (0, ChunkId::Slot(0)), |body| {
+        let n = body.len();
+        body[n - 1] = 0;
+    });
+    let (c, f) = chunk_and_fetch_errors(&vfs, &run4, s, b, (0, ChunkId::Slot(0)), (1, 9, &[0]));
+    assert!(c.starts_with("G8"), "{c}");
+    assert!(f.starts_with("G8"), "{f}");
+}

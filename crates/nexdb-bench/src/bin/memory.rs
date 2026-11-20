@@ -15,9 +15,10 @@
 //! keeps the live heap's peak during each build (ADR 0028). Asserts that each build's transient heap (peak minus the
 //! heap once attached) stays within two measured scan chunks plus
 //! `Segment::builder_transient_bound` (open block, block vector, Text interning), plus, for a
-//! column-primary `items` (`NEXDB_STORAGE=column`), the decoded row groups its scan cursors
-//! hold outside the cache (Phase 25a item A5), and that the low-cardinality builds' transients
-//! do not grow with `N` beyond their bound's growth.
+//! column-primary `items` (`NEXDB_STORAGE=column`), the row groups its scan cursors hold
+//! outside the cache (Phase 25a item A5: measured per cursor, one per level-0 run and one per
+//! non-empty deeper level), and that the low-cardinality builds' transients do not grow with
+//! `N` beyond their bound's growth.
 //!
 //! `nexdb-memory rep-bytes [--rows N]`: the Phase 14 item 5b self-test of
 //! `Engine::representation_bytes`. In an otherwise idle engine with no executor and `N` loaded
@@ -170,34 +171,36 @@ fn max_chunk(engine: &Engine, table: TableId, work_batch: usize) -> i128 {
     }
 }
 
-/// Phase 25a item A5: the heap of the decoded row groups `table`'s scan cursors may hold at
-/// once, outside the block cache. A run cursor over a format-2 row tree holds one decoded
-/// group (spec "Row cursors over format 2"), read from the file and never cached, so the
-/// warm-up scan no longer keeps it out of a build's transient. Counted as one group per run
-/// of the row tree (an upper bound: a deeper level's cursor holds one run's group at a time),
-/// each the largest decoded group measured, rows built; 0 for entries runs, which are cached.
+/// Phase 25a item A5: the heap of the row groups `table`'s scan cursors may hold at once,
+/// outside the block cache. A row-read run cursor over a format-2 row tree holds one group
+/// built from the cached chunks (its row keys and the row it is on; spec "Row cursors over
+/// format 2"), which the warm-up scan cannot keep out of a build's transient. A merge has one
+/// cursor per level-0 run and one per non-empty deeper level; each is charged the largest peak
+/// a real `RunCursor::seek` walk over one run reached, every row touched, with the run's chunks
+/// already cached. 0 for entries runs, whose blocks are cached.
 fn cursor_groups(engine: &Engine, table: TableId) -> i128 {
-    let Ok(runs) = engine.lsm_row_runs(table) else {
+    let (Ok(runs), Some(status)) = (engine.lsm_row_runs(table), engine.lsm_status(table)) else {
         return 0;
     };
-    let mut largest = 0;
-    let mut cursors = 0;
-    for run in &runs {
-        if run.groups().is_empty() {
-            continue;
-        }
-        cursors += 1;
-        for g in 0..run.block_count() {
-            let before = live();
-            let block = run.read_block(g).expect("group");
-            for i in 0..block.len() {
-                let _ = block.value(i);
-            }
-            largest = largest.max(live() - before);
-            drop(block);
-        }
+    if runs.iter().all(|r| r.groups().is_empty()) {
+        return 0;
     }
-    cursors * largest
+    let walk = |run: &std::sync::Arc<nexdb_lsm::RunHandle>| {
+        let mut c = nexdb_lsm::RunCursor::seek(run.clone(), nexdb_lsm::Seek::First).expect("seek");
+        while let Some(e) = c.entry() {
+            let _ = e.value();
+            c.advance().expect("advance");
+        }
+    };
+    let mut largest = 0;
+    for run in &runs {
+        walk(run); // caches its chunks
+        let base = live();
+        let (peak, ()) = peak_during(|| walk(run));
+        largest = largest.max(peak - base);
+    }
+    let cursors = status.row_runs[0] + status.row_runs[1..].iter().filter(|n| **n > 0).count();
+    i128::try_from(cursors).expect("fits") * largest
 }
 
 /// One build's transient heap and its bound.

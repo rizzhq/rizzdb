@@ -354,6 +354,33 @@ impl Levels {
         Ok(None)
     }
 
+    /// [`Levels::get`] without the entry's timestamp ([`RunHandle::get_value`]: a clean
+    /// format-2 group reads no timestamps; review of A5, 8). `Some(None)` is a tombstone.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn get_value(
+        &self,
+        key: &[u8],
+        hash: u64,
+        at: Timestamp,
+    ) -> Result<Option<Option<RunValue>>> {
+        for run in &self.levels[0] {
+            if let Some(found) = run.get_value(key, hash, at)? {
+                return Ok(Some(found));
+            }
+        }
+        for l in 1..LEVELS {
+            if let Some(i) = self.covering(l, key)
+                && let Some(found) = self.levels[l][i].get_value(key, hash, at)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     /// The batched point read over the runs (Phase 21 item 7): `out[k]` is set for each key
     /// still `None` from the first run holding an entry of it at or below `at`, level 0 newest
     /// first, then each deeper level (its keys grouped by the one run covering them). Each run
@@ -428,6 +455,12 @@ impl Levels {
         let mut out = Vec::new();
         let mut collect = |run: &Arc<RunHandle>| -> Result<()> {
             if !run.may_contain(key, hash) {
+                return Ok(());
+            }
+            if !run.groups().is_empty() {
+                // Phase 25a (review of A5, 2): format 2 by the point path, not a cursor that
+                // would rebuild the key's group.
+                out.extend(run.versions_of(key)?);
                 return Ok(());
             }
             let mut c = RunCursor::seek(run.clone(), Seek::At(key, Timestamp::new(u64::MAX)))?;

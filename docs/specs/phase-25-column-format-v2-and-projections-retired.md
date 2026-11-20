@@ -2565,11 +2565,13 @@ Clarifications made during implementation (added by implementation commits).
      read once per touched group, unaccounted: G15); else galloping from the previous key's
      position when `k_g < distinct / 16` or `k_g = 1`, otherwise one linear pass over the
      decoded sequences (M4; `FetchSearch` forces either way for tests). A clean group with
-     `max_ts ≤ T` reads no timestamps and no kinds. **Clarification:** a read returns its
-     version's timestamp, which `Projection::Rows` reports; so a whole-row read still reads the
-     timestamps of such a group unless `min_ts = max_ts`, while a projected read
-     (`Projection::Columns`, which drops the timestamp) reports the group's `max_ts` and reads
-     none. A non-clean group's kinds give put or tombstone and the put index (the rank).
+     `max_ts ≤ T` reads no timestamps and no kinds. **Clarification** (amended, review of A5,
+     8): a read that reports its version's timestamp (`RunHandle::get`, `get_sorted` without
+     `slots`, so `Projection::Rows`) still reads the timestamps of such a group unless
+     `min_ts = max_ts`. A read that drops it reads none: `RunHandle::get_value` (through
+     `Levels::get_value` and `point_read_value`), which `TableReader::get` and `get_by_key`
+     now use, and a projected read (`Projection::Columns`), which reports the group's `max_ts`
+     in its place (documented on `multi_point_read_projected`). A non-clean group's kinds give put or tombstone and the put index (the rank).
      Values come from `ValueChunk::get`; a slot at or beyond the group's reads as absent (the
      default), as before.
    - **Cursors** (coordinator, after the review of A3–A4 M3). A run cursor over format 2 has
@@ -2583,17 +2585,28 @@ Clarifications made during implementation (added by implementation commits).
        `GroupBuilder::push_columns` (`Column::push_from`; the `data_bytes` property from
        `value_len` per value), so no `Row` is built (`rows_materialized`, a test counter, stays
        0);
-     - **row reads** (`RunCursor::seek`: `LsmRowScan`, `versions`, the debug order check):
-       the group is built from the cached checked chunks (`chunk`, not counted in
-       `chunks_read`): the sequences and timestamps unpacked (`PackedU64::to_vec`, one
-       sequential pass), the kinds, the slots held as chunks, each row built from them on first
-       access (`ValueChunk::get`). These cursors share the chunks point reads cache.
+     - **row reads** (`RunCursor::seek`: `LsmRowScan`, the debug order check): the group is
+       built from the cached checked chunks (`chunk`, not counted in `chunks_read`). Only the
+       row keys are unpacked (`PackedU64::to_vec`, one sequential pass: 8 bytes an entry); the
+       timestamps, kinds and slots are read in place from the cached chunks, and the cursor
+       builds its current entry's row on first use and drops it at the next move (review of
+       A5, 3: `row_read_cursor_holds_17_bytes_an_entry` measures 8.01 bytes an entry over a
+       group of 65 536, within the spec's 17). A value of a fully checked chunk always reads,
+       so the build `expect`s it with that invariant, as `EntryRef::value` does for a group
+       checked whole (review of A5, 7: no error is read as NULL or as a tombstone).
+     - **`Levels::versions`** (GC's `retained_values`) reads a format-2 run by the point path,
+       `RunHandle::versions_of` (review of A5, 2): the key's first entry at its computed or
+       galloped position, its entries read in place, into each group it continues into; no
+       cursor and no group rebuilt per key (`versions_read_the_point_path`: 6 chunks a key for
+       groups of 64 and of 4 096 alike).
 
      A first draft read every cursor's group from the file. Row reads then decoded and checked
      a whole group at every seek, so `workload_matches_the_shadow_oracle` under
      `NEXDB_STORAGE=column` slowed from ≈ 5 s to 48–136 s and missed its coverage in 60 s
-     (the DoD's column run). With the two modes it takes 5–11.5 s locally (5 runs; ≈ 5 s
-     before A5). `EntryRef::value` is now a method. `read_raw` (the interim scan) always reads
+     (the DoD's column run). With the two modes it took 5–11.5 s; with the versions point
+     path and the in-place row-read cursors (review of A5, 2 and 3) it takes 5.0, 6.1, 6.4,
+     7.2 and 8.1 s locally (median 6.4 s) against 7.1, 5.3, 6.1, 5.1, 6.1 and 5.8 s on the
+     parent `5b2cc11` (median 6.0 s), measured back to back. `EntryRef::value` is now a method. `read_raw` (the interim scan) always reads
      the file. Entries runs are unchanged.
    - **Measured:** `cold_column_table_fits_the_cache_at_encoded_size` holds 1 M `sel_col` rows
      in 67 deep groups: the lookup chunks 4.17 MB (bound 8 MiB, estimate ≈ 4.1 MB) and all
@@ -2606,9 +2619,14 @@ Clarifications made during implementation (added by implementation commits).
      `fetch_reads_at_most_three_chunks_per_touched_group` (deep and shallow layouts; exactly 3
      where an id is found), `dense_fetch_reads_no_sequences_chunk`,
      `compaction_copies_values_without_rows`, `compaction_and_gc_copy_a_continued_sequence`,
-     `compaction_inputs_do_not_fill_the_cache`; `block_charge.rs`:
-     `chunk_charge_matches_its_allocation`, `run_cursor_holds_one_group`; `row_groups.rs`:
-     `cold_column_table_fits_the_cache_at_encoded_size`;
+     `compaction_inputs_do_not_fill_the_cache` (with an L0 plan over a non-empty level 1,
+     review of A5, 4); review of A5: `compaction_outputs_pass_the_chunk_rules` (1),
+     `versions_read_the_point_path` (2), `untimed_point_read_reads_no_timestamps` (8),
+     `dropping_a_run_evicts_its_chunks` (6); `block_charge.rs`:
+     `chunk_charge_matches_its_allocation` (a group of 65 536 entries, slack ≤ 48 bytes, review
+     of A5, 5), `run_cursor_holds_one_group`, `row_read_cursor_holds_17_bytes_an_entry` (3);
+     `row_groups.rs`: `cold_column_table_fits_the_cache_at_encoded_size`,
+     `chunk_reads_check_every_rule` (1);
      `crates/nexdb-txn/tests/column_tables.rs`: `multi_get_decodes_only_found_ids` (fails
      before: 9 ids decoded whole groups), `rowid_range_across_a_continuation`.
    - **Also fixed:** `filtered_counts_over_an_index_built_online` (`crates/nexdb-txn/tests/
@@ -2624,13 +2642,20 @@ Clarifications made during implementation (added by implementation commits).
        `nexdb-memory build-transient` self-test warmed the cache so that the scan's blocks were
        not counted in a build's transient. A format-2 cursor now holds its decoded group
        outside the cache, by design ("Row cursors over format 2"), so the bound gains a
-       measured term: one decoded group (the largest, rows built: an upper bound of what a
-       row-read cursor holds) per run of the column-primary row tree (0 for entries runs). At 100 000 rows the term is 1 502 KiB and the builds are
-       within bounds and flat.
+       measured term (tightened, review of A5, 10): the cursors a merge holds (one per level-0
+       run and one per non-empty deeper level) times the largest peak a real `RunCursor::seek`
+       walk over one run reached, every row touched, its chunks already cached; 0 for entries
+       runs. At 25 000 and 100 000 rows the term is 38 and 77 KiB, the builds' transients 276
+       and 284 KiB (projection) and 200 and 205 KiB (index), within bounds and flat.
      - `crashes_in_every_build_step`: the column storage's operation counts moved, and seed 23
-       left the flag step without a halt (the sweep is sensitive to them). Seed 24 covers every
-       step (scan 1 187, install 63, flag 1, validation 1, `IndexReady` 2), also under
-       `NEXDB_LSM_TINY=1`; seeds 26 and 27 do not.
+       left the flag step without a halt (the sweep is sensitive to them). A first fix moved to
+       seed 24; the review rejected seed hopping (review of A5, 9). Now
+       `build_crash_points` seeds the workload's interleaving with `seed` alone (`seed ^ k` only
+       picks the crash's survivors), so every run is the same up to its halt, and follows every
+       step that enters a phase with a commit, so the flag step (no I/O of its own) holds
+       operations too. The test runs seed 23 again (`NEXDB_SEED` overrides) and asserts every
+       step and the flag (scan 1 238, install 72, flag 5, validation 13, `IndexReady` 7); seeds
+       23 to 28 all pass, and seed 23 under `NEXDB_LSM_TINY=1`.
 
 ## Review log
 
@@ -2752,6 +2777,16 @@ the work item becomes `Reviewed`.
 | A4 | review of A3–A4 (L7, low) | The engine tests' `small_column_blocks` kept `max_group_entries` at the default, so no continuation ran end to end | `max_group_entries` 16. That alone produced none (the workloads keep one version per row and run), so `a_column_compaction_of_a_continued_sequence_crashed_at_every_operation` adds a pinned reader and 40 versions of one row; the 300-run local campaign was rerun (note 5) |
 | A5 | coordinator (after the review of A3–A4, M3) | Cache isolation: compaction inputs entered the block cache (`block_for_scan`) | Compaction and GC input cursors read without the cache; acceptance test `compaction_inputs_do_not_fill_the_cache` (cold runs leave it empty, warm runs leave its resident set, inserts, hits and misses unchanged); the ≈ 20 MB bound restored in note 5 (note 6) |
 | A5 | A3–A4 review DoD (tiny step) | `filtered_counts_over_an_index_built_online` hung 828 s after a `wait_for_index` timeout: its writer never stopped when the main closure panicked (`crates/nexdb-txn/tests/facets.rs`) | A drop guard sets the stop flag, so the timeout fails the test; the 60 s bound is unchanged (note 6) |
+| A5 | review of A5 (1, high) | `read_chunk`'s rules were untested: removing G3, G4, G4 against the index, `check_zone`, `check_timestamps` or the full slot check left every test passing (`run.rs` ≈ 2237–2330) | `chunk_reads_check_every_rule` (`row_groups.rs`): through `RunHandle::chunk` and through a `get_sorted` fetch, G3, G4 within a sequence, against the index and across a continuation, G5, and on a slot G7 (also an overflowing base, G16), G8, G9, G11, G12 and G13, each by `starts_with(rule)`; `compaction_outputs_pass_the_chunk_rules` (G13 and the directory on a compaction's outputs with NULLs and a nulled slot). Mutation check: each of the seven checks removed in turn fails the test; a zone that counts NULL placeholders fails the compaction test. The continuation check now runs before the last-against-index one, and a value error's reason starts with its rule (`… (slot c)`) |
+| A5 | review of A5 (2, high) | `Levels::versions` seeked a row-read cursor per key, which rebuilt the key's group (`group_from_chunks`, O(group)) for every key of GC's `retained_values` | `RunHandle::versions_of`, the point path into continued groups, used by `Levels::versions` for format 2; `versions_read_the_point_path` (6 chunks a key for groups of 64 and 4 096). `workload_matches_the_shadow_oracle` (column): median 6.4 s against the parent's 6.0 s (note 6) |
+| A5 | review of A5 (3, medium) | A row-read cursor held ≈ 60 bytes an entry, above the spec's 17 | The cursor keeps only the row keys (8 bytes an entry) and reads timestamps, kinds and slots in place; its current row is built on first use. `row_read_cursor_holds_17_bytes_an_entry`: 8.01 bytes an entry |
+| A5 | review of A5 (4, medium) | The level cursor's isolation was untested | `compaction_inputs_do_not_fill_the_cache` adds an L0 plan with a non-empty level 1; flipping `LevelCursor::new_as(.., true)` in `over_runs` fails it |
+| A5 | review of A5 (5, low) | `chunk_charge_matches_its_allocation`'s slack hid the rank terms | A group of 65 536 entries and a slack of 48 bytes (measured 33–39); dropping either rank term fails it |
+| A5 | review of A5 (6, low) | Eviction at drop was untested | `dropping_a_run_evicts_its_chunks`: bytes and entries back to 0; leaving out the last slot's part fails it |
+| A5 | review of A5 (7, low) | A failed value read as NULL (`Values::Chunks`) or as a tombstone (`EntryRef::value`) | Both `expect` with the invariant stated (fully checked chunks and a group checked whole read every value); the row build itself returns the error |
+| A5 | review of A5 (8, low) | Single-key point reads always read the timestamps; their row-tree callers drop them | `RunHandle::get_value`, `Levels::get_value`, `point_read_value`, used by `TableReader::get` and `get_by_key`; `untimed_point_read_reads_no_timestamps`; note 6 amended; the `max_ts` exception documented on `multi_point_read_projected` |
+| A5 | review of A5 (9, low) | `crashes_in_every_build_step` hopped seeds | The interleaving is seeded by `seed` alone and a commit follows each step entering a phase, so the stride-1 sweep covers every step by construction; seed 23 restored, every step and the flag asserted; seeds 23–28 and tiny pass |
+| A5 | review of A5 (10, low) | The build-transient term counted every format-2 run and measured `read_block` | Cursors = level-0 runs + non-empty deeper levels, each charged the peak of a real `RunCursor::seek` walk with every row touched (38 / 77 KiB at 25 000 / 100 000 rows); the flatness check stays meaningful (`nexdb-bench` now depends on `nexdb-lsm`) |
 
 ## Retro
 
