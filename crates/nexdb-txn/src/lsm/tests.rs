@@ -1650,3 +1650,7 @@ fn a_backfill_install_after_the_drop_installs_nothing() {
         "the next edit drops the tree"
     );
 }
+
+/// Phase 25a item A6a: the scan over run format 2 (`colscan_tests.rs`).
+#[path = "colscan_tests.rs"]
+mod colscan_tests;

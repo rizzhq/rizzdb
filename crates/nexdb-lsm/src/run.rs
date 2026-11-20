@@ -2204,20 +2204,14 @@ impl RunHandle {
     }
 
     /// Without inserting: the cached chunk through `peek`, else read and structurally checked
-    /// (scans; Phase 15 decision 8). Counted in `CacheStats::chunks_read`.
+    /// (scans; Phase 15 decision 8). Not counted in `CacheStats::chunks_read` (the point
+    /// path's): a scan counts its chunks in `ScanStats::chunks_read`.
     ///
     /// # Errors
     ///
     /// As [`RunHandle::chunk`].
     pub fn chunk_for_scan(&self, g: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
-        self.chunk_for_scan_as(g, c, true)
-    }
-
-    fn chunk_for_scan_as(&self, g: usize, c: ChunkId, count: bool) -> Result<Arc<CheckedChunk>> {
         if let Some(cache) = &self.cache {
-            if count {
-                cache.count_chunk_read();
-            }
             let offset = self.index.entry(g).offset;
             if let Some(chunk) = cache.peek_chunk(self.id(), offset, part_of(c)) {
                 return Ok(chunk);
@@ -2275,7 +2269,7 @@ impl RunHandle {
                 let seqs = if m.distinct < m.entries {
                     Some(match mode {
                         ChunkMode::Cached => self.chunk_as(g, ChunkId::Sequences, false)?,
-                        ChunkMode::Scan => self.chunk_for_scan_as(g, ChunkId::Sequences, false)?,
+                        ChunkMode::Scan => self.chunk_for_scan(g, ChunkId::Sequences)?,
                         ChunkMode::Unaccounted => {
                             Arc::new(self.read_chunk(g, ChunkId::Sequences, mode)?)
                         }

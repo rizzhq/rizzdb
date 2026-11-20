@@ -100,8 +100,9 @@ impl RowIdRange {
 pub struct ReadChunk {
     /// The chunk's rows.
     pub fetched: Fetched,
-    /// `scan`: the last row chain the chunk examined (`None` if none); a stream overlays own
-    /// writes up to it. `key_range`: always `None` (key order).
+    /// `scan`: the last row chain the chunk examined or skipped (`None` if none; see
+    /// [`ChunkedRead::next_chunk`]); a stream overlays own writes up to it. `key_range`:
+    /// always `None` (key order).
     pub examined_through: Option<RowId>,
     /// Rows may follow.
     pub more: bool,
@@ -109,9 +110,14 @@ pub struct ReadChunk {
 
 /// A chunked read at one snapshot. Holds no engine lock between calls (ADR 0019).
 pub trait ChunkedRead {
-    /// Examines at most `max` row chains (`scan`) or keys (`key_range`) under at most one
-    /// lock hold of the table and returns the visible rows among them that pass the filter.
-    /// An empty `fetched` with `more == true` is legal.
+    /// Examines at most `max` **units** (`scan`) or keys (`key_range`) under at most one lock
+    /// hold of the table and returns the visible rows among them that pass the filter. A unit
+    /// is one row chain examined, or, in a column-primary scan, one group skipped whole by its
+    /// zone (Phase 25a, the amended contract). `examined_through` is the last sequence examined
+    /// or skipped: it is non-decreasing across calls, at or above every row returned so far,
+    /// and below every row a later call returns; a stream overlays own writes up to it. Two
+    /// implementations of one read may cut chunks differently: only the concatenated rows and
+    /// the final `more = false` are defined. An empty `fetched` with `more == true` is legal.
     ///
     /// # Errors
     ///

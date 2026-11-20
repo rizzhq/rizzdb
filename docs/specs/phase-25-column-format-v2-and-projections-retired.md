@@ -2031,7 +2031,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Implemented (note 4) | `203cdb6` |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Implemented (note 5; two tests deferred, see note) | `d68c23c` |
 | A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5); **`run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4 and required here** (compaction copying by index, cursors holding one group's chunks; coordinator, review of A3–A4 M3); **`compaction_inputs_do_not_fill_the_cache`: a compaction and a GC rewrite over cold runs leave the cache empty, over warm runs its resident set unchanged** (coordinator) | A4 | Implemented (note 6) | `703a2f3`, `92f1186`, `10f5d1e`; review `67650f3` |
-| A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Pending | |
+| A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Implemented (note 7) | |
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Pending | |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending | |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Pending | |
@@ -2657,6 +2657,77 @@ Clarifications made during implementation (added by implementation commits).
        operations too. The test runs seed 23 again (`NEXDB_SEED` overrides) and asserts every
        step and the flag (scan 1 238, install 72, flag 5, validation 13, `IndexReady` 7); seeds
        23 to 28 all pass, and seed 23 under `NEXDB_LSM_TINY=1`.
+
+7. **Item A6a: the scan core** (`crates/nexdb-txn/src/lsm/colscan.rs`; the oracle in
+   `colscan/merge_all.rs`; exit 2).
+   - **Structure.** `LsmColumnScan` keeps three source kinds: memtables and entries-format
+     runs (row-primary tables), always merged per entry, and format-2 runs (one per level-0
+     run, one per deeper level), each at a group boundary (its head the directory's
+     `first_seq`, nothing read) or in a loaded group. Each step of `next_chunk` takes the
+     smallest head and routes it to exactly one path, each its own method and counter:
+     `merge` (step 5), `try_skip` (step 3), and `slice` (step 4) with its three cases,
+     excluded, bulk and local. `continued_head` is step 1's continuation rule (the last
+     sequence of a `continued` group, the first of a `continues` one, including a group whose
+     first sequence is also its last). Dense groups read no sequences chunk (positions
+     `seq − first_seq`; in debug builds their sequences chunk is read unaccounted, G15).
+   - **The merge** decides by the newest entry `≤ T` across the holders. A format-2 winner
+     reserves its output row (a NULL placeholder in each output column, constants pushed at
+     once) and its put index waits in the source's group; `flush` gathers the group's waiting
+     puts with one `ValueChunk::gather` per output slot and writes them in place with the new
+     `Column::set_from` (typed, no `Value`), when the source leaves the group (`settle`, or
+     before a continuation moves on) and at the chunk's end. **Deviation:** a continued
+     sequence's winner found in a group the source then leaves is *captured* (gathered typed
+     into one-row columns) instead of waiting, since its group is released before the
+     cross-source decision. A first draft dropped a non-put winner (a tombstone or an
+     excluded put) at that point; `continued_last_sequence_at_max_1_over_one_source` covers it.
+   - **Bulk and local emission in A6a** (A7 owns late materialization's 1/8 rules): a bulk
+     slice evaluates the filter by `select` over its contiguous put range, a local slice
+     gathers its candidates' filter values and tests them; the kept puts are then gathered
+     for each output slot. Phase 16 constants (a dropped slot reads NULL, a slot at or beyond
+     the group's its default) are pushed as values and decide the filter for the whole group.
+   - **Checks:** values are checked as they are handed out (structural chunks through
+     `chunk_for_scan`, which peeks the cache and never fills it). The fused check is A6b's.
+     Debug builds run `check_skipped` (a skipped group's filter values, read unaccounted) and
+     the dense-group G15 read; there is no separate `check_bulk` (a bulk slice's premise,
+     `clean ∧ max_ts ≤ T`, is the directory's, checked against the chunks when they are read).
+   - **Counters:** `groups_total` at creation; `groups_loaded`, `groups_skipped`,
+     `rows_skipped` (a skipped group's `distinct`, an excluded slice's sequences),
+     `groups_bulk`/`rows_bulk`, `groups_local`/`rows_local` (a group counted once however many
+     slices), `rows_merged`, `rows_examined` (their sum, asserted by every counter test),
+     `rows_emitted`, `chunks_read`, `values_decoded`, `values_boxed` (0 for format-2 cells),
+     `mem_values`, `filter_evaluations`. `RunHandle::chunk_for_scan` no longer counts in
+     `CacheStats::chunks_read` (the point path's counter, as its documentation says).
+   - **The oracle and the contract.** The Phase 15 scan is `MergeAllScan`, built by
+     `LsmColumnScan::merge_all`; `nexdb_txn::testing::with_merge_all_scan` runs a closure's
+     scans on it. `scan_counters_on_todays_merge` (column_tables.rs) now runs on it. The
+     `ChunkedRead` documentation (`table.rs`) carries the amended contract.
+   - **Tests** (`crates/nexdb-txn/src/lsm/colscan_tests.rs`, a module of `lsm::tests` for its
+     fixture): `scan_equals_merge_all` (property, 16 cases × 40 steps: inserts, updates,
+     deletes, delete and reinsert, hot rows continued at `max_group_entries`, freezes,
+     flushes, level-0 compactions, GC prunes; at three snapshots per step, three column sets,
+     four filters and chunk sizes 1, 2, 3, 7 and 1 000, the scan equals the reference's row
+     scan and the LSM's own row scan, `merge_all` equals it too, and the chunk contract holds:
+     `more`, `examined_through` a valid overlay point, at most `max` rows),
+     `compacted_table_scans_without_merge`, `memtable_entry_inside_a_deep_group_merges_one_row`
+     (with `typed_merge_builds_no_value_per_run_cell`'s `values_boxed = 0`),
+     `zone_excluded_isolated_group_reads_no_chunk` (with `skipped_group_is_one_unit`),
+     `zone_excluded_group_with_an_older_overlap_is_merged`,
+     `versions_above_the_snapshot_resolve_locally`, `tombstones_in_an_isolated_group_hide_rows`,
+     `continued_sequence_is_merged_across_groups`,
+     `continued_last_sequence_at_max_1_over_one_source`, `dense_group_reads_no_sequences_chunk`,
+     `non_dense_clean_group_reads_its_sequences`,
+     `excluded_slice_reads_no_filter_chunk_and_counts_sequences` (finding L1 and R2-L6 in one
+     test), `row_primary_lsm_table_merges_every_entry`, `debug_checks_move_no_counter`;
+     `counters_sum_to_rows_examined` is asserted in every counter test. `crates/nexdb-txn/
+     tests/column_scan.rs`: `own_writes_over_bulk_slices`,
+     `dropped_and_added_slots_skip_as_constants`, `scan_memory_is_bounded_with_tiny_groups`
+     (the A6a case: 21 sources, tiny groups, 8 slots, chunks of 16; peak 71 160 bytes against
+     the limit 153 450).
+   - **Mutation check** (each applied alone, the scan tests run): bulk without `max_ts ≤ T`;
+     local deciding by an older entry; a skip that ignores `b`; a slice not bounded at `b`;
+     no continuation rule; a lost non-put winner at a continuation; no flush; the zone ignored;
+     a slice past `max` units; a continued group's slice past its last sequence; the merge
+     taking an older entry; a wrong dense position: each fails at least one test.
 
 ## Review log
 

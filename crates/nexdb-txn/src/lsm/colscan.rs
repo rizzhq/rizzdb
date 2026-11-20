@@ -1,37 +1,116 @@
-//! The columnar scan of an LSM table (Phase 15 spec, "Columnar scan"; decisions 7–9): a
-//! merge by `(sequence asc, ts desc)` over the memtables and every run of the root loaded at
-//! creation, deciding visibility on the sequence, ts and kind sections only and decoding a
-//! block's value columns when one of its entries is a candidate. A block whose zone map
-//! excludes the filter still takes part in the merge (its versions hide older ones: skipping it
-//! could expose an older matching version) but its values are never decoded; its winners are
-//! filtered. Column runs are read with `RunHandle::read_raw` (the file, never inserting:
-//! decision 8; since item A5 the cache holds chunks, not groups); a 13b entries run (an LSM
-//! table's) is read through its cached row-form block.
+//! The columnar scan of an LSM table over run format 2 (Phase 25 spec, "The scan"; ADR 0034
+//! decisions 6–7; item A6a). Sources: each memtable, each level-0 run, one per deeper level.
+//! Each `next_chunk` takes the smallest head `s` of source `S` and decides it by one of four
+//! paths, each counted:
+//!
+//! - **merge** (step 5): several sources hold `s`, `S` is a memtable or an entries run, or `s`
+//!   is a continued sequence of `S`. The newest entry `≤ T` across the holders decides, as in
+//!   Phase 15. A format-2 winner reserves its output position (a placeholder) and is gathered
+//!   into it, one `gather` per (source, group), when the source leaves the group or at the
+//!   chunk's end (R2-M6, R3-M3, R4-L9): no `Value` is built for a run cell.
+//! - **skip** (step 3): `S` is at a group boundary, its next group `g` lies below every other
+//!   head and has no continuation flag, and `g`'s zone (or a constant slot) excludes the
+//!   filter: `g` is passed whole, no chunk read, one unit.
+//! - **excluded slice** (step 4): a slice `[p, q)` of `S`'s group below every other head, whose
+//!   zone excludes the filter: nothing emitted, no further chunk read.
+//! - **bulk** (step 4): such a slice of a clean group with `max_ts ≤ T`: every entry is its
+//!   row's only version, a visible put; emitted by `select` / `decode_range` / `gather`.
+//! - **local** (step 4): such a slice otherwise: per sequence its newest entry `≤ T` decides.
+//!
+//! Step 2's argument (no other source holds a sequence in `[s, b)`, `b` the other heads'
+//! minimum) makes the slice paths equal to the merge (the spec's "Equivalence argument"). Dense
+//! groups (clean, no gaps) read no sequences chunk: positions are `seq − first_seq`. Chunks are
+//! read through `RunHandle::chunk_for_scan` (the cache peeked, never filled). The Phase 15 scan
+//! is kept as [`MergeAllScan`], the oracle.
+
+mod merge_all;
+
+use std::sync::Arc;
 
 use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
-use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec};
-use nexdb_lsm::group::RawGroup;
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec, Zone};
+use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
 use super::{Handle, LsmRoot, row_id};
 
-/// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
-/// the variants' sizes do not matter.
+pub(crate) use merge_all::MergeAllScan;
+
+/// Counters of one scan, handed to the sink when the scan drops (`LsmStats`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ColumnScanStats {
+    pub(crate) blocks_read: u64,
+    /// Bytes of the blocks or chunks read (on disk, cached or not).
+    pub(crate) bytes_read: u64,
+    pub(crate) values_decoded: u64,
+    pub(crate) values_skipped: u64,
+    /// Phase 25: the spec's scan counters (`crate::scan_stats`).
+    pub(crate) scan: crate::ScanStats,
+}
+
+thread_local! {
+    /// Test hook: this thread's table-columns scans use the Phase 15 merge ([`MergeAllScan`]).
+    static MERGE_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// **Test only:** runs `f` with this thread's table-columns scans on the Phase 15 merge (the
+/// oracle of exit 2).
+pub(crate) fn with_merge_all<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MERGE_ALL.with(|m| m.set(self.0));
+        }
+    }
+    let _reset = Reset(MERGE_ALL.with(|m| m.replace(true)));
+    f()
+}
+
+/// Whether this thread's scans use the oracle.
+pub(crate) fn merge_all_forced() -> bool {
+    MERGE_ALL.with(std::cell::Cell::get)
+}
+
+/// The zone of table column `c` among a block's zones (every slot but Json is zoned).
+pub(super) fn zone_of<'z>(
+    specs: &[ColumnSpec],
+    zones: Option<&'z [Zone]>,
+    c: usize,
+) -> Option<&'z Zone> {
+    let zones = zones?;
+    if !nexdb_lsm::colblock::zoned(specs[c].data_type) {
+        return None;
+    }
+    let k = specs[..c]
+        .iter()
+        .filter(|s| nexdb_lsm::colblock::zoned(s.data_type))
+        .count();
+    zones.get(k)
+}
+
+pub(super) fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error {
+    nexdb_core::Error::StorageCorrupted {
+        file: handle.name().to_owned(),
+        offset: 0,
+        reason: format!("block {block}: {reason}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sources
+
+/// One source of the scan. A scan holds at most 21 (memtables, level-0 runs, one per level).
 #[allow(clippy::large_enum_variant)]
 enum Source {
-    /// A memtable (active or frozen): its root and a cursor over `(sequence, ts, entry)`.
+    /// A memtable (active or frozen): always merged per entry.
     Mem(Box<MemSource>),
-    /// A level-0 run, or the sorted, disjoint runs of one level ≥ 1, one block at a time.
-    Runs {
-        runs: Vec<Handle>,
-        run: usize,
-        block: usize,
-        current: Option<RunBlock>,
-        pos: usize,
-    },
+    /// An entries-format run or level (a row-primary LSM table's): always merged per entry.
+    Entries(EntriesSource),
+    /// A format-2 run or level (a column-primary table's).
+    Groups(GroupSource),
 }
 
 /// A memtable source (boxed: a delta root and its cursor are large).
@@ -41,67 +120,136 @@ struct MemSource {
     current: Option<(u64, Timestamp, Option<u32>)>,
 }
 
-/// The block a run source is in.
-struct RunBlock {
-    keys: BlockKeys,
-    /// Put index of each entry (`u32::MAX` for a tombstone).
-    put_of: Vec<u32>,
-    /// A column block's raw bytes and its decoded slots (indexed like `LsmColumnScan::slots`,
-    /// decoded at the block's first candidate).
-    raw: Option<RawGroup>,
-    columns: Option<Vec<Column>>,
-    /// A 13b entries block (an LSM table): values come from its rows.
-    rows: Option<std::sync::Arc<nexdb_lsm::Block>>,
-    /// The filter's zone excludes this block: no value decoded, candidates filtered.
-    excluded: bool,
-    /// The block's zones (column runs), checked against each decoded slot.
-    zones: Option<Vec<nexdb_lsm::colblock::Zone>>,
+/// An entries-format source: its runs in order, one cached block at a time.
+struct EntriesSource {
+    runs: Vec<Handle>,
+    run: usize,
+    /// The next block to load.
+    block: usize,
+    current: Option<(Vec<u64>, Arc<nexdb_lsm::Block>)>,
+    pos: usize,
 }
 
-/// A sequence's newest version at or below the scan's timestamp.
-enum Candidate {
-    /// A tombstone: the row is hidden.
-    Tombstone,
-    /// A put in a block the filter's zone excludes.
-    Filtered,
-    /// A put: the values of `slots`.
-    Values(Vec<Value>),
+/// A format-2 source: its runs in order and the group it is at.
+struct GroupSource {
+    runs: Vec<Handle>,
+    run: usize,
+    /// The group of `runs[run]` the source is at (its boundary) or in (`loaded`).
+    g: usize,
+    loaded: Option<Loaded>,
+    /// The position in the loaded group.
+    pos: usize,
 }
 
-/// Counters of one scan, handed to the sink when the scan drops (`LsmStats`).
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ColumnScanStats {
-    pub(crate) blocks_read: u64,
-    /// Bytes of the blocks read (on disk, cached or not).
-    pub(crate) bytes_read: u64,
-    pub(crate) values_decoded: u64,
-    pub(crate) values_skipped: u64,
-    /// Phase 25 (item A0): the spec's scan counters on today's merge (`crate::scan_stats`).
-    pub(crate) scan: crate::ScanStats,
+/// A loaded group: the chunks the scan has needed so far (read once each, released when the
+/// source leaves the group) and the merge winners waiting for their gather.
+struct Loaded {
+    meta: GroupMeta,
+    /// The sequences chunk (`None` for a dense group: positions are computed).
+    seqs: Option<Arc<CheckedChunk>>,
+    ts: Option<Arc<CheckedChunk>>,
+    kinds: Option<Arc<CheckedChunk>>,
+    /// Per scan slot (`LsmColumnScan::slots`), its chunk once read.
+    chunks: Vec<Option<Arc<CheckedChunk>>>,
+    /// Merge winners: (output row, put index), puts ascending.
+    pending: Vec<(u32, u32)>,
+    /// The first position of the last sequence (a `continued` group's slices stop there).
+    last_start: Option<usize>,
+    counted_bulk: bool,
+    counted_local: bool,
 }
 
-/// The LSM's [`ColumnScan`].
+impl GroupSource {
+    fn handle(&self) -> Option<&Handle> {
+        self.runs.get(self.run)
+    }
+
+    /// The source's head: the sequence at its position, or its next group's `first_seq`.
+    fn head(&self) -> Result<Option<u64>> {
+        let Some(h) = self.handle() else {
+            return Ok(None);
+        };
+        match &self.loaded {
+            Some(l) if self.pos < l.meta.entries as usize => {
+                Ok(Some(seq_at(h, self.g, l, self.pos)?))
+            }
+            // At a loaded group's end: the next group's head (settled before it is used).
+            Some(_) => Ok(self.next_first()),
+            None => Ok(Some(h.groups()[self.g].first_seq)),
+        }
+    }
+
+    /// The first sequence of the group after the current one, if any.
+    fn next_first(&self) -> Option<u64> {
+        let h = self.handle()?;
+        if self.g + 1 < h.groups().len() {
+            return Some(h.groups()[self.g + 1].first_seq);
+        }
+        self.runs.get(self.run + 1).map(|r| r.groups()[0].first_seq)
+    }
+
+    /// Moves to the next group's boundary (the loaded group must be flushed first).
+    fn next_group(&mut self) {
+        self.loaded = None;
+        self.pos = 0;
+        self.g += 1;
+        if self.handle().is_some_and(|h| self.g >= h.groups().len()) {
+            self.run += 1;
+            self.g = 0;
+        }
+    }
+}
+
+/// The sequence at position `i` of loaded group `g` of `h`.
+fn seq_at(h: &RunHandle, g: usize, l: &Loaded, i: usize) -> Result<u64> {
+    match &l.seqs {
+        None => Ok(l.meta.first_seq + i as u64),
+        Some(c) => c.keys().get(i).map_err(|r| corrupt(h, g, &r)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scan
+
+/// The LSM's table-columns scan (`Projection::Columns` over the whole table).
 pub(crate) struct LsmColumnScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _root: crate::sync::Arc<LsmRoot>,
     ts: Timestamp,
-    specs: Option<std::sync::Arc<[ColumnSpec]>>,
+    specs: Option<Arc<[ColumnSpec]>>,
     types: Vec<DataType>,
-    /// Output columns (table column positions); the first `columns` entries of `slots`.
+    /// Output columns: the first `columns` entries of `slots`.
     columns: usize,
-    /// Table column positions decoded per block: the output columns, then the filter column if
-    /// it is not one of them.
+    /// Table column positions read: the output columns, then the filter column if it is not
+    /// one of them.
     slots: Vec<usize>,
     /// The filter: its index in `slots` and its range.
     filter: Option<(usize, ValueRange)>,
-    /// Phase 16, per entry of `slots`: whether the reader's definition drops the slot (it reads
-    /// `Null`), and the slot's default (what a stored row too short to hold it reads).
+    /// Phase 16, per entry of `slots`: whether the reader drops it (reads `Null`), and its
+    /// default (what a group without the slot reads).
     reads: Vec<(bool, Value)>,
-    /// Whether any entry of `reads` is dropped (the override runs only then).
-    any_dropped: bool,
     sources: Vec<Source>,
     stats: ColumnScanStats,
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
+}
+
+/// The output of one `next_chunk`.
+struct Out {
+    row_ids: Vec<RowId>,
+    columns: Vec<Column>,
+}
+
+/// A sequence's deciding entry in one source (the merge).
+enum Winner {
+    /// A tombstone, or a put the zone excludes: the row is not emitted.
+    Hidden,
+    /// A memtable or entries-run put: its values (scan slots).
+    Values(Vec<Value>),
+    /// A put of format-2 source `src`'s loaded group.
+    Group { src: usize, put: u32 },
+    /// A put of a group the source has left (a continued sequence): its values gathered
+    /// typed, one row per scan slot.
+    Captured(Vec<Column>),
 }
 
 impl LsmColumnScan {
@@ -110,7 +258,7 @@ impl LsmColumnScan {
     ///
     /// # Errors
     ///
-    /// A read error of a first block.
+    /// A read error of a first entries block.
     pub(crate) fn new(
         root: crate::sync::Arc<LsmRoot>,
         ts: Timestamp,
@@ -136,6 +284,10 @@ impl LsmColumnScan {
                 (def.is_dropped(id), def.default_of(id).clone())
             })
             .collect();
+        let specs = match format {
+            BlockFormat::Columns(s) => Some(s.clone()),
+            BlockFormat::Entries => None,
+        };
         let mut sources = Vec::new();
         for mem in std::iter::once(&root.mem.rows).chain(root.frozen.iter().map(|f| &f.mem.rows)) {
             let mut cursor = mem.cursor(None);
@@ -147,30 +299,39 @@ impl LsmColumnScan {
             })));
         }
         let levels = root.version.rows();
-        for run in levels.level(0) {
-            sources.push(Source::Runs {
-                runs: vec![run.clone()],
-                run: 0,
-                block: 0,
-                current: None,
-                pos: 0,
-            });
-        }
+        let mut run_sources: Vec<Vec<Handle>> =
+            levels.level(0).iter().map(|r| vec![r.clone()]).collect();
         for l in 1..nexdb_lsm::LEVELS {
             if !levels.level(l).is_empty() {
-                sources.push(Source::Runs {
-                    runs: levels.level(l).to_vec(),
+                run_sources.push(levels.level(l).to_vec());
+            }
+        }
+        let mut stats = ColumnScanStats::default();
+        for runs in run_sources {
+            if specs.is_some() {
+                debug_assert!(
+                    runs.iter().all(|r| !r.groups().is_empty()),
+                    "a column-primary table's row runs are format 2"
+                );
+                stats.scan.groups_total +=
+                    runs.iter().map(|r| r.groups().len() as u64).sum::<u64>();
+                sources.push(Source::Groups(GroupSource {
+                    runs,
+                    run: 0,
+                    g: 0,
+                    loaded: None,
+                    pos: 0,
+                }));
+            } else {
+                sources.push(Source::Entries(EntriesSource {
+                    runs,
                     run: 0,
                     block: 0,
                     current: None,
                     pos: 0,
-                });
+                }));
             }
         }
-        let specs = match format {
-            BlockFormat::Columns(s) => Some(s.clone()),
-            BlockFormat::Entries => None,
-        };
         let mut scan = Self {
             _root: root,
             ts,
@@ -179,404 +340,946 @@ impl LsmColumnScan {
             columns: columns.len(),
             slots,
             filter,
-            any_dropped: reads.iter().any(|(dropped, _)| *dropped),
             reads,
             sources,
-            stats: ColumnScanStats::default(),
+            stats,
             sink,
         };
         for i in 0..scan.sources.len() {
-            scan.fill(i)?;
+            scan.fill_entries(i)?;
         }
         Ok(scan)
     }
 
-    /// Makes run source `i`'s current block hold its next entry (reading the next block or
-    /// run when the current one is exhausted); a no-op for a memtable or at the end.
-    fn fill(&mut self, i: usize) -> Result<()> {
-        loop {
-            let Source::Runs {
-                runs,
-                run,
-                block,
-                current,
-                pos,
-            } = &mut self.sources[i]
-            else {
-                return Ok(());
-            };
-            if current
-                .as_ref()
-                .is_some_and(|b| *pos < b.keys.sequences.len())
-            {
-                return Ok(());
-            }
-            *current = None;
-            *pos = 0;
-            let Some(handle) = runs.get(*run).cloned() else {
-                return Ok(());
-            };
-            if *block >= handle.block_count() {
-                *run += 1;
-                *block = 0;
-                continue;
-            }
-            let b = *block;
-            *block += 1;
-            let loaded = self.load_block(&handle, b)?;
-            let Source::Runs { current, .. } = &mut self.sources[i] else {
-                unreachable!("a run source")
-            };
-            *current = Some(loaded);
-        }
+    /// The Phase 15 scan of the same read (the oracle; `#[doc(hidden)]` in spirit).
+    ///
+    /// # Errors
+    ///
+    /// As [`MergeAllScan::new`].
+    pub(crate) fn merge_all(
+        root: crate::sync::Arc<LsmRoot>,
+        ts: Timestamp,
+        format: &BlockFormat,
+        def: &nexdb_core::TableDef,
+        columns: &[usize],
+        filter: Option<(usize, ValueRange)>,
+        sink: Box<dyn Fn(ColumnScanStats) + Send>,
+    ) -> Result<MergeAllScan> {
+        MergeAllScan::new(root, ts, format, def, columns, filter, sink)
     }
 
-    fn load_block(&mut self, handle: &RunHandle, b: usize) -> Result<RunBlock> {
-        let Some(specs) = self.specs.clone() else {
-            // An entries run (an LSM table's): the cached row-form block.
-            let block = handle.block(b)?;
-            let n = block.len();
-            let mut keys = BlockKeys {
-                sequences: Vec::with_capacity(n),
-                ts: Vec::with_capacity(n),
-                puts: Vec::with_capacity(n),
+    // ----- entries sources --------------------------------------------------------------
+
+    /// Makes entries source `i` hold its next entry (loading its next block or run); a no-op
+    /// for other sources or at the end.
+    fn fill_entries(&mut self, i: usize) -> Result<()> {
+        loop {
+            let Source::Entries(e) = &mut self.sources[i] else {
+                return Ok(());
             };
-            for i in 0..n {
-                keys.sequences
-                    .push(nexdb_lsm::key::row_sequence(block.key(i)).expect("row keys"));
-                keys.ts.push(block.ts(i));
-                keys.puts.push(block.is_put(i));
+            if e.current.as_ref().is_some_and(|(s, _)| e.pos < s.len()) {
+                return Ok(());
             }
+            e.current = None;
+            e.pos = 0;
+            let Some(handle) = e.runs.get(e.run).cloned() else {
+                return Ok(());
+            };
+            if e.block >= handle.block_count() {
+                e.run += 1;
+                e.block = 0;
+                continue;
+            }
+            let b = e.block;
+            e.block += 1;
+            let block = handle.block(b)?;
+            let seqs = (0..block.len())
+                .map(|k| nexdb_lsm::key::row_sequence(block.key(k)).expect("row keys"))
+                .collect();
             self.stats.blocks_read += 1;
             self.stats.scan.chunks_read += 1;
             self.stats.bytes_read += block.encoded_len() as u64;
-            return Ok(RunBlock {
-                put_of: Vec::new(),
-                keys,
-                raw: None,
-                columns: None,
-                rows: Some(block),
-                excluded: false,
-                zones: None,
-            });
-        };
-        let raw = handle.read_raw(b)?;
-        self.stats.blocks_read += 1;
-        self.stats.scan.chunks_read += 1;
-        self.stats.bytes_read += raw.encoded_len() as u64;
-        let keys = raw.decode_keys().map_err(|r| corrupt(handle, b, &r))?;
-        handle.check_keys(b, &keys)?;
-        let mut put_of = Vec::with_capacity(keys.puts.len());
-        let mut j = 0u32;
-        for p in &keys.puts {
-            if *p {
-                put_of.push(j);
-                j += 1;
-            } else {
-                put_of.push(u32::MAX);
-            }
+            let Source::Entries(e) = &mut self.sources[i] else {
+                unreachable!("an entries source")
+            };
+            e.current = Some((seqs, block));
         }
-        // Phase 16: a filter on a slot the block does not hold, or on a dropped slot, tests
-        // the value every put of the block reads there (the default, or `Null`).
-        let constant = self.filter.as_ref().and_then(|(k, range)| {
-            let (dropped, default) = &self.reads[*k];
-            if *dropped {
-                Some(!range.matches(&Value::Null))
-            } else if range.column.index() >= raw.slots() {
-                Some(!range.matches(default))
-            } else {
-                None
-            }
-        });
-        let excluded = constant.unwrap_or_else(|| {
-            self.filter.as_ref().is_some_and(|(_, range)| {
-                zone_of(&specs, handle.zones(b), range.column.index())
-                    .is_some_and(|z| !z.may_match(range))
-            })
-        });
-        if excluded {
-            self.stats.values_skipped += (j as u64) * self.slots.len() as u64;
-            #[cfg(debug_assertions)]
-            if constant.is_none() {
-                Self::check_excluded(handle, b, &raw, &specs, self.filter.as_ref().map(|f| &f.1))?;
-            }
-        }
-        Ok(RunBlock {
-            keys,
-            put_of,
-            raw: Some(raw),
-            columns: None,
-            rows: None,
-            excluded,
-            zones: handle.zones(b).map(<[_]>::to_vec),
+    }
+
+    // ----- heads ----------------------------------------------------------------------
+
+    /// Source `i`'s head sequence, `None` at its end.
+    fn head(&self, i: usize) -> Result<Option<u64>> {
+        Ok(match &self.sources[i] {
+            Source::Mem(m) => m.current.map(|(s, _, _)| s),
+            Source::Entries(e) => e.current.as_ref().map(|(s, _)| s[e.pos]),
+            Source::Groups(g) => return g.head(),
         })
     }
 
-    /// Debug builds: a block the zone excludes really has no value in the filter's range.
-    #[cfg(debug_assertions)]
-    fn check_excluded(
-        handle: &RunHandle,
-        b: usize,
-        raw: &RawGroup,
-        specs: &[ColumnSpec],
-        range: Option<&ValueRange>,
+    /// Moves every format-2 source that ended its loaded group on to the next boundary,
+    /// gathering its pending winners first (they release its chunks; R3-M3).
+    fn settle(&mut self, out: &mut Out) -> Result<()> {
+        for i in 0..self.sources.len() {
+            let Source::Groups(g) = &self.sources[i] else {
+                continue;
+            };
+            if g.loaded
+                .as_ref()
+                .is_some_and(|l| g.pos >= l.meta.entries as usize)
+            {
+                self.flush(i, out)?;
+                let Source::Groups(g) = &mut self.sources[i] else {
+                    unreachable!()
+                };
+                g.next_group();
+            }
+        }
+        Ok(())
+    }
+
+    // ----- chunk access ---------------------------------------------------------------
+
+    /// Chunk `c` of source `i`'s loaded group, read once (structurally checked unless cached).
+    fn chunk(&mut self, i: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        let l = g.loaded.as_mut().expect("a loaded group");
+        let cell = match c {
+            ChunkId::Sequences => &mut l.seqs,
+            ChunkId::Timestamps => &mut l.ts,
+            ChunkId::Kinds => &mut l.kinds,
+            ChunkId::Slot(_) => unreachable!("slot chunks are read by `slot_chunk`"),
+        };
+        if let Some(chunk) = cell {
+            return Ok(chunk.clone());
+        }
+        let h = &g.runs[g.run];
+        let chunk = h.chunk_for_scan(g.g, c)?;
+        self.stats.scan.chunks_read += 1;
+        self.stats.bytes_read += h.groups()[g.g].chunk_range(c).len() as u64;
+        *cell = Some(chunk.clone());
+        Ok(chunk)
+    }
+
+    /// The chunk of scan slot `k` in source `i`'s loaded group, or the constant every put of
+    /// the group reads there (Phase 16: a dropped slot reads `Null`, a slot at or beyond the
+    /// group's reads its default).
+    fn slot(&mut self, i: usize, k: usize) -> Result<SlotRead> {
+        let (dropped, default) = &self.reads[k];
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        let l = g.loaded.as_mut().expect("a loaded group");
+        let c = self.slots[k];
+        if *dropped {
+            return Ok(SlotRead::Constant(Value::Null));
+        }
+        if c >= usize::from(l.meta.slots) {
+            return Ok(SlotRead::Constant(default.clone()));
+        }
+        if let Some(chunk) = &l.chunks[k] {
+            return Ok(SlotRead::Chunk(chunk.clone()));
+        }
+        let h = &g.runs[g.run];
+        let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
+        let chunk = h.chunk_for_scan(g.g, id)?;
+        self.stats.scan.chunks_read += 1;
+        self.stats.bytes_read += l.meta.chunk_range(id).len() as u64;
+        l.chunks[k] = Some(chunk.clone());
+        Ok(SlotRead::Chunk(chunk))
+    }
+
+    /// Whether the filter excludes every put of `meta`'s group: a constant slot that fails it,
+    /// or a zone that excludes it.
+    fn excludes(&self, meta: &GroupMeta) -> bool {
+        let Some((k, range)) = &self.filter else {
+            return false;
+        };
+        let (dropped, default) = &self.reads[*k];
+        let c = self.slots[*k];
+        if *dropped {
+            return !range.matches(&Value::Null);
+        }
+        if c >= usize::from(meta.slots) {
+            return !range.matches(default);
+        }
+        let specs = self.specs.as_ref().expect("a column table");
+        meta.zone(specs, c).is_some_and(|z| !z.may_match(range))
+    }
+
+    /// Loads source `i`'s group at its boundary (`groups_loaded`; the sequences chunk is read
+    /// unless the group is dense).
+    fn load(&mut self, i: usize) -> Result<()> {
+        let n_slots = self.slots.len();
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        debug_assert!(g.loaded.is_none(), "a group loaded at its boundary");
+        let h = g.runs[g.run].clone();
+        let meta = h.groups()[g.g].clone();
+        let dense = meta.dense();
+        g.loaded = Some(Loaded {
+            meta,
+            seqs: None,
+            ts: None,
+            kinds: None,
+            chunks: vec![None; n_slots],
+            pending: Vec::new(),
+            last_start: None,
+            counted_bulk: false,
+            counted_local: false,
+        });
+        g.pos = 0;
+        let gi = g.g;
+        self.stats.scan.groups_loaded += 1;
+        self.stats.blocks_read += 1;
+        if dense {
+            // Debug builds (G15, R3-H2): a dense group's sequences are `first_seq + i`.
+            #[cfg(debug_assertions)]
+            h.read_chunk_unaccounted(gi, ChunkId::Sequences)?;
+        } else {
+            self.chunk(i, ChunkId::Sequences)?;
+        }
+        Ok(())
+    }
+
+    /// The first position at or after `from` in source `i`'s loaded group whose sequence is
+    /// `≥ v` (`entries` if none).
+    fn position(&self, i: usize, from: usize, v: u64) -> Result<usize> {
+        let Source::Groups(g) = &self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        let l = g.loaded.as_ref().expect("a loaded group");
+        let n = l.meta.entries as usize;
+        match &l.seqs {
+            None => Ok(usize::try_from(v.saturating_sub(l.meta.first_seq))
+                .unwrap_or(usize::MAX)
+                .clamp(from, n)),
+            Some(c) => c
+                .keys()
+                .gallop(from, v)
+                .map_err(|r| corrupt(&g.runs[g.run], g.g, &r)),
+        }
+    }
+
+    fn seq(&self, i: usize, pos: usize) -> Result<u64> {
+        let Source::Groups(g) = &self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        seq_at(&g.runs[g.run], g.g, g.loaded.as_ref().expect("loaded"), pos)
+    }
+
+    /// Entry `pos`'s timestamp and put index (`None`: a tombstone) in source `i`'s loaded
+    /// group.
+    fn entry(&mut self, i: usize, pos: usize) -> Result<(Timestamp, Option<u32>)> {
+        let (clean, max_ts, min_ts) = {
+            let Source::Groups(g) = &self.sources[i] else {
+                unreachable!()
+            };
+            let m = &g.loaded.as_ref().expect("loaded").meta;
+            (m.clean, m.max_ts, m.min_ts)
+        };
+        let ts = if clean && min_ts == max_ts {
+            max_ts
+        } else {
+            let c = self.chunk(i, ChunkId::Timestamps)?;
+            Timestamp::new(c.keys().get(pos).map_err(|r| self.corrupt_in(i, &r))?)
+        };
+        if clean {
+            return Ok((ts, Some(u32::try_from(pos).expect("≤ 2^20"))));
+        }
+        let k = self.chunk(i, ChunkId::Kinds)?;
+        let kinds = k.kinds();
+        let put = kinds
+            .is_put(pos)
+            .then(|| u32::try_from(kinds.rank(pos)).expect("≤ 2^20"));
+        Ok((ts, put))
+    }
+
+    fn corrupt_in(&self, i: usize, reason: &str) -> nexdb_core::Error {
+        let Source::Groups(g) = &self.sources[i] else {
+            unreachable!()
+        };
+        corrupt(&g.runs[g.run], g.g, reason)
+    }
+
+    // ----- emission -------------------------------------------------------------------
+
+    /// Emits the puts `puts` (ascending) of source `i`'s loaded group, with their positions'
+    /// row ids, keeping those that pass the filter: the filter slot first (`select` over a
+    /// contiguous range, else `gather`), then every output slot at the kept puts.
+    fn emit_puts(
+        &mut self,
+        i: usize,
+        puts: &[u32],
+        positions: &[usize],
+        contiguous: bool,
+        out: &mut Out,
     ) -> Result<()> {
-        let Some(range) = range else {
+        if puts.is_empty() {
+            return Ok(());
+        }
+        // The filter: which of `puts` pass (indices into `puts`).
+        let mut kept: Vec<usize> = (0..puts.len()).collect();
+        if let Some((k, range)) = self.filter.clone() {
+            match self.slot(i, k)? {
+                SlotRead::Constant(v) => {
+                    // Not excluded (else no emission): a constant that passes.
+                    debug_assert!(range.matches(&v), "an excluding constant emits nothing");
+                }
+                SlotRead::Chunk(chunk) => {
+                    let vc = chunk.slot();
+                    let mut sel = Vec::new();
+                    if contiguous {
+                        let within = puts[0] as usize..puts[puts.len() - 1] as usize + 1;
+                        self.stats.values_decoded += within.len() as u64;
+                        self.stats.scan.filter_evaluations += vc
+                            .select(&range, within, &mut sel, None)
+                            .map_err(|r| self.corrupt_in(i, &r))?;
+                        let first = puts[0];
+                        kept = sel.iter().map(|j| (j - first) as usize).collect();
+                    } else {
+                        let mut col = Column::with_capacity(vc.spec().data_type, puts.len());
+                        vc.gather(puts, &mut col)
+                            .map_err(|r| self.corrupt_in(i, &r))?;
+                        self.stats.values_decoded += puts.len() as u64;
+                        kept.clear();
+                        for (x, _) in puts.iter().enumerate() {
+                            if !col.validity[x] {
+                                continue;
+                            }
+                            self.stats.scan.filter_evaluations += 1;
+                            if range.matches(&col.get(x)) {
+                                kept.push(x);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kept_puts: Vec<u32> = kept.iter().map(|x| puts[*x]).collect();
+        for x in &kept {
+            out.row_ids.push(row_id(self.seq(i, positions[*x])?));
+        }
+        self.stats.scan.rows_emitted += kept.len() as u64;
+        for k in 0..self.columns {
+            match self.slot(i, k)? {
+                SlotRead::Constant(v) => {
+                    for _ in 0..kept_puts.len() {
+                        out.columns[k].push(&v);
+                    }
+                }
+                SlotRead::Chunk(chunk) => {
+                    let vc = chunk.slot();
+                    vc.gather(&kept_puts, &mut out.columns[k])
+                        .map_err(|r| self.corrupt_in(i, &r))?;
+                    self.stats.values_decoded += kept_puts.len() as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gathers source `i`'s pending merge winners into their reserved output positions.
+    fn flush(&mut self, i: usize, out: &mut Out) -> Result<()> {
+        let pending = {
+            let Source::Groups(g) = &mut self.sources[i] else {
+                return Ok(());
+            };
+            match g.loaded.as_mut() {
+                Some(l) if !l.pending.is_empty() => std::mem::take(&mut l.pending),
+                _ => return Ok(()),
+            }
+        };
+        let puts: Vec<u32> = pending.iter().map(|(_, j)| *j).collect();
+        for k in 0..self.columns {
+            if let SlotRead::Chunk(chunk) = self.slot(i, k)? {
+                let vc = chunk.slot();
+                let mut col = Column::with_capacity(vc.spec().data_type, puts.len());
+                vc.gather(&puts, &mut col)
+                    .map_err(|r| self.corrupt_in(i, &r))?;
+                self.stats.values_decoded += puts.len() as u64;
+                for (x, (row, _)) in pending.iter().enumerate() {
+                    out.columns[k].set_from(*row as usize, &col, x);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ----- the paths ------------------------------------------------------------------
+
+    /// Step 5: merges sequence `s` across every source holding it. Returns the units (1).
+    fn merge(&mut self, s: u64, out: &mut Out) -> Result<()> {
+        let mut best: Option<(Timestamp, Winner)> = None;
+        for i in 0..self.sources.len() {
+            if self.head(i)? != Some(s) {
+                continue;
+            }
+            if let Some((t, w)) = self.consume(i, s, best.as_ref().map(|(t, _)| *t), out)? {
+                best = Some((t, w));
+            }
+        }
+        self.stats.scan.rows_merged += 1;
+        self.stats.scan.rows_examined += 1;
+        let Some((_, winner)) = best else {
             return Ok(());
         };
-        let c = range.column.index();
-        let col = raw
-            .decode_column(c, specs[c], None)
-            .map_err(|r| corrupt(handle, b, &r))?;
+        self.emit_winner(winner, s, out)
+    }
+
+    /// Consumes source `i`'s entries of `s`, returning its newest entry `≤ T` if it is newer
+    /// than `newer_than`.
+    fn consume(
+        &mut self,
+        i: usize,
+        s: u64,
+        newer_than: Option<Timestamp>,
+        out: &mut Out,
+    ) -> Result<Option<(Timestamp, Winner)>> {
+        let better = |t: Timestamp, ts: Timestamp| t <= ts && newer_than.is_none_or(|b| t > b);
+        match &mut self.sources[i] {
+            Source::Mem(m) => {
+                let mut found = None;
+                while let Some((q, t, e)) = m.current {
+                    if q != s {
+                        break;
+                    }
+                    if found.is_none() && better(t, self.ts) {
+                        found = Some((t, e));
+                    }
+                    m.current = m.cursor.next();
+                }
+                let Some((t, e)) = found else {
+                    return Ok(None);
+                };
+                let w = match e {
+                    None => Winner::Hidden,
+                    Some(e) => {
+                        let width = m.root.segment.types().len();
+                        self.stats.values_decoded += self.slots.len() as u64;
+                        self.stats.scan.mem_values += self.slots.len() as u64;
+                        Winner::Values(
+                            self.slots
+                                .iter()
+                                .zip(&self.reads)
+                                .map(|(c, (dropped, d))| {
+                                    if *dropped {
+                                        Value::Null
+                                    } else if *c < width {
+                                        m.root.value_of(*c, e)
+                                    } else {
+                                        d.clone()
+                                    }
+                                })
+                                .collect(),
+                        )
+                    }
+                };
+                Ok(Some((t, w)))
+            }
+            Source::Entries(_) => {
+                let mut found = None;
+                loop {
+                    let Source::Entries(e) = &mut self.sources[i] else {
+                        unreachable!()
+                    };
+                    let Some((seqs, block)) = &e.current else {
+                        break;
+                    };
+                    if seqs[e.pos] != s {
+                        break;
+                    }
+                    let t = block.ts(e.pos);
+                    if found.is_none() && better(t, self.ts) {
+                        let w = if block.is_put(e.pos) {
+                            let values = block
+                                .value_columns(e.pos, &self.slots)
+                                .map_err(|r| {
+                                    e.runs[e.run].corrupt_block(e.block.saturating_sub(1), r)
+                                })?
+                                .expect("a put of the row tree");
+                            self.stats.values_decoded += self.slots.len() as u64;
+                            self.stats.scan.values_boxed += self.slots.len() as u64;
+                            Winner::Values(
+                                values
+                                    .into_iter()
+                                    .zip(&self.reads)
+                                    .map(|(v, (dropped, d))| {
+                                        if *dropped {
+                                            Value::Null
+                                        } else {
+                                            v.unwrap_or_else(|| d.clone())
+                                        }
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            Winner::Hidden
+                        };
+                        found = Some((t, w));
+                    }
+                    e.pos += 1;
+                    self.fill_entries(i)?;
+                }
+                Ok(found)
+            }
+            Source::Groups(_) => self.consume_group(i, s, newer_than, out),
+        }
+    }
+
+    /// [`LsmColumnScan::consume`] of a format-2 source, across a continuation: the group is
+    /// loaded at its boundary; on reaching the end of a `continued` group the source moves
+    /// into the next group, capturing a winner found in the group it leaves.
+    fn consume_group(
+        &mut self,
+        i: usize,
+        s: u64,
+        newer_than: Option<Timestamp>,
+        out: &mut Out,
+    ) -> Result<Option<(Timestamp, Winner)>> {
+        let mut found: Option<(Timestamp, Winner)> = None;
+        loop {
+            let at_boundary = matches!(&self.sources[i], Source::Groups(g) if g.loaded.is_none());
+            if at_boundary {
+                self.load(i)?;
+            }
+            let (n, continued, excluded) = {
+                let Source::Groups(g) = &self.sources[i] else {
+                    unreachable!()
+                };
+                let m = &g.loaded.as_ref().expect("loaded").meta;
+                (m.entries as usize, m.continued, self.excludes(m))
+            };
+            loop {
+                let pos = match &self.sources[i] {
+                    Source::Groups(g) => g.pos,
+                    _ => unreachable!(),
+                };
+                if pos >= n || self.seq(i, pos)? != s {
+                    break;
+                }
+                if found.is_none() {
+                    let (t, put) = self.entry(i, pos)?;
+                    if t <= self.ts && newer_than.is_none_or(|b| t > b) {
+                        let w = match put {
+                            None => Winner::Hidden,
+                            Some(_) if excluded => {
+                                // A put the zone excludes: not decoded.
+                                self.stats.values_skipped += self.slots.len() as u64;
+                                Winner::Hidden
+                            }
+                            Some(j) => Winner::Group { src: i, put: j },
+                        };
+                        found = Some((t, w));
+                    }
+                }
+                if let Source::Groups(g) = &mut self.sources[i] {
+                    g.pos += 1;
+                }
+            }
+            let pos = match &self.sources[i] {
+                Source::Groups(g) => g.pos,
+                _ => unreachable!(),
+            };
+            // A continued sequence goes on in the next group (R2-M3): capture a winner of this
+            // group, then leave it.
+            if pos >= n && continued {
+                found = match found.take() {
+                    Some((t, Winner::Group { src, put })) => {
+                        Some((t, Winner::Captured(self.capture(src, put)?)))
+                    }
+                    // A tombstone or an excluded put stays the source's decision.
+                    other => other,
+                };
+                // Earlier merge winners of the group are gathered before it is left.
+                self.flush(i, out)?;
+                let Source::Groups(g) = &mut self.sources[i] else {
+                    unreachable!()
+                };
+                g.next_group();
+                if g.head()? == Some(s) {
+                    continue;
+                }
+            }
+            return Ok(found);
+        }
+    }
+
+    /// Put `put` of source `i`'s loaded group as one-row typed columns per scan slot (a
+    /// continued sequence's winner in a group the source leaves before the decision).
+    fn capture(&mut self, i: usize, put: u32) -> Result<Vec<Column>> {
+        let mut cols = Vec::with_capacity(self.slots.len());
+        for k in 0..self.slots.len() {
+            let t = self.types[self.slots[k]];
+            let mut col = Column::with_capacity(t, 1);
+            match self.slot(i, k)? {
+                SlotRead::Constant(v) => col.push(&v),
+                SlotRead::Chunk(chunk) => {
+                    chunk
+                        .slot()
+                        .gather(&[put], &mut col)
+                        .map_err(|r| self.corrupt_in(i, &r))?;
+                    self.stats.values_decoded += 1;
+                }
+            }
+            cols.push(col);
+        }
+        Ok(cols)
+    }
+
+    /// Emits the merge's winner of `s` if it passes the filter.
+    fn emit_winner(&mut self, winner: Winner, s: u64, out: &mut Out) -> Result<()> {
+        match winner {
+            Winner::Hidden => Ok(()),
+            Winner::Values(values) => {
+                if let Some((k, range)) = &self.filter {
+                    self.stats.scan.filter_evaluations += 1;
+                    if !range.matches(&values[*k]) {
+                        return Ok(());
+                    }
+                }
+                out.row_ids.push(row_id(s));
+                self.stats.scan.rows_emitted += 1;
+                for (col, v) in out.columns.iter_mut().zip(&values) {
+                    col.push(v);
+                }
+                Ok(())
+            }
+            Winner::Captured(cols) => {
+                if let Some((k, range)) = &self.filter {
+                    self.stats.scan.filter_evaluations += 1;
+                    if !range.matches(&cols[*k].get(0)) {
+                        return Ok(());
+                    }
+                }
+                out.row_ids.push(row_id(s));
+                self.stats.scan.rows_emitted += 1;
+                for (o, col) in out.columns.iter_mut().zip(&cols) {
+                    o.push_from(col, 0);
+                }
+                Ok(())
+            }
+            Winner::Group { src, put } => {
+                if let Some((k, range)) = self.filter.clone() {
+                    let pass = match self.slot(src, k)? {
+                        SlotRead::Constant(v) => range.matches(&v),
+                        SlotRead::Chunk(chunk) => {
+                            let vc = chunk.slot();
+                            let mut sel = Vec::new();
+                            self.stats.values_decoded += 1;
+                            let p = put as usize;
+                            self.stats.scan.filter_evaluations += vc
+                                .select(&range, p..p + 1, &mut sel, None)
+                                .map_err(|r| self.corrupt_in(src, &r))?;
+                            !sel.is_empty()
+                        }
+                    };
+                    if !pass {
+                        return Ok(());
+                    }
+                }
+                let row = u32::try_from(out.row_ids.len()).expect("a chunk's rows fit u32");
+                out.row_ids.push(row_id(s));
+                self.stats.scan.rows_emitted += 1;
+                // Reserve the row: constants now, chunk slots at the flush.
+                for k in 0..self.columns {
+                    match self.slot(src, k)? {
+                        SlotRead::Constant(v) => out.columns[k].push(&v),
+                        SlotRead::Chunk(_) => out.columns[k].push(&Value::Null),
+                    }
+                }
+                let Source::Groups(g) = &mut self.sources[src] else {
+                    unreachable!()
+                };
+                g.loaded
+                    .as_mut()
+                    .expect("the winner's group is loaded")
+                    .pending
+                    .push((row, put));
+                Ok(())
+            }
+        }
+    }
+
+    /// Step 3: whether source `i`, at a boundary, skips its next group whole (isolated below
+    /// `b`, no continuation, the filter excluded). Counts the skip.
+    fn try_skip(&mut self, i: usize, b: u64) -> Result<bool> {
+        let Source::Groups(g) = &self.sources[i] else {
+            return Ok(false);
+        };
+        let h = g.runs[g.run].clone();
+        let gi = g.g;
+        let meta = &h.groups()[gi];
+        if meta.last_seq >= b || meta.continues || meta.continued || !self.excludes(meta) {
+            return Ok(false);
+        }
+        #[cfg(debug_assertions)]
+        self.check_skipped(&h, gi)?;
+        self.stats.scan.groups_skipped += 1;
+        self.stats.scan.rows_skipped += u64::from(meta.distinct);
+        self.stats.scan.rows_examined += u64::from(meta.distinct);
+        self.stats.values_skipped += u64::from(meta.puts) * self.slots.len() as u64;
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!()
+        };
+        g.next_group();
+        Ok(true)
+    }
+
+    /// Debug builds: a skipped group's puts really fail the filter (read without the cache or
+    /// counters, finding M8).
+    #[cfg(debug_assertions)]
+    fn check_skipped(&self, h: &RunHandle, g: usize) -> Result<()> {
+        let Some((k, range)) = &self.filter else {
+            return Ok(());
+        };
+        let c = self.slots[*k];
+        let meta = &h.groups()[g];
+        if self.reads[*k].0 || c >= usize::from(meta.slots) {
+            return Ok(()); // a constant: `excludes` tested it
+        }
+        let chunk = h.read_chunk_unaccounted(g, ChunkId::Slot(u16::try_from(c).expect("u16")))?;
+        let vc = chunk.slot();
+        let mut col = Column::with_capacity(vc.spec().data_type, vc.len());
+        vc.decode_range(0..vc.len(), &mut col, None)
+            .map_err(|r| corrupt(h, g, &r))?;
         for j in 0..col.len() {
             assert!(
                 !range.matches(&col.get(j)),
-                "a zone-excluded block of {} holds a matching value",
-                handle.name()
+                "a skipped group of {} holds a matching value",
+                h.name()
             );
         }
         Ok(())
     }
 
-    /// The current `(sequence, ts)` of source `i`, `None` at its end.
-    fn head(&self, i: usize) -> Option<(u64, Timestamp)> {
-        match &self.sources[i] {
-            Source::Mem(m) => m.current.map(|(s, t, _)| (s, t)),
-            Source::Runs { current, pos, .. } => current
-                .as_ref()
-                .map(|b| (b.keys.sequences[*pos], b.keys.ts[*pos])),
-        }
-    }
-
-    /// Moves source `i` past its current entry.
-    fn advance(&mut self, i: usize) -> Result<()> {
-        match &mut self.sources[i] {
-            Source::Mem(m) => {
-                m.current = m.cursor.next();
-                Ok(())
-            }
-            Source::Runs { pos, .. } => {
-                *pos += 1;
-                self.fill(i)
-            }
-        }
-    }
-
-    /// The candidate of source `i`'s current entry (values read now, while its block is
-    /// current).
-    fn candidate(&mut self, i: usize) -> Result<Candidate> {
-        // Disjoint borrows: no clone of the slot list per candidate (code review of 3a–3b).
-        let Self {
-            sources,
-            slots,
-            specs,
-            stats,
-            reads,
-            any_dropped,
-            ..
-        } = self;
-        let out = match &mut sources[i] {
-            Source::Mem(m) => match m.current.expect("a head").2 {
-                None => Candidate::Tombstone,
-                Some(e) => {
-                    stats.values_decoded += slots.len() as u64;
-                    stats.scan.mem_values += slots.len() as u64;
-                    // Phase 16: a memtable generation older than an `ADD COLUMN` has fewer
-                    // columns; its rows read the default there.
-                    let width = m.root.segment.types().len();
-                    Candidate::Values(
-                        slots
-                            .iter()
-                            .zip(reads.iter())
-                            .map(|(c, (_, d))| {
-                                if *c < width {
-                                    m.root.value_of(*c, e)
-                                } else {
-                                    d.clone()
-                                }
-                            })
-                            .collect(),
-                    )
-                }
-            },
-            Source::Runs {
-                current,
-                pos,
-                runs,
-                run,
-                block,
-            } => {
-                let b = current.as_mut().expect("a head");
-                if !b.keys.puts[*pos] {
-                    Candidate::Tombstone
-                } else if let Some(rows) = &b.rows {
-                    // Phase 21: only the scanned slots are decoded (item 7); corrupt bytes under
-                    // a valid CRC are an error naming the run and the block (`block` is already
-                    // the next one).
-                    let values = rows
-                        .value_columns(*pos, slots)
-                        .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?
-                        .expect("a put of the row tree");
-                    stats.values_decoded += slots.len() as u64;
-                    stats.scan.values_boxed += slots.len() as u64;
-                    Candidate::Values(
-                        values
-                            .into_iter()
-                            .zip(reads.iter())
-                            .map(|(v, (_, d))| v.unwrap_or_else(|| d.clone()))
-                            .collect(),
-                    )
-                } else if b.excluded {
-                    Candidate::Filtered
-                } else {
-                    if b.columns.is_none() {
-                        let specs = specs.as_ref().expect("a column run");
-                        let raw = b.raw.as_ref().expect("a column block");
-                        let mut cols = Vec::with_capacity(slots.len());
-                        for (c, (dropped, default)) in slots.iter().zip(reads.iter()) {
-                            // Phase 16: a slot the block does not hold (rows stored before an
-                            // `ADD COLUMN`) reads the default, a dropped one `Null`; neither
-                            // is decoded.
-                            if *c >= raw.slots() || *dropped {
-                                let v = if *dropped { &Value::Null } else { default };
-                                let mut col = nexdb_core::Column::with_capacity(
-                                    specs[*c].data_type,
-                                    raw.puts(),
-                                );
-                                for _ in 0..raw.puts() {
-                                    col.push(v);
-                                }
-                                cols.push(col);
-                                continue;
-                            }
-                            // The slot's zone is checked against its values (C11) as the
-                            // block is decoded, in release builds too.
-                            let zone = zone_of(specs, b.zones.as_deref(), *c);
-                            let col = raw
-                                .decode_column(*c, specs[*c], zone)
-                                .map_err(|r| corrupt(&runs[*run], block.saturating_sub(1), &r))?;
-                            stats.values_decoded += col.len() as u64;
-                            cols.push(col);
-                        }
-                        b.columns = Some(cols);
-                    }
-                    let j = b.put_of[*pos] as usize;
-                    let cols = b.columns.as_ref().expect("decoded above");
-                    stats.scan.values_boxed += cols.len() as u64;
-                    Candidate::Values(cols.iter().map(|col| col.get(j)).collect())
-                }
-            }
+    /// Step 4: source `i` is in its loaded group at `s` (not continued), every other head at or
+    /// above `b`; examines the slice `[p, q)` within `units` sequences. Returns the sequences
+    /// examined and the last one.
+    fn slice(&mut self, i: usize, b: u64, units: usize, out: &mut Out) -> Result<(usize, u64)> {
+        let (p, meta) = {
+            let Source::Groups(g) = &self.sources[i] else {
+                unreachable!()
+            };
+            (g.pos, g.loaded.as_ref().expect("loaded").meta.clone())
         };
-        // Phase 16: a slot the reader's definition drops reads `Null` (stored rows and blocks
-        // written before the drop still hold its values).
-        let mut out = out;
-        if let Candidate::Values(values) = &mut out
-            && *any_dropped
-        {
-            for (v, (dropped, _)) in values.iter_mut().zip(reads.iter()) {
-                if *dropped {
-                    *v = Value::Null;
-                }
-            }
+        let n = meta.entries as usize;
+        let mut q = self.position(i, p, b)?.min(n);
+        if meta.continued {
+            // The last sequence is resolved by the merge across the boundary.
+            let last_start = self.last_start(i)?;
+            q = q.min(last_start);
         }
-        Ok(out)
-    }
-
-    /// The next sequence with its newest candidate at or below the scan's timestamp (`None`
-    /// candidate: no version at or below it), every source advanced past the sequence; `None`
-    /// at the end of every source.
-    fn next_sequence(&mut self) -> Result<Option<(u64, Option<Candidate>)>> {
-        let Some(seq) = (0..self.sources.len())
-            .filter_map(|i| self.head(i).map(|(s, _)| s))
-            .min()
-        else {
-            return Ok(None);
-        };
-        let mut best: Option<(Timestamp, Candidate)> = None;
-        for i in 0..self.sources.len() {
-            while let Some((s, t)) = self.head(i) {
-                if s != seq {
+        // At most `units` sequences.
+        let mut seqs = Vec::new();
+        let mut end = p;
+        while end < q {
+            let s = self.seq(i, end)?;
+            if seqs.last() != Some(&s) {
+                if seqs.len() == units {
                     break;
                 }
-                if t <= self.ts && best.as_ref().is_none_or(|(bt, _)| t > *bt) {
-                    best = Some((t, self.candidate(i)?));
+                seqs.push(s);
+            }
+            end += 1;
+        }
+        let q = end;
+        debug_assert!(
+            q > p && !seqs.is_empty(),
+            "a slice holds a sequence: p {p} q {q} b {b} units {units} {meta:?}"
+        );
+        let distinct = seqs.len();
+        let last = *seqs.last().expect("a sequence");
+        if self.excludes(&meta) {
+            // Excluded slice (finding L1): nothing emitted, no further chunk read.
+            self.stats.scan.rows_skipped += distinct as u64;
+            self.stats.values_skipped += (q - p) as u64 * self.slots.len() as u64;
+        } else if meta.clean && meta.max_ts <= self.ts {
+            // Bulk: every entry is its row's only version, a visible put; puts = positions.
+            self.stats.scan.rows_bulk += distinct as u64;
+            self.count_group(i, true);
+            let puts: Vec<u32> = (p..q).map(|x| u32::try_from(x).expect("≤ 2^20")).collect();
+            let positions: Vec<usize> = (p..q).collect();
+            self.emit_puts(i, &puts, &positions, true, out)?;
+        } else {
+            // Local: per sequence its newest entry `≤ T` decides.
+            self.stats.scan.rows_local += distinct as u64;
+            self.count_group(i, false);
+            let mut puts = Vec::new();
+            let mut positions = Vec::new();
+            let mut x = p;
+            while x < q {
+                let s = self.seq(i, x)?;
+                let mut decided = false;
+                while x < q && self.seq(i, x)? == s {
+                    if !decided {
+                        let (t, put) = self.entry(i, x)?;
+                        if t <= self.ts {
+                            decided = true;
+                            if let Some(j) = put {
+                                puts.push(j);
+                                positions.push(x);
+                            }
+                        }
+                    }
+                    x += 1;
                 }
-                self.advance(i)?;
+            }
+            self.emit_puts(i, &puts, &positions, false, out)?;
+        }
+        self.stats.scan.rows_examined += distinct as u64;
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!()
+        };
+        g.pos = q;
+        Ok((distinct, last))
+    }
+
+    /// Counts source `i`'s loaded group once in `groups_bulk` or `groups_local`.
+    fn count_group(&mut self, i: usize, bulk: bool) {
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!()
+        };
+        let l = g.loaded.as_mut().expect("loaded");
+        let flag = if bulk {
+            &mut l.counted_bulk
+        } else {
+            &mut l.counted_local
+        };
+        if !*flag {
+            *flag = true;
+            if bulk {
+                self.stats.scan.groups_bulk += 1;
+            } else {
+                self.stats.scan.groups_local += 1;
             }
         }
-        Ok(Some((seq, best.map(|(_, c)| c))))
+    }
+
+    /// The first position of source `i`'s loaded group's last sequence.
+    fn last_start(&mut self, i: usize) -> Result<usize> {
+        let (cached, last) = {
+            let Source::Groups(g) = &self.sources[i] else {
+                unreachable!()
+            };
+            let l = g.loaded.as_ref().expect("loaded");
+            (l.last_start, l.meta.last_seq)
+        };
+        if let Some(x) = cached {
+            return Ok(x);
+        }
+        let x = self.position(i, 0, last)?;
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!()
+        };
+        g.loaded.as_mut().expect("loaded").last_start = Some(x);
+        Ok(x)
+    }
+
+    /// Whether `s`, source `i`'s head, is a continued sequence of it (step 1: the last
+    /// sequence of a `continued` group, or the first of a `continues` group).
+    fn continued_head(&self, i: usize, s: u64) -> bool {
+        let Source::Groups(g) = &self.sources[i] else {
+            return false;
+        };
+        let Some(h) = g.handle() else {
+            return false;
+        };
+        match &g.loaded {
+            // At the boundary the head is the group's first sequence: continued if the group
+            // continues, or if it is also its last and the group is continued.
+            None => {
+                let m = &h.groups()[g.g];
+                m.continues || (m.continued && m.first_seq == m.last_seq)
+            }
+            Some(l) => {
+                (l.meta.continued && s == l.meta.last_seq)
+                    || (l.meta.continues && s == l.meta.first_seq)
+            }
+        }
     }
 }
 
-/// The zone of table column `c` among a block's zones (every slot but Json is zoned).
-fn zone_of<'z>(
-    specs: &[ColumnSpec],
-    zones: Option<&'z [nexdb_lsm::colblock::Zone]>,
-    c: usize,
-) -> Option<&'z nexdb_lsm::colblock::Zone> {
-    let zones = zones?;
-    if !nexdb_lsm::colblock::zoned(specs[c].data_type) {
-        return None;
-    }
-    let k = specs[..c]
-        .iter()
-        .filter(|s| nexdb_lsm::colblock::zoned(s.data_type))
-        .count();
-    zones.get(k)
-}
-
-fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error {
-    nexdb_core::Error::StorageCorrupted {
-        file: handle.name().to_owned(),
-        offset: 0,
-        reason: format!("block {block}: {reason}"),
-    }
+/// What a scan slot reads in a group: its chunk, or a constant (Phase 16).
+enum SlotRead {
+    Chunk(Arc<CheckedChunk>),
+    Constant(Value),
 }
 
 impl ChunkedRead for LsmColumnScan {
     fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
         // A chunk of no sequences would never end the scan.
         crate::chunked::check_chunk_max(max)?;
-        let mut row_ids: Vec<RowId> = Vec::new();
-        let mut out: Vec<Column> = self.slots[..self.columns]
-            .iter()
-            .map(|c| Column::empty(self.types[*c]))
-            .collect();
+        let mut out = Out {
+            row_ids: Vec::new(),
+            columns: self.slots[..self.columns]
+                .iter()
+                .map(|c| Column::empty(self.types[*c]))
+                .collect(),
+        };
         let mut examined = 0;
         let mut more = true;
         let mut last = None;
         while examined < max {
-            let Some((seq, candidate)) = self.next_sequence()? else {
+            self.settle(&mut out)?;
+            // Step 1: the smallest head and its holders.
+            let mut heads = Vec::with_capacity(self.sources.len());
+            for i in 0..self.sources.len() {
+                heads.push(self.head(i)?);
+            }
+            let Some(s) = heads.iter().flatten().copied().min() else {
                 more = false;
                 break;
             };
-            examined += 1;
-            // Phase 25 (item A0): today every sequence is decided by the merge.
-            self.stats.scan.rows_merged += 1;
-            self.stats.scan.rows_examined += 1;
-            last = Some(row_id(seq));
-            let Some(Candidate::Values(values)) = candidate else {
-                continue; // hidden, absent at the snapshot, or filtered by a zone
-            };
-            if let Some((k, range)) = &self.filter {
-                self.stats.scan.filter_evaluations += 1;
-                if !range.matches(&values[*k]) {
+            let holders: Vec<usize> = (0..heads.len()).filter(|i| heads[*i] == Some(s)).collect();
+            let i = holders[0];
+            let format2 = matches!(self.sources[i], Source::Groups(_));
+            if holders.len() > 1 || !format2 || self.continued_head(i, s) {
+                self.merge(s, &mut out)?;
+                examined += 1;
+                last = Some(s);
+                continue;
+            }
+            // Step 2: `b`, the smallest other head.
+            let b = (0..heads.len())
+                .filter(|j| *j != i)
+                .filter_map(|j| heads[j])
+                .min()
+                .unwrap_or(u64::MAX);
+            // Step 3: a boundary group isolated below `b`.
+            let at_boundary = matches!(&self.sources[i], Source::Groups(g) if g.loaded.is_none());
+            if at_boundary {
+                let meta_last = match &self.sources[i] {
+                    Source::Groups(g) => g.runs[g.run].groups()[g.g].last_seq,
+                    _ => unreachable!(),
+                };
+                if self.try_skip(i, b)? {
+                    examined += 1;
+                    last = Some(meta_last);
                     continue;
                 }
+                self.load(i)?;
             }
-            self.stats.scan.rows_emitted += 1;
-            row_ids.push(row_id(seq));
-            for (col, v) in out.iter_mut().zip(&values) {
-                col.push(v);
-            }
+            // Step 4: the slice below `b`.
+            let (units, through) = self.slice(i, b, max - examined, &mut out)?;
+            examined += units;
+            last = Some(through);
+        }
+        // Every pending winner is gathered before the chunk is returned.
+        for i in 0..self.sources.len() {
+            self.flush(i, &mut out)?;
         }
         Ok(ReadChunk {
             fetched: Fetched::Columns(Batch {
-                row_ids,
-                columns: out,
+                row_ids: out.row_ids,
+                columns: out.columns,
             }),
-            // The last sequence merged (Phase 21: the stream's overlay point).
-            examined_through: last,
+            // The last sequence examined or skipped: a valid overlay point (the amended
+            // `ChunkedRead` contract).
+            examined_through: last.map(row_id),
             more,
         })
     }

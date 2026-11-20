@@ -67,6 +67,11 @@ use crate::table::{
 };
 
 mod colscan;
+
+/// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
+pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
+    colscan::with_merge_all(f)
+}
 pub(crate) mod publish;
 use publish::{Publisher, Sources, Tokened};
 
@@ -2889,13 +2894,26 @@ impl TableReader for LsmAuthority {
                 .fetch_add(s.values_skipped, Relaxed);
             counters.scan.add(&s.scan);
         });
+        let filter = filter.map(|f| (f.column.index(), f.clone()));
+        if colscan::merge_all_forced() {
+            // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
+            return Ok(Box::new(colscan::LsmColumnScan::merge_all(
+                self.load(),
+                ts,
+                &self.schema().format,
+                def,
+                &positions,
+                filter,
+                sink,
+            )?));
+        }
         Ok(Box::new(colscan::LsmColumnScan::new(
             self.load(),
             ts,
             &self.schema().format,
             def,
             &positions,
-            filter.map(|f| (f.column.index(), f.clone())),
+            filter,
             sink,
         )?))
     }
