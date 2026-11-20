@@ -319,7 +319,7 @@ fn run_cursor_holds_one_group() {
     let one_group = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
     drop(one);
     let region = Region::new(GLOBAL);
-    let mut c = nexdb_lsm::RunCursor::seek(h.clone(), nexdb_lsm::Seek::First).unwrap();
+    let mut c = nexdb_lsm::RunCursor::seek_isolated(h.clone(), nexdb_lsm::Seek::First).unwrap();
     let (mut peak, mut entries, mut sum) = (0i64, 0u64, 0i64);
     while let Some(e) = c.entry() {
         if let Some((cols, j)) = e.columns()

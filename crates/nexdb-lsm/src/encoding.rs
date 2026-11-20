@@ -336,6 +336,39 @@ impl PackedU64 {
         self.hdr.get(&self.bytes, i, "keys")
     }
 
+    /// Every value, in order (one sequential unpack; a cursor's keys). The addition is
+    /// checked once for the largest delta the width admits, else per value (G16).
+    ///
+    /// # Errors
+    ///
+    /// G7 on an overflowing `base + delta`.
+    pub fn to_vec(&self) -> Result<Vec<u64>, String> {
+        let h = &self.hdr;
+        let packed = h.packed(&self.bytes);
+        let mask = if h.width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << h.width) - 1
+        };
+        let safe = h.base.checked_add(mask).is_some();
+        let mut out = Vec::with_capacity(h.n);
+        if h.width == 0 {
+            out.resize(h.n, h.base);
+            return Ok(out);
+        }
+        for i in 0..h.n {
+            let d = unpack_one(packed, h.width, i);
+            out.push(if safe {
+                h.base + d
+            } else {
+                h.base
+                    .checked_add(d)
+                    .ok_or_else(|| "G7: keys: base + delta overflows".to_owned())?
+            });
+        }
+        Ok(out)
+    }
+
     /// The first index in `from..len()` whose value is `≥ v`, for a non-decreasing array:
     /// galloping from `from`, then a binary search (`len()` if none).
     ///
