@@ -2749,6 +2749,12 @@ Clarifications made during implementation (added by implementation commits).
      a commit after the halt is not durable either way. The two reproducers
      (`NEXDB_SEED=3991809560650445925`, not poisoned; `18430923578672164719`, poisoned) now
      take 0.04–0.27 s; 20 runs each with and without `NEXDB_LSM_TINY=1`: none above 6 s.
+   - **After the review of A6a:** the DoD and the column run at `01560a3` pass, except one
+     pre-existing, seed-dependent failure of `a_banded_index_equals_single_indexes_over_derived_columns`
+     in the column run (`facet_cross_check.rs`, seed `8670737701857386876`): its vacuity
+     check "prunes without snapshots" found none, on the reference, LSM and column storages
+     alike (1 of 40 random-seed runs locally); it does not involve the scan. The 300-run
+     campaign at `01560a3`: 300 passed, 0 failed.
 
 ## Review log
 
