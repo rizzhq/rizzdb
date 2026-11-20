@@ -2032,7 +2032,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Implemented (note 5; two tests deferred, see note) | `d68c23c` |
 | A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5); **`run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4 and required here** (compaction copying by index, cursors holding one group's chunks; coordinator, review of A3–A4 M3); **`compaction_inputs_do_not_fill_the_cache`: a compaction and a GC rewrite over cold runs leave the cache empty, over warm runs its resident set unchanged** (coordinator) | A4 | Implemented (note 6) | `703a2f3`, `92f1186`, `10f5d1e`; review `67650f3` |
 | A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Implemented (note 7) | `21d2d58`, `ff47611` |
-| A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Pending | |
+| A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Implemented (note 8; the cut rule fires: the coordinator decides) | `65e85d5` |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending | |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Pending | |
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Pending | |
@@ -2756,6 +2756,128 @@ Clarifications made during implementation (added by implementation commits).
      alike (1 of 40 random-seed runs locally); it does not involve the scan. The 300-run
      campaign at `01560a3`: 300 passed, 0 failed.
 
+8. **Item A6b: fused checks, the memory bound, the stream's move-through and bulk append**
+   (`crates/nexdb-txn/src/lsm/colscan.rs`, `batch_stream.rs`; `crates/nexdb-core/src/batch.rs`;
+   `crates/nexdb-lsm/src/group.rs`, `run.rs`).
+   - **Fused checks in the scan.** Each slot chunk of a loaded group carries a `Fold`: a chunk
+     read from the file (structural) holds its `FusedCheck`; a chunk peeked from the cache
+     (`Checked::Full`) holds the put its next contiguous decode must start at. `emit_puts` reads
+     a bulk slice without a filter with `decode_range` over the slice's contiguous puts (in
+     place of A6a's gather) and a bulk slice's filter with `select`, both through `folded`,
+     which passes the slot's check and, at the slice that ends the chunk, calls `finish` with
+     the directory's zone (`values_checked_fused += puts`; an error is `StorageCorrupted`), or
+     for a cached chunk counts `values_checked_cached += puts`. Gathers (merge winners, local
+     candidates, a filter's kept rows), excluded slices and merges leave a gap. **Deviation
+     (equivalent):** a gather does not abandon the check by itself; the next contiguous slice
+     meets the gap (`FusedCheck::begin` abandons it), or the group ends with the check
+     incomplete. Either way a check that did not complete counts once in `fused_abandoned`,
+     when the source leaves the group (`GroupSource::next_group` returns the count) or the scan
+     drops. `chunks_checked_structural` and `crc_bytes` count the scan's chunk reads from the
+     file (`RunHandle::chunk_for_scan_read` says whether the chunk was read or peeked). The
+     sequences chunk that `read_chunk` reads for itself to check a non-dense group's
+     timestamps is not counted (A5's read path, unchanged).
+   - **`Column::append`** as specified, with the A6a lesson on `Dict` NULL slots: the direct
+     code copy requires every **valid** slot's code below `dict.len()` (a NULL slot's junk code
+     is copied as is), and the per-value path is `push(&src.get(j))`, which reads validity first.
+     `collect` (`scan_table_columns`) appends whole batches with it.
+   - **`BatchStream::pull`.** A column chunk with no own write in range (the next unmerged own
+     write's `RowId` above its `examined_through`; `None` only qualifies with nothing left)
+     moves through when `current` is empty and it holds at least `max(1, stream_batch_rows / 8)`
+     rows: it is pushed to `ready` as the next batch, and only a chunk above `stream_batch_rows`
+     is split (its parts copied with `append`). Otherwise it is appended column by column up to
+     `stream_batch_rows` a batch. A chunk with an own write in range, and every row chunk, keeps
+     the per-row path. So Q1 and Q2's 1 024-row chunks reach the executor as 1 024-row batches,
+     as the cost model has it.
+   - **`GroupBuilder::last_sequence_bytes`:** `L`, the last sequence's bytes as the estimate
+     counts them at the group's current widths (its entries' keys and kinds bits, its puts'
+     values and validity), from a snapshot of the running counts taken when the sequence's first
+     entry is pushed (O(slots) per sequence). `last_sequence_bytes_is_the_estimate_of_the_last_sequence`
+     (`row_groups.rs`) checks it against the estimate's growth.
+   - **Tests.** `fused_check_folds_contiguous_slices` (`encoding/tests.rs`: every type, narrow
+     and wide, with and without NULLs, over 2 100 slots; slices of 1, 7 and 1 024 by
+     `decode_range`, `select` and both alternating, equal to the full check and the decoded
+     values; a gap abandons; planted G7 base, width and padding, G8 use, sort and code width, G9
+     and G13 (a loose zone, a wrong NULL count) fail the fold at every slice size and the full
+     check with the same rule. G10 is A8's. **Deviation:** G9 is folded per value, so planted
+     decreasing offsets fail the slice that reaches them, not `finish`).
+     `colscan_tests.rs`, on one dense group of 3 000 entries (three `next_chunk` calls at the
+     default `work_batch`), the run file rewritten on the fixture's `SimVfs`
+     (`Fixture::sim`, `RunHandle::chunk_offset`, test support):
+     `scan_fuses_the_check_across_slices` (a sound table completes both slots' checks; a
+     non-minimal FOR base returns two `Ok` chunks, then G7; G13 by a lowered maximum under a
+     valid CRC; G8 by unused DICT entries; G7 in the filter column through `select`; a gathered
+     DICT chunk with unused entries: no error, `fused_abandoned = 1`, the filter's 3 000 values
+     checked), `scan_rejects_a_chunk_that_fails_its_crc` (structural mode),
+     `cache_insert_runs_the_full_check` (full mode: a point read of the planted G7 fails),
+     `dropped_stream_counts_live_fused_checks_as_abandoned`,
+     `cached_full_chunks_count_as_values_checked_cached`. `column_scan.rs`:
+     `bulk_append_equals_per_row_pull`, `scan_memory_is_bounded_with_deep_sources` and
+     `..._with_a_long_last_sequence`; `batch.rs`: `append_equals_pushing_values` (property),
+     `append_copies_dict_codes_only_within_the_shared_dictionary`,
+     `append_panics_beyond_the_source`. The bench's `eshop` test gates exit 3's
+     `values_checked_fused + values_checked_cached` (Q1 `n`, Q2 `2n`, Q3 within `[n, 1.01 n]`,
+     Q3's gathered slots abandoned) and the stream's counters (no row per row).
+   - **`bulk_append_equals_per_row_pull`** (deviations): it is an engine test, since it needs a
+     `Txn`, over `BatchStream::replay_through` (test support: replayed chunks of the committed
+     rows, each with its `examined_through`), with `stream_batch_rows` 16 (move-through from 2
+     rows). Its oracle is `txn.rows`. Seven cases: an own write at a chunk's last id; one in
+     `(last id, examined_through]` and one below the next chunk's first id (both built by
+     leaving the own-updated row out of the replayed chunk: the overlay hides its committed
+     version either way); an own delete; a partly full `current` appended past 16; an empty
+     chunk, a one-row chunk (below the move-through size: appended) and a full chunk into an
+     empty `current` (moved); an own insert inside the last chunk's examined range. Each asserts
+     the rows, `moved + bulk` = the rows of chunks with no own write, `per_row` = the others'
+     unwritten rows, and where pinned the split between moved and bulk; batches ≤ 16 rows.
+   - **The memory bound** (deviations). The long last sequence uses narrow values (about a byte
+     a slot), 5 000 rows below the 64 KiB target and 4 000 versions of the last row (kept by a
+     pinned snapshot): `L` = 51 000 bytes (the spec's ≈ 36 KB assumed other widths), computed by
+     a `GroupBuilder` fed the same entries (sequences and timestamps reproduced, not read from
+     the writer); the scan held 64 064 bytes at most against 214 906. The deep case's 21
+     sources hold 1 500 entries each (≈ 100 KB of 8 wide slots, below the 512 KiB target, which
+     only bounds the test from above, so the debug build takes seconds); 39 492 bytes held
+     against 11 109 738. **A correction of A6a's tiny case:** it sampled the heap only after the
+     scan had ended (60 rows never filled an 8 192-row batch) and the load's point reads had put
+     the chunks in the cache, outside the count (the A6a figure, 9 908 bytes, measured neither).
+     All three cases now run without a block cache (the deep one reopens without it after its
+     load) and with batches small enough to be returned while the sources hold their groups:
+     the tiny case holds 25 916 bytes against 153 450. With A6b's move-through a 1 024-row chunk
+     is returned at once, so the deep case samples mid-scan too.
+   - **Mutation check** (each applied alone): `finish` skipped; no fused check passed to the
+     reads; `finish` without the zone; the CRC check removed (structural); `ValueChunk::full`
+     replaced by the structural check at cache insert; `values_checked_cached` not counted; the
+     drop not counting live checks; leaving a group not counting them; `append`'s direct code
+     copy ignoring validity, or the dictionary bound; the stream's own-write test at `≥`, or on
+     the last row id instead of `examined_through`; no move-through; move-through into a
+     non-empty `current`; move-through below the size: each fails at least one of the tests
+     above (15 of 15).
+   - **`BatchStream` contract.** The Phase 21 test `streams_are_bounded_and_equal_the_overlaid_scan`
+     asserted that every batch but the last is full; a moved chunk is a batch of its own, so
+     it now asserts the documented bound (at most `stream_batch_rows`, at least one row but in
+     the last). A first draft's debug assertion that a chunk with rows has an
+     `examined_through` was wrong for key cursors (`KeyCursor` reports none) and is removed.
+   - **Observed once, not reproduced:** `filtered_counts_over_an_index_built_online::column`
+     (`facets.rs:131`, `wait_for_index` returned `false` after 0.3 s) failed in 1 of about 135
+     local runs of `facets.rs` (0 in the 120 after it, 0 in the DoD and the column run). The
+     seed was not captured. `wait_for_index` returns `false` at once when the index's coverage
+     starts above the requested snapshot, which a concurrent writer and the horizon can cause;
+     whether it is pre-existing is not established.
+   - **The cut checkpoint (decision 14).** A0's last commit is `aba5f69` (its review fixes; the
+     spec commit `12a8c46` touches no crate). `git diff --shortstat aba5f69..65e85d5 --
+     crates/`: **A = 12 973** insertions (63 files, 2 513 deletions), so the projection is
+     12 973 ÷ 9 380 × 16 570 ≈ **22 917**, above 18 500 (a ratio of about 3.67 × against the
+     approved estimate's 2.6 ×). Without the two commits marked pre-existing (`01560a3`, 71
+     insertions; `59afa52`, 11), A = 12 891 and the projection ≈ 22 772. A6b itself inserted
+     1 620 lines against its estimate of 340. The whole cut list (A8 −775, A7's per-entry DICT
+     `select` −370, A9's typed MIN/MAX −370) brings the projection to about 21 400, still above
+     18 500: under the rule **the coordinator decides**. No cut is applied in this item.
+   - **DoD, column run and crash campaign** at `65e85d5`: the full definition of done passes
+     (nextest 1 257 passed, 1 skipped; doc tests, loom, docs, fmt, clippy, disallowed; the tiny
+     run 1 257 passed), and so does the `NEXDB_STORAGE=column` run (1 257 passed). No rerun was
+     needed. The **1 200-run** local `release-checked` campaign (`crash --rows 300 --iterations
+     2`, seeds 1000–1199 × reference, LSM and column-primary storage × 0 % and 50 % async; A5's
+     `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass): 1 200
+     passed, 0 failed.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
@@ -2892,6 +3014,7 @@ the work item becomes `Reviewed`.
 | A6a | review of A6a (4, low) | `own_writes_over_bulk_slices` ran at one chunk size; the `continues` clauses of `try_skip` and `continued_head` are unreachable; the generator's hot rows were always the smallest key | The test runs at `work_batch` 1, 3, 17 and the default; the clauses are `debug_assert!(!continues)` with the reason (a `continues` group is entered by the merge that crosses into it); hot rows are any live row |
 | A6a | review of A6a (5, pre-existing) | `representations_load_after_crash` occasionally ran for minutes: after the halt each stalled commit waited the 60 s `stall_timeout`, also for a poisoned engine | `admit_storage` fails a poisoned engine's stalled commit with `Poisoned` at once (`a_stalled_commit_of_a_poisoned_engine_fails_at_once`, fails before); the two crash suites use a 50 ms `stall_timeout`. The reproducer seeds take under 0.3 s; 40 runs, none slow (note 7) |
 | A6a | A6a review DoD (pre-existing) | `a_banded_index_equals_single_indexes_over_derived_columns`'s coverage check failed for seeds whose random history had no prune without snapshots (`facet_cross_check.rs`; seed `8670737701857386876`, about 1 run in 40, every storage) | The history forces each prune kind once if it has none by then (with pins at commit 19, without at commit 39); the assertion is unchanged. The seed passes; 40 random runs pass |
+| A6a | A6b implementation | A6a's `scan_memory_is_bounded_with_tiny_groups` measured neither the scan's chunks nor a mid-scan state: its 60 rows never filled an 8 192-row batch, so the heap was sampled only after the scan ended, and the load's point reads had put the chunks in the block cache, outside the count (the recorded 9 908 bytes) | The test runs without a block cache and with 16-row batches: 25 916 bytes held against 153 450; the deep and long-last-sequence cases (A6b) run the same way (note 8) |
 
 ## Retro
 
