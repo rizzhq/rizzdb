@@ -531,7 +531,14 @@ fn eshop_analytics_completes_at_small_scale() {
             q + 1
         );
         assert!(s.groups_total >= 1 && s.groups_bulk == s.groups_total);
-        assert_eq!(s.stream_rows_per_row, s.rows_emitted, "Q{}", q + 1);
+        // Item A6b: no own write, so the stream moves or appends every chunk.
+        assert_eq!(s.stream_rows_per_row, 0, "Q{}", q + 1);
+        assert_eq!(
+            s.stream_rows_moved + s.stream_rows_bulk,
+            s.rows_emitted,
+            "Q{}",
+            q + 1
+        );
         assert_eq!(s.values_boxed, 0, "Q{}", q + 1);
         assert!(s.chunks_read > 0);
     }
@@ -546,6 +553,28 @@ fn eshop_analytics_completes_at_small_scale() {
         (report.scan[0].rows_emitted, report.scan[1].rows_emitted),
         (n, n)
     );
+    // Exit 3 (item A6b): the fused check runs at the default work batch. Q1 and Q2 decode their
+    // slots whole (one check per slot completes); Q3's filter slot completes, its two gathered
+    // output slots are abandoned.
+    let checked: Vec<u64> = report
+        .scan
+        .iter()
+        .map(|s| s.values_checked_fused + s.values_checked_cached)
+        .collect();
+    assert_eq!(&checked[..2], &[n, 2 * n]);
+    assert!(
+        n <= checked[2] && checked[2] * 100 <= n * 101,
+        "Q3 checked {}",
+        checked[2]
+    );
+    assert_eq!(
+        (
+            report.scan[0].fused_abandoned,
+            report.scan[1].fused_abandoned
+        ),
+        (0, 0)
+    );
+    assert!(report.scan[2].fused_abandoned > 0);
     let f = report.scan[2].rows_emitted;
     assert!(f > 0 && f < n / 10, "Q3 keeps about 7 of 365 days: {f}");
     assert_eq!(

@@ -339,6 +339,69 @@ impl Column {
         self.validity[i] = valid;
     }
 
+    /// Appends `src[r]` to `self`, data and validity, by `extend_from_slice`, where both
+    /// columns have one logical type (Phase 25a item A6b: `BatchStream`'s bulk append; R4-L1).
+    /// For `Dict`, the codes are extended directly only when both share one `dict`
+    /// (`Arc::ptr_eq`) and every code of a **valid** slot of `src[r]` is below `dict.len()` (no
+    /// extras; a NULL slot's code is unspecified and copied as is); otherwise per value, as
+    /// `push(&src.get(j))`, which reads a NULL slot's validity before its code. A `Text` target
+    /// from a `Dict` source, and the reverse, append per value. An empty `r` is a no-op.
+    ///
+    /// The logical types are compared in debug builds only.
+    ///
+    /// # Panics
+    ///
+    /// If `r` is not within `0..src.len()`, or the physical types differ.
+    pub fn append(&mut self, src: &Column, r: std::ops::Range<usize>) {
+        debug_assert_eq!(self.data_type, src.data_type, "same type");
+        assert!(
+            r.start <= r.end && r.end <= src.len(),
+            "append of {r:?} from a column of {}",
+            src.len()
+        );
+        if r.is_empty() {
+            return;
+        }
+        let extended = match (&mut self.data, &src.data) {
+            (ColumnVec::Int64(v), ColumnVec::Int64(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Float64(v), ColumnVec::Float64(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Bool(v), ColumnVec::Bool(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Text(v), ColumnVec::Text(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Json(v), ColumnVec::Json(s)) => {
+                v.extend_from_slice(&s[r.clone()]);
+                true
+            }
+            (ColumnVec::Dict(d), ColumnVec::Dict(s))
+                if Arc::ptr_eq(&d.dict, &s.dict)
+                    && r.clone()
+                        .all(|j| !src.validity[j] || (s.codes[j] as usize) < s.dict.len()) =>
+            {
+                d.codes.extend_from_slice(&s.codes[r.clone()]);
+                true
+            }
+            _ => false,
+        };
+        if extended {
+            self.validity.extend_from_slice(&src.validity[r]);
+        } else {
+            for j in r {
+                self.push(&src.get(j));
+            }
+        }
+    }
+
     /// The column's logical type ([`ColumnVec::Dict`] holds [`DataType::Text`]).
     pub fn data_type(&self) -> DataType {
         self.data_type
@@ -782,6 +845,112 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        /// Phase 25a item A6b: `append` of any range equals pushing its values, onto an empty
+        /// or a non-empty target, NULL slots (with their junk payloads) included.
+        #[test]
+        fn append_equals_pushing_values(
+            kind in 0..KINDS,
+            seeds in seeds(),
+            prefix in seeds(),
+            junk in any::<u8>(),
+            a in any::<prop::sample::Index>(),
+            b in any::<prop::sample::Index>(),
+        ) {
+            let src = column(kind, &seeds, junk);
+            let (lo, hi) = if seeds.is_empty() {
+                (0, 0)
+            } else {
+                let (x, y) = (a.index(seeds.len() + 1), b.index(seeds.len() + 1));
+                (x.min(y), x.max(y))
+            };
+            let mut target = column(kind, &prefix, junk);
+            let mut expected = target.clone();
+            target.append(&src, lo..hi);
+            for j in lo..hi {
+                expected.push(&src.get(j));
+            }
+            prop_assert_eq!(target.len(), prefix.len() + hi - lo);
+            prop_assert_eq!(&target, &expected);
+        }
+    }
+
+    /// Phase 25a item A6b: `append` extends `Dict` codes directly only over one shared
+    /// dictionary with every valid code inside it (NULL junk codes do not matter); extras, another
+    /// dictionary and `Text` ↔ `Dict` go per value; an empty range is a no-op.
+    #[test]
+    fn append_copies_dict_codes_only_within_the_shared_dictionary() {
+        let codes = |c: &Column| match &c.data {
+            ColumnVec::Dict(d) => (d.codes.clone(), d.extra().len()),
+            _ => unreachable!("a Dict column"),
+        };
+        // Shared dictionary, a NULL slot with a junk code near `u32::MAX`: codes copied.
+        let src = column(5, &[Some(2), None, Some(4)], 9);
+        let ColumnVec::Dict(shared) = &src.data else {
+            unreachable!("a Dict column")
+        };
+        let mut target = Column::new(ColumnVec::Dict(Dict::new(shared.dict.clone())), Vec::new());
+        target.push(&Value::text("s0"));
+        target.append(&src, 0..3);
+        let (c, extras) = codes(&target);
+        assert_eq!(extras, 0);
+        assert_eq!((c[0], c[1], c[3]), (0, 1, 2), "s0, s2, s4 by code");
+        assert_eq!(c[2], u32::MAX - 9, "the NULL slot's code copied as is");
+        assert_eq!(target.validity, [true, true, false, true]);
+        assert_eq!(target.get(2), Value::Null);
+        // A valid extra code (s1 is not in the dictionary): per value, through `code_of`.
+        let src = column(5, &[Some(1), None, Some(2)], 9);
+        let ColumnVec::Dict(shared) = &src.data else {
+            unreachable!("a Dict column")
+        };
+        let mut target = Column::new(ColumnVec::Dict(Dict::new(shared.dict.clone())), Vec::new());
+        target.append(&src, 0..3);
+        let (c, extras) = codes(&target);
+        assert_eq!(extras, 1, "s1 added once");
+        assert_eq!(c[2], 1, "s2 by its dictionary code");
+        let want: Vec<Value> = (0..3).map(|j| src.get(j)).collect();
+        assert_eq!((0..3).map(|j| target.get(j)).collect::<Vec<_>>(), want);
+        // Another dictionary: per value.
+        let other: Arc<[Arc<str>]> = vec![Arc::from("s2"), Arc::from("s9")].into();
+        let mut target = Column::new(ColumnVec::Dict(Dict::new(other.clone())), Vec::new());
+        let src = column(5, &[Some(2), None, Some(4)], 9);
+        target.append(&src, 0..3);
+        let (c, extras) = codes(&target);
+        assert_eq!(
+            (c[0], extras),
+            (0, 1),
+            "s2 by the target's code, s4 an extra"
+        );
+        assert_eq!(
+            (0..3).map(|j| target.get(j)).collect::<Vec<_>>(),
+            [Value::text("s2"), Value::Null, Value::text("s4")]
+        );
+        // Text from Dict and Dict from Text.
+        let mut text = Column::empty(DataType::Text);
+        text.append(&src, 1..3);
+        assert!(matches!(text.data, ColumnVec::Text(_)));
+        assert_eq!((text.get(0), text.get(1)), (Value::Null, Value::text("s4")));
+        let mut dict = Column::new(ColumnVec::Dict(Dict::new(other)), Vec::new());
+        dict.append(&text, 0..2);
+        assert_eq!((dict.get(0), dict.get(1)), (Value::Null, Value::text("s4")));
+        // An empty range, also at the end: nothing changes.
+        let before = dict.clone();
+        dict.append(&src, 3..3);
+        dict.append(&src, 0..0);
+        assert_eq!(dict, before);
+        assert_eq!(dict.len(), 2);
+    }
+
+    /// `append` panics on a range beyond the source.
+    #[test]
+    #[should_panic(expected = "append of 1..4")]
+    fn append_panics_beyond_the_source() {
+        let src = column(0, &[Some(1), Some(2)], 0);
+        Column::empty(data_type(0)).append(&src, 1..4);
     }
 
     /// U2: the logical type of every variant.

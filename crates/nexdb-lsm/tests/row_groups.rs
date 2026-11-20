@@ -804,6 +804,61 @@ fn group_estimate_is_constant_per_entry() {
     assert_eq!(meta.max_ts.get(), 1_002);
 }
 
+/// Item A6b: `GroupBuilder::last_sequence_bytes` (`L` of the scan's memory bound) is what the
+/// last sequence adds to the estimate at the group's widths (up to the rounding of four
+/// bit-packed arrays), 0 for an empty builder, and starts again after `finish`.
+#[test]
+fn last_sequence_bytes_is_the_estimate_of_the_last_sequence() {
+    let s: Arc<[ColumnSpec]> =
+        vec![spec(DataType::Int64, false), spec(DataType::Text, true)].into();
+    let mut b = GroupBuilder::new(s);
+    assert_eq!(b.last_sequence_bytes(), 0);
+    let r = |k: i64| {
+        let text = if k % 4 == 0 {
+            Value::Null
+        } else {
+            Value::text(&"x".repeat(usize::try_from(k % 9).unwrap()))
+        };
+        Row::new(vec![Value::Int64(k % 1_000), text])
+    };
+    // Sequence 0 has two versions, so the group is not clean before the last sequence.
+    b.push(0, Timestamp::new(1_403), Some(&r(999))).unwrap();
+    b.push(0, Timestamp::new(1_000), Some(&r(0))).unwrap();
+    for seq in 1..50u64 {
+        b.push(
+            seq,
+            Timestamp::new(1_001),
+            Some(&r(i64::try_from(seq).unwrap() * 7)),
+        )
+        .unwrap();
+    }
+    let short = b.last_sequence_bytes();
+    let before = b.estimate();
+    for v in 0..400i64 {
+        // Descending within the sequence, inside the timestamps' width so far.
+        let ts = Timestamp::new(1_402 - u64::try_from(v).unwrap());
+        if v % 50 == 7 {
+            b.push(50, ts, None).unwrap();
+        } else {
+            b.push(50, ts, Some(&r(v * 13))).unwrap();
+        }
+    }
+    let l = b.last_sequence_bytes();
+    let added = b.estimate() - before;
+    assert!(
+        l.abs_diff(added) <= 4,
+        "L {l}, the estimate grew by {added}"
+    );
+    assert!(
+        l > 400 * 2 && l > 20 * short,
+        "L {l} of 400 versions, {short} of one"
+    );
+    b.finish(false);
+    assert_eq!(b.last_sequence_bytes(), 0);
+    b.push(51, Timestamp::new(1), Some(&r(5))).unwrap();
+    assert!(b.last_sequence_bytes() > 0);
+}
+
 /// Finding R2-H3 (item A5): a cold 1 M-row table of `sel_col`'s schema, `pad` included, in
 /// deep groups, held in the cache as checked chunks at encoded size: the chunks a lookup
 /// reads (sequences, `id`, `f`) total ≤ 8 MiB (estimate ≈ 4.1 MB) and all chunks ≤ 48 MiB

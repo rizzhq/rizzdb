@@ -10,6 +10,18 @@
 //! more rows than the current batch still takes: the surplus is kept (full batches wait in a
 //! queue), so no batch holds more than `EngineConfig::stream_batch_rows` rows.
 //!
+//! A column chunk is passed in one of three ways (Phase 25a item A6b; the Phase 25 spec's
+//! "Stream append"), each counted:
+//! - **move-through** (`stream_rows_moved`): the chunk has no own write in its id range (the
+//!   next unmerged own write's `RowId` is above its `examined_through`), the current batch is
+//!   empty and the chunk holds at least `stream_batch_rows / 8` rows: its `Batch` is the next
+//!   batch returned, without a copy, split only beyond `stream_batch_rows`;
+//! - **bulk append** (`stream_rows_bulk`): no own write in range otherwise: the chunk is
+//!   appended column by column with `Column::append`, row ids included, up to
+//!   `stream_batch_rows` a batch;
+//! - **per row** (`stream_rows_per_row`): a chunk with an own write in range, and every row
+//!   chunk, merged row by row as before.
+//!
 //! No engine lock is held between `next()` calls (ADR 0019). The stream borrows the `Txn`,
 //! whose pin keeps the snapshot readable; an LSM cursor keeps its root (and so the files of
 //! runs retired meanwhile) until the stream is dropped.
@@ -151,7 +163,7 @@ impl<'t> BatchStream<'t> {
     /// **Measurement only** (Phase 25 item A0, "the per-row `BatchStream::pull` cost"): a
     /// stream of `columns` of `t` whose cursor hands out `chunks` as they are, one per
     /// `next_chunk` call, each with its last row id as `examined_through`, so draining it
-    /// times the stream's own work (today's per-row copy) without a storage read.
+    /// times the stream's own work without a storage read.
     ///
     /// # Errors
     ///
@@ -162,6 +174,31 @@ impl<'t> BatchStream<'t> {
         t: TableId,
         columns: &[ColumnId],
         chunks: Vec<Batch>,
+    ) -> Result<Self> {
+        let chunks = chunks
+            .into_iter()
+            .map(|b| {
+                let through = b.row_ids.last().copied();
+                (b, through)
+            })
+            .collect();
+        Self::replay_through(txn, t, columns, chunks)
+    }
+
+    /// **Test support** (item A6b, `bulk_append_equals_per_row_pull`): [`BatchStream::replay`]
+    /// with each chunk's `examined_through` given. The chunks must hold the table's committed
+    /// rows at the snapshot, ascending, each `examined_through` at or above its chunk's last
+    /// row id and below the next chunk's first.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`.
+    #[doc(hidden)]
+    pub fn replay_through(
+        txn: &'t Txn<'t>,
+        t: TableId,
+        columns: &[ColumnId],
+        chunks: Vec<(Batch, Option<RowId>)>,
     ) -> Result<Self> {
         let def = txn
             .catalog
@@ -231,10 +268,76 @@ impl<'t> BatchStream<'t> {
         self.full_check();
     }
 
+    /// Whether no unmerged own write falls at or below `through` (a chunk's `examined_through`;
+    /// `None`: nothing examined, so only a write set with nothing left qualifies).
+    fn no_own_write_through(&self, through: Option<RowId>) -> bool {
+        match self.own.get(self.next_own) {
+            None => true,
+            Some((id, _)) => through.is_some_and(|t| *id > t),
+        }
+    }
+
+    /// Hands a chunk's `batch` over as the next batch (`current` is empty, so the order holds):
+    /// whole, or split at `stream_batch_rows` beyond it (the parts copied by `Column::append`).
+    fn move_through(&mut self, batch: Batch) {
+        debug_assert!(
+            self.current.row_ids.is_empty(),
+            "move-through from an empty batch"
+        );
+        let n = batch.row_ids.len();
+        self.stats.stream_rows_moved += n as u64;
+        if n <= self.batch_rows {
+            self.ready.push_back(batch);
+            return;
+        }
+        for from in (0..n).step_by(self.batch_rows) {
+            let to = (from + self.batch_rows).min(n);
+            let mut part = empty_batch(self.def, &self.columns);
+            part.row_ids.extend_from_slice(&batch.row_ids[from..to]);
+            for (col, src) in part.columns.iter_mut().zip(&batch.columns) {
+                col.append(src, from..to);
+            }
+            self.ready.push_back(part);
+        }
+    }
+
+    /// Appends a chunk's `batch` to `current` column by column, a batch at a time.
+    fn bulk_append(&mut self, batch: &Batch) {
+        let n = batch.row_ids.len();
+        self.stats.stream_rows_bulk += n as u64;
+        let mut j = 0;
+        while j < n {
+            let take = (n - j).min(self.batch_rows - self.current.row_ids.len());
+            self.current
+                .row_ids
+                .extend_from_slice(&batch.row_ids[j..j + take]);
+            for (col, src) in self.current.columns.iter_mut().zip(&batch.columns) {
+                col.append(src, j..j + take);
+            }
+            j += take;
+            self.full_check();
+        }
+    }
+
     /// One chunk of the cursor, merged.
     fn pull(&mut self) -> Result<()> {
         let chunk = self.cursor.next_chunk(self.txn.engine.work_batch())?;
         match chunk.fetched {
+            Fetched::Columns(batch) if self.no_own_write_through(chunk.examined_through) => {
+                debug_assert!(
+                    batch.row_ids.is_empty() || batch.columns.len() == self.columns.len(),
+                    "the stream's columns"
+                );
+                if batch.row_ids.is_empty() {
+                    // Nothing to pass.
+                } else if self.current.row_ids.is_empty()
+                    && batch.row_ids.len() >= (self.batch_rows / 8).max(1)
+                {
+                    self.move_through(batch);
+                } else {
+                    self.bulk_append(&batch);
+                }
+            }
             Fetched::Columns(batch) => {
                 for (j, id) in batch.row_ids.iter().enumerate() {
                     self.merge_own(Some(*id), false);
@@ -276,17 +379,20 @@ impl Drop for BatchStream<'_> {
 }
 
 /// [`BatchStream::replay`]'s cursor: the given chunks, in order.
-struct Replay(VecDeque<Batch>);
+struct Replay(VecDeque<(Batch, Option<RowId>)>);
 
 impl ChunkedRead for Replay {
     fn next_chunk(&mut self, max: usize) -> Result<crate::table::ReadChunk> {
         crate::chunked::check_chunk_max(max)?;
-        let batch = self.0.pop_front().unwrap_or(Batch {
-            row_ids: Vec::new(),
-            columns: Vec::new(),
-        });
+        let (batch, examined_through) = self.0.pop_front().unwrap_or((
+            Batch {
+                row_ids: Vec::new(),
+                columns: Vec::new(),
+            },
+            None,
+        ));
         Ok(crate::table::ReadChunk {
-            examined_through: batch.row_ids.last().copied(),
+            examined_through,
             fetched: Fetched::Columns(batch),
             more: !self.0.is_empty(),
         })
@@ -354,11 +460,10 @@ pub(crate) fn collect(mut stream: BatchStream<'_>) -> Result<Batch> {
     let mut out = empty_batch(stream.def, &stream.columns);
     for batch in stream.by_ref() {
         let batch = batch?;
-        for j in 0..batch.row_ids.len() {
-            out.row_ids.push(batch.row_ids[j]);
-            for (col, src) in out.columns.iter_mut().zip(&batch.columns) {
-                col.push_from(src, j);
-            }
+        let n = batch.row_ids.len();
+        out.row_ids.extend_from_slice(&batch.row_ids);
+        for (col, src) in out.columns.iter_mut().zip(&batch.columns) {
+            col.append(src, 0..n);
         }
     }
     Ok(out)

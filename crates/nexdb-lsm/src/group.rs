@@ -634,6 +634,12 @@ pub struct GroupBuilder {
     i64_range: Vec<Option<(u64, u64)>>,
     text_bytes: Vec<usize>,
     nonnull: Vec<usize>,
+    /// Item A6b ([`GroupBuilder::last_sequence_bytes`]): the first entry of the last sequence,
+    /// and the puts, text bytes and non-NULL counts before it.
+    last_start: usize,
+    last_puts: usize,
+    last_text_bytes: Vec<usize>,
+    last_nonnull: Vec<usize>,
     /// Debug builds: the units of work [`GroupBuilder::estimate`] has done, one per entry or
     /// slot it visits (`group_estimate_is_constant_per_entry`; review of A3–A4, H1).
     #[cfg(debug_assertions)]
@@ -661,6 +667,10 @@ impl GroupBuilder {
             i64_range: vec![None; n],
             text_bytes: vec![0; n],
             nonnull: vec![0; n],
+            last_start: 0,
+            last_puts: 0,
+            last_text_bytes: vec![0; n],
+            last_nonnull: vec![0; n],
             #[cfg(debug_assertions)]
             estimate_work: std::sync::atomic::AtomicU64::new(0),
         }
@@ -729,6 +739,54 @@ impl GroupBuilder {
         est
     }
 
+    /// `L` of the scan's memory bound (Phase 25 spec, "Scan memory is bounded"; item A6b): the
+    /// encoded bytes of the group's last sequence, as the estimate counts them at the group's
+    /// current widths (its entries' sequences and timestamps, its kinds bits, its puts' values
+    /// and validity). A group closes only between sequences, so a long last sequence carries
+    /// it past `group_bytes` by about this much. O(slots).
+    pub fn last_sequence_bytes(&self) -> usize {
+        let n = self.len();
+        if n == 0 {
+            return 0;
+        }
+        let m = n - self.last_start;
+        let span = |lo: u64, hi: u64| usize::from(crate::colblock::width_of(hi - lo));
+        let mut bytes =
+            (m * (span(self.seq_min, self.seq_max) + span(self.ts_min, self.ts_max))).div_ceil(8);
+        if self.not_clean {
+            bytes += m.div_ceil(8);
+        }
+        let puts = self.slots.first().map_or(0, Column::len) - self.last_puts;
+        for (c, spec) in self.specs.iter().enumerate().take(self.slot_count()) {
+            let q = self.nonnull[c] - self.last_nonnull[c];
+            bytes += match spec.data_type.physical() {
+                PhysicalType::I64 => {
+                    let w = self.i64_range[c].map_or(0, |(lo, hi)| {
+                        usize::from(crate::colblock::width_of(hi - lo))
+                    });
+                    (q * w).div_ceil(8)
+                }
+                PhysicalType::F64 => 8 * q,
+                PhysicalType::Bool => q.div_ceil(8),
+                PhysicalType::Text | PhysicalType::Json => {
+                    self.text_bytes[c] - self.last_text_bytes[c] + 4 * q
+                }
+            };
+            if spec.nullable {
+                bytes += puts.div_ceil(8);
+            }
+        }
+        bytes
+    }
+
+    /// Marks the next entry as its sequence's first (`last_sequence_bytes`' starting point).
+    fn begin_sequence(&mut self) {
+        self.last_start = self.len();
+        self.last_puts = self.slots.first().map_or(0, Column::len);
+        self.last_text_bytes.clone_from(&self.text_bytes);
+        self.last_nonnull.clone_from(&self.nonnull);
+    }
+
     /// The group's slot count so far.
     pub fn slot_count(&self) -> usize {
         self.s.unwrap_or(self.specs.len())
@@ -770,6 +828,7 @@ impl GroupBuilder {
     ///
     /// A row that does not fit the format (a caller bug, reported, never a panic).
     pub fn push(&mut self, sequence: u64, ts: Timestamp, row: Option<&Row>) -> Result<(), String> {
+        let first = self.last_sequence() != Some(sequence);
         if let Some(row) = row {
             let values = row.values();
             if values.len() > self.specs.len() || self.s.is_some_and(|s| s != values.len()) {
@@ -793,17 +852,23 @@ impl GroupBuilder {
                 }
             }
             self.s = Some(values.len());
+            if first {
+                self.begin_sequence();
+            }
             for (c, v) in values.iter().enumerate() {
                 self.slots[c].push(v);
                 self.note(c, v);
             }
         } else {
+            if first {
+                self.begin_sequence();
+            }
             self.not_clean = true;
         }
-        if self.last_sequence() == Some(sequence) {
-            self.not_clean = true;
-        } else {
+        if first {
             self.distinct += 1;
+        } else {
+            self.not_clean = true;
         }
         self.push_keys(sequence, ts, row.is_some());
         Ok(())
@@ -847,6 +912,10 @@ impl GroupBuilder {
             }
         }
         self.s = Some(width);
+        let first = self.last_sequence() != Some(sequence);
+        if first {
+            self.begin_sequence();
+        }
         for (c, col) in columns.iter().enumerate() {
             if nulled.contains(&c) {
                 self.slots[c].push(&Value::Null);
@@ -857,10 +926,10 @@ impl GroupBuilder {
                 self.note_from(c, col, j);
             }
         }
-        if self.last_sequence() == Some(sequence) {
-            self.not_clean = true;
-        } else {
+        if first {
             self.distinct += 1;
+        } else {
+            self.not_clean = true;
         }
         self.push_keys(sequence, ts, true);
         Ok(())
@@ -997,6 +1066,7 @@ impl GroupBuilder {
         self.i64_range.iter_mut().for_each(|r| *r = None);
         self.text_bytes.iter_mut().for_each(|b| *b = 0);
         self.nonnull.iter_mut().for_each(|n| *n = 0);
+        self.begin_sequence();
         (out, meta)
     }
 }

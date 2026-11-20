@@ -22,6 +22,17 @@
 //! groups (clean, no gaps) read no sequences chunk: positions are `seq − first_seq`. Chunks are
 //! read through `RunHandle::chunk_for_scan` (the cache peeked, never filled). The Phase 15 scan
 //! is kept as [`MergeAllScan`], the oracle.
+//!
+//! **Checks** (item A6b; the spec's "Checks on the scan's chunks"). A chunk read from the file is
+//! structurally checked (`chunks_checked_structural`, `crc_bytes`); every value handed out is
+//! checked as it is decoded. Each slot chunk of a loaded group carries a [`Fold`]: a
+//! structurally checked chunk's `FusedCheck`, folded by every contiguous `decode_range` or
+//! `select` of it across `next_chunk` calls and finished, with the directory's zone, at the slice
+//! that ends the chunk (`values_checked_fused`); a cached (fully checked) chunk's next put,
+//! counted in `values_checked_cached` once decoded contiguously to its end. A gather, a local
+//! selection or an excluded slice leaves a gap: the next contiguous slice meets it
+//! (`FusedCheck` abandons itself), or the group ends with the check incomplete. Either way the
+//! check counts once in `fused_abandoned` when the source leaves the group or the scan drops.
 
 mod merge_all;
 
@@ -31,6 +42,7 @@ use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec, Zone};
+use nexdb_lsm::encoding::{Checked, FusedCheck, ValueChunk};
 use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
@@ -151,12 +163,42 @@ struct Loaded {
     kinds: Option<Arc<CheckedChunk>>,
     /// Per scan slot (`LsmColumnScan::slots`), its chunk once read.
     chunks: Vec<Option<Arc<CheckedChunk>>>,
+    /// Per scan slot, its chunk's check across the scan's slices (item A6b).
+    folds: Vec<Fold>,
     /// Merge winners: (output row, put index), puts ascending.
     pending: Vec<(u32, u32)>,
     /// The first position of the last sequence (a `continued` group's slices stop there).
     last_start: Option<usize>,
     counted_bulk: bool,
     counted_local: bool,
+}
+
+/// The check of one slot chunk of a loaded group across the scan's contiguous slices (item
+/// A6b, findings R2-H1, R3-M1, R3-M2).
+#[derive(Debug, Default)]
+enum Fold {
+    /// No chunk read (a constant slot, or not needed yet).
+    #[default]
+    None,
+    /// A structurally checked chunk: its fused check (dead once a slice left a gap).
+    Fused(FusedCheck),
+    /// A cached, fully checked chunk: the put its next contiguous decode must start at.
+    Cached(usize),
+    /// A cached chunk decoded with a gap: nothing more to count.
+    Gapped,
+    /// Completed: fused and finished, or cached and decoded to its end.
+    Done,
+}
+
+impl Loaded {
+    /// The fused checks of the group that did not complete (`fused_abandoned` when the source
+    /// leaves the group or the scan drops).
+    fn abandoned(&self) -> u64 {
+        self.folds
+            .iter()
+            .filter(|f| matches!(f, Fold::Fused(_)))
+            .count() as u64
+    }
 }
 
 impl GroupSource {
@@ -188,8 +230,11 @@ impl GroupSource {
         self.runs.get(self.run + 1).map(|r| r.groups()[0].first_seq)
     }
 
-    /// Moves to the next group's boundary (the loaded group must be flushed first).
-    fn next_group(&mut self) {
+    /// Moves to the next group's boundary (the loaded group must be flushed first); returns
+    /// the loaded group's abandoned fused checks.
+    #[must_use]
+    fn next_group(&mut self) -> u64 {
+        let abandoned = self.loaded.as_ref().map_or(0, Loaded::abandoned);
         self.loaded = None;
         self.pos = 0;
         self.g += 1;
@@ -197,6 +242,7 @@ impl GroupSource {
             self.run += 1;
             self.g = 0;
         }
+        abandoned
     }
 }
 
@@ -432,7 +478,7 @@ impl LsmColumnScan {
                 let Source::Groups(g) = &mut self.sources[i] else {
                     unreachable!()
                 };
-                g.next_group();
+                self.stats.scan.fused_abandoned += g.next_group();
             }
         }
         Ok(())
@@ -456,9 +502,14 @@ impl LsmColumnScan {
             return Ok(chunk.clone());
         }
         let h = &g.runs[g.run];
-        let chunk = h.chunk_for_scan(g.g, c)?;
+        let (chunk, read) = h.chunk_for_scan_read(g.g, c)?;
+        let len = h.groups()[g.g].chunk_range(c).len() as u64;
         self.stats.scan.chunks_read += 1;
-        self.stats.bytes_read += h.groups()[g.g].chunk_range(c).len() as u64;
+        self.stats.bytes_read += len;
+        if read {
+            self.stats.scan.chunks_checked_structural += 1;
+            self.stats.scan.crc_bytes += len;
+        }
         *cell = Some(chunk.clone());
         Ok(chunk)
     }
@@ -484,9 +535,19 @@ impl LsmColumnScan {
         }
         let h = &g.runs[g.run];
         let id = ChunkId::Slot(u16::try_from(c).expect("slots fit u16"));
-        let chunk = h.chunk_for_scan(g.g, id)?;
+        let (chunk, read) = h.chunk_for_scan_read(g.g, id)?;
+        let len = l.meta.chunk_range(id).len() as u64;
         self.stats.scan.chunks_read += 1;
-        self.stats.bytes_read += l.meta.chunk_range(id).len() as u64;
+        self.stats.bytes_read += len;
+        if read {
+            self.stats.scan.chunks_checked_structural += 1;
+            self.stats.scan.crc_bytes += len;
+        }
+        let vc = chunk.slot();
+        l.folds[k] = match vc.checked() {
+            Checked::Full => Fold::Cached(0),
+            Checked::Structural => Fold::Fused(FusedCheck::new(vc)),
+        };
         l.chunks[k] = Some(chunk.clone());
         Ok(SlotRead::Chunk(chunk))
     }
@@ -526,6 +587,7 @@ impl LsmColumnScan {
             ts: None,
             kinds: None,
             chunks: vec![None; n_slots],
+            folds: (0..n_slots).map(|_| Fold::None).collect(),
             pending: Vec::new(),
             last_start: None,
             counted_bulk: false,
@@ -635,9 +697,10 @@ impl LsmColumnScan {
                     if contiguous {
                         let within = puts[0] as usize..puts[puts.len() - 1] as usize + 1;
                         self.stats.values_decoded += within.len() as u64;
-                        self.stats.scan.filter_evaluations += vc
-                            .select(&range, within, &mut sel, None)
-                            .map_err(|r| self.corrupt_in(i, &r))?;
+                        self.stats.scan.filter_evaluations +=
+                            self.folded(i, k, vc, within.clone(), |fused| {
+                                vc.select(&range, within, &mut sel, fused)
+                            })?;
                         let first = puts[0];
                         kept = sel.iter().map(|j| (j - first) as usize).collect();
                     } else {
@@ -664,6 +727,10 @@ impl LsmColumnScan {
             out.row_ids.push(row_id(self.seq(i, positions[*x])?));
         }
         self.stats.scan.rows_emitted += kept.len() as u64;
+        // A contiguous range without a filter is decoded whole, folding each output slot's
+        // check; a selection is gathered (its checks are left with a gap).
+        let whole = (contiguous && self.filter.is_none())
+            .then(|| puts[0] as usize..puts[puts.len() - 1] as usize + 1);
         for k in 0..self.columns {
             match self.slot(i, k)? {
                 SlotRead::Constant(v) => {
@@ -673,13 +740,86 @@ impl LsmColumnScan {
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    vc.gather(&kept_puts, &mut out.columns[k])
-                        .map_err(|r| self.corrupt_in(i, &r))?;
+                    if let Some(r) = &whole {
+                        let col = &mut out.columns[k];
+                        // `folded` borrows the scan: decode into a column moved out and back.
+                        let mut taken = std::mem::replace(col, Column::empty(vc.spec().data_type));
+                        let res = self.folded(i, k, vc, r.clone(), |fused| {
+                            vc.decode_range(r.clone(), &mut taken, fused)
+                        });
+                        out.columns[k] = taken;
+                        res?;
+                    } else {
+                        vc.gather(&kept_puts, &mut out.columns[k])
+                            .map_err(|r| self.corrupt_in(i, &r))?;
+                    }
                     self.stats.values_decoded += kept_puts.len() as u64;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Runs `read` (a `decode_range` or `select` of the contiguous puts `r` of scan slot `k`'s
+    /// chunk `vc` in source `i`'s loaded group) with the slot's fused check, and completes the
+    /// check at the chunk's end: `finish` with the directory's zone (`values_checked_fused`), or
+    /// for a cached chunk `values_checked_cached` (item A6b).
+    fn folded<T>(
+        &mut self,
+        i: usize,
+        k: usize,
+        vc: &ValueChunk,
+        r: std::ops::Range<usize>,
+        read: impl FnOnce(Option<&mut FusedCheck>) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        let mut fold = std::mem::take(self.fold_mut(i, k));
+        let result = read(match &mut fold {
+            Fold::Fused(f) => Some(f),
+            _ => None,
+        });
+        if let Fold::Cached(next) = &mut fold {
+            if result.is_ok() && *next == r.start {
+                *next = r.end;
+            } else {
+                fold = Fold::Gapped;
+            }
+        }
+        let value = match result {
+            Ok(v) => v,
+            Err(reason) => {
+                *self.fold_mut(i, k) = fold;
+                return Err(self.corrupt_in(i, &reason));
+            }
+        };
+        match fold {
+            Fold::Fused(f) if f.complete(vc) => {
+                let zone = {
+                    let Source::Groups(g) = &self.sources[i] else {
+                        unreachable!()
+                    };
+                    let specs = self.specs.as_ref().expect("a column table");
+                    let meta = &g.loaded.as_ref().expect("loaded").meta;
+                    meta.zone(specs, self.slots[k]).cloned()
+                };
+                *self.fold_mut(i, k) = Fold::Done;
+                f.finish(vc, zone.as_ref())
+                    .map_err(|reason| self.corrupt_in(i, &reason))?;
+                self.stats.scan.values_checked_fused += vc.len() as u64;
+            }
+            Fold::Cached(next) if next == vc.len() => {
+                *self.fold_mut(i, k) = Fold::Done;
+                self.stats.scan.values_checked_cached += vc.len() as u64;
+            }
+            other => *self.fold_mut(i, k) = other,
+        }
+        Ok(value)
+    }
+
+    fn fold_mut(&mut self, i: usize, k: usize) -> &mut Fold {
+        let Source::Groups(g) = &mut self.sources[i] else {
+            unreachable!("a format-2 source")
+        };
+        &mut g.loaded.as_mut().expect("a loaded group").folds[k]
     }
 
     /// Gathers source `i`'s pending merge winners into their reserved output positions.
@@ -899,7 +1039,7 @@ impl LsmColumnScan {
                 let Source::Groups(g) = &mut self.sources[i] else {
                     unreachable!()
                 };
-                g.next_group();
+                self.stats.scan.fused_abandoned += g.next_group();
                 if g.head()? == Some(s) {
                     continue;
                 }
@@ -1028,7 +1168,9 @@ impl LsmColumnScan {
         let Source::Groups(g) = &mut self.sources[i] else {
             unreachable!()
         };
-        g.next_group();
+        // At a boundary: no group loaded, no check to abandon.
+        let abandoned = g.next_group();
+        debug_assert_eq!(abandoned, 0, "a skipped group is not loaded");
         Ok(true)
     }
 
@@ -1296,6 +1438,14 @@ impl ChunkedRead for LsmColumnScan {
 
 impl Drop for LsmColumnScan {
     fn drop(&mut self) {
+        // A scan dropped inside a group: its live checks are abandoned (R3-M2).
+        for s in &self.sources {
+            if let Source::Groups(g) = s
+                && let Some(l) = &g.loaded
+            {
+                self.stats.scan.fused_abandoned += l.abandoned();
+            }
+        }
         self.stats.scan.values_decoded = self.stats.values_decoded;
         self.stats.scan.values_skipped = self.stats.values_skipped;
         (self.sink)(self.stats);

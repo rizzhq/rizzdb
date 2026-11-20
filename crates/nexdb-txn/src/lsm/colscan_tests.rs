@@ -10,6 +10,7 @@ use nexdb_core::ValueRange;
 
 use super::*;
 use crate::table::{Projection, RowIdRange};
+use nexdb_lsm::group::ChunkId;
 
 /// A column-primary fixture with groups closing at `target` entries and continuing at `max`,
 /// memtables that never freeze on their own.
@@ -793,4 +794,317 @@ fn a_local_slice_filters_its_candidates_only() {
     assert_eq!((s.rows_local, s.rows_merged), (8, 0));
     let (rows, _) = counters(&h, ts(h.now - 1), &KV, Some(&filter), 1_000);
     assert_eq!(rows.len(), 8);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Item A6b: checks on the scan's chunks (the spec's "Checks on the scan's chunks"). Each mode
+// has a test that fails without its check: structural (a flipped bit under the old CRC),
+// fused (a violation under a valid CRC that only the folded slices see), and full at cache
+// insert (the same violation through a point read).
+
+/// The rows of the check tests: one compacted dense group of 3 000 entries (so a chunk spans
+/// three `next_chunk` calls at the default `work_batch`).
+const CHECKED_ROWS: i64 = 3_000;
+
+fn checked_table() -> H {
+    let mut h = H::new(4_096, 4_096);
+    h.insert(0..CHECKED_ROWS);
+    h.compact();
+    let runs = h.f.lsm.load().version.rows().level(1).to_vec();
+    assert_eq!(runs.len(), 1);
+    let g = &runs[0].groups()[0];
+    assert!(g.dense() && g.entries == 3_000, "{g:?}");
+    h
+}
+
+/// The only run of level 1, its file content, and chunk `c` of its group 0 (offset, length).
+fn chunk_bytes(h: &H, c: ChunkId) -> (Handle, Vec<u8>, std::ops::Range<usize>) {
+    let run = h.f.lsm.load().version.rows().level(1)[0].clone();
+    let file = h.f.vfs.open(run.name()).unwrap().read_all().unwrap();
+    let at = usize::try_from(run.chunk_offset(0, c)).unwrap();
+    let len = run.groups()[0].chunk_range(c).len();
+    (run, file, at..at + len)
+}
+
+/// Rewrites chunk `c` of the level-1 run's group 0 with `edit` applied to its body, the CRC
+/// recomputed (`reseal`) or kept (a structural violation).
+fn plant(h: &H, c: ChunkId, reseal: bool, edit: impl FnOnce(&mut Vec<u8>)) {
+    let (run, mut file, r) = chunk_bytes(h, c);
+    let mut body = file[r.start..r.end - 4].to_vec();
+    edit(&mut body);
+    assert_eq!(body.len(), r.len() - 4, "a planted chunk keeps its length");
+    if reseal {
+        let crc = crc32c::crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+    } else {
+        body.extend_from_slice(&file[r.end - 4..r.end]);
+    }
+    file[r].copy_from_slice(&body);
+    h.f.sim.overwrite(run.name(), file);
+}
+
+/// Slot `k` (column 0, `Int64`, NOT NULL, FOR over the keys 0..3 000) with a base one below the
+/// minimum and every delta one higher: the same values and width under a valid CRC (G7 F).
+fn plant_low_base(h: &H) {
+    plant(h, ChunkId::Slot(0), true, |b| {
+        assert_eq!(b[..2], [nexdb_lsm::encoding::Encoding::For as u8, 0]);
+        let base = u64::from_le_bytes(b[2..10].try_into().unwrap());
+        let width = b[10];
+        let n = usize::try_from(CHECKED_ROWS).unwrap();
+        let deltas: Vec<u64> = (0..n)
+            .map(|j| nexdb_lsm::colblock::unpack_one(&b[11..], width, j))
+            .collect();
+        assert!(
+            deltas.iter().max().unwrap() + 1 < 1 << width,
+            "the width holds"
+        );
+        b[2..10].copy_from_slice(&(base - 1).to_le_bytes());
+        b.truncate(11);
+        nexdb_lsm::colblock::pack(deltas.iter().map(|d| d + 1), width, b);
+    });
+}
+
+/// Slot `v` (column 1, `Text`, nullable: `row`'s 9 strings, NULL for keys ≡ 0 mod 5) as DICT
+/// with every code 0: entries 1..9 unused under a valid CRC (G8 F).
+fn plant_unused_entry(h: &H) {
+    let q = (0..CHECKED_ROWS).filter(|k| k % 5 != 0).count();
+    plant(h, ChunkId::Slot(1), true, |b| {
+        assert_eq!(b[..2], [nexdb_lsm::encoding::Encoding::Dict as u8, 1]);
+        let codes = (q * 4).div_ceil(8);
+        let n = b.len();
+        assert_eq!(b[n - codes - 1], 4, "a code width of 4 for 9 entries");
+        b[n - codes..].fill(0);
+    });
+}
+
+/// Every chunk of a scan of `columns` (with `filter`) at the default `work_batch`: its rows,
+/// or the error that ended the scan; and the scan's counters.
+fn chunk_results(
+    h: &H,
+    columns: &[ColumnId],
+    filter: Option<&ValueRange>,
+) -> (Vec<Result<usize>>, crate::ScanStats) {
+    crate::capture_scan_stats(|| {
+        let projection = Projection::Columns {
+            def: &h.f.def,
+            columns,
+        };
+        let mut s =
+            h.f.lsm
+                .scan(ts(h.now), RowIdRange::all(), projection, filter)
+                .unwrap();
+        let mut out = Vec::new();
+        loop {
+            match s.next_chunk(WORK_BOUND) {
+                Ok(c) => {
+                    out.push(Ok(c.fetched.into_batch().unwrap().len()));
+                    if !c.more {
+                        return out;
+                    }
+                }
+                Err(e) => {
+                    out.push(Err(e));
+                    return out;
+                }
+            }
+        }
+    })
+}
+
+/// The rule an error names (`StorageCorrupted`'s reason holds it).
+fn rule_of(r: &Result<usize>) -> String {
+    match r {
+        Err(nexdb_core::Error::StorageCorrupted { reason, .. }) => reason.clone(),
+        other => panic!("not a corruption: {other:?}"),
+    }
+}
+
+const K: [ColumnId; 1] = [ColumnId::ZERO];
+const V: [ColumnId; 1] = [ColumnId::new(1)];
+
+/// R2-H1, R3-M2 (fails before: the A6a scan never folded a check): a chunk spanning three
+/// `next_chunk` calls at the default `work_batch` is checked by its fused check at its last
+/// slice. A non-minimal FOR base passes the earlier calls and fails G7 at the third; a DICT
+/// chunk with unused entries fails G8; a violation in the filter column fails through
+/// `select`; a gathered chunk ends with `fused_abandoned = 1` and no error.
+#[test]
+fn scan_fuses_the_check_across_slices() {
+    // A sound table: every decoded chunk completes its check.
+    let h = checked_table();
+    let (results, s) = chunk_results(&h, &KV, None);
+    let rows: Vec<usize> = results.into_iter().map(Result::unwrap).collect();
+    assert_eq!(rows, [1_024, 1_024, 952]);
+    assert_eq!(
+        (
+            s.values_checked_fused,
+            s.values_checked_cached,
+            s.fused_abandoned
+        ),
+        (2 * 3_000, 0, 0)
+    );
+    // A dense group: no sequences chunk; the two slots read and checked structurally once.
+    let len = |c| {
+        h.f.lsm.load().version.rows().level(1)[0].groups()[0]
+            .chunk_range(c)
+            .len() as u64
+    };
+    assert_eq!(s.chunks_checked_structural, 2);
+    assert_eq!(s.crc_bytes, len(ChunkId::Slot(0)) + len(ChunkId::Slot(1)));
+
+    // G7: the earlier slices return `Ok`, the last one fails.
+    let h = checked_table();
+    plant_low_base(&h);
+    let (results, s) = chunk_results(&h, &K, None);
+    assert_eq!(results.len(), 3);
+    assert!(
+        matches!(results[..2], [Ok(1_024), Ok(1_024)]),
+        "{results:?}"
+    );
+    assert!(rule_of(&results[2]).contains("G7"), "{results:?}");
+    assert_eq!(s.values_checked_fused, 0);
+
+    // G13: the last key's delta one lower (2 998, the width's top bit still set, the base still
+    // the minimum): the chunk's maximum is no longer the directory zone's.
+    let h = checked_table();
+    plant(&h, ChunkId::Slot(0), true, |b| {
+        let bit = 11 * 8 + 2_999 * 12;
+        assert_eq!(nexdb_lsm::colblock::unpack_one(&b[11..], 12, 2_999), 2_999);
+        b[bit / 8] &= !(1 << (bit % 8));
+    });
+    let (results, _) = chunk_results(&h, &K, None);
+    assert!(
+        matches!(results[..2], [Ok(1_024), Ok(1_024)]),
+        "{results:?}"
+    );
+    assert!(rule_of(&results[2]).contains("G13"), "{results:?}");
+
+    // G8: an unused dictionary entry.
+    let h = checked_table();
+    plant_unused_entry(&h);
+    let (results, _) = chunk_results(&h, &V, None);
+    assert!(
+        matches!(results[..2], [Ok(1_024), Ok(1_024)]),
+        "{results:?}"
+    );
+    assert!(rule_of(&results[2]).contains("G8"), "{results:?}");
+
+    // The filter column (`k`, read by `select` only): its fused check fails at the end.
+    let h = checked_table();
+    plant_low_base(&h);
+    let every_key = keys_from(0);
+    let (results, _) = chunk_results(&h, &V, Some(&every_key));
+    assert!(
+        matches!(results[..2], [Ok(1_024), Ok(1_024)]),
+        "{results:?}"
+    );
+    assert!(rule_of(&results[2]).contains("G7"), "{results:?}");
+
+    // A gathered chunk (`v` at the rows a filter keeps): its check is abandoned, its planted
+    // violation not reported (the chunk stays structurally checked); the filter's completes.
+    let h = checked_table();
+    plant_unused_entry(&h);
+    let some_keys = ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(100)),
+        upper: Bound::Excluded(Value::Int64(2_900)),
+    };
+    let (results, s) = chunk_results(&h, &V, Some(&some_keys));
+    let rows: usize = results.into_iter().map(Result::unwrap).sum();
+    assert_eq!(rows, 2_800);
+    assert_eq!((s.fused_abandoned, s.values_checked_fused), (1, 3_000));
+}
+
+/// The structural check (G1, every chunk read from the file): a flipped bit in a middle value
+/// of `k` under the old CRC fails the first call (without the CRC check the value would read
+/// as another key, within the zone, and no other rule would see it).
+#[test]
+fn scan_rejects_a_chunk_that_fails_its_crc() {
+    let h = checked_table();
+    plant(&h, ChunkId::Slot(0), false, |b| {
+        // Key 1 500's delta (width 12): its lowest bit.
+        let bit = 11 * 8 + 1_500 * 12;
+        b[bit / 8] ^= 1 << (bit % 8);
+    });
+    let (results, s) = chunk_results(&h, &K, None);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(rule_of(&results[0]).contains("G1"), "{results:?}");
+    assert_eq!(
+        s.chunks_checked_structural, 0,
+        "the failed read is not counted"
+    );
+}
+
+/// The full check at cache insert: a point read inserts the chunks it reads fully checked, so
+/// the planted G7 (which the structural check accepts) fails it.
+#[test]
+fn cache_insert_runs_the_full_check() {
+    let h = checked_table();
+    plant_low_base(&h);
+    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq);
+    let e = h.f.lsm.get(ts(h.now), id).unwrap_err();
+    let nexdb_core::Error::StorageCorrupted { reason, .. } = &e else {
+        panic!("{e:?}")
+    };
+    assert!(reason.contains("G7"), "{reason}");
+    // A sound table reads.
+    let h = checked_table();
+    assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
+}
+
+/// R3-M2: a scan dropped inside a chunk counts that chunk's live check as abandoned.
+#[test]
+fn dropped_stream_counts_live_fused_checks_as_abandoned() {
+    let h = checked_table();
+    let ((), s) = crate::capture_scan_stats(|| {
+        let projection = Projection::Columns {
+            def: &h.f.def,
+            columns: &KV,
+        };
+        let mut scan =
+            h.f.lsm
+                .scan(ts(h.now), RowIdRange::all(), projection, None)
+                .unwrap();
+        let c = scan.next_chunk(WORK_BOUND).unwrap();
+        assert!(c.more);
+    });
+    assert_eq!(
+        (s.fused_abandoned, s.values_checked_fused),
+        (2, 0),
+        "both slots' checks were live"
+    );
+}
+
+/// R3-M2, R4-L3: a chunk peeked from the cache is already fully checked: decoded contiguously
+/// to its end it counts its puts in `values_checked_cached`, with no fused check and no
+/// structural read.
+#[test]
+fn cached_full_chunks_count_as_values_checked_cached() {
+    let h = checked_table();
+    // A point read fills the cache with the group's chunks it needs (both slots).
+    let id = row_id(h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq + 7);
+    assert!(h.f.lsm.get(ts(h.now), id).unwrap().is_some());
+    let (results, s) = chunk_results(&h, &KV, None);
+    assert_eq!(results.len(), 3);
+    assert_eq!(
+        (
+            s.values_checked_cached,
+            s.values_checked_fused,
+            s.fused_abandoned,
+            s.chunks_checked_structural,
+            s.crc_bytes
+        ),
+        (2 * 3_000, 0, 0, 0, 0)
+    );
+    // A cached chunk read with a gap (a filter's gathers) counts nothing.
+    let some_keys = ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(100)),
+        upper: Bound::Unbounded,
+    };
+    let (_, s) = chunk_results(&h, &V, Some(&some_keys));
+    assert_eq!(
+        (s.values_checked_cached, s.fused_abandoned),
+        (3_000, 0),
+        "the filter's chunk only"
+    );
 }

@@ -111,13 +111,19 @@ fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: Option<&Valu
     out
 }
 
-/// Collects a stream, checking the batch bound: every batch but the last has exactly
-/// `max` rows, the last at most `max`, and at least one batch.
+/// Collects a stream, checking the batch bound: every batch has at most `max` rows, every
+/// batch but the last at least one, and there is at least one batch. (Phase 25a item A6b: a
+/// column chunk with no own write in range moves through as its own batch, so batches before
+/// the last need not be full.)
 fn collect_checked(stream: nexdb_txn::BatchStream<'_>, max: usize) -> Vec<(RowId, Vec<Value>)> {
     let batches: Vec<Batch> = stream.map(Result::unwrap).collect();
     assert!(!batches.is_empty(), "a stream yields at least one batch");
     let (last, full) = batches.split_last().unwrap();
-    assert!(full.iter().all(|b| b.row_ids.len() == max), "full batches");
+    assert!(
+        full.iter()
+            .all(|b| !b.row_ids.is_empty() && b.row_ids.len() <= max),
+        "bounded, non-empty batches"
+    );
     assert!(last.row_ids.len() <= max);
     assert!(
         full.is_empty() || !last.row_ids.is_empty(),
