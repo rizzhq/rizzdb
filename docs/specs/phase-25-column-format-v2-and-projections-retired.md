@@ -2603,6 +2603,18 @@ Clarifications made during implementation (added by implementation commits).
      the A3–A4 review DoD): the writer thread looped forever and the scope waited. A drop guard
      now sets the stop flag, so the panic fails the test (checked with a planted failure: it
      fails in 0.4 s). The 60 s bound is unchanged.
+   - **Two bench tests followed the read path's change** (found by the DoD):
+     - `handover_builds_stream_within_two_chunks` (under `NEXDB_STORAGE=column`): the
+       `nexdb-memory build-transient` self-test warmed the cache so that the scan's blocks were
+       not counted in a build's transient. A format-2 cursor now holds its decoded group
+       outside the cache, by design ("Row cursors over format 2"), so the bound gains a
+       measured term: one decoded group (the largest, rows built) per run of the column-primary
+       row tree (0 for entries runs). At 100 000 rows the term is 1 502 KiB and the builds are
+       within bounds and flat.
+     - `crashes_in_every_build_step`: the column storage's operation counts moved, and seed 23
+       left the flag step without a halt (the sweep is sensitive to them). Seed 24 covers every
+       step (scan 1 187, install 63, flag 1, validation 1, `IndexReady` 2), also under
+       `NEXDB_LSM_TINY=1`; seeds 26 and 27 do not.
 
 ## Review log
 
