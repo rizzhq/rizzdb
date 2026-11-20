@@ -111,18 +111,38 @@ fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: Option<&Valu
     out
 }
 
-/// Collects a stream, checking the batch bound: every batch has at most `max` rows, every
-/// batch but the last at least one, and there is at least one batch. (Phase 25a item A6b: a
-/// column chunk with no own write in range moves through as its own batch, so batches before
-/// the last need not be full.)
-fn collect_checked(stream: nexdb_txn::BatchStream<'_>, max: usize) -> Vec<(RowId, Vec<Value>)> {
+/// How a stream's batches before the last may be sized.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// The row path (`txn.rows`, `rows_columns`): every batch but the last is full.
+    Rows,
+    /// A column stream (Phase 25a item A6b): a chunk with no own write in range moves through
+    /// as its own batch when it holds at least `max(1, max / 8)` rows, so a batch before the
+    /// last is full or at least that large. (A chunk above `max` is split, and its remainder
+    /// could be smaller; these streams read chunks of 50 rows, below `max`, so there is none.)
+    Columns,
+}
+
+/// Collects a stream, checking the batch bound: every batch has at most `max` rows, the
+/// batches before the last are sized as `shape` says, the last is not an empty one after
+/// others, and there is at least one batch.
+fn collect_checked(
+    stream: nexdb_txn::BatchStream<'_>,
+    max: usize,
+    shape: Shape,
+) -> Vec<(RowId, Vec<Value>)> {
     let batches: Vec<Batch> = stream.map(Result::unwrap).collect();
     assert!(!batches.is_empty(), "a stream yields at least one batch");
     let (last, full) = batches.split_last().unwrap();
+    let least = match shape {
+        Shape::Rows => max,
+        Shape::Columns => (max / 8).max(1),
+    };
+    let sizes: Vec<usize> = batches.iter().map(|b| b.row_ids.len()).collect();
     assert!(
         full.iter()
-            .all(|b| !b.row_ids.is_empty() && b.row_ids.len() <= max),
-        "bounded, non-empty batches"
+            .all(|b| b.row_ids.len() >= least && b.row_ids.len() <= max),
+        "batches before the last: {sizes:?}"
     );
     assert!(last.row_ids.len() <= max);
     assert!(
@@ -161,17 +181,21 @@ fn streams_are_bounded_and_equal_the_overlaid_scan() {
         for (what, txn) in [("read-write", &tx), ("read-only", &ro)] {
             for (columns, f) in [(&all[..], None), (&some[..], Some(&filter))] {
                 let want = expected(txn, t, columns, f);
-                let got = collect_checked(txn.table_columns(t, columns, f).unwrap(), 64);
+                let got = collect_checked(
+                    txn.table_columns(t, columns, f).unwrap(),
+                    64,
+                    Shape::Columns,
+                );
                 assert_eq!(got, want.rows(), "{name} {what} table_columns {f:?}");
                 let collected = txn.scan_table_columns(t, columns, f).unwrap();
                 assert_eq!(collected.rows(), want.rows(), "{name} {what} collected");
             }
             let want = expected(txn, t, &all, None);
-            let got = collect_checked(txn.rows(t).unwrap(), 64);
+            let got = collect_checked(txn.rows(t).unwrap(), 64, Shape::Rows);
             assert_eq!(got, want.rows(), "{name} {what} rows");
             // The row path's stream of some columns only (`Scan::RowFull`).
             let want = expected(txn, t, &some, None);
-            let got = collect_checked(txn.rows_columns(t, &some).unwrap(), 64);
+            let got = collect_checked(txn.rows_columns(t, &some).unwrap(), 64, Shape::Rows);
             assert_eq!(got, want.rows(), "{name} {what} rows_columns");
         }
     }
