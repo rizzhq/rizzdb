@@ -14,7 +14,7 @@ use nexdb_core::{
 };
 use nexdb_log::{SimVfs, Vfs};
 use nexdb_lsm::colblock::ColumnSpec;
-use nexdb_lsm::group::GroupBuilder;
+use nexdb_lsm::group::{ChunkId, GroupBuilder};
 use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks, capture_scan_stats};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -251,16 +251,17 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     let vfs = SimVfs::new(3);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table(slots)).unwrap();
-    // Round 0 inserts 60 rows; rounds 1–19 update them all (review of A6a, 3): every
-    // level-0 run holds every row, so the scan merges across all 21 sources and its winners
-    // wait in their groups.
+    // Round 0 inserts 160 rows; round `r` updates the keys with `k % 20 ≥ r` (review of
+    // A6a, 3, and of A6b, 1): every level-0 run decides rows (its slot chunks are read in each
+    // of its groups) and shares rows with older runs (merged), and run 0 has 10 groups.
+    let n = 160;
     let mut ids = Vec::new();
     for round in 0..20 {
         let mut tx = e.begin();
-        for k in 0..60 {
+        for k in 0..n {
             if round == 0 {
                 ids.push(tx.insert(t, row(k, slots)).unwrap());
-            } else {
+            } else if updated_in(k, round) {
                 let mut values = row(k, slots).values().to_vec();
                 values[7] = Value::Int64(round);
                 tx.update(t, ids[usize::try_from(k).unwrap()], Row::new(values))
@@ -274,28 +275,36 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     tx.update(t, ids[7], row(7, slots)).unwrap();
     tx.commit().unwrap();
     assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 20);
+    let groups = groups_per_run(&e, t);
+    assert!(
+        groups.iter().filter(|g| **g > 1).count() >= 10,
+        "{groups:?}"
+    );
     let cols = [ColumnId::ZERO, ColumnId::new(7)];
-    let tx = e.begin_read_only();
     // The heap the stream holds between its batches (its sources' chunks and its state),
     // sampled after each batch is dropped.
-    let region = Region::new(GLOBAL);
-    let ((rows, peak), stats) = capture_scan_stats(|| {
-        let mut stream = tx.table_columns(t, &cols, None).unwrap();
-        let mut rows = 0;
-        let mut peak = 0i64;
-        for batch in stream.by_ref() {
-            rows += batch.unwrap().len();
-            let s = region.change();
-            peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
-        }
-        (rows, peak)
-    });
-    assert_eq!(stats.rows_merged, 60, "every row merged across the sources");
-    assert_eq!(rows, 60);
+    let (rows, peak, stats) = stream_peak(&e, t, &cols);
+    assert!(
+        stats.rows_merged > 0 && stats.rows_merged < 160,
+        "{}",
+        stats.line()
+    );
+    assert_eq!(rows, 160);
     let limit = 21 * (4_096 + 66) + 16 * 32 + 65_536;
-    println!("tiny groups: scan held {peak} bytes at most, limit {limit}");
+    let tight = chunk_bound(&e, t, &cols, PER_CHUNK) + SCAN_STATE;
+    println!("tiny groups: scan held {peak} bytes at most, from the chunks {tight}, limit {limit}");
     assert!(peak <= limit, "scan peak {peak} above {limit}");
+    assert!(
+        peak <= tight,
+        "scan peak {peak} above the chunks' bound {tight}"
+    );
 }
+
+/// Bytes a held chunk costs beyond its encoded length (its `Arc`s, the decoded chunk's
+/// structures and its validity rank), and the scan's and the stream's own state between
+/// batches (sources, heads, an empty batch): measured, with margin (review of A6b, 1).
+const PER_CHUNK: i64 = 256;
+const SCAN_STATE: i64 = 24 << 10;
 
 /// A wide value of slot `c` of key `k` at `round` (about 8 encoded bytes per value).
 fn wide(k: i64, round: i64, c: usize) -> Value {
@@ -339,6 +348,50 @@ fn stream_peak(e: &Engine, t: TableId, cols: &[ColumnId]) -> (usize, i64, nexdb_
     (rows, peak, stats)
 }
 
+/// Review of A6b (1): the bound from the real chunks. A source holds one loaded group at a
+/// time, so the scan's chunks are at most, per run, its largest group's chunks that a scan of
+/// `cols` can read (sequences, timestamps, kinds and the output slots), plus `per_chunk` bytes
+/// of each chunk's own structures. A scan that kept a group it left (a leak) holds more.
+fn chunk_bound(e: &Engine, t: TableId, cols: &[ColumnId], per_chunk: i64) -> i64 {
+    e.lsm_row_runs(t)
+        .unwrap()
+        .iter()
+        .map(|run| {
+            run.groups()
+                .iter()
+                .map(|g| {
+                    let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
+                    ids.extend(
+                        cols.iter()
+                            .filter(|c| c.index() < usize::from(g.slots))
+                            .map(|c| ChunkId::Slot(u16::try_from(c.index()).unwrap())),
+                    );
+                    ids.iter()
+                        .map(|c| i64::try_from(g.chunk_range(*c).len()).unwrap() + per_chunk)
+                        .sum::<i64>()
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+/// Groups per run of `t` (each case needs several per source, review of A6b 1).
+fn groups_per_run(e: &Engine, t: TableId) -> Vec<usize> {
+    e.lsm_row_runs(t)
+        .unwrap()
+        .iter()
+        .map(|r| r.groups().len())
+        .collect()
+}
+
+/// The newest version of key `k` lies in round `k % 20`: round 0 inserts every key, round
+/// `r` updates the keys with `k % 20 ≥ r`. Every level-0 run holds rows it alone decides, and
+/// rows older runs hold too (merged).
+fn updated_in(k: i64, round: i64) -> bool {
+    k % 20 >= round
+}
+
 /// R3-M3, item A6b (`scan_memory_is_bounded`, the deep case): 21 deep sources (a memtable and
 /// 20 level-0 runs, each holding every row, so every row is merged across all of them), 8
 /// `Int64` slots, `group_bytes` 512 KiB, chunks of 1 024 rows, two output slots: the scan holds
@@ -348,7 +401,7 @@ fn stream_peak(e: &Engine, t: TableId, cols: &[ColumnId]) -> (usize, i64, nexdb_
 fn scan_memory_is_bounded_with_deep_sources() {
     let slots = 8;
     let mut lsm = LsmConfig::standard();
-    lsm.group_entries = [1 << 16, 1 << 16];
+    lsm.group_entries = [256, 256];
     lsm.group_bytes = [512 << 10, 512 << 10];
     lsm.l0_trigger = 1_000;
     lsm.l0_stop = 1_000;
@@ -358,16 +411,18 @@ fn scan_memory_is_bounded_with_deep_sources() {
     let cfg = config(RowStorage::Column, lsm);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table(slots)).unwrap();
-    // Groups of 1 500 entries (≈ 100 KB at 8 wide slots, below the target, which only bounds
-    // the test from above), so the debug build stays quick.
-    let n = 1_500;
+    // 3 000 rows; round `r` updates the keys with `k % 20 ≥ r` (review of A6b, 1): every run
+    // decides rows and shares rows with older runs. Groups close at 256 entries (≈ 17 KB of 8
+    // wide slots), so the runs hold 1 to 12 groups each and the debug build stays quick; the
+    // 512 KiB target only bounds the spec's limit from above.
+    let n = 3_000;
     let mut ids = Vec::new();
     for round in 0..20 {
         let mut tx = e.begin();
         for k in 0..n {
             if round == 0 {
                 ids.push(tx.insert(t, wide_row(k, round, slots)).unwrap());
-            } else {
+            } else if updated_in(k, round) {
                 let id = ids[usize::try_from(k).unwrap()];
                 tx.update(t, id, wide_row(k, round, slots)).unwrap();
             }
@@ -387,15 +442,26 @@ fn scan_memory_is_bounded_with_deep_sources() {
     cfg.lsm.block_cache = false;
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     let cols = [ColumnId::ZERO, ColumnId::new(7)];
-    let (rows, peak, stats) = stream_peak(&e, t, &cols);
-    assert_eq!(rows, 1_500);
-    assert_eq!(
-        stats.rows_merged, 1_500,
-        "every row merged across the sources"
+    let groups = groups_per_run(&e, t);
+    assert!(
+        groups.iter().filter(|g| **g > 1).count() >= 15,
+        "{groups:?}"
     );
+    let (rows, peak, stats) = stream_peak(&e, t, &cols);
+    assert_eq!(rows, 3_000);
+    assert!(stats.rows_merged > 0, "{}", stats.line());
     let limit = 21 * (524_288 + 66) + 1_024 * 32 + 65_536;
-    println!("deep sources: scan held {peak} bytes at most, limit {limit}");
+    // The output chunk of 1 024 rows is handed over whole (move-through) and dropped before
+    // the sample.
+    let tight = chunk_bound(&e, t, &cols, PER_CHUNK) + SCAN_STATE;
+    println!(
+        "deep sources: scan held {peak} bytes at most, from the chunks {tight}, limit {limit}"
+    );
     assert!(peak <= limit, "scan peak {peak} above {limit}");
+    assert!(
+        peak <= tight,
+        "scan peak {peak} above the chunks' bound {tight}"
+    );
 }
 
 /// A narrow row: key `k`, small values (one byte or so a slot) that change with `round`.
@@ -441,9 +507,9 @@ fn scan_memory_is_bounded_with_a_long_last_sequence() {
     let vfs = SimVfs::new(6);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table(slots)).unwrap();
-    // 5 000 rows estimate at about 56 KB: the group is below its target when the hot row's
-    // versions start.
-    let n: i64 = 5_000;
+    // 15 000 rows: two groups close at the 64 KiB target, and the third (about 3 400 rows,
+    // below its target) ends with the hot row's versions (review of A6b, 1: several groups).
+    let n: i64 = 15_000;
     let versions = 4_000;
     let mut tx = e.begin();
     let ids: Vec<_> = (0..n)
@@ -472,7 +538,15 @@ fn scan_memory_is_bounded_with_a_long_last_sequence() {
         .collect();
     let mut b = GroupBuilder::new(specs);
     let ts0 = 10_000;
-    for k in 0..hot {
+    // The hot row's group: the rows after the last full group's.
+    let last_group_first = {
+        let runs = e.lsm_row_runs(t).unwrap();
+        let g = runs[0].groups().last().unwrap().clone();
+        assert_eq!(runs[0].groups().len(), 3, "{:?}", groups_per_run(&e, t));
+        assert!(g.entries > 4_000, "{g:?}");
+        i64::try_from(g.entries).unwrap() - i64::from(versions)
+    };
+    for k in hot - last_group_first..hot {
         let r = narrow_row(k, 0, slots);
         b.push(k as u64, Timestamp::new(ts0), Some(&r)).unwrap();
     }
@@ -489,12 +563,20 @@ fn scan_memory_is_bounded_with_a_long_last_sequence() {
     );
     let cols = [ColumnId::ZERO, ColumnId::new(7)];
     let (rows, peak, stats) = stream_peak(&e, t, &cols);
-    assert_eq!(rows, 5_000);
-    assert_eq!(stats.groups_loaded, 1, "one group, past its target");
+    assert_eq!(rows, 15_000);
+    assert_eq!(stats.groups_loaded, 3, "the last group past its target");
     let limit = 65_536 + 66 + i64::try_from(l).unwrap() + 32_768 + 65_536;
-    println!("long last sequence: L = {l}, scan held {peak} bytes at most, limit {limit}");
+    let tight = chunk_bound(&e, t, &cols, PER_CHUNK) + SCAN_STATE;
+    println!(
+        "long last sequence: L = {l}, scan held {peak} bytes at most, from the chunks {tight}, \
+         limit {limit}"
+    );
     assert!(l > 30_000 && l < 60_000, "L {l}");
     assert!(peak <= limit, "scan peak {peak} above {limit}");
+    assert!(
+        peak <= tight,
+        "scan peak {peak} above the chunks' bound {tight}"
+    );
 }
 
 /// R3-H1, R4-M5 (item A6b; fails before: every row went the per-row way): a stream over
@@ -617,6 +699,12 @@ fn bulk_append_equals_per_row_pull() {
             // One row below the move-through size (2) and 15 into a partly full batch are
             // appended; 84 rows into an empty batch move through.
             pinned: Some((84, 16)),
+        },
+        Case {
+            what: "a chunk of exactly the move-through size (2 rows) into an empty batch",
+            own: Vec::new(),
+            chunks: vec![span(0..2), span(2..100)],
+            pinned: Some((100, 0)),
         },
         Case {
             what: "an own insert inside the last chunk's examined range",

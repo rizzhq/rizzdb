@@ -1108,3 +1108,28 @@ fn cached_full_chunks_count_as_values_checked_cached() {
         "the filter's chunk only"
     );
 }
+
+/// Review of A6b (4b): a cached chunk decoded with a gap counts nothing. A point read fills
+/// the cache; a memtable entry inside the group is merged, so the slices after it start past
+/// the cached chunk's next put: neither `values_checked_cached` (the chunks were never decoded
+/// contiguously to their end) nor `fused_abandoned` (a cached chunk has no fused check) moves.
+#[test]
+fn a_cached_chunk_decoded_with_a_gap_counts_nothing() {
+    let mut h = checked_table();
+    let first = h.f.lsm.load().version.rows().level(1)[0].groups()[0].first_seq;
+    assert!(h.f.lsm.get(ts(h.now), row_id(first + 7)).unwrap().is_some());
+    h.commit(vec![put(first + 1_500, row(1_500, 2))]);
+    let (results, s) = chunk_results(&h, &KV, None);
+    let rows: usize = results.into_iter().map(Result::unwrap).sum();
+    assert_eq!(rows, 3_000);
+    assert_eq!(s.rows_merged, 1);
+    assert_eq!(
+        (
+            s.values_checked_cached,
+            s.values_checked_fused,
+            s.fused_abandoned,
+            s.chunks_checked_structural
+        ),
+        (0, 0, 0, 0)
+    );
+}

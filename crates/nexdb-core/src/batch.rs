@@ -868,9 +868,23 @@ mod tests {
                 let (x, y) = (a.index(seeds.len() + 1), b.index(seeds.len() + 1));
                 (x.min(y), x.max(y))
             };
-            let mut target = column(kind, &prefix, junk);
+            // A `Dict` target shares the source's dictionary (`Arc`), so the direct code copy
+            // runs whenever no valid code of the range is an extra (review of A6b, 4c).
+            let mut target = match &src.data {
+                ColumnVec::Dict(d) => {
+                    let mut t = Column::new(ColumnVec::Dict(Dict::new(d.dict.clone())), Vec::new());
+                    for v in prefix.iter().map(|k| k.map_or(Value::Null, |k| super::testing::value(kind, k))) {
+                        t.push(&v);
+                    }
+                    t
+                }
+                _ => column(kind, &prefix, junk),
+            };
             let mut expected = target.clone();
             target.append(&src, lo..hi);
+            if let (ColumnVec::Dict(t), ColumnVec::Dict(d)) = (&target.data, &src.data) {
+                prop_assert!(Arc::ptr_eq(&t.dict, &d.dict));
+            }
             for j in lo..hi {
                 expected.push(&src.get(j));
             }

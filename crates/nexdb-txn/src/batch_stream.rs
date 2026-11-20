@@ -328,6 +328,10 @@ impl<'t> BatchStream<'t> {
                     batch.row_ids.is_empty() || batch.columns.len() == self.columns.len(),
                     "the stream's columns"
                 );
+                debug_assert!(
+                    chunk.examined_through.is_some() || batch.row_ids.is_empty(),
+                    "a column chunk with rows examined them"
+                );
                 if batch.row_ids.is_empty() {
                     // Nothing to pass.
                 } else if self.current.row_ids.is_empty()

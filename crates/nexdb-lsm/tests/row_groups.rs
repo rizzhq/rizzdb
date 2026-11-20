@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{DataType, Error, Row, TableId, Timestamp, Value};
+use nexdb_core::{Column, DataType, Error, Row, TableId, Timestamp, Value};
 use nexdb_log::files::{FileId, FileKind, file_name};
 use nexdb_log::manifest::RunRef;
 use nexdb_log::{SimVfs, Vfs};
@@ -857,6 +857,51 @@ fn last_sequence_bytes_is_the_estimate_of_the_last_sequence() {
     assert_eq!(b.last_sequence_bytes(), 0);
     b.push(51, Timestamp::new(1), Some(&r(5))).unwrap();
     assert!(b.last_sequence_bytes() > 0);
+}
+
+/// Review of A6b (4d): a compaction's copy by index (`push_columns`) marks a sequence's first
+/// entry as `push` does, so `last_sequence_bytes` is the same either way, at every entry.
+#[test]
+fn last_sequence_bytes_is_the_same_through_push_columns() {
+    let s: Arc<[ColumnSpec]> =
+        vec![spec(DataType::Int64, false), spec(DataType::Text, true)].into();
+    // Entries: (sequence, timestamp, key, text); sequences 0..5 with 1, 3, 1, 40, 2 versions.
+    let mut entries = Vec::new();
+    for (seq, versions) in [(0u64, 1u64), (1, 3), (2, 1), (3, 40), (4, 2)] {
+        for v in 0..versions {
+            entries.push((seq, 100 - v, i64::try_from(seq * 10 + v).unwrap()));
+        }
+    }
+    let text = |k: i64| {
+        if k % 3 == 0 {
+            Value::Null
+        } else {
+            Value::text(&"y".repeat(usize::try_from(k % 7).unwrap()))
+        }
+    };
+    let mut keys = Column::empty(DataType::Int64);
+    let mut texts = Column::empty(DataType::Text);
+    for (_, _, k) in &entries {
+        keys.push(&Value::Int64(*k));
+        texts.push(&text(*k));
+    }
+    let columns = [keys, texts];
+    let mut by_row = GroupBuilder::new(s.clone());
+    let mut by_index = GroupBuilder::new(s);
+    for (j, (seq, ts, k)) in entries.iter().enumerate() {
+        let r = Row::new(vec![Value::Int64(*k), text(*k)]);
+        by_row.push(*seq, Timestamp::new(*ts), Some(&r)).unwrap();
+        by_index
+            .push_columns(*seq, Timestamp::new(*ts), &columns, j, &[])
+            .unwrap();
+        assert_eq!(
+            by_index.last_sequence_bytes(),
+            by_row.last_sequence_bytes(),
+            "entry {j}"
+        );
+        assert_eq!(by_index.estimate(), by_row.estimate(), "entry {j}");
+    }
+    assert!(by_row.last_sequence_bytes() > 0);
 }
 
 /// Finding R2-H3 (item A5): a cold 1 M-row table of `sel_col`'s schema, `pad` included, in
