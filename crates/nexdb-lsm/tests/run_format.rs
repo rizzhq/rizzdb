@@ -101,7 +101,7 @@ fn model_get(entries: &[Entry], key: &[u8], at: u64) -> Option<(Timestamp, Optio
 fn collect(mut c: RunCursor) -> Vec<Entry> {
     let mut out = Vec::new();
     while let Some(e) = c.entry() {
-        out.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+        out.push((e.key.to_vec(), e.ts.get(), e.value().cloned()));
         c.advance().unwrap();
     }
     out

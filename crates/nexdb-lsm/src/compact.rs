@@ -727,7 +727,7 @@ impl Compaction {
                 false
             } else {
                 self.kept_at_or_below = true;
-                let drop_tombstone = e.value.is_none() && self.plan.at_base(e.key);
+                let drop_tombstone = !e.is_put() && self.plan.at_base(e.key);
                 if drop_tombstone {
                     self.stats.tombstones_dropped += 1;
                 }
@@ -755,25 +755,38 @@ impl Compaction {
             let e = cursor.entry().expect("the entry above");
             let w = self.writer.as_mut().expect("created above");
             let before = w.blocks_written();
-            let nulled = match e.value {
-                Some(RunValue::Row(row))
-                    if self
-                        .nulled
-                        .iter()
-                        .any(|c| row.values().get(*c).is_some_and(|v| *v != Value::Null)) =>
-                {
-                    let mut values = row.values().to_vec();
-                    for c in &self.nulled {
-                        if let Some(v) = values.get_mut(*c) {
-                            *v = Value::Null;
-                        }
-                    }
+            if let Some((columns, j)) = e.columns() {
+                // Phase 25a (finding M1): a row group's put is copied by index into the output
+                // group (`Column::push_from`), building no `Row`.
+                let nulled = self
+                    .nulled
+                    .iter()
+                    .any(|c| columns.get(*c).is_some_and(|col| col.validity[j]));
+                if nulled {
                     self.stats.values_nulled += 1;
-                    Some(RunValue::Row(nexdb_core::Row::new(values)))
                 }
-                _ => None,
-            };
-            w.push_value(e.key, e.ts, nulled.as_ref().or(e.value))?;
+                w.push_columns(e.key, e.ts, columns, j, &self.nulled)?;
+            } else {
+                let nulled = match e.value() {
+                    Some(RunValue::Row(row))
+                        if self
+                            .nulled
+                            .iter()
+                            .any(|c| row.values().get(*c).is_some_and(|v| *v != Value::Null)) =>
+                    {
+                        let mut values = row.values().to_vec();
+                        for c in &self.nulled {
+                            if let Some(v) = values.get_mut(*c) {
+                                *v = Value::Null;
+                            }
+                        }
+                        self.stats.values_nulled += 1;
+                        Some(RunValue::Row(nexdb_core::Row::new(values)))
+                    }
+                    _ => None,
+                };
+                w.push_value(e.key, e.ts, nulled.as_ref().or(e.value()))?;
+            }
             self.stats.entries_written += 1;
             let wrote = w.blocks_written() > before;
             cursor.advance()?;

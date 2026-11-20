@@ -435,7 +435,7 @@ impl Levels {
                 if e.key != key {
                     break;
                 }
-                out.push((e.ts, e.value.cloned()));
+                out.push((e.ts, e.value().cloned()));
                 c.advance()?;
             }
             Ok(())

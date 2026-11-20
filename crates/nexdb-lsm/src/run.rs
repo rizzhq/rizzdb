@@ -41,9 +41,11 @@ use nexdb_log::{Vfs, VfsFile, VfsReadFile};
 use crate::bloom::{BloomFilter, key_hash};
 use crate::cache::BlockCache;
 use crate::colblock::{BlockFormat, ColumnSpec, Zone};
+use crate::encoding::{PackedU64, ValueChunk};
 use crate::group::{
-    CheckedGroup, Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, RawGroup,
-    decode_directory, encode_directory,
+    CheckedChunk, CheckedGroup, ChunkId, Close, GroupBounds, GroupBuilder, GroupMeta,
+    MAX_GROUP_ENTRIES, PutBits, RawGroup, check_sequences, check_timestamps, decode_directory,
+    encode_directory,
 };
 use crate::key::{entry_cmp, row_key, row_sequence};
 
@@ -417,6 +419,8 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 enum Put<'a> {
     Bytes(&'a [u8]),
     Row(&'a Row),
+    /// Phase 25a: put `j` of a decoded group's columns, with the slots to write as NULL.
+    Columns(&'a [nexdb_core::Column], usize, &'a [usize]),
 }
 
 /// Options of a [`RunWriter`].
@@ -652,6 +656,41 @@ impl RunWriter {
         }
     }
 
+    /// Phase 25a (finding M1): [`RunWriter::push`] of put `j` of a decoded row group's
+    /// `columns`, with the slots in `nulled` written as NULL (Phase 16 data removal). A column
+    /// run copies the values by index (`Column::push_from`), building no `Row`; an entries run
+    /// encodes the row.
+    ///
+    /// # Panics
+    ///
+    /// As [`RunWriter::push`].
+    pub fn push_columns(
+        &mut self,
+        key: &[u8],
+        ts: Timestamp,
+        columns: &[nexdb_core::Column],
+        j: usize,
+        nulled: &[usize],
+    ) -> Result<()> {
+        if self.columns.is_some() {
+            return self.push_with(key, ts, Some(Put::Columns(columns, j, nulled)));
+        }
+        let row = Row::new(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(c, col)| {
+                    if nulled.contains(&c) {
+                        Value::Null
+                    } else {
+                        col.get(j)
+                    }
+                })
+                .collect(),
+        );
+        self.push_with(key, ts, Some(Put::Row(&row)))
+    }
+
     fn push_with(&mut self, key: &[u8], ts: Timestamp, put: Option<Put<'_>>) -> Result<()> {
         self.check()?;
         match (self.tree, &put) {
@@ -659,7 +698,9 @@ impl RunWriter {
             (Tree::Keys | Tree::Index(_), Some(Put::Bytes(v))) => {
                 assert_eq!(v.len(), 8, "owners are 8 bytes");
             }
-            (Tree::Keys | Tree::Index(_), Some(Put::Row(_))) => panic!("a row in a key tree"),
+            (Tree::Keys | Tree::Index(_), Some(Put::Row(_) | Put::Columns(..))) => {
+                panic!("a row in a key tree")
+            }
             (Tree::Keys | Tree::Index(_), None) => {}
         }
         if let Tree::Index(_) = self.tree {
@@ -669,6 +710,20 @@ impl RunWriter {
             None => None,
             Some(Put::Bytes(v)) => Some(v.len() as u64),
             Some(Put::Row(r)) => Some(nexdb_log::codec::row_len(r) as u64),
+            // `row_len` of the row the columns hold, without building it.
+            Some(Put::Columns(cols, j, nulled)) => Some(
+                4 + cols
+                    .iter()
+                    .enumerate()
+                    .map(|(c, col)| {
+                        if nulled.contains(&c) {
+                            1
+                        } else {
+                            nexdb_log::codec::value_len(&col.get(*j))
+                        }
+                    })
+                    .sum::<usize>() as u64,
+            ),
         };
         let key_len = u32::try_from(key.len()).expect("key fits a u32 length");
         let same_key = match &self.last {
@@ -689,6 +744,7 @@ impl RunWriter {
                 None => None,
                 Some(Put::Bytes(v)) => Some(std::borrow::Cow::Borrowed(v)),
                 Some(Put::Row(r)) => Some(std::borrow::Cow::Owned(encode_row_value(r))),
+                Some(Put::Columns(..)) => unreachable!("push_columns encodes for entries runs"),
             };
             self.push_entry(key, key_len, ts, bytes.as_deref())?;
         }
@@ -720,27 +776,27 @@ impl RunWriter {
     /// format poisons the writer (`StorageCorrupted`, a caller bug).
     fn push_column(&mut self, key: &[u8], ts: Timestamp, put: Option<Put<'_>>) -> Result<()> {
         let decoded;
-        let row = match put {
-            None => None,
-            Some(Put::Row(r)) => Some(r),
+        let (row, columns) = match put {
+            None => (None, None),
+            Some(Put::Row(r)) => (Some(r), None),
+            Some(Put::Columns(cols, j, nulled)) => (None, Some((cols, j, nulled))),
             Some(Put::Bytes(v)) => {
                 let mut r = Reader::new(v);
                 match get_row(&mut r).and_then(|row| r.finish().map(|()| row)) {
                     Ok(row) => {
                         decoded = row;
-                        Some(&decoded)
+                        (Some(&decoded), None)
                     }
                     Err(e) => return Err(self.poison(format!("column run value: {e}"))),
                 }
             }
         };
         let sequence = row_sequence(key).expect("row keys are 8 bytes");
+        let width = row
+            .map(|r| r.values().len())
+            .or(columns.map(|(cols, _, _)| cols.len()));
         let b = self.columns.as_ref().expect("column run");
-        match b.close_before(
-            sequence,
-            row.map(|r| r.values().len()),
-            &self.options.group_bounds(),
-        ) {
+        match b.close_before(sequence, width, &self.options.group_bounds()) {
             Close::No => {}
             Close::Boundary => self.write_block()?,
             Close::Continuation => {
@@ -749,7 +805,11 @@ impl RunWriter {
             }
         }
         let b = self.columns.as_mut().expect("column run");
-        if let Err(e) = b.push(sequence, ts, row) {
+        let pushed = match columns {
+            Some((cols, j, nulled)) => b.push_columns(sequence, ts, cols, j, nulled),
+            None => b.push(sequence, ts, row),
+        };
+        if let Err(e) = pushed {
             return Err(self.poison(format!("column run row: {e}")));
         }
         self.block_entries += 1;
@@ -1459,7 +1519,13 @@ impl Block {
                 }
             }
             Values::Lazy { block, cells } => Ok(cells[i]
-                .get_or_init(|| block.row(i).map(RunValue::Row))
+                .get_or_init(|| {
+                    let row = block.row(i).map(RunValue::Row);
+                    if row.is_some() {
+                        ROWS_MATERIALIZED.with(|n| n.set(n.get() + 1));
+                    }
+                    row
+                })
                 .as_ref()),
         }
     }
@@ -1544,6 +1610,27 @@ impl Block {
     /// Eager and column blocks keep the charge fixed at decode.
     pub fn charge(&self) -> u64 {
         self.charge + self.grown.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// How a chunk is read ([`RunHandle::read_chunk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkMode {
+    /// Fully checked, for the cache.
+    Cached,
+    /// Structurally checked, not inserted (scans).
+    Scan,
+    /// Fully checked, outside the cache and the counters (debug checks).
+    Unaccounted,
+}
+
+/// The cache part of chunk `c` (`1 +` its index; part 0 is an entries block).
+fn part_of(c: ChunkId) -> u16 {
+    match c {
+        ChunkId::Sequences => 1,
+        ChunkId::Timestamps => 2,
+        ChunkId::Kinds => 3,
+        ChunkId::Slot(s) => 4 + s,
     }
 }
 
@@ -1869,6 +1956,13 @@ impl RunHandle {
     }
 
     fn block_as(&self, i: usize, eager: bool) -> Result<Arc<Block>> {
+        if self.grouped() {
+            // Phase 25a item A5: the cache holds a format-2 run's chunks, never a decoded
+            // group. A group read as a block (run cursors: compactions, GC, row reads; and
+            // tests) is read from the file and checked whole, neither looked up nor inserted
+            // (coordinator, review of A3–A4 M3: cursors are isolated from the cache).
+            return Ok(Arc::new(self.read_block_as(i, eager)?));
+        }
         let offset = self.index.entry(i).offset;
         if let Some(cache) = &self.cache
             && let Some(block) = cache.get(self.id(), offset)
@@ -1877,12 +1971,6 @@ impl RunHandle {
         }
         let block = Arc::new(self.read_block_as(i, eager)?);
         if let Some(cache) = &self.cache {
-            // Phase 25 (item A0): a column block read for a point read, `multi_get` or a fetch
-            // (not a scan cursor's or a compaction's eager read) is decoded and checked whole.
-            if !eager && let Some(c) = block.column_block() {
-                let puts = c.keys.puts.iter().filter(|p| **p).count();
-                cache.count_column_values((puts * c.raw.slots()) as u64);
-            }
             cache.insert(self.id(), offset, block.clone());
         }
         Ok(block)
@@ -1968,17 +2056,162 @@ impl RunHandle {
         &self.groups
     }
 
-    /// Group `i`'s raw bytes with its directory entry (G1 for its length): the cached group's
-    /// if the cache holds it (`BlockCache::peek`: no LRU promotion, no hit counted), else read
-    /// from the file without inserting (Phase 15 decision 8). Column runs only.
+    /// Whether the run is of row groups (format 2: a column-primary row tree).
+    fn grouped(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    /// Chunk `c` of group `g`, cached or read, fully checked and inserted (point reads,
+    /// `multi_get` and fetches; item A5). Counted in `CacheStats::chunks_read`.
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` naming the violated rule, or `Io`.
+    pub fn chunk(&self, g: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
+        self.chunk_as(g, c, true)
+    }
+
+    /// [`RunHandle::chunk`], counted in `chunks_read` if `count` (not the sequences a
+    /// timestamps check reads for itself).
+    fn chunk_as(&self, g: usize, c: ChunkId, count: bool) -> Result<Arc<CheckedChunk>> {
+        let offset = self.index.entry(g).offset;
+        if let Some(cache) = &self.cache {
+            if count {
+                cache.count_chunk_read();
+            }
+            if let Some(chunk) = cache.get_chunk(self.id(), offset, part_of(c)) {
+                return Ok(chunk);
+            }
+        }
+        let chunk = Arc::new(self.read_chunk(g, c, ChunkMode::Cached)?);
+        if let Some(cache) = &self.cache {
+            cache.insert_chunk(self.id(), offset, part_of(c), chunk.clone());
+        }
+        Ok(chunk)
+    }
+
+    /// Without inserting: the cached chunk through `peek`, else read and structurally checked
+    /// (scans; Phase 15 decision 8). Counted in `CacheStats::chunks_read`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    pub fn chunk_for_scan(&self, g: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
+        self.chunk_for_scan_as(g, c, true)
+    }
+
+    fn chunk_for_scan_as(&self, g: usize, c: ChunkId, count: bool) -> Result<Arc<CheckedChunk>> {
+        if let Some(cache) = &self.cache {
+            if count {
+                cache.count_chunk_read();
+            }
+            let offset = self.index.entry(g).offset;
+            if let Some(chunk) = cache.peek_chunk(self.id(), offset, part_of(c)) {
+                return Ok(chunk);
+            }
+        }
+        Ok(Arc::new(self.read_chunk(g, c, ChunkMode::Scan)?))
+    }
+
+    /// Debug checks only: chunk `c` of group `g` read and fully checked, without the cache
+    /// and without counters (finding M8).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    #[cfg(debug_assertions)]
+    pub fn read_chunk_unaccounted(&self, g: usize, c: ChunkId) -> Result<CheckedChunk> {
+        self.read_chunk(g, c, ChunkMode::Unaccounted)
+    }
+
+    /// Reads and checks chunk `c` of group `g` (rules G1, G3–G14 by chunk; the full check in
+    /// every mode but `Scan`).
+    fn read_chunk(&self, g: usize, c: ChunkId, mode: ChunkMode) -> Result<CheckedChunk> {
+        let corrupt = |r: String| self.corrupt_block(g, format!("{r} (chunk {c:?})"));
+        let (Some(m), BlockFormat::Columns(specs)) = (self.groups.get(g), &self.format) else {
+            return Err(self.corrupt_block(g, "a chunk of a run without groups".into()));
+        };
+        let range = m.chunk_range(c);
+        if range.is_empty() {
+            return Err(corrupt("G1: the chunk is absent".into()));
+        }
+        let at = self.index.entry(g).offset + range.start as u64;
+        let bytes = self.file.read_at(at, range.len())?;
+        if bytes.len() != range.len() {
+            return Err(corrupt("G1: chunk truncated".into()));
+        }
+        let bytes: Arc<[u8]> = bytes.into();
+        let full = mode != ChunkMode::Scan;
+        let n = m.entries as usize;
+        let keys = |bytes: Arc<[u8]>| {
+            if full {
+                PackedU64::full(bytes, n)
+            } else {
+                PackedU64::structural(bytes, n)
+            }
+        };
+        Ok(match c {
+            ChunkId::Sequences => {
+                let k = keys(bytes).map_err(corrupt)?;
+                check_sequences(&k, m).map_err(corrupt)?;
+                CheckedChunk::Keys(k)
+            }
+            ChunkId::Timestamps => {
+                let k = keys(bytes).map_err(corrupt)?;
+                // Within a sequence's entries the timestamps descend: they need the sequences.
+                let seqs = if m.distinct < m.entries {
+                    Some(match mode {
+                        ChunkMode::Cached => self.chunk_as(g, ChunkId::Sequences, false)?,
+                        ChunkMode::Scan => self.chunk_for_scan_as(g, ChunkId::Sequences, false)?,
+                        ChunkMode::Unaccounted => {
+                            Arc::new(self.read_chunk(g, ChunkId::Sequences, mode)?)
+                        }
+                    })
+                } else {
+                    None
+                };
+                check_timestamps(&k, seqs.as_deref().map(CheckedChunk::keys), m)
+                    .map_err(corrupt)?;
+                // G4 with the index: the last is the index entry's; across a continuation the
+                // first is below the previous group's last.
+                let last = k.get(n - 1).map_err(corrupt)?;
+                if last != self.index.entry(g).last_ts.get() {
+                    return Err(corrupt(
+                        "G4: the last timestamp differs from the index".into(),
+                    ));
+                }
+                if m.continues
+                    && k.get(0).map_err(corrupt)? >= self.index.entry(g - 1).last_ts.get()
+                {
+                    return Err(corrupt(
+                        "G4: a continuation's timestamp does not descend".into(),
+                    ));
+                }
+                CheckedChunk::Keys(k)
+            }
+            ChunkId::Kinds => CheckedChunk::Kinds(
+                PutBits::structural(bytes, n, m.puts as usize).map_err(corrupt)?,
+            ),
+            ChunkId::Slot(slot) => {
+                let spec = specs[usize::from(slot)];
+                let v = if full {
+                    let v = ValueChunk::full(bytes, spec, m.puts).map_err(corrupt)?;
+                    v.check_zone(m.zone(specs, usize::from(slot)))
+                        .map_err(corrupt)?;
+                    v
+                } else {
+                    ValueChunk::structural(bytes, spec, m.puts).map_err(corrupt)?
+                };
+                CheckedChunk::Slot(v)
+            }
+        })
+    }
+
+    /// Group `i`'s raw bytes with its directory entry (G1 for its length), read from the file
+    /// without the cache (Phase 15 decision 8; item A5: the cache holds chunks, not groups).
+    /// Column runs only.
     pub fn read_raw(&self, i: usize) -> Result<RawGroup> {
         let e = self.index.entry(i);
-        if let Some(cache) = &self.cache
-            && let Some(block) = cache.peek(self.id(), e.offset)
-            && let Some(c) = block.column_block()
-        {
-            return Ok(c.raw.clone());
-        }
         let corrupt = |reason: String| Error::StorageCorrupted {
             file: self.name.clone(),
             offset: e.offset,
@@ -2141,6 +2374,14 @@ impl RunHandle {
         let before = seek.before();
         let found = match self.index.search(&before) {
             None => None,
+            Some(g) if self.grouped() => {
+                let s = row_sequence(key).expect("row keys are 8 bytes");
+                let mut t = Touched::new(self, g, 1);
+                match t.find(s, at, true)? {
+                    Some((i, ts)) => Some((ts, t.value(i, None)?)),
+                    None => None,
+                }
+            }
             Some(b) => {
                 let block = self.block(b)?;
                 let i = block.search(&before);
@@ -2183,6 +2424,9 @@ impl RunHandle {
         slots: Option<&[usize]>,
         out: &mut [Option<(Timestamp, Option<RunValue>)>],
     ) -> Result<()> {
+        if self.grouped() {
+            return self.get_sorted_groups(keys, hashes, pending, at, slots, out);
+        }
         let mut hint = 0;
         let mut current: Option<(usize, Arc<Block>)> = None;
         for &k in pending {
@@ -2245,6 +2489,340 @@ impl RunHandle {
     }
 }
 
+impl RunHandle {
+    /// [`RunHandle::get_sorted`] over a format-2 run (item A5; spec "Point reads, `multi_get`
+    /// and fetches"): the keys are walked group by group; per touched group the chunks it
+    /// needs are read once and held while it serves its keys, then dropped (R2-H2). A key's
+    /// position is computed in a dense group, found by galloping from the previous key's
+    /// position when the group serves few keys (`k_g < distinct / 16`), and by one linear
+    /// pass over the decoded sequences otherwise (M4). A sequence continued across groups is
+    /// found in the group the index search names (its first entry at or below `at`, R2-M3).
+    #[allow(clippy::type_complexity)]
+    fn get_sorted_groups(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
+        let mut hint = 0;
+        let mut touched: Option<Touched<'_>> = None;
+        for (n, &k) in pending.iter().enumerate() {
+            let key = keys[k];
+            if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
+                continue;
+            }
+            let passed = self.filter.may_contain(hashes[k]);
+            if let Some(cache) = &self.cache {
+                cache.count_filter_probe(passed);
+            }
+            if !passed {
+                continue;
+            }
+            let seek = Seek::At(key, at);
+            let before = seek.before();
+            let found = match self.index.search_from(hint, &before) {
+                None => {
+                    hint = self.index.count;
+                    None
+                }
+                Some(g) => {
+                    hint = g;
+                    if touched.as_ref().is_none_or(|t| t.g != g) {
+                        // The keys this group may serve: the pending ones up to its last.
+                        let last = self.index.entry(g).last_key;
+                        let k_g = pending[n..]
+                            .iter()
+                            .take_while(|j| keys[**j] <= last)
+                            .count();
+                        touched = Some(Touched::new(self, g, k_g));
+                    }
+                    let t = touched.as_mut().expect("set above");
+                    let s = row_sequence(key).expect("row keys are 8 bytes");
+                    match t.find(s, at, slots.is_none())? {
+                        Some((i, ts)) => Some((ts, t.value(i, slots)?)),
+                        None => None,
+                    }
+                }
+            };
+            match found {
+                Some(f) => out[k] = Some(f),
+                None => {
+                    if let Some(cache) = &self.cache {
+                        cache.count_filter_false_positive();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How a fetch finds its keys' positions in a group that is not dense (test hook:
+/// `galloping_and_linear_fetch_agree`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchSearch {
+    /// By the rule (`k_g < distinct / 16`: galloping, else linear).
+    Auto,
+    /// Always galloping in the sequences chunk.
+    Gallop,
+    /// Always one linear pass over the decoded sequences.
+    Linear,
+}
+
+thread_local! {
+    static FETCH_SEARCH: std::cell::Cell<FetchSearch> = const {
+        std::cell::Cell::new(FetchSearch::Auto)
+    };
+    static ROWS_MATERIALIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// **Test only:** forces this thread's fetches to one way of finding positions.
+#[doc(hidden)]
+pub fn set_fetch_search(mode: FetchSearch) {
+    FETCH_SEARCH.with(|m| m.set(mode));
+}
+
+/// **Test only:** rows this thread materialized from decoded row groups (run cursors'
+/// `EntryRef::value`; `compaction_copies_values_without_rows`).
+#[doc(hidden)]
+pub fn rows_materialized() -> u64 {
+    ROWS_MATERIALIZED.with(std::cell::Cell::get)
+}
+
+/// One group touched by a point read or a fetch: the chunks it has needed so far, read once
+/// each and held while the group serves its keys (R2-H2), and the search position.
+struct Touched<'a> {
+    run: &'a RunHandle,
+    g: usize,
+    /// Whether positions are found by one linear pass (`linear`) or by galloping.
+    linear_wanted: bool,
+    linear: Option<Vec<u64>>,
+    seqs: Option<Arc<CheckedChunk>>,
+    ts: Option<Arc<CheckedChunk>>,
+    kinds: Option<Arc<CheckedChunk>>,
+    slots: Vec<Option<Arc<CheckedChunk>>>,
+    /// The previous key's position (galloping and the linear pass start there).
+    from: usize,
+    #[cfg(debug_assertions)]
+    dense_checked: bool,
+}
+
+impl<'a> Touched<'a> {
+    /// Group `g` of `run`, which is to serve about `k_g` keys.
+    fn new(run: &'a RunHandle, g: usize, k_g: usize) -> Self {
+        let m = &run.groups[g];
+        let linear_wanted = match FETCH_SEARCH.with(std::cell::Cell::get) {
+            FetchSearch::Auto => k_g >= (m.distinct as usize) / 16 && k_g > 1,
+            FetchSearch::Gallop => false,
+            FetchSearch::Linear => true,
+        };
+        Self {
+            run,
+            g,
+            linear_wanted,
+            linear: None,
+            seqs: None,
+            ts: None,
+            kinds: None,
+            slots: vec![None; usize::from(m.slots)],
+            from: 0,
+            #[cfg(debug_assertions)]
+            dense_checked: false,
+        }
+    }
+
+    fn meta(&self) -> &'a GroupMeta {
+        &self.run.groups[self.g]
+    }
+
+    fn corrupt(&self, reason: String) -> Error {
+        self.run.corrupt_block(self.g, reason)
+    }
+
+    fn held(
+        run: &RunHandle,
+        g: usize,
+        cell: &mut Option<Arc<CheckedChunk>>,
+        c: ChunkId,
+    ) -> Result<Arc<CheckedChunk>> {
+        if let Some(chunk) = cell {
+            return Ok(chunk.clone());
+        }
+        let chunk = run.chunk(g, c)?;
+        *cell = Some(chunk.clone());
+        Ok(chunk)
+    }
+
+    fn seqs(&mut self) -> Result<Arc<CheckedChunk>> {
+        Self::held(self.run, self.g, &mut self.seqs, ChunkId::Sequences)
+    }
+
+    fn ts(&mut self) -> Result<Arc<CheckedChunk>> {
+        Self::held(self.run, self.g, &mut self.ts, ChunkId::Timestamps)
+    }
+
+    fn kinds(&mut self) -> Result<Arc<CheckedChunk>> {
+        Self::held(self.run, self.g, &mut self.kinds, ChunkId::Kinds)
+    }
+
+    fn slot(&mut self, c: usize) -> Result<Arc<CheckedChunk>> {
+        let id = ChunkId::Slot(u16::try_from(c).expect("slots fit"));
+        Self::held(self.run, self.g, &mut self.slots[c], id)
+    }
+
+    /// The sequence at entry `i` (not dense).
+    fn seq_at(&mut self, i: usize) -> Result<u64> {
+        if let Some(v) = &self.linear {
+            return Ok(v[i]);
+        }
+        let seqs = self.seqs()?;
+        seqs.keys().get(i).map_err(|r| self.corrupt(r))
+    }
+
+    /// The first entry at or after the previous key's position whose sequence is `≥ s`.
+    fn position(&mut self, s: u64) -> Result<usize> {
+        if self.linear_wanted && self.linear.is_none() {
+            let seqs = self.seqs()?;
+            let k = seqs.keys();
+            let v = (0..k.len())
+                .map(|i| k.get(i))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|r| self.corrupt(r))?;
+            self.linear = Some(v);
+        }
+        let from = self.from;
+        if let Some(v) = &self.linear {
+            let mut p = from;
+            while p < v.len() && v[p] < s {
+                p += 1;
+            }
+            return Ok(p);
+        }
+        let seqs = self.seqs()?;
+        seqs.keys().gallop(from, s).map_err(|r| self.corrupt(r))
+    }
+
+    /// Debug builds (G15, R4-L5): a dense group's sequences are `first_seq + i`, checked once
+    /// per touched group by an unaccounted read of its sequences chunk (G3 with `distinct =
+    /// entries` and the ends implies it).
+    #[cfg(debug_assertions)]
+    fn check_dense(&mut self) -> Result<()> {
+        if !self.dense_checked {
+            self.run
+                .read_chunk_unaccounted(self.g, ChunkId::Sequences)?;
+            self.dense_checked = true;
+        }
+        Ok(())
+    }
+
+    /// The entry of sequence `s` deciding a read at `at` in this group, with its timestamp:
+    /// the first of `s`'s entries with `ts ≤ at`. A clean group with `max_ts ≤ at` reads no
+    /// timestamps and no kinds (finding L2); its timestamp is then `max_ts` unless `need_ts`
+    /// asks for the entry's own and `min_ts < max_ts` (a projected read does not use it).
+    fn find(&mut self, s: u64, at: Timestamp, need_ts: bool) -> Result<Option<(usize, Timestamp)>> {
+        let m = self.meta();
+        if s < m.first_seq || s > m.last_seq {
+            return Ok(None);
+        }
+        let n = m.entries as usize;
+        let p = if m.dense() {
+            #[cfg(debug_assertions)]
+            self.check_dense()?;
+            usize::try_from(s - m.first_seq).expect("within the group")
+        } else {
+            let p = self.position(s)?;
+            self.from = p;
+            if p == n || self.seq_at(p)? != s {
+                return Ok(None);
+            }
+            p
+        };
+        let ts_at = |t: &mut Self, i: usize| -> Result<Timestamp> {
+            let ts = t.ts()?;
+            ts.keys()
+                .get(i)
+                .map(Timestamp::new)
+                .map_err(|r| t.corrupt(r))
+        };
+        if m.clean {
+            if m.max_ts <= at {
+                let t = if need_ts && m.min_ts != m.max_ts {
+                    ts_at(self, p)?
+                } else {
+                    m.max_ts
+                };
+                return Ok(Some((p, t)));
+            }
+            let t = ts_at(self, p)?;
+            return Ok((t <= at).then_some((p, t)));
+        }
+        let mut i = p;
+        while i < n && self.seq_at(i)? == s {
+            let t = ts_at(self, i)?;
+            if t <= at {
+                return Ok(Some((i, t)));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    /// Entry `i`'s value: `None` for a tombstone; else its row of the group's slots, or with
+    /// `slots` those slots packed by [`sparse_row`] (a slot at or beyond the group's reads as
+    /// absent: the default). Each value is decoded and checked as it is handed out
+    /// (`ValueChunk::get`), and counted in `CacheStats::column_values_decoded`.
+    fn value(&mut self, i: usize, slots: Option<&[usize]>) -> Result<Option<RunValue>> {
+        let m = self.meta();
+        let j = if m.clean {
+            i
+        } else {
+            let kinds = self.kinds()?;
+            let k = kinds.kinds();
+            if !k.is_put(i) {
+                return Ok(None);
+            }
+            k.rank(i)
+        };
+        let width = usize::from(m.slots);
+        let get = |t: &mut Self, c: usize| -> Result<Value> {
+            let chunk = t.slot(c)?;
+            chunk
+                .slot()
+                .get(j)
+                .map_err(|r| t.corrupt(format!("slot {c}: {r}")))
+        };
+        let (row, decoded) = match slots {
+            None => {
+                let values = (0..width)
+                    .map(|c| get(self, c))
+                    .collect::<Result<Vec<_>>>()?;
+                (Row::new(values), width)
+            }
+            Some(slots) => {
+                let mut values = Vec::with_capacity(slots.len());
+                let mut decoded = 0;
+                for &c in slots {
+                    if c < width {
+                        values.push(Some(get(self, c)?));
+                        decoded += 1;
+                    } else {
+                        values.push(None);
+                    }
+                }
+                (sparse_row(slots, values), decoded)
+            }
+        };
+        if let Some(cache) = &self.run.cache {
+            cache.count_column_values(decoded as u64);
+        }
+        Ok(Some(RunValue::Row(row)))
+    }
+}
+
 /// A row holding the projected `values` of `slots` ([`Block::value_columns`]: `None` past the
 /// stored row's width) such that [`Row::slot`](nexdb_core::Row::slot) reads every requested
 /// slot as it would on the whole row: the row is as wide as the stored one up to the first
@@ -2272,7 +2850,19 @@ impl Drop for RunHandle {
     fn drop(&mut self) {
         if let Some(cache) = &self.cache {
             let index = &self.index;
-            cache.evict_file(self.id(), (0..index.count).map(|i| index.entry(i).offset));
+            if self.groups.is_empty() {
+                cache.evict_file(
+                    self.id(),
+                    (0..index.count).map(|i| (index.entry(i).offset, 0)),
+                );
+            } else {
+                // Phase 25a: a group's chunks, parts 1 to 3 + slots.
+                let keys = self.groups.iter().enumerate().flat_map(|(g, m)| {
+                    let offset = index.entry(g).offset;
+                    (1..=3 + m.slots).map(move |part| (offset, part))
+                });
+                cache.evict_file(self.id(), keys);
+            }
         }
         if let Some(retire) = &self.retire {
             retire(self.run.file.id);
@@ -2287,8 +2877,61 @@ pub struct EntryRef<'a> {
     pub key: &'a [u8],
     /// The commit timestamp.
     pub ts: Timestamp,
-    /// The value (`None`: tombstone).
-    pub value: Option<&'a RunValue>,
+    value: EntryValue<'a>,
+}
+
+/// Where an entry's value is.
+#[derive(Clone, Copy, Debug)]
+enum EntryValue<'a> {
+    Tombstone,
+    Value(&'a RunValue),
+    /// Entry `i` of a decoded row group (Phase 25a, finding M1): values by index into its
+    /// columns; the row is built only if asked for.
+    Group(&'a Block, usize),
+}
+
+impl<'a> EntryRef<'a> {
+    /// An entry with `value` (`None`: a tombstone).
+    pub fn new(key: &'a [u8], ts: Timestamp, value: Option<&'a RunValue>) -> Self {
+        Self {
+            key,
+            ts,
+            value: value.map_or(EntryValue::Tombstone, EntryValue::Value),
+        }
+    }
+
+    /// Whether the entry is a put.
+    pub fn is_put(&self) -> bool {
+        match self.value {
+            EntryValue::Tombstone => false,
+            EntryValue::Value(_) => true,
+            EntryValue::Group(b, i) => b.is_put(i),
+        }
+    }
+
+    /// The value (`None`: a tombstone). A row group's entry builds its row on the first call
+    /// (kept by the cursor's group), as a lazy block does.
+    pub fn value(&self) -> Option<&'a RunValue> {
+        match self.value {
+            EntryValue::Tombstone => None,
+            EntryValue::Value(v) => Some(v),
+            // A decoded group's values were checked whole: materializing is infallible.
+            EntryValue::Group(b, i) => b.value(i).ok().flatten(),
+        }
+    }
+
+    /// Phase 25a (finding M1): a put of a decoded row group as its group's columns and its
+    /// index into them (`None` for a tombstone and for entries of other runs). A compaction
+    /// copies these with `Column::push_from`, building no `Row`.
+    pub fn columns(&self) -> Option<(&'a [nexdb_core::Column], usize)> {
+        match self.value {
+            EntryValue::Group(b, i) => {
+                let g = b.column_block()?;
+                g.is_put(i).then(|| (&g.columns[..], g.put_of[i] as usize))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A cursor over a run's entries in entry order, one block in memory at a time.
@@ -2333,19 +2976,25 @@ impl RunCursor {
     /// such a failed move it is `None` as well.
     pub fn entry(&self) -> Option<EntryRef<'_>> {
         let block = self.block.as_ref()?;
-        Some(EntryRef {
-            key: block.key(self.pos),
-            ts: block.ts(self.pos),
-            // A value that failed to decode: the move onto it returned the error, and the
-            // cursor shows no entry there (never a panic).
-            value: block.value(self.pos).ok()?,
-        })
+        let (key, ts) = (block.key(self.pos), block.ts(self.pos));
+        if block.column_block().is_some() {
+            return Some(EntryRef {
+                key,
+                ts,
+                value: EntryValue::Group(block, self.pos),
+            });
+        }
+        // A value that failed to decode: the move onto it returned the error, and the
+        // cursor shows no entry there (never a panic).
+        Some(EntryRef::new(key, ts, block.value(self.pos).ok()?))
     }
 
     /// Decodes the current entry's value (lazy blocks), mapping a failure to
     /// `StorageCorrupted` naming the run and the block.
     fn check_value(&self) -> Result<()> {
-        if let Some(block) = &self.block {
+        if let Some(block) = &self.block
+            && block.column_block().is_none()
+        {
             block
                 .value(self.pos)
                 .map_err(|r| self.run.corrupt_block(self.block_index, r))?;

@@ -595,3 +595,89 @@ fn directory_is_exact_after_flush_compaction_and_spill() {
     assert!(all > compacted);
     assert_eq!(rows(&e, t), want);
 }
+
+/// Phase 25a item A5 (exit 2): a cold `multi_get` decodes only the values it hands out: found
+/// ids × slots (fails before: a column block decoded and checked whole, its puts × slots).
+#[test]
+fn multi_get_decodes_only_found_ids() {
+    let vfs = SimVfs::new(44);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Column)).unwrap();
+    let (t, _) = e.create_table(table("c")).unwrap();
+    put(&e, t, 0..300, "run");
+    e.checkpoint_flushing().unwrap();
+    let ids: Vec<_> = e
+        .begin_read_only()
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .step_by(37)
+        .map(|(id, _)| id)
+        .collect();
+    drop(e);
+    let e = Engine::open(shared(&vfs), config(RowStorage::Column)).unwrap();
+    let before = e.lsm_stats().point_values_decoded;
+    let mut asked = ids.clone();
+    asked.push(nexdb_core::RowId::new(1 << 40)); // absent
+    let got = e.begin_read_only().get_many(t, &asked).unwrap();
+    assert_eq!(got.len(), ids.len());
+    assert_eq!(
+        e.lsm_stats().point_values_decoded - before,
+        2 * ids.len() as u64,
+        "found ids × 2 slots"
+    );
+}
+
+/// R2-M3 (item A5): a `RowId`-range read through `LsmRowScan` (run cursors) across a row whose
+/// 40 versions continue across groups (`max_group_entries` 16, kept by a pinned reader) sees
+/// the newest version, and the pinned reader its own.
+#[test]
+fn rowid_range_across_a_continuation() {
+    let vfs = SimVfs::new(45);
+    let mut cfg = config(RowStorage::Column);
+    cfg.lsm.group_entries = [16, 16];
+    cfg.lsm.max_group_entries = 16;
+    cfg.lsm.memtable_bytes = Some(64 << 10);
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (t, _) = e.create_table(table("c")).unwrap();
+    put(&e, t, 0..10, "a");
+    let pin = e.begin_read_only();
+    for v in 0..40 {
+        put(&e, t, 3..4, &format!("v{v}"));
+    }
+    e.checkpoint_flushing().unwrap();
+    let continued = e
+        .lsm_row_runs(t)
+        .unwrap()
+        .iter()
+        .flat_map(|r| r.groups().to_vec())
+        .filter(|m| m.continued)
+        .count();
+    assert!(continued >= 2, "{continued} continued groups");
+    let ids: Vec<_> = pin.scan(t).unwrap().into_iter().map(|(id, _)| id).collect();
+    let from = Some(ids[1]);
+    let now = e.begin_read_only();
+    let chunk = now.scan_chunk(t, from, 4).unwrap();
+    let got: Vec<Value> = chunk
+        .rows
+        .iter()
+        .map(|(_, _, r)| r.values()[1].clone())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            Value::text("a"),
+            Value::text("v39"),
+            Value::text("a"),
+            Value::text("a")
+        ],
+        "keys 2 to 5, key 3 at its newest version"
+    );
+    let chunk = pin.scan_chunk(t, from, 4).unwrap();
+    assert!(
+        chunk
+            .rows
+            .iter()
+            .all(|(_, _, r)| r.values()[1] == Value::text("a"))
+    );
+    assert_eq!(chunk.rows.len(), 4);
+}

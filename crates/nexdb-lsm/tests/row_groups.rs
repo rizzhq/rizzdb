@@ -88,7 +88,7 @@ fn collect(h: &Arc<RunHandle>) -> Vec<Entry> {
     let mut out = Vec::new();
     while let Some(e) = c.entry() {
         let seq = u64::from_be_bytes(e.key.try_into().unwrap());
-        let r = e.value.map(|v| match v {
+        let r = e.value().map(|v| match v {
             RunValue::Row(r) => r.clone(),
             RunValue::Owner(_) => panic!("a row tree"),
         });
@@ -802,4 +802,51 @@ fn group_estimate_is_constant_per_entry() {
     let (_, meta) = b.finish(false);
     assert_eq!(meta.min_ts.get(), 1_000);
     assert_eq!(meta.max_ts.get(), 1_002);
+}
+
+/// Finding R2-H3 (item A5): a cold 1 M-row table of `sel_col`'s schema, `pad` included, in
+/// deep groups, held in the cache as checked chunks at encoded size: the chunks a lookup
+/// reads (sequences, `id`, `f`) total ≤ 8 MiB (estimate ≈ 4.1 MB) and all chunks ≤ 48 MiB
+/// (estimate ≈ 34 MB), both within the bench's 128 MiB cache.
+#[test]
+fn cold_column_table_fits_the_cache_at_encoded_size() {
+    let [_, (sel, sel_row)] = bench_schemas();
+    let vfs = SimVfs::new(1);
+    let o = RunOptions {
+        group_entries: nexdb_lsm::run::DEFAULT_GROUP_ENTRIES[1],
+        group_bytes: nexdb_lsm::run::DEFAULT_GROUP_BYTES[1],
+        max_group_entries: MAX_GROUP_ENTRIES,
+        ..RunOptions::default()
+    };
+    let n = 1_000_000u64;
+    let entries: Vec<Entry> = (0..n).map(|i| (i, 5, Some(sel_row(i)))).collect();
+    let run = write_with(&vfs, sel.clone(), &entries, o);
+    drop(entries);
+    let cache = Arc::new(nexdb_lsm::BlockCache::new(128 << 20));
+    let h = open_with(&vfs, &run, sel.clone())
+        .unwrap()
+        .with_cache(cache.clone());
+    let (mut lookup, mut all) = (0u64, 0u64);
+    for (g, m) in h.groups().iter().enumerate() {
+        let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps];
+        if !m.clean {
+            ids.push(ChunkId::Kinds);
+        }
+        ids.extend((0..m.slots).map(ChunkId::Slot));
+        for c in ids {
+            let charge = h.chunk(g, c).unwrap().charge();
+            all += charge;
+            if matches!(c, ChunkId::Sequences | ChunkId::Slot(0 | 3)) {
+                lookup += charge;
+            }
+        }
+    }
+    println!(
+        "{} groups: lookup chunks {lookup} bytes, all {all} bytes",
+        h.groups().len()
+    );
+    assert!(lookup <= 8 << 20, "lookup chunks {lookup}");
+    assert!(all <= 48 << 20, "all chunks {all}");
+    let s = cache.stats();
+    assert_eq!(s.bytes, all, "every chunk is resident");
 }

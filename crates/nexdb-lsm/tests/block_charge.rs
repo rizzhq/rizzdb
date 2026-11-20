@@ -212,3 +212,132 @@ fn column_block_charge_bounds_the_materialized_size() {
         drop(block);
     }
 }
+
+/// A run of `n` rows of five slot types in groups of at most 1 024 entries (every tenth row
+/// a newer version and every 50th a tombstone, so groups are not clean).
+fn group_run(n: u64) -> (SimVfs, nexdb_lsm::RunHandle) {
+    use nexdb_core::DataType;
+    use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
+    let specs: std::sync::Arc<[ColumnSpec]> = [
+        (DataType::Int64, false),
+        (DataType::Text, true),
+        (DataType::Float64, true),
+        (DataType::Bool, true),
+        (DataType::Int64, true),
+    ]
+    .iter()
+    .map(|(t, n)| ColumnSpec {
+        data_type: *t,
+        nullable: *n,
+    })
+    .collect();
+    let vfs = SimVfs::new(1);
+    let options = RunOptions {
+        format: BlockFormat::Columns(specs.clone()),
+        group_entries: 1_024,
+        group_bytes: 1 << 30,
+        ..RunOptions::default()
+    };
+    let mut w = RunWriter::new(&vfs, FileId(1), Tree::Rows, TableId::new(1), 5, options).unwrap();
+    let r = |n: u64| {
+        Row::new(vec![
+            Value::Int64(n as i64),
+            Value::text(&format!("customer name {:06}", n * 7)),
+            if n.is_multiple_of(7) {
+                Value::Null
+            } else {
+                Value::float(n as f64 / 3.0)
+            },
+            Value::Bool(n.is_multiple_of(2)),
+            Value::Int64((n % 1_000) as i64),
+        ])
+    };
+    for n in 0..n {
+        if n % 10 == 0 {
+            w.push(
+                &row_key(n),
+                Timestamp::new(9),
+                Some(&encode_row_value(&r(n + 1))),
+            )
+            .unwrap();
+        }
+        let v = (n % 50 != 0).then(|| encode_row_value(&r(n)));
+        w.push(&row_key(n), Timestamp::new(3), v.as_deref())
+            .unwrap();
+    }
+    let run = w.finish().unwrap();
+    let h = RunHandle::open_format(
+        &vfs,
+        &run,
+        Tree::Rows,
+        TableId::new(1),
+        &BlockFormat::Columns(specs),
+    )
+    .unwrap();
+    (vfs, h)
+}
+
+/// Phase 25a item A5 (finding M3): a cached chunk's fixed charge matches what it holds, per
+/// variant (key arrays, kinds with their rank, slots with their validity rank), within the
+/// `Arc` headers' bytes the charge leaves out.
+#[test]
+fn chunk_charge_matches_its_allocation() {
+    use nexdb_lsm::group::ChunkId;
+    let (_vfs, h) = group_run(3_000);
+    let g = 1;
+    assert!(!h.groups()[g].clean);
+    let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
+    ids.extend((0..5).map(ChunkId::Slot));
+    for c in ids {
+        let region = Region::new(GLOBAL);
+        let chunk = std::sync::Arc::new(h.read_chunk_unaccounted(g, c).unwrap());
+        let s = region.change();
+        let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+        let charge = chunk.charge() as i64;
+        println!("{c:?}: live {live}, charge {charge}");
+        // The two `Arc` headers (16 bytes each) and their alignment padding are not charged.
+        assert!(
+            (0..=64).contains(&(live - charge)),
+            "{c:?}: live {live}, charge {charge}"
+        );
+        drop(chunk);
+    }
+}
+
+/// Finding M1 (moved from A4, review of A3–A4 M3): a run cursor holds one decoded group at a
+/// time: the live heap while it walks a run of many groups stays near one group's, far below
+/// the run's. The cursor reads as a compaction does: by columns, building no row.
+#[test]
+fn run_cursor_holds_one_group() {
+    let (_vfs, h) = group_run(20_000);
+    let h = std::sync::Arc::new(h);
+    let groups = h.block_count();
+    assert!(groups >= 15, "{groups} groups");
+    let region = Region::new(GLOBAL);
+    let one = h.read_block(1).unwrap();
+    let s = region.change();
+    let one_group = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+    drop(one);
+    let region = Region::new(GLOBAL);
+    let mut c = nexdb_lsm::RunCursor::seek(h.clone(), nexdb_lsm::Seek::First).unwrap();
+    let (mut peak, mut entries, mut sum) = (0i64, 0u64, 0i64);
+    while let Some(e) = c.entry() {
+        if let Some((cols, j)) = e.columns()
+            && let nexdb_core::ColumnVec::Int64(v) = &cols[0].data
+        {
+            sum += v[j];
+        }
+        entries += 1;
+        c.advance().unwrap();
+        let s = region.change();
+        peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
+    }
+    assert_eq!(entries, h.props().entries);
+    assert!(sum > 0);
+    println!("one group {one_group} bytes, cursor peak {peak}, {groups} groups");
+    // It drops a group before it reads the next: one group (and a little slack).
+    assert!(
+        peak <= one_group + one_group / 4,
+        "cursor peak {peak} above one group of {one_group}"
+    );
+}

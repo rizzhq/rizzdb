@@ -152,11 +152,9 @@ impl std::fmt::Debug for MemCursor {
 impl MemCursor {
     /// The current entry, `None` at the end.
     pub fn entry(&self) -> Option<EntryRef<'_>> {
-        self.current.as_ref().map(|(key, ts, value)| EntryRef {
-            key,
-            ts: *ts,
-            value: value.as_ref(),
-        })
+        self.current
+            .as_ref()
+            .map(|(key, ts, value)| EntryRef::new(key, *ts, value.as_ref()))
     }
 
     /// Moves to the next entry.
@@ -454,7 +452,7 @@ impl MergeCursor {
                 break;
             }
             if version.is_none() && e.ts <= at {
-                version = Some((e.ts, e.value.cloned()));
+                version = Some((e.ts, e.value().cloned()));
             }
             self.advance()?;
         }
