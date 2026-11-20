@@ -45,9 +45,24 @@ fn config(storage: RowStorage, lsm: LsmConfig) -> EngineConfig {
 
 /// A column engine (tiny groups) and a reference engine, one table each.
 fn engines(slots: usize) -> (Engine, Engine, TableId) {
+    engines_with(slots, TestHooks::default().work_batch)
+}
+
+/// [`engines`] with the column engine's `work_batch` (its scan chunks) set.
+fn engines_with(slots: usize, work_batch: usize) -> (Engine, Engine, TableId) {
     let mut lsm = LsmConfig::tiny();
     lsm.group_entries = [16, 16];
-    let e = Engine::create(Arc::new(SimVfs::new(1)), config(RowStorage::Column, lsm)).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            test: TestHooks {
+                work_batch,
+                ..TestHooks::default()
+            },
+            ..config(RowStorage::Column, lsm)
+        },
+    )
+    .unwrap();
     let r = Engine::create(
         Arc::new(SimVfs::new(2)),
         config(RowStorage::Reference, LsmConfig::default()),
@@ -81,7 +96,15 @@ fn insert(engines: [&Engine; 2], t: TableId, keys: std::ops::Range<i64>, slots: 
 /// a compacted table's bulk slices read as the reference's with the same writes.
 #[test]
 fn own_writes_over_bulk_slices() {
-    let (e, r, t) = engines(3);
+    // Review of A6a (4): small scan chunks too, so own writes fall inside, between and at the
+    // ends of chunks.
+    for work_batch in [1, 3, 17, TestHooks::default().work_batch] {
+        own_writes_over_bulk_slices_at(work_batch);
+    }
+}
+
+fn own_writes_over_bulk_slices_at(work_batch: usize) {
+    let (e, r, t) = engines_with(3, work_batch);
     insert([&e, &r], t, 0..80, 3);
     e.checkpoint_flushing().unwrap();
     e.lsm_compact_all(t).unwrap();
@@ -111,7 +134,7 @@ fn own_writes_over_bulk_slices() {
             .rows();
         results.push((all, some));
     }
-    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[1], "work_batch {work_batch}");
     let ((), s) = capture_scan_stats(|| {
         e.begin_read_only()
             .scan_table_columns(t, &cols, None)
@@ -197,8 +220,9 @@ fn dropped_and_added_slots_skip_as_constants() {
 }
 
 /// R4-L9 (item A6a's case of `scan_memory_is_bounded`): 21 sources (a memtable and 20 level-0
-/// runs) of tiny groups (deep `group_bytes` 4 KiB, 8 slots), scanned in chunks of 16: the
-/// scan holds one group's needed chunks per source and one output chunk, within
+/// runs, each holding every row: all merged, winners waiting in every source's group) of tiny
+/// groups (deep `group_bytes` 4 KiB, 8 slots), scanned in chunks of 16: the scan holds one
+/// group's needed chunks per source and one output chunk, within
 /// `21 × (4 096 + 66) + 16 × 32 + 65 536` bytes.
 #[test]
 fn scan_memory_is_bounded_with_tiny_groups() {
@@ -217,17 +241,27 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     let vfs = SimVfs::new(3);
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (t, _) = e.create_table(table(slots)).unwrap();
+    // Round 0 inserts 60 rows; rounds 1–19 update them all (review of A6a, 3): every
+    // level-0 run holds every row, so the scan merges across all 21 sources and its winners
+    // wait in their groups.
+    let mut ids = Vec::new();
     for round in 0..20 {
         let mut tx = e.begin();
         for k in 0..60 {
-            let k = round * 1_000 + k;
-            let _ = tx.insert(t, row(k, slots)).unwrap();
+            if round == 0 {
+                ids.push(tx.insert(t, row(k, slots)).unwrap());
+            } else {
+                let mut values = row(k, slots).values().to_vec();
+                values[7] = Value::Int64(round);
+                tx.update(t, ids[usize::try_from(k).unwrap()], Row::new(values))
+                    .unwrap();
+            }
         }
         tx.commit().unwrap();
         e.checkpoint_flushing().unwrap();
     }
     let mut tx = e.begin();
-    let _ = tx.insert(t, row(99_999, slots)).unwrap();
+    tx.update(t, ids[7], row(7, slots)).unwrap();
     tx.commit().unwrap();
     assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 20);
     let cols = [ColumnId::ZERO, ColumnId::new(7)];
@@ -235,16 +269,19 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     // The heap the stream holds between its batches (its sources' chunks and its state),
     // sampled after each batch is dropped.
     let region = Region::new(GLOBAL);
-    let mut stream = tx.table_columns(t, &cols, None).unwrap();
-    let mut rows = 0;
-    let mut peak = 0i64;
-    for batch in stream.by_ref() {
-        rows += batch.unwrap().len();
-        let s = region.change();
-        peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
-    }
-    drop(stream);
-    assert_eq!(rows, 20 * 60 + 1);
+    let ((rows, peak), stats) = capture_scan_stats(|| {
+        let mut stream = tx.table_columns(t, &cols, None).unwrap();
+        let mut rows = 0;
+        let mut peak = 0i64;
+        for batch in stream.by_ref() {
+            rows += batch.unwrap().len();
+            let s = region.change();
+            peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
+        }
+        (rows, peak)
+    });
+    assert_eq!(stats.rows_merged, 60, "every row merged across the sources");
+    assert_eq!(rows, 60);
     let limit = 21 * (4_096 + 66) + 16 * 32 + 65_536;
     println!("tiny groups: scan held {peak} bytes at most, limit {limit}");
     assert!(peak <= limit, "scan peak {peak} above {limit}");
