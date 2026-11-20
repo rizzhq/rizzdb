@@ -544,7 +544,7 @@ fn scan_memory_is_bounded_with_a_long_last_sequence() {
         let g = runs[0].groups().last().unwrap().clone();
         assert_eq!(runs[0].groups().len(), 3, "{:?}", groups_per_run(&e, t));
         assert!(g.entries > 4_000, "{g:?}");
-        i64::try_from(g.entries).unwrap() - i64::from(versions)
+        i64::from(g.entries) - versions
     };
     for k in hot - last_group_first..hot {
         let r = narrow_row(k, 0, slots);
