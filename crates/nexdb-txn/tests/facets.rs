@@ -119,7 +119,10 @@ fn create(e: &Engine, n: usize) -> (TableId, Vec<IndexId>) {
     (t, indexes)
 }
 
-/// A bitmap index on slot `c` of `t`, attached.
+/// A bitmap index on slot `c` of `t`, attached. Under a concurrent writer (the online build)
+/// the build's snapshot can be newer than the `visible_ts()` sampled when `create_index`
+/// returns, and `wait_for_index` returns `false` at once for a snapshot below the index's
+/// coverage: each retry waits for a fresh `visible_ts()`.
 fn index_on(e: &Engine, t: TableId, c: usize) -> IndexId {
     let (i, _) = e
         .create_index(
@@ -128,7 +131,7 @@ fn index_on(e: &Engine, t: TableId, c: usize) -> IndexId {
             ColumnId::new(u16::try_from(c).unwrap()),
         )
         .unwrap();
-    assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
+    assert!((0..10).any(|_| e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60))));
     i
 }
 
