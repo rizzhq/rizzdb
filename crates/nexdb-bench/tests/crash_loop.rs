@@ -380,6 +380,10 @@ fn async_commit_then_checkpoint_then_crash_opens() {
 /// ready index equal to a fresh build, or to the unique build's failure, and its orphan scan
 /// leaves no file outside the manifest. The halts land in every build step (observed
 /// 2026-11-17, debug, seed 23: scan 1 026, install 77, flag 1, validation 9, `IndexReady` 1;
+/// Phase 25a item A5 moved the column storage's operation counts (its run cursors read groups
+/// from the file, its point reads chunks through the cache), so seed 23 left the flag step
+/// without a halt; seed 24, observed 2026-11-20: scan 1 187, install 63, flag 1, validation 1,
+/// `IndexReady` 2;
 /// the reference storage's index is complete when added, so its builds have the flag,
 /// validation and `IndexReady` only, in memory but the commits).
 #[test]
@@ -392,7 +396,7 @@ fn crashes_in_every_build_step() {
         nexdb_txn::RowStorage::Column,
     ] {
         for unique in [false, true] {
-            let stats = nexdb_bench::crash::build_crash_points(400, storage, unique, 1, 23);
+            let stats = nexdb_bench::crash::build_crash_points(400, storage, unique, 1, 24);
             eprintln!("{storage:?} unique {unique}: {stats:?}");
             assert!(stats.crashes > 0, "{stats:?}");
             if unique {

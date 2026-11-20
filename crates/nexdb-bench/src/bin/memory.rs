@@ -14,8 +14,10 @@
 //! engine with no executor, at `N / 4` and `N` rows (default 200 000); the counting allocator
 //! keeps the live heap's peak during each build (ADR 0028). Asserts that each build's transient heap (peak minus the
 //! heap once attached) stays within two measured scan chunks plus
-//! `Segment::builder_transient_bound` (open block, block vector, Text interning), and that the
-//! low-cardinality builds' transients do not grow with `N` beyond their bound's growth.
+//! `Segment::builder_transient_bound` (open block, block vector, Text interning), plus, for a
+//! column-primary `items` (`NEXDB_STORAGE=column`), the decoded row groups its scan cursors
+//! hold outside the cache (Phase 25a item A5), and that the low-cardinality builds' transients
+//! do not grow with `N` beyond their bound's growth.
 //!
 //! `nexdb-memory rep-bytes [--rows N]`: the Phase 14 item 5b self-test of
 //! `Engine::representation_bytes`. In an otherwise idle engine with no executor and `N` loaded
@@ -168,6 +170,36 @@ fn max_chunk(engine: &Engine, table: TableId, work_batch: usize) -> i128 {
     }
 }
 
+/// Phase 25a item A5: the heap of the decoded row groups `table`'s scan cursors may hold at
+/// once, outside the block cache. A run cursor over a format-2 row tree holds one decoded
+/// group (spec "Row cursors over format 2"), read from the file and never cached, so the
+/// warm-up scan no longer keeps it out of a build's transient. Counted as one group per run
+/// of the row tree (an upper bound: a deeper level's cursor holds one run's group at a time),
+/// each the largest decoded group measured, rows built; 0 for entries runs, which are cached.
+fn cursor_groups(engine: &Engine, table: TableId) -> i128 {
+    let Ok(runs) = engine.lsm_row_runs(table) else {
+        return 0;
+    };
+    let mut largest = 0;
+    let mut cursors = 0;
+    for run in &runs {
+        if run.groups().is_empty() {
+            continue;
+        }
+        cursors += 1;
+        for g in 0..run.block_count() {
+            let before = live();
+            let block = run.read_block(g).expect("group");
+            for i in 0..block.len() {
+                let _ = block.value(i);
+            }
+            largest = largest.max(live() - before);
+            drop(block);
+        }
+    }
+    cursors * largest
+}
+
 /// One build's transient heap and its bound.
 #[derive(Clone, Copy, Debug)]
 struct Transient {
@@ -199,6 +231,7 @@ fn build_transient(rows: i64) -> [Transient; 3] {
         max_chunk(&engine, ITEMS, work_batch),
         max_chunk(&engine, TAGS, work_batch),
     );
+    let groups = cursor_groups(&engine, ITEMS);
     let n = usize::try_from(rows).expect("rows");
     let builder = |types: &[DataType], distinct: &[usize]| {
         i128::try_from(Segment::builder_transient_bound(
@@ -210,12 +243,13 @@ fn build_transient(rows: i64) -> [Transient; 3] {
         (
             "items projection (id, category, value)",
             2 * items_chunk,
-            builder(
-                &[DataType::Int64, DataType::Text, DataType::Int64],
-                &[0, CATEGORIES, 0],
-            ),
+            groups
+                + builder(
+                    &[DataType::Int64, DataType::Text, DataType::Int64],
+                    &[0, CATEGORIES, 0],
+                ),
         ),
-        ("items index (category)", 2 * items_chunk, 0),
+        ("items index (category)", 2 * items_chunk, groups),
         (
             "tags projection (id, name), every name distinct",
             2 * tags_chunk,
@@ -223,9 +257,11 @@ fn build_transient(rows: i64) -> [Transient; 3] {
         ),
     ];
     println!(
-        "build-transient rows {rows}: largest chunk {} KiB (items), {} KiB (tags)",
+        "build-transient rows {rows}: largest chunk {} KiB (items), {} KiB (tags); items \
+         cursor groups {} KiB",
         items_chunk >> 10,
-        tags_chunk >> 10
+        tags_chunk >> 10,
+        groups >> 10
     );
     let wait = Duration::from_secs(600);
     let builds: [&dyn Fn(); 3] = [
