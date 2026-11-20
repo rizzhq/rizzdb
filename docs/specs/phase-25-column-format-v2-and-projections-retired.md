@@ -2721,8 +2721,12 @@ Clarifications made during implementation (added by implementation commits).
      `counters_sum_to_rows_examined` is asserted in every counter test. `crates/nexdb-txn/
      tests/column_scan.rs`: `own_writes_over_bulk_slices`,
      `dropped_and_added_slots_skip_as_constants`, `scan_memory_is_bounded_with_tiny_groups`
-     (the A6a case: 21 sources, tiny groups, 8 slots, chunks of 16; peak 71 160 bytes against
-     the limit 153 450).
+     (the A6a case: 21 sources, tiny groups, 8 slots, chunks of 16; the heap the stream holds
+     between batches, sampled with `stats_alloc` after each batch, at most 9 108 bytes against
+     the limit 153 450; `nexdb-txn` gains `stats_alloc` as a dev-dependency, since unsafe code
+     stays confined to `peak.rs`). The bench's `eshop` tests asserted today's merge (every
+     sequence merged); they now assert the compacted table's bulk slices (nothing merged, no
+     run cell boxed, Q3's values decoded `n + 3 × kept`) and the paths' sum identity.
    - **Mutation check** (each applied alone, the scan tests run): bulk without `max_ts ≤ T`;
      local deciding by an older entry; a skip that ignores `b`; a slice not bounded at `b`;
      no continuation rule; a lost non-put winner at a continuation; no flush; the zone ignored;

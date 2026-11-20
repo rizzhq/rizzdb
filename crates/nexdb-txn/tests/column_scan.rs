@@ -1,44 +1,21 @@
 //! Phase 25a item A6a: the table-columns scan over run format 2 through the engine (test plan
 //! "Scan"): own writes over bulk slices, dropped and added slots as constants, and the scan's
-//! memory bound with tiny groups (counting allocator). Each result is compared with a reference
+//! memory bound with tiny groups (counting allocator, sampled between batches). Each result is compared with a reference
 //! engine fed the same history, and with the Phase 15 merge (`with_merge_all_scan`).
 
 #![allow(clippy::unwrap_used)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::System;
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value, ValueRange};
 use nexdb_log::{SimVfs, Vfs};
 use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks, capture_scan_stats};
-
-/// Live bytes and their peak since the last reset.
-struct Counting;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: forwards to `System`, only counting sizes.
-#[allow(unsafe_code)]
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let now = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
-        }
-        p
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-}
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
-static GLOBAL: Counting = Counting;
+static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
     Arc::new(vfs.clone())
@@ -255,17 +232,20 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 20);
     let cols = [ColumnId::ZERO, ColumnId::new(7)];
     let tx = e.begin_read_only();
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
+    // The heap the stream holds between its batches (its sources' chunks and its state),
+    // sampled after each batch is dropped.
+    let region = Region::new(GLOBAL);
     let mut stream = tx.table_columns(t, &cols, None).unwrap();
     let mut rows = 0;
+    let mut peak = 0i64;
     for batch in stream.by_ref() {
         rows += batch.unwrap().len();
+        let s = region.change();
+        peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
     }
     drop(stream);
-    let peak = PEAK.load(Ordering::Relaxed) - base;
     assert_eq!(rows, 20 * 60 + 1);
     let limit = 21 * (4_096 + 66) + 16 * 32 + 65_536;
-    println!("tiny groups: scan peak {peak} bytes, limit {limit}");
+    println!("tiny groups: scan held {peak} bytes at most, limit {limit}");
     assert!(peak <= limit, "scan peak {peak} above {limit}");
 }

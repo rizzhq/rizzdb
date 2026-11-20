@@ -509,9 +509,11 @@ fn analytics_queries_match_a_client_side_computation() {
 }
 
 /// Phase 25 (item A0, exit 3): `eshop-analytics` completes at a small scale with its counter
-/// lines on today's scan (every sequence merged, nothing bulk; values decoded per row exactly
-/// the slots each query reads), Q1–Q3 equal to a scan oracle (every line read back, summed
-/// here), and the group-size histogram counting every line once.
+/// lines, Q1–Q3 equal to a scan oracle (every line read back, summed here), and the
+/// group-size histogram counting every line once. Since item A6a the compacted table's one
+/// deep group is scanned in bulk slices: nothing merged, no run cell boxed, values decoded per
+/// row exactly the slots each query reads (Q3: its filter over every line, then its output
+/// slots at the kept lines).
 #[test]
 fn eshop_analytics_completes_at_small_scale() {
     let dir = std::env::temp_dir().join(format!("nexdb-eshop-a0-{}", std::process::id()));
@@ -523,34 +525,40 @@ fn eshop_analytics_completes_at_small_scale() {
     for (q, s) in report.scan.iter().enumerate() {
         assert_eq!(s.rows_examined, n, "Q{}", q + 1);
         assert_eq!(
-            s.rows_merged,
-            n,
-            "Q{}: today every sequence is merged",
+            (s.rows_merged, s.rows_local, s.rows_skipped, s.rows_bulk),
+            (0, 0, 0, n),
+            "Q{}: bulk slices only",
             q + 1
         );
-        assert_eq!((s.rows_bulk, s.rows_skipped, s.groups_total), (0, 0, 0));
+        assert!(s.groups_total >= 1 && s.groups_bulk == s.groups_total);
         assert_eq!(s.stream_rows_per_row, s.rows_emitted, "Q{}", q + 1);
-        assert_eq!(s.values_boxed, s.values_decoded, "Q{}", q + 1);
+        assert_eq!(s.values_boxed, 0, "Q{}", q + 1);
         assert!(s.chunks_read > 0);
     }
     // Values decoded per row: the slots each query reads (Q3: day, category and amount).
     eprintln!("{}", report.counter_lines());
     let slots: Vec<u64> = report.scan.iter().map(|s| s.values_decoded).collect();
     assert_eq!(&slots[..2], &[n, 2 * n]);
-    // Q3 decodes `day`, `category` and `amount` in every block its zones do not exclude.
-    assert!(slots[2] <= 3 * n && slots[2] + report.scan[2].values_skipped == 3 * n);
+    // Q3 decodes its filter's `day` over every line, then its three output slots (`day`,
+    // `category`, `amount`) at the kept lines (after the emitted count below; A7's late
+    // materialization reuses the filter's decoded values).
     assert_eq!(
         (report.scan[0].rows_emitted, report.scan[1].rows_emitted),
         (n, n)
     );
     let f = report.scan[2].rows_emitted;
     assert!(f > 0 && f < n / 10, "Q3 keeps about 7 of 365 days: {f}");
+    assert_eq!(
+        slots[2],
+        n + 3 * f,
+        "Q3: the filter over every line, three slots kept"
+    );
     let lines_text = report.counter_lines();
     assert!(
         lines_text.contains("Q3 selected fraction: 0.0"),
         "{lines_text}"
     );
-    assert!(lines_text.contains("Q2 (rows_bulk + rows_skipped) / rows_examined: 0.0000"));
+    assert!(lines_text.contains("Q2 (rows_bulk + rows_skipped) / rows_examined: 1.0000"));
     assert!(report.peak_rss_kib > 0);
     // Every line in exactly one group: the bins hold the table's `lines` entries,
     // Σ n_k 2^k ≤ lines < Σ n_k 2^(k+1); after `lsm_compact_all` the groups are deep (Phase
@@ -636,9 +644,12 @@ fn eshop_paced_analytics_runs_at_its_rate() {
     assert!(analytics + report.analytics_skipped <= 22);
     assert_eq!(report.analytics_rate, Some(10.0));
     assert!(report.analytics_scan.rows_examined > 0);
+    // Phase 25a item A6a: the sum identity of the scan's paths.
+    let a = &report.analytics_scan;
     assert_eq!(
-        report.analytics_scan.rows_examined, report.analytics_scan.rows_merged,
-        "today's scan merges every sequence"
+        a.rows_examined,
+        a.rows_bulk + a.rows_local + a.rows_merged + a.rows_skipped,
+        "the scan's paths sum to the sequences examined"
     );
     let text = eshop::render(&report, std::time::Duration::ZERO);
     assert!(text.contains("analytics: paced at 10/s"), "{text}");
