@@ -691,7 +691,8 @@ impl EngineInner {
     /// # Errors
     ///
     /// `WriteStalled` after `stall_timeout` (clock seam), `StorageCorrupted` if the table's
-    /// tree became corrupt meanwhile, a help step's `Io`; nothing is written.
+    /// tree became corrupt meanwhile, `Poisoned` at once if the engine is poisoned, a help
+    /// step's `Io`; nothing is written.
     pub(crate) fn admit_storage(&self, table: &Table) -> Result<()> {
         let Some(lsm) = &table.storage else {
             return Ok(());
@@ -724,6 +725,13 @@ impl EngineInner {
             if let Some(e) = lsm.corruption() {
                 record();
                 return Err(e);
+            }
+            // A poisoned engine fails the commit in its commit section anyway: the stalled
+            // committer does not wait `stall_timeout` first (a halted device poisons the
+            // engine through the WAL, while every help flush fails until the timeout).
+            if self.poisoned() {
+                record();
+                return Err(Error::Poisoned);
             }
             if clock.now() >= deadline {
                 record();

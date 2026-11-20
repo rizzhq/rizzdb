@@ -893,6 +893,24 @@ fn projection_config() -> EngineConfig {
     }
 }
 
+/// [`projection_config`] for the crash suites: after `halt_after` every device operation
+/// fails for good, so a commit stalled on a flush that cannot succeed waits `stall_timeout`
+/// (the engine waits storage I/O errors out by design, Phase 13b spec "Write stall") and fails
+/// with `WriteStalled`. With the default 60 s on the real clock a history whose halt left
+/// `max_frozen` frozen memtables (and the engine not poisoned) took minutes per remaining
+/// commit (`NEXDB_LSM_TINY=1 NEXDB_SEED=3991809560650445925`). The short timeout leaves the
+/// history unchanged: a commit after the halt is not durable either way.
+fn crash_config() -> EngineConfig {
+    let config = projection_config();
+    EngineConfig {
+        lsm: nexdb_txn::LsmConfig {
+            stall_timeout: std::time::Duration::from_millis(50),
+            ..config.lsm
+        },
+        ..config
+    }
+}
+
 /// Phase 4, exit criterion 1: projection scans (column path) equal the model across maintenance,
 /// compactions, rewrites, run merges and GC.
 #[test]
@@ -1043,7 +1061,7 @@ fn projections_rebuild_after_crash() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let config = projection_config();
+        let config = crash_config();
         let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
         vfs.halt_after(rng.random_range(20..200));
         execute(&mut common::EngineTarget::new(&engine), &ops);
@@ -1096,7 +1114,7 @@ fn representations_load_after_crash() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let config = projection_config();
+        let config = crash_config();
         let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
         vfs.halt_after(rng.random_range(100..600));
         let mut points = ChaCha8Rng::seed_from_u64(s ^ 0x5eed);

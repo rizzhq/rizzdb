@@ -2735,11 +2735,20 @@ Clarifications made during implementation (added by implementation commits).
    - **Crash campaign** (the read path changed): 300 local `release-checked` runs at `ff47611`
      (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and column-primary
      storage × 0 % and 50 % async): 300 passed, 0 failed.
-   - **Observed, not caused by A6a:** `representations_load_after_crash` (differential.rs, an
-     LSM table) sometimes runs for minutes (545 s and 905 s in the DoD), a commit after the
-     simulated halt waiting in `admit_storage` for storage progress. Its random seeds slow
-     about 1 run in 8 to 15 locally under `NEXDB_LSM_TINY=1`: 4 of 30 runs above 20 s on the
-     parent `d386939`, 2 of 30 with this item's scan replaced by the Phase 15 merge.
+   - **Observed, not caused by A6a, and fixed (review of A6a, 5):**
+     `representations_load_after_crash` (differential.rs, an LSM table) sometimes ran for
+     minutes (545 s and 905 s in the DoD): after the simulated halt every device operation
+     fails, so a commit stalled on a flush that cannot succeed waited `stall_timeout` (60 s,
+     the real clock) per commit. It was pre-existing: 4 of 30 runs above 20 s on the parent
+     `d386939`, 2 of 30 with this item's scan replaced by the Phase 15 merge. The fix (the
+     coordinator's root cause and patch): `admit_storage` returns `Poisoned` at once inside
+     its stall loop when the engine is poisoned (its commit section would fail the commit
+     with `Poisoned` anyway; test `a_stalled_commit_of_a_poisoned_engine_fails_at_once`,
+     which fails before), and the crash suites `representations_load_after_crash` and
+     `projections_rebuild_after_crash` run with a 50 ms `stall_timeout` (`crash_config`), as
+     a commit after the halt is not durable either way. The two reproducers
+     (`NEXDB_SEED=3991809560650445925`, not poisoned; `18430923578672164719`, poisoned) now
+     take 0.04–0.27 s; 20 runs each with and without `NEXDB_LSM_TINY=1`: none above 6 s.
 
 ## Review log
 
@@ -2875,6 +2884,7 @@ the work item becomes `Reviewed`.
 | A6a | review of A6a (2, medium) | Some rules were caught only by the property test | Deterministic tests, each mutation-checked: `a_zone_excluded_continued_group_is_not_skipped` (M13: a skip ignoring `continued`), `a_group_ending_at_another_head_is_merged_there` (M14: `last_seq > b`), `a_continued_single_sequence_group_is_merged_at_its_boundary` (M1), `group_winners_are_gathered_into_their_rows_before_a_continuation` (M6: no flush before the continuation; M7: `set_from` from the wrong source row), `a_local_slice_filters_its_candidates_only` (M17: a local slice treated as contiguous) |
 | A6a | review of A6a (3, low) | `scan_memory_is_bounded_with_tiny_groups` never merged (disjoint keys) | The rounds update one key set: every level-0 run holds every row, the scan merges all 60 rows across the 21 sources (asserted), and holds at most 9 908 bytes between batches |
 | A6a | review of A6a (4, low) | `own_writes_over_bulk_slices` ran at one chunk size; the `continues` clauses of `try_skip` and `continued_head` are unreachable; the generator's hot rows were always the smallest key | The test runs at `work_batch` 1, 3, 17 and the default; the clauses are `debug_assert!(!continues)` with the reason (a `continues` group is entered by the merge that crosses into it); hot rows are any live row |
+| A6a | review of A6a (5, pre-existing) | `representations_load_after_crash` occasionally ran for minutes: after the halt each stalled commit waited the 60 s `stall_timeout`, also for a poisoned engine | `admit_storage` fails a poisoned engine's stalled commit with `Poisoned` at once (`a_stalled_commit_of_a_poisoned_engine_fails_at_once`, fails before); the two crash suites use a 50 ms `stall_timeout`. The reproducer seeds take under 0.3 s; 40 runs, none slow (note 7) |
 
 ## Retro
 
