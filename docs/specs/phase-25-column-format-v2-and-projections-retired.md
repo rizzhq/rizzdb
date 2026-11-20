@@ -1116,8 +1116,10 @@ bounded as above.
 **A compaction holds** one cursor per level-0 input (shallow) and one per deeper level (one run at
 a time). With `l0_stop` = 12 that is ≤ 12 shallow groups (≈ 4 MB) and 2 deep ones (≈ 10.6 MB),
 **≈ 15 MB of cursors**, plus one output builder of ≤ 5.3 MB: **≈ 20 MB in all** at the defaults
-(finding R2-L8). The figure is reported in the run's `StepWork`. The cursors read through `RunHandle::chunk`, which inserts into the cache, like
-today's `block`; compaction inputs are read once. `block_for_scan` is unchanged for entries runs.
+(finding R2-L8). The figure is reported in the run's `StepWork`. **The cursors read without
+the cache** (coordinator, after the review of A3–A4, M3): compaction and GC inputs, like
+scans, never fill it; a format-2 cursor reads its group from the file, checked whole, and
+neither looks it up nor inserts it (note 6). `block_for_scan` is unchanged for entries runs.
 
 The debug full-scan check of `props.entries` (today in `RunCursor`) becomes the open check
 `Σ entries = props.entries`, plus G3 at each group.
@@ -1798,7 +1800,13 @@ Tests by area:
     (coordinator, review of A3–A4 M3): a `RunCursor` over a format-2 run holds one decoded
     group (the counting allocator), and a compaction copies values by index with
     `Column::push_from`, building no `Row` (fails before);
+  - `compaction_inputs_do_not_fill_the_cache` (coordinator): compaction and GC input cursors
+    read without the cache; over cold runs the cache stays empty, over warm ones its resident
+    set, inserts, hits and misses are unchanged;
   - `cold_column_table_fits_the_cache_at_encoded_size`.
+  - Locations as implemented (note 6): `crates/nexdb-lsm/tests/chunk_reads.rs` (point reads,
+    fetches, compactions), `block_charge.rs` (charges, the cursor bound), `row_groups.rs` (the
+    cold table), `crates/nexdb-txn/tests/column_tables.rs` (`multi_get`, the `RowId` range).
 - **Scan** (`crates/nexdb-txn/src/lsm/colscan_tests.rs`, A6–A7; exit 2):
   - `scan_equals_merge_all`: exit 2's property test, with entries-format and memtable-only
     roots, three thousand cases, seed printed;
@@ -2022,7 +2030,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A2 | `facet_plan` measurement and, if the rule fires, the trim; the 1 % profile if `p25-pre` keeps it above 1.15 × | The rule's numbers in a note; the allocation test if trimmed | A0 | Implemented (note 3; the rule does not fire; the 1 % profile waits for `p25-pre`) | `357c4a8` |
 | A3 | Encodings FOR, FLOAT, BOOL, DICT, PLAIN; `PackedU64`; structural and full checks, value checks with checked addition (G16); the `FusedCheck` type and its fold for each encoding: FOR, FLOAT and BOOL minimum and maximum; DICT code use, with the minimum and maximum from the used entries; PLAIN offsets; NULLs; RLE's last run index; PLAIN Text is exempt from the fused G13 (R4-M4); `get`, `decode_range`, `gather`, `select` (per decoded value); `encode_slot` (pure module) | Encoding tests (except per-entry DICT and RLE), goldens, the fuzz test | A0 | Implemented (note 4) | `203cdb6` |
 | A4 | **deep** Run format 2: `GroupBuilder` with the FOR-width estimate and continuations at `max_group_entries` (a hard cap, ≥ the deep target; tiny 128; in `LsmConfig`), directory, G0–G16, open checks, group targets by level, `RunCursor` over groups (memory bound), compaction copying by index; `LsmConfig`; generation A (manifest v6) and fixtures (≈ 200 mechanical); **the interim adaptation of today's scan (`merge_all`) to format 2** (≈ 120 lines: it decodes whole slots per group, with no `FusedCheck`, so `scan_fuses_the_check_across_slices` fails at A6b's parent commit; R3-L5) | Group, run, cursor and format-gate tests; exactness assertion; the existing scan tests pass through the interim scan; DoD with tiny and column storage | A3 | Implemented (note 5; two tests deferred, see note) | `d68c23c` |
-| A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5); **`run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4 and required here** (compaction copying by index, cursors holding one group's chunks; coordinator, review of A3–A4 M3) | A4 | Pending | |
+| A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5); **`run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4 and required here** (compaction copying by index, cursors holding one group's chunks; coordinator, review of A3–A4 M3); **`compaction_inputs_do_not_fill_the_cache`: a compaction and a GC rewrite over cold runs leave the cache empty, over warm runs its resident set unchanged** (coordinator) | A4 | Implemented (note 6) | |
 | A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Pending | |
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Pending | |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending | |
@@ -2173,7 +2181,8 @@ separate a format from its reader.
 - A cold point read on a column-primary table reads one whole chunk per needed column of its
   group: up to 512 KiB per group in all at the deep target.
 - Trivial moves keep shallow groups at deep levels; nothing regroups on push-down.
-- Scans do not fill the block cache. Warm scans read the OS page cache and check every chunk's
+- Scans do not fill the block cache, nor do run cursors over format 2 (compactions, GC
+  rewrites, `RowId`-range and whole-row reads; item A5). Warm scans read the OS page cache and check every chunk's
   CRC on each scan.
 - A gather-only scan read trusts the canonical form of values it does not touch, under the
   chunk's CRC.
@@ -2474,12 +2483,14 @@ Clarifications made during implementation (added by implementation commits).
      `run_cursor_holds_one_group` (the memory bound by the counting allocator): a cursor holds one
      `Block`, which is one group, but no allocator test was written. **Coordinator (review of
      A3–A4, M3): both move to A5 and are required there, before A6b's crash campaign.**
-     Until A5, two stated properties do not hold. The compaction's ≈ 20 MB bound ("Row
-     cursors over format 2") is not met, since a cursor's `Block` holds the group decoded with
-     its rows materialized. Cache isolation is not met either: `RunCursor` reads through
-     `RunHandle::block_for_scan` (`run.rs:1871–1888`, `block_as` with `eager`), which inserts
-     every compaction input group into the block cache, decoded whole, where it
-     displaces the point reads' groups.
+     Until A5, two stated properties did not hold: the compaction's ≈ 20 MB bound ("Row
+     cursors over format 2"), since a cursor's `Block` held the group with its rows
+     materialized, and cache isolation, since `RunCursor` inserted every compaction input
+     group into the block cache (`block_for_scan`). **Both hold since item A5** (note 6): a
+     compaction copies by index and builds no row, a cursor holds one decoded group
+     (`run_cursor_holds_one_group`: its peak live heap is one group's), so the ≈ 20 MB bound
+     at the defaults stands; and compaction and GC inputs read without the cache
+     (`compaction_inputs_do_not_fill_the_cache`).
    - **Decision (review of A3–A4, M2; coordinator): the width-change fragmentation is
      deferred.** The format is unchanged in Phase 25a: a put of another width still closes its
      group (a continuation inside a sequence). The scenario and its consequence, that
@@ -2526,6 +2537,72 @@ Clarifications made during implementation (added by implementation commits).
      (`manifest_v5_is_refused_and_nothing_deleted`, `manifest_v7_is_refused`). The Phase 15
      column-block tests that tested format 1 only were removed with it; the shared zone and
      packing tests stay. The existing scan, column-table and run tests pass through format 2.
+
+6. **Item A5: the chunk cache, point reads and fetches** (`crates/nexdb-lsm/src/cache.rs`,
+   `group.rs`, `run.rs`, `compact.rs`; exit 2's point and fetch counters; findings L2, M3, M4,
+   R2-H2, R2-M3, R4-L5).
+   - **The cache** holds entries blocks and, for format 2, checked chunks (`CheckedChunk`:
+     `Keys(PackedU64)`, `Kinds(PutBits)` with its rank, `Slot(ValueChunk)`), keyed by `(file,
+     offset, part)` (part 0 an entries block, `1 + chunk index` a chunk; a group's parts share a
+     shard). A chunk's charge is fixed at insert: the struct plus its encoded bytes, plus 4
+     bytes per 512 entries or puts of rank (`chunk_charge_matches_its_allocation`: within the
+     two `Arc` headers, ≤ 64 bytes, of the measured allocation for every variant). No decoded
+     group is cached any more.
+   - **`RunHandle`:** `chunk(g, c)` (get, else read, fully checked and inserted),
+     `chunk_for_scan(g, c)` (peek, else read structurally, never inserted) and, in debug builds,
+     `read_chunk_unaccounted`. A chunk read checks its rules: G3 on the sequences; G4 on the
+     timestamps (the extremes; within a sequence against the sequences chunk, read for itself
+     and not counted, when `distinct < entries`; the last against the index; across a
+     continuation against the previous group's last); G5 and the padding on the kinds; G6–G13
+     on a slot (`ValueChunk::full` and `check_zone` when inserted). `CacheStats::chunks_read`
+     counts the point path's chunk reads, hits included; `column_values_decoded` (the engine's
+     `point_values_decoded`) now counts one per value handed out.
+   - **Point reads and fetches** (`get`, `get_sorted`): the index search on `(s, T)` names the
+     group holding `s`'s first entry at or below `T`, so a continued sequence needs no explicit
+     step into the next group (R2-M3's result, by the index's `last_key` and `last_ts`). Per
+     touched group the chunks are held while it serves its keys and dropped at the next group
+     (R2-H2). Positions: `s − first_seq` in a dense group (in debug builds its sequences chunk is
+     read once per touched group, unaccounted: G15); else galloping from the previous key's
+     position when `k_g < distinct / 16` or `k_g = 1`, otherwise one linear pass over the
+     decoded sequences (M4; `FetchSearch` forces either way for tests). A clean group with
+     `max_ts ≤ T` reads no timestamps and no kinds. **Clarification:** a read returns its
+     version's timestamp, which `Projection::Rows` reports; so a whole-row read still reads the
+     timestamps of such a group unless `min_ts = max_ts`, while a projected read
+     (`Projection::Columns`, which drops the timestamp) reports the group's `max_ts` and reads
+     none. A non-clean group's kinds give put or tombstone and the put index (the rank).
+     Values come from `ValueChunk::get`; a slot at or beyond the group's reads as absent (the
+     default), as before.
+   - **Cursors** (coordinator, after the review of A3–A4 M3): compaction and GC inputs, like
+     every `RunCursor` over format 2, read their group from the file in one read, check it whole
+     and neither look it up nor insert it. (They do not peek the chunk cache: a cursor needs
+     every chunk of its group, and a group partly cached would need a second assembly path.)
+     `EntryRef` exposes a group entry by index: `value()` (now a method) builds the row on
+     first use, `columns()` hands out the group's columns and the put index; a compaction
+     copies them with `RunWriter::push_columns` / `GroupBuilder::push_columns`
+     (`Column::push_from`, the `data_bytes` property from `value_len` per value), so no `Row`
+     is built (`rows_materialized`, a test counter, stays 0). `read_raw` (the interim scan)
+     now always reads the file. Entries runs are unchanged.
+   - **Measured:** `cold_column_table_fits_the_cache_at_encoded_size` holds 1 M `sel_col` rows
+     in 67 deep groups: the lookup chunks 4.17 MB (bound 8 MiB, estimate ≈ 4.1 MB) and all
+     chunks 33.3 MB (bound 48 MiB, estimate ≈ 34 MB). `run_cursor_holds_one_group`: a cursor
+     over 22 groups peaks at 195.7 KB live against one group's 195.2 KB.
+   - **Tests:** `crates/nexdb-lsm/tests/chunk_reads.rs` (new):
+     `point_read_on_a_clean_group_reads_no_timestamps`, `point_read_reads_the_needed_chunks_only`,
+     `fetch_equals_the_scan_oracle` (property, continued sequences, whole and projected, under
+     each `FetchSearch`), `galloping_and_linear_fetch_agree`,
+     `fetch_reads_at_most_three_chunks_per_touched_group` (deep and shallow layouts; exactly 3
+     where an id is found), `dense_fetch_reads_no_sequences_chunk`,
+     `compaction_copies_values_without_rows`, `compaction_and_gc_copy_a_continued_sequence`,
+     `compaction_inputs_do_not_fill_the_cache`; `block_charge.rs`:
+     `chunk_charge_matches_its_allocation`, `run_cursor_holds_one_group`; `row_groups.rs`:
+     `cold_column_table_fits_the_cache_at_encoded_size`;
+     `crates/nexdb-txn/tests/column_tables.rs`: `multi_get_decodes_only_found_ids` (fails
+     before: 9 ids decoded whole groups), `rowid_range_across_a_continuation`.
+   - **Also fixed:** `filtered_counts_over_an_index_built_online` (`crates/nexdb-txn/tests/
+     facets.rs`) hung when its main closure panicked (a `wait_for_index` timeout under load in
+     the A3–A4 review DoD): the writer thread looped forever and the scope waited. A drop guard
+     now sets the stop flag, so the panic fails the test (checked with a planted failure: it
+     fails in 0.4 s). The 60 s bound is unchanged.
 
 ## Review log
 
@@ -2645,6 +2722,8 @@ the work item becomes `Reviewed`.
 | A4 | review of A3–A4 (L5, low) | The span `last_seq − first_seq + 1` could overflow (`group.rs:101`, `:242`) | Checked arithmetic in `GroupMeta::dense` and G2; `a_full_span_does_not_overflow` (fails before: a debug overflow panic) |
 | A3 | review of A3–A4 (L6, low) | `FusedCheck::begin` advanced `next` before decoding, so a slice that failed part-way left the check looking complete (`encoding.rs:478`) | `next` moves after the slice is folded whole; a failed slice abandons the check. `a_failed_slice_abandons_the_fused_check` (fails before) |
 | A4 | review of A3–A4 (L7, low) | The engine tests' `small_column_blocks` kept `max_group_entries` at the default, so no continuation ran end to end | `max_group_entries` 16. That alone produced none (the workloads keep one version per row and run), so `a_column_compaction_of_a_continued_sequence_crashed_at_every_operation` adds a pinned reader and 40 versions of one row; the 300-run local campaign was rerun (note 5) |
+| A5 | coordinator (after the review of A3–A4, M3) | Cache isolation: compaction inputs entered the block cache (`block_for_scan`) | Compaction and GC input cursors read without the cache; acceptance test `compaction_inputs_do_not_fill_the_cache` (cold runs leave it empty, warm runs leave its resident set, inserts, hits and misses unchanged); the ≈ 20 MB bound restored in note 5 (note 6) |
+| A5 | A3–A4 review DoD (tiny step) | `filtered_counts_over_an_index_built_online` hung 828 s after a `wait_for_index` timeout: its writer never stopped when the main closure panicked (`crates/nexdb-txn/tests/facets.rs`) | A drop guard sets the stop flag, so the timeout fails the test; the 60 s bound is unchanged (note 6) |
 
 ## Retro
 

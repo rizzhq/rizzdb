@@ -4,9 +4,9 @@
 //! block's value columns when one of its entries is a candidate. A block whose zone map
 //! excludes the filter still takes part in the merge (its versions hide older ones: skipping it
 //! could expose an older matching version) but its values are never decoded; its winners are
-//! filtered. Column runs are read with `RunHandle::read_raw` (the cache's bytes through `peek`,
-//! else the file, never inserting: decision 8); a 13b entries run (an LSM table's) is read
-//! through its cached row-form block.
+//! filtered. Column runs are read with `RunHandle::read_raw` (the file, never inserting:
+//! decision 8; since item A5 the cache holds chunks, not groups); a 13b entries run (an LSM
+//! table's) is read through its cached row-form block.
 
 use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};

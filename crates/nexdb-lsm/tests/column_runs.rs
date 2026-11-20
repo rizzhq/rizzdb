@@ -112,7 +112,7 @@ fn collect(mut c: RunCursor) -> Vec<Entry> {
     let mut out = Vec::new();
     while let Some(e) = c.entry() {
         let seq = nexdb_lsm::key::row_sequence(e.key).unwrap();
-        let row = e.value.map(|v| match v {
+        let row = e.value().map(|v| match v {
             RunValue::Row(r) => r.clone(),
             RunValue::Owner(_) => panic!("owner in the row tree"),
         });
@@ -285,7 +285,7 @@ fn read_all(h: &Arc<RunHandle>) -> nexdb_core::Result<usize> {
     let mut c = RunCursor::seek(h.clone(), Seek::First)?;
     let mut n = 0;
     while let Some(e) = c.entry() {
-        let _ = e.value;
+        let _ = e.value();
         n += 1;
         c.advance()?;
     }

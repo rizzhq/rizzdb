@@ -271,7 +271,7 @@ impl FlushJob {
                 }
                 let w = t.writer.as_mut().expect("created above");
                 let before = w.blocks_written();
-                w.push_value(e.key, e.ts, e.value)?;
+                w.push_value(e.key, e.ts, e.value())?;
                 self.stats.entries_written += 1;
                 let wrote = w.blocks_written() > before;
                 t.cursor.advance();

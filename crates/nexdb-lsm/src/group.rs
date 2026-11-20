@@ -345,6 +345,245 @@ pub fn encode_directory(groups: &[u8], count: usize, out: &mut Vec<u8>) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Chunks (item A5: the chunk cache, point reads and fetches)
+
+/// Puts per rank entry of a kinds bitmap.
+const RANK_BITS: usize = 512;
+
+/// The kinds chunk of a group that is not clean, read in place: `bitmap(entries) | crc32c`,
+/// bit `i` set for a put, with its rank (one `u32` per 512 entries: the puts before them).
+#[derive(Clone, Debug)]
+pub struct PutBits {
+    bytes: Arc<[u8]>,
+    n: usize,
+    puts: usize,
+    rank: Box<[u32]>,
+}
+
+impl PutBits {
+    /// The structural check of a kinds chunk of `n` entries and `puts` puts (G1, G5, G14):
+    /// its length, CRC, padding bits and popcount. Total on any input.
+    ///
+    /// # Errors
+    ///
+    /// The violated rule.
+    pub fn structural(bytes: Arc<[u8]>, n: usize, puts: usize) -> Result<Self, String> {
+        let body = n.div_ceil(8);
+        if bytes.len() != body + 4 {
+            return Err("G5: kinds chunk length".to_owned());
+        }
+        if crc32c::crc32c(&bytes[..body])
+            != u32::from_le_bytes(bytes[body..].try_into().expect("4"))
+        {
+            return Err("G1: kinds chunk CRC".to_owned());
+        }
+        if !n.is_multiple_of(8) && bytes[body - 1] >> (n % 8) != 0 {
+            return Err("G5: kinds padding bits".to_owned());
+        }
+        let mut rank = Vec::with_capacity(n.div_ceil(RANK_BITS));
+        let mut count = 0u32;
+        for (i, b) in bytes[..body].iter().enumerate() {
+            if i % (RANK_BITS / 8) == 0 {
+                rank.push(count);
+            }
+            count += b.count_ones();
+        }
+        if count as usize != puts {
+            return Err("G5: the kinds' puts differ from the directory".to_owned());
+        }
+        Ok(Self {
+            bytes,
+            n,
+            puts,
+            rank: rank.into(),
+        })
+    }
+
+    /// Entries.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    /// Whether it holds no entry (never, for a checked chunk).
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// Whether entry `i` is a put.
+    ///
+    /// # Panics
+    ///
+    /// If `i ≥ len()`.
+    pub fn is_put(&self, i: usize) -> bool {
+        assert!(i < self.n, "entry {i} of {}", self.n);
+        self.bytes[i / 8] >> (i % 8) & 1 == 1
+    }
+
+    /// The puts before entry `i` (a put's index among the slots' values).
+    ///
+    /// # Panics
+    ///
+    /// If `i > len()`.
+    pub fn rank(&self, i: usize) -> usize {
+        assert!(i <= self.n, "entry {i} of {}", self.n);
+        if i == self.n {
+            return self.puts;
+        }
+        let block = i / RANK_BITS;
+        let base = self.rank[block];
+        let from = block * RANK_BITS / 8;
+        let mut r = base as usize;
+        for b in &self.bytes[from..i / 8] {
+            r += b.count_ones() as usize;
+        }
+        if !i.is_multiple_of(8) {
+            r += (self.bytes[i / 8] & ((1u8 << (i % 8)) - 1)).count_ones() as usize;
+        }
+        r
+    }
+
+    /// The chunk's bytes, CRC included.
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Rank entries held.
+    fn rank_len(&self) -> usize {
+        self.rank.len()
+    }
+}
+
+/// A checked chunk, held encoded (finding M3): the cache's form of a format-2 chunk.
+#[derive(Clone, Debug)]
+pub enum CheckedChunk {
+    /// Sequences or timestamps: a FOR array read in place.
+    Keys(PackedU64),
+    /// The kinds bitmap with its rank (4 bytes per 512 entries).
+    Kinds(PutBits),
+    /// A slot's values.
+    Slot(ValueChunk),
+}
+
+impl CheckedChunk {
+    /// The cache's charge, fixed at insert (spec "Run handle, cursor, writer, cache"): the
+    /// chunk struct plus its encoded bytes, plus the rank (4 bytes per 512 entries or puts)
+    /// for the kinds and a slot.
+    pub fn charge(&self) -> u64 {
+        let base = std::mem::size_of::<Self>();
+        (match self {
+            CheckedChunk::Keys(k) => base + k.encoded_len(),
+            CheckedChunk::Kinds(k) => base + k.encoded_len() + 4 * k.rank_len(),
+            CheckedChunk::Slot(v) => base + v.encoded_len() + 4 * v.len().div_ceil(512),
+        }) as u64
+    }
+
+    /// The key array (a sequences or timestamps chunk).
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not one (a caller bug).
+    pub fn keys(&self) -> &PackedU64 {
+        match self {
+            CheckedChunk::Keys(k) => k,
+            _ => panic!("not a key chunk"),
+        }
+    }
+
+    /// The kinds bitmap.
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not one.
+    pub fn kinds(&self) -> &PutBits {
+        match self {
+            CheckedChunk::Kinds(k) => k,
+            _ => panic!("not a kinds chunk"),
+        }
+    }
+
+    /// The slot's values.
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not one.
+    pub fn slot(&self) -> &ValueChunk {
+        match self {
+            CheckedChunk::Slot(v) => v,
+            _ => panic!("not a slot chunk"),
+        }
+    }
+}
+
+/// G3 over a group's sequences chunk (structural: every read of it): non-decreasing, the
+/// ends equal to the directory's, `distinct` distinct values.
+///
+/// # Errors
+///
+/// The violated rule.
+pub fn check_sequences(seqs: &PackedU64, m: &GroupMeta) -> Result<(), String> {
+    let n = m.entries as usize;
+    let first = seqs.get(0)?;
+    let mut prev = first;
+    let mut distinct = 1;
+    for i in 1..n {
+        let s = seqs.get(i)?;
+        if s < prev {
+            return Err(format!("G3: sequence {i} decreases"));
+        }
+        if s != prev {
+            distinct += 1;
+        }
+        prev = s;
+    }
+    if first != m.first_seq || prev != m.last_seq {
+        return Err("G3: the sequences' ends differ from the directory".to_owned());
+    }
+    if distinct != m.distinct as usize {
+        return Err(format!(
+            "G3: {distinct} distinct sequences, directory {}",
+            m.distinct
+        ));
+    }
+    Ok(())
+}
+
+/// G4 over a group's timestamps chunk: the extremes equal `min_ts` and `max_ts`, and, given
+/// the sequences (needed when a sequence has several entries: `distinct < entries`),
+/// strictly descending within each sequence.
+///
+/// # Errors
+///
+/// The violated rule.
+pub fn check_timestamps(
+    ts: &PackedU64,
+    seqs: Option<&PackedU64>,
+    m: &GroupMeta,
+) -> Result<(), String> {
+    let n = m.entries as usize;
+    let (mut lo, mut hi) = (u64::MAX, 0);
+    let mut prev = None;
+    for i in 0..n {
+        let t = ts.get(i)?;
+        lo = lo.min(t);
+        hi = hi.max(t);
+        if let Some(seqs) = seqs {
+            let s = seqs.get(i)?;
+            if let Some((ps, pt)) = prev
+                && ps == s
+                && t >= pt
+            {
+                return Err(format!("G4: entry {i}'s timestamp does not descend"));
+            }
+            prev = Some((s, t));
+        }
+    }
+    if lo != m.min_ts.get() || hi != m.max_ts.get() {
+        return Err("G4: the timestamps' extremes differ from the directory".to_owned());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Writing a group
 
 /// The bounds a [`GroupBuilder`] closes groups at (`RunOptions`; the spec's "Closing a
@@ -566,14 +805,93 @@ impl GroupBuilder {
         } else {
             self.distinct += 1;
         }
+        self.push_keys(sequence, ts, row.is_some());
+        Ok(())
+    }
+
+    /// [`GroupBuilder::push`] of put `j` of a decoded group's `columns` (a compaction's copy
+    /// by index, finding M1): each value is copied with `Column::push_from`, no `Row` built;
+    /// the slots in `nulled` are written as NULL (Phase 16 data removal). The columns must be
+    /// of this run's slot types (a format's slots only append).
+    ///
+    /// # Errors
+    ///
+    /// Columns that do not fit the format (a caller bug, reported, never a panic).
+    pub fn push_columns(
+        &mut self,
+        sequence: u64,
+        ts: Timestamp,
+        columns: &[Column],
+        j: usize,
+        nulled: &[usize],
+    ) -> Result<(), String> {
+        let width = columns.len();
+        if width > self.specs.len() || self.s.is_some_and(|s| s != width) {
+            return Err(format!(
+                "a put of {width} slots in a group of {} slots (format {})",
+                self.s.unwrap_or(width),
+                self.specs.len()
+            ));
+        }
+        for (c, (col, spec)) in columns.iter().zip(self.specs.iter()).enumerate() {
+            if col.data_type() != spec.data_type {
+                return Err(format!(
+                    "a {:?} column in {:?} slot {c}",
+                    col.data_type(),
+                    spec.data_type
+                ));
+            }
+            let null = nulled.contains(&c) || !col.validity[j];
+            if null && !spec.nullable {
+                return Err(format!("NULL in NOT NULL column {c}"));
+            }
+        }
+        self.s = Some(width);
+        for (c, col) in columns.iter().enumerate() {
+            if nulled.contains(&c) {
+                self.slots[c].push(&Value::Null);
+                continue;
+            }
+            self.slots[c].push_from(col, j);
+            if col.validity[j] {
+                self.note_from(c, col, j);
+            }
+        }
+        if self.last_sequence() == Some(sequence) {
+            self.not_clean = true;
+        } else {
+            self.distinct += 1;
+        }
+        self.push_keys(sequence, ts, true);
+        Ok(())
+    }
+
+    /// The estimate's running state for a non-NULL value `j` of `col` in slot `c`, read in
+    /// place ([`GroupBuilder::note`] without a `Value`).
+    fn note_from(&mut self, c: usize, col: &Column, j: usize) {
+        match &col.data {
+            ColumnVec::Int64(v) => {
+                let b = (v[j] as u64) ^ (1 << 63);
+                let r = self.i64_range[c].get_or_insert((b, b));
+                r.0 = r.0.min(b);
+                r.1 = r.1.max(b);
+            }
+            ColumnVec::Text(v) => self.text_bytes[c] += v[j].len(),
+            ColumnVec::Json(v) => self.text_bytes[c] += v[j].as_str().len(),
+            ColumnVec::Dict(d) => self.text_bytes[c] += d.string(d.codes[j]).len(),
+            ColumnVec::Float64(_) | ColumnVec::Bool(_) => {}
+        }
+        self.nonnull[c] += 1;
+    }
+
+    fn push_keys(&mut self, sequence: u64, ts: Timestamp, put: bool) {
         self.seq_min = self.seq_min.min(sequence);
         self.seq_max = self.seq_max.max(sequence);
         self.ts_min = self.ts_min.min(ts.get());
         self.ts_max = self.ts_max.max(ts.get());
         self.sequences.push(sequence);
         self.ts.push(ts.get());
-        self.puts.push(row.is_some());
-        Ok(())
+        self.puts.push(put);
     }
 
     fn note(&mut self, c: usize, v: &Value) {

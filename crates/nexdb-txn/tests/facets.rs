@@ -827,7 +827,16 @@ fn filtered_counts_over_an_index_built_online() {
             commit_random(&e, t, &mut rng, 80);
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
+        // Stops the writer when the closure ends, a panic included (a failed `wait_for_index`
+        // fails the test instead of leaving the writer running and the scope waiting).
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         std::thread::scope(|s| {
+            let guard = StopOnDrop(&stop);
             let writer = s.spawn(|| {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 1);
                 let mut commits = 0;
@@ -844,7 +853,7 @@ fn filtered_counts_over_an_index_built_online() {
                 let r = Req::random(&mut rng);
                 check(&tx, t, &indexes, &r, &format!("seed {seed} q {q} online"));
             }
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(guard);
             assert!(
                 writer.join().unwrap() > 0,
                 "the writer committed during the build"

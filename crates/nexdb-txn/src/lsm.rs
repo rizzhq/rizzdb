@@ -1540,7 +1540,7 @@ impl LsmAuthority {
         let mut cursor = MergeCursor::over_runs(&handles, &[])?;
         Ok(Box::new(std::iter::from_fn(move || {
             let e = cursor.entry()?;
-            let item = match e.value {
+            let item = match e.value() {
                 Some(RunValue::Owner(o)) => Ok((Box::<[u8]>::from(e.key), *o)),
                 _ => Err(Error::StorageCorrupted {
                     file: "backfill".to_owned(),

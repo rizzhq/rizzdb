@@ -159,7 +159,7 @@ fn entries_of(run: &Arc<RunHandle>) -> Vec<Entry> {
     let mut c = RunCursor::seek(run.clone(), Seek::First).unwrap();
     let mut out = Vec::new();
     while let Some(e) = c.entry() {
-        out.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+        out.push((e.key.to_vec(), e.ts.get(), e.value().cloned()));
         c.advance().unwrap();
     }
     out
@@ -389,7 +389,7 @@ impl Harness {
                 let mut all = Vec::new();
                 let mut c = mem.cursor(Bound::Unbounded);
                 while let Some(e) = c.entry() {
-                    all.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+                    all.push((e.key.to_vec(), e.ts.get(), e.value().cloned()));
                     c.advance();
                 }
                 let expected = drop_rule(all, h, |_| false);
@@ -669,7 +669,7 @@ impl Harness {
             let mut c = m.cursor(Bound::Unbounded);
             let mut v = Vec::new();
             while let Some(e) = c.entry() {
-                v.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+                v.push((e.key.to_vec(), e.ts.get(), e.value().cloned()));
                 c.advance();
             }
             sources.push(v);

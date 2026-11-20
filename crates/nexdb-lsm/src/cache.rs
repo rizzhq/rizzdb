@@ -23,6 +23,12 @@
 //!   values decoded in them since their last reconciliation: at most, per block, the heap of
 //!   all its values (the full charge of an eagerly decoded block minus the lazy base), and in
 //!   practice the values a reader decoded after its `get` (a point read: one).
+//!
+//! **Chunks** (Phase 25a item A5; spec "Run handle, cursor, writer, cache"). A format-2 run's
+//! chunks are cached encoded and checked ([`CheckedChunk`]), keyed by `(file id, group offset,
+//! part)` with `part = 1 + chunk index` (an entries block is part 0). A chunk's charge is fixed
+//! at insert ([`CheckedChunk::charge`]). A group's parts share a shard (the shard is chosen by
+//! file and offset). Nothing decoded is held: a point read decodes the values it hands out.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nexdb_log::files::FileId;
 
+use crate::group::CheckedChunk;
 use crate::run::Block;
 
 /// Shards of a cache.
@@ -40,12 +47,30 @@ pub fn charge(block: &Block) -> u64 {
     block.charge()
 }
 
-type Key = (FileId, u64);
+/// `(file id, block or group offset, part)`: part 0 is an entries block, `1 + c` chunk `c` of a
+/// group.
+type Key = (FileId, u64, u16);
+
+/// A cached entry: an entries block (its charge may grow) or a checked chunk (fixed).
+#[derive(Clone, Debug)]
+enum Entry {
+    Block(Arc<Block>),
+    Chunk(Arc<CheckedChunk>),
+}
+
+impl Entry {
+    fn charge(&self) -> u64 {
+        match self {
+            Entry::Block(b) => charge(b),
+            Entry::Chunk(c) => c.charge(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Shard {
-    /// The block, its LRU tick and the charge `bytes` counts for it (reconciled on `get`).
-    map: HashMap<Key, (Arc<Block>, u64, u64)>,
+    /// The entry, its LRU tick and the charge `bytes` counts for it (reconciled on `get`).
+    map: HashMap<Key, (Entry, u64, u64)>,
     /// LRU order: tick → key (the smallest tick is the least recently used).
     order: BTreeMap<u64, Key>,
     tick: u64,
@@ -54,21 +79,21 @@ struct Shard {
 
 impl Shard {
     /// Makes `key` the most recently used and reconciles its charge (it may have grown).
-    fn touch(&mut self, key: Key) -> Option<Arc<Block>> {
+    fn touch(&mut self, key: Key) -> Option<Entry> {
         self.tick += 1;
         let tick = self.tick;
         let (block, old, charged) = self.map.get_mut(&key)?;
         self.order.remove(old);
         *old = tick;
         self.order.insert(tick, key);
-        let now = charge(block);
+        let now = block.charge();
         debug_assert!(now >= *charged, "a block's charge never shrinks");
         self.bytes += now - *charged;
         *charged = now;
         Some(block.clone())
     }
 
-    fn remove(&mut self, key: &Key) -> Option<Arc<Block>> {
+    fn remove(&mut self, key: &Key) -> Option<Entry> {
         let (block, tick, charged) = self.map.remove(key)?;
         self.order.remove(&tick);
         self.bytes -= charged;
@@ -78,7 +103,7 @@ impl Shard {
     /// Evicts least recently used blocks until the shard is within `capacity` (the most
     /// recently used last: a block grown past the capacity on its own goes too; its readers
     /// keep it). Returns the evicted blocks, to drop after the lock is released.
-    fn evict_to(&mut self, capacity: u64) -> Vec<Arc<Block>> {
+    fn evict_to(&mut self, capacity: u64) -> Vec<Entry> {
         let mut evicted = Vec::new();
         while self.bytes > capacity {
             let (_, lru) = self.order.pop_first().expect("over capacity, so not empty");
@@ -119,9 +144,12 @@ pub struct CacheStats {
     pub entry_values_decoded: u64,
     /// Phase 25 (item A0): values of column-format blocks decoded by the runs reading through
     /// this cache on the point path (point reads, `multi_get`, fetches; not scan cursors,
-    /// compactions or columnar scans). A Phase 15 column block decodes and checks whole: its
-    /// puts × slots, counted at its decode.
+    /// compactions or columnar scans). Phase 25a item A5: one per value a point read hands
+    /// out (found ids × needed slots).
     pub column_values_decoded: u64,
+    /// Phase 25a item A5: format-2 chunks read on the point path (point reads, `multi_get`,
+    /// fetches), from the cache or the file; scans count theirs in `ScanStats::chunks_read`.
+    pub chunks_read: u64,
 }
 
 /// A sharded LRU cache of decoded data blocks with byte charges.
@@ -139,6 +167,8 @@ pub struct BlockCache {
     entry_values_decoded: std::sync::Arc<AtomicU64>,
     /// [`CacheStats::column_values_decoded`].
     column_values_decoded: AtomicU64,
+    /// [`CacheStats::chunks_read`].
+    chunks_read: AtomicU64,
     /// Returns true where a lookup is forbidden (the engine's commit section; debug builds
     /// assert it is false at every `get` and `insert`).
     forbidden: Option<fn() -> bool>,
@@ -179,6 +209,7 @@ impl BlockCache {
             filter_false_positives: AtomicU64::new(0),
             entry_values_decoded: std::sync::Arc::default(),
             column_values_decoded: AtomicU64::new(0),
+            chunks_read: AtomicU64::new(0),
             forbidden: None,
         }
     }
@@ -214,10 +245,26 @@ impl BlockCache {
     /// The block at `offset` of `file`, if cached (it becomes the most recently used).
     /// A hit reconciles the block's grown charge and evicts back to the capacity.
     pub fn get(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
+        match self.get_entry((file, offset, 0)) {
+            Some(Entry::Block(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Phase 25a: chunk `part − 1` of the group at `offset` of `file`, if cached (it becomes
+    /// the most recently used; a hit or a miss is counted).
+    pub fn get_chunk(&self, file: FileId, offset: u64, part: u16) -> Option<Arc<CheckedChunk>> {
+        match self.get_entry((file, offset, part)) {
+            Some(Entry::Chunk(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn get_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
         let (found, evicted) = {
-            let mut s = self.shard(&(file, offset));
-            let found = s.touch((file, offset));
+            let mut s = self.shard(&key);
+            let found = s.touch(key);
             (found, s.evict_to(self.shard_capacity))
         };
         let counter = if found.is_some() {
@@ -235,23 +282,45 @@ impl BlockCache {
     /// The cached block of `(file, offset)` without promoting it in the LRU order or counting a
     /// hit or a miss (Phase 15 decision 8: columnar scans are scan-resistant).
     pub fn peek(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
+        match self.peek_entry((file, offset, 0)) {
+            Some(Entry::Block(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Phase 25a: [`BlockCache::peek`] of a chunk (scans and run cursors: no promotion, no
+    /// hit or miss counted).
+    pub fn peek_chunk(&self, file: FileId, offset: u64, part: u16) -> Option<Arc<CheckedChunk>> {
+        match self.peek_entry((file, offset, part)) {
+            Some(Entry::Chunk(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn peek_entry(&self, key: Key) -> Option<Entry> {
         self.check_allowed();
-        self.shard(&(file, offset))
-            .map
-            .get(&(file, offset))
-            .map(|(b, _, _)| b.clone())
+        self.shard(&key).map.get(&key).map(|(b, _, _)| b.clone())
     }
 
     /// Caches `block` (replacing a cached copy), then evicts least recently used blocks of its
     /// shard until the shard is within its capacity. Evicted blocks are dropped by the shard
     /// only after the lock is released.
     pub fn insert(&self, file: FileId, offset: u64, block: Arc<Block>) {
+        self.insert_entry((file, offset, 0), Entry::Block(block));
+    }
+
+    /// Phase 25a: caches a checked chunk as part `part` of the group at `offset`, as
+    /// [`BlockCache::insert`] does a block.
+    pub fn insert_chunk(&self, file: FileId, offset: u64, part: u16, chunk: Arc<CheckedChunk>) {
+        self.insert_entry((file, offset, part), Entry::Chunk(chunk));
+    }
+
+    fn insert_entry(&self, key: Key, entry: Entry) {
         self.check_allowed();
-        let c = charge(&block);
+        let c = entry.charge();
         if c > self.shard_capacity {
             return;
         }
-        let key = (file, offset);
         let evicted;
         let replaced;
         {
@@ -259,7 +328,7 @@ impl BlockCache {
             replaced = s.remove(&key);
             s.tick += 1;
             let tick = s.tick;
-            s.map.insert(key, (block, tick, c));
+            s.map.insert(key, (entry, tick, c));
             s.order.insert(tick, key);
             s.bytes += c;
             evicted = s.evict_to(self.shard_capacity);
@@ -270,11 +339,11 @@ impl BlockCache {
         drop((evicted, replaced));
     }
 
-    /// Evicts the blocks of `file` at `offsets` (a run handle's blocks, when it drops); one
-    /// shard hold per block.
-    pub fn evict_file(&self, file: FileId, offsets: impl IntoIterator<Item = u64>) {
-        for offset in offsets {
-            let key = (file, offset);
+    /// Evicts the entries of `file` at `keys`, `(offset, part)` pairs (a run handle's blocks or
+    /// chunks, when it drops); one shard hold per entry.
+    pub fn evict_file(&self, file: FileId, keys: impl IntoIterator<Item = (u64, u16)>) {
+        for (offset, part) in keys {
+            let key = (file, offset, part);
             // Dropped after the shard lock is released.
             let removed = self.shard(&key).remove(&key);
             drop(removed);
@@ -301,7 +370,14 @@ impl BlockCache {
             filter_false_positives: self.filter_false_positives.load(Ordering::Relaxed),
             entry_values_decoded: self.entry_values_decoded.load(Ordering::Relaxed),
             column_values_decoded: self.column_values_decoded.load(Ordering::Relaxed),
+            chunks_read: self.chunks_read.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts a format-2 chunk read by a run reading through this cache, from the cache or
+    /// the file ([`CacheStats::chunks_read`]; measurement).
+    pub(crate) fn count_chunk_read(&self) {
+        self.chunks_read.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts `n` values of a column-format block decoded by a run reading through this cache
@@ -423,7 +499,7 @@ mod tests {
             charge(&a) + base,
             "`b` counted at its base"
         );
-        cache.evict_file(FileId(1), [0, 1]);
+        cache.evict_file(FileId(1), [(0, 0), (1, 0)]);
         let s = cache.stats();
         assert_eq!((s.blocks, s.bytes), (0, 0));
     }
@@ -514,7 +590,7 @@ mod tests {
             cache.insert(FileId(2), off, block(3));
         }
         let held = cache.get(FileId(1), 7).unwrap();
-        cache.evict_file(FileId(1), 0..50);
+        cache.evict_file(FileId(1), (0..50).map(|o| (o, 0)));
         let s = cache.stats();
         assert_eq!(s.blocks, 50);
         assert_eq!(s.evictions, 0, "file evictions are not capacity evictions");
