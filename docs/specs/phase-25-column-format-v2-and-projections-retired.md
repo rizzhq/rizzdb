@@ -2033,7 +2033,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A5 | Chunk cache (encoded, per-variant charge); point reads (L2), `multi_get` and fetches with galloping (M4), across continuations (R2-M3), holding chunk `Arc`s per touched group (R2-H2); **dense positions in point reads and fetches, as baseline** (R4-H2) | Cache, point-read and fetch tests; `fetch_reads_at_most_three_chunks_per_touched_group`; `dense_fetch_reads_no_sequences_chunk` (`chunks_read` per touched dense group = needed slots, or 1 + needed slots when `max_ts > T` makes it read the timestamps; R4-L5); **`run_cursor_holds_one_group` and `compaction_copies_values_without_rows`, moved from A4 and required here** (compaction copying by index, cursors holding one group's chunks; coordinator, review of A3–A4 M3); **`compaction_inputs_do_not_fill_the_cache`: a compaction and a GC rewrite over cold runs leave the cache empty, over warm runs its resident set unchanged** (coordinator) | A4 | Implemented (note 6) | `703a2f3`, `92f1186`, `10f5d1e`; review `67650f3` |
 | A6a | **deep** Scan core: lazy heads, **dense groups as baseline** (computed positions, bounds, `examined_through` and row ids, no sequences chunk; ≈ 80 lines moved here from A10; R4-H2), zone skip, excluded slices, bulk, local, the gathered typed merge for every other source and continued sequences (output positions reserved at the merge and filled at the flush when a source leaves a group or at chunk end; R4-L9), counters, `merge_all` as the oracle, debug checks without counters; the `ChunkedRead` amendment | Scan tests; property test; model differential (tiny, column); `scan_memory_is_bounded`'s tiny-group case (R4-L9) | A5 | Implemented (note 7) | `21d2d58`, `ff47611` |
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Implemented (note 8; the cut rule fires: the coordinator decides) | `65e85d5` |
-| A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Pending (its per-entry DICT `select` cut at the checkpoint after A6b, note 9) | |
+| A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Implemented (note 10; its per-entry DICT `select` cut, note 9) | `1420a28` |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Cut (P3; note 9) | |
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Pending (typed MIN/MAX and the Fx-map fallback cut, note 9) | |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
@@ -2901,6 +2901,48 @@ Clarifications made during implementation (added by implementation commits).
      not enough" the coordinator decides **no further cuts**: A7's late materialization, A9's
      kernel and grouping, A10 and A11 carry exit 3's gates. The decision log's row 30 is the
      coordinator's.
+
+10. **Item A7: late materialization of a slice** (`crates/nexdb-txn/src/lsm/colscan.rs`,
+    `emit_puts`; the per-entry DICT `select` cut, note 9).
+    - **The rules, per slice** (bulk: the slice's puts; local: its visible puts, each row's
+      deciding entry). With `n` candidates, put range `R` (the first candidate's put to the
+      last's) and `k` kept rows, the comparisons are exact in integers: step 1 decodes the
+      filter slot over `R` when `8n ≥ R` (`F = R`, folded into the slot's fused check, then
+      every decoded non-NULL value tested, as `select` does, and intersected with the
+      candidates), else gathers it at the candidates (`F = n`); step 2 decodes every other
+      output slot over `R` when `8k ≥ n` (`R` values, folded) and takes the kept rows from it,
+      else gathers the `k` kept rows; step 3 takes the filter slot's output from step 1's
+      values (`Decoded::Range` or `Decoded::Candidates`), not counted again; `k = 0` decodes
+      nothing for the output slots. Without a filter every output slot is decoded over `R`.
+    - **`select` per decoded value.** The scan decodes the filter's range with
+      `decode_range` and evaluates each value (the counts of A6a's `ValueChunk::select`), so
+      step 3 can reuse the values; nothing depends on a DICT chunk's entry order, which is
+      verified only at `finish` (note 8).
+    - **Tests.** `late_materialization_decodes_the_kept_rows` (`colscan_tests.rs`, on one
+      group of one run: `H::single_run`): a bulk slice keeping 100 of 800 rows
+      (`8k = n`: decoded) and 99 (gathered); local slices with 2 and 9 versions a row on both sides of step 2;
+      step 1 at its edge (`8n = R`: decoded; `8n + 1 = R`: gathered); each with the filter
+      column read only for the filter and as an output (the same count), the exact
+      `values_decoded`, and the fold cases (a slot decoded over its whole chunk completes its
+      check, `values_checked_fused`; one gathered or decoded over part of the chunk is
+      abandoned). Without a filter both slots are decoded over `R`. The eshop Q3 pin is now
+      `n + 2f` (the output `day` reuses the filter's values; `category` and `amount` are
+      gathered, fewer than an eighth of each slice kept). Two A6b tests
+      (`scan_fuses_the_check_across_slices`' gathered case,
+      `cached_full_chunks_count_as_values_checked_cached`) now use a filter keeping 100 of the
+      first slice's 1 024 rows, so their output slot is still gathered.
+    - **Mutation check** (each applied alone): step 1 at `>`; step 1 always decoding; always
+      gathering; step 2 at `>`; always decoding; always gathering; no reuse of the filter's
+      values; the range values indexed by candidate instead of put offset; the candidates'
+      values indexed by put offset; the selection not intersected with the candidates; the
+      decoded output picked by candidate index; the whole-range shortcut on `k = n` instead of
+      `k = R`: each fails `late_materialization_decodes_the_kept_rows` or the local-slice
+      tests (12 of 12).
+    - **DoD, column run and crash campaign** at `1420a28`: the full definition of done passes
+      (nextest and the tiny run 1 260 passed, 1 skipped; doc tests, loom, docs, fmt, clippy,
+      disallowed), the `NEXDB_STORAGE=column` run 1 260 passed, no rerun. The read path
+      changed, so the 300-run local `release-checked` campaign (seeds 1000–1049 × three
+      storages × 0 % and 50 % async): 300 passed, 0 failed.
 
 ## Review log
 
