@@ -88,6 +88,8 @@ fn row(k: i64, v: u64) -> Row {
 /// An LSM authority and its manifest over a fresh `SimVfs` database.
 struct Fixture {
     vfs: Arc<dyn Vfs>,
+    /// `vfs` as the simulated file system (corruption tests overwrite run files).
+    sim: SimVfs,
     manifest: std::sync::Mutex<Checkpointer>,
     lsm: LsmAuthority,
     env: Arc<LsmEnv>,
@@ -103,7 +105,8 @@ impl Fixture {
 
     /// Phase 15: the fixture over a table of `def` (a column-primary `def` writes column runs).
     fn with_def(config: LsmConfig, def: TableDef) -> Self {
-        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(7));
+        let sim = SimVfs::new(7);
+        let vfs: Arc<dyn Vfs> = Arc::new(sim.clone());
         let checkpointer = nexdb_log::checkpoint::bootstrap(vfs.clone(), None).unwrap();
         let env = LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config);
         let locks = Arc::new(LockStats::new(false));
@@ -112,6 +115,7 @@ impl Fixture {
         lsm.start_storage();
         Self {
             vfs,
+            sim,
             manifest: std::sync::Mutex::new(checkpointer),
             lsm,
             env,

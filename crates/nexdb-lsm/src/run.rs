@@ -2211,13 +2211,31 @@ impl RunHandle {
     ///
     /// As [`RunHandle::chunk`].
     pub fn chunk_for_scan(&self, g: usize, c: ChunkId) -> Result<Arc<CheckedChunk>> {
+        Ok(self.chunk_for_scan_read(g, c)?.0)
+    }
+
+    /// [`RunHandle::chunk_for_scan`], and whether the chunk was read from the file (`true`:
+    /// structurally checked, its CRC verified; `false`: peeked from the cache, fully checked).
+    /// Item A6b: the scan's `chunks_checked_structural` and `crc_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::chunk`].
+    pub fn chunk_for_scan_read(&self, g: usize, c: ChunkId) -> Result<(Arc<CheckedChunk>, bool)> {
         if let Some(cache) = &self.cache {
             let offset = self.index.entry(g).offset;
             if let Some(chunk) = cache.peek_chunk(self.id(), offset, part_of(c)) {
-                return Ok(chunk);
+                return Ok((chunk, false));
             }
         }
-        Ok(Arc::new(self.read_chunk(g, c, ChunkMode::Scan)?))
+        Ok((Arc::new(self.read_chunk(g, c, ChunkMode::Scan)?), true))
+    }
+
+    /// **Test support** (corruption tests, item A6b): the file offset of chunk `c` of group
+    /// `g`.
+    #[doc(hidden)]
+    pub fn chunk_offset(&self, g: usize, c: ChunkId) -> u64 {
+        self.index.entry(g).offset + self.groups[g].chunk_range(c).start as u64
     }
 
     /// Debug checks only: chunk `c` of group `g` read and fully checked, without the cache

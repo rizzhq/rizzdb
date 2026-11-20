@@ -398,13 +398,14 @@ fn scan_counters_on_the_phase_15_merge() {
     assert_eq!(s.mem_values, 20 * 2);
     assert_eq!(s.values_boxed, 300 * 2);
     assert_eq!(s.values_decoded, s.values_boxed + s.mem_values);
-    assert_eq!(s.stream_rows_per_row, 320);
+    // Item A6b: no own write, so the stream appends the chunks in bulk (or moves them).
+    assert_eq!(s.stream_rows_per_row, 0);
+    assert_eq!(s.stream_rows_moved + s.stream_rows_bulk, 320);
     assert!(s.chunks_read > 0);
     assert_eq!(
         (s.rows_bulk, s.rows_local, s.rows_skipped, s.groups_total),
         (0, 0, 0, 0)
     );
-    assert_eq!((s.stream_rows_moved, s.stream_rows_bulk), (0, 0));
     // A filter the zones exclude for the first blocks: every sequence is still merged.
     let filter = nexdb_core::ValueRange {
         column: ColumnId::ZERO,
@@ -436,7 +437,11 @@ fn scan_counters_on_the_phase_15_merge() {
     assert_eq!(mine, nexdb_txn::ScanStats::default());
     let total = e.lsm_stats().scan.since(&before);
     assert_eq!(total.rows_examined, 3 * 320);
-    assert_eq!(total.stream_rows_per_row, 320 + 70 + 320);
+    assert_eq!(total.stream_rows_per_row, 0);
+    assert_eq!(
+        total.stream_rows_moved + total.stream_rows_bulk,
+        320 + 70 + 320
+    );
     // One histogram entry per block of the row tree, and the bins hold its 300 entries:
     // Σ n_k 2^k ≤ 300 < Σ n_k 2^(k+1), with at most 16 entries a block (tiny settings).
     let histogram = e.lsm_group_histogram(t).unwrap();

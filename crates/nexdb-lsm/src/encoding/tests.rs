@@ -737,3 +737,228 @@ fn key_to_vec_uses_checked_addition() {
     let k = PackedU64::structural(bad, 2).unwrap();
     assert!(k.to_vec().unwrap_err().starts_with("G7"));
 }
+
+/// How [`fold`] reads a chunk's slices.
+#[derive(Clone, Copy, Debug)]
+enum SliceMode {
+    Decode,
+    Select,
+    /// `select` and `decode_range` alternating.
+    Mixed,
+}
+
+/// Folds `c` with slices of `step` slots read by `mode`, then finishes the check with `zone`;
+/// returns the decoded values (the first error of a slice or of `finish` otherwise).
+fn fold(
+    c: &ValueChunk,
+    step: usize,
+    mode: SliceMode,
+    zone: Option<&Zone>,
+) -> Result<Vec<Value>, String> {
+    let everything = ValueRange {
+        column: nexdb_core::ColumnId::ZERO,
+        lower: Bound::Unbounded,
+        upper: Bound::Unbounded,
+    };
+    let mut f = FusedCheck::new(c);
+    let mut col = Column::with_capacity(c.spec.data_type, c.len());
+    let mut at = 0;
+    let mut slice = 0;
+    while at < c.len() {
+        let r = at..(at + step).min(c.len());
+        let select = match mode {
+            SliceMode::Decode => false,
+            SliceMode::Select => true,
+            SliceMode::Mixed => slice % 2 == 1,
+        };
+        if select {
+            let mut sel = Vec::new();
+            c.select(&everything, r.clone(), &mut sel, Some(&mut f))?;
+            // NULL never matches: the selection is the slice's non-NULL slots.
+            let mut part = Column::with_capacity(c.spec.data_type, r.len());
+            c.decode_range(r.clone(), &mut part, None)?;
+            let want: Vec<u32> = r
+                .clone()
+                .filter(|j| part.validity[j - r.start])
+                .map(|j| u32::try_from(j).unwrap())
+                .collect();
+            assert_eq!(sel, want, "select over {r:?}");
+            for j in 0..part.len() {
+                col.push(&part.get(j));
+            }
+        } else {
+            c.decode_range(r.clone(), &mut col, Some(&mut f))?;
+        }
+        at = r.end;
+        slice += 1;
+    }
+    f.finish(c, zone)?;
+    Ok((0..col.len()).map(|j| col.get(j)).collect())
+}
+
+/// The directory zone of a slot holding `values`.
+fn zone_of(t: DataType, values: &[Value]) -> Option<Zone> {
+    let present: Vec<&Value> = values.iter().filter(|v| **v != Value::Null).collect();
+    let nulls = u32::try_from(values.len() - present.len()).unwrap();
+    crate::colblock::zoned(t).then(|| Zone::of(&present, nulls))
+}
+
+/// Item A6b (findings R3-M1, R4-L4, review of A3–A4 L1): a `FusedCheck` folded over slices of
+/// 1, 7 and 1 024 slots, read by `decode_range`, by `select` or by both alternating, equals the
+/// whole-chunk full check, for every type, DICT and NULLs included; a gap abandons it; and one
+/// planted violation per F rule (G7 base, width and padding, G8 use, sort and code width, G9,
+/// G13 with a zone that is not tight) fails both the fold and the full check with the same
+/// rule. G10 (RLE) is item A8's.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn fused_check_folds_contiguous_slices() {
+    let mut encodings = std::collections::BTreeSet::new();
+    for t in TYPES {
+        for (wide, nullable) in [(false, false), (true, false), (false, true), (true, true)] {
+            let s = spec(t, nullable);
+            let values: Vec<Value> = (0..2_100u32)
+                .map(|j| {
+                    if nullable && j % 5 == 2 {
+                        Value::Null
+                    } else {
+                        // Narrow: 40 repeating seeds (dictionaries); wide: distinct ones.
+                        value_of(t, if wide { j } else { (j * 7) % 40 }, wide)
+                    }
+                })
+                .collect();
+            let (e, bytes) = encode(s, &values);
+            encodings.insert(format!("{e:?}"));
+            let puts = u32::try_from(values.len()).unwrap();
+            ValueChunk::full(bytes.clone(), s, puts).expect("a full check");
+            let c = ValueChunk::structural(bytes, s, puts).unwrap();
+            let zone = zone_of(t, &values);
+            for step in [1, 7, 1_024] {
+                for mode in [SliceMode::Decode, SliceMode::Select, SliceMode::Mixed] {
+                    let got = fold(&c, step, mode, zone.as_ref())
+                        .unwrap_or_else(|e| panic!("{t:?} {e:?} {step} {mode:?}: {e}"));
+                    assert_eq!(got, values, "{t:?} {step} {mode:?}");
+                }
+            }
+            // A gap abandons the check: it never completes.
+            let mut f = FusedCheck::new(&c);
+            let mut col = Column::empty(t);
+            c.decode_range(0..1, &mut col, Some(&mut f)).unwrap();
+            c.decode_range(2..c.len(), &mut col, Some(&mut f)).unwrap();
+            assert!(!f.alive() && !f.complete(&c));
+            assert_eq!(
+                f.finish(&c, zone.as_ref()).unwrap_err(),
+                "fused check incomplete"
+            );
+        }
+    }
+    for e in ["For", "Float", "Bool", "Dict", "Plain"] {
+        assert!(encodings.contains(e), "{e} folded: {encodings:?}");
+    }
+
+    // Planted violations: each fails the fold at every slice size and the full check, with
+    // the same rule.
+    let ints = spec(DataType::Int64, false);
+    let planted = |bytes: Arc<[u8]>, s: ColumnSpec, values: &[Value], rule: &str| {
+        let puts = u32::try_from(values.len()).unwrap();
+        let full = ValueChunk::full(bytes.clone(), s, puts).unwrap_err();
+        assert!(full.starts_with(rule), "full, {rule}: {full}");
+        let c = ValueChunk::structural(bytes, s, puts).expect("structurally sound");
+        for step in [1, 7, 1_024] {
+            for mode in [SliceMode::Decode, SliceMode::Mixed] {
+                let e = fold(&c, step, mode, zone_of(s.data_type, values).as_ref())
+                    .expect_err("a planted violation");
+                assert!(e.starts_with(rule), "fold {step} {mode:?}, {rule}: {e}");
+            }
+        }
+    };
+    // FOR over 0..100 (width 7, 700 bits: 4 padding bits).
+    let hundred: Vec<Value> = (0..100).map(i).collect();
+    let (e, good) = encode(ints, &hundred);
+    assert_eq!(e, Encoding::For);
+    let deltas: Vec<u64> = (0..100).collect();
+    let mut repacked = good[..11].to_vec();
+    pack(deltas.iter().copied(), 7, &mut repacked);
+    assert_eq!(repacked, good[..good.len() - 4], "the FOR layout");
+    // G7: a base below the minimum (every delta one higher, same width).
+    let low_base = resealed(&good, |b| {
+        let base = u64::from_le_bytes(b[2..10].try_into().unwrap()) - 1;
+        b[2..10].copy_from_slice(&le(base));
+        b.truncate(11);
+        pack(deltas.iter().map(|d| d + 1), 7, b);
+    });
+    planted(low_base, ints, &hundred, "G7");
+    // G7: a width above the minimal one.
+    let wide = resealed(&good, |b| {
+        b.truncate(10);
+        b.push(8);
+        pack(deltas.iter().copied(), 8, b);
+    });
+    planted(wide, ints, &hundred, "G7");
+    // G7: padding bits set.
+    let padded = resealed(&good, |b| {
+        let n = b.len();
+        b[n - 1] |= 0x80;
+    });
+    planted(padded, ints, &hundred, "G7");
+    // G8: DICT over {0, 1e9}, eight values.
+    let vals: Vec<Value> = (0..8)
+        .map(|k| i(if k % 2 == 0 { 0 } else { 1_000_000_000 }))
+        .collect();
+    let (e, dict) = encode(ints, &vals);
+    assert_eq!(e, Encoding::Dict);
+    let codes_at = dict.len() - 4 - 1;
+    // An unused entry (every code 0: the zone's maximum is then off too, but G8 comes first).
+    planted(resealed(&dict, |b| b[codes_at] = 0), ints, &vals, "G8");
+    // Entries not ascending.
+    let swapped = resealed(&dict, |b| {
+        let mut p = Vec::new();
+        pack([1_000_000_000u64, 0], 30, &mut p);
+        b[6 + 9..6 + 9 + 8].copy_from_slice(&p);
+        b[codes_at] = 0b0101_0101;
+    });
+    planted(swapped, ints, &vals, "G8");
+    // A code width above the minimal one.
+    let width2 = resealed(&dict, |b| {
+        b[codes_at - 1] = 2;
+        b.truncate(codes_at);
+        pack([0u64, 1, 0, 1, 0, 1, 0, 1], 2, b);
+    });
+    planted(width2, ints, &vals, "G8");
+    // G9: PLAIN offsets [0, 4, 3] over "abc": the slice that reaches them fails, so the check
+    // can never complete.
+    let text = spec(DataType::Text, false);
+    let mut b = vec![5, 0];
+    b.extend_from_slice(&le(0));
+    b.push(3);
+    pack([0u64, 4, 3], 3, &mut b);
+    b.extend_from_slice(b"abc");
+    let decreasing = resealed(&[b, vec![0; 4]].concat(), |_| {});
+    let c = ValueChunk::structural(decreasing.clone(), text, 2).unwrap();
+    assert!(
+        ValueChunk::full(decreasing, text, 2)
+            .unwrap_err()
+            .starts_with("G9")
+    );
+    for step in [1, 7] {
+        let e = fold(&c, step, SliceMode::Decode, None).unwrap_err();
+        assert!(e.starts_with("G9"), "{e}");
+    }
+    // G13: a zone that is not tight, or with another NULL count, fails the finish only.
+    let c = ValueChunk::structural(good.clone(), ints, 100).unwrap();
+    let loose = Zone::of(&[&i(-1), &i(99)], 0);
+    let nulls = Zone::of(&[&i(0), &i(99)], 1);
+    for z in [&loose, &nulls] {
+        for step in [1, 7, 1_024] {
+            let e = fold(&c, step, SliceMode::Mixed, Some(z)).unwrap_err();
+            assert!(e.starts_with("G13"), "{e}");
+        }
+        assert!(c.check_zone(Some(z)).unwrap_err().starts_with("G13"));
+    }
+    fold(
+        &c,
+        7,
+        SliceMode::Mixed,
+        zone_of(DataType::Int64, &hundred).as_ref(),
+    )
+    .unwrap();
+}

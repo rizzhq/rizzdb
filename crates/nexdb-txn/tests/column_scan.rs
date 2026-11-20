@@ -9,8 +9,12 @@ use std::alloc::System;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value, ValueRange};
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Timestamp, Value, ValueRange,
+};
 use nexdb_log::{SimVfs, Vfs};
+use nexdb_lsm::colblock::ColumnSpec;
+use nexdb_lsm::group::GroupBuilder;
 use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks, capture_scan_stats};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -231,7 +235,13 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     lsm.l0_trigger = 1_000;
     lsm.l0_stop = 1_000;
     lsm.max_frozen = 1_000;
+    // Item A6b: no block cache, so every chunk the scan holds is its own (the updates' point
+    // reads would otherwise cache them, outside the count).
+    lsm.block_cache = false;
     let cfg = EngineConfig {
+        // Item A6b: batches of a chunk's size, so batches are returned (and the heap sampled)
+        // while the sources hold their groups, not only once the scan has ended.
+        stream_batch_rows: 16,
         test: TestHooks {
             work_batch: 16,
             ..TestHooks::default()
@@ -239,7 +249,7 @@ fn scan_memory_is_bounded_with_tiny_groups() {
         ..config(RowStorage::Column, lsm)
     };
     let vfs = SimVfs::new(3);
-    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table(slots)).unwrap();
     // Round 0 inserts 60 rows; rounds 1–19 update them all (review of A6a, 3): every
     // level-0 run holds every row, so the scan merges across all 21 sources and its winners
@@ -285,4 +295,420 @@ fn scan_memory_is_bounded_with_tiny_groups() {
     let limit = 21 * (4_096 + 66) + 16 * 32 + 65_536;
     println!("tiny groups: scan held {peak} bytes at most, limit {limit}");
     assert!(peak <= limit, "scan peak {peak} above {limit}");
+}
+
+/// A wide value of slot `c` of key `k` at `round` (about 8 encoded bytes per value).
+fn wide(k: i64, round: i64, c: usize) -> Value {
+    let x = (k as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((round as u64) << 40)
+        .wrapping_add(c as u64);
+    Value::Int64((x >> 2) as i64)
+}
+
+fn wide_row(k: i64, round: i64, slots: usize) -> Row {
+    Row::new(
+        (0..slots)
+            .map(|c| {
+                if c == 0 {
+                    Value::Int64(k)
+                } else {
+                    wide(k, round, c)
+                }
+            })
+            .collect(),
+    )
+}
+
+/// The heap a stream of `cols` holds between its batches (sampled after each batch is
+/// dropped), its rows and its counters.
+fn stream_peak(e: &Engine, t: TableId, cols: &[ColumnId]) -> (usize, i64, nexdb_txn::ScanStats) {
+    let tx = e.begin_read_only();
+    let region = Region::new(GLOBAL);
+    let ((rows, peak), stats) = capture_scan_stats(|| {
+        let mut stream = tx.table_columns(t, cols, None).unwrap();
+        let mut rows = 0;
+        let mut peak = 0i64;
+        for batch in stream.by_ref() {
+            rows += batch.unwrap().len();
+            let s = region.change();
+            peak = peak.max(s.bytes_allocated as i64 - s.bytes_deallocated as i64);
+        }
+        (rows, peak)
+    });
+    (rows, peak, stats)
+}
+
+/// R3-M3, item A6b (`scan_memory_is_bounded`, the deep case): 21 deep sources (a memtable and
+/// 20 level-0 runs, each holding every row, so every row is merged across all of them), 8
+/// `Int64` slots, `group_bytes` 512 KiB, chunks of 1 024 rows, two output slots: the scan holds
+/// at most one group's needed chunks per source and one output chunk, within
+/// `21 × (524 288 + 66) + 1 024 × 32 + 65 536` bytes (≈ 11.11 MB).
+#[test]
+fn scan_memory_is_bounded_with_deep_sources() {
+    let slots = 8;
+    let mut lsm = LsmConfig::standard();
+    lsm.group_entries = [1 << 16, 1 << 16];
+    lsm.group_bytes = [512 << 10, 512 << 10];
+    lsm.l0_trigger = 1_000;
+    lsm.l0_stop = 1_000;
+    lsm.max_frozen = 1_000;
+    lsm.memtable_bytes = Some(256 << 20);
+    let vfs = SimVfs::new(5);
+    let cfg = config(RowStorage::Column, lsm);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table(slots)).unwrap();
+    // Groups of 1 500 entries (≈ 100 KB at 8 wide slots, below the target, which only bounds
+    // the test from above), so the debug build stays quick.
+    let n = 1_500;
+    let mut ids = Vec::new();
+    for round in 0..20 {
+        let mut tx = e.begin();
+        for k in 0..n {
+            if round == 0 {
+                ids.push(tx.insert(t, wide_row(k, round, slots)).unwrap());
+            } else {
+                let id = ids[usize::try_from(k).unwrap()];
+                tx.update(t, id, wide_row(k, round, slots)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        e.checkpoint_flushing().unwrap();
+    }
+    let mut tx = e.begin();
+    tx.update(t, ids[7], wide_row(7, 99, slots)).unwrap();
+    tx.commit().unwrap();
+    let status = e.lsm_status(t).unwrap();
+    assert_eq!(status.row_runs[0], 20);
+    // Reopened without a block cache (the load's point reads filled it, and the chunks the
+    // scan would peek from it are outside the count).
+    drop(e);
+    let mut cfg = cfg;
+    cfg.lsm.block_cache = false;
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let cols = [ColumnId::ZERO, ColumnId::new(7)];
+    let (rows, peak, stats) = stream_peak(&e, t, &cols);
+    assert_eq!(rows, 1_500);
+    assert_eq!(
+        stats.rows_merged, 1_500,
+        "every row merged across the sources"
+    );
+    let limit = 21 * (524_288 + 66) + 1_024 * 32 + 65_536;
+    println!("deep sources: scan held {peak} bytes at most, limit {limit}");
+    assert!(peak <= limit, "scan peak {peak} above {limit}");
+}
+
+/// A narrow row: key `k`, small values (one byte or so a slot) that change with `round`.
+fn narrow_row(k: i64, round: i64, slots: usize) -> Row {
+    Row::new(
+        (0..slots)
+            .map(|c| {
+                if c == 0 {
+                    Value::Int64(k)
+                } else {
+                    Value::Int64((k * 7 + round * 3 + c as i64) % 200)
+                }
+            })
+            .collect(),
+    )
+}
+
+/// R3-M3, item A6b (`scan_memory_is_bounded`, the long last sequence): one source of
+/// `group_bytes` 64 KiB and 8 narrow slots whose group ends with a sequence of 4 000 versions
+/// (kept by a pinned snapshot), so the group closes only after it: the scan holds the group's
+/// needed chunks, within `65 536 + 66 + L + 32 768 + 65 536` bytes, `L` the last sequence's
+/// encoded bytes as `GroupBuilder::last_sequence_bytes` reports them for the same entries.
+#[test]
+fn scan_memory_is_bounded_with_a_long_last_sequence() {
+    let slots = 8;
+    let mut lsm = LsmConfig::standard();
+    lsm.group_entries = [1 << 16, 1 << 16];
+    lsm.group_bytes = [64 << 10, 64 << 10];
+    lsm.l0_trigger = 1_000;
+    lsm.l0_stop = 1_000;
+    lsm.max_frozen = 1_000;
+    lsm.memtable_bytes = Some(256 << 20);
+    lsm.block_cache = false;
+    let cfg = EngineConfig {
+        // Batches smaller than a chunk, so batches are returned while the group is loaded.
+        stream_batch_rows: 64,
+        test: TestHooks {
+            work_batch: 256,
+            ..TestHooks::default()
+        },
+        ..config(RowStorage::Column, lsm)
+    };
+    let vfs = SimVfs::new(6);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table(slots)).unwrap();
+    // 5 000 rows estimate at about 56 KB: the group is below its target when the hot row's
+    // versions start.
+    let n: i64 = 5_000;
+    let versions = 4_000;
+    let mut tx = e.begin();
+    let ids: Vec<_> = (0..n)
+        .map(|k| tx.insert(t, narrow_row(k, 0, slots)).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    // A pinned snapshot keeps every version of the hot (last) row.
+    let pin = e.begin_read_only();
+    let hot = n - 1;
+    for round in 1..versions {
+        let mut tx = e.begin();
+        let id = ids[usize::try_from(hot).unwrap()];
+        tx.update(t, id, narrow_row(hot, round, slots)).unwrap();
+        tx.commit().unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+    drop(pin);
+    let status = e.lsm_status(t).unwrap();
+    assert_eq!(status.row_runs[0], 1, "{status:?}");
+    // `L` for the same entries: the rows, then the hot row's versions, newest first.
+    let specs: Arc<[ColumnSpec]> = (0..slots)
+        .map(|c| ColumnSpec {
+            data_type: DataType::Int64,
+            nullable: c > 0,
+        })
+        .collect();
+    let mut b = GroupBuilder::new(specs);
+    let ts0 = 10_000;
+    for k in 0..hot {
+        let r = narrow_row(k, 0, slots);
+        b.push(k as u64, Timestamp::new(ts0), Some(&r)).unwrap();
+    }
+    let before = b.estimate();
+    for round in (0..versions).rev() {
+        let at = Timestamp::new(ts0 + u64::try_from(round).unwrap());
+        let r = narrow_row(hot, round, slots);
+        b.push(hot as u64, at, Some(&r)).unwrap();
+    }
+    let l = b.last_sequence_bytes();
+    assert!(
+        before < 64 << 10,
+        "below the target before the hot row: {before}"
+    );
+    let cols = [ColumnId::ZERO, ColumnId::new(7)];
+    let (rows, peak, stats) = stream_peak(&e, t, &cols);
+    assert_eq!(rows, 5_000);
+    assert_eq!(stats.groups_loaded, 1, "one group, past its target");
+    let limit = 65_536 + 66 + i64::try_from(l).unwrap() + 32_768 + 65_536;
+    println!("long last sequence: L = {l}, scan held {peak} bytes at most, limit {limit}");
+    assert!(l > 30_000 && l < 60_000, "L {l}");
+    assert!(peak <= limit, "scan peak {peak} above {limit}");
+}
+
+/// R3-H1, R4-M5 (item A6b; fails before: every row went the per-row way): a stream over
+/// replayed chunks of a table's committed rows equals the overlay read through the per-row
+/// path (`txn.rows`), and `stream_rows_bulk + stream_rows_moved` is exactly the rows of the
+/// chunks with no own write in their id range (the next unmerged own write above their
+/// `examined_through`), the others' rows going row by row.
+#[test]
+fn bulk_append_equals_per_row_pull() {
+    let slots = 3;
+    let cfg = EngineConfig {
+        stream_batch_rows: 16,
+        ..config(RowStorage::Column, LsmConfig::tiny())
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(9)), cfg).unwrap();
+    let (t, _) = e.create_table(table(slots)).unwrap();
+    // 100 rows; slot 2 NULL every third row.
+    let mut tx = e.begin();
+    for k in 0..100 {
+        let mut values = row(k, slots).values().to_vec();
+        if k % 3 == 0 {
+            values[2] = Value::Null;
+        }
+        let _ = tx.insert(t, Row::new(values)).unwrap();
+    }
+    tx.commit().unwrap();
+    e.checkpoint_flushing().unwrap();
+    let committed = {
+        let tx = e.begin_read_only();
+        let mut all = Vec::new();
+        for b in tx.rows(t).unwrap() {
+            all.extend(b.unwrap().rows());
+        }
+        all
+    };
+    assert_eq!(committed.len(), 100);
+    let id = |i: usize| committed[i].0;
+    let cols: Vec<ColumnId> = (0..slots)
+        .map(|c| ColumnId::new(u16::try_from(c).unwrap()))
+        .collect();
+    let types = vec![DataType::Int64; slots];
+
+    /// One chunk: committed rows `rows` (indices), `examined_through` the row index given (or
+    /// the last row's), `None` for an empty chunk at its predecessor's point.
+    struct Chunk {
+        rows: Vec<usize>,
+        through: Option<usize>,
+    }
+    let span = |r: std::ops::Range<usize>| Chunk {
+        rows: r.collect(),
+        through: None,
+    };
+    enum Own {
+        Update(usize),
+        Delete(usize),
+        Insert,
+    }
+    struct Case {
+        what: &'static str,
+        own: Vec<Own>,
+        chunks: Vec<Chunk>,
+        /// `(moved, bulk)` when the case pins them.
+        pinned: Option<(u64, u64)>,
+    }
+    let without = |r: std::ops::Range<usize>, skip: usize| Chunk {
+        rows: r.filter(|i| *i != skip).collect(),
+        through: None,
+    };
+    let cases = vec![
+        Case {
+            what: "an own write at a chunk's last id",
+            own: vec![Own::Update(19)],
+            // The first chunk per row leaves 4 rows in `current`: the rest is appended.
+            chunks: vec![span(0..20), span(20..60), span(60..100)],
+            pinned: Some((0, 80)),
+        },
+        Case {
+            what: "an own write in (last id, examined_through]",
+            own: vec![Own::Update(20)],
+            chunks: vec![
+                Chunk {
+                    rows: (0..20).collect(),
+                    through: Some(20),
+                },
+                span(21..100),
+            ],
+            pinned: Some((0, 79)),
+        },
+        Case {
+            what: "an own delete in range",
+            own: vec![Own::Delete(25)],
+            chunks: vec![span(0..20), span(20..40), span(40..100)],
+            pinned: None,
+        },
+        Case {
+            what: "an own write below the chunk's first id, not merged",
+            own: vec![Own::Update(40)],
+            // Moved (as batches of 16, 16 and 8), per row, appended.
+            chunks: vec![span(0..40), without(40..70, 40), span(70..100)],
+            pinned: Some((40, 30)),
+        },
+        Case {
+            what: "a partly full current pushed past stream_batch_rows",
+            own: vec![Own::Update(3)],
+            chunks: vec![span(0..5), span(5..40), span(40..41), span(41..100)],
+            pinned: Some((0, 95)),
+        },
+        Case {
+            what: "an empty chunk, a chunk below the move-through size, and an own insert",
+            own: vec![Own::Insert],
+            chunks: vec![
+                span(0..1),
+                Chunk {
+                    rows: Vec::new(),
+                    through: Some(0),
+                },
+                span(1..16),
+                span(16..100),
+            ],
+            // One row below the move-through size (2) and 15 into a partly full batch are
+            // appended; 84 rows into an empty batch move through.
+            pinned: Some((84, 16)),
+        },
+        Case {
+            what: "an own insert inside the last chunk's examined range",
+            own: vec![Own::Insert],
+            chunks: vec![
+                span(0..50),
+                Chunk {
+                    rows: (50..100).collect(),
+                    through: Some(usize::MAX),
+                },
+            ],
+            pinned: Some((50, 0)),
+        },
+    ];
+    for case in cases {
+        let mut tx = e.begin();
+        let mut own_ids = Vec::new();
+        for w in &case.own {
+            match w {
+                Own::Update(i) => {
+                    let mut values = committed[*i].1.clone();
+                    values[1] = Value::Int64(-1);
+                    tx.update(t, id(*i), Row::new(values)).unwrap();
+                    own_ids.push(id(*i));
+                }
+                Own::Delete(i) => {
+                    tx.delete(t, id(*i)).unwrap();
+                    own_ids.push(id(*i));
+                }
+                Own::Insert => own_ids.push(tx.insert(t, row(1_000, slots)).unwrap()),
+            }
+        }
+        own_ids.sort();
+        // The chunks as batches, each with its `examined_through`.
+        let mut replay = Vec::new();
+        let mut prev = None;
+        let (mut fast, mut per_row) = (0u64, 0u64);
+        for c in &case.chunks {
+            let rows: Vec<_> = c.rows.iter().map(|i| committed[*i].clone()).collect();
+            let through = match c.through {
+                Some(usize::MAX) => Some(nexdb_core::RowId::new(1 << 40)),
+                Some(i) => Some(id(i)),
+                None => rows.last().map(|r| r.0).or(prev),
+            };
+            // No own write in range: the next own write above `prev` is above `through`.
+            let next = own_ids.iter().find(|w| prev.is_none_or(|p| **w > p));
+            let clean = next.is_none_or(|w| through.is_some_and(|t| *w > t));
+            let n = rows.len() as u64;
+            if clean {
+                fast += n;
+            } else {
+                per_row += rows.iter().filter(|r| !own_ids.contains(&r.0)).count() as u64;
+            }
+            replay.push((nexdb_core::Batch::from_rows(&types, rows), through));
+            prev = through.or(prev);
+        }
+        let mut want = Vec::new();
+        for b in tx.rows(t).unwrap() {
+            want.extend(b.unwrap().rows());
+        }
+        let (got, s) = capture_scan_stats(|| {
+            let stream = nexdb_txn::BatchStream::replay_through(&tx, t, &cols, replay).unwrap();
+            let mut got = Vec::new();
+            let mut sizes = Vec::new();
+            for b in stream {
+                let b = b.unwrap();
+                sizes.push(b.len());
+                got.extend(b.rows());
+            }
+            assert!(sizes.iter().all(|n| *n <= 16), "{}: {sizes:?}", case.what);
+            let (last, full) = sizes.split_last().unwrap();
+            assert!(full.iter().all(|n| *n > 0) && (*last > 0 || full.is_empty()));
+            got
+        });
+        assert_eq!(got, want, "{}", case.what);
+        assert_eq!(
+            (
+                s.stream_rows_moved + s.stream_rows_bulk,
+                s.stream_rows_per_row
+            ),
+            (fast, per_row),
+            "{}",
+            case.what
+        );
+        if let Some(p) = case.pinned {
+            assert_eq!(
+                (s.stream_rows_moved, s.stream_rows_bulk),
+                p,
+                "{}",
+                case.what
+            );
+        }
+        tx.abort();
+    }
 }
