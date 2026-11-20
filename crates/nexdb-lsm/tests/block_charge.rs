@@ -216,6 +216,11 @@ fn column_block_charge_bounds_the_materialized_size() {
 /// A run of `n` rows of five slot types in groups of at most 1 024 entries (every tenth row
 /// a newer version and every 50th a tombstone, so groups are not clean).
 fn group_run(n: u64) -> (SimVfs, nexdb_lsm::RunHandle) {
+    group_run_of(n, 1_024)
+}
+
+/// [`group_run`] with groups of `group_entries`.
+fn group_run_of(n: u64, group_entries: usize) -> (SimVfs, nexdb_lsm::RunHandle) {
     use nexdb_core::DataType;
     use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
     let specs: std::sync::Arc<[ColumnSpec]> = [
@@ -234,7 +239,7 @@ fn group_run(n: u64) -> (SimVfs, nexdb_lsm::RunHandle) {
     let vfs = SimVfs::new(1);
     let options = RunOptions {
         format: BlockFormat::Columns(specs.clone()),
-        group_entries: 1_024,
+        group_entries,
         group_bytes: 1 << 30,
         ..RunOptions::default()
     };
@@ -283,8 +288,11 @@ fn group_run(n: u64) -> (SimVfs, nexdb_lsm::RunHandle) {
 #[test]
 fn chunk_charge_matches_its_allocation() {
     use nexdb_lsm::group::ChunkId;
-    let (_vfs, h) = group_run(3_000);
-    let g = 1;
+    // A deep group of 65 536 entries (plus versions): its ranks (4 bytes per 512) are about
+    // 600 bytes, well above the slack (review of A5, 5).
+    let (_vfs, h) = group_run_of(70_000, 65_536);
+    let g = 0;
+    assert!(h.groups()[g].entries >= 65_536 && !h.groups()[g].clean);
     assert!(!h.groups()[g].clean);
     let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
     ids.extend((0..5).map(ChunkId::Slot));
@@ -295,9 +303,10 @@ fn chunk_charge_matches_its_allocation() {
         let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
         let charge = chunk.charge() as i64;
         println!("{c:?}: live {live}, charge {charge}");
-        // The two `Arc` headers (16 bytes each) and their alignment padding are not charged.
+        // The two `Arc` headers (16 bytes each) and the allocator's rounding are not charged:
+        // measured 32 to 36 bytes.
         assert!(
-            (0..=64).contains(&(live - charge)),
+            (0..=48).contains(&(live - charge)),
             "{c:?}: live {live}, charge {charge}"
         );
         drop(chunk);
@@ -340,4 +349,35 @@ fn run_cursor_holds_one_group() {
         peak <= one_group + one_group / 4,
         "cursor peak {peak} above one group of {one_group}"
     );
+}
+
+/// Review of A5 (3; spec "Row cursors over format 2": 17 bytes an entry): a row-read cursor
+/// over cached chunks holds the group's row keys (8 bytes an entry) and reads the timestamps,
+/// kinds and slots in place from the cache; with the chunks cached, its own heap is within
+/// 17 bytes an entry.
+#[test]
+fn row_read_cursor_holds_17_bytes_an_entry() {
+    use nexdb_lsm::group::ChunkId;
+    let (_vfs, h) = group_run_of(70_000, 65_536);
+    let cache = std::sync::Arc::new(nexdb_lsm::BlockCache::new(256 << 20));
+    let h = std::sync::Arc::new(h.with_cache(cache));
+    let m = h.groups()[0].clone();
+    let mut ids = vec![ChunkId::Sequences, ChunkId::Timestamps, ChunkId::Kinds];
+    ids.extend((0..m.slots).map(ChunkId::Slot));
+    for c in ids {
+        h.chunk(0, c).unwrap();
+    }
+    let region = Region::new(GLOBAL);
+    let c = nexdb_lsm::RunCursor::seek(h.clone(), nexdb_lsm::Seek::First).unwrap();
+    let e = c.entry().unwrap();
+    assert!(e.value().is_some());
+    let s = region.change();
+    let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+    let per_entry = live as f64 / f64::from(m.entries);
+    println!(
+        "row-read cursor: {live} bytes for {} entries ({per_entry:.2} an entry)",
+        m.entries
+    );
+    assert!(per_entry <= 17.0, "{per_entry:.2} bytes an entry");
+    drop(c);
 }

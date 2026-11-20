@@ -1989,7 +1989,11 @@ pub fn build_crash_points(
         k += stride;
         let vfs = fixture.crash(0);
         let engine = Engine::open(Arc::new(vfs.clone()), config()).expect("open fixture");
-        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ k);
+        // The workload's interleaving (commits, maintenance) depends on `seed` alone, so every
+        // run is the same up to its halt and the stride-1 sweep halts in every operation of
+        // the build (review of A5, 9); `seed ^ k` only picks the crash's unsynced survivors.
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut crash_rng = ChaCha8Rng::seed_from_u64(seed ^ k);
         let start = vfs.ops();
         // `k = 0` would halt the create: the sweep starts in the build.
         let (i, _) = engine
@@ -2012,7 +2016,10 @@ pub fn build_crash_points(
             if storage.is_lsm() && rng.random_bool(0.2) {
                 engine.maintain_storage();
             }
-            if rng.random_bool(0.5) {
+            // A step that entered a new phase is always followed by a commit, so even a
+            // phase whose own step does no I/O (the flag) holds operations a halt lands in.
+            let entered = engine.index_build_state(i).map(|s| s.phase) != phase;
+            if rng.random_bool(0.5) || entered {
                 let key = rng.random_range(3..rows);
                 let mut tx = engine.begin();
                 let Ok(Some((rid, old))) = tx.get_by_pk(ITEMS, &[Value::Int64(key)]) else {
@@ -2049,7 +2056,7 @@ pub fn build_crash_points(
         stats.halts[usize::from(phase)] += 1;
         stats.crashes += 1;
         drop(engine);
-        let recovered = vfs.crash(rng.random());
+        let recovered = vfs.crash(crash_rng.random());
         let engine = Engine::open(Arc::new(recovered.clone()), config()).expect("recover");
         if engine.recovery_report().checkpointed {
             // The re-persist's orphan scan deleted the build's temporary (spill) and

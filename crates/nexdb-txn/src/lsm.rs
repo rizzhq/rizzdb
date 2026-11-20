@@ -2660,10 +2660,13 @@ impl LsmAuthority {
     }
 
     /// The row of `seq` visible at `ts` in `root`.
-    fn row_in(root: &LsmRoot, seq: u64, ts: Timestamp) -> Result<Option<(Timestamp, Row)>> {
-        let found = point_read(&root.row_mems(), root.version.rows(), &row_key(seq), ts)?;
+    /// The row of `seq` visible at `ts` in `root`, without its version's timestamp (Phase 25a,
+    /// review of A5 8: a clean format-2 group then reads no timestamps).
+    fn row_in(root: &LsmRoot, seq: u64, ts: Timestamp) -> Result<Option<Row>> {
+        let found =
+            nexdb_lsm::point_read_value(&root.row_mems(), root.version.rows(), &row_key(seq), ts)?;
         Ok(match found {
-            Some((t, Some(RunValue::Row(row)))) => Some((t, row)),
+            Some(Some(RunValue::Row(row))) => Some(row),
             _ => None,
         })
     }
@@ -2736,7 +2739,7 @@ impl TableReader for LsmAuthority {
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         assert_outside_commit_section();
         let root = self.load();
-        Ok(Self::row_in(&root, id.sequence, ts)?.map(|(_, r)| r))
+        Self::row_in(&root, id.sequence, ts)
     }
 
     fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
@@ -2747,7 +2750,7 @@ impl TableReader for LsmAuthority {
             return Ok(None);
         };
         match Self::row_in(&root, seq, ts)? {
-            Some((_, row)) => Ok(Some((row_id(seq), row))),
+            Some(row) => Ok(Some((row_id(seq), row))),
             None => Err(self.missing_row(ts, key, seq)),
         }
     }

@@ -504,6 +504,27 @@ pub fn point_read(
     levels.get(key, key_hash(key), at)
 }
 
+/// [`point_read`] of a row's value without its timestamp (review of A5, 8): a clean format-2
+/// group with `max_ts ≤ at` reads no timestamps. `Some(None)` is a tombstone.
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+pub fn point_read_value(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    key: &[u8],
+    at: Timestamp,
+) -> Result<Option<Option<RunValue>>> {
+    for m in mems {
+        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        if let Some((_, v)) = m.newest_at(key, at) {
+            return Ok(Some(v));
+        }
+    }
+    levels.get_value(key, key_hash(key), at)
+}
+
 /// The batched point read at `at` of `keys` (strictly ascending) over `mems` (newest first)
 /// and `levels` (Phase 21 spec, "LSM read path" 2): `out` gets one entry per key, as
 /// [`point_read`] of that key would return it. One pass over the sources, newest first;
@@ -527,6 +548,10 @@ pub fn multi_point_read(
 /// [`multi_point_read`] decoding run values of the row tree projected to `slots`
 /// ([`crate::Block::value_columns`]): a found row holds the requested slots as
 /// [`crate::run::sparse_row`] packs them (memtable rows are whole). `None`: whole values.
+///
+/// Phase 25a item A5: with `slots`, a row found in a clean format-2 group with `max_ts ≤ at`
+/// reports the group's `max_ts` as its timestamp (no timestamps chunk is read): an upper
+/// bound, not the version's own. A projected read (`Projection::Columns`) drops it.
 ///
 /// # Errors
 ///

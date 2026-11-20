@@ -295,6 +295,7 @@ dependencies = [
  "nexdb-column",
  "nexdb-core",
  "nexdb-log",
+ "nexdb-lsm",
  "nexdb-model",
  "nexdb-query",
  "nexdb-txn",
