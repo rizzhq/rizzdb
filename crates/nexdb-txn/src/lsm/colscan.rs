@@ -1013,7 +1013,10 @@ impl LsmColumnScan {
         let h = g.runs[g.run].clone();
         let gi = g.g;
         let meta = &h.groups()[gi];
-        if meta.last_seq >= b || meta.continues || meta.continued || !self.excludes(meta) {
+        // A `continues` group is never at its boundary: the merge of the previous group's
+        // continued last sequence crosses into it and loads it.
+        debug_assert!(!meta.continues, "a continues group at its boundary");
+        if meta.last_seq >= b || meta.continued || !self.excludes(meta) {
             return Ok(false);
         }
         #[cfg(debug_assertions)]
@@ -1180,7 +1183,9 @@ impl LsmColumnScan {
     }
 
     /// Whether `s`, source `i`'s head, is a continued sequence of it (step 1: the last
-    /// sequence of a `continued` group, or the first of a `continues` group).
+    /// sequence of a `continued` group; the first of a `continues` group is never a head, as
+    /// the merge that resolves the previous group's last sequence crosses into it and moves
+    /// past that sequence).
     fn continued_head(&self, i: usize, s: u64) -> bool {
         let Source::Groups(g) = &self.sources[i] else {
             return false;
@@ -1189,15 +1194,19 @@ impl LsmColumnScan {
             return false;
         };
         match &g.loaded {
-            // At the boundary the head is the group's first sequence: continued if the group
-            // continues, or if it is also its last and the group is continued.
+            // At the boundary the head is the group's first sequence: continued if it is also
+            // its last and the group is continued.
             None => {
                 let m = &h.groups()[g.g];
-                m.continues || (m.continued && m.first_seq == m.last_seq)
+                debug_assert!(!m.continues, "a continues group at its boundary");
+                m.continued && m.first_seq == m.last_seq
             }
             Some(l) => {
-                (l.meta.continued && s == l.meta.last_seq)
-                    || (l.meta.continues && s == l.meta.first_seq)
+                debug_assert!(
+                    !(l.meta.continues && s == l.meta.first_seq),
+                    "a continues group's first sequence as a head"
+                );
+                l.meta.continued && s == l.meta.last_seq
             }
         }
     }

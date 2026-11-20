@@ -284,7 +284,9 @@ fn run_history(seed: u64, steps: usize) {
             45..55 => {
                 // A hot row: versions in consecutive commits (continued at the bound when
                 // nothing prunes them).
-                if let Some((&k, &s)) = live.iter().next() {
+                // Any live row (review of A6a, 4: not always the smallest key).
+                let pick = (!live.is_empty()).then(|| rng.random_range(0..live.len()));
+                if let Some((&k, &s)) = pick.and_then(|n| live.iter().nth(n)) {
                     for _ in 0..rng.random_range(5..30) {
                         h.commit(vec![put(s, row(k, rng.random()))]);
                     }
@@ -631,4 +633,164 @@ fn debug_checks_move_no_counter() {
         0,
         "the point counter neither"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of A6a (2): deterministic cases for rules the property test alone caught
+
+/// `v` with `row(k, v)`'s text `"x" × 8` (passes [`long_text`]).
+const LONG: u64 = 8;
+/// `v` with `row(k, v)`'s text `"x"` (fails [`long_text`]).
+const SHORT: u64 = 1;
+
+/// Text at least `"xxxx"`.
+fn long_text() -> ValueRange {
+    ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Included(Value::text("xxxx")),
+        upper: Bound::Unbounded,
+    }
+}
+
+/// M13: a zone-excluded *continued* group (of two sequences) is not skipped: its last row's
+/// newest version (failing the filter) hides the older versions in the next group, which pass
+/// it.
+#[test]
+fn a_zone_excluded_continued_group_is_not_skipped() {
+    let mut h = H::new(4, 4);
+    // Group 0: row a (short) and the hot row's three newest (short) versions, continued;
+    // group 1: the hot row's older versions (long) and rows 1 and 2.
+    let a = h.sequence();
+    h.commit(vec![put(a, row(9, SHORT))]);
+    let s = h.sequence();
+    for _ in 0..4 {
+        h.commit(vec![put(s, row(0, LONG))]);
+    }
+    for _ in 0..3 {
+        h.commit(vec![put(s, row(0, SHORT))]);
+    }
+    h.insert(1..3);
+    h.flush();
+    let groups = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    assert!(
+        groups[0].continued && groups[0].first_seq == a && groups[0].last_seq == s,
+        "{groups:?}"
+    );
+    let filter = long_text();
+    let (rows, _) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    assert!(rows.is_empty(), "the newest version fails the filter");
+    // At a snapshot before the short versions the long one is visible.
+    let (rows, _) = counters(&h, ts(5), &KV, Some(&filter), 1_000);
+    assert_eq!(rows.len(), 1);
+}
+
+/// M14: a group whose `last_seq` equals another source's head is not isolated: its last
+/// sequence is merged, and the newer version (failing the filter) hides the older source's.
+#[test]
+fn a_group_ending_at_another_head_is_merged_there() {
+    let mut h = H::new(16, 16);
+    // Sequences 0..15 allocated first; 15..31 inserted into the older source (level 1).
+    let early: Vec<u64> = (0..15).map(|_| h.sequence()).collect();
+    let late = h.insert(15..31);
+    h.commit(
+        late.iter()
+            .zip(15..)
+            .map(|(s, k)| put(*s, row(k, LONG)))
+            .collect(),
+    );
+    h.compact();
+    // The newer source (level 0): 0..15 and 15, all failing the filter.
+    let mut muts: Vec<RowMutation> = early
+        .iter()
+        .zip(100..)
+        .map(|(s, k)| put(*s, row(k, SHORT)))
+        .collect();
+    muts.push(put(late[0], row(15, SHORT)));
+    h.commit(muts);
+    h.flush();
+    let status = h.f.lsm.status();
+    assert_eq!((status.row_runs[0], status.row_runs[1]), (1, 1));
+    let l0 = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    assert_eq!((l0[0].first_seq, l0[0].last_seq), (0, late[0]));
+    let filter = long_text();
+    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    assert_eq!(
+        rows.len(),
+        15,
+        "16..31 pass; 15's newer version hides the older one"
+    );
+    assert!(rows.iter().all(|(id, _)| id.sequence > late[0]));
+    assert_eq!((s.groups_skipped, s.rows_merged), (0, 1));
+}
+
+/// M1: a group whose single sequence is its first and its last, and is continued, sends that
+/// sequence to the merge at the group's boundary.
+#[test]
+fn a_continued_single_sequence_group_is_merged_at_its_boundary() {
+    let mut h = H::new(4, 4);
+    let s = h.sequence();
+    for v in 0..6 {
+        h.commit(vec![put(s, row(0, v))]);
+    }
+    h.insert(1..3);
+    h.flush();
+    let g = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    assert!(g[0].continued && g[0].first_seq == g[0].last_seq, "{g:?}");
+    for t in 1..=h.now {
+        let (rows, s1) = counters(&h, ts(t), &KV, None, 1_000);
+        assert_eq!(rows.len(), want(&h.r, ts(t), &KV, None).len());
+        assert_eq!(s1.rows_merged, 1, "at {t}");
+    }
+}
+
+/// M6 and M7: merge winners of one group wait for one gather; two of them land in their own
+/// rows (the source row of each), and they are gathered before the group's continued last
+/// sequence moves the source on.
+#[test]
+fn group_winners_are_gathered_into_their_rows_before_a_continuation() {
+    let mut h = H::new(8, 8);
+    let seqs = h.insert(0..6);
+    h.compact(); // level 1: every row, older
+    // Level 0: rows 1 and 3 updated (merged against level 1), then a hot row 5 continued.
+    h.commit(vec![put(seqs[1], row(1, 3)), put(seqs[3], row(3, 4))]);
+    for v in 0..12 {
+        h.commit(vec![put(seqs[5], row(5, v))]);
+    }
+    h.flush();
+    let g = h.f.lsm.load().version.rows().level(0)[0].groups().to_vec();
+    assert!(g[0].continued, "{g:?}");
+    let (rows, s) = counters(&h, ts(h.now), &KV, None, 1_000);
+    // (The rows equal the oracle's: `counters` checks it.)
+    assert_eq!(rows[1].1[1], Value::text("xxx"));
+    assert_eq!(rows[3].1[1], Value::text("xxxx"));
+    assert_eq!(rows[5].1[1], Value::text("xx"));
+    assert_eq!(s.rows_merged, 3, "rows 1, 3 and 5 are in both sources");
+}
+
+/// M17: a local slice's candidates are not contiguous puts (an older version between them):
+/// the filter is gathered at the candidates, not selected over the put range.
+#[test]
+fn a_local_slice_filters_its_candidates_only() {
+    let mut h = H::new(64, 64);
+    let seqs = h.insert(0..8);
+    // Every row's older version passes the filter, its newer version fails it.
+    h.commit(
+        seqs.iter()
+            .zip(0..)
+            .map(|(s, k)| put(*s, row(k, LONG)))
+            .collect(),
+    );
+    h.commit(
+        seqs.iter()
+            .zip(0..)
+            .map(|(s, k)| put(*s, row(k, SHORT)))
+            .collect(),
+    );
+    h.compact();
+    let filter = long_text();
+    let (rows, s) = counters(&h, ts(h.now), &KV, Some(&filter), 1_000);
+    assert!(rows.is_empty());
+    assert_eq!((s.rows_local, s.rows_merged), (8, 0));
+    let (rows, _) = counters(&h, ts(h.now - 1), &KV, Some(&filter), 1_000);
+    assert_eq!(rows.len(), 8);
 }

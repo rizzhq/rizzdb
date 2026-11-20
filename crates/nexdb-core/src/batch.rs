@@ -113,6 +113,18 @@ pub struct Column {
     data_type: DataType,
 }
 
+/// The name of `data`'s variant (panic messages that must not format whole columns).
+fn variant_name(data: &ColumnVec) -> &'static str {
+    match data {
+        ColumnVec::Int64(_) => "Int64",
+        ColumnVec::Float64(_) => "Float64",
+        ColumnVec::Bool(_) => "Bool",
+        ColumnVec::Text(_) => "Text",
+        ColumnVec::Dict(_) => "Dict",
+        ColumnVec::Json(_) => "Json",
+    }
+}
+
 /// Whether `data` holds values of the physical type `p`.
 fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
     matches!(
@@ -291,24 +303,40 @@ impl Column {
     /// Overwrites slot `i` with slot `j` of `src` (same logical type), data and validity, by a
     /// typed copy: no `Value` is built (Phase 25a item A6a: the scan fills the output
     /// positions it reserved for merge winners). A `Dict` source writes its string into a
-    /// `Text` target.
+    /// `Text` target. A NULL source slot writes NULL without reading its payload (a `Dict`
+    /// NULL slot's code is unspecified, possibly out of range).
+    ///
+    /// The logical types are compared in debug builds only; release builds check the
+    /// physical variants.
     ///
     /// # Panics
     ///
-    /// If `i` or `j` is out of range, or the target is a `Dict` column or of another
-    /// physical type.
+    /// If `i` or `j` is out of range, or the target is a `Dict` column or of another physical
+    /// type.
     pub fn set_from(&mut self, i: usize, src: &Column, j: usize) {
         debug_assert_eq!(self.data_type, src.data_type, "same type");
+        let valid = src.validity[j];
+        assert!(i < self.validity.len(), "set_from at {i} of {}", self.len());
         match (&mut self.data, &src.data) {
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v[i] = s[j],
             (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v[i] = s[j],
             (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v[i] = s[j],
             (ColumnVec::Text(v), ColumnVec::Text(s)) => v[i] = s[j].clone(),
-            (ColumnVec::Text(v), ColumnVec::Dict(d)) => v[i] = d.string(d.codes[j]).clone(),
+            (ColumnVec::Text(v), ColumnVec::Dict(d)) => {
+                v[i] = if valid {
+                    d.string(d.codes[j]).clone()
+                } else {
+                    Arc::from("")
+                };
+            }
             (ColumnVec::Json(v), ColumnVec::Json(s)) => v[i] = s[j].clone(),
-            (t, s) => panic!("set_from of {s:?} into {t:?}"),
+            (t, s) => panic!(
+                "set_from of a {} column into a {} one",
+                variant_name(s),
+                variant_name(t)
+            ),
         }
-        self.validity[i] = src.validity[j];
+        self.validity[i] = valid;
     }
 
     /// The column's logical type ([`ColumnVec::Dict`] holds [`DataType::Text`]).
@@ -660,6 +688,58 @@ mod tests {
     use super::testing::{KINDS, column, data_type, dict, seeds};
     use super::*;
     use proptest::prelude::*;
+
+    /// Phase 25a (review of A6a, 1): `set_from` copies every type's slot, value and validity,
+    /// from a NULL source slot too, without reading its payload (the `Dict` junk code near
+    /// `u32::MAX`).
+    #[test]
+    fn set_from_copies_every_type_and_null_slots() {
+        for kind in 0..KINDS {
+            let seeds = [Some(3u8), None, Some(250)];
+            let src = column(kind, &seeds, 7);
+            let mut target = Column::empty(data_type(kind));
+            for _ in 0..4 {
+                target.push(&Value::Null);
+            }
+            for (i, j) in [(3, 0), (0, 1), (1, 2), (2, 0)] {
+                target.set_from(i, &src, j);
+            }
+            let got: Vec<Value> = (0..4).map(|i| target.get(i)).collect();
+            assert_eq!(
+                got,
+                [src.get(1), src.get(2), src.get(0), src.get(0)],
+                "kind {kind}"
+            );
+            assert_eq!(target.validity, [false, true, true, true], "kind {kind}");
+        }
+    }
+
+    /// `set_from` panics on a target slot out of range, a source slot out of range and a
+    /// `Dict` target.
+    #[test]
+    fn set_from_panics_out_of_range_and_into_dict() {
+        let src = column(0, &[Some(1)], 0);
+        let mut target = Column::empty(data_type(0));
+        target.push(&Value::Null);
+        for (i, j) in [(1, 0), (0, 1)] {
+            let mut t = target.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                t.set_from(i, &src, j);
+            }));
+            assert!(r.is_err(), "({i}, {j})");
+        }
+        let dict_src = column(5, &[Some(2)], 0);
+        let mut dict_target = column(5, &[Some(2)], 0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dict_target.set_from(0, &dict_src, 0);
+        }));
+        let message = r.unwrap_err();
+        let text = message
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(text, "set_from of a Dict column into a Dict one");
+    }
 
     proptest! {
         #![proptest_config(nexdb_model::seed::proptest_config())]
