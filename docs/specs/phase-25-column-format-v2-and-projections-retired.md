@@ -2775,7 +2775,12 @@ Clarifications made during implementation (added by implementation commits).
      drops. `chunks_checked_structural` and `crc_bytes` count the scan's chunk reads from the
      file (`RunHandle::chunk_for_scan_read` says whether the chunk was read or peeked). The
      sequences chunk that `read_chunk` reads for itself to check a non-dense group's
-     timestamps is not counted (A5's read path, unchanged).
+     timestamps is not counted (A5's read path, unchanged), so `crc_bytes` understates the
+     CRC work by that read (review of A6b, 4e).
+   - **For A7** (review of A6b, 4f): a DICT chunk's sorted entries (G8) are verified only at
+     `finish`, after its last slice; until then nothing may rely on the order (a per-entry
+     `select` that binary-searches the dictionary must still be correct on unsorted entries,
+     or wait for the check).
    - **`Column::append`** as specified, with the A6a lesson on `Dict` NULL slots: the direct
      code copy requires every **valid** slot's code below `dict.len()` (a NULL slot's junk code
      is copied as is), and the per-value path is `push(&src.get(j))`, which reads validity first.
@@ -2841,7 +2846,9 @@ Clarifications made during implementation (added by implementation commits).
      All three cases now run without a block cache (the deep one reopens without it after its
      load) and with batches small enough to be returned while the sources hold their groups:
      the tiny case holds 25 916 bytes against 153 450. With A6b's move-through a 1 024-row chunk
-     is returned at once, so the deep case samples mid-scan too.
+     is returned at once, so the deep case samples mid-scan too. (The review of A6b, item 1,
+     reshaped the three cases, with several groups per source, rows every source decides and a
+     bound from the real chunk sizes; the figures above are superseded by the Review log's.)
    - **Mutation check** (each applied alone): `finish` skipped; no fused check passed to the
      reads; `finish` without the zone; the CRC check removed (structural); `ValueChunk::full`
      replaced by the structural check at cache insert; `values_checked_cached` not counted; the
@@ -2853,14 +2860,13 @@ Clarifications made during implementation (added by implementation commits).
    - **`BatchStream` contract.** The Phase 21 test `streams_are_bounded_and_equal_the_overlaid_scan`
      asserted that every batch but the last is full; a moved chunk is a batch of its own, so
      it now asserts the documented bound (at most `stream_batch_rows`, at least one row but in
-     the last). A first draft's debug assertion that a chunk with rows has an
-     `examined_through` was wrong for key cursors (`KeyCursor` reports none) and is removed.
-   - **Observed once, not reproduced:** `filtered_counts_over_an_index_built_online::column`
-     (`facets.rs:131`, `wait_for_index` returned `false` after 0.3 s) failed in 1 of about 135
-     local runs of `facets.rs` (0 in the 120 after it, 0 in the DoD and the column run). The
-     seed was not captured. `wait_for_index` returns `false` at once when the index's coverage
-     starts above the requested snapshot, which a concurrent writer and the horizon can cause;
-     whether it is pre-existing is not established.
+     the last). (Review of A6b, 2: the row path's batches before the last stay full, and a
+     column stream's hold at least `max(1, max / 8)` rows.) The debug assertion that a column
+     chunk with rows has an `examined_through` stays (review of A6b, 4a: `BatchStream` never
+     reads a `KeyCursor`; the draft's claim that it did was wrong).
+   - **Observed once:** `filtered_counts_over_an_index_built_online::column` (`facets.rs:131`)
+     failed in 1 of about 135 local runs. It is pre-existing and fixed in the review of A6b
+     (item 3, Review log).
    - **The cut checkpoint (decision 14).** A0's last commit is `aba5f69` (its review fixes; the
      spec commit `12a8c46` touches no crate). `git diff --shortstat aba5f69..65e85d5 --
      crates/`: **A = 12 973** insertions (63 files, 2 513 deletions), so the projection is
@@ -3033,6 +3039,11 @@ the work item becomes `Reviewed`.
 | A6a | review of A6a (5, pre-existing) | `representations_load_after_crash` occasionally ran for minutes: after the halt each stalled commit waited the 60 s `stall_timeout`, also for a poisoned engine | `admit_storage` fails a poisoned engine's stalled commit with `Poisoned` at once (`a_stalled_commit_of_a_poisoned_engine_fails_at_once`, fails before); the two crash suites use a 50 ms `stall_timeout`. The reproducer seeds take under 0.3 s; 40 runs, none slow (note 7) |
 | A6a | A6a review DoD (pre-existing) | `a_banded_index_equals_single_indexes_over_derived_columns`'s coverage check failed for seeds whose random history had no prune without snapshots (`facet_cross_check.rs`; seed `8670737701857386876`, about 1 run in 40, every storage) | The history forces each prune kind once if it has none by then (with pins at commit 19, without at commit 39); the assertion is unchanged. The seed passes; 40 random runs pass |
 | A6a | A6b implementation | A6a's `scan_memory_is_bounded_with_tiny_groups` measured neither the scan's chunks nor a mid-scan state: its 60 rows never filled an 8 192-row batch, so the heap was sampled only after the scan ended, and the load's point reads had put the chunks in the block cache, outside the count (the recorded 9 908 bytes) | The test runs without a block cache and with 16-row batches: 25 916 bytes held against 153 450; the deep and long-last-sequence cases (A6b) run the same way (note 8) |
+| A6b | review of A6b (1, medium) | The memory-bound tests were blind to leaks: a scan that never released a group (`mem::forget` in `next_group`) passed all three cases; the deep and long-sequence cases had one group per source, only the newest source read slot chunks, and the limits came from the spec's formulas (`column_scan.rs`) | Each case gives the sources several groups (tiny: run 0 has 10; deep: groups of 256 entries, 15 or more runs with several; long: three groups, the last holding the hot sequence) and rows every source decides (round `r` updates the keys with `k % 20 ≥ r`), and asserts besides the spec's limit a bound from the runs' real chunks (`chunk_bound`: per run, its largest group's sequences, timestamps, kinds and output slot chunks, plus 256 bytes a chunk and 24 KiB of scan state). Held/bound: tiny 36 172 / 51 919, deep 87 652 / 103 695, long 51 836 / 66 606. The forget mutation now fails each (148 844, 497 236 and 85 156 bytes) |
+| A6b | review of A6b (2, low) | `collect_checked` was relaxed for every stream | The row path (`txn.rows`, `rows_columns`) keeps every batch but the last full; a column stream's batches before the last hold at least `max(1, max / 8)` rows (its chunks of 50 are below `max`, so no split remainder) |
+| A6b | review of A6b (3, pre-existing) | `filtered_counts_over_an_index_built_online` failed about 1 run in 150 on column and LSM storage, origin/main too: the online build takes its snapshot after the writer's first commits, so the `visible_ts()` sampled when `create_index` returns can lie below the index's coverage (`maintenance.rs:345`), and `wait_for_index` returns `false` at once | `index_on` retries with a fresh `visible_ts()` (up to 10 times). 300 runs of the test (three storages each): 0 failures |
+| A6b | review of A6b (4, low) | (a) a correct debug assertion was removed on a wrong claim; (b) no test of a cached chunk decoded with a gap; (c) the `append` property test never took the `Dict` fast path; (d) no chunk at exactly the move-through size, no test of `begin_sequence` in `push_columns`; (e) `crc_bytes` understates; (f) A7 must not rely on the DICT order before `finish` | (a) restored, note 8 corrected; (b) `a_cached_chunk_decoded_with_a_gap_counts_nothing` (a point read fills the cache, a memtable entry inside the group: nothing counted); (c) the property test builds a `Dict` target over the source's dictionary `Arc`; (d) a 2-row chunk case in `bulk_append_equals_per_row_pull` (moved), `last_sequence_bytes_is_the_same_through_push_columns`; (e), (f) in note 8. Mutations, each caught: a cached chunk advancing past a gap, cached chunks counted as abandoned, no `begin_sequence` in `push_columns`, move-through at `>` instead of `≥`, `append` copying extra codes and a wrong validity in the fast path (both through the property test) |
+| A6b | review of A6b, DoD | The DoD and the column run after the fixes | At `cc68559`/`a5ed391`: nextest 1 259 passed (1 skipped), doc tests, loom, docs, fmt, disallowed pass; clippy failed on two conversions in the new long-sequence test (fixed in `a5ed391`, then clean); the tiny run stopped at `swaps_install_under_saturation` (`projection_tests.rs:625`, its 10 s deadline under saturation: load-sensitive, unrelated) and passed on the one rerun (1 259 passed); the `NEXDB_STORAGE=column` run 1 259 passed. No campaign: the format, the scan and the stream are unchanged beyond the restored debug assertion |
 
 ## Retro
 
