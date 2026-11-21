@@ -996,7 +996,7 @@ impl LsmColumnScan {
                 let w = match e {
                     None => Winner::Hidden,
                     Some(e) => {
-                        let width = m.root.segment.types().len();
+                        let width = m.root.schema.types().len();
                         self.stats.values_decoded += self.slots.len() as u64;
                         self.stats.scan.mem_values += self.slots.len() as u64;
                         Winner::Values(

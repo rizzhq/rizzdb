@@ -374,7 +374,7 @@ impl MergeAllScan {
                     stats.scan.mem_values += slots.len() as u64;
                     // Phase 16: a memtable generation older than an `ADD COLUMN` has fewer
                     // columns; its rows read the default there.
-                    let width = m.root.segment.types().len();
+                    let width = m.root.schema.types().len();
                     Candidate::Values(
                         slots
                             .iter()

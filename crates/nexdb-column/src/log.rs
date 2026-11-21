@@ -4,7 +4,7 @@
 //! Entries live in fixed-size [`Chunk`]s of atomic `u64` slots that are never reallocated.
 //! The single writer writes an entry's slots (Relaxed) before it publishes a [`DeltaRoot`] that
 //! covers it; readers read only the entries below the root's length, so the release of the
-//! root cell that publishes the root orders every slot a reader reads. Overflow strings and
+//! root cell that publishes the root orders every slot a reader reads. Strings and
 //! JSON values live in append-only set-once [`Arena`]s. The tail of unsorted entries is sealed
 //! into a [`SortedRun`] whenever it reaches `tail_bound` entries. A [`RowSet`] (a bit per row
 //! with an entry in the generation, set before the root covering the entry is published) lets
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use nexdb_core::{DataType, F64, Json, Physical, PhysicalType, RowId, Timestamp, Value};
 
 use crate::runs::{MergedRun, RunEntry, SortedRun};
-use crate::segment::Segment;
+use crate::schema::MemSchema;
 use crate::sync::{AtomicU64, Ordering, SetOnce};
 use crate::view::DeltaRoot;
 
@@ -222,10 +222,9 @@ impl RowSet {
     }
 }
 
-/// One projected column of a chunk: typed values as `u64` (Int64 `as u64`, Float64
-/// `to_bits`, Bool 0/1, Text a dictionary code: below the segment dictionary's length a
-/// segment code, else the segment dictionary's length plus an overflow arena index, Json an
-/// arena index) and a validity bit per entry.
+/// One column of a chunk: typed values as `u64` (Int64 `as u64`, Float64 `to_bits`, Bool 0/1,
+/// Text an index into the generation's string arena, Json an index into its JSON arena) and a
+/// validity bit per entry.
 pub(crate) struct ChunkColumn {
     values: Box<[AtomicU64]>,
     valid: Box<[AtomicU64]>,
@@ -415,10 +414,8 @@ pub struct SealStats {
 /// attached; private during a build).
 pub struct DeltaWriter {
     generation: u64,
-    segment: Arc<Segment>,
+    schema: Arc<MemSchema>,
     types: Vec<DataType>,
-    /// Per column, the segment dictionary of a `Text` column.
-    dicts: Vec<Option<Arc<[Arc<str>]>>>,
     chunk_entries: usize,
     tail_bound: usize,
     chunks: Arc<[Arc<Chunk>]>,
@@ -427,10 +424,10 @@ pub struct DeltaWriter {
     tail: Vec<RunEntry>,
     runs: Arc<[Arc<SortedRun>]>,
     text: ArenaWriter<Arc<str>>,
-    /// Overflow strings interned: arena index.
+    /// Strings interned: arena index.
     text_codes: HashMap<Arc<str>, u64>,
     json: ArenaWriter<Json>,
-    /// Bytes of the overflow strings and JSON texts stored (heap accounting).
+    /// Bytes of the strings and JSON texts stored (heap accounting).
     value_bytes: usize,
     /// Rows with an entry in this generation (published with the root).
     rows: RowSet,
@@ -445,28 +442,24 @@ pub struct DeltaWriter {
 }
 
 impl DeltaWriter {
-    /// An empty generation over `segment`.
+    /// An empty generation of `schema`'s column types.
     ///
     /// # Panics
     ///
     /// Panics if `chunk_entries` or `tail_bound` is 0.
     pub fn new(
-        segment: Arc<Segment>,
+        schema: Arc<MemSchema>,
         generation: u64,
         chunk_entries: usize,
         tail_bound: usize,
     ) -> Self {
         assert!(chunk_entries > 0, "chunks hold at least one entry");
         assert!(tail_bound > 0, "the tail holds at least one entry");
-        let types = segment.types().to_vec();
-        let dicts = (0..types.len())
-            .map(|c| segment.dictionary(c).cloned())
-            .collect();
+        let types = schema.types().to_vec();
         Self {
             generation,
-            segment,
+            schema,
             types,
-            dicts,
             chunk_entries,
             tail_bound,
             chunks: Arc::new([]),
@@ -509,34 +502,6 @@ impl DeltaWriter {
         self.scratch = scratch;
     }
 
-    /// Appends entry `i` of `from` (any generation over any segment with the same column
-    /// types), re-encoding text against this generation's dictionary and arenas.
-    pub(crate) fn copy_entry(&mut self, from: &DeltaRoot, i: usize) {
-        let (row, ts) = from.entry(i);
-        let put = from.put(i);
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.clear();
-        if put {
-            for c in 0..self.types.len() {
-                let raw = from.raw(c, i).map(|raw| match self.types[c].physical() {
-                    PhysicalType::Text => {
-                        let s = from.text(c, raw);
-                        self.text_code(c, &s)
-                    }
-                    PhysicalType::Json => {
-                        let j = from.json_value(raw);
-                        self.value_bytes += j.as_str().len();
-                        self.json.push(j) as u64
-                    }
-                    PhysicalType::I64 | PhysicalType::F64 | PhysicalType::Bool => raw,
-                });
-                scratch.push(raw);
-            }
-        }
-        self.push(row, Timestamp::new(ts), put, &scratch);
-        self.scratch = scratch;
-    }
-
     /// The raw value of `v` in column `c` (the physical value: the integer of every `I64`
     /// type, ADR 0026).
     fn encode(&mut self, c: usize, v: &Value) -> Option<u64> {
@@ -552,7 +517,7 @@ impl DeltaWriter {
                 let Value::Text(s) = v else {
                     unreachable!("physical text is a text value")
                 };
-                Some(self.text_code(c, s))
+                Some(self.text_code(s))
             }
             (PhysicalType::Json, Physical::Json(j)) => {
                 self.value_bytes += j.as_str().len();
@@ -562,15 +527,10 @@ impl DeltaWriter {
         }
     }
 
-    /// The code of `s` in `Text` column `c`: its segment code, else the dictionary's length
-    /// plus its overflow index (interned once per generation).
-    fn text_code(&mut self, c: usize, s: &Arc<str>) -> u64 {
-        let dict = self.dicts[c].as_deref().unwrap_or(&[]);
-        if let Ok(code) = dict.binary_search(s) {
-            return code as u64;
-        }
-        let base = dict.len() as u64;
-        let index = match self.text_codes.get(s) {
+    /// The code of `s` (in any `Text` column): its index in the string arena, interned once
+    /// per generation.
+    fn text_code(&mut self, s: &Arc<str>) -> u64 {
+        match self.text_codes.get(s) {
             Some(i) => *i,
             None => {
                 self.value_bytes += s.len();
@@ -578,8 +538,7 @@ impl DeltaWriter {
                 self.text_codes.insert(s.clone(), i);
                 i
             }
-        };
-        base + index
+        }
     }
 
     fn push(&mut self, row: u64, ts: Timestamp, put: bool, values: &[Option<u64>]) {
@@ -635,7 +594,7 @@ impl DeltaWriter {
     pub fn root(&self) -> DeltaRoot {
         DeltaRoot {
             generation: self.generation,
-            segment: self.segment.clone(),
+            schema: self.schema.clone(),
             chunk_entries: self.chunk_entries,
             chunks: self.chunks.clone(),
             len: self.len,
@@ -666,9 +625,9 @@ impl DeltaWriter {
         self.generation
     }
 
-    /// The segment of this generation.
-    pub fn segment(&self) -> &Arc<Segment> {
-        &self.segment
+    /// The column types of this generation.
+    pub fn schema(&self) -> &Arc<MemSchema> {
+        &self.schema
     }
 
     /// Entries per chunk.

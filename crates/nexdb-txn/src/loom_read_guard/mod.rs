@@ -80,13 +80,14 @@ pub(crate) fn exact_or_too_old<R>(outcome: Result<R>, exact: impl FnOnce(R)) {
     }
 }
 
-/// The Phase 10 model over the Phase 10 projection delta: a reader (delta merge at 2 under the
-/// projection lock, refused below the pruned bound) against GC (delta coverage raise and
-/// one-entry prune steps). Its index half moved to `index.rs` with Phase 11 item 7.
+/// The Phase 10 model over a representation's delta (Phase 10: a projection's; Phase 25b: the
+/// delta store, the oracle of the delta log, since projections are retired): a reader (the
+/// rows visible at 2 under the representation's lock, refused below the pruned bound) against
+/// GC (delta coverage raise and one-entry prune steps). Its index half moved to `index.rs` with
+/// Phase 11 item 7.
 #[test]
 fn loom_excluded_reader_never_sees_pruned_representations() {
     use nexdb_column::oracle::DeltaStore;
-    use nexdb_column::{Overlay, Segment};
     use nexdb_core::{DataType, RowId, Value};
 
     use crate::sync::{RwLock, read, write};
@@ -94,9 +95,8 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
     builder.check(|| {
-        // A projection delta of row 0: values 2 at 2, 3 at 3, over an empty segment.
-        let segment = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, Vec::new());
-        let mut delta = DeltaStore::for_segment(&segment);
+        // A delta of row 0: values 2 at 2, 3 at 3.
+        let mut delta = DeltaStore::new(&[DataType::Int64]);
         for t in [2, 3] {
             delta.apply(
                 RowId::new(0),
@@ -104,9 +104,9 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
                 Some(&[Value::Int64(i64::try_from(t).unwrap())]),
             );
         }
-        let projection = Arc::new(RwLock::new((delta, Timestamp::ZERO)));
+        let representation = Arc::new(RwLock::new((delta, Timestamp::ZERO)));
         let guarded = Guarded::new(2, 3);
-        let (pr, g) = (projection.clone(), guarded.clone());
+        let (pr, g) = (representation.clone(), guarded.clone());
         let gc = loom::thread::spawn(move || {
             let h = g.exclude_and_horizon();
             {
@@ -117,12 +117,8 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
         });
         let at = guarded.at();
         let outcome = guarded.read(|| {
-            let p = read(&projection);
-            (p.1 <= at).then(|| {
-                p.0.merge_scan(&segment, at, &[0], None, &Overlay::new())
-                    .0
-                    .rows()
-            })
+            let p = read(&representation);
+            (p.1 <= at).then(|| p.0.visible_at(at))
         });
         exact_or_too_old(outcome, |rows| {
             assert_eq!(

@@ -762,7 +762,7 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
 /// file of the exact index at the entry's `written_at` (`state`, the model there: bits of
 /// every live row, D empty, `lower = written_at`), written as a checkpoint writes it (Phase
 /// 25b: a projection entry is a fixture of a refused database; it gets the placeholder file of
-/// `nexdb_column::file::write_fixture_derived_file`, removed with the format in item B4).
+/// `nexdb_log::testing::write_placeholder_derived_file`, removed with the format in item B4).
 ///
 /// # Errors
 ///
@@ -779,7 +779,7 @@ pub fn write_derived_file(
     state: &nexdb_log::DurableState,
 ) -> Result<nexdb_log::files::FileRef> {
     let nexdb_log::manifest::RepKey::Index(index) = key else {
-        return nexdb_column::file::write_fixture_derived_file(vfs, id, key, state);
+        return nexdb_log::testing::write_placeholder_derived_file(vfs, id, key, state);
     };
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];

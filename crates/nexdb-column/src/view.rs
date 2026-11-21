@@ -1,27 +1,24 @@
 //! What a reader loads: an immutable view of one generation of the delta log (Phase 11 spec,
-//! "Delta log", reads).
+//! "Delta log", reads; since Phase 25b the memtable of every LSM table, ADR 0035 decision 3).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use nexdb_core::{
-    Batch, Column, ColumnVec, Json, Physical, PhysicalType, RowId, Timestamp, Value, ValueRange,
-};
+use nexdb_core::{Json, Physical, PhysicalType, Timestamp, Value};
 
 use crate::log::{Arena, Chunk, RowSet, float_of};
-use crate::merge::{Overlay, ScanStats, Stored, merge_segment};
-use crate::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, merge_sorted, next_merge};
-use crate::segment::Segment;
+use crate::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, next_merge};
+use crate::schema::MemSchema;
 
 /// An immutable view of one generation of the delta log: the entries below `len` of the
-/// writer's chunks, the runs indexing `[0, sealed)` and the overflow arenas up to their
-/// lengths. Cheap to clone (`Arc`s); never changes, whatever the writer appends later.
+/// writer's chunks, the runs indexing `[0, sealed)` and the arenas up to their lengths. Cheap
+/// to clone (`Arc`s); never changes, whatever the writer appends later.
 #[derive(Clone)]
 pub struct DeltaRoot {
-    /// The generation (a compaction or rewrite starts the next one).
+    /// The generation (a memtable switch starts the next one).
     pub generation: u64,
-    /// The segment; `t0 = segment.t0()`.
-    pub segment: Arc<Segment>,
+    /// The column types of the entries.
+    pub schema: Arc<MemSchema>,
     pub(crate) chunk_entries: usize,
     pub(crate) chunks: Arc<[Arc<Chunk>]>,
     /// Entries published.
@@ -29,7 +26,7 @@ pub struct DeltaRoot {
     /// Index over the entries `[0, sealed)`, in log order.
     pub(crate) runs: Arc<[Arc<SortedRun>]>,
     pub(crate) sealed: usize,
-    /// Overflow dictionary (strings not in the segment dictionary).
+    /// The strings of `Text` values, by code.
     pub(crate) text: Arena<Arc<str>>,
     pub(crate) text_len: usize,
     pub(crate) json: Arena<Json>,
@@ -40,7 +37,7 @@ pub struct DeltaRoot {
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
     pub(crate) rows: RowSet,
-    /// Bytes of the overflow strings and JSON texts below the arenas' lengths.
+    /// Bytes of the strings and JSON texts below the arenas' lengths.
     pub(crate) value_bytes: usize,
 }
 
@@ -48,7 +45,6 @@ impl std::fmt::Debug for DeltaRoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeltaRoot")
             .field("generation", &self.generation)
-            .field("t0", &self.segment.t0())
             .field("len", &self.len)
             .field("sealed", &self.sealed)
             .field("runs", &self.runs.len())
@@ -80,20 +76,11 @@ impl DeltaRoot {
         chunk.value(c, j)
     }
 
-    fn dict_len(&self, c: usize) -> u64 {
-        self.segment.dictionary(c).map_or(0, |d| d.len() as u64)
-    }
-
-    /// The string of `Text` code `code` in column `c`.
-    pub(crate) fn text(&self, c: usize, code: u64) -> Arc<str> {
-        match self.segment.dictionary(c) {
-            Some(d) if code < d.len() as u64 => d[code as usize].clone(),
-            _ => {
-                let i = (code - self.dict_len(c)) as usize;
-                debug_assert!(i < self.text_len, "overflow code {code} published");
-                self.text.get(i)
-            }
-        }
+    /// The string of `Text` code `code`.
+    pub(crate) fn text(&self, code: u64) -> Arc<str> {
+        let i = usize::try_from(code).expect("string codes fit in usize");
+        debug_assert!(i < self.text_len, "string {code} published");
+        self.text.get(i)
     }
 
     /// The JSON value of arena index `raw`.
@@ -107,20 +94,20 @@ impl DeltaRoot {
         let Some(raw) = self.raw(c, i) else {
             return Value::Null;
         };
-        let t = self.segment.types()[c];
+        let t = self.schema.types()[c];
         match t.physical() {
             // Two's complement of the appended value.
             #[allow(clippy::cast_possible_wrap)]
             PhysicalType::I64 => Value::from_physical(t, Physical::I64(raw as i64)),
             PhysicalType::F64 => Value::Float64(float_of(raw)),
             PhysicalType::Bool => Value::Bool(raw != 0),
-            PhysicalType::Text => Value::Text(self.text(c, raw)),
+            PhysicalType::Text => Value::Text(self.text(raw)),
             PhysicalType::Json => Value::Json(self.json_value(raw)),
         }
     }
 
-    /// The tail `[sealed, len)` filtered by `keep` and sorted by `(row, ts, index)`.
-    fn sorted_tail(&self, keep: impl Fn(&RunEntry) -> bool) -> Vec<RunEntry> {
+    /// The tail `[sealed, len)` sorted by `(row, ts, index)`.
+    fn sorted_tail(&self) -> Vec<RunEntry> {
         let mut tail: Vec<RunEntry> = (self.sealed..self.len)
             .map(|i| {
                 let (row, ts) = self.entry(i);
@@ -128,108 +115,9 @@ impl DeltaRoot {
                 #[allow(clippy::cast_possible_truncation)]
                 (row, ts, i as u32)
             })
-            .filter(keep)
             .collect();
         tail.sort_unstable();
         tail
-    }
-
-    /// Each row's newest entry in `(t0, ts]`, ascending row: `(row sequence, entry index)`.
-    fn newest(&self, ts: Timestamp) -> Vec<(u64, u32)> {
-        let (t0, at) = (self.segment.t0().get(), ts.get());
-        let visible = |e: &RunEntry| t0 < e.1 && e.1 <= at;
-        let tail = self.sorted_tail(visible);
-        let mut sources: Vec<&[RunEntry]> = self.runs.iter().map(|r| r.entries()).collect();
-        sources.push(&tail);
-        let mut out: Vec<(u64, u32)> = Vec::new();
-        // Within a row, entries come in (ts, index) order: the last one is the newest.
-        merge_sorted(&sources, visible, |(row, _, i)| match out.last_mut() {
-            Some(last) if last.0 == row => last.1 = i,
-            _ => out.push((row, i)),
-        });
-        out
-    }
-
-    /// ADR 0007 merge: segment rows without a visible delta version in `(t0, ts]`, plus each
-    /// row's newest such version unless a tombstone, plus the overlay; zone maps prune segment
-    /// blocks only. Same output as `oracle::DeltaStore::merge_scan`.
-    pub fn merge_scan(
-        &self,
-        ts: Timestamp,
-        columns: &[usize],
-        filter: Option<(usize, &ValueRange)>,
-        overlay: &Overlay,
-    ) -> (Batch, ScanStats) {
-        let changed = self
-            .newest(ts)
-            .into_iter()
-            .map(|(row, i)| {
-                let id = RowId::new(row);
-                (id, self.put(i as usize).then_some(i))
-            })
-            .collect();
-        merge_segment(&self.segment, self, changed, columns, filter, overlay)
-    }
-
-    /// Values of `ids` (each visible at `ts`) at `ts`, from the delta or the segment; `None`
-    /// if one is in neither (as the oracle; the caller then reads the row store). Ascending
-    /// ids are the cheap case (the segment search gallops forward); ids out of order are
-    /// answered the same, restarting the segment search. An id without an entry in the
-    /// generation costs one row-set test (O(1)), whatever the number of runs; an id with one,
-    /// one binary search per run plus, on the first such id, one pass over the tail.
-    pub fn fetch(&self, ts: Timestamp, ids: &[RowId], columns: &[usize]) -> Option<Batch> {
-        let (t0, at) = (self.segment.t0().get(), ts.get());
-        let mut tail: Option<SortedRun> = None;
-        let segment = &self.segment;
-        let mut out: Vec<Column> = columns
-            .iter()
-            .map(|c| segment.empty_column(*c, ids.len()))
-            .collect();
-        let mut from = 0;
-        let mut prev: Option<RowId> = None;
-        for id in ids {
-            // Ids out of order restart the segment search (the documented order is a cost
-            // contract only; the answer never depends on it).
-            if prev.is_some_and(|p| *id < p) {
-                from = 0;
-            }
-            prev = Some(*id);
-            // The newest source holding the row decides (log order = ts order).
-            let newest = self
-                .rows
-                .contains(id.sequence)
-                .then(|| {
-                    let tail = tail.get_or_insert_with(|| {
-                        SortedRun::new(self.sorted_tail(|e| e.1 <= at).into(), 0)
-                    });
-                    std::iter::once(&*tail)
-                        .chain(self.runs.iter().rev().map(|r| &**r))
-                        .find_map(|r| r.newest(id.sequence, at))
-                })
-                .flatten()
-                .filter(|(_, ts, _)| *ts > t0);
-            match newest {
-                Some((_, _, i)) if self.put(i as usize) => {
-                    for (col, c) in out.iter_mut().zip(columns) {
-                        Stored::push(self, i, *c, col);
-                    }
-                }
-                Some(_) => return None,
-                None => {
-                    from = segment.insertion_point(*id, from);
-                    if from == segment.len() || segment.row_id(from) != *id {
-                        return None;
-                    }
-                    for (col, c) in out.iter_mut().zip(columns) {
-                        segment.copy_slot(*c, from, col);
-                    }
-                }
-            }
-        }
-        Some(Batch {
-            row_ids: ids.to_vec(),
-            columns: out,
-        })
     }
 
     /// Entries with `ts ≤ t` (binary search: the log is in ts order).
@@ -269,30 +157,29 @@ impl DeltaRoot {
         next_merge(&self.runs, self.generation, policy)
     }
 
-    /// The newest entry of row `seq` with `t0 < ts ≤ at` (Phase 13b, the
-    /// tri-state an LSM source needs): `None` = no entry, `Some((t, None))` = a tombstone (the
-    /// search stops in older sources), `Some((t, Some(e)))` = entry `e` (see
-    /// [`DeltaRoot::values`]). An absent row costs one row-set test; else one pass over the
-    /// tail (at most `tail_bound` entries) and one binary search per run, newest first.
+    /// The newest entry of row `seq` with `ts ≤ at` (Phase 13b, the tri-state an LSM source
+    /// needs): `None` = no entry, `Some((t, None))` = a tombstone (the search stops in older
+    /// sources), `Some((t, Some(e)))` = entry `e` (see [`DeltaRoot::values`]). An absent row
+    /// costs one row-set test; else one pass over the tail (at most `tail_bound` entries) and
+    /// one binary search per run, newest first.
     pub fn newest_at(&self, seq: u64, at: Timestamp) -> Option<(Timestamp, Option<u32>)> {
         if !self.rows.contains(seq) {
             return None;
         }
-        let (t0, at) = (self.segment.t0().get(), at.get());
+        let at = at.get();
         let in_tail = (self.sealed..self.len)
             .filter_map(|i| {
                 let (row, ts) = self.entry(i);
-                (row == seq && t0 < ts && ts <= at).then_some((ts, i))
+                (row == seq && ts <= at).then_some((ts, i))
             })
             .max();
         // Log order = ts order: the tail is newer than every run, later runs newer than
         // earlier ones.
         let newest = in_tail.or_else(|| {
-            self.runs.iter().rev().find_map(|r| {
-                r.newest(seq, at)
-                    .filter(|(_, ts, _)| *ts > t0)
-                    .map(|(_, ts, i)| (ts, i as usize))
-            })
+            self.runs
+                .iter()
+                .rev()
+                .find_map(|r| r.newest(seq, at).map(|(_, ts, i)| (ts, i as usize)))
         })?;
         let (ts, i) = newest;
         // Entry indexes fit in u32 (asserted by the writer).
@@ -306,7 +193,7 @@ impl DeltaRoot {
     pub fn values(&self, entry: u32) -> Vec<Value> {
         let i = entry as usize;
         debug_assert!(self.put(i), "values of a put");
-        (0..self.segment.types().len())
+        (0..self.schema.types().len())
             .map(|c| self.value(c, i))
             .collect()
     }
@@ -318,13 +205,12 @@ impl DeltaRoot {
         self.value(c, entry as usize)
     }
 
-    /// Every entry of row `seq` with `ts > t0`, newest first: `(ts, None)` for a tombstone,
-    /// `(ts, Some(entry))` for a put (`retained_values`).
+    /// Every entry of row `seq`, newest first: `(ts, None)` for a tombstone, `(ts, Some(entry))`
+    /// for a put (`retained_values`).
     pub fn versions_of(&self, seq: u64) -> Vec<(Timestamp, Option<u32>)> {
         if !self.rows.contains(seq) {
             return Vec::new();
         }
-        let t0 = self.segment.t0().get();
         let mut out: Vec<(u64, u32)> = self
             .runs
             .iter()
@@ -343,52 +229,27 @@ impl DeltaRoot {
             #[allow(clippy::cast_possible_truncation)]
             (row == seq).then_some((ts, i as u32))
         }));
-        out.retain(|(ts, _)| *ts > t0);
         out.sort_unstable_by(|a, b| b.cmp(a));
         out.into_iter()
             .map(|(ts, i)| (Timestamp::new(ts), self.put(i as usize).then_some(i)))
             .collect()
     }
 
-    /// The entries with `ts > t0` of the rows after `after` (all rows for `None`), in `(row
-    /// ascending, ts descending)` order: a k-way merge of the runs and a sorted copy of the tail
-    /// (flushes and LSM scans).
+    /// The entries of the rows after `after` (all rows for `None`), in `(row ascending, ts
+    /// descending)` order: a k-way merge of the runs and a sorted copy of the tail (flushes and
+    /// LSM scans).
     pub fn cursor(&self, after: Option<u64>) -> DeltaCursor {
         DeltaCursor::new(self.clone(), after)
     }
 
-    /// The rows visible at `ts` (segment rows without a newer delta version in `(t0, ts]`, plus
-    /// each changed row's newest such version unless a tombstone), in ascending `RowId` order,
-    /// read in chunks (Phase 14: the source of a checkpoint's segment file). A [`DeltaCursor`]
-    /// (k-way merge of the runs and one sorted copy of the tail, at most `tail_bound` entries)
-    /// beside a segment position: no per-chunk work in the delta's size and no vector of every
-    /// changed row. Concatenated chunks equal [`DeltaRoot::merge_scan`] of every column at `ts`
-    /// without filter or overlay. `ts` must be covered (at or above the root's lower bound,
-    /// which is at or above the segment's `t0`).
-    pub fn merge_cursor(&self, ts: Timestamp) -> MergeCursor {
-        debug_assert!(
-            ts >= self.segment.t0(),
-            "a merge cursor below its segment's t0"
-        );
-        MergeCursor {
-            root: self.clone(),
-            delta: self.cursor(None),
-            at: ts.get(),
-            change: None,
-            decided: None,
-            delta_done: false,
-            pos: 0,
-        }
-    }
-
     /// Heap bytes of this root's structures (Phase 13b: counted against the write buffer): the
-    /// chunks, the overflow arenas and their values, the runs, the tail, the row set and the
-    /// shadow prefix. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
-    /// interning map is counted as one 32-byte slot per overflow string.
+    /// chunks, the arenas and their values, the runs, the tail, the row set and the shadow
+    /// prefix. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
+    /// interning map is counted as one 32-byte slot per string.
     pub fn heap_bytes(&self) -> usize {
         let ce = self.chunk_entries;
         let words = ce.div_ceil(64);
-        let columns = self.segment.types().len();
+        let columns = self.schema.types().len();
         let chunk = 16 * ce + 16 * words + columns * (8 * ce + 8 * words);
         let arena_slot = std::mem::size_of::<crate::sync::SetOnce<Arc<str>>>()
             .max(std::mem::size_of::<crate::sync::SetOnce<Json>>());
@@ -429,13 +290,11 @@ pub struct DeltaCursor {
     pos: Vec<usize>,
     /// The current row's entries, newest first.
     pending: VecDeque<(u64, u64, u32)>,
-    /// Entries passed over so far (yielded or skipped at or below `t0`): the work done.
-    visited: usize,
 }
 
 impl DeltaCursor {
     fn new(root: DeltaRoot, after: Option<u64>) -> Self {
-        let tail: Box<[RunEntry]> = root.sorted_tail(|_| true).into();
+        let tail: Box<[RunEntry]> = root.sorted_tail().into();
         let start = |e: &[RunEntry]| after.map_or(0, |a| e.partition_point(|x| x.0 <= a));
         let mut pos: Vec<usize> = root.runs.iter().map(|r| start(r.entries())).collect();
         pos.push(start(&tail));
@@ -444,7 +303,6 @@ impl DeltaCursor {
             tail,
             pos,
             pending: VecDeque::new(),
-            visited: 0,
         }
     }
 
@@ -455,10 +313,9 @@ impl DeltaCursor {
         }
     }
 
-    /// Gathers the next row's entries above `t0` into `pending` (none if every entry of the
-    /// row is at or below `t0`); false at the end. Visits that row's entries only.
+    /// Gathers the next row's entries into `pending`; false at the end. Visits that row's
+    /// entries only.
     fn gather(&mut self) -> bool {
-        let t0 = self.root.segment.t0().get();
         let row = (0..self.pos.len())
             .filter_map(|s| self.source(s).get(self.pos[s]).map(|e| e.0))
             .min();
@@ -470,30 +327,12 @@ impl DeltaCursor {
             let src = self.source(s);
             let from = self.pos[s];
             let n = src[from..].iter().take_while(|e| e.0 == row).count();
-            entries.extend(src[from..from + n].iter().filter(|e| e.1 > t0).copied());
+            entries.extend_from_slice(&src[from..from + n]);
             self.pos[s] = from + n;
-            self.visited += n;
         }
         entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
         self.pending.extend(entries);
         true
-    }
-
-    /// One bounded step: the next entry (`Some(Some(_))`), a row whose entries are all at or
-    /// below `t0` passed over (`Some(None)`), or the end (`None`).
-    fn step(&mut self) -> Option<Option<<Self as Iterator>::Item>> {
-        if self.pending.is_empty() && !self.gather() {
-            return None;
-        }
-        Some(self.pending.pop_front().map(|e| self.item(e)))
-    }
-
-    fn item(&self, (row, ts, i): (u64, u64, u32)) -> <Self as Iterator>::Item {
-        (
-            row,
-            Timestamp::new(ts),
-            self.root.put(i as usize).then_some(i),
-        )
     }
 }
 
@@ -501,11 +340,15 @@ impl Iterator for DeltaCursor {
     type Item = (u64, Timestamp, Option<u32>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(item) = self.step()? {
-                return Some(item);
-            }
+        if self.pending.is_empty() && !self.gather() {
+            return None;
         }
+        let (row, ts, i) = self.pending.pop_front()?;
+        Some((
+            row,
+            Timestamp::new(ts),
+            self.root.put(i as usize).then_some(i),
+        ))
     }
 }
 
@@ -518,157 +361,11 @@ impl std::fmt::Debug for DeltaCursor {
     }
 }
 
-/// The visible rows of a root at one snapshot in `RowId` order, chunk by chunk (see
-/// [`DeltaRoot::merge_cursor`]). Owns its root (a clone).
-pub struct MergeCursor {
-    root: DeltaRoot,
-    delta: DeltaCursor,
-    at: u64,
-    /// The next changed row and its newest version at `at` (`None`: a tombstone).
-    change: Option<(u64, Option<u32>)>,
-    /// The last changed row decided: its older entries are passed over.
-    decided: Option<u64>,
-    delta_done: bool,
-    /// The next segment position.
-    pos: usize,
-}
-
-impl MergeCursor {
-    /// Whether every row was returned: the next [`MergeCursor::next_chunk`] is empty.
-    pub fn is_done(&self) -> bool {
-        self.delta_done && self.change.is_none() && self.pos >= self.root.segment.len()
-    }
-
-    /// Up to `max` next rows with every column's value, in O(`max`) work (review of Phase 14
-    /// item 1, L3): the call stops once it returned `max` rows or its steps plus the delta
-    /// entries it gathered reach `max`. A step passes one segment row (returned or hidden by
-    /// a change) or one delta entry (returned, a tombstone, a version newer than the snapshot
-    /// or older than the row's deciding one); gathering takes one row's entries from every
-    /// run at once (those at or below `t0` are dropped there), so a call may exceed `max` by
-    /// one row's entries. A chunk may therefore be shorter than `max`, even empty, before the
-    /// end (a run of tombstones or hidden versions); the end is [`MergeCursor::is_done`].
-    /// With `max ≥ 1` every call makes progress.
-    pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)> {
-        self.chunk(max, None)
-    }
-
-    /// [`MergeCursor::next_chunk`] with only the values of `columns`, in that order (the
-    /// segment file writer's dictionary pass reads its `Text` columns only).
-    pub(crate) fn next_chunk_of(
-        &mut self,
-        max: usize,
-        columns: &[usize],
-    ) -> Vec<(RowId, Vec<Value>)> {
-        self.chunk(max, Some(columns))
-    }
-
-    fn chunk(&mut self, max: usize, columns: Option<&[usize]>) -> Vec<(RowId, Vec<Value>)> {
-        let segment_row = |root: &DeltaRoot, pos: usize| match columns {
-            None => root.segment.row(pos),
-            Some(cs) => cs.iter().map(|c| root.segment.value(*c, pos)).collect(),
-        };
-        let delta_row = |root: &DeltaRoot, e: u32| match columns {
-            None => root.values(e),
-            Some(cs) => cs.iter().map(|c| root.value(*c, e as usize)).collect(),
-        };
-        let mut out = Vec::with_capacity(max.min(4_096));
-        let visited = self.delta.visited;
-        let mut steps = 0usize;
-        while out.len() < max && steps + (self.delta.visited - visited) < max {
-            steps += 1;
-            if self.change.is_none() && !self.delta_done {
-                match self.delta.step() {
-                    None => self.delta_done = true,
-                    // A row's entries come newest first: the first one at or below `at`
-                    // decides; the newer ones and the older ones are passed over.
-                    Some(Some((row, ts, entry)))
-                        if self.decided != Some(row) && ts.get() <= self.at =>
-                    {
-                        self.decided = Some(row);
-                        self.change = Some((row, entry));
-                    }
-                    Some(_) => continue,
-                }
-            }
-            let segment = &self.root.segment;
-            let seg_next = (self.pos < segment.len()).then(|| segment.row_id(self.pos));
-            match (seg_next, self.change) {
-                (None, None) => break,
-                (Some(id), None) => {
-                    out.push((id, segment_row(&self.root, self.pos)));
-                    self.pos += 1;
-                }
-                (Some(id), Some((row, _))) if id.sequence < row => {
-                    out.push((id, segment_row(&self.root, self.pos)));
-                    self.pos += 1;
-                }
-                (seg_next, Some((row, entry))) => {
-                    // The changed row hides its segment version.
-                    if seg_next.is_some_and(|id| id.sequence == row) {
-                        self.pos += 1;
-                    }
-                    self.change = None;
-                    if let Some(e) = entry {
-                        out.push((RowId::new(row), delta_row(&self.root, e)));
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
-impl std::fmt::Debug for MergeCursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MergeCursor")
-            .field("root", &self.root)
-            .field("at", &self.at)
-            .field("pos", &self.pos)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Stored for DeltaRoot {
-    /// An entry index.
-    type Slot = u32;
-
-    fn matches(&self, slot: u32, c: usize, range: &ValueRange) -> bool {
-        range.matches(&self.value(c, slot as usize))
-    }
-
-    fn push(&self, slot: u32, c: usize, out: &mut Column) {
-        let i = slot as usize;
-        let Some(raw) = self.raw(c, i) else {
-            out.push(&Value::Null);
-            return;
-        };
-        match &mut out.data {
-            #[allow(clippy::cast_possible_wrap)]
-            ColumnVec::Int64(v) => v.push(raw as i64),
-            ColumnVec::Float64(v) => v.push(float_of(raw)),
-            ColumnVec::Bool(v) => v.push(raw != 0),
-            // Segment codes stay; overflow strings get a code of the output column.
-            #[allow(clippy::cast_possible_truncation)]
-            ColumnVec::Dict(d) if raw < d.dict.len() as u64 => d.codes.push(raw as u32),
-            ColumnVec::Dict(d) => {
-                let code = d.code_of(&self.text(c, raw));
-                d.codes.push(code);
-            }
-            ColumnVec::Text(_) | ColumnVec::Json(_) => {
-                out.push(&self.value(c, i));
-                return;
-            }
-        }
-        out.validity.push(true);
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
-    use std::ops::Bound;
 
-    use nexdb_core::{ColumnId, DataType};
+    use nexdb_core::{DataType, RowId};
     use proptest::prelude::*;
 
     use super::*;
@@ -691,8 +388,12 @@ pub(crate) mod tests {
         Timestamp::new(n)
     }
 
-    /// Values of a column type; `text` is the alphabet of `Text` values (segment strings use
-    /// `a-d`, delta strings `a-f`, so some delta strings overflow the segment dictionary).
+    /// The schema of the five types.
+    pub(crate) fn schema() -> Arc<MemSchema> {
+        Arc::new(MemSchema::new(&TYPES))
+    }
+
+    /// Values of a column type; `text` is the alphabet of `Text` values.
     fn value_of(t: DataType, text: &'static str) -> BoxedStrategy<Value> {
         let v = match t {
             DataType::Int64 => prop_oneof![-4i64..4, Just(i64::MIN), Just(i64::MAX)]
@@ -706,7 +407,7 @@ pub(crate) mod tests {
             DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":2}")]
                 .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
                 .boxed(),
-            t => crate::segment::tests::new_type_value(t),
+            t => unreachable!("{t:?} is not one of the test types"),
         };
         prop_oneof![1 => Just(Value::Null), 4 => v].boxed()
     }
@@ -720,57 +421,6 @@ pub(crate) mod tests {
         prop_oneof![1 => Just(None), 3 => row("[a-f]{0,2}").prop_map(Some)]
     }
 
-    pub(crate) fn filter() -> impl Strategy<Value = Option<(usize, ValueRange)>> {
-        let bound = |v: BoxedStrategy<Value>| {
-            prop_oneof![
-                Just(Bound::Unbounded),
-                v.clone().prop_map(Bound::Included),
-                v.prop_map(Bound::Excluded),
-            ]
-        };
-        let non_null = |t: DataType| {
-            value_of(t, "[a-f]{0,2}")
-                .prop_filter("bound", |v| *v != Value::Null)
-                .boxed()
-        };
-        let on = |c: usize, t: DataType| {
-            (bound(non_null(t)), bound(non_null(t))).prop_map(move |(lower, upper)| {
-                Some((
-                    c,
-                    ValueRange {
-                        column: ColumnId::new(c as u16),
-                        lower,
-                        upper,
-                    },
-                ))
-            })
-        };
-        prop_oneof![
-            Just(None),
-            on(0, DataType::Int64),
-            on(1, DataType::Text),
-            on(2, DataType::Float64),
-            on(3, DataType::Bool),
-        ]
-    }
-
-    /// A segment at `t0` over rows with even sequence numbers.
-    pub(crate) fn segment_at(t0: u64, base: Vec<Vec<Value>>, block: usize) -> Arc<Segment> {
-        Arc::new(Segment::build(
-            ts(t0),
-            &TYPES,
-            block,
-            base.into_iter()
-                .enumerate()
-                .map(|(i, v)| (id(2 * i as u64), v))
-                .collect(),
-        ))
-    }
-
-    fn segment(base: Vec<Vec<Value>>, block: usize) -> Arc<Segment> {
-        segment_at(5, base, block)
-    }
-
     /// One commit per element, at ts 6, 7, ...: distinct rows, each a version.
     pub(crate) fn commits() -> impl Strategy<Value = Vec<BTreeMap<u64, Option<Vec<Value>>>>> {
         prop::collection::vec(
@@ -779,67 +429,76 @@ pub(crate) mod tests {
         )
     }
 
-    /// Checks `root` against the oracle `d` (over `seg`, which may differ from the root's
-    /// segment after a compaction) at every `T` from `from` to `last + 1`: merge scans with
-    /// `columns`, `filter` and `overlay` (rows, and statistics if `stats`), fetches of the
-    /// visible rows and a refused fetch.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn check_reads(
-        root: &DeltaRoot,
-        d: &DeltaStore,
-        seg: &Segment,
-        (from, last): (u64, u64),
-        columns: &[usize],
-        filter: Option<(usize, &ValueRange)>,
-        overlay: &Overlay,
-        stats: bool,
-    ) -> Result<(), TestCaseError> {
-        for t in from..=last + 1 {
-            let (expected, expected_stats) = d.merge_scan(seg, ts(t), columns, filter, overlay);
-            let (batch, got_stats) = root.merge_scan(ts(t), columns, filter, overlay);
-            prop_assert_eq!(batch.rows(), expected.rows(), "scan at {}", t);
-            if stats {
-                prop_assert_eq!(got_stats, expected_stats);
+    /// The rows of `root` visible at `t` (each row's newest entry at or below `t`, unless a
+    /// tombstone), in row order, read through a cursor.
+    pub(crate) fn visible_at(root: &DeltaRoot, t: Timestamp) -> Vec<(u64, Vec<Value>)> {
+        let mut out = Vec::new();
+        let mut decided = None;
+        for (row, vts, entry) in root.cursor(None) {
+            if decided == Some(row) || vts > t {
+                continue;
             }
-            let all: Vec<usize> = (0..TYPES.len()).collect();
-            let (visible, _) = d.merge_scan(seg, ts(t), &all, None, &Overlay::new());
-            let fetched = root.fetch(ts(t), &visible.row_ids, columns);
-            prop_assert_eq!(
-                fetched.map(|b| b.rows()),
-                d.fetch(seg, ts(t), &visible.row_ids, columns)
-                    .map(|b| b.rows())
-            );
-            if let Some(gone) = (0..42)
-                .map(id)
-                .find(|r| visible.row_ids.binary_search(r).is_err())
-            {
-                prop_assert!(root.fetch(ts(t), &[gone], columns).is_none());
+            decided = Some(row);
+            if let Some(e) = entry {
+                out.push((row, root.values(e)));
             }
+        }
+        out
+    }
+
+    /// Phase 13b item 3: `newest_at`, `values`, `versions_of` and `cursor` of `root` equal the
+    /// oracle `d` for every row and snapshot.
+    fn check_lsm_reads(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
+        let chains: BTreeMap<u64, Vec<crate::oracle::DeltaVersion>> =
+            d.versions().map(|(r, chain)| (r.sequence, chain)).collect();
+        let resolve = |v: Option<u32>| v.map(|e| root.values(e));
+        for r in 0..42u64 {
+            let chain = chains.get(&r).cloned().unwrap_or_default();
+            for t in 0..=last + 1 {
+                let expected = chain.iter().rev().find(|(vts, _)| vts.get() <= t).cloned();
+                let got = root.newest_at(r, ts(t)).map(|(vt, e)| (vt, resolve(e)));
+                prop_assert_eq!(got, expected, "row {} at {}", r, t);
+            }
+            let versions: Vec<_> = root
+                .versions_of(r)
+                .into_iter()
+                .map(|(vt, e)| (vt, resolve(e)))
+                .collect();
+            let expected: Vec<_> = chain.iter().rev().cloned().collect();
+            prop_assert_eq!(versions, expected, "versions of {}", r);
+        }
+        let flat: Vec<(u64, Timestamp, Option<Vec<Value>>)> = chains
+            .iter()
+            .flat_map(|(r, chain)| chain.iter().rev().map(move |(vt, v)| (*r, *vt, v.clone())))
+            .collect();
+        for after in std::iter::once(None).chain((0..43).map(Some)) {
+            let got: Vec<_> = root
+                .cursor(after)
+                .map(|(r, vt, e)| (r, vt, resolve(e)))
+                .collect();
+            let expected: Vec<_> = flat
+                .iter()
+                .filter(|(r, _, _)| after.is_none_or(|a| *r > a))
+                .cloned()
+                .collect();
+            prop_assert_eq!(got, expected, "cursor after {:?}", after);
+        }
+        for t in 0..=last + 1 {
+            let expected: Vec<_> = d
+                .visible_at(ts(t))
+                .into_iter()
+                .map(|(r, v)| (r.sequence, v))
+                .collect();
+            prop_assert_eq!(visible_at(root, ts(t)), expected, "visible at {}", t);
         }
         Ok(())
     }
 
-    /// [`check_reads`] from `T0` with statistics, plus the counts: `version_count`,
-    /// `entries_at_or_below` and `reclaimable_at` (the entries the oracle's prune drops).
-    fn check(
-        root: &DeltaRoot,
-        d: &DeltaStore,
-        last: u64,
-        columns: &[usize],
-        filter: Option<(usize, &ValueRange)>,
-        overlay: &Overlay,
-    ) -> Result<(), TestCaseError> {
+    /// [`check_lsm_reads`] plus the counts: `version_count`, `entries_at_or_below` and
+    /// `reclaimable_at` (the entries the oracle's prune drops).
+    fn check(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
         prop_assert_eq!(root.version_count(), d.version_count());
-        check_reads(
-            root,
-            d,
-            &root.segment,
-            (5, last),
-            columns,
-            filter,
-            overlay,
-            true,
-        )?;
+        check_lsm_reads(root, d, last)?;
         for t in 0..=last + 1 {
             let at_or_below = d
                 .versions()
@@ -882,36 +541,35 @@ pub(crate) mod tests {
     proptest! {
         #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
 
-        /// Phase 11 exit criterion 3 (without swaps): the delta log answers every scan and
-        /// fetch like the oracle on random histories with seals and tiered run merges at
-        /// random points (installed at once, later, or never), for every snapshot, from the
-        /// final root and from roots loaded earlier.
+        /// Phase 11 exit criterion 3 and Phase 13b item 3 (Phase 25b: the reads of the LSM
+        /// memtable, the segment merge deleted): the delta log answers every read like the
+        /// oracle on random histories with seals and tiered run merges at random points
+        /// (installed at once, later, or never), for every row and snapshot, from the final
+        /// root and from roots loaded earlier; `heap_bytes` grows with the log.
         #[test]
         fn delta_log_equals_the_oracle(
-            base in prop::collection::vec(row("[a-d]{0,2}"), 0..60),
-            block in prop_oneof![Just(1usize), Just(4), Just(1024)],
             chunk_entries in 1usize..=8,
             tail_bound in 1usize..=8,
             fan_in in 2usize..=4,
             commits in commits(),
             steps in prop::collection::vec(0u8..6, 30),
-            columns in prop::collection::vec(0usize..5, 0..6),
-            filter in filter(),
-            own in prop::collection::btree_map(0u64..42, version(), 0..6),
         ) {
-            let seg = segment(base, block);
-            let mut w = DeltaWriter::new(seg.clone(), 0, chunk_entries, tail_bound);
-            let mut d = DeltaStore::for_segment(&seg);
+            let mut w = DeltaWriter::new(schema(), 0, chunk_entries, tail_bound);
+            let mut d = DeltaStore::new(&TYPES);
             let policy = RunMergePolicy { fan_in };
             let mut saved: Vec<(DeltaRoot, DeltaStore, u64)> = Vec::new();
             let mut pending: Vec<MergedRun> = Vec::new();
             let mut last = 5;
+            let mut heap = w.root().heap_bytes();
             for (k, commit) in commits.iter().enumerate() {
                 last = 6 + k as u64;
                 for (r, v) in commit {
                     w.append(id(*r), ts(last), v.as_deref());
                     d.apply(id(*r), ts(last), v.as_deref());
                 }
+                let now = w.root().heap_bytes();
+                prop_assert!(now >= heap, "heap bytes {} after {}", now, heap);
+                heap = now;
                 match steps[k] {
                     // Merge now.
                     0 | 1 => {
@@ -930,117 +588,22 @@ pub(crate) mod tests {
                     _ => {}
                 }
             }
-            let overlay: Overlay = own.into_iter().map(|(r, v)| (id(r), v)).collect();
-            let f = filter.as_ref().map(|(c, r)| (*c, r));
-            check(&w.root(), &d, last, &columns, f, &overlay)?;
+            check(&w.root(), &d, last)?;
             for (root, d, last) in &saved {
-                check(root, d, *last, &columns, f, &overlay)?;
+                check(root, d, *last)?;
             }
             drain_merges(&mut w, policy)?;
-            check(&w.root(), &d, last, &columns, f, &Overlay::new())?;
+            check(&w.root(), &d, last)?;
             prop_assert!(w.seal_stats().max_sorted <= tail_bound);
             prop_assert!(w.root().tail_len() < tail_bound);
         }
     }
 
-    /// Phase 13b item 3: `newest_at`, `values`, `versions_of` and `cursor` of `root` equal the
-    /// oracle `d` (versions after the segment's `t0`) for every row and snapshot.
-    fn check_lsm_reads(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
-        let chains: BTreeMap<u64, Vec<crate::oracle::DeltaVersion>> =
-            d.versions().map(|(r, chain)| (r.sequence, chain)).collect();
-        let resolve = |v: Option<u32>| v.map(|e| root.values(e));
-        for r in 0..42u64 {
-            let chain = chains.get(&r).cloned().unwrap_or_default();
-            for t in 0..=last + 1 {
-                let expected = chain.iter().rev().find(|(vts, _)| vts.get() <= t).cloned();
-                let got = root.newest_at(r, ts(t)).map(|(vt, e)| (vt, resolve(e)));
-                prop_assert_eq!(got, expected, "row {} at {}", r, t);
-            }
-            let versions: Vec<_> = root
-                .versions_of(r)
-                .into_iter()
-                .map(|(vt, e)| (vt, resolve(e)))
-                .collect();
-            let expected: Vec<_> = chain.iter().rev().cloned().collect();
-            prop_assert_eq!(versions, expected, "versions of {}", r);
-        }
-        let flat: Vec<(u64, Timestamp, Option<Vec<Value>>)> = chains
-            .iter()
-            .flat_map(|(r, chain)| chain.iter().rev().map(move |(vt, v)| (*r, *vt, v.clone())))
-            .collect();
-        for after in std::iter::once(None).chain((0..43).map(Some)) {
-            let got: Vec<_> = root
-                .cursor(after)
-                .map(|(r, vt, e)| (r, vt, resolve(e)))
-                .collect();
-            let expected: Vec<_> = flat
-                .iter()
-                .filter(|(r, _, _)| after.is_none_or(|a| *r > a))
-                .cloned()
-                .collect();
-            prop_assert_eq!(got, expected, "cursor after {:?}", after);
-        }
-        Ok(())
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
-
-        /// Phase 13b item 3: the delta-log read additions answer like the oracle on random
-        /// histories with seals and tiered run merges at random points, over an empty segment
-        /// at `t0 = 0` (the LSM memtable) and over a segment with rows at `t0 = 5`, from the
-        /// final root and from roots loaded earlier; `heap_bytes` grows with the log.
-        #[test]
-        fn lsm_reads_equal_the_oracle(
-            with_base in any::<bool>(),
-            base in prop::collection::vec(row("[a-d]{0,2}"), 0..20),
-            chunk_entries in 1usize..=8,
-            tail_bound in 1usize..=8,
-            fan_in in 2usize..=4,
-            commits in commits(),
-            steps in prop::collection::vec(0u8..5, 30),
-        ) {
-            let seg = if with_base { segment(base, 4) } else { segment_at(0, Vec::new(), 4) };
-            let mut w = DeltaWriter::new(seg.clone(), 0, chunk_entries, tail_bound);
-            let mut d = DeltaStore::for_segment(&seg);
-            let policy = RunMergePolicy { fan_in };
-            let mut saved = Vec::new();
-            let mut last = 5;
-            let mut heap = w.root().heap_bytes();
-            for (k, commit) in commits.iter().enumerate() {
-                last = 6 + k as u64;
-                for (r, v) in commit {
-                    w.append(id(*r), ts(last), v.as_deref());
-                    d.apply(id(*r), ts(last), v.as_deref());
-                }
-                let now = w.root().heap_bytes();
-                prop_assert!(now >= heap, "heap bytes {} after {}", now, heap);
-                heap = now;
-                match steps[k] {
-                    0 | 1 => {
-                        if let Some(m) = w.root().merge_runs(policy) {
-                            prop_assert!(w.install_merged_run(m));
-                        }
-                    }
-                    2 => saved.push((w.root(), d.clone(), last)),
-                    _ => {}
-                }
-            }
-            check_lsm_reads(&w.root(), &d, last)?;
-            for (root, d, last) in &saved {
-                check_lsm_reads(root, d, *last)?;
-            }
-            drain_merges(&mut w, policy)?;
-            check_lsm_reads(&w.root(), &d, last)?;
-        }
-    }
-
-    /// `heap_bytes` follows real sizes: 10 000 entries of five columns with distinct overflow
-    /// strings cost at least the chunk slots and the strings, and at most a few times that.
+    /// `heap_bytes` follows real sizes: 10 000 entries of five columns with distinct strings
+    /// cost at least the chunk slots and the strings, and at most a few times that.
     #[test]
     fn heap_bytes_is_proportional() {
-        let seg = segment_at(0, Vec::new(), 4);
-        let mut w = DeltaWriter::new(seg, 0, 1_024, 1_024);
+        let mut w = DeltaWriter::new(schema(), 0, 1_024, 1_024);
         let empty = w.root().heap_bytes();
         for n in 0..10_000u64 {
             let mut v = image(n);
@@ -1053,17 +616,16 @@ pub(crate) mod tests {
         assert!(h >= floor && h <= 4 * floor, "{h} vs {floor}");
     }
 
-    /// Review of 13b items 2–3 (2026-11-03): an LSM memtable over an empty segment gets sparse
-    /// updates of old rows. The row set's heap follows the distinct rows touched, not the
-    /// largest sequence: at most a page and one inner node per level per touched row, so ten
-    /// times the rows cost about ten times the bytes, and a hundredfold wider spread adds only
-    /// levels; dense rows share their pages and nodes.
+    /// Review of 13b items 2–3 (2026-11-03): an LSM memtable gets sparse updates of old rows.
+    /// The row set's heap follows the distinct rows touched, not the largest sequence: at most
+    /// a page and one inner node per level per touched row, so ten times the rows cost about
+    /// ten times the bytes, and a hundredfold wider spread adds only levels; dense rows share
+    /// their pages and nodes.
     #[test]
     fn row_set_heap_follows_rows_touched() {
         use crate::log::{INNER_BYTES, PAGE_BYTES, RowSet};
         let set_of = |rows: &mut dyn Iterator<Item = u64>| {
-            let seg = segment_at(0, Vec::new(), 4);
-            let mut w = DeltaWriter::new(seg, 0, 64, 64);
+            let mut w = DeltaWriter::new(schema(), 0, 64, 64);
             for r in rows {
                 w.append(id(r), ts(6), None);
             }
@@ -1104,28 +666,17 @@ pub(crate) mod tests {
         #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
 
         /// Bisect fix (2026-11-03): with rows spread over many row-set pages (added out of
-        /// order), scans and fetches equal the oracle at every snapshot, from the final root
-        /// (after run merges) and from a root loaded halfway, and the row set holds exactly
-        /// the rows with an entry.
+        /// order), every row's newest entry at every snapshot equals the oracle's, from the
+        /// final root (after run merges) and from a root loaded halfway, and the row set holds
+        /// exactly the rows with an entry.
         #[test]
         fn sparse_rows_equal_the_oracle(
-            base in prop::collection::vec(row("[a-d]{0,2}"), 0..30),
             chunk_entries in 1usize..=4,
             tail_bound in 1usize..=4,
             commits in commits(),
-            columns in prop::collection::vec(0usize..5, 0..6),
         ) {
-            let seg = Arc::new(Segment::build(
-                ts(5),
-                &TYPES,
-                4,
-                base.into_iter()
-                    .enumerate()
-                    .map(|(i, v)| (id(spread(2 * i as u64)), v))
-                    .collect(),
-            ));
-            let mut w = DeltaWriter::new(seg.clone(), 0, chunk_entries, tail_bound);
-            let mut d = DeltaStore::for_segment(&seg);
+            let mut w = DeltaWriter::new(schema(), 0, chunk_entries, tail_bound);
+            let mut d = DeltaStore::new(&TYPES);
             let mut saved = None;
             let mut last = 5;
             for (k, commit) in commits.iter().enumerate() {
@@ -1149,39 +700,46 @@ pub(crate) mod tests {
                 );
             }
             prop_assert!(root.rows.pages() <= held.len());
-            check_reads(&root, &d, &seg, (5, last), &columns, None, &Overlay::new(), true)?;
+            let check_newest = |root: &DeltaRoot, d: &DeltaStore, last: u64| {
+                for t in 0..=last + 1 {
+                    let expected: BTreeMap<u64, Option<Vec<Value>>> = d
+                        .versions()
+                        .filter_map(|(r, chain)| {
+                            let newest = chain.into_iter().rev().find(|(vts, _)| vts.get() <= t)?;
+                            Some((r.sequence, newest.1))
+                        })
+                        .collect();
+                    for r in (0..42).map(spread) {
+                        let got = root
+                            .newest_at(r, ts(t))
+                            .map(|(_, e)| e.map(|e| root.values(e)));
+                        prop_assert_eq!(got, expected.get(&r).cloned(), "row {} at {}", r, t);
+                    }
+                }
+                Ok(())
+            };
+            check_newest(&root, &d, last)?;
             if let Some((root, d, last)) = saved {
-                check_reads(&root, &d, &seg, (5, last), &columns, None, &Overlay::new(), true)?;
+                check_newest(&root, &d, last)?;
             }
         }
     }
 
-    /// Review of the bisect fix (2026-11-03): a fetch answers ids in any order like the
-    /// ascending fetch (the old row-set cursor assumed ascending ids and could return stale
-    /// segment values otherwise), and the row set grows its tree at the top (2 slots per inner
-    /// node and pages of 64 rows in tests) with one page per touched 64 rows.
+    /// Review of the bisect fix (2026-11-03): rows asked in any order are answered like the
+    /// ascending order (the old row-set cursor assumed ascending ids), and the row set grows
+    /// its tree at the top (2 slots per inner node and pages of 64 rows in tests) with one page
+    /// per touched 64 rows.
     #[test]
-    fn fetch_in_any_order_and_row_set_growth() {
-        let base: Vec<Vec<Value>> = (0..200)
-            .map(|n| {
-                let mut r = vec![Value::Null; 5];
-                r[0] = Value::Int64(-n);
-                r
-            })
-            .collect();
-        // Segment rows 0, 2, ..., 398.
-        let seg = segment(base, 4);
-        let mut w = DeltaWriter::new(seg, 0, 4, 3);
-        let mut d = DeltaStore::for_segment(&w.root().segment);
+    fn reads_in_any_order_and_row_set_growth() {
+        let mut w = DeltaWriter::new(schema(), 0, 4, 3);
         let mut t = 6;
         // Pages 0, 2, 3, 6, ...: the tree grows from 1 to 2 (row 130) and 3 (row 398) levels.
         for r in [0u64, 130, 200, 398, 64, 2, 396] {
             w.append(id(r), ts(t), Some(&image(r)));
-            d.apply(id(r), ts(t), Some(&image(r)));
             t += 1;
         }
         let root = w.root();
-        // Rows 0..=398 span 7 pages, rows 0, 2, 64, 130, 200, 396, 398 touch pages 0, 1, 2, 3, 6.
+        // Rows 0, 2, 64, 130, 200, 396, 398 touch pages 0, 1, 2, 3, 6.
         assert_eq!(root.rows.pages(), 5);
         assert_eq!(root.rows.height(), 3, "grown to the page of row 398");
         // Roots of heights 1, 2, 3; the level-1 node of pages 2–3; the path to page 6.
@@ -1193,27 +751,24 @@ pub(crate) mod tests {
                 "row {r}"
             );
         }
-        let all = [0, 1, 2, 3, 4];
-        let ascending: Vec<RowId> = [0u64, 2, 4, 64, 130, 200, 202, 396, 398]
+        let read = |r: u64| {
+            root.newest_at(r, ts(t))
+                .map(|(_, e)| root.values(e.expect("a put")))
+        };
+        let ascending: Vec<_> = [0u64, 2, 4, 64, 130, 200, 202, 396, 398]
             .into_iter()
-            .map(id)
+            .map(|r| (r, read(r)))
             .collect();
-        let expected = root.fetch(ts(t), &ascending, &all).unwrap();
-        assert_eq!(
-            expected.rows(),
-            d.fetch(&root.segment, ts(t), &ascending, &all)
-                .unwrap()
-                .rows()
-        );
-        let shuffled: Vec<RowId> = [398u64, 4, 200, 0, 396, 130, 2, 202, 64]
+        for (r, v) in &ascending {
+            let held = [0, 2, 64, 130, 200, 396, 398].contains(r);
+            assert_eq!(v.clone(), held.then(|| image(*r)), "row {r}");
+        }
+        let mut shuffled: Vec<_> = [398u64, 4, 200, 0, 396, 130, 2, 202, 64]
             .into_iter()
-            .map(id)
+            .map(|r| (r, read(r)))
             .collect();
-        let got = root.fetch(ts(t), &shuffled, &all).unwrap();
-        let mut rows = got.rows();
-        rows.sort_by_key(|(i, _)| *i);
-        assert_eq!(rows, expected.rows());
-        assert_eq!(got.row_ids, shuffled);
+        shuffled.sort_by_key(|(r, _)| *r);
+        assert_eq!(shuffled, ascending);
     }
 
     pub(crate) fn image(n: u64) -> Vec<Value> {
@@ -1226,67 +781,18 @@ pub(crate) mod tests {
         ]
     }
 
-    /// Review of Phase 14 item 1 (L3): tombstones and versions newer than the snapshot count
-    /// toward a `next_chunk` call's work, so a stretch of them returns short (even empty)
-    /// chunks before the end instead of one call passing the whole delta.
-    #[test]
-    fn merge_cursor_calls_are_bounded_by_max() {
-        let seg = segment((0..1_000).map(image).collect(), 64);
-        let mut live = DeltaWriter::new(seg, 0, 64, 256);
-        // Rows 0, 2, .., 1 998 (the segment) deleted at 6; 400 inserts at 7, above the snapshot.
-        for n in 0..1_000 {
-            live.append(id(2 * n), ts(6), None);
-        }
-        for n in 0..400 {
-            live.append(id(1 + 2 * n), ts(7), Some(&image(n)));
-        }
-        let root = live.root();
-        let mut cursor = root.merge_cursor(ts(6));
-        let mut calls = 0;
-        while !cursor.is_done() {
-            assert!(
-                cursor.next_chunk(10).is_empty(),
-                "every row is deleted at 6"
-            );
-            calls += 1;
-        }
-        // 1 000 segment rows, 1 000 tombstones and 400 newer versions, at most 10 per call.
-        assert!(calls >= 240, "{calls} calls");
-        let mut cursor = root.merge_cursor(ts(7));
-        let mut got = Vec::new();
-        while !cursor.is_done() {
-            let chunk = cursor.next_chunk(10);
-            assert!(chunk.len() <= 10);
-            got.extend(chunk);
-        }
-        assert_eq!(got.len(), 400);
-    }
-
     /// A root loaded before 100 appends, seals and run merges still answers as before.
     #[test]
     fn a_root_does_not_change_when_the_writer_moves_on() {
-        let seg = segment(
-            (0..10)
-                .map(|n| {
-                    let mut r = vec![Value::Null; 5];
-                    r[0] = Value::Int64(n);
-                    r
-                })
-                .collect(),
-            4,
-        );
-        let mut w = DeltaWriter::new(seg.clone(), 7, 4, 3);
-        let mut d = DeltaStore::for_segment(&seg);
+        let mut w = DeltaWriter::new(schema(), 7, 4, 3);
+        let mut d = DeltaStore::new(&TYPES);
         for t in 6..20u64 {
             let values = (t % 3 != 0).then(|| image(t));
             w.append(id(t % 7), ts(t), values.as_deref());
             d.apply(id(t % 7), ts(t), values.as_deref());
         }
         let root = w.root();
-        let all = [0, 1, 2, 3, 4];
-        let before: Vec<_> = (5..21)
-            .map(|t| root.merge_scan(ts(t), &all, None, &Overlay::new()).0)
-            .collect();
+        let before: Vec<_> = (5..21).map(|t| visible_at(&root, ts(t))).collect();
         for t in 20..120u64 {
             w.append(id(t % 13), ts(t), Some(&image(t * 3)));
             if let Some(m) = w.root().merge_runs(RunMergePolicy { fan_in: 2 }) {
@@ -1296,10 +802,14 @@ pub(crate) mod tests {
         assert!(w.seal_stats().seals > 30);
         assert!(w.root().run_tiers().iter().any(|t| *t > 1), "merged");
         for (t, expected) in (5..21).zip(&before) {
-            let (now, _) = root.merge_scan(ts(t), &all, None, &Overlay::new());
+            let now = visible_at(&root, ts(t));
             assert_eq!(&now, expected, "at {t}");
-            let (oracle, _) = d.merge_scan(&seg, ts(t), &all, None, &Overlay::new());
-            assert_eq!(now.rows(), oracle.rows());
+            let oracle: Vec<_> = d
+                .visible_at(ts(t))
+                .into_iter()
+                .map(|(r, v)| (r.sequence, v))
+                .collect();
+            assert_eq!(now, oracle);
         }
         assert_eq!(root.version_count(), 14);
         assert_eq!(root.generation, 7);
@@ -1308,8 +818,7 @@ pub(crate) mod tests {
     /// A merge installs only if its inputs are still present and the generation matches.
     #[test]
     fn stale_merges_are_refused() {
-        let seg = segment(Vec::new(), 4);
-        let mut w = DeltaWriter::new(seg.clone(), 1, 2, 1);
+        let mut w = DeltaWriter::new(schema(), 1, 2, 1);
         for t in 6..10 {
             w.append(id(t), ts(t), None);
         }
@@ -1320,7 +829,7 @@ pub(crate) mod tests {
         assert!(w.install_merged_run(first));
         assert!(!w.install_merged_run(again), "inputs replaced already");
         assert_eq!(w.root().run_tiers(), vec![1, 0, 0]);
-        let mut other = DeltaWriter::new(seg, 2, 2, 1);
+        let mut other = DeltaWriter::new(schema(), 2, 2, 1);
         for t in 6..8 {
             other.append(id(t), ts(t), None);
         }
@@ -1333,8 +842,7 @@ pub(crate) mod tests {
     /// boundaries, and `entries_at_or_below` follows the timestamps.
     #[test]
     fn reclaimable_entries_follow_the_horizon() {
-        let seg = segment(Vec::new(), 4);
-        let mut w = DeltaWriter::new(seg, 0, 3, 8);
+        let mut w = DeltaWriter::new(schema(), 0, 3, 8);
         // Row 1 at 6, 7, 9; row 2 at 7, 8; row 3 at 9.
         for (r, t) in [(1, 6), (1, 7), (2, 7), (2, 8), (1, 9), (3, 9)] {
             w.append(id(r), ts(t), None);
@@ -1349,20 +857,10 @@ pub(crate) mod tests {
         assert_eq!(at(100), (6, 3));
     }
 
-    /// Text overflow strings are stored once per generation.
+    /// Strings are stored once per generation.
     #[test]
-    fn overflow_strings_are_interned() {
-        let seg = segment(
-            vec![vec![
-                Value::Null,
-                Value::text("a"),
-                Value::Null,
-                Value::Null,
-                Value::Null,
-            ]],
-            4,
-        );
-        let mut w = DeltaWriter::new(seg, 0, 2, 4);
+    fn strings_are_interned() {
+        let mut w = DeltaWriter::new(schema(), 0, 2, 4);
         let text = |s: &str| {
             vec![
                 Value::Null,
@@ -1372,19 +870,17 @@ pub(crate) mod tests {
                 Value::Null,
             ]
         };
-        for (t, s) in [(6, "a"), (7, "zz"), (8, "zz"), (9, "y")] {
+        for (t, s) in [(6, "a"), (7, "zz"), (8, "zz"), (9, "y"), (10, "a")] {
             w.append(id(t), ts(t), Some(&text(s)));
         }
         let root = w.root();
-        assert_eq!(root.text_len, 2, "zz and y");
-        let (batch, _) = root.merge_scan(ts(9), &[1], None, &Overlay::new());
+        assert_eq!(root.text_len, 3, "a, zz and y");
         assert_eq!(
-            batch
-                .rows()
+            visible_at(&root, ts(10))
                 .into_iter()
-                .map(|(_, v)| v[0].clone())
+                .map(|(_, v)| v[1].clone())
                 .collect::<Vec<_>>(),
-            ["a", "a", "zz", "zz", "y"].map(Value::text)
+            ["a", "zz", "zz", "y", "a"].map(Value::text)
         );
     }
 }
@@ -1398,18 +894,17 @@ mod loom_tests {
     use loom::sync::Mutex;
     use nexdb_core::{DataType, RowId, Timestamp, Value};
 
-    use crate::{DeltaWriter, Overlay, Segment};
+    use crate::{DeltaWriter, MemSchema};
 
-    /// A two-entry commit (crossing a chunk boundary, sealed, with two overflow strings)
-    /// published through a mutex is seen whole or not at all, and never as an unset slot.
+    /// A two-entry commit (crossing a chunk boundary, sealed, with two strings) published
+    /// through a mutex is seen whole or not at all, and never as an unset slot.
     #[test]
     fn loom_root_publishes_whole_commits() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let types = [DataType::Int64, DataType::Text];
-            let segment = Arc::new(Segment::build(Timestamp::new(1), &types, 4, Vec::new()));
-            let mut writer = DeltaWriter::new(segment, 0, 1, 2);
+            let schema = Arc::new(MemSchema::new(&[DataType::Int64, DataType::Text]));
+            let mut writer = DeltaWriter::new(schema, 0, 1, 2);
             let cell = Arc::new(Mutex::new(writer.root()));
             let published = cell.clone();
             let thread = loom::thread::spawn(move || {
@@ -1420,15 +915,14 @@ mod loom_tests {
                 *published.lock().unwrap() = writer.root();
             });
             let root = cell.lock().unwrap().clone();
-            let (batch, _) = root.merge_scan(Timestamp::new(2), &[0, 1], None, &Overlay::new());
-            let rows = batch.rows();
+            let rows: Vec<_> = root
+                .cursor(None)
+                .map(|(row, _, e)| (row, root.values(e.expect("puts only"))))
+                .collect();
             assert!(rows.is_empty() || rows.len() == 2, "{rows:?}");
-            for (id, values) in rows {
-                let text = if id.sequence == 1 { "x" } else { "y" };
-                assert_eq!(
-                    values,
-                    [Value::Int64(id.sequence as i64), Value::text(text)]
-                );
+            for (row, values) in rows {
+                let text = if row == 1 { "x" } else { "y" };
+                assert_eq!(values, [Value::Int64(row as i64), Value::text(text)]);
             }
             thread.join().unwrap();
         });
@@ -1437,26 +931,19 @@ mod loom_tests {
     /// `RowSet` publication (bisect fix, 2026-11-03; model strengthened by its review): the
     /// writer appends row 1, publishes root R, then appends rows 2 (row 1's page) and 130 (a new
     /// page and, under loom, a new root that grows the tree by a level) after the publication. A
-    /// reader takes a root from the mutex while the writer may still be appending and fetches
-    /// rows 1, 2 and 130 (out of order too): the empty root answers the three segment values;
-    /// R answers the new value of row 1 and the segment values of rows 2 and 130, even when it
-    /// sees the bits, pages and nodes the writer set after it. Checked by hand: fails when
-    /// `RowSet::insert` skips `set_bit`, and when `fetch` treats a set bit as an entry
-    /// (`contains` true → no tail/run search → value taken as absent).
+    /// reader takes a root from the mutex while the writer may still be appending and reads
+    /// rows 1, 2 and 130 (out of order too): the empty root holds none of them; R holds row 1's
+    /// value and no entry of rows 2 and 130, even when it sees the bits, pages and nodes the
+    /// writer set after it (Phase 25b: read by `newest_at`, the fetch over segment rows
+    /// deleted).
     #[test]
-    fn loom_fetch_sees_the_row_set_of_its_root() {
+    fn loom_reads_see_the_row_set_of_their_root() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let types = [DataType::Int64];
+            let schema = Arc::new(MemSchema::new(&[DataType::Int64]));
             let id = |n| RowId::new(n);
-            let base = vec![
-                (id(1), vec![Value::Int64(-1)]),
-                (id(2), vec![Value::Int64(-2)]),
-                (id(130), vec![Value::Int64(-130)]),
-            ];
-            let segment = Arc::new(Segment::build(Timestamp::new(1), &types, 4, base));
-            let mut writer = DeltaWriter::new(segment, 0, 1, 1);
+            let mut writer = DeltaWriter::new(schema, 0, 1, 1);
             let cell = Arc::new(Mutex::new(writer.root()));
             let published = cell.clone();
             let thread = loom::thread::spawn(move || {
@@ -1467,22 +954,17 @@ mod loom_tests {
                 writer.append(id(130), Timestamp::new(3), Some(&[Value::Int64(130)]));
             });
             let root = cell.lock().unwrap().clone();
-            let first = if root.version_count() == 0 { -1 } else { 1 };
+            let first = (root.version_count() > 0).then(|| vec![Value::Int64(1)]);
             for order in [[1u64, 2, 130], [130, 1, 2]] {
-                let ids: Vec<RowId> = order.into_iter().map(id).collect();
-                let batch = root
-                    .fetch(Timestamp::new(3), &ids, &[0])
-                    .expect("all rows visible");
-                for (row, values) in batch.rows() {
-                    let expected = match row.sequence {
-                        1 => first,
-                        n => -(n as i64),
-                    };
+                for row in order {
+                    let got = root
+                        .newest_at(row, Timestamp::new(3))
+                        .map(|(_, e)| root.values(e.expect("a put")));
+                    let expected = if row == 1 { first.clone() } else { None };
                     assert_eq!(
-                        values[0],
-                        Value::Int64(expected),
-                        "row {} from a root of {} entries",
-                        row.sequence,
+                        got,
+                        expected,
+                        "row {row} from a root of {} entries",
                         root.version_count()
                     );
                 }

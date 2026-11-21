@@ -34,7 +34,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 
-use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
+use nexdb_column::{DeltaRoot, DeltaWriter, MemSchema};
 use nexdb_core::{
     ColumnId, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
@@ -1005,9 +1005,9 @@ pub(crate) struct SchemaSnapshot {
     /// The row tree's block format: entries for an LSM table, columns for a column-primary
     /// table (Phase 15), one spec per slot, dropped slots nullable.
     pub(crate) format: BlockFormat,
-    /// An empty segment of the definition's column types: what a memtable generation's
-    /// `DeltaWriter` starts from.
-    pub(crate) segment: std::sync::Arc<Segment>,
+    /// The definition's column types: what a memtable generation's `DeltaWriter` is built
+    /// over.
+    pub(crate) mem_schema: std::sync::Arc<MemSchema>,
     /// The commit timestamp of the DDL that produced it (0 for the definition at creation or
     /// open, durable by construction).
     pub(crate) changed_at: Timestamp,
@@ -1019,12 +1019,7 @@ impl SchemaSnapshot {
         Self {
             def: def.clone(),
             format: block_format(def),
-            segment: std::sync::Arc::new(Segment::build(
-                Timestamp::ZERO,
-                &types,
-                1_024,
-                Vec::new(),
-            )),
+            mem_schema: std::sync::Arc::new(MemSchema::new(&types)),
             changed_at,
         }
     }
@@ -1156,7 +1151,7 @@ impl LsmAuthority {
             .map(|ts| ts.get())
             .max()
             .unwrap_or(0);
-        let segment = schema.segment.clone();
+        let mem_schema = schema.mem_schema.clone();
         // Chunks scale with the memtable: a tiny test memtable is not frozen by one chunk's
         // slots, a large one copies few chunk pointers per new chunk.
         let chunk_entries = (config.memtable_bytes() / 4_096).clamp(16, WORK_BOUND);
@@ -1169,7 +1164,7 @@ impl LsmAuthority {
             .map(|e| e.index_states().into_iter().collect())
             .unwrap_or_default();
         let writer = MemWriter {
-            rows: DeltaWriter::new(segment.clone(), 0, chunk_entries, chunk_entries),
+            rows: DeltaWriter::new(mem_schema.clone(), 0, chunk_entries, chunk_entries),
             logs: version
                 .trees()
                 .iter()
@@ -1397,7 +1392,7 @@ impl LsmAuthority {
     fn fresh_writer(&self, trees: &[Tree]) -> MemWriter {
         MemWriter {
             rows: DeltaWriter::new(
-                self.schema().segment.clone(),
+                self.schema().mem_schema.clone(),
                 0,
                 self.chunk_entries,
                 self.chunk_entries,
@@ -3463,7 +3458,7 @@ impl ApplySink for LsmAuthority {
         let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
         let w: &mut MemWriter = &mut guard;
         let old = self.schema();
-        let new_types = old.segment.types() != next.segment.types();
+        let new_types = old.mem_schema.types() != next.mem_schema.types();
         if new_types && !w.is_empty() {
             // At the DDL's own timestamp (P7): the table's last commit may lie below it.
             self.freeze_locked(w, ts);

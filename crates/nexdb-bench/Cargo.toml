@@ -12,7 +12,6 @@ nexdb-log.workspace = true
 nexdb-txn.workspace = true
 nexdb-query.workspace = true
 nexdb-model.workspace = true
-nexdb-column.workspace = true
 nexdb-lsm.workspace = true
 stats_alloc = "0.1"
 
