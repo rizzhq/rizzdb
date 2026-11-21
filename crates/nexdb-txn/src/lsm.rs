@@ -2734,11 +2734,10 @@ impl LsmAuthority {
             &stored,
             &types,
         )?;
-        let all_gathered = fetch
-            .reads
-            .iter()
-            .all(|r| matches!(r, nexdb_lsm::ColumnRead::Gathered));
-        if all_gathered && stored.len() == columns.len() {
+        if fetch.read.is_empty()
+            && fetch.gathered.iter().all(|g| *g)
+            && stored.len() == columns.len()
+        {
             return Ok(Fetched::Columns(nexdb_core::Batch {
                 row_ids: ids.to_vec(),
                 columns: fetch.columns,
@@ -2753,8 +2752,10 @@ impl LsmAuthority {
         let at_out: Vec<usize> = (0..columns.len())
             .filter(|i| !def.is_dropped(columns[*i]))
             .collect();
-        let mut next = 0;
-        let mut from = None;
+        let dropped: Vec<usize> = (0..columns.len())
+            .filter(|i| def.is_dropped(columns[*i]))
+            .collect();
+        // The gathered keys from `from` to `to` (exclusive) of `fetch.columns`, appended.
         let flush = |out: &mut [nexdb_core::Column], from: &mut Option<usize>, to: usize| {
             if let Some(f) = from.take() {
                 for (s, &o) in at_out.iter().enumerate() {
@@ -2762,26 +2763,25 @@ impl LsmAuthority {
                 }
             }
         };
-        for (k, read) in fetch.reads.iter().enumerate() {
-            match read {
-                nexdb_lsm::ColumnRead::Gathered => {
-                    row_ids.push(ids[k]);
-                    from.get_or_insert(next);
-                    next += 1;
-                    for (i, c) in columns.iter().enumerate() {
-                        if def.is_dropped(*c) {
-                            out[i].push(&Value::Null);
-                        }
-                    }
+        let mut read = fetch.read.iter().peekable();
+        let (mut next, mut from) = (0, None);
+        for (k, id) in ids.iter().enumerate() {
+            if fetch.gathered[k] {
+                row_ids.push(*id);
+                from.get_or_insert(next);
+                next += 1;
+                for &i in &dropped {
+                    out[i].push(&Value::Null);
                 }
-                nexdb_lsm::ColumnRead::Read(found) => {
-                    flush(&mut out, &mut from, next);
-                    if let Some((_, Some(RunValue::Row(row)))) = found {
-                        row_ids.push(ids[k]);
-                        for (col, c) in out.iter_mut().zip(columns) {
-                            col.push(row.slot(def, *c));
-                        }
-                    }
+                continue;
+            }
+            flush(&mut out, &mut from, next);
+            if let Some((_, _, value)) = read.next_if(|(j, ..)| *j == k)
+                && let Some(RunValue::Row(row)) = value
+            {
+                row_ids.push(*id);
+                for (col, c) in out.iter_mut().zip(columns) {
+                    col.push(row.slot(def, *c));
                 }
             }
         }
