@@ -1148,13 +1148,14 @@ fn p0_databases_are_refused_through_the_engine() {
 }
 
 /// Phase 25b (ADR 0035 decision 5; spec note 16): a database whose catalog holds a projection,
-/// checkpointed (the plan's history) or created in the replayed WAL tail, is refused with
-/// `Unsupported` before the re-persist and the orphan cleanup: no file it held is removed or
-/// changed. Item B4's format generation refuses such a database at its manifest first.
+/// checkpointed (the plan's history) or created or dropped in the replayed WAL tail, is refused
+/// with `Unsupported` on every storage before anything is written: no file is added (no
+/// pre-replay lease manifest, no spilled run), removed or changed, however often it is opened.
+/// Item B4's format generation refuses such a database at its manifest first.
 #[test]
 fn a_database_with_a_projection_is_refused() {
-    let mut records = history();
-    records[10] = catalog(
+    let mut created = history();
+    created[10] = catalog(
         11,
         4,
         CatalogChange::CreateProjection(nexdb_core::ProjectionDef {
@@ -1164,26 +1165,52 @@ fn a_database_with_a_projection_is_refused() {
             columns: vec![ColumnId::new(1)],
         }),
     );
-    for system_at in [14, 8] {
-        let vfs = fixture(
-            &FixtureBuilder::new(records.clone()).system_at(system_at),
-            1,
-        );
-        let files = snapshot(&vfs);
-        match open(&vfs) {
-            Err(Error::Unsupported { message }) => {
-                assert!(message.contains("projection"), "{system_at}: {message}");
+    let mut dropped = created.clone();
+    dropped.push(catalog(
+        19,
+        6,
+        CatalogChange::DropProjection {
+            projection: nexdb_core::ProjectionId::new(0),
+        },
+    ));
+    let storages = [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ];
+    // `system_at` 14: the create checkpointed (the drop, if any, in the tail); 8: in the tail.
+    for (records, what) in [(&created, "create"), (&dropped, "create and drop")] {
+        for system_at in [14, 8] {
+            for storage in storages {
+                let case = format!("{what}, system at {system_at}, {storage:?}");
+                let vfs = fixture(
+                    &FixtureBuilder::new(records.clone()).system_at(system_at),
+                    1,
+                );
+                let files = snapshot(&vfs);
+                for _ in 0..3 {
+                    let config = EngineConfig {
+                        row_storage: storage,
+                        ..config(InvalidRecordPolicy::Fail, &[])
+                    };
+                    match Engine::open(shared(&vfs), config) {
+                        Err(Error::Unsupported { message }) => {
+                            assert!(message.contains("projection"), "{case}: {message}");
+                        }
+                        Err(e) => panic!("{case}: expected Unsupported, got {e:?}"),
+                        Ok(_) => panic!("{case}: expected Unsupported, got an engine"),
+                    }
+                    let after = snapshot(&vfs);
+                    let names =
+                        |s: &[(String, Vec<u8>)]| s.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+                    assert_eq!(
+                        names(&after),
+                        names(&files),
+                        "{case}: files added or removed"
+                    );
+                    assert!(after == files, "{case}: a file changed");
+                }
             }
-            Err(e) => panic!("{system_at}: expected Unsupported, got {e:?}"),
-            Ok(_) => panic!("{system_at}: expected Unsupported, got an engine"),
-        }
-        let after = snapshot(&vfs);
-        for file in &files {
-            assert!(
-                after.contains(file),
-                "{system_at}: {} removed or changed",
-                file.0
-            );
         }
     }
 }

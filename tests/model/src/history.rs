@@ -76,6 +76,10 @@ pub struct HistoryConfig {
     /// ([`FacetTable::LinesFacet`]), created and dropped by [`Op::CreateFacet`] and
     /// [`Op::DropFacet`] (`facet_ratio / 40` per step). With 0 no extra random number is drawn.
     pub facet_ratio: f64,
+    /// Phase 25b: the history starts with [`Op::CreateIdIndex`], a bitmap index on
+    /// `items(id)`: a second persisted representation of `items` (in place of the Phase 4
+    /// projection). With `false` nothing changes and no random number is drawn.
+    pub id_index: bool,
 }
 
 impl Default for HistoryConfig {
@@ -97,6 +101,7 @@ impl Default for HistoryConfig {
             lines_ratio: 0.0,
             ordered_ratio: 0.0,
             facet_ratio: 0.0,
+            id_index: false,
         }
     }
 }
@@ -536,6 +541,8 @@ pub enum Op {
     CreateFacet,
     /// Phase 24b: drops the latest `lines` facet index (DDL).
     DropFacet,
+    /// Phase 25b: creates the bitmap index on `items(id)` ([`HistoryConfig::id_index`]; DDL).
+    CreateIdIndex,
 }
 
 /// Phase 23: an ordered-index read's bounds as values (`Op::IndexRead`): the entries whose
@@ -679,7 +686,8 @@ impl Op {
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
             | Op::CreateFacet
-            | Op::DropFacet => {
+            | Op::DropFacet
+            | Op::CreateIdIndex => {
                 return None;
             }
         })
@@ -1648,6 +1656,9 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     // Phase 24b: the generator's view of the `lines` facet index (ops address it only while
     // it is live here; an older snapshot may still predate it or see it dropped).
     let mut facet_live: Option<bool> = None;
+    if cfg.id_index {
+        ops.push(Op::CreateIdIndex);
+    }
     loop {
         if cfg.facet_ratio > 0.0 && cfg.lines_ratio > 0.0 && rng.random_bool(cfg.facet_ratio / 40.0)
         {
@@ -1970,6 +1981,16 @@ pub trait HistoryTarget {
     fn drop_facet(&mut self) -> Result<(), Error> {
         panic!("this history target has no facet index")
     }
+    /// Phase 25b: creates the bitmap index `items_id` on `items(id)` (DDL). Default: panics
+    /// (histories without [`HistoryConfig::id_index`]).
+    ///
+    /// # Errors
+    ///
+    /// The DDL's errors.
+    fn create_id_index(&mut self, items: TableId) -> Result<(), Error> {
+        let _ = items;
+        panic!("this history target has no id index")
+    }
     /// Phase 24: creates the bitmap indexes on `lines(sku)` and `lines(day)` (DDL, in this
     /// order). Default: panics (histories without `facet_ratio`).
     fn create_lines_indexes(&mut self, lines: TableId) {
@@ -2154,6 +2175,11 @@ impl HistoryTarget for Model {
     }
     fn drop_facet(&mut self) -> Result<(), Error> {
         self.drop_facet_index()
+    }
+    fn create_id_index(&mut self, _items: TableId) -> Result<(), Error> {
+        self.record_other_ddl();
+        self.note_bitmap_index();
+        Ok(())
     }
     fn facet_counts_filtered(
         &mut self,
@@ -2499,6 +2525,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 Op::DropOrdered { slot } => Some(target.drop_ordered(*slot)),
                 Op::CreateFacet => Some(target.create_facet(lines.expect("lines"))),
                 Op::DropFacet => Some(target.drop_facet()),
+                Op::CreateIdIndex => Some(target.create_id_index(table)),
                 _ => None,
             };
             if let Some(r) = ddl {
@@ -2819,7 +2846,8 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
             | Op::CreateFacet
-            | Op::DropFacet => {
+            | Op::DropFacet
+            | Op::CreateIdIndex => {
                 unreachable!("handled above")
             }
         };
@@ -2876,11 +2904,15 @@ mod tests {
 
     #[test]
     fn execute_steps_calls_back_after_every_op() {
+        // Phase 25b: the index takes the projection's share (a history with a representation,
+        // its `Pump` steps included).
         let cfg = HistoryConfig {
             gc_ratio: 0.1,
+            index_ratio: 0.2,
             ..HistoryConfig::default()
         };
         let ops = generate(5, &cfg);
+        assert!(ops.iter().any(|o| matches!(o, Op::Pump { .. })));
         let mut calls = Vec::new();
         execute_steps(&mut Model::new(), &ops, |_, i| calls.push(i));
         assert_eq!(calls, (0..ops.len()).collect::<Vec<_>>());
@@ -3107,6 +3139,7 @@ mod tests {
                     | Op::DropOrdered { .. }
                     | Op::CreateFacet
                     | Op::DropFacet
+                    | Op::CreateIdIndex
                     | Op::IndexRead { .. }
                     | Op::GetByUnique { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {

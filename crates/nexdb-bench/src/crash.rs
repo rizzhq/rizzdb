@@ -3,7 +3,9 @@
 //! Each recovery must land on the last acknowledged commit `A`, or on `A + 1` when the commit in
 //! flight had an unknown outcome; contents are compared by key (RowIds of lost inserts may
 //! differ), and the rebuilt index must answer like the row store (Phase 25b: the projection
-//! `items_p` is deleted; the forced table-columns aggregate is checked instead).
+//! `items_p` is deleted; the forced table-columns aggregate is checked instead, and a second
+//! bitmap index, `items_id` banded on `id`, is the second persisted representation of `items`:
+//! it equals a fresh build and its band counts equal the recovered keys').
 //!
 //! With `--storage lsm` (Phase 13b exit criterion 3) the table is an LSM table with tiny
 //! settings (memtable 4 KiB, run target 16 KiB, L0 trigger 2), the driver also runs storage
@@ -135,6 +137,9 @@ pub struct CrashStats {
     pub side_deletes: usize,
     /// Recoveries that loaded `side_v` (two positions, one banded) from its index file.
     pub side_v_loaded: usize,
+    /// Phase 25b (review of items B1–B2): recoveries that loaded both representations of
+    /// `items` (`items_category` and `items_id`) from their files.
+    pub items_both_loaded: usize,
     /// Phase 23: ready ordered indexes checked against a fresh build after recoveries.
     pub ordered_checked: usize,
     /// Phase 23: entries of those indexes checked.
@@ -338,11 +343,60 @@ fn check_filtered_counts(
     );
 }
 
-/// The crash loop's engine: small WAL segments, so rollovers (and segment deletions by
-/// checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
-/// interleave with them (Phase 10 spec, checkpoint/WAL interleaving).
-fn crash_config(storage: RowStorage, preallocate: bool) -> EngineConfig {
+/// The crash driver's write-stall timeout (review of items B1–B2): a stall before the halt is
+/// waited out this long on the real clock, so help steps slowed by a loaded machine no longer
+/// end a run in `WriteStalled` (LSM seed 808 did with one second), while a stall that never
+/// clears still fails the run. After the halt [`HaltClock`] runs [`HALT_SPEEDUP`] times as fast.
+const DRIVER_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much faster the [`HaltClock`] runs after the halt: a stalled commit then times out in
+/// 0.3 s of real time (before, the one-second timeout did), and the read-write pin limit (15
+/// minutes) is 4.5 s away, far beyond a run's last operations after its halt.
+const HALT_SPEEDUP: u64 = 200;
+
+/// The crash driver's clock (review of items B1–B2): the system clock until the engine's
+/// device halts, then [`HALT_SPEEDUP`] times as fast from the moment it first saw the halt
+/// (so it never goes back). After the halt every help step of a stalled commit fails for
+/// good, and the commit would wait out the whole timeout (an engine is poisoned only once it
+/// writes the WAL); nothing after the halt is durable.
+struct HaltClock {
+    system: nexdb_txn::SystemClock,
+    vfs: SimVfs,
+    halted_at: std::sync::OnceLock<nexdb_txn::MonoTime>,
+}
+
+impl std::fmt::Debug for HaltClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HaltClock")
+            .field("halted_at", &self.halted_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl nexdb_txn::Clock for HaltClock {
+    fn now(&self) -> nexdb_txn::MonoTime {
+        let now = self.system.now();
+        let at = match self.halted_at.get() {
+            Some(at) => *at,
+            None if self.vfs.halted() => *self.halted_at.get_or_init(|| now),
+            None => return now,
+        };
+        let since = now.0.saturating_sub(at.0);
+        nexdb_txn::MonoTime(at.0.saturating_add(since.saturating_mul(HALT_SPEEDUP)))
+    }
+}
+
+/// The crash loop's engine over `vfs`: small WAL segments, so rollovers (and segment deletions
+/// by checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
+/// interleave with them (Phase 10 spec, checkpoint/WAL interleaving); the [`HaltClock`] of
+/// `vfs`.
+fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineConfig {
     let mut config = engine_config(None);
+    config.clock = Arc::new(HaltClock {
+        system: nexdb_txn::SystemClock::new(),
+        vfs: vfs.clone(),
+        halted_at: std::sync::OnceLock::new(),
+    });
     // Phase 20 exit 6: preallocated (zero-filled) WAL segments.
     config.wal_preallocation = if preallocate {
         nexdb_txn::WalPreallocation::On
@@ -356,9 +410,10 @@ fn crash_config(storage: RowStorage, preallocate: bool) -> EngineConfig {
         run_target_bytes: 16 << 10,
         l0_trigger: 2,
         memtable_bytes: Some(4 << 10),
-        // After the halt every help step fails (`Io`) and is waited out until the timeout:
-        // keep it short (a `WriteStalled` ends the run like a failed commit).
-        stall_timeout: Duration::from_secs(1),
+        // After the halt every help step fails (`Io`) and is waited out until the timeout,
+        // which the `HaltClock` then runs through fast (a `WriteStalled` ends the run like a
+        // failed commit).
+        stall_timeout: DRIVER_STALL_TIMEOUT,
         // Phase 23: a small sort buffer, so builds over `items` spill chunks.
         backfill_buffer_bytes: 4 << 10,
         // Not `default()`: the tuned seeds stay valid under `NEXDB_LSM_TINY=1`.
@@ -379,6 +434,90 @@ fn small_table(name: &str) -> nexdb_core::TableDefInput {
         columns: vec![col("k"), col("v")],
         primary_key: vec![nexdb_core::ColumnId::ZERO],
     }
+}
+
+/// Phase 25b (review of items B1–B2): the second persisted representation of `items`, in
+/// place of the projection `items_p`: a bitmap index on `id` banded at [`items_id_bounds`], so
+/// a checkpoint decides two representations of one table again.
+const ITEMS_ID_INDEX: &str = "items_id";
+
+/// The bounds of `items_id`'s bands for a loop over `rows` loaded rows (four bands: the first
+/// and second quarter, the rest of the load, the driver's inserts above it).
+fn items_id_bounds(rows: i64) -> [i64; 3] {
+    let r = rows.max(4);
+    [r / 4, r / 2, r]
+}
+
+/// Creates `items_id` and waits until it is built.
+fn setup_items_id_index(engine: &Engine, rows: i64) -> nexdb_core::IndexId {
+    let bands = nexdb_core::Bands::new(
+        nexdb_core::DataType::Int64,
+        items_id_bounds(rows)
+            .iter()
+            .map(|b| Value::Int64(*b))
+            .collect(),
+    )
+    .expect("items_id bands");
+    let (index, _) = engine
+        .create_bitmap_index(
+            ITEMS_ID_INDEX,
+            ITEMS,
+            &[nexdb_core::BitmapColumn {
+                column: nexdb_core::ColumnId::ZERO,
+                bands: Some(bands),
+            }],
+        )
+        .expect("items_id index");
+    assert!(
+        engine.wait_for_index(index, engine.visible_ts(), Duration::from_secs(600)),
+        "items_id built"
+    );
+    index
+}
+
+/// `items_id` after a recovery (with no commit since): it equals a fresh build
+/// (`Engine::check_bitmap_index_fresh`), and its band counts equal `expected`'s keys counted
+/// by band.
+fn check_items_id_index(
+    engine: &Engine,
+    index: nexdb_core::IndexId,
+    rows: i64,
+    expected: &Contents,
+) {
+    let ts = engine.visible_ts();
+    assert!(
+        engine.wait_for_index(index, ts, Duration::from_secs(60)),
+        "items_id rebuilt"
+    );
+    if let Err(e) = engine.check_bitmap_index_fresh(index) {
+        panic!("items_id after the recovery at {ts}: {e}");
+    }
+    let bounds = items_id_bounds(rows);
+    let mut want: BTreeMap<i64, usize> = BTreeMap::new();
+    for key in expected.keys() {
+        let band = bounds.iter().filter(|b| **b <= *key).count();
+        *want
+            .entry(i64::try_from(band).expect("band fits i64"))
+            .or_insert(0) += 1;
+    }
+    let got = engine
+        .begin_read_only()
+        .facet_counts_filtered(&nexdb_txn::FacetRequest {
+            table: ITEMS,
+            filters: Vec::new(),
+            selections: Vec::new(),
+            counts: vec![nexdb_txn::IndexColumn::new(index, 0)],
+        })
+        .expect("items_id band counts after recovery");
+    let want: Vec<(Value, usize)> = want
+        .into_iter()
+        .map(|(b, n)| (Value::Int64(b), n))
+        .collect();
+    assert_eq!(
+        (got.matched, got.columns),
+        (expected.len(), vec![want]),
+        "items_id band counts at {ts}"
+    );
 }
 
 /// The side and cold tables and the side table's index (Phase 21).
@@ -1086,13 +1225,17 @@ pub fn crash_loop_durability(
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let zipf = Zipf::default();
     let mut vfs = SimVfs::new(seed);
-    let mut engine =
-        Engine::create(Arc::new(vfs.clone()), crash_config(storage, preallocate)).expect("create");
+    let mut engine = Engine::create(
+        Arc::new(vfs.clone()),
+        crash_config(storage, preallocate, &vfs),
+    )
+    .expect("create");
     let mut validator = ShadowValidator::attach_with_history(&engine).expect("validator");
     let mut contents = Contents::new();
     for c in setup(&engine, rows, seed) {
         apply(&mut contents, &c.changes);
     }
+    let items_id = setup_items_id_index(&engine, rows);
     let side_tables = setup_side_tables(&engine);
     let (lines, _) = engine.create_table(lines_table()).expect("lines table");
     // Phase 23 (item 11): two ordered indexes from the setup, and a run-time one created and
@@ -1527,8 +1670,11 @@ pub fn crash_loop_durability(
         drop(engine);
         vfs = vfs.crash(rng.random());
         let (_, persisted) = recovered_entries(&vfs);
-        engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage, preallocate))
-            .expect("recover");
+        engine = Engine::open(
+            Arc::new(vfs.clone()),
+            crash_config(storage, preallocate, &vfs),
+        )
+        .expect("recover");
         // Phase 14 exit criterion 5: the representations the chosen manifest persisted are
         // loaded and attached when `open` returns; no forbidden fallback.
         assert_no_content_fallback(&engine);
@@ -1553,6 +1699,13 @@ pub fn crash_loop_durability(
         // Review of items 5–6: `side_v` (two positions, one banded) loaded from its file.
         if loaded.contains(&nexdb_log::manifest::RepKey::Index(side_tables.side_index)) {
             stats.side_v_loaded += 1;
+        }
+        // Phase 25b (review of items B1–B2): both representations of `items` from their files.
+        if [INDEX, items_id]
+            .iter()
+            .all(|i| loaded.contains(&nexdb_log::manifest::RepKey::Index(*i)))
+        {
+            stats.items_both_loaded += 1;
         }
         assert_eq!(
             engine.checkpoint_stats().derived_mismatches,
@@ -1617,6 +1770,7 @@ pub fn crash_loop_durability(
             "contents at {recovered}"
         );
         check_representations(&engine, &contents);
+        check_items_id_index(&engine, items_id, rows, &contents);
         let recovered_key = i64::try_from(recovered.get()).expect("timestamp fits i64");
         side_writes.retain(|ts, _| *ts <= recovered_key);
         check_side_tables(&engine, side_tables, &side_state(&side_writes));
@@ -1895,8 +2049,8 @@ pub fn build_crash_points(
     seed: u64,
 ) -> BuildCrashStats {
     use nexdb_core::ColumnId;
-    let config = || {
-        let mut c = crash_config(storage, false);
+    let config = |vfs: &SimVfs| {
+        let mut c = crash_config(storage, false, vfs);
         // Several scan chunks and spills even for a small table.
         c.test.work_batch = 16;
         c.lsm.backfill_buffer_bytes = 1 << 10;
@@ -1904,7 +2058,7 @@ pub fn build_crash_points(
     };
     let fixture = SimVfs::new(seed);
     {
-        let engine = Engine::create(Arc::new(fixture.clone()), config()).expect("create");
+        let engine = Engine::create(Arc::new(fixture.clone()), config(&fixture)).expect("create");
         engine
             .create_table(crate::data::items_table())
             .expect("table");
@@ -1946,7 +2100,7 @@ pub fn build_crash_points(
     loop {
         k += stride;
         let vfs = fixture.crash(0);
-        let engine = Engine::open(Arc::new(vfs.clone()), config()).expect("open fixture");
+        let engine = Engine::open(Arc::new(vfs.clone()), config(&vfs)).expect("open fixture");
         // The workload's interleaving (commits, maintenance) depends on `seed` alone, so every
         // run is the same up to its halt and the stride-1 sweep halts in every operation of
         // the build (review of A5, 9); `seed ^ k` only picks the crash's unsynced survivors.
@@ -2015,7 +2169,8 @@ pub fn build_crash_points(
         stats.crashes += 1;
         drop(engine);
         let recovered = vfs.crash(crash_rng.random());
-        let engine = Engine::open(Arc::new(recovered.clone()), config()).expect("recover");
+        let engine =
+            Engine::open(Arc::new(recovered.clone()), config(&recovered)).expect("recover");
         if engine.recovery_report().checkpointed {
             // The re-persist's orphan scan deleted the build's temporary (spill) and
             // uninstalled runs: every id-named file on disk is the manifest's, or one the

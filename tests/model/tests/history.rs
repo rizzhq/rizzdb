@@ -177,7 +177,8 @@ impl Shadow {
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
             | Op::CreateFacet
-            | Op::DropFacet => unreachable!("handled above"),
+            | Op::DropFacet
+            | Op::CreateIdIndex => unreachable!("handled above"),
             Op::ScanRange { .. }
             | Op::GetMany { .. }
             | Op::IndexLookup { .. }
