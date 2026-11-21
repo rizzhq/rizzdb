@@ -449,6 +449,23 @@ impl DataType {
         }
     }
 
+    /// Phase 25a item A10b: for an `I64` type, the integers that are values of it, inclusive
+    /// (`Value::try_from_physical(self, Physical::I64(v))` is `Some` exactly inside): all of
+    /// `i64` for `Int64`, `±(10^p − 1)` units for `Decimal(p, s)`, the day and microsecond
+    /// numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for other types.
+    pub const fn i64_range(self) -> Option<(i64, i64)> {
+        match self {
+            DataType::Int64 => Some((i64::MIN, i64::MAX)),
+            DataType::Decimal { precision, .. } => {
+                let m = max_units(precision);
+                Some((-m, m))
+            }
+            DataType::Date => Some((Date::MIN.0 as i64, Date::MAX.0 as i64)),
+            DataType::Timestamp => Some((TimestampMicros::MIN.0, TimestampMicros::MAX.0)),
+            _ => None,
+        }
+    }
+
     /// The type without its parameters.
     pub const fn kind(self) -> TypeKind {
         match self {

@@ -6,3 +6,7 @@
 # everyone who runs the test benefits from these saved cases.
 cc bb4ab36b0e89cb5a775dcf1b95c8c1492fabb23130159020017685a33dc36ab6 # shrinks to kind = 5, seeds = [Some(5), Some(115)], prefix = [], junk = 0, a = Index(12297829382473034411), b = Index(0)
 cc a50c7d53358d81ca6157bb9cc31c195197b1037c8eaabe95152dd6aa6f427b58 # shrinks to kind = 5, seeds = [None, None, None, None, None], prefix = [], junk = 0, a = Index(3074457345618258603), b = Index(0)
+cc 40b79dfc35f49c288ae18fc374694929570c6ca97923890668f9f51cbc2a0df7 # shrinks to (t, vs, a, b, op, other) = (Int64, [9223372036854775805], 9223372036854775805, -9223372036854775808, 3, 4)
+cc aaea076b609158c55692fdd7646bf01818755236cb947a9c602a988d684fd01a # shrinks to (t, vs, a, b, op, other) = (Int64, [-9223372036854775808], -9223372036854775808, -9223372036854775808, 0, 0)
+cc c4bbbf0021083c9821efcd44dc73623b17f36cae9852c2b8ab25d22f120c843f # shrinks to (t, vs, a, b, op, other) = (Date, [9223372036854775807], 2932896, -719164, 4, 0)
+cc 74a3a78ce0e30c595d668ea2c9827de660d3603871ff36f6901461bb3602274b # shrinks to (t, vs, a, b, op, other) = (Decimal { precision: 2, scale: 0 }, [-99], -9223372036854775808, 59, 4, 1)

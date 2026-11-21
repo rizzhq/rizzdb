@@ -39,7 +39,7 @@ mod merge_all;
 use std::sync::Arc;
 
 use nexdb_column::{DeltaCursor, DeltaRoot};
-use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
+use nexdb_core::{Batch, Column, ColumnVec, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec, Zone};
 use nexdb_lsm::encoding::{Checked, FusedCheck, ValueChunk};
@@ -697,8 +697,9 @@ impl LsmColumnScan {
         }
         let n = puts.len();
         let r = puts[0] as usize..puts[n - 1] as usize + 1;
-        // Step 1: which candidates pass (indices into `puts`), and the filter slot's values.
-        let mut kept: Vec<usize> = (0..n).collect();
+        // Step 1: which candidates pass (indices into `puts`; `None`: all of them), and the
+        // filter slot's values.
+        let mut kept: Option<Vec<usize>> = None;
         let mut filtered: Option<(usize, Decoded)> = None;
         if let Some((fk, range)) = self.filter.clone() {
             match self.slot(i, fk)? {
@@ -708,18 +709,27 @@ impl LsmColumnScan {
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    kept.clear();
+                    let kept = kept.insert(Vec::new());
+                    // Item A10b: the range as raw bounds once (no `Value` per value).
+                    let bounds = range.i64_bounds(vc.spec().data_type);
+                    let passes = |col: &Column, j: usize| match (bounds, &col.data) {
+                        (Some((lo, hi)), ColumnVec::Int64(v)) => lo <= v[j] && v[j] <= hi,
+                        _ => range.matches(&col.get(j)),
+                    };
                     if 8 * n >= r.len() {
                         let col = self.decode_over(i, fk, vc, &r)?;
                         // `select` over the range: every value decoded is tested.
-                        let mut pass = vec![false; r.len()];
-                        for (j, ok) in pass.iter_mut().enumerate() {
-                            if col.validity[j] {
-                                self.stats.scan.filter_evaluations += 1;
-                                *ok = range.matches(&col.get(j));
-                            }
+                        let evaluated = col.validity.iter().filter(|v| **v).count();
+                        self.stats.scan.filter_evaluations += evaluated as u64;
+                        if n == r.len() {
+                            // The candidates are the range (a bulk slice): no mask (item A10b).
+                            kept.extend((0..n).filter(|j| col.validity[*j] && passes(&col, *j)));
+                        } else {
+                            let pass: Vec<bool> = (0..r.len())
+                                .map(|j| col.validity[j] && passes(&col, j))
+                                .collect();
+                            kept.extend((0..n).filter(|x| pass[puts[*x] as usize - r.start]));
                         }
-                        kept.extend((0..n).filter(|x| pass[puts[*x] as usize - r.start]));
                         filtered = Some((fk, Decoded::Range(col)));
                     } else {
                         let mut col = Column::with_capacity(vc.spec().data_type, n);
@@ -729,7 +739,7 @@ impl LsmColumnScan {
                         for x in 0..n {
                             if col.validity[x] {
                                 self.stats.scan.filter_evaluations += 1;
-                                if range.matches(&col.get(x)) {
+                                if passes(&col, x) {
                                     kept.push(x);
                                 }
                             }
@@ -739,15 +749,46 @@ impl LsmColumnScan {
                 }
             }
         }
-        // Step 4: the row ids.
-        for x in &kept {
-            out.row_ids.push(row_id(self.seq(i, positions[*x])?));
+        // Step 4: the row ids (item A10b: a dense group's are `first_seq + position`, in bulk).
+        let dense_first = match &self.sources[i] {
+            Source::Groups(g) => g
+                .loaded
+                .as_ref()
+                .filter(|l| l.seqs.is_none())
+                .map(|l| l.meta.first_seq),
+            _ => None,
+        };
+        match (&kept, dense_first) {
+            (None, Some(first)) => out
+                .row_ids
+                .extend(positions.iter().map(|p| row_id(first + *p as u64))),
+            (Some(kept), Some(first)) => out
+                .row_ids
+                .extend(kept.iter().map(|x| row_id(first + positions[*x] as u64))),
+            (None, None) => {
+                for p in positions {
+                    out.row_ids.push(row_id(self.seq(i, *p)?));
+                }
+            }
+            (Some(kept), None) => {
+                for x in kept {
+                    out.row_ids.push(row_id(self.seq(i, positions[*x])?));
+                }
+            }
         }
-        let k = kept.len();
+        let k = kept.as_ref().map_or(n, Vec::len);
         self.stats.scan.rows_emitted += k as u64;
-        // The kept rows' offsets in the put range, and whether they are all of it.
-        let at_range: Vec<usize> = kept.iter().map(|x| puts[*x] as usize - r.start).collect();
         let whole = k == r.len();
+        // The kept rows' offsets in the put range (not needed when they are all of it).
+        let at_range: Vec<usize> = if whole {
+            Vec::new()
+        } else {
+            match &kept {
+                Some(kept) => kept.iter().map(|x| puts[*x] as usize - r.start).collect(),
+                None => puts.iter().map(|p| *p as usize - r.start).collect(),
+            }
+        };
+        let kept: Vec<usize> = kept.unwrap_or_else(|| (0..n).collect());
         for c in 0..self.columns {
             // Step 3: the filter slot's kept values from step 1.
             if let Some((fk, decoded)) = &filtered
@@ -769,11 +810,23 @@ impl LsmColumnScan {
                 }
                 SlotRead::Chunk(chunk) => {
                     let vc = chunk.slot();
-                    if 8 * k >= r.len() {
+                    if whole {
+                        // Step 2, every put of the range kept (a bulk slice without a filter, or
+                        // one the filter passes whole): decoded straight into the output
+                        // (item A10b: no intermediate column).
+                        let dt = vc.spec().data_type;
+                        let mut col = std::mem::replace(&mut out.columns[c], Column::empty(dt));
+                        let res = self.folded(i, c, vc, r.clone(), |fused| {
+                            vc.decode_range(r.clone(), &mut col, fused)
+                        });
+                        out.columns[c] = col;
+                        res?;
+                        self.stats.values_decoded += r.len() as u64;
+                    } else if 8 * k >= r.len() {
                         // Step 2, dense enough in the range (so never for `k = 0`): decoded
                         // over it, the kept rows taken.
                         let col = self.decode_over(i, c, vc, &r)?;
-                        let picked = if whole { col } else { col.gather(&at_range) };
+                        let picked = col.gather(&at_range);
                         out.columns[c].append(&picked, 0..picked.len());
                     } else {
                         // Step 2, sparse: gathered at the kept rows.
@@ -1263,26 +1316,34 @@ impl LsmColumnScan {
             let last_start = self.last_start(i)?;
             q = q.min(last_start);
         }
-        // At most `units` sequences.
-        let mut seqs = Vec::new();
-        let mut end = p;
-        while end < q {
-            let s = self.seq(i, end)?;
-            if seqs.last() != Some(&s) {
-                if seqs.len() == units {
-                    break;
+        // At most `units` sequences. A clean group holds one entry per sequence, so its slice
+        // is counted without walking it (item A10b: the walk cost a sequence read a row).
+        let (q, distinct, last) = if meta.clean {
+            let q = q.min(p + units);
+            debug_assert!(
+                q > p,
+                "a slice holds a sequence: p {p} q {q} b {b} {meta:?}"
+            );
+            (q, q - p, self.seq(i, q - 1)?)
+        } else {
+            let mut seqs = Vec::new();
+            let mut end = p;
+            while end < q {
+                let s = self.seq(i, end)?;
+                if seqs.last() != Some(&s) {
+                    if seqs.len() == units {
+                        break;
+                    }
+                    seqs.push(s);
                 }
-                seqs.push(s);
+                end += 1;
             }
-            end += 1;
-        }
-        let q = end;
-        debug_assert!(
-            q > p && !seqs.is_empty(),
-            "a slice holds a sequence: p {p} q {q} b {b} units {units} {meta:?}"
-        );
-        let distinct = seqs.len();
-        let last = *seqs.last().expect("a sequence");
+            debug_assert!(
+                end > p && !seqs.is_empty(),
+                "a slice holds a sequence: p {p} q {end} b {b} units {units} {meta:?}"
+            );
+            (end, seqs.len(), *seqs.last().expect("a sequence"))
+        };
         if self.excludes(&meta) {
             // Excluded slice (finding L1): nothing emitted, no further chunk read.
             self.stats.scan.rows_skipped += distinct as u64;
@@ -1418,10 +1479,11 @@ impl ChunkedRead for LsmColumnScan {
         // A chunk of no sequences would never end the scan.
         crate::chunked::check_chunk_max(max)?;
         let mut out = Out {
-            row_ids: Vec::new(),
+            row_ids: Vec::with_capacity(max.min(8_192)),
+            // Item A10b: sized for the chunk once (at most `max` rows are emitted), not grown.
             columns: self.slots[..self.columns]
                 .iter()
-                .map(|c| Column::empty(self.types[*c]))
+                .map(|c| Column::with_capacity(self.types[*c], max.min(8_192)))
                 .collect(),
         };
         let mut examined = 0;

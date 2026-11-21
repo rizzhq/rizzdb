@@ -85,8 +85,16 @@ pub fn unpack_one(bytes: &[u8], width: u8, i: usize) -> u64 {
     }
     let w = usize::from(width);
     let bit = i * w;
-    let mut v: u128 = 0;
     let first = bit / 8;
+    // Item A10b: one unaligned 8-byte load when the window lies inside `bytes` (widths up to
+    // 56 fit a word at any bit offset), as the word-wise decode does.
+    if w <= 56
+        && let Some(window) = bytes.get(first..first + 8)
+    {
+        let word = u64::from_le_bytes(window.try_into().expect("8 bytes"));
+        return (word >> (bit % 8)) & ((1u64 << w) - 1);
+    }
+    let mut v: u128 = 0;
     let last = (bit + w - 1) / 8;
     for (k, b) in bytes[first..=last].iter().enumerate() {
         v |= u128::from(*b) << (8 * k);

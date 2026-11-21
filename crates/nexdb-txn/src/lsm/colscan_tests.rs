@@ -1343,3 +1343,86 @@ fn late_materialization_decodes_the_kept_rows() {
         );
     }
 }
+
+/// Item A10b: the typed filter check (raw `i64` bounds, no `Value`) never passes a NULL of a
+/// nullable `Int64` slot, whose stored placeholder lies inside the bounds: on bulk slices
+/// (step 1 over the whole range, no mask), with the range's values decoded around a memtable
+/// entry (a mask over the range), and both against the row oracle and the Phase 15 merge.
+#[test]
+fn typed_filter_never_passes_a_null() {
+    let mut d = def();
+    d.columns.push(ColumnDef {
+        name: "n".to_owned(),
+        data_type: DataType::Int64,
+        nullable: true,
+    });
+    let f = Fixture::with_def(
+        LsmConfig {
+            group_entries: [64, 64],
+            group_bytes: [1 << 20, 1 << 20],
+            max_group_entries: 64,
+            ..roomy()
+        },
+        TableDef {
+            storage: TableStorage::Column,
+            ..d.clone()
+        },
+    );
+    let r = RefAuthority::new(d, ts(0), 0, f.locks.clone()).with_batch(3);
+    let mut h = H::over((f, r));
+    let n_of = |k: i64| {
+        if k % 3 == 0 {
+            Value::Null
+        } else {
+            Value::Int64(k % 7 - 3)
+        }
+    };
+    let rows = |ks: std::ops::Range<i64>, h: &H| -> Vec<RowMutation> {
+        ks.map(|k| {
+            let s = h.sequence();
+            let base = row(k, u64::try_from(k).unwrap());
+            let mut values = base.values().to_vec();
+            values.push(n_of(k));
+            put(s, Row::new(values))
+        })
+        .collect()
+    };
+    let muts = rows(0..300, &h);
+    let inner = muts[150].row_id.sequence;
+    h.commit(muts);
+    h.compact();
+    let cols = [ColumnId::ZERO, ColumnId::new(2)];
+    let within = |lower, upper| ValueRange {
+        column: ColumnId::new(2),
+        lower: Bound::Included(Value::Int64(lower)),
+        upper: Bound::Included(Value::Int64(upper)),
+    };
+    let check = |h: &H, what: &str| {
+        let t = ts(h.now);
+        for f in [within(i64::MIN, i64::MAX), within(-3, 3), within(0, 0)] {
+            let (got, _) = counters(h, t, &cols, Some(&f), 1_000);
+            assert!(
+                got.iter().all(|(_, v)| v[1] != Value::Null),
+                "{what}: a NULL passed {f:?}"
+            );
+            let (merged, _) = scan(&h.f, t, &cols, Some(&f), 1_000, true);
+            assert_eq!(merged, got, "{what}: the Phase 15 merge, {f:?}");
+        }
+        let (all, s) = counters(h, t, &cols, Some(&within(i64::MIN, i64::MAX)), 1_000);
+        assert_eq!(all.len(), 200, "{what}: every non-NULL row passes");
+        s
+    };
+    let s = check(&h, "compacted");
+    assert_eq!(s.groups_bulk, s.groups_total, "bulk slices");
+    // A memtable entry inside a group: the slices around it are decoded with a mask.
+    // Key 150's row is rewritten in the memtable (`n` stays NULL): a memtable entry inside a
+    // group: merged or local there, the slices around it bulk.
+    let mut values = row(150, 150).values().to_vec();
+    values.push(Value::Null);
+    h.commit(vec![put(inner, Row::new(values))]);
+    let s = check(&h, "with a memtable entry");
+    assert!(
+        s.rows_merged + s.rows_local > 0,
+        "the entry is merged or local: {s:?}"
+    );
+}
