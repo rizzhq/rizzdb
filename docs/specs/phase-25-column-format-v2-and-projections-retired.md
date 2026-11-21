@@ -2038,7 +2038,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Implemented (note 8; the cut rule fires: the coordinator decides) | `65e85d5` |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Implemented (note 10; its per-entry DICT `select` cut, note 9) | `1420a28` |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Cut (P3; note 9) | |
-| A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 above 1.6 ns: escalated) | `b6ae042` |
+| A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 median 2.37 ns locally: the gate is A10's DuckDB ratio) | `b6ae042`, `756e8a0` |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Pending | |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
@@ -2964,11 +2964,16 @@ Clarifications made during implementation (added by implementation commits).
       `Vec<Value>` once (`group_key_values` = groups; `typed_keys_build_one_value_key_per_group`
       and `group_key_values_counts_one_key_per_group` in `streaming.rs`, both failing before).
     - **The kernel.** A key's slot is `key − base` in arrays grown (doubling) to cover the keys
-      seen, at most 65 536 values; a key that would widen them further stops the kernel at its
-      row and today's path takes the rest of the batch (the Fx-map fallback was cut).
-      **Deviation:** the bound is on the arrays' span across batches, not on each batch's own
-      span (there is no pre-pass over the batch); a batch far from the keys seen so far takes
-      today's path. Each slot has 8 lanes (row `i` in lane `i mod 8`) of `u64` counts and `i64`
+      seen, at most 65 536 values (the Fx-map fallback was cut). **Re-base at batch granularity**
+      (coordinator, review of A9, 1): when a key leaves the slots and they cannot grow, the key
+      range of the rest of the batch (a min/max computed only then, not a pre-pass over every
+      batch) decides for those rows: wider than 65 536 values, or a re-base not yet amortized
+      (fewer rows folded since the last re-base than the slots), sends them to today's path;
+      otherwise the slots' integer totals are merged into the groups (as at `finish`) and new
+      slots cover that range. The flush costs O(1) a row and cannot thrash. So the kernel can
+      still hand the rest of a batch to today's path part-way (review of A9, 4), but only by a
+      decision over those rows' whole range. Timestamp keys, whose spans are wide, benefit only
+      per batch: a batch whose own keys span at most 65 536 microseconds. Each slot has 8 lanes (row `i` in lane `i mod 8`) of `u64` counts and `i64`
       sums. Without a key there is one slot and the counts are the batch lengths. **Overflow:**
       every lane add is `checked_add`; one that would overflow moves the lane into the slot's
       `i128` spill and restarts it at the value. **Deviation:** `Decimal` inputs use the same
@@ -2988,13 +2993,22 @@ Clarifications made during implementation (added by implementation commits).
       `kernel_sums_overflow_exactly_across_lanes_and_batches`,
       `nulls_filters_and_empty_batches_take_todays_path`,
       `the_typed_array_spans_at_most_65_536_keys` (65 536 keys by the kernel, 65 537 stops it at
-      the row, growing down too, the extremes), `typed_keys_build_one_value_key_per_group`.
+      the row, growing down too, the extremes), `typed_keys_build_one_value_key_per_group`;
+      after the review of A9: `the_kernel_rebases_at_batch_granularity` (one outlier key, then
+      100 batches of keys 0..9: 100 001 of 100 001 rows by the kernel; alternating far-apart
+      ranges: every row, equal to the oracle; not amortized: today's path),
+      `growth_is_clamped_at_the_i64_extremes`, `decimal_and_date_keys_run_on_the_kernel`, the
+      property test with key modes near each extreme and Decimal and Date keys and `AVG` of a
+      Decimal.
       Q1–Q3's `explain` is unchanged (`analytics_plans_are_unchanged`, `eshop.rs`).
     - **Mutation check** (each applied alone): a lane overflow that drops the spill (no key;
       with a key), wrapping lane adds, the span bound at `≥`, the span bound four times wider,
       no NULL check of the aggregated columns, none of the key, counts one short of the batch
       length, the merge counting half the rows, the lanes' remainder dropped: each fails at
-      least one of the tests (10 of 10).
+      least one of the tests (10 of 10). After the review: no amortization condition, never
+      re-basing, the condition at `≤`, the flush not merged, either `i64` clamp removed: each
+      fails (6 of 6; the `i64::MAX` clamp only through a debug assertion that every slot's key
+      is an `i64`, since a window past `i64::MAX` holds no row), and the 10 again.
     - **The kernel's local per-row cost** (`scan-costs --lines 2000000 --reps 15`, release,
       the executor over the recorded batches regrouped into 8 192- and 1 024-row sets; the
       bench's `regroup` replaces `rechunk`, whose two sets were the same since A6b's
@@ -3003,9 +3017,24 @@ Clarifications made during implementation (added by implementation commits).
       1.6 ns of decision 20 in two of three. The same kernel loop over Q2's recorded columns in
       isolation takes 1.0 ns a row (median of 30); the gap, and the run-to-run spread, were not
       resolved. Two code forms measured about twice as slow and were avoided (an
-      `enumerate().skip(from)` loop; the loop inlined into `Kernel::fold`). **Escalated to the
-      coordinator before A10**, as decision 20 asks.
-    - **DoD** at `b6ae042`: the full definition of done passes (nextest and the tiny run
+      `enumerate().skip(from)` loop; the loop inlined into `Kernel::fold`). Escalated before
+      A10, as decision 20 asks.
+    - **The investigation** (coordinator, time-boxed): 9 runs of `scan-costs --reps 15` pinned
+      with `taskset -c 0`, nothing else running (load average 4.0 falling to 2.0 over the runs,
+      left from the preceding builds): Q2 **median 2.37 ns a row**, IQR 2.27–2.43 (runs 1.97,
+      2.14, 2.27, 2.35, 2.37, 2.43, 2.43, 2.72, 2.76); Q1 median 0.65 (0.48–0.69). `perf` is not
+      available here (no package, and the VM exposes no hardware PMU: no `cpu` event source),
+      so in-process timers split the in-engine cost: the per-batch setup and NULL checks
+      0.2–0.3 ns a row at 8 192-row batches (0.4–0.7 at 1 024), the kernel call 1.3–3.2 ns a row,
+      falling over the reps of one process, against 1.0 for the same loop over Q2's recorded
+      columns in isolation (1.1 with the columns in separate per-batch allocations). Tried: a
+      min/max pre-check per batch with an unchecked loop (slower, 3.0 ns, reverted: the pre-pass
+      costs more than the per-row bound check it removes); kept: the per-query setup moved out
+      of the batch loop. Bounds checks in slot indexing, regrouping (outside the timed window)
+      and growth (5 doublings per query) were ruled out. **Gate missed locally, median 2.37 ns;
+      the authoritative check is A10's DuckDB ratio on GCP (lever above 2.6×, escalate above
+      2.8×)** (coordinator).
+    - **DoD** at `b6ae042` (after the review: Review log): the full definition of done passes (nextest and the tiny run
       1 265 passed, 1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the
       `NEXDB_STORAGE=column` run 1 265 passed, no rerun. No storage path changed: no campaign.
 
@@ -3157,6 +3186,12 @@ the work item becomes `Reviewed`.
 | A7 | review of A7 (4, low) | `filter_evaluations` was not asserted | Asserted exactly: the non-NULL values of `R` when step 1 decodes, of the `n` candidates when it gathers; mutations counting NULLs in either branch fail |
 | A7 | review of A7 (5, optional) | A redundant `k > 0 &&` | Dropped: `8k ≥ R` excludes `k = 0` (commented). Mutation check after the review: 16 of 16 caught (the 12 of note 10 with step 2's new form, NULLs passing, NULLs counted in each branch, step 2 at `n`) |
 | A7 | review of A7, DoD | The DoD, the column run and the campaign after the fixes | At `97cf732`: nextest and the tiny run 1 260 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `NEXDB_STORAGE=column` run 1 260 passed; no rerun. The read path changed (rule 2), so the 300-run `release-checked` campaign: 300 passed, 0 failed |
+| A9 | A9 escalation (coordinator) | Q2's kernel above 1.6 ns a row locally (1.43–2.66 ns in three runs) | Time-boxed investigation: median of 9 pinned runs 2.37 ns (IQR 2.27–2.43); no `perf` or PMU on the VM, in-process timers instead; a per-batch min/max pre-check was slower and reverted; the per-query setup left the batch loop. Gate missed locally, recorded in note 11; A10's DuckDB ratio on GCP decides |
+| A9 | review of A9 (1, medium) | The first keys fixed the slots for the whole query: an outlier first key left 1 of 100 001 rows to the kernel; Date keys spanning more than 65 536 days and Timestamp keys rarely reached it | Re-base at batch granularity (coordinator): the rest of a batch whose range fits 65 536 values and whose re-base is amortized (rows since the last ≥ slots) flushes the slots' totals into the groups and re-bases; otherwise today's path. `the_kernel_rebases_at_batch_granularity` (outlier first: 100 001 of 100 001; alternating ranges; not amortized); the condition and the flush mutation-checked (note 11) |
+| A9 | review of A9 (2, low) | Removing the `i64::MIN` clamp of the growth passed every test | Key modes near each extreme in the property test (40 000 values from it, so windows reach the clamp; 140 000 rarely fit one), `growth_is_clamped_at_the_i64_extremes`, and a debug assertion that every slot's key is an `i64` (a window past `i64::MAX` holds no row, so that clamp was otherwise unobservable): both clamps' removals fail |
+| A9 | review of A9 (3, low) | No Decimal, Date or Timestamp key, no AVG of a Decimal | Decimal (`d`) and Date (`dt`) keys and `avg("d")` in the property test's queries (small Decimal keys with the small key span), and `decimal_and_date_keys_run_on_the_kernel` (both keys on the kernel path, equal to the oracle). Timestamp keys share the `I64` path |
+| A9 | review of A9 (4, info) | The kernel stopped part-way through a batch | The decision for the rest of a batch is now made over its whole key range (re-base or today's path); a part-way hand-over remains when that range is wider than 65 536 or the re-base is not amortized (note 11) |
+| A9 | review of A9, DoD | The DoD and the column run after the fixes | At `756e8a0`: nextest and the tiny run 1 268 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `NEXDB_STORAGE=column` run 1 268 passed; no rerun. No storage path changed: no campaign |
 
 ## Retro
 
