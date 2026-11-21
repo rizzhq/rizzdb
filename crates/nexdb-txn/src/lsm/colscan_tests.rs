@@ -265,6 +265,15 @@ fn assert_scans_equal(h: &H, t: Timestamp) {
 /// under a pinned snapshot, so they continue across groups), freezes, flushes, level-0
 /// compactions and GC prunes; the scans compared at three snapshots after every step.
 fn run_history(seed: u64, steps: usize) {
+    run_history_with(seed, steps, &mut |h, t, _| assert_scans_equal(h, t));
+}
+
+/// [`run_history`] with `check` at the three snapshots of every step (item A10c: the fetch).
+fn run_history_with(
+    seed: u64,
+    steps: usize,
+    check: &mut dyn FnMut(&H, Timestamp, &mut ChaCha8Rng),
+) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let target = [4, 8, 16][rng.random_range(0..3)];
     let mut h = H::new(target, target.max(8));
@@ -329,7 +338,7 @@ fn run_history(seed: u64, steps: usize) {
         }
         let lower = h.f.lsm.lower().get();
         for t in [lower, rng.random_range(lower..=h.now), h.now] {
-            assert_scans_equal(&h, ts(t));
+            check(&h, ts(t), &mut rng);
         }
     }
 }
@@ -345,6 +354,78 @@ proptest! {
     #[test]
     fn scan_equals_merge_all(seed in any::<u64>()) {
         run_history(seed, 40);
+    }
+
+    /// Item A10c: the batched column fetch (`multi_get` with `Projection::Columns`) equals the
+    /// per-key path and the reference at every snapshot checked, over the same random
+    /// histories (memtables, level 0, tombstones, hot rows' versions and unclean groups,
+    /// pruned snapshots), for id sets with present, deleted and never-allocated ids.
+    #[test]
+    fn column_fetch_equals_the_per_key_path(seed in any::<u64>()) {
+        run_history_with(seed, 40, &mut assert_fetch_equal);
+    }
+}
+
+/// Item A10c: `multi_get`'s batch at `t` equals the per-key path's and the reference's, for
+/// every column set and three id sets (every sequence up to two past the last allocated, a
+/// random half, every third).
+fn assert_fetch_equal(h: &H, t: Timestamp, rng: &mut ChaCha8Rng) {
+    let last = h.r.allocate_sequence();
+    assert_eq!(
+        h.f.lsm.allocate_sequence(),
+        last,
+        "both authorities allocate alike"
+    );
+    let all: Vec<RowId> = (0..last + 2).map(row_id).collect();
+    let half: Vec<RowId> = all
+        .iter()
+        .copied()
+        .filter(|_| rng.random_bool(0.5))
+        .collect();
+    let third: Vec<RowId> = all.iter().copied().step_by(3).collect();
+    for ids in [&all, &half, &third] {
+        for columns in [
+            vec![ColumnId::ZERO, ColumnId::new(1)],
+            vec![ColumnId::new(1), ColumnId::ZERO],
+            vec![ColumnId::new(1)],
+            vec![],
+        ] {
+            let projection = Projection::Columns {
+                def: &h.f.def,
+                columns: &columns,
+            };
+            let got =
+                h.f.lsm
+                    .multi_get(t, ids, projection)
+                    .unwrap()
+                    .into_batch()
+                    .unwrap();
+            let per_key =
+                h.f.lsm
+                    .multi_get_per_key(t, ids, projection)
+                    .unwrap()
+                    .into_batch()
+                    .unwrap();
+            let reference =
+                h.r.multi_get(t, ids, projection)
+                    .unwrap()
+                    .into_batch()
+                    .unwrap();
+            let what = format!("{columns:?} at {t}, {} ids", ids.len());
+            assert_eq!(got.rows(), per_key.rows(), "the per-key path: {what}");
+            assert_eq!(got.rows(), reference.rows(), "the reference: {what}");
+            assert_eq!(
+                got.columns
+                    .iter()
+                    .map(nexdb_core::Column::data_type)
+                    .collect::<Vec<_>>(),
+                columns
+                    .iter()
+                    .map(|c| h.f.def.columns[c.index()].data_type)
+                    .collect::<Vec<_>>(),
+                "typed columns: {what}"
+            );
+        }
     }
 }
 
@@ -1453,4 +1534,233 @@ fn a_huge_max_after_a_partial_clean_group_keeps_every_row() {
     rows.extend(c.fetched.into_batch().unwrap().rows());
     assert!(!c.more);
     assert_eq!(rows, want(&h.r, t, &KV, None));
+}
+
+/// The cache counters of one call of `f`.
+fn cache_delta<R>(h: &H, f: impl FnOnce() -> R) -> (R, nexdb_lsm::CacheStats) {
+    let before = h.f.env.cache.stats();
+    let r = f();
+    let after = h.f.env.cache.stats();
+    (
+        r,
+        nexdb_lsm::CacheStats {
+            filter_probes: after.filter_probes - before.filter_probes,
+            column_values_decoded: after.column_values_decoded - before.column_values_decoded,
+            chunks_read: after.chunks_read - before.chunks_read,
+            ..after
+        },
+    )
+}
+
+/// Item A10c: on a compacted table (clean, dense groups) the fetch gathers every id: no
+/// filter probe (the per-key path probes each run covering an id), and the per-key path's
+/// `chunks_read` (one per touched group and slot) and `column_values_decoded` (ids × slots);
+/// absent ids are omitted. Above the snapshot of a group's versions (`max_ts > at`), and with
+/// a memtable entry, those ids go the per-key way and still answer alike.
+#[test]
+fn a_compacted_table_fetch_gathers_with_the_per_key_counters() {
+    let mut h = H::new(16, 16);
+    h.insert(0..100);
+    h.compact();
+    let t = ts(h.now);
+    let ids: Vec<RowId> = (0..110).step_by(3).map(row_id).collect();
+    let def = h.f.def.clone();
+    let projection = Projection::Columns {
+        def: &def,
+        columns: &KV,
+    };
+    let (got, g) = cache_delta(&h, || h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    let (per_key, p) = cache_delta(&h, || {
+        h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap()
+    });
+    let (got, per_key) = (got.into_batch().unwrap(), per_key.into_batch().unwrap());
+    assert_eq!(got.rows(), per_key.rows());
+    assert_eq!(
+        got.row_ids.len(),
+        34,
+        "ids 0, 3, …, 99 present; 102 and above absent"
+    );
+    assert_eq!(g.filter_probes, 0, "every id gathered");
+    assert!(p.filter_probes > 0);
+    assert_eq!(
+        (g.chunks_read, g.column_values_decoded),
+        (p.chunks_read, p.column_values_decoded)
+    );
+    assert_eq!(g.column_values_decoded, 34 * 2);
+    // A newer version of some rows in the memtable, and a read below the compacted versions.
+    let s = h.r.allocate_sequence();
+    assert_eq!(h.f.lsm.allocate_sequence(), s);
+    h.commit(vec![
+        put(3, row(3, 1)),
+        put(30, row(30, 2)),
+        put(s, row(500, 3)),
+    ]);
+    for t in [ts(h.now), ts(h.now - 1), ts(0)] {
+        let mut ids: Vec<RowId> = (0..110).step_by(3).map(row_id).collect();
+        ids.push(row_id(s));
+        ids.sort_unstable();
+        ids.dedup();
+        let got =
+            h.f.lsm
+                .multi_get(t, &ids, projection)
+                .unwrap()
+                .into_batch()
+                .unwrap();
+        let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
+        assert_eq!(got.rows(), per_key.into_batch().unwrap().rows(), "at {t}");
+        assert_eq!(
+            got.rows(),
+            h.r.multi_get(t, &ids, projection)
+                .unwrap()
+                .into_batch()
+                .unwrap()
+                .rows(),
+            "the reference at {t}"
+        );
+    }
+}
+
+/// Item A10c: a slot past a group's (a column added after its rows were written) reads the
+/// column's default through the per-key path, a slot the definition drops reads NULL, and a
+/// row written after the change (in the memtable) its own value, in id order with gathered rows.
+#[test]
+fn a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null() {
+    let mut h = H::new(16, 16);
+    h.insert(0..40);
+    h.compact();
+    let add = nexdb_core::SchemaChange::AddColumn {
+        column: ColumnDef {
+            name: "n".to_owned(),
+            data_type: DataType::Int64,
+            nullable: true,
+        },
+        default: Value::Int64(7),
+    };
+    h.now += 1;
+    let wide = h.f.def.evolve(&add, ts(h.now), 2).unwrap();
+    h.f.lsm.schema_changed(&wide, ts(h.now));
+    // Row 5 rewritten under the wide definition (in the memtable).
+    let mut values = row(5, 5).values().to_vec();
+    values.push(Value::Int64(-1));
+    h.commit(vec![put(5, Row::new(values))]);
+    let t = ts(h.now);
+    let ids: Vec<RowId> = (0..40).map(row_id).collect();
+    let n = ColumnId::new(2);
+    for columns in [vec![ColumnId::ZERO, n], vec![n], vec![ColumnId::ZERO]] {
+        let projection = Projection::Columns {
+            def: &wide,
+            columns: &columns,
+        };
+        let got =
+            h.f.lsm
+                .multi_get(t, &ids, projection)
+                .unwrap()
+                .into_batch()
+                .unwrap();
+        let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
+        assert_eq!(
+            got.rows(),
+            per_key.into_batch().unwrap().rows(),
+            "{columns:?}"
+        );
+        let at = columns.iter().position(|c| *c == n);
+        for (id, values) in got.rows() {
+            if let Some(i) = at {
+                let want = if id == row_id(5) { -1 } else { 7 };
+                assert_eq!(values[i], Value::Int64(want), "{id:?}");
+            }
+        }
+    }
+    let drop = nexdb_core::SchemaChange::DropColumn {
+        column: ColumnId::new(1),
+    };
+    h.now += 1;
+    let narrow = wide.evolve(&drop, ts(h.now), 3).unwrap();
+    h.f.lsm.schema_changed(&narrow, ts(h.now));
+    let columns = [ColumnId::ZERO, ColumnId::new(1)];
+    let projection = Projection::Columns {
+        def: &narrow,
+        columns: &columns,
+    };
+    let t = ts(h.now);
+    let got =
+        h.f.lsm
+            .multi_get(t, &ids, projection)
+            .unwrap()
+            .into_batch()
+            .unwrap();
+    let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
+    assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
+    assert_eq!(got.row_ids.len(), 40);
+    assert!(
+        got.columns[1].validity.iter().all(|v| !v),
+        "a dropped slot reads NULL"
+    );
+}
+
+/// Item A10c: a level-0 group inside a deeper group's range splits that group's ids into two
+/// stretches, each gathered in id order (no filter probe: every group is clean and dense);
+/// a group of consecutive sequences holding a tombstone (neither clean nor dense: its slot
+/// chunks hold the puts only) goes the per-key way, and its deleted id is absent.
+#[test]
+fn interleaved_groups_and_a_tombstone_group_fetch_in_id_order() {
+    let mut h = H::new(16, 16);
+    let seqs = h.insert(0..48);
+    h.compact();
+    // Seqs 5..9 rewritten: one level-0 group of four inside level 1's first group.
+    h.commit(
+        (5..9)
+            .map(|i| put(seqs[i], row(i64::try_from(i).unwrap(), 1_000 + i as u64)))
+            .collect(),
+    );
+    h.flush();
+    let def = h.f.def.clone();
+    let projection = Projection::Columns {
+        def: &def,
+        columns: &KV,
+    };
+    let ids: Vec<RowId> = seqs[..16].iter().map(|s| row_id(*s)).collect();
+    let t = ts(h.now);
+    let (got, d) = cache_delta(&h, || h.f.lsm.multi_get(t, &ids, projection).unwrap());
+    let got = got.into_batch().unwrap();
+    let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
+    assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
+    assert_eq!(got.rows(), want(&h.r, t, &KV, None)[..16].to_vec());
+    assert_eq!(d.filter_probes, 0, "every id gathered");
+    // Seqs 30, 31 and 33 rewritten and 32 deleted in one commit: a group of four consecutive
+    // sequences and three puts.
+    h.commit(vec![
+        put(seqs[30], row(30, 2_030)),
+        put(seqs[31], row(31, 2_031)),
+        delete(seqs[32]),
+        put(seqs[33], row(33, 2_033)),
+    ]);
+    h.flush();
+    let groups: Vec<_> =
+        h.f.lsm
+            .load()
+            .version
+            .rows()
+            .level(0)
+            .iter()
+            .flat_map(|r| r.groups().to_vec())
+            .collect();
+    assert!(
+        groups.iter().any(|m| !m.clean
+            && m.puts < m.entries
+            && m.last_seq - m.first_seq + 1 == u64::from(m.entries)),
+        "a group of consecutive sequences with a tombstone: {groups:?}"
+    );
+    let ids: Vec<RowId> = seqs.iter().map(|s| row_id(*s)).collect();
+    let t = ts(h.now);
+    let got =
+        h.f.lsm
+            .multi_get(t, &ids, projection)
+            .unwrap()
+            .into_batch()
+            .unwrap();
+    let per_key = h.f.lsm.multi_get_per_key(t, &ids, projection).unwrap();
+    assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
+    assert_eq!(got.rows(), want(&h.r, t, &KV, None));
+    assert_eq!(got.row_ids.len(), 47, "the deleted id is absent");
 }

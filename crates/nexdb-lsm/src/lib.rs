@@ -26,8 +26,9 @@ pub use compact::{
 };
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
 pub use iter::{
-    KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, multi_point_read,
-    multi_point_read_projected, point_read, point_read_value, versions,
+    ColumnFetch, ColumnRead, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor,
+    multi_point_read, multi_point_read_columns, multi_point_read_projected, point_read,
+    point_read_value, versions,
 };
 pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{

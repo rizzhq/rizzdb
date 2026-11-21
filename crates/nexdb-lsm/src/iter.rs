@@ -591,6 +591,234 @@ pub fn multi_point_read_projected(
     levels.get_sorted(keys, &hashes, at, slots, out)
 }
 
+/// How [`multi_point_read_columns`] answered one key (Phase 25a item A10c).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColumnRead {
+    /// A put gathered into [`ColumnFetch::columns`]: the next value of each, in key order.
+    Gathered,
+    /// The answer of the per-key path ([`multi_point_read_projected`]), or `None` for a key
+    /// no source holds at `at`.
+    Read(Option<(Timestamp, Option<RunValue>)>),
+}
+
+/// The answer of [`multi_point_read_columns`].
+#[derive(Debug)]
+pub struct ColumnFetch {
+    /// One per key, in key order.
+    pub reads: Vec<ColumnRead>,
+    /// One per requested slot: the values of the [`ColumnRead::Gathered`] keys, in key order.
+    pub columns: Vec<nexdb_core::Column>,
+}
+
+/// Where a key's newest version at `at` lies, as far as the gather decides it.
+enum Probe {
+    /// At position `p` of group `g` of the run: dense (so clean), `max_ts ≤ at`, every
+    /// requested slot within the group's.
+    Gather(usize, u32),
+    /// Not in this source: the next one decides.
+    Absent,
+    /// The per-key path decides.
+    PerKey,
+}
+
+/// Probes `run` for sequence `s` from its group cursor `g` (advanced; the keys ascend).
+fn probe(run: &RunHandle, g: &mut usize, s: u64, at: Timestamp, slots: &[usize]) -> Probe {
+    let groups = run.groups();
+    if groups.is_empty() {
+        // A run without groups (format 1, Phase 13b entries): the per-key path.
+        return Probe::PerKey;
+    }
+    while *g < groups.len() && groups[*g].last_seq < s {
+        *g += 1;
+    }
+    // A sequence between two groups' ranges, or past the last, has no entry in the run.
+    let Some(m) = groups.get(*g).filter(|m| m.first_seq <= s) else {
+        return Probe::Absent;
+    };
+    // Dense implies clean (one put per sequence, no continuation).
+    if m.dense() && m.max_ts <= at && slots.iter().all(|c| *c < usize::from(m.slots)) {
+        let p = u32::try_from(s - m.first_seq).expect("a group's entries fit u32");
+        Probe::Gather(*g, p)
+    } else {
+        Probe::PerKey
+    }
+}
+
+/// Phase 25a item A10c: the newest put of each of `seqs` (row-tree sequences, strictly
+/// ascending) visible at `at`, projected to `slots` (each of type `types[i]`), answered by
+/// one typed gather per touched group where the newest version lies in a clean, dense group
+/// with `max_ts ≤ at` holding every requested slot, and by [`multi_point_read_projected`]
+/// for every other key (a memtable entry, a run without groups, an unclean or non-dense
+/// group, `max_ts > at`, a slot past the group's). Sources are probed newest first
+/// (memtables, level 0's runs, then each deeper level's covering run); a key whose sequence
+/// no group's range holds is absent from that source. Each gathered value is checked as the
+/// per-key path checks it (`ValueChunk::gather`), each touched group's slot chunk is read
+/// once (counted in `CacheStats::chunks_read`), and the gathered values are counted in
+/// `CacheStats::column_values_decoded`. Debug builds check a gathered group's density once
+/// (G15, as the per-key path does).
+///
+/// # Errors
+///
+/// A chunk's `StorageCorrupted` or `Io`.
+///
+/// # Panics
+///
+/// If `seqs` is not strictly ascending, or `types` and `slots` differ in length.
+pub fn multi_point_read_columns(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    seqs: &[u64],
+    at: Timestamp,
+    slots: &[usize],
+    types: &[nexdb_core::DataType],
+) -> Result<ColumnFetch> {
+    use std::collections::HashMap;
+
+    use crate::group::ChunkId;
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "multi_point_read_columns sequences strictly ascending"
+    );
+    assert_eq!(slots.len(), types.len(), "a type per slot");
+    let mems: Vec<&Mem<'_>> = mems.iter().filter(|m| !m.is_empty()).collect();
+    let l0 = levels.level(0);
+    let mut l0_groups = vec![0usize; l0.len()];
+    // Per deeper level: the covering run's index and its group cursor.
+    let mut deep = [(0usize, 0usize); LEVELS];
+    let mut reads: Vec<ColumnRead> = Vec::with_capacity(seqs.len());
+    // The touched groups (run, group, the keys' positions), in first-touch order.
+    let mut batches: Vec<(&Arc<RunHandle>, usize, Vec<u32>)> = Vec::new();
+    let mut batch_of: HashMap<(*const RunHandle, usize), usize> = HashMap::new();
+    // Each gathered key's batch.
+    let mut gathered: Vec<usize> = Vec::new();
+    let mut per_key: Vec<usize> = Vec::new();
+    for (k, &s) in seqs.iter().enumerate() {
+        let key = row_key(s);
+        if let Some(found) = mems.iter().find_map(|m| m.newest_at(&key, at)) {
+            reads.push(ColumnRead::Read(Some(found)));
+            continue;
+        }
+        let mut decided: Option<(&Arc<RunHandle>, Probe)> = None;
+        for (r, run) in l0.iter().enumerate() {
+            match probe(run, &mut l0_groups[r], s, at, slots) {
+                Probe::Absent => {}
+                other => {
+                    decided = Some((run, other));
+                    break;
+                }
+            }
+        }
+        if decided.is_none() {
+            for (l, cursor) in deep.iter_mut().enumerate().skip(1) {
+                let runs = levels.level(l);
+                let (ri, gi) = cursor;
+                let before = *ri;
+                while *ri < runs.len() && *runs[*ri].props().max_key < key[..] {
+                    *ri += 1;
+                }
+                if *ri != before {
+                    *gi = 0;
+                }
+                let Some(run) = runs.get(*ri) else {
+                    continue;
+                };
+                if *run.props().min_key > key[..] {
+                    continue;
+                }
+                match probe(run, gi, s, at, slots) {
+                    Probe::Absent => {}
+                    other => {
+                        decided = Some((run, other));
+                        break;
+                    }
+                }
+            }
+        }
+        match decided {
+            None => reads.push(ColumnRead::Read(None)),
+            Some((_, Probe::PerKey)) => {
+                per_key.push(k);
+                reads.push(ColumnRead::Read(None));
+            }
+            Some((run, Probe::Gather(g, p))) => {
+                let b = *batch_of.entry((Arc::as_ptr(run), g)).or_insert_with(|| {
+                    batches.push((run, g, Vec::new()));
+                    batches.len() - 1
+                });
+                batches[b].2.push(p);
+                gathered.push(b);
+                reads.push(ColumnRead::Gathered);
+            }
+            Some((_, Probe::Absent)) => unreachable!("absent sources are passed over"),
+        }
+    }
+    // The per-key keys, in one batched point read.
+    if !per_key.is_empty() {
+        let keys: Vec<[u8; 8]> = per_key.iter().map(|k| row_key(seqs[*k])).collect();
+        let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+        let all: Vec<Mem<'_>> = Vec::new();
+        let mut found = Vec::new();
+        // The memtables held none of these keys at `at` (probed above).
+        multi_point_read_projected(&all, levels, &refs, at, Some(slots), &mut found)?;
+        for (k, f) in per_key.into_iter().zip(found) {
+            reads[k] = ColumnRead::Read(f);
+        }
+    }
+    // One gather per touched group and slot.
+    let mut parts: Vec<Vec<nexdb_core::Column>> = Vec::with_capacity(batches.len());
+    for (run, g, positions) in &batches {
+        #[cfg(debug_assertions)]
+        run.read_chunk_unaccounted(*g, ChunkId::Sequences)?;
+        let mut cols = Vec::with_capacity(slots.len());
+        for (&c, &t) in slots.iter().zip(types) {
+            let chunk = run.chunk(*g, ChunkId::Slot(u16::try_from(c).expect("slots fit")))?;
+            let mut col = nexdb_core::Column::with_capacity(t, positions.len());
+            chunk
+                .slot()
+                .gather(positions, &mut col)
+                .map_err(|r| run.corrupt_block(*g, format!("{r} (chunk Slot({c}))")))?;
+            cols.push(col);
+        }
+        run.count_column_values((positions.len() * slots.len()) as u64);
+        parts.push(cols);
+    }
+    // The gathered values in key order: a stretch of keys from one batch is one append.
+    let columns = if batches.len() == 1 {
+        parts.pop().unwrap_or_default()
+    } else {
+        let mut columns: Vec<nexdb_core::Column> = types
+            .iter()
+            .map(|t| nexdb_core::Column::with_capacity(*t, gathered.len()))
+            .collect();
+        let mut next = vec![0usize; batches.len()];
+        let mut i = 0;
+        while i < gathered.len() {
+            let b = gathered[i];
+            let mut j = i + 1;
+            while j < gathered.len() && gathered[j] == b {
+                j += 1;
+            }
+            let from = next[b];
+            let to = from + (j - i);
+            for (out, part) in columns.iter_mut().zip(&parts[b]) {
+                out.append(part, from..to);
+            }
+            next[b] = to;
+            i = j;
+        }
+        columns
+    };
+    let columns = if columns.is_empty() && !slots.is_empty() {
+        types
+            .iter()
+            .map(|t| nexdb_core::Column::with_capacity(*t, 0))
+            .collect()
+    } else {
+        columns
+    };
+    Ok(ColumnFetch { reads, columns })
+}
+
 /// Every entry of `key` over `mems` (newest first) and `levels`, newest first
 /// (`retained_values`).
 ///

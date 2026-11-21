@@ -2705,6 +2705,108 @@ impl LsmAuthority {
             .collect())
     }
 
+    /// Phase 25a item A10c: the visible rows at `ts` among `ids` (`RowId` order) in `root`,
+    /// projected to `columns` of `def` as a batch: the newest versions in clean, dense groups
+    /// gathered typed per touched group (`multi_point_read_columns`), every other row read per
+    /// key and its slots pushed as `Row::slot` reads them (a short row's default); a slot
+    /// `def` drops reads NULL. No `Row` is built for a gathered row.
+    fn columns_in(
+        root: &LsmRoot,
+        ids: &[RowId],
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+    ) -> Result<Fetched> {
+        // The slots read from storage: the columns `def` does not drop.
+        let stored: Vec<usize> = columns
+            .iter()
+            .filter(|c| !def.is_dropped(**c))
+            .map(|c| c.index())
+            .collect();
+        let types: Vec<nexdb_core::DataType> =
+            stored.iter().map(|c| def.columns[*c].data_type).collect();
+        let seqs: Vec<u64> = ids.iter().map(|id| id.sequence).collect();
+        let fetch = nexdb_lsm::multi_point_read_columns(
+            &root.row_mems(),
+            root.version.rows(),
+            &seqs,
+            ts,
+            &stored,
+            &types,
+        )?;
+        let all_gathered = fetch
+            .reads
+            .iter()
+            .all(|r| matches!(r, nexdb_lsm::ColumnRead::Gathered));
+        if all_gathered && stored.len() == columns.len() {
+            return Ok(Fetched::Columns(nexdb_core::Batch {
+                row_ids: ids.to_vec(),
+                columns: fetch.columns,
+            }));
+        }
+        let mut row_ids = Vec::with_capacity(ids.len());
+        let mut out: Vec<nexdb_core::Column> = columns
+            .iter()
+            .map(|c| nexdb_core::Column::with_capacity(def.columns[c.index()].data_type, ids.len()))
+            .collect();
+        // `out`'s column of each stored slot, in `stored` order.
+        let at_out: Vec<usize> = (0..columns.len())
+            .filter(|i| !def.is_dropped(columns[*i]))
+            .collect();
+        let mut next = 0;
+        let mut from = None;
+        let flush = |out: &mut [nexdb_core::Column], from: &mut Option<usize>, to: usize| {
+            if let Some(f) = from.take() {
+                for (s, &o) in at_out.iter().enumerate() {
+                    out[o].append(&fetch.columns[s], f..to);
+                }
+            }
+        };
+        for (k, read) in fetch.reads.iter().enumerate() {
+            match read {
+                nexdb_lsm::ColumnRead::Gathered => {
+                    row_ids.push(ids[k]);
+                    from.get_or_insert(next);
+                    next += 1;
+                    for (i, c) in columns.iter().enumerate() {
+                        if def.is_dropped(*c) {
+                            out[i].push(&Value::Null);
+                        }
+                    }
+                }
+                nexdb_lsm::ColumnRead::Read(found) => {
+                    flush(&mut out, &mut from, next);
+                    if let Some((_, Some(RunValue::Row(row)))) = found {
+                        row_ids.push(ids[k]);
+                        for (col, c) in out.iter_mut().zip(columns) {
+                            col.push(row.slot(def, *c));
+                        }
+                    }
+                }
+            }
+        }
+        flush(&mut out, &mut from, next);
+        Ok(Fetched::Columns(nexdb_core::Batch {
+            row_ids,
+            columns: out,
+        }))
+    }
+
+    /// **Test oracle** (item A10c): `multi_get`'s answer by the per-key path
+    /// (`multi_point_read_projected`, then `chunked::shape`), the path before the gather.
+    #[cfg(test)]
+    pub(crate) fn multi_get_per_key(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched> {
+        let slots = crate::chunked::projected_slots(projection)?;
+        let root = self.load();
+        let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
+        Ok(crate::chunked::shape(rows, projection, None))
+    }
+
     /// The owner of `key` visible at `ts` in `root`.
     fn owner_in(root: &LsmRoot, key: &[u8], ts: Timestamp) -> Result<Option<u64>> {
         let found = point_read(&root.key_mems(), root.version.keys(), key, ts)?;
@@ -2856,6 +2958,9 @@ impl TableReader for LsmAuthority {
         );
         let slots = crate::chunked::projected_slots(projection)?;
         let root = self.load();
+        if let Projection::Columns { def, columns } = projection {
+            return Self::columns_in(&root, ids, ts, def, columns);
+        }
         let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
         Ok(crate::chunked::shape(rows, projection, None))
     }
