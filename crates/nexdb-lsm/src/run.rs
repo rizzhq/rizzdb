@@ -2169,6 +2169,14 @@ impl RunHandle {
         &self.groups
     }
 
+    /// Counts `n` values decoded from this run's chunks in `CacheStats::column_values_decoded`
+    /// (item A10c: the batched gather of `multi_point_read_columns`).
+    pub(crate) fn count_column_values(&self, n: u64) {
+        if let Some(cache) = &self.cache {
+            cache.count_column_values(n);
+        }
+    }
+
     /// Whether the run is of row groups (format 2: a column-primary row tree).
     fn grouped(&self) -> bool {
         !self.groups.is_empty()
