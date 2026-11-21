@@ -2038,7 +2038,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A6b | **deep** Fused checks inside `decode_range`/`select` across slices (R2-H1, R3-M1, R3-M2); the per-source scan memory bound (R3-M3); **`BatchStream`'s move-through and bulk append with `Column::append`, both mandatory** (R3-H1, R4-H1), with `stream_rows_moved` and `stream_rows_bulk`; **the cut checkpoint**; 1 200-run crash campaign | `scan_fuses_the_check_across_slices`; `fused_check_folds_contiguous_slices` (the R3-M1 cases, plus one planted violation per F rule: G7, G8 use and sort, G9, G10, and G13 including a non-tight zone; R4-L4); `scan_memory_is_bounded`'s deep and long-last-sequence cases; `bulk_append_equals_per_row_pull` (R4-M5); campaign, run only once A5's `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass (review of A3–A4 M3); projected total in a note | A6a | Implemented (note 8; the cut rule fires: the coordinator decides) | `65e85d5` |
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Implemented (note 10; its per-entry DICT `select` cut, note 9) | `1420a28` |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Cut (P3; note 9) | |
-| A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Pending (typed MIN/MAX and the Fx-map fallback cut, note 9) | |
+| A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 above 1.6 ns: escalated) | `b6ae042` |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Pending | |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
@@ -2952,6 +2952,62 @@ Clarifications made during implementation (added by implementation commits).
       disallowed), the `NEXDB_STORAGE=column` run 1 260 passed, no rerun. The read path
       changed, so the 300-run local `release-checked` campaign (seeds 1000–1049 × three
       storages × 0 % and 50 % async): 300 passed, 0 failed.
+
+11. **Item A9: the executor's typed aggregation kernel** (`crates/nexdb-query/src/exec.rs`,
+    `kernels.rs`; typed MIN/MAX and the Fx-map fallback cut, note 9).
+    - **Shape.** `Aggregator` keeps a `Kernel` when the query has no key or one key of
+      physical type `I64` and only `COUNT` (of anything) and `SUM`/`AVG` of `I64` inputs.
+      `fold_all` runs it on a batch whose key and aggregated columns hold no NULL (checked by a
+      branch-free fold per 64 slots: an early-exit `all` cost about 0.3 ns a row); every other
+      batch, and the rows the kernel leaves, take today's fold (`fold_rows`, the oracle).
+      `finish` merges the kernel's slots into the groups first: each typed key becomes a
+      `Vec<Value>` once (`group_key_values` = groups; `typed_keys_build_one_value_key_per_group`
+      and `group_key_values_counts_one_key_per_group` in `streaming.rs`, both failing before).
+    - **The kernel.** A key's slot is `key − base` in arrays grown (doubling) to cover the keys
+      seen, at most 65 536 values; a key that would widen them further stops the kernel at its
+      row and today's path takes the rest of the batch (the Fx-map fallback was cut).
+      **Deviation:** the bound is on the arrays' span across batches, not on each batch's own
+      span (there is no pre-pass over the batch); a batch far from the keys seen so far takes
+      today's path. Each slot has 8 lanes (row `i` in lane `i mod 8`) of `u64` counts and `i64`
+      sums. Without a key there is one slot and the counts are the batch lengths. **Overflow:**
+      every lane add is `checked_add`; one that would overflow moves the lane into the slot's
+      `i128` spill and restarts it at the value. **Deviation:** `Decimal` inputs use the same
+      `checked_add` instead of a flush every `⌊2^62 / 10^p⌋` rows (one predictable branch,
+      exact, and one code path).
+    - **Deviations in scope.** `F64` sums keep today's per-row path (lanes would change the
+      order of float additions, and results must equal today's exactly). A batch whose rows are
+      all selected uses the kernel even when the plan has a residual (the spec routes residual
+      batches to the per-row path): the results are the same, and Q3, whose residual repeats
+      the pushed-down filter and keeps every row, runs on the kernel. A stream without a residual
+      folds each batch without building a selection vector.
+    - **Tests** (`crates/nexdb-query/src/exec_kernel_tests.rs`): `typed_kernel_equals_value_fold`
+      (property, 64 cases: keys of a small span, around 65 536, beyond it and at the `i64`
+      extremes; small, near `i64::MAX` and near `i64::MIN` values; NULLs in none, some or many
+      rows; filtered and unfiltered batches of 0–8 192 rows, 1–4 batches; five queries, three
+      outside the kernel's shape; a sum beyond `i64` is the same error on both),
+      `kernel_sums_overflow_exactly_across_lanes_and_batches`,
+      `nulls_filters_and_empty_batches_take_todays_path`,
+      `the_typed_array_spans_at_most_65_536_keys` (65 536 keys by the kernel, 65 537 stops it at
+      the row, growing down too, the extremes), `typed_keys_build_one_value_key_per_group`.
+      Q1–Q3's `explain` is unchanged (`analytics_plans_are_unchanged`, `eshop.rs`).
+    - **Mutation check** (each applied alone): a lane overflow that drops the spill (no key;
+      with a key), wrapping lane adds, the span bound at `≥`, the span bound four times wider,
+      no NULL check of the aggregated columns, none of the key, counts one short of the batch
+      length, the merge counting half the rows, the lanes' remainder dropped: each fails at
+      least one of the tests (10 of 10).
+    - **The kernel's local per-row cost** (`scan-costs --lines 2000000 --reps 15`, release,
+      the executor over the recorded batches regrouped into 8 192- and 1 024-row sets; the
+      bench's `regroup` replaces `rechunk`, whose two sets were the same since A6b's
+      move-through): Q1 (`SUM`, no key) **0.46–0.57 ns a row** (A0: 5.3); Q2 (`GROUP BY
+      category`, 500 keys) **1.43, 1.93 and 2.66 ns a row** in three runs (A0: 12.7), above the
+      1.6 ns of decision 20 in two of three. The same kernel loop over Q2's recorded columns in
+      isolation takes 1.0 ns a row (median of 30); the gap, and the run-to-run spread, were not
+      resolved. Two code forms measured about twice as slow and were avoided (an
+      `enumerate().skip(from)` loop; the loop inlined into `Kernel::fold`). **Escalated to the
+      coordinator before A10**, as decision 20 asks.
+    - **DoD** at `b6ae042`: the full definition of done passes (nextest and the tiny run
+      1 265 passed, 1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the
+      `NEXDB_STORAGE=column` run 1 265 passed, no rerun. No storage path changed: no campaign.
 
 ## Review log
 
