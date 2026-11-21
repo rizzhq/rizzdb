@@ -1,11 +1,12 @@
 //! Phase 14 work item 6: recovery loads persisted representations (exit criterion 3). Loaded
-//! projections and indexes are attached when `open` returns (no build, no `NotCovered`
+//! indexes are attached when `open` returns (no build, no `NotCovered`
 //! window); every fallback (kind 4, created in the tail, a corrupt or missing file, a replay
 //! panic, a settle read error) rebuilds through the handover with its reason and the open
 //! succeeds; the re-persist writes what replayed a mutation and raises the rest; both LSM
 //! rule-A orders (exit 4d); the tables' last-mutation timestamps after recovery (code review of
 //! item 5a, M1); a randomized differential with reopen steps against a model and against an
-//! engine that rebuilt its representations.
+//! engine that rebuilt its representations. Phase 25b (ADR 0035): the representation `P` is a
+//! bitmap index on `k` in place of the projection `P (k, v)`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -14,8 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, ProjectionId, Row, TableDefInput, TableId, Timestamp,
-    Value,
+    ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::files::{FileRef, file_name};
 use nexdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
@@ -27,9 +27,9 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 const WAIT: Duration = Duration::from_secs(10);
-const P: ProjectionId = ProjectionId::ZERO;
-const I: IndexId = IndexId::ZERO;
-const KP: RepKey = RepKey::Projection(P);
+const P: IndexId = IndexId::ZERO;
+const I: IndexId = IndexId::new(1);
+const KP: RepKey = RepKey::Index(P);
 const KI: RepKey = RepKey::Index(I);
 
 fn table(name: &str) -> TableDefInput {
@@ -113,20 +113,15 @@ fn name(key: RepKey, file: FileRef) -> String {
 /// Attaches every representation that exists (no executor: maintenance runs in the waits).
 fn attach(e: &EngineInner) {
     let ts = e.visible_ts();
-    for p in [P, ProjectionId::new(1)] {
-        if e.projection_lifecycle(p).is_some() {
-            assert!(e.wait_for_coverage(p, ts, WAIT), "{p:?} attaches");
-        }
-    }
-    for i in [I, IndexId::new(1)] {
+    for i in (0..4).map(IndexId::new) {
         if e.index_lifecycle(i).is_some() {
             assert!(e.wait_for_index(i, ts, WAIT), "{i:?} attaches");
         }
     }
 }
 
-/// A table `t` with rows 0..20 (values `k % 4`), the projection `P (k, v)` and the index
-/// `I (v)` on it, and an unrelated table `u` with three rows.
+/// A table `t` with rows 0..20 (values `k % 4`), the indexes `P (k)` and `I (v)` on it, and
+/// an unrelated table `u` with three rows.
 fn fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
     let e = Engine::create(shared(vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
@@ -135,8 +130,7 @@ fn fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
         put(&e, t, k..k + 1, k % 4);
     }
     put(&e, u, 0..3, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
     (e, t, u)
 }
@@ -154,12 +148,12 @@ fn rows(e: &EngineInner, t: TableId) -> BTreeMap<i64, i64> {
         .collect()
 }
 
-/// Forced queries of the projection `p` and the index `i` (if given) at `visible_ts` answer at
-/// once (no wait) and equal the row store; the row store equals `model`.
+/// Forced queries of the index `p` on `k` and the index `i` on `v` (if given) at `visible_ts`
+/// answer at once (no wait) and equal the row store; the row store equals `model`.
 fn check(
     e: &EngineInner,
     t: TableId,
-    p: Option<ProjectionId>,
+    p: Option<IndexId>,
     i: Option<IndexId>,
     model: &BTreeMap<i64, i64>,
     what: &str,
@@ -167,12 +161,15 @@ fn check(
     assert_eq!(&rows(e, t), model, "{what}: row store");
     let tx = e.begin_read_only();
     if let Some(p) = p {
-        assert_eq!(
-            tx.scan_projection(p, None)
-                .unwrap_or_else(|err| panic!("{what}: {err:?}")),
-            tx.scan_projected(p, None).unwrap(),
-            "{what}: projection"
-        );
+        for k in [0, 3, 9, 17, 24, 31, 40] {
+            let k = Value::Int64(k);
+            assert_eq!(
+                tx.index_lookup(p, &k)
+                    .unwrap_or_else(|err| panic!("{what}: {err:?}")),
+                tx.lookup_by_scan(p, &k).unwrap(),
+                "{what}: index lookup of key {k:?}"
+            );
+        }
     }
     if let Some(i) = i {
         for v in 0..8 {
@@ -187,12 +184,11 @@ fn check(
     }
 }
 
-fn builds(e: &EngineInner) -> (usize, usize) {
-    let relaxed = std::sync::atomic::Ordering::Relaxed;
-    (
-        e.projection_stats().builds.load(relaxed),
-        e.index_stats().builds.load(relaxed),
-    )
+/// Index builds since open.
+fn builds(e: &EngineInner) -> usize {
+    e.index_stats()
+        .builds
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Exit criterion 3: persisted entries are loaded and `Attached` when `open` returns, with
@@ -235,7 +231,7 @@ fn loaded_representations_are_attached_when_open_returns() {
         assert!(r.checkpointed && r.replayed >= 3, "{what}");
         let ts = e.visible_ts();
         for (lifecycle, coverage) in [
-            (e.projection_lifecycle(P), e.projection_coverage(P)),
+            (e.index_lifecycle(P), e.index_coverage(P)),
             (e.index_lifecycle(I), e.index_coverage(I)),
         ] {
             assert_eq!(lifecycle, Some(Lifecycle::Attached), "{what}");
@@ -243,7 +239,7 @@ fn loaded_representations_are_attached_when_open_returns() {
         }
         assert_eq!(e.index_dirty_len(I), Some(0), "{what}: D settled");
         check(&e, t, Some(P), Some(I), &model, &what);
-        assert_eq!(builds(&e), (0, 0), "{what}: nothing built");
+        assert_eq!(builds(&e), 0, "{what}: nothing built");
         // The re-persist wrote both at `visible_ts` (they replayed mutations).
         let (p2, i2) = (persisted(&e, KP), persisted(&e, KI));
         assert_eq!((p2.replay_from, i2.replay_from), (ts, ts), "{what}");
@@ -271,7 +267,7 @@ fn loaded_representations_are_attached_when_open_returns() {
         assert_eq!(r.derived_loaded, [KP, KI], "{what}: third open");
         assert_eq!(r.derived_bytes_written, 0, "{what}");
         check(&e, t, Some(P), Some(I), &model, &what);
-        assert_eq!(builds(&e), (0, 0), "{what}");
+        assert_eq!(builds(&e), 0, "{what}");
     }
 }
 
@@ -282,12 +278,10 @@ fn loaded_representations_are_attached_when_open_returns() {
 fn the_re_persist_writes_what_replayed_raises_the_rest() {
     let vfs = SimVfs::new(12);
     let (e, t, u) = fixture(&vfs, config(RowStorage::Reference));
-    let (pu, _) = e
-        .create_projection("pu", u, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    let (pu, _) = e.create_index("pu", u, ColumnId::ZERO).unwrap();
     attach(&e);
     e.checkpoint_flushing().unwrap();
-    let ku = RepKey::Projection(pu);
+    let ku = RepKey::Index(pu);
     let (p1, i1, u1) = (persisted(&e, KP), persisted(&e, KI), persisted(&e, ku));
     put(&e, t, 0..2, 3); // only `t` changes in the tail
     let (created, _) = e.create_index("iu", u, ColumnId::new(1)).unwrap();
@@ -296,7 +290,7 @@ fn the_re_persist_writes_what_replayed_raises_the_rest() {
     let e = Engine::open(shared(&vfs), config(RowStorage::Reference)).unwrap();
     let ts = e.visible_ts();
     let r = e.recovery_report().clone();
-    assert_eq!(r.derived_loaded, [KP, ku, KI]);
+    assert_eq!(r.derived_loaded, [KP, KI, ku]);
     let kc = RepKey::Index(created);
     assert_eq!(r.derived_rebuilt, [(kc, "created in the tail".to_owned())]);
     let (p2, i2, u2) = (persisted(&e, KP), persisted(&e, KI), persisted(&e, ku));
@@ -442,7 +436,7 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
             vec![(KI, "created in the tail")],
         ),
         (
-            "corrupt .seg",
+            "corrupt .idx of P",
             Break::Corrupt(KP),
             vec![(KP, "file check: ")],
         ),
@@ -462,8 +456,8 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
             vec![(KI, "file check: ")],
         ),
         (
-            "projection replay panic",
-            Break::ReplayPanic(RepId::Projection(P)),
+            "replay panic of P",
+            Break::ReplayPanic(RepId::Index(P)),
             vec![(KP, "replay panic")],
         ),
         (
@@ -485,8 +479,7 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
         for k in 0..20 {
             put(&e, t, k..k + 1, k % 4);
         }
-        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-            .unwrap();
+        e.create_index("p", t, ColumnId::ZERO).unwrap();
         let tail_index = matches!(case, Break::CreatedInTheTail);
         if !tail_index {
             e.create_index("i", t, ColumnId::new(1)).unwrap();
@@ -571,7 +564,7 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
         assert_eq!(r.derived_loaded, loaded, "{what}");
         for k in &loaded {
             let attached = match k {
-                RepKey::Projection(p) => e.projection_lifecycle(*p),
+                RepKey::Projection(_) => unreachable!("no projections (Phase 25b)"),
                 RepKey::Index(i) => e.index_lifecycle(*i),
             };
             assert_eq!(attached, Some(Lifecycle::Attached), "{what}: {k:?} at open");
@@ -659,9 +652,9 @@ fn load_representations_off_rebuilds_everything() {
             .iter()
             .all(|(_, why)| why.starts_with("rebuild-required"))
     );
-    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Registered));
+    assert_eq!(e.index_lifecycle(P), Some(Lifecycle::Registered));
     attach(&e);
-    assert_eq!(builds(&e), (1, 1));
+    assert_eq!(builds(&e), 2);
     check(&e, t, Some(P), Some(I), &model, "rebuilt");
 }
 
@@ -689,7 +682,7 @@ fn a_tail_mutation_is_written_in_both_rule_a_orders() {
             // their entries (new epoch), are written at that checkpoint's `C`.
             e.checkpoint_flushing().unwrap();
             put(&e, t, 0..2, 1);
-            e.rebuild_projection(P);
+            e.rebuild_index(P);
             e.rebuild_index(I);
             attach(&e);
             e.checkpoint().unwrap();
@@ -779,7 +772,7 @@ fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
     let run = |inject: Option<Timestamp>| {
         let vfs = SimVfs::new(18);
         let mut cfg = config(RowStorage::Reference);
-        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
+        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Index(P), ts));
         let (e, t, u) = fixture(&vfs, cfg);
         attach(&e);
         e.checkpoint().unwrap();
@@ -790,7 +783,7 @@ fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
     };
     let (_, _, _, _, _, failed) = run(None);
     let (vfs, e, t, u, p1, _) = run(Some(failed));
-    assert_ne!(e.projection_lifecycle(P), Some(Lifecycle::Attached));
+    assert_ne!(e.index_lifecycle(P), Some(Lifecycle::Attached));
     attach(&e); // rebuilt at `Tb`
     put(&e, u, 0..1, 7); // after `Tb`: only another table
     e.checkpoint().unwrap();
@@ -826,7 +819,6 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
         let storage =
             [RowStorage::Lsm, RowStorage::Reference, RowStorage::Column][seed as usize % 3];
         let cfg = EngineConfig {
-            block_rows: 4,
             test: TestHooks {
                 work_batch: 4,
                 ..config(storage).test
@@ -874,8 +866,7 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
                     put(&e, u, 0..1, step);
                 }
                 55..=59 if !reps.0 => {
-                    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-                        .unwrap();
+                    e.create_index("p", t, ColumnId::ZERO).unwrap();
                     reps.0 = true;
                 }
                 60..=64 if !reps.1 => {
@@ -933,13 +924,28 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
                         .collect();
                     assert_eq!(r.derived_loaded, persisted, "seed {seed} step {step}");
                     loaded_total += persisted.len();
-                    let p = reps.0.then_some(P);
-                    let i = reps.1.then_some(I);
-                    if r.derived_loaded.contains(&KP) {
-                        check(&e, t, p, None, &model, &format!("seed {seed} step {step}"));
+                    // The ids follow the creation order, which the history draws.
+                    let named = |name: &str| e.begin_read_only().index(name);
+                    let (p, i) = (named("p"), named("i"));
+                    if let Some(p) = p.filter(|p| r.derived_loaded.contains(&RepKey::Index(*p))) {
+                        check(
+                            &e,
+                            t,
+                            Some(p),
+                            None,
+                            &model,
+                            &format!("seed {seed} step {step}"),
+                        );
                     }
-                    if r.derived_loaded.contains(&KI) {
-                        check(&e, t, None, i, &model, &format!("seed {seed} step {step}"));
+                    if let Some(i) = i.filter(|i| r.derived_loaded.contains(&RepKey::Index(*i))) {
+                        check(
+                            &e,
+                            t,
+                            None,
+                            Some(i),
+                            &model,
+                            &format!("seed {seed} step {step}"),
+                        );
                     }
                     // Like a rebuilt engine over the same directory.
                     let copy = vfs.crash(rng.random());
@@ -957,20 +963,23 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
                     attach(&rebuilt);
                     attach(&e);
                     let (a, b) = (e.begin_read_only(), rebuilt.begin_read_only());
-                    if reps.0 {
-                        assert_eq!(
-                            a.scan_projection(P, None).unwrap(),
-                            b.scan_projection(P, None).unwrap(),
-                            "seed {seed} step {step}: loaded vs rebuilt projection"
-                        );
+                    if let Some(p) = p {
+                        for k in 0..40 {
+                            let k = Value::Int64(k);
+                            assert_eq!(
+                                a.index_lookup(p, &k).unwrap(),
+                                b.index_lookup(p, &k).unwrap(),
+                                "seed {seed} step {step}: loaded vs rebuilt index p"
+                            );
+                        }
                     }
-                    if reps.1 {
+                    if let Some(i) = i {
                         for v in 0..6 {
                             let v = Value::Int64(v);
                             assert_eq!(
-                                a.index_lookup(I, &v).unwrap(),
-                                b.index_lookup(I, &v).unwrap(),
-                                "seed {seed} step {step}: loaded vs rebuilt index"
+                                a.index_lookup(i, &v).unwrap(),
+                                b.index_lookup(i, &v).unwrap(),
+                                "seed {seed} step {step}: loaded vs rebuilt index i"
                             );
                         }
                     }
@@ -986,8 +995,9 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
     }
 }
 
-/// A [`Vfs`] whose reads of `<id>.idx` files fail (code review of item 6, L2).
-struct FailIndexReads(SimVfs);
+/// A [`Vfs`] whose reads of one `<id>.idx` file fail (code review of item 6, L2; Phase 25b:
+/// one file, as both representations are indexes).
+struct FailIndexReads(SimVfs, String);
 
 impl FailIndexReads {
     fn fail(name: &str) -> nexdb_core::Error {
@@ -1004,13 +1014,13 @@ impl Vfs for FailIndexReads {
         self.0.create(name)
     }
     fn open(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
-        if name.ends_with(".idx") {
+        if name == self.1 {
             return Err(Self::fail(name));
         }
         self.0.open(name)
     }
     fn open_read(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsReadFile>> {
-        if name.ends_with(".idx") {
+        if name == self.1 {
             return Err(Self::fail(name));
         }
         self.0.open_read(name)
@@ -1042,11 +1052,12 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     let (e, t, _u) = fixture(&vfs, config(RowStorage::Reference));
     attach(&e);
     e.checkpoint_flushing().unwrap();
+    let failing = name(KI, persisted(&e, KI).file);
     put(&e, t, 0..2, 3);
     let model = rows(&e, t);
     drop(e);
     let e = Engine::open(
-        Arc::new(FailIndexReads(vfs.clone())),
+        Arc::new(FailIndexReads(vfs.clone(), failing)),
         config(RowStorage::Reference),
     )
     .unwrap();
@@ -1060,8 +1071,8 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     check(&e, t, Some(P), Some(I), &model, "after the read error");
 }
 
-/// Phase 22 item 8c: `t3(k, v, w)` with rows 0..20 (`v = k % 4`, `w = 0`), the projection
-/// `P (k, v)` and the index `I (v)` on it, and the two-column table `u`.
+/// Phase 22 item 8c: `t3(k, v, w)` with rows 0..20 (`v = k % 4`, `w = 0`), the indexes `P (k)`
+/// and `I (v)` on it, and the two-column table `u`.
 fn patch_fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
@@ -1084,8 +1095,7 @@ fn patch_fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) 
     }
     tx.commit().unwrap();
     put(&e, u, 0..3, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
     (e, t, u)
 }
@@ -1102,9 +1112,9 @@ fn patch(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, slot: u16, v: 
 }
 
 /// Phase 22 item 8c (test plan, "loaded projection and index across patches the table also
-/// replays"): persisted representations, then patches naming and not naming the projected and
-/// indexed slot above both their and the table's `replay_from`: after recovery both are loaded
-/// (not rebuilt) and equal the row store, on all three storages.
+/// replays"; Phase 25b: two indexes): persisted representations, then patches naming and not
+/// naming the indexed slot `v` above both their and the table's `replay_from`: after recovery both
+/// are loaded (not rebuilt) and equal the row store, on all three storages.
 #[test]
 fn loaded_representations_replay_patches_the_table_replays() {
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
@@ -1118,7 +1128,7 @@ fn loaded_representations_replay_patches_the_table_replays() {
         let rep_from = persisted(&e, KP)
             .replay_from
             .max(persisted(&e, KI).replay_from);
-        let first = patch(&e, t, 0..5, 1, 7); // the indexed and projected slot
+        let first = patch(&e, t, 0..5, 1, 7); // the slot `I` indexes
         patch(&e, t, 3..9, 2, 9); // neither
         patch(&e, t, 4..6, 1, 6);
         // Code review of items 8c and 8d, L7: every patch lies above both replay points.
@@ -1154,17 +1164,17 @@ fn loaded_representations_replay_patches_the_table_replays() {
 
 /// Phase 22 item 8c (test plan, the derived-only cases): with the representations held below
 /// the table (LSM rule A), the records between are replayed only for them. A patch there gives
-/// them no after-image: the loaded index replays it by the patch rule (one naming its column,
-/// one not) and stays loaded; the loaded projection fails at the patch ("patch in derived
-/// replay"), is dropped through `loaded::apply`'s failure path and rebuilt, with the reason in
-/// the report; afterwards both equal the row store.
+/// them no after-image: the loaded indexes replay it by the patch rule (one naming the column
+/// of `I`, one not) and stay loaded; afterwards both equal the row store. Phase 25b (ADR 0035):
+/// the projection that was rebuilt at such a patch (Phase 22 decision 10) is deleted, and so
+/// is the designed-rebuild exception of `content_fallbacks`.
 #[test]
-fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
+fn derived_only_patches_keep_both_indexes() {
     let vfs = SimVfs::new(22);
     let (e, t, u) = patch_fixture(&vfs, config(RowStorage::Lsm));
     attach(&e);
     e.checkpoint_flushing().unwrap();
-    let first = patch(&e, t, 0..2, 1, 5); // names the indexed column
+    let first = patch(&e, t, 0..2, 1, 5); // names the column of `I`
     let last = patch(&e, t, 2..4, 2, 8); // does not
     e.lsm_freeze(t).unwrap();
     e.lsm_freeze(u).unwrap();
@@ -1180,76 +1190,14 @@ fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
     );
     let model = rows(&e, t);
     drop(e);
-    let recovered = nexdb_txn::testing::recovered_manifest(&shared(&vfs)).unwrap();
     let e = Engine::open(shared(&vfs), config(RowStorage::Lsm)).unwrap();
     let r = e.recovery_report().clone();
     assert_eq!(
         r.derived_loaded,
-        [KI],
-        "the index replays the derived-only patches"
+        [KP, KI],
+        "the indexes replay the derived-only patches"
     );
-    assert_eq!(r.derived_rebuilt.len(), 1, "{:?}", r.derived_rebuilt);
-    let (key, reason) = &r.derived_rebuilt[0];
-    assert_eq!(*key, KP);
-    assert!(
-        reason.starts_with("replay error (record at ")
-            && reason.ends_with("patch in derived replay"),
-        "{reason}"
-    );
-    // M1: the rebuild is designed only against the manifest the recovery started from.
-    assert_eq!(
-        nexdb_txn::testing::content_fallbacks(&r, Some(&recovered)),
-        [],
-        "{reason}"
-    );
-    assert_eq!(nexdb_txn::testing::content_fallbacks(&r, None).len(), 1);
-    let mut outside = recovered.clone(); // the record no longer above the projection's point
-    if let Some(DerivedState::Persisted(entry)) = outside.manifest.derived.get_mut(&KP) {
-        entry.replay_from = table_from;
-    }
-    assert_eq!(
-        nexdb_txn::testing::content_fallbacks(&r, Some(&outside)).len(),
-        1
-    );
-    let at: u64 = reason["replay error (record at ".len()..]
-        .split_once(')')
-        .unwrap()
-        .0
-        .parse()
-        .unwrap();
-    assert!(
-        rep_from.get() < at && at <= table_from.get(),
-        "{rep_from} < {at} <= {table_from}"
-    );
-    // Code review of item 10, L5: the range's upper end is inclusive (the record at the
-    // table's point is still derived-only; one above it is not), and a reason whose record
-    // does not parse is a fallback.
-    let with_table_from = |ts: u64| {
-        let mut m = recovered.clone();
-        if let Some(nexdb_log::manifest::TableComponent::Lsm(entry)) = m.manifest.tables.get_mut(&t)
-        {
-            entry.replay_from = Timestamp::new(ts);
-        } else {
-            panic!("an LSM table");
-        }
-        nexdb_txn::testing::content_fallbacks(&r, Some(&m)).len()
-    };
-    assert_eq!(with_table_from(at), 0, "T == table_from is derived-only");
-    assert_eq!(with_table_from(at - 1), 1, "T == table_from + 1 is not");
-    for garbled in [
-        "replay error (record at x): unsupported: patch in derived replay",
-        "replay error (record at 5: unsupported: patch in derived replay",
-        "replay error: unsupported: patch in derived replay",
-    ] {
-        let mut bad = r.clone();
-        bad.derived_rebuilt[0].1 = garbled.to_owned();
-        assert_eq!(
-            nexdb_txn::testing::content_fallbacks(&bad, Some(&recovered)).len(),
-            1,
-            "{garbled}"
-        );
-    }
-    check(&e, t, None, Some(I), &model, "loaded index");
-    attach(&e); // the projection is rebuilt through the handover
-    check(&e, t, Some(P), Some(I), &model, "rebuilt projection");
+    assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
+    assert_eq!(nexdb_txn::testing::content_fallbacks(&r), []);
+    check(&e, t, Some(P), Some(I), &model, "loaded indexes");
 }

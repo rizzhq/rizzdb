@@ -44,7 +44,7 @@ impl EngineInner {
     /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
     /// segment, the frames appended during a checkpoint and those in flight when the WAL
     /// position is read, and at most `max_memtable_age` of commits; [`Self::checkpoint_flushing`]
-    /// flushes every memtable). Every projection and index of the catalog at `C` gets its
+    /// flushes every memtable). Every bitmap index of the catalog at `C` gets its
     /// derived entry by the Phase 14 decision table ("Checkpoint decisions"): an attached one
     /// is written at `C` from its root, raised to `C` (its table unchanged since the entry) or
     /// kept (changed, holding back less than `max(checkpoint_wal_bytes / 2, F)` of WAL); one
@@ -73,7 +73,7 @@ impl EngineInner {
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
     /// maintenance-priority commit-section step each), so the checkpoint flushes them all, and
-    /// that writes every changed attached projection and index (Phase 14 decision table): without
+    /// that writes every changed attached index (Phase 14 decision table): without
     /// concurrent commits every component's `replay_from` reaches the checkpoint (a
     /// representation not attached at the capture becomes `rebuild-required`, which holds no
     /// WAL) and a reopen right after it replays nothing from the WAL. Commits that land between a
@@ -154,7 +154,7 @@ impl EngineInner {
 
     /// Checkpoint step 2 (commit section, O(tables + representations + catalog), no I/O and no
     /// row work): the header, the catalog history, the pin, one ticket per table and one
-    /// decision per projection and index of the header (Phase 14 spec, "Checkpoint
+    /// decision per bitmap index of the header (Phase 14 spec, "Checkpoint
     /// decisions": the attached writers are the ones in `section.sync`; per representation one
     /// root clone, one epoch load and the `RepPersist` and last-mutation loads).
     fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
@@ -199,15 +199,10 @@ impl EngineInner {
                 CapturedTable { id, table, ticket }
             })
             .collect::<Vec<_>>();
-        // Phase 23: representations only (live projections and bitmap indexes).
+        // Phase 23: representations only (bitmap indexes; Phase 25b: no projections).
         let reps = header
-            .live_projections()
-            .map(|(&p, (def, _))| (RepId::Projection(p), def.table))
-            .chain(
-                header
-                    .bitmap_indexes()
-                    .map(|(&i, (def, _))| (RepId::Index(i), def.table)),
-            )
+            .bitmap_indexes()
+            .map(|(&i, (def, _))| (RepId::Index(i), def.table))
             .map(|(rep, table)| {
                 let key = persist::rep_key(rep);
                 // Decide first; only a `Write` takes the root (code review of item 5a, L2).
@@ -269,13 +264,7 @@ impl EngineInner {
             r.persist = self.rep_persist(r.key);
         }
         Ok(CheckpointCapture::pinned(
-            header,
-            history,
-            pin,
-            tables,
-            reps,
-            wal_now,
-            self.config.block_rows,
+            header, history, pin, tables, reps, wal_now,
         ))
     }
 
@@ -283,15 +272,15 @@ impl EngineInner {
     /// commit section).
     fn rep_persist(&self, key: RepKey) -> Option<std::sync::Arc<persist::RepPersist>> {
         match key {
-            RepKey::Projection(p) => self
-                .projection_state(p)
-                .map(|s| s.rep.control().persist.clone()),
+            RepKey::Projection(_) => {
+                unreachable!("a database with a projection is refused at open")
+            }
             RepKey::Index(i) => self.index_state(i).map(|s| s.rep.control().persist.clone()),
         }
     }
 
     /// **Test only:** the steps of the last checkpoint capture in the commit section, one per
-    /// table and one per projection and index (Phase 14 exit criterion 8: O(tables +
+    /// table and one per index (Phase 14 exit criterion 8: O(tables +
     /// representations), no row work).
     #[doc(hidden)]
     pub fn checkpoint_capture_steps(&self) -> u64 {
@@ -480,14 +469,8 @@ fn install_capture(
         if let RepCapture::Write(root) = &r.decision {
             let id = files.allocate()?;
             files.before_read();
-            let (file, buffered) = persist::write_rep_file(
-                files.vfs(),
-                id,
-                r.key,
-                &capture.header,
-                capture.block_rows,
-                root,
-            )?;
+            let (file, buffered) =
+                persist::write_rep_file(files.vfs(), id, r.key, &capture.header, root)?;
             files.note_buffered(buffered);
             written.insert(r.key, file);
         }
@@ -692,12 +675,10 @@ mod capture {
         pin: Option<SnapshotPin>,
         /// Every table of `header` with its storage and ticket.
         pub tables: Vec<CapturedTable>,
-        /// Every projection and index of `header` with its decision (Phase 14).
+        /// Every bitmap index of `header` with its decision (Phase 14).
         pub reps: Vec<CapturedRep>,
         /// The WAL appended-bytes counter at the capture (`RepPersist::replay_wal`).
         pub wal_now: u64,
-        /// The engine's `block_rows` (segment files, rule S6).
-        pub block_rows: usize,
     }
 
     impl CheckpointCapture {
@@ -709,7 +690,6 @@ mod capture {
             tables: Vec<CapturedTable>,
             reps: Vec<CapturedRep>,
             wal_now: u64,
-            block_rows: usize,
         ) -> Self {
             debug_assert_eq!(pin.ts(), header.visible_ts, "pinned at the checkpoint");
             Self {
@@ -719,7 +699,6 @@ mod capture {
                 tables,
                 reps,
                 wal_now,
-                block_rows,
             }
         }
 
@@ -739,7 +718,6 @@ mod capture {
             history: std::sync::Arc<CatalogHistory>,
             tables: Vec<CapturedTable>,
             reps: Vec<CapturedRep>,
-            block_rows: usize,
         ) -> Self {
             Self {
                 header,
@@ -748,7 +726,6 @@ mod capture {
                 tables,
                 reps,
                 wal_now: 0,
-                block_rows,
             }
         }
     }

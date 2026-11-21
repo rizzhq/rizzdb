@@ -80,9 +80,10 @@ fn run_until_idle(x: &Manual, i: usize, limit: usize) {
     panic!("task {i} still busy after {limit} steps");
 }
 
-/// A projection whose task is not stepped stays synchronous, and does not stop the index's
+/// An index whose task is not stepped stays synchronous, and does not stop another index's
 /// task from catching up and covering `visible_ts`; DDL spawns a task for the new
-/// representation; dropping the engine stops every task.
+/// representation; dropping the engine stops every task. Phase 25b: the first representation
+/// is an index on `k` (it was a projection).
 #[test]
 fn each_representation_has_its_own_task() {
     let x = Arc::new(Manual::default());
@@ -95,9 +96,7 @@ fn each_representation_has_its_own_task() {
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
     e.create_table(items()).unwrap();
     insert(&e, 0..50);
-    let (p, _) = e
-        .create_projection("p", TableId::ZERO, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    let (h, _) = e.create_index("h", TableId::ZERO, ColumnId::ZERO).unwrap();
     let (i, _) = e
         .create_index("i", TableId::ZERO, ColumnId::new(1))
         .unwrap();
@@ -106,20 +105,20 @@ fn each_representation_has_its_own_task() {
         (2, 2),
         "one task per representation"
     );
-    let (projection_task, index_task) = (0, 1);
-    run_until_idle(&x, projection_task, 10);
+    let (first_task, index_task) = (0, 1);
+    run_until_idle(&x, first_task, 10);
     run_until_idle(&x, index_task, 10);
-    assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Attached));
+    assert_eq!(e.index_lifecycle(h), Some(Lifecycle::Attached));
     assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
 
-    // The projection's task is never stepped again: the projection stays synchronous
-    // (Phase 11), and the index's task catches up alone.
+    // The first index's task is never stepped again: it stays synchronous (Phase 11), and the
+    // other index's task catches up alone.
     for n in 0..10 {
         insert(&e, 100 + n * 10..110 + n * 10);
     }
     let visible = e.visible_ts();
     assert!(
-        e.projection_coverage(p).unwrap().contains(visible),
+        e.index_coverage(h).unwrap().contains(visible),
         "synchronous without its task"
     );
     run_until_idle(&x, index_task, 100);
@@ -127,17 +126,13 @@ fn each_representation_has_its_own_task() {
         e.index_coverage(i).unwrap().contains(visible),
         "the index is synchronous (Phase 11)"
     );
-    // `maintain()` (a caller) and the tasks share the per-representation mutexes.
-    e.compact(p);
+    // `maintain()` (a caller) and the tasks share the per-representation mutexes: the first
+    // index's rebuild runs in `maintain()`, its task never stepped.
+    e.rebuild_index(h);
     assert_eq!(e.maintain(), Step::Progress);
     while e.maintain() == Step::Progress {}
-    assert_eq!(
-        e.projection_stats()
-            .compactions
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-    assert!(e.projection_coverage(p).unwrap().contains(visible));
+    assert_eq!(e.index_lifecycle(h), Some(Lifecycle::Attached));
+    assert!(e.index_coverage(h).unwrap().contains(visible));
 
     // New DDL gets its own task.
     let (j, _) = e.create_index("j", TableId::ZERO, ColumnId::ZERO).unwrap();
@@ -163,8 +158,7 @@ fn reopen_spawns_a_task_per_existing_representation() {
     };
     let e = Engine::create(Arc::new(vfs.clone()), reference).unwrap();
     e.create_table(items()).unwrap();
-    e.create_projection("p", TableId::ZERO, vec![ColumnId::ZERO])
-        .unwrap();
+    e.create_index("h", TableId::ZERO, ColumnId::ZERO).unwrap();
     e.create_index("i", TableId::ZERO, ColumnId::new(1))
         .unwrap();
     e.create_index("j", TableId::ZERO, ColumnId::ZERO).unwrap();

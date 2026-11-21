@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nexdb_core::{
-    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, Key, KeyRange, ProjectionDef,
-    ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value, ValueRange,
+    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, Key, KeyRange, Result, Row, RowId,
+    Snapshot, TableId, Timestamp, TxnId, Value, ValueRange,
 };
 use nexdb_log::recovery::OwnedPrev;
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
@@ -299,13 +299,6 @@ impl<'e> Txn<'e> {
         !self.writes.is_empty()
     }
 
-    /// Resolves a projection name in the snapshot's catalog.
-    pub fn projection(&self, name: &str) -> Option<nexdb_core::ProjectionId> {
-        self.catalog
-            .catalog
-            .projection_by_name(self.snapshot.catalog_version, name)
-    }
-
     /// Resolves an index name in the snapshot's catalog.
     pub fn index(&self, name: &str) -> Option<nexdb_core::IndexId> {
         self.catalog
@@ -319,20 +312,6 @@ impl<'e> Txn<'e> {
             .catalog
             .table_def(self.snapshot.catalog_version, t)
             .cloned()
-    }
-
-    /// The table's projections in the snapshot's catalog, in id order.
-    pub fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
-        let version = self.snapshot.catalog_version;
-        self.catalog
-            .catalog
-            .projections
-            .iter()
-            .filter(|e| e.version <= version && e.def.table == t)
-            // Phase 23: not dropped at the snapshot.
-            .filter(|e| !self.catalog.catalog.projection_dropped(version, e.def.id))
-            .map(|e| e.def.clone())
-            .collect()
     }
 
     /// The table's indexes in the snapshot's catalog (not dropped there), in id order.
@@ -739,55 +718,6 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || {
             crate::BatchStream::open(self, t, Some(columns), true, None)
         })
-    }
-
-    /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
-    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay. While the
-    /// projection is attached, every snapshot at or above its lower bound is covered; while it
-    /// is rebuilt after a failure, this forced path waits up to `EngineConfig::reattach_wait`
-    /// for the re-attach (Phase 11 spec, ADR 0016 amendment 8).
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
-        self.guarded(None, || self.scan_projection_unguarded(p, filter))
-    }
-
-    /// [`Txn::scan_projection`] returning only `columns` (projected columns, in this order;
-    /// Phase 7b spec, "Transaction API"); only they are decoded.
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn scan_projection_columns(
-        &self,
-        p: ProjectionId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        self.guarded(None, || {
-            self.scan_projection_columns_unguarded(p, columns, filter, true)
-        })
-    }
-
-    /// [`Txn::scan_projection_columns`] without the re-attach wait: `NotCovered` at once while
-    /// the projection does not cover the snapshot (the automatic planner, which then falls back
-    /// to the row store; Phase 11 spec, "Queries during a rebuild").
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn try_scan_projection_columns(
-        &self,
-        p: ProjectionId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        self.guarded(None, || {
-            self.scan_projection_columns_unguarded(p, columns, filter, false)
-        })
-    }
-
-    /// The projection scan computed from the row store: the reference and fallback path.
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
-        self.guarded(None, || self.scan_projected_unguarded(p, filter))
     }
 
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through

@@ -2,10 +2,10 @@
 //! commit section does not depend on the data. The counting global allocator (`stats_alloc`,
 //! as `nexdb-memory`) counts the allocations made while the capture holds the commit section
 //! (`EngineInner::set_capture_probe`; single-threaded, no executor): the same for 20 rows as
-//! for a segment of 20 000 rows with a delta of 20 000 entries and an index with a large D,
-//! so the capture does no row work and copies no row structure (its root clones are `Arc`
-//! clones). A capture that keeps or raises takes no root at all (L2): it allocates less than
-//! one that writes.
+//! for 20 000 rows with two indexes, one with a large D, so the capture does no row work and
+//! copies no row structure (its root clones are `Arc` clones). Phase 25b (ADR 0035): the second
+//! representation is an index on `k` in place of the projection (its segment and delta). A capture
+//! that keeps or raises takes no root at all (L2): it allocates less than one that writes.
 
 #![allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 
@@ -14,9 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, ProjectionId, Row, TableDefInput, TableId, Value,
-};
+use nexdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
 use nexdb_log::manifest::{DerivedEntry, RepKey};
 use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
@@ -43,8 +41,8 @@ fn probe(on: bool) {
 }
 
 const WAIT: Duration = Duration::from_secs(10);
-const P: ProjectionId = ProjectionId::ZERO;
-const I: IndexId = IndexId::ZERO;
+const P: IndexId = IndexId::ZERO;
+const I: IndexId = IndexId::new(1);
 
 fn table(name: &str) -> TableDefInput {
     let col = |name: &str| ColumnDef {
@@ -91,7 +89,7 @@ fn capture_allocs(e: &EngineInner, flushing: bool) -> (u64, u64) {
 
 fn entries(e: &EngineInner) -> [DerivedEntry; 2] {
     let m = e.current_manifest();
-    [RepKey::Projection(P), RepKey::Index(I)].map(|k| *m.derived[&k].persisted().unwrap())
+    [RepKey::Index(P), RepKey::Index(I)].map(|k| *m.derived[&k].persisted().unwrap())
 }
 
 #[test]
@@ -112,10 +110,9 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
     let (u, _) = e.create_table(table("u")).unwrap();
     put(&e, t, 0..20, 0);
     put(&e, u, 0..3, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
-    assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
+    assert!(e.wait_for_index(P, e.visible_ts(), WAIT));
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     e.checkpoint().unwrap(); // both written: their entries exist from here on
 
@@ -133,16 +130,10 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
     let kept = capture_allocs(&e, false);
     assert!(entries(&e).iter().all(|d| d.replay_from == c), "both kept");
 
-    // Large: a segment of 20 000 rows (a compaction folds them in), a delta of 20 000 more
-    // entries (no compaction runs without maintenance), and a D of every updated row under a
-    // held snapshot.
+    // Large: 20 000 rows (20 000 keys in `P`), and a D of every updated row under a held
+    // snapshot.
     put(&e, t, 0..20_000, 2);
-    let compactions = || e.projection_stats().compactions.load(Ordering::Relaxed);
-    let before = compactions();
-    e.compact(P);
-    while compactions() == before {
-        e.maintain();
-    }
+    while e.maintain() == nexdb_txn::Step::Progress {}
     let snapshot = e.begin_read_only();
     put(&e, t, 0..20_000, 3);
     let large = capture_allocs(&e, true);
@@ -153,9 +144,9 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
         "both written"
     );
     assert!(
-        e.projection_delta_len(P).unwrap_or(0) >= 20_000,
-        "a large delta: {:?}",
-        e.projection_delta_len(P)
+        e.index_dirty_len(I).unwrap_or(0) >= 10_000,
+        "a large D: {:?}",
+        e.index_dirty_len(I)
     );
     eprintln!(
         "capture allocations (count, bytes): small {small:?}, kept {kept:?}, large {large:?}"

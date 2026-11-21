@@ -312,14 +312,14 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
 /// Code review of Phase 14 item 5b, M1: a stalled committer's help checkpoint (ADR 0014
 /// amendment 12, inside `commit()`) never writes a representation file. (a) Attached
 /// representations without a persisted entry, on the stalled entry-less table: help
-/// checkpoints install them `rebuild-required` and no `.seg`/`.idx` file is ever written. (b)
+/// checkpoints install them `rebuild-required` and no `.idx` file is ever written. (b)
 /// Persisted representations (a regular checkpoint first) on a table that keeps changing past
 /// the rewrite threshold (`checkpoint_wal_bytes` 1 KiB) while an entry-less table stalls: help
-/// checkpoints keep them (same files, no segment or index bytes written). In both, the next
+/// checkpoints keep them (same files, no index bytes written). In both, the next
 /// regular checkpoint writes them.
 #[test]
 fn a_help_checkpoint_writes_no_representation_file() {
-    use nexdb_core::{IndexId, ProjectionId};
+    use nexdb_core::IndexId;
     use nexdb_log::manifest::{DerivedState, RepKey};
     for persisted_first in [false, true] {
         let mut cfg = config(4_096);
@@ -328,31 +328,27 @@ fn a_help_checkpoint_writes_no_representation_file() {
         let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
         let (t, _) = e.create_table(table("t")).unwrap();
         insert(&e, t, 0..10);
-        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-            .unwrap();
+        e.create_index("p", t, ColumnId::ZERO).unwrap();
         e.create_index("i", t, ColumnId::ZERO).unwrap();
         // Attach through the representations' own steps (`maintain()` would also step the
         // checkpoint task, which persists them).
         for rep in [
-            nexdb_txn::RepId::Projection(ProjectionId::ZERO),
             nexdb_txn::RepId::Index(IndexId::ZERO),
+            nexdb_txn::RepId::Index(IndexId::new(1)),
         ] {
             for _ in 0..100 {
                 e.maintain_one(rep);
             }
         }
         assert_eq!(
-            e.projection_lifecycle(ProjectionId::ZERO),
-            Some(nexdb_txn::Lifecycle::Attached)
-        );
-        assert_eq!(
             e.index_lifecycle(IndexId::ZERO),
             Some(nexdb_txn::Lifecycle::Attached)
         );
-        let keys = [
-            RepKey::Projection(ProjectionId::ZERO),
-            RepKey::Index(IndexId::ZERO),
-        ];
+        assert_eq!(
+            e.index_lifecycle(IndexId::new(1)),
+            Some(nexdb_txn::Lifecycle::Attached)
+        );
+        let keys = [RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1))];
         // The table that stalls: `t` itself in (a), a new entry-less table in (b).
         let stalled = if persisted_first {
             e.checkpoint().unwrap();
@@ -381,8 +377,7 @@ fn a_help_checkpoint_writes_no_representation_file() {
             "help checkpoints installed"
         );
         assert_eq!(
-            (after.segment_bytes, after.index_bytes),
-            (stats.segment_bytes, stats.index_bytes),
+            after.index_bytes, stats.index_bytes,
             "persisted first: {persisted_first}: no representation written"
         );
         let m = e.current_manifest();
@@ -433,7 +428,7 @@ fn a_help_checkpoint_writes_no_representation_file() {
 /// include segment headers: an eighth of the cap as slack).
 #[test]
 fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
-    use nexdb_core::{IndexId, ProjectionId};
+    use nexdb_core::IndexId;
     use nexdb_log::manifest::{DerivedState, RepKey};
     let mut cfg = config(4_096);
     let cwb: u64 = 128 << 10;
@@ -442,21 +437,17 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 0..10);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     e.create_index("i", t, ColumnId::ZERO).unwrap();
     for rep in [
-        nexdb_txn::RepId::Projection(ProjectionId::ZERO),
         nexdb_txn::RepId::Index(IndexId::ZERO),
+        nexdb_txn::RepId::Index(IndexId::new(1)),
     ] {
         for _ in 0..100 {
             e.maintain_one(rep);
         }
     }
-    let keys = [
-        RepKey::Projection(ProjectionId::ZERO),
-        RepKey::Index(IndexId::ZERO),
-    ];
+    let keys = [RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1))];
     e.checkpoint().unwrap();
     let entries = e.current_manifest().derived.clone();
     let entry_ts = entries[&keys[0]].persisted().unwrap().replay_from;
@@ -523,17 +514,16 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
     assert_eq!(rounds_after, 3, "help checkpoints after the release");
     let after = e.checkpoint_stats();
     assert_eq!(
-        (after.segment_bytes, after.index_bytes),
-        (stats.segment_bytes, stats.index_bytes),
+        after.index_bytes, stats.index_bytes,
         "help checkpoints write no representation file"
     );
     assert_eq!(
-        e.projection_lifecycle(ProjectionId::ZERO),
+        e.index_lifecycle(IndexId::ZERO),
         Some(nexdb_txn::Lifecycle::Attached),
         "the writers stay attached"
     );
     assert_eq!(
-        e.index_lifecycle(IndexId::ZERO),
+        e.index_lifecycle(IndexId::new(1)),
         Some(nexdb_txn::Lifecycle::Attached)
     );
     e.checkpoint().unwrap();

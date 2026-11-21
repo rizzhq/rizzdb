@@ -4,7 +4,7 @@
 //! commits single-row upserts on `StdVfs` and records every acknowledged commit timestamp in a
 //! file outside the database directory; the parent kills it with `SIGKILL` at a random moment,
 //! reopens the database and checks it against a model replayed from the same seed, and the
-//! rebuilt projection and index against the row store. This checks
+//! rebuilt indexes against the row store. This checks
 //! real `fsync`, `rename` and directory semantics, not power loss (that is `SimVfs`'s job).
 
 #![cfg(unix)]
@@ -98,32 +98,32 @@ fn key_at(seed: u64, ts: u64) -> i64 {
 }
 
 /// The model: key -> value after every commit up to `visible`. Timestamps 1–3 are
-/// `create_table`, `create_projection` and `create_index`.
+/// `create_table` and two `create_index` (Phase 25b: the second in place of
+/// `create_projection`).
 fn model(seed: u64, visible: u64) -> BTreeMap<i64, i64> {
     (4..=visible)
         .map(|ts| (key_at(seed, ts), ts as i64))
         .collect()
 }
 
-const P: nexdb_core::ProjectionId = nexdb_core::ProjectionId::ZERO;
 const I: nexdb_core::IndexId = nexdb_core::IndexId::ZERO;
+const J: nexdb_core::IndexId = nexdb_core::IndexId::new(1);
 
-/// Waits until the projection and the index cover `visible_ts` (no executor: maintenance runs
-/// in the caller).
+/// Waits until both indexes cover `visible_ts` (no executor: maintenance runs in the caller).
 fn attach(engine: &Engine) {
     let ts = engine.visible_ts();
-    assert!(engine.wait_for_coverage(P, ts, Duration::from_secs(10)));
     assert!(engine.wait_for_index(I, ts, Duration::from_secs(10)));
+    assert!(engine.wait_for_index(J, ts, Duration::from_secs(10)));
 }
 
-/// The rebuilt projection and index answer like the row store at `visible_ts`.
+/// The rebuilt indexes answer like the row store at `visible_ts`.
 fn check_representations(engine: &Engine, t: TableId) {
     attach(engine);
     let tx = engine.begin_read_only();
     assert_eq!(
-        tx.scan_projection(P, None).unwrap(),
-        tx.scan_projected(P, None).unwrap(),
-        "projection after recovery"
+        tx.facet_counts(J).unwrap(),
+        tx.facets_by_scan(J).unwrap(),
+        "index on v after recovery"
     );
     for (key, _) in contents(engine, t) {
         let v = Value::Int64(key);
@@ -183,14 +183,12 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
         Ok(t) => t,
         Err(_) => engine.create_table(kv()).unwrap().0,
     };
-    // A projection and an index (timestamps 2 and 3), attached before the first commit of
-    // every run, so every kill lands with attached synchronous representations (Phase 11
-    // spec, "Persistence and recovery impact").
-    if engine.begin().projection("kv_p").is_none() {
-        engine
-            .create_projection("kv_p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-            .unwrap();
+    // Two indexes (timestamps 2 and 3), attached before the first commit of every run, so
+    // every kill lands with attached synchronous representations (Phase 11 spec,
+    // "Persistence and recovery impact").
+    if engine.begin().index("kv_k").is_none() {
         engine.create_index("kv_k", t, ColumnId::ZERO).unwrap();
+        engine.create_index("kv_v", t, ColumnId::new(1)).unwrap();
     }
     attach(&engine);
     let open = |name: &str| {
@@ -354,7 +352,7 @@ fn process_kill(test_name: &str, storage: RowStorage) {
             "loaded representations: {:?}",
             report.derived_rebuilt
         );
-        let fallbacks = nexdb_txn::testing::content_fallbacks(report, None);
+        let fallbacks = nexdb_txn::testing::content_fallbacks(report);
         assert!(fallbacks.is_empty(), "rebuilt after a kill: {fallbacks:?}");
         loaded_runs += usize::from(!persisted.is_empty());
         let recovered = engine.visible_ts().get();

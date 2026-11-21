@@ -60,15 +60,6 @@ fn correctness() {
         }
     }
     println!("index stats: {:#?}", engine.index_stats());
-    println!("projection stats: {:#?}", engine.projection_stats());
-    assert_eq!(
-        engine
-            .index_stats()
-            .fetch_fallbacks
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0,
-        "index and projection disagreed on a row (Phase 7c spec)"
-    );
     drop(engine);
     assert!(
         executor.panics().is_empty(),
@@ -257,9 +248,6 @@ fn main() {
     lsm_settings();
     let seed = arg("--seed", 1);
     match std::env::args().nth(1).as_deref() {
-        Some("v1") => {
-            experiments::v1(rows(), seed);
-        }
         Some("v3") => {
             experiments::v3(rows(), seed);
         }
@@ -268,22 +256,14 @@ fn main() {
             #[allow(clippy::cast_precision_loss)]
             let rate = arg("--rate", 10_000) as f64;
             let (engine, executor, _vfs) = experiments::background_engine(rows(), seed);
-            let r = experiments::v2(&engine, rows(), rate, window, false, seed);
+            let r = experiments::v2(&engine, rows(), rate, window, seed);
             if !r.sustained() {
                 for lower in [5_000.0, 2_000.0, 1_000.0, 500.0] {
-                    if experiments::v2(&engine, rows(), lower, window, false, seed).sustained() {
+                    if experiments::v2(&engine, rows(), lower, window, seed).sustained() {
                         break;
                     }
                 }
             }
-            experiments::v2(
-                &engine,
-                rows(),
-                rate.min(r.achieved_rows_per_s.max(1_000.0)),
-                window,
-                true,
-                seed,
-            );
             drop(engine);
             assert!(executor.panics().is_empty(), "{:?}", executor.panics());
         }
@@ -424,7 +404,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

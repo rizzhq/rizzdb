@@ -1,10 +1,11 @@
-//! Phase 14 work item 5a: the checkpoint decisions for projections and indexes (exit
+//! Phase 14 work item 5a: the checkpoint decisions for representations (exit
 //! criterion 2, decision table), the no-op rule, `checkpoint_flushing`, raises across
 //! incarnations (review finding 14-1, the epoch check), and WAL retention (exit criterion 4b:
 //! a disconnected representation releases the WAL at the next checkpoint; 4c: the WAL an
 //! attached representation holds back stays bounded). Since item 5b the representation files
-//! are real segment and index files; their content is checked against the shadow state here
-//! and in `checkpoint.rs` (content equality).
+//! are real index files; their content is checked against the shadow state here and in
+//! `checkpoint.rs` (content equality). Phase 25b (ADR 0035): the representation `P` is a
+//! bitmap index on `k` in place of the projection `P (k, v)`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -12,8 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, ProjectionId, Row, TableDefInput, TableId, Timestamp,
-    Value,
+    ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::files::{FileRef, file_name};
 use nexdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
@@ -74,9 +74,9 @@ fn put(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, v: i64) -> Times
     tx.commit().unwrap().unwrap()
 }
 
-const P: ProjectionId = ProjectionId::ZERO;
-const I: IndexId = IndexId::ZERO;
-const KP: RepKey = RepKey::Projection(P);
+const P: IndexId = IndexId::ZERO;
+const I: IndexId = IndexId::new(1);
+const KP: RepKey = RepKey::Index(P);
 const KI: RepKey = RepKey::Index(I);
 
 fn derived(e: &EngineInner, key: RepKey) -> DerivedState {
@@ -96,16 +96,16 @@ fn exists(vfs: &SimVfs, key: RepKey, file: FileRef) -> bool {
         .contains(&file_name(file.id, key.file_kind()))
 }
 
-/// Attaches the projection and the index (no executor: maintenance runs in the waits).
+/// Attaches `P` and, if it exists, `I` (no executor: maintenance runs in the waits).
 fn attach(e: &EngineInner) {
     let ts = e.visible_ts();
-    assert!(e.wait_for_coverage(P, ts, WAIT));
+    assert!(e.wait_for_index(P, ts, WAIT));
     if e.index_lifecycle(I).is_some() {
         assert!(e.wait_for_index(I, ts, WAIT));
     }
 }
 
-/// A table `t` with rows 0..10, the projection `P (k, v)` and the index `I (v)` on it, and an
+/// A table `t` with rows 0..10, the indexes `P (k)` and `I (v)` on it, and an
 /// unrelated table `u`.
 fn fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
     let (e, t, u) = fixture_without_index(vfs, cfg);
@@ -113,15 +113,14 @@ fn fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
     (e, t, u)
 }
 
-/// [`fixture`] without the index.
+/// [`fixture`] without the index `I`.
 fn fixture_without_index(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
     let e = Engine::create(shared(vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     let (u, _) = e.create_table(table("u")).unwrap();
     put(&e, t, 0..10, 0);
     put(&e, u, 0..3, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     (e, t, u)
 }
 
@@ -145,8 +144,7 @@ fn not_attached_then_written_then_raised() {
     assert_eq!((p1.replay_from, i1.replay_from), (c1, c1));
     assert!(exists(&vfs, KP, p1.file) && exists(&vfs, KI, i1.file));
     let stats = e.checkpoint_stats();
-    assert_eq!(stats.segment_bytes, p1.file.len);
-    assert_eq!(stats.index_bytes, i1.file.len);
+    assert_eq!(stats.index_bytes, p1.file.len + i1.file.len);
 
     put(&e, u, 0..1, 1);
     e.checkpoint().unwrap();
@@ -161,7 +159,11 @@ fn not_attached_then_written_then_raised() {
         "raised, same file"
     );
     assert_eq!(persisted(&e, KI).file, i1.file);
-    assert_eq!(e.checkpoint_stats().segment_bytes, p1.file.len, "no write");
+    assert_eq!(
+        e.checkpoint_stats().index_bytes,
+        p1.file.len + i1.file.len,
+        "no write"
+    );
     assert_eq!(e.current_manifest().min_replay_from(), c2);
 
     drop(e);
@@ -171,10 +173,7 @@ fn not_attached_then_written_then_raised() {
     // open; a checkpoint without commits keeps it, a commit to its table writes it.
     assert_eq!(e.recovery_report().derived_loaded, [KP, KI]);
     assert!(e.recovery_report().derived_rebuilt.is_empty());
-    assert_eq!(
-        e.projection_lifecycle(P),
-        Some(nexdb_txn::Lifecycle::Attached)
-    );
+    assert_eq!(e.index_lifecycle(P), Some(nexdb_txn::Lifecycle::Attached));
     e.checkpoint().unwrap();
     assert_eq!(persisted(&e, KP).file, p1.file, "unchanged: kept");
     assert_eq!(persisted(&e, KI).file, i1.file, "unchanged: kept");
@@ -195,7 +194,7 @@ fn a_rebuilt_representation_is_written_not_raised() {
     e.checkpoint().unwrap();
     let c = e.visible_ts();
     let p1 = persisted(&e, KP);
-    e.rebuild_projection(P);
+    e.rebuild_index(P);
     attach(&e);
     assert_eq!(e.visible_ts(), c, "no commit");
     e.checkpoint().unwrap();
@@ -222,8 +221,7 @@ fn keep_below_the_threshold_write_when_flushing_or_past_it() {
     let (u, _) = e.create_table(table("u")).unwrap();
     put(&e, t, 0..10, 0);
     put(&e, u, 0..10, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     e.create_index("i", u, ColumnId::new(1)).unwrap(); // on the other table
     attach(&e);
     e.checkpoint().unwrap();
@@ -310,7 +308,7 @@ fn the_no_op_rule_writes_a_newly_attached_representation() {
 }
 
 /// Review finding 14-1, the 5a part of "Raise across incarnations": persisted at `C1`, the
-/// table changes, the projection disconnects (injected panic) and is rebuilt from the
+/// table changes, the index `P` disconnects (injected panic) and is rebuilt from the
 /// authority at `Tb` after those commits, with no commit of its table after `Tb`; the next
 /// checkpoint must write it. A writer-side change mark would see no change since the attach
 /// and raise the stale file (hand check: with the epoch check removed and `last_mut` replaced
@@ -321,7 +319,7 @@ fn a_raise_across_a_disconnect_and_rebuild_is_a_write() {
     let run = |inject: Option<Timestamp>| {
         let vfs = SimVfs::new(5);
         let mut cfg = config(64 << 20);
-        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
+        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Index(P), ts));
         let (e, t, u) = fixture(&vfs, cfg);
         attach(&e);
         e.checkpoint().unwrap();
@@ -332,10 +330,7 @@ fn a_raise_across_a_disconnect_and_rebuild_is_a_write() {
     };
     let (_, _, _, _, failed) = run(None);
     let (vfs, e, u, p1, _) = run(Some(failed));
-    assert_ne!(
-        e.projection_lifecycle(P),
-        Some(nexdb_txn::Lifecycle::Attached)
-    );
+    assert_ne!(e.index_lifecycle(P), Some(nexdb_txn::Lifecycle::Attached));
     assert!(
         e.sync_stats()
             .disconnects
@@ -343,7 +338,7 @@ fn a_raise_across_a_disconnect_and_rebuild_is_a_write() {
             >= 1
     );
     attach(&e); // rebuilt at Tb after both commits
-    put(&e, u, 0..1, 7); // C moves; the projection's table does not change after Tb
+    put(&e, u, 0..1, 7); // C moves; `P`'s table does not change after Tb
     e.checkpoint().unwrap();
     let p2 = persisted(&e, KP);
     assert_eq!(p2.replay_from, e.visible_ts());
@@ -353,7 +348,7 @@ fn a_raise_across_a_disconnect_and_rebuild_is_a_write() {
 
 /// Review finding 14-1, second case: a rebuild between a capture and its install. The capture
 /// decided `Raise` with the old epoch; the install stores that epoch, so the next checkpoint
-/// (nothing committed in between) writes the rebuilt projection instead of treating its entry
+/// (nothing committed in between) writes the rebuilt index instead of treating its entry
 /// as the new incarnation's.
 #[test]
 fn a_rebuild_between_capture_and_install_makes_the_next_checkpoint_write() {
@@ -366,8 +361,8 @@ fn a_rebuild_between_capture_and_install_makes_the_next_checkpoint_write() {
     let once = std::sync::atomic::AtomicBool::new(false);
     e.set_checkpoint_hook(Some(Arc::new(move |e: &EngineInner| {
         if !once.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            e.rebuild_projection(P);
-            assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
+            e.rebuild_index(P);
+            assert!(e.wait_for_index(P, e.visible_ts(), WAIT));
         }
     })));
     e.checkpoint().unwrap();
@@ -408,7 +403,7 @@ fn wal_segments(vfs: &SimVfs) -> usize {
 }
 
 /// Exit criterion 4b: without an executor (the handover cannot re-attach first), a persisted
-/// projection holds the WAL after its entry; disconnected by an injected panic, it becomes
+/// index holds the WAL after its entry; disconnected by an injected panic, it becomes
 /// `rebuild-required` at the next checkpoint, its file is deleted and the WAL it held is
 /// released by that install's cleanup.
 #[test]
@@ -416,7 +411,7 @@ fn a_disconnected_representation_releases_the_wal() {
     let run = |inject: Option<Timestamp>| {
         let vfs = SimVfs::new(7);
         let mut cfg = config(64 << 20);
-        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
+        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Index(P), ts));
         let (e, t, _u) = fixture_without_index(&vfs, cfg);
         attach(&e);
         e.checkpoint().unwrap();
@@ -436,7 +431,7 @@ fn a_disconnected_representation_releases_the_wal() {
     assert!(held > 3, "{held} segments held");
     assert_eq!(put(&e, t, 0..1, 99), failed);
     assert_eq!(
-        e.projection_lifecycle(P),
+        e.index_lifecycle(P),
         Some(nexdb_txn::Lifecycle::Disconnected)
     );
     e.checkpoint().unwrap();
@@ -452,19 +447,21 @@ fn a_disconnected_representation_releases_the_wal() {
 /// checkpoint once more than `cwb = checkpoint_wal_bytes` was appended since the last capture,
 /// run here by the single writer) and extra checkpoints that keep the entry and restart the
 /// task's count — at random points and at the **worst** one, the last commit after a write
-/// that still keeps `since < max(cwb / 2, F)` — the WAL an attached, changing projection holds
+/// that still keeps `since < max(cwb / 2, F)` — the WAL an attached, changing index holds
 /// back stays at most `max(cwb / 2, F) + cwb` plus one segment and the frames of one commit
 /// (the spec's `max(1.5 × cwb, F + cwb)` with its terms: the segment that holds the entry's
 /// position is kept whole, the task notices the volume one commit late; a single writer
 /// appends nothing during a checkpoint). `F` is the current file's length. Asserted after
-/// every commit, with a small projection (`F < cwb / 2`) and one whose file is larger than
+/// every commit, with a small index (`F < cwb / 2`) and one whose file is larger than
 /// `cwb / 2` (the `F + cwb` term), over 8 × `cwb` of writes each, at 3 seeds.
 #[test]
 fn the_wal_an_attached_representation_holds_stays_bounded() {
     nexdb_model::seed::for_each_seed(3, |seed| {
         let small = bounded_run(seed, 8 << 10, 10);
         assert!(small.f < (8 << 10) / 2, "small file: {small:?}");
-        let large = bounded_run(seed, 2 << 10, 400);
+        // Phase 25b: an index file on `k` holds a bitmap per key (about 40 bytes a row), so 60
+        // rows give a file above `cwb / 2` that the 8 × `cwb` of writes still rewrite.
+        let large = bounded_run(seed, 2 << 10, 60);
         assert!(large.f > (2 << 10) / 2, "file above cwb / 2: {large:?}");
     });
 }
@@ -484,7 +481,7 @@ struct BoundRun {
     f: u64,
 }
 
-/// One run of the bound test: a table of `rows` rows with the projection, `cwb`, upserts of one
+/// One run of the bound test: a table of `rows` rows with the index `P`, `cwb`, upserts of one
 /// row per commit.
 fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
     use rand::{Rng, SeedableRng};
@@ -495,8 +492,7 @@ fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
     for from in (0..rows).step_by(100) {
         put(&e, t, from..(from + 100).min(rows), 0);
     }
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     attach(&e);
     e.checkpoint_flushing().unwrap();
     let segment = e.wal_segment_size();
@@ -561,7 +557,7 @@ fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
         assert_eq!(
             e.current_manifest().min_replay_from(),
             persisted(&e, KP).replay_from,
-            "the projection is the oldest component"
+            "the index is the oldest component"
         );
         let held = wal_on_disk(&vfs);
         assert!(

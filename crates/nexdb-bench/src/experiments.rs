@@ -7,17 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
-use nexdb_core::{ColumnVec, DataType, Timestamp, Value};
+use nexdb_core::{DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::{FacetPath, FacetQuery, Trace, execute, execute_traced};
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, RepId, Step, ThreadExecutor};
+use nexdb_txn::{Engine, ThreadExecutor};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::data::{ITEMS, Zipf, gen_row};
-use crate::workload::{INDEX, PROJECTION, engine_config, setup};
+use crate::workload::{INDEX, engine_config, setup};
 
 /// p-th percentile (0..=100) of samples (sorted copy).
 pub fn percentile(samples: &[Duration], p: f64) -> Duration {
@@ -37,23 +37,6 @@ pub fn percentile(samples: &[Duration], p: f64) -> Duration {
 
 fn median(samples: &[Duration]) -> Duration {
     percentile(samples, 50.0)
-}
-
-/// Requests a compaction and runs maintenance until it finished.
-fn compact_now(engine: &Engine) {
-    let before = engine
-        .projection_stats()
-        .compactions
-        .load(Ordering::Relaxed);
-    engine.compact(PROJECTION);
-    while engine
-        .projection_stats()
-        .compactions
-        .load(Ordering::Relaxed)
-        == before
-    {
-        engine.maintain();
-    }
 }
 
 /// Updates `n` distinct random rows' `value` in 1 000-row commits (updates only).
@@ -92,134 +75,6 @@ fn interleaved(n: usize, mut a: impl FnMut(), mut b: impl FnMut()) -> (Duration,
         tb.push(t.elapsed());
     }
     (median(&ta), median(&tb))
-}
-
-/// V1 result for one delta fraction.
-#[derive(Debug, Clone)]
-pub struct V1Point {
-    /// Requested fraction of rows in the delta, percent.
-    pub fraction: f64,
-    /// Achieved delta rows.
-    pub delta_rows: usize,
-    /// Median row-path time.
-    pub row: Duration,
-    /// Median column-path time.
-    pub column: Duration,
-}
-
-impl V1Point {
-    /// Row time / column time.
-    pub fn speedup(&self) -> f64 {
-        self.row.as_secs_f64() / self.column.as_secs_f64()
-    }
-}
-
-/// V1: `SUM(value) GROUP BY category`, forced row vs forced column, at delta fractions.
-pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration, Duration) {
-    let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
-    // Checks every committed record (Phase 10 spec, "Shadow validator"), drained after each
-    // write phase so its queue does not grow inside the commit section.
-    let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
-    setup(&engine, rows, seed);
-    validator.drain();
-    let mut rng = ChaCha8Rng::seed_from_u64(seed + 1);
-    let q = Query::table("items")
-        .group_by(["category"])
-        .agg(sum("value"));
-    let mut points = Vec::new();
-    for fraction in [0.0, 1.0, 5.0, 20.0] {
-        compact_now(&engine);
-        engine.gc();
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let n = (rows as f64 * fraction / 100.0) as usize;
-        update_distinct(&engine, rows, n, &mut rng);
-        validator.drain();
-        assert!(engine.wait_for_coverage(
-            PROJECTION,
-            engine.visible_ts(),
-            Duration::from_secs(600)
-        ));
-        engine.gc();
-        let delta_rows = engine.projection_delta_len(PROJECTION).expect("projection");
-        assert_eq!(delta_rows, n, "achieved delta fraction");
-        let view = engine.read_at(engine.visible_ts()).expect("pin");
-        let rq = q.clone().force_access_path(AccessPath::Row);
-        let cq = q.clone().force_access_path(AccessPath::TableColumns);
-        assert_eq!(execute(&view, &rq), execute(&view, &cq), "paths agree");
-        let (row, column) = interleaved(
-            9,
-            || {
-                execute(&view, &rq).expect("row");
-            },
-            || {
-                execute(&view, &cq).expect("column");
-            },
-        );
-        let point = V1Point {
-            fraction,
-            delta_rows,
-            row,
-            column,
-        };
-        println!(
-            "V1 delta {fraction:>4}% ({delta_rows} rows): row {row:?}, column {column:?}, speedup {:.2}x",
-            point.speedup()
-        );
-        points.push(point);
-    }
-    // Reported only: segment decode + aggregate directly on the column API, twice. The
-    // Phase 7 method materializes a `Value` per cell; the typed one (Phase 7b) decodes blocks
-    // into typed columns and sums per dictionary code, a lower bound for the representation.
-    let tx = engine.begin();
-    let projected: Vec<_> = tx
-        .scan(ITEMS)
-        .expect("scan")
-        .into_iter()
-        .map(|(id, row)| (id, row.values()[..3].to_vec()))
-        .collect();
-    let segment = nexdb_column::Segment::build(
-        engine.visible_ts(),
-        &[DataType::Int64, DataType::Text, DataType::Int64],
-        nexdb_column::BLOCK_ROWS,
-        projected,
-    );
-    let t = Instant::now();
-    let mut sums: BTreeMap<Value, i64> = BTreeMap::new();
-    for i in 0..segment.len() {
-        if let Value::Int64(v) = segment.value(2, i) {
-            *sums.entry(segment.value(1, i)).or_default() += v;
-        }
-    }
-    let micro = t.elapsed();
-    let groups = sums.len();
-    let t = Instant::now();
-    let mut categories = segment.empty_column(1, segment.len());
-    let mut values = segment.empty_column(2, segment.len());
-    for b in 0..segment.block_count() {
-        let keep = vec![true; segment.block(b).len()];
-        segment.decode(1, b, &keep, &mut categories);
-        segment.decode(2, b, &keep, &mut values);
-    }
-    let (ColumnVec::Dict(codes), ColumnVec::Int64(v)) = (&categories.data, &values.data) else {
-        unreachable!("text decodes to codes, Int64 to i64")
-    };
-    let mut by_code = vec![0i64; codes.code_count()];
-    for i in 0..v.len() {
-        if values.validity[i] && categories.validity[i] {
-            by_code[codes.codes[i] as usize] += v[i];
-        }
-    }
-    std::hint::black_box(&by_code);
-    let typed = t.elapsed();
-    println!(
-        "V1 micro: segment decode + group sum over {} rows: values {micro:?}, typed {typed:?} ({groups} groups)",
-        segment.len(),
-    );
-    (points, micro, typed)
 }
 
 /// V3 result for one category.
@@ -283,7 +138,8 @@ fn to_rows_median(result: &nexdb_core::query::ResultSet) -> Duration {
     median(&samples)
 }
 
-/// V3: `category = c` lookups and counts, forced index vs forced column.
+/// V3: `category = c` lookups and counts, forced index vs the forced table-columns scan
+/// (Phase 25b: the projection's column path is deleted).
 pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
     // Checks every committed record of `setup` (Phase 10 spec, "Shadow validator"), then is
@@ -408,10 +264,9 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         f(engine.index_stats()).load(Ordering::Relaxed)
     };
     println!(
-        "V3 index candidates {}, rechecked {} (dirty set), projection fetches {}, store fetches {}",
+        "V3 index candidates {}, rechecked {} (dirty set), store fetches {}",
         stat(|s| &s.candidates),
         stat(|s| &s.rechecked),
-        stat(|s| &s.projection_fetches),
         stat(|s| &s.store_fetches),
     );
     drop(view);
@@ -427,25 +282,6 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     update_distinct(&engine, rows, n, &mut ChaCha8Rng::seed_from_u64(seed + 7));
     let ts = engine.visible_ts();
     assert!(engine.wait_for_index(INDEX, ts, Duration::from_secs(600)));
-    assert!(engine.wait_for_coverage(PROJECTION, ts, Duration::from_secs(600)));
-    // V3 runs no executor, so nothing merged the delta log's runs (48 tier-0 runs, bisect of
-    // 2026-11-03): the projection's maintenance steps until idle, as its task would. Only the
-    // projection: it merges runs (the delta is below the compaction trigger); the index's
-    // dirty set stays as it is.
-    let runs_before = engine
-        .projection_delta_runs(PROJECTION)
-        .expect("projection");
-    while engine.maintain_one(RepId::Projection(PROJECTION)) == Step::Progress {}
-    let runs = engine
-        .projection_delta_runs(PROJECTION)
-        .expect("projection");
-    println!(
-        "V3 delta log after 5 % rows updated: {} entries, runs {} → {} after maintenance (tail {})",
-        engine.projection_delta_len(PROJECTION).expect("projection"),
-        runs_before.0,
-        runs.0,
-        runs.1,
-    );
     let lookup = Query::table("items")
         .filter(col("category").eq(lit(category)))
         .select(["id", "category", "value"]);
@@ -507,44 +343,33 @@ pub struct V2Result {
     pub target_rows_per_s: f64,
     /// Achieved committed updated rows per second.
     pub achieved_rows_per_s: f64,
-    /// p50 / p99 / max projection lag.
-    pub projection_lag: [Duration; 3],
-    /// p50 / p99 / max index lag.
+    /// p50 / p99 / max index lag (Phase 25b: the projection's lag is deleted).
     pub index_lag: [Duration; 3],
-    /// Mean lag in the first and last third of the window (projection, index), reported only.
-    pub thirds: [[Duration; 2]; 2],
-    /// Lag growth over the window from a least-squares fit of lag against time, in seconds
-    /// (projection, index).
-    pub growth: [f64; 2],
+    /// Mean index lag in the first and last third of the window, reported only.
+    pub thirds: [Duration; 2],
+    /// Index lag growth over the window from a least-squares fit of lag against time, in
+    /// seconds.
+    pub growth: f64,
     /// Disconnect resets during the window.
     pub disconnects: usize,
-    /// Whether compaction ran every 10 s during the window.
-    pub with_compaction: bool,
 }
 
 impl V2Result {
     /// Sustained: ≥ 95 % of the target, no disconnect, and lag not growing: the fitted growth
-    /// over the window is at most 10 ms for both the projection and the index.
+    /// over the window is at most 10 ms.
     pub fn sustained(&self) -> bool {
         self.achieved_rows_per_s >= 0.95 * self.target_rows_per_s
             && self.disconnects == 0
-            && self.growth.iter().all(|g| *g <= 0.010)
+            && self.growth <= 0.010
     }
 }
 
 /// V2: lag of `complete_through` behind publication at `rate` updated rows/s (100 rows per
-/// commit), for `window`, with GC every 100 ms and optionally compaction every 10 s.
-pub fn v2(
-    engine: &Engine,
-    rows: i64,
-    rate: f64,
-    window: Duration,
-    with_compaction: bool,
-    seed: u64,
-) -> V2Result {
+/// commit), for `window`, with GC every 100 ms (Phase 25b: the index's lag; the projection
+/// and its compactions are deleted).
+pub fn v2(engine: &Engine, rows: i64, rate: f64, window: Duration, seed: u64) -> V2Result {
     // Drain the backlog of a previous run, so lag is measured from this window's commits only.
     let drain = Duration::from_secs(600);
-    assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), drain));
     assert!(engine.wait_for_index(INDEX, engine.visible_ts(), drain));
     std::thread::sleep(Duration::from_secs(1));
     // Checks this window's commits (Phase 10 spec, "Shadow validator"), drained by the control
@@ -555,7 +380,7 @@ pub fn v2(
     let committed_rows = AtomicUsize::new(0);
     let disconnects_before = engine.index_stats().disconnects.load(Ordering::Relaxed)
         + engine.sync_stats().disconnects.load(Ordering::Relaxed) as usize;
-    let samples: Mutex<Vec<(Duration, Duration, Duration)>> = Mutex::new(Vec::new());
+    let samples: Mutex<Vec<(Duration, Duration)>> = Mutex::new(Vec::new());
     let started = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -592,15 +417,10 @@ pub fn v2(
             done.store(true, Ordering::Release);
         });
         scope.spawn(|| {
-            let mut last_compact = Instant::now();
             while !done.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(100));
                 validator.drain();
                 engine.gc();
-                if with_compaction && last_compact.elapsed() >= Duration::from_secs(10) {
-                    engine.compact(PROJECTION);
-                    last_compact = Instant::now();
-                }
             }
         });
         scope.spawn(|| {
@@ -618,19 +438,14 @@ pub fn v2(
                         .find(|(ts, _)| *ts > upper)
                         .map_or(Duration::ZERO, |(_, at)| now.saturating_duration_since(*at))
                 };
-                let pl = lag(engine.projection_coverage(PROJECTION).map(|c| c.upper));
                 let il = lag(engine.index_coverage(INDEX).map(|c| c.upper));
-                samples
-                    .lock()
-                    .expect("samples")
-                    .push((now - started, pl, il));
+                samples.lock().expect("samples").push((now - started, il));
             }
         });
     });
     let samples = samples.into_inner().expect("samples");
     let at: Vec<Duration> = samples.iter().map(|s| s.0).collect();
-    let p: Vec<Duration> = samples.iter().map(|s| s.1).collect();
-    let i: Vec<Duration> = samples.iter().map(|s| s.2).collect();
+    let i: Vec<Duration> = samples.iter().map(|s| s.1).collect();
     let stats = |v: &[Duration]| {
         [
             percentile(v, 50.0),
@@ -651,26 +466,15 @@ pub fn v2(
     let r = V2Result {
         target_rows_per_s: rate,
         achieved_rows_per_s: achieved,
-        projection_lag: stats(&p),
         index_lag: stats(&i),
-        thirds: [
-            [third(&p, false), third(&p, true)],
-            [third(&i, false), third(&i, true)],
-        ],
-        growth: [growth(&at, &p, window), growth(&at, &i, window)],
+        thirds: [third(&i, false), third(&i, true)],
+        growth: growth(&at, &i, window),
         disconnects: engine.index_stats().disconnects.load(Ordering::Relaxed)
             + engine.sync_stats().disconnects.load(Ordering::Relaxed) as usize
             - disconnects_before,
-        with_compaction,
     };
     println!(
-        "V2 target {rate} rows/s{}: achieved {achieved:.0}, projection lag p50/p99/max {:?}, index lag {:?}, thirds {:?}, growth {:?} s, disconnects {}, sustained {}",
-        if with_compaction {
-            " (+compaction)"
-        } else {
-            ""
-        },
-        r.projection_lag,
+        "V2 target {rate} rows/s: achieved {achieved:.0}, index lag p50/p99/max {:?}, thirds {:?}, growth {:?} s, disconnects {}, sustained {}",
         r.index_lag,
         r.thirds,
         r.growth,
@@ -694,7 +498,7 @@ pub fn background_engine_with(
     background_engine_opts(rows, seed, lock_stats, true)
 }
 
-/// [`background_engine_with`], with or without the projection and the index.
+/// [`background_engine_with`], with or without the index.
 pub fn background_engine_opts(
     rows: i64,
     seed: u64,
@@ -723,7 +527,7 @@ pub fn background_engine_for(
         seed,
         lock_stats,
         if representations {
-            crate::workload::Representations::Both
+            crate::workload::Representations::IndexOnly
         } else {
             crate::workload::Representations::None
         },
@@ -757,20 +561,21 @@ pub fn background_engine_reps(
 /// Which latency run (Phase 10 spec, latency run; Phase 11 spec, "Latency run").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LatencyMode {
-    /// The standard run: compaction and checkpoint every 10 s, GC every 100 ms.
+    /// The standard run: the index, a checkpoint every 10 s, GC every 100 ms. Phase 25b (ADR
+    /// 0035, decision 15(a)): no projection `items_p`, so the same run as `IndexOnly`.
     Standard,
-    /// `--maintenance heavy`: additionally a forced projection rewrite and a compaction every
-    /// second, 10 % of updates on 100 hot rows, and read-only pins rolled every second and
-    /// kept 20 s (with 12 000 rows updated under the first one before the run) so the index's
-    /// dirty set stays above 10 000 rows while GC's prune passes run every 100 ms.
+    /// `--maintenance heavy`: additionally 10 % of updates on 100 hot rows, and read-only pins
+    /// rolled every second and kept 20 s (with 12 000 rows updated under the first one before
+    /// the run) so the index's dirty set stays above 10 000 rows while GC's prune passes run
+    /// every 100 ms (Phase 25b: the forced projection rewrites and compactions are deleted).
     Heavy,
-    /// The control run: no projection and no index (readers do point reads only), to
-    /// attribute the commit-latency delta of the synchronous representations.
+    /// The control run: no index (readers do point reads only), to attribute the
+    /// commit-latency delta of the synchronous representation.
     Control,
     /// Phase 25 (item A0, decision 8; `--representations index`): the standard run with the
-    /// index and no projection. The readers' forced column aggregate needs the projection,
-    /// so its share of the reads is a point read, as in the control run; the index facet
-    /// counts stay. The gated latency run of Phases 25a and 25b, the same in pre and post.
+    /// index and no projection: the readers' share of the projection's column aggregate is a
+    /// point read, as in the control run; the index facet counts stay. The gated latency run
+    /// of Phases 25a and 25b, the same in pre and post; since Phase 25b equal to `Standard`.
     IndexOnly,
 }
 
@@ -988,24 +793,13 @@ impl AnatomyReport {
 /// The synchronous framework's figures over the latency run (Phase 11 spec, "Latency run").
 #[derive(Debug, Default)]
 pub struct SyncLine {
-    /// Synchronous apply cost under the commit section, ns per mutation: `[projection,
-    /// index]` (lock statistics only).
-    pub apply_ns_per_mutation: [f64; 2],
-    /// Synchronous applies during the run: `[projection, index]`.
-    pub applies: [u64; 2],
+    /// Synchronous apply cost of the index under the commit section, ns per mutation (lock
+    /// statistics only; Phase 25b: the projection's half is deleted).
+    pub apply_ns_per_mutation: f64,
+    /// Synchronous index applies during the run.
+    pub applies: u64,
     /// Index `PMap` nodes and bitmap containers copied per applied commit.
     pub index_copies_per_commit: [f64; 2],
-    /// Tails sealed into runs; most entries one seal sorted (the writers' lifetime maxima).
-    pub seals: (u64, u64),
-    /// Run merges installed by tier of the merged run; most runs one install replaced.
-    pub run_merges: ([u64; 8], u64),
-    /// Swaps installed, abandoned; catch-up rounds summed and most of one swap.
-    pub swaps: [u64; 4],
-    /// Follower registrations, registrations retried, most entries one registration copied.
-    pub followers: [u64; 3],
-    /// Forced registrations (third attempt, whole tail), most entries one copied, most
-    /// registration attempts of one swap.
-    pub forced_registrations: [u64; 3],
     /// Handover attaches and attach retries since start; most records one attach applied.
     pub attaches: [u64; 3],
     /// Forced attaches, most mutations one applied, restarts over the 4 N cap.
@@ -1056,14 +850,10 @@ fn histogram_quantile(h: &[u64], q: f64) -> Duration {
 
 /// A snapshot of the counters [`SyncLine`] reports as deltas.
 struct SyncCounters {
-    applies: [u64; 2],
-    mutations: [u64; 2],
-    nanos: [u64; 2],
+    applies: u64,
+    mutations: u64,
+    nanos: u64,
     index: [usize; 3],
-    seals: u64,
-    run_merges: [u64; 8],
-    swaps: [u64; 3],
-    followers: [u64; 2],
     prune: [u64; 4],
     priority_waits: u64,
     disconnects: u64,
@@ -1078,18 +868,14 @@ impl SyncCounters {
         let l = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         let u = |a: &AtomicUsize| a.load(Ordering::Relaxed);
         Self {
-            applies: [l(&s.applies[0]), l(&s.applies[1])],
-            mutations: [l(&s.apply_mutations[0]), l(&s.apply_mutations[1])],
-            nanos: [l(&s.apply_nanos[0]), l(&s.apply_nanos[1])],
+            applies: l(&s.applies),
+            mutations: l(&s.apply_mutations),
+            nanos: l(&s.apply_nanos),
             index: [
                 u(&i.apply_commits),
                 u(&i.apply_nodes),
                 u(&i.apply_containers),
             ],
-            seals: l(&s.seals),
-            run_merges: std::array::from_fn(|t| l(&s.run_merges_by_tier[t])),
-            swaps: [l(&s.swaps), l(&s.swaps_abandoned), l(&s.swap_rounds)],
-            followers: [l(&s.follower_registrations), l(&s.registration_retries)],
             prune: [
                 l(&s.prune_installs),
                 l(&s.prune_codes),
@@ -1107,10 +893,9 @@ impl SyncCounters {
     fn line_since(&self, before: &Self, engine: &Engine) -> SyncLine {
         let s = engine.sync_stats();
         let l = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-        let d2 = |a: [u64; 2], b: [u64; 2]| [a[0] - b[0], a[1] - b[1]];
-        let applies = d2(self.applies, before.applies);
-        let mutations = d2(self.mutations, before.mutations);
-        let nanos = d2(self.nanos, before.nanos);
+        let applies = self.applies - before.applies;
+        let mutations = self.mutations - before.mutations;
+        let nanos = self.nanos - before.nanos;
         let per = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 / d as f64 };
         let index_commits = (self.index[0] - before.index[0]) as f64;
         let per_commit = |k: usize| {
@@ -1145,34 +930,13 @@ impl SyncCounters {
             ]
         };
         SyncLine {
-            apply_ns_per_mutation: [per(nanos[0], mutations[0]), per(nanos[1], mutations[1])],
+            apply_ns_per_mutation: per(nanos, mutations),
             applies,
             index_copies_per_commit: [per_commit(1), per_commit(2)],
-            seals: (self.seals - before.seals, l(&s.max_seal)),
-            run_merges: (
-                std::array::from_fn(|t| self.run_merges[t] - before.run_merges[t]),
-                l(&s.max_run_install),
-            ),
-            swaps: [
-                self.swaps[0] - before.swaps[0],
-                self.swaps[1] - before.swaps[1],
-                self.swaps[2] - before.swaps[2],
-                l(&s.max_swap_rounds),
-            ],
-            followers: [
-                self.followers[0] - before.followers[0],
-                self.followers[1] - before.followers[1],
-                l(&s.max_follower_tail),
-            ],
             attaches: [
                 l(&s.attaches),
                 l(&s.attach_retries),
                 l(&s.max_attach_records),
-            ],
-            forced_registrations: [
-                l(&s.forced_registrations),
-                l(&s.max_forced_tail),
-                l(&s.max_registration_attempts),
             ],
             forced_attaches: [
                 l(&s.forced_attaches),
@@ -1203,8 +967,6 @@ pub struct Latencies {
     pub not_covered: BTreeMap<&'static str, usize>,
     /// Reader snapshot lifetimes p50 / p99.
     pub pins: [Duration; 2],
-    /// Projection delta rows: max and p99 of samples.
-    pub delta_backlog: [usize; 2],
     /// Row-store versions: max and p99 of samples.
     pub version_backlog: [usize; 2],
     /// WAL bytes / logical bytes, and (WAL + checkpoint + manifest) / logical bytes, with a
@@ -1219,15 +981,11 @@ pub struct Latencies {
     /// Run bytes the debt step wrote: the row tree's and both trees' (Phase 15 criterion 7
     /// reports the split). `None` for the reference authority.
     pub debt_run_bytes: Option<[u64; 2]>,
-    /// Bytes of persisted representation files (Phase 14: segment `.seg`, index `.idx`) that
-    /// installs first referenced in the window, part of `write_amplification[1]`'s checkpoint
-    /// bytes (`CheckpointStats::{segment_bytes, index_bytes}`), and the same including the
-    /// debt step (LSM tables only; equal to the window's otherwise).
-    pub representation_file_bytes: [[u64; 2]; 2],
-    /// Segment rows built per second during the run.
-    pub compaction_rows_per_s: f64,
-    /// Mean duration of a segment build (compaction) during the run.
-    pub compaction_mean: Duration,
+    /// Bytes of persisted representation files (Phase 14: index `.idx`; Phase 25b: no
+    /// segment files) that installs first referenced in the window, part of
+    /// `write_amplification[1]`'s checkpoint bytes (`CheckpointStats::index_bytes`), and the
+    /// same including the debt step (LSM tables only; equal to the window's otherwise).
+    pub representation_file_bytes: [u64; 2],
     /// Committed transactions per second.
     pub commits_per_s: f64,
     /// Per lock class, recorded during the run only (ADR 0019; empty with lock statistics
@@ -1237,20 +995,18 @@ pub struct Latencies {
     /// transactions with one mutation, p50 / p99 / p99.9, and the count.
     pub single_row_commit: ([Duration; 3], usize),
     /// Single-row `commit()` p50 / p99 / p99.9 and count, for calls that overlapped a
-    /// maintenance episode (a projection follower registered, or an index prune pass
-    /// installing) and for the others.
+    /// maintenance episode (an index prune pass installing) and for the others.
     pub single_row_commit_windows: [([Duration; 3], usize); 2],
-    /// Index lag behind `visible_ts` in commits, sampled every 10 ms: p50 / p99 / max while
-    /// a projection compaction was in progress, and while none was (F4), with sample counts.
-    pub index_lag: [([u64; 3], usize); 2],
+    /// Index lag behind `visible_ts` in commits, sampled every 10 ms: p50 / p99 / max, with
+    /// the sample count (Phase 25b: the split by a projection compaction in progress, F4, is
+    /// deleted).
+    pub index_lag: ([u64; 3], usize),
     /// The index's dirty set D, sampled every 10 ms: p50 / p99 / max rows.
     pub dirty_rows: [u64; 3],
     /// Dirty candidates rechecked against the row store per answered index query.
     pub rechecks_per_index_query: f64,
     /// The synchronous framework's figures (Phase 11).
     pub sync: SyncLine,
-    /// Projection compactions and rewrites installed during the run.
-    pub swaps: [usize; 2],
     /// The table's storage.
     pub storage: String,
     /// The WAL segment size in use (Phase 13b review 13b-2.6: runs are compared only at equal
@@ -1532,13 +1288,11 @@ pub fn latency_with(
     opts: &LatencyOptions,
 ) -> Latencies {
     let representations = mode != LatencyMode::Control;
-    // Phase 25 (item A0): the index-only run has no projection.
-    let projection = !matches!(mode, LatencyMode::Control | LatencyMode::IndexOnly);
     let heavy = mode == LatencyMode::Heavy;
-    let reps = match mode {
-        LatencyMode::Control => crate::workload::Representations::None,
-        LatencyMode::IndexOnly => crate::workload::Representations::IndexOnly,
-        LatencyMode::Standard | LatencyMode::Heavy => crate::workload::Representations::Both,
+    let reps = if representations {
+        crate::workload::Representations::IndexOnly
+    } else {
+        crate::workload::Representations::None
     };
     let (engine, executor, vfs) = background_engine_reps(rows, seed, lock_stats, reps, opts);
     let mut first_new_id = rows;
@@ -1583,10 +1337,6 @@ pub fn latency_with(
     if representations {
         // The harness measures attached representations only (Phase 11 spec).
         assert_eq!(
-            engine.projection_lifecycle(PROJECTION),
-            projection.then_some(nexdb_txn::Lifecycle::Attached)
-        );
-        assert_eq!(
             engine.index_lifecycle(INDEX),
             Some(nexdb_txn::Lifecycle::Attached)
         );
@@ -1610,41 +1360,21 @@ pub fn latency_with(
     let locks0 = engine.lock_stats();
     let sync0 = SyncCounters::take(&engine);
     let rechecked0 = engine.index_stats().rechecked.load(Ordering::Relaxed);
-    let swaps0 = [
-        engine
-            .projection_stats()
-            .compactions
-            .load(Ordering::Relaxed),
-        engine.projection_stats().rewrites.load(Ordering::Relaxed),
-    ];
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
     let ckpt0 = vfs.appended_bytes("0"); // id-named component files (Phase 13a)
     let reps0 = engine.checkpoint_stats();
-    let rep_bytes = |s: &nexdb_log::checkpoint::CheckpointStats| {
-        [
-            s.segment_bytes - reps0.segment_bytes,
-            s.index_bytes - reps0.index_bytes,
-        ]
-    };
+    let rep_bytes = |s: &nexdb_log::checkpoint::CheckpointStats| s.index_bytes - reps0.index_bytes;
     let manifest0 = vfs.appended_bytes("MANIFEST-");
-    let built0 = (
-        engine.projection_stats().builds.load(Ordering::Relaxed),
-        engine.projection_stats().rows_built.load(Ordering::Relaxed),
-        engine
-            .projection_stats()
-            .build_nanos
-            .load(Ordering::Relaxed),
-    );
     let done = AtomicBool::new(false);
     let logical = AtomicUsize::new(0);
     let commits = AtomicUsize::new(0);
     let samples: Mutex<BTreeMap<&'static str, Vec<Duration>>> = Mutex::new(BTreeMap::new());
     let not_covered: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     let pins: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
-    let backlogs: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
-    // Index lag samples: (during a compaction, without); dirty-set sizes.
-    let lags: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
+    let backlogs: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    // Index lag samples; dirty-set sizes.
+    let lags: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let dirty: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let next_id = std::sync::atomic::AtomicI64::new(first_new_id);
     let started = Instant::now();
@@ -1757,13 +1487,6 @@ pub fn latency_with(
                                 execute(&tx, &q.force_access_path(AccessPath::Index)),
                             );
                         }
-                        9 if projection => {
-                            let q = Query::table("items")
-                                .group_by(["category"])
-                                .agg(sum("value"))
-                                .force_access_path(AccessPath::TableColumns);
-                            timed("column aggregate scan", t, execute(&tx, &q));
-                        }
                         _ => {
                             let key = rng.random_range(0..next_id.load(Ordering::Relaxed));
                             tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read");
@@ -1775,28 +1498,11 @@ pub fn latency_with(
                 }
             });
         }
-        if heavy {
-            // A forced rewrite and a compaction request every second (the rewrite runs in
-            // this thread, waiting for the projection's task when it is compacting).
-            let (engine, done) = (&engine, &done);
-            scope.spawn(move || {
-                let mut next = Instant::now();
-                while !done.load(Ordering::Acquire) {
-                    next += Duration::from_secs(1);
-                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(wait);
-                    }
-                    engine.compact(PROJECTION);
-                    engine.rewrite_projection(PROJECTION);
-                }
-            });
-        }
         scope.spawn(|| {
             // Every committed record is checked against the row-level rules (Phase 10 spec).
             let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
             let now = Instant::now();
-            let (mut last_compact, mut last_sample, mut last_versions, mut last_ckpt) =
-                (now, now, now, now);
+            let (mut last_sample, mut last_versions, mut last_ckpt) = (now, now, now);
             let mut last_pin = now;
             let mut last_window = now;
             while started.elapsed() < window {
@@ -1810,16 +1516,11 @@ pub fn latency_with(
                     last_window = Instant::now();
                 }
                 if representations {
-                    let compacting = engine.pin_ages().compaction.count > 0;
                     let visible = engine.visible_ts().get();
                     let upper = engine.index_coverage(INDEX).map_or(0, |c| c.upper.get());
-                    let mut l = lags.lock().expect("lags");
-                    let lag = visible.saturating_sub(upper);
-                    if compacting {
-                        l.0.push(lag)
-                    } else {
-                        l.1.push(lag)
-                    }
+                    lags.lock()
+                        .expect("lags")
+                        .push(visible.saturating_sub(upper));
                     if let Some(d) = engine.index_dirty_len(INDEX) {
                         dirty.lock().expect("dirty").push(d);
                     }
@@ -1837,8 +1538,6 @@ pub fn latency_with(
                 if last_sample.elapsed() >= Duration::from_millis(100) {
                     validator.drain();
                     engine.gc();
-                    let delta = engine.projection_delta_len(PROJECTION).unwrap_or(0);
-                    backlogs.lock().expect("backlogs").0.push(delta);
                     last_sample = Instant::now();
                 }
                 // Counting versions walks the row store under its read lock, which delays
@@ -1847,12 +1546,8 @@ pub fn latency_with(
                     let t = Instant::now();
                     let versions = engine.version_count(ITEMS);
                     record("version count sample (store read lock)", t.elapsed());
-                    backlogs.lock().expect("backlogs").1.push(versions);
+                    backlogs.lock().expect("backlogs").push(versions);
                     last_versions = Instant::now();
-                }
-                if projection && last_compact.elapsed() >= Duration::from_secs(10) {
-                    engine.compact(PROJECTION);
-                    last_compact = Instant::now();
                 }
                 if !opts.checkpoint_every.is_zero() && last_ckpt.elapsed() >= opts.checkpoint_every
                 {
@@ -1871,8 +1566,7 @@ pub fn latency_with(
         let n = v.len();
         (p50_p99_max(&mut v), n)
     };
-    let (during, without) = lags.into_inner().expect("lags");
-    let index_lag = [lag_line(during), lag_line(without)];
+    let index_lag = lag_line(lags.into_inner().expect("lags"));
     let mut windows = anatomy_windows.into_inner().expect("anatomy");
     windows.push((
         started.elapsed().as_secs(),
@@ -1925,13 +1619,9 @@ pub fn latency_with(
     }
     let pins = pins.into_inner().expect("pins");
     out.pins = [percentile(&pins, 50.0), percentile(&pins, 99.0)];
-    let (mut delta, mut versions) = backlogs.into_inner().expect("backlogs");
-    let max_p99 = |v: &mut [usize]| {
-        let [_, p99, max] = p50_p99_max(v);
-        [max, p99]
-    };
-    out.delta_backlog = max_p99(&mut delta);
-    out.version_backlog = max_p99(&mut versions);
+    let mut versions = backlogs.into_inner().expect("backlogs");
+    let [_, p99, max] = p50_p99_max(&mut versions);
+    out.version_backlog = [max, p99];
     #[allow(clippy::cast_precision_loss)]
     {
         let logical = logical.load(Ordering::Relaxed).max(1) as f64;
@@ -1941,13 +1631,6 @@ pub fn latency_with(
         out.write_amplification = [wal / logical, (wal + ckpt + manifest) / logical];
         let window = rep_bytes(&engine.checkpoint_stats());
         out.representation_file_bytes = [window, window];
-        let stats = engine.projection_stats();
-        let builds = stats.builds.load(Ordering::Relaxed) - built0.0;
-        let rows_built = stats.rows_built.load(Ordering::Relaxed) - built0.1;
-        let nanos = stats.build_nanos.load(Ordering::Relaxed) - built0.2;
-        out.compaction_rows_per_s = rows_built as f64 / (nanos.max(1) as f64 / 1e9);
-        out.compaction_mean =
-            Duration::from_nanos(nanos / u64::try_from(builds.max(1)).expect("fits"));
         out.commits_per_s = commits.load(Ordering::Relaxed) as f64 / elapsed;
         let answered = out
             .ops
@@ -1993,14 +1676,6 @@ pub fn latency_with(
     }
     out.locks = lock_lines(&locks0, engine.lock_stats());
     out.sync = SyncCounters::take(&engine).line_since(&sync0, &engine);
-    out.swaps = [
-        engine
-            .projection_stats()
-            .compactions
-            .load(Ordering::Relaxed)
-            - swaps0[0],
-        engine.projection_stats().rewrites.load(Ordering::Relaxed) - swaps0[1],
-    ];
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     println!("latency run ({mode:?}): {out:#?}");
@@ -2149,17 +1824,15 @@ mod tests {
         let mut r = V2Result {
             target_rows_per_s: 10_000.0,
             achieved_rows_per_s: 9_600.0,
-            projection_lag: [Duration::ZERO; 3],
             index_lag: [Duration::ZERO; 3],
-            thirds: [[Duration::ZERO; 2]; 2],
-            growth: [0.0, 0.0],
+            thirds: [Duration::ZERO; 2],
+            growth: 0.0,
             disconnects: 0,
-            with_compaction: false,
         };
         assert!(r.sustained());
-        r.growth[1] = g;
+        r.growth = g;
         assert!(!r.sustained(), "a backlog rising 40 ms is not sustained");
-        r.growth[1] = 0.0;
+        r.growth = 0.0;
         r.achieved_rows_per_s = 9_000.0;
         assert!(!r.sustained());
     }
@@ -3255,12 +2928,16 @@ pub const FACET_SEL_POINTS: [f64; 7] = [0.1, 1.0, 3.0, 7.0, 15.0, 25.0, 50.0];
 /// Values of `f`, the counted column of [`facet_sel`]'s tables.
 const FACET_SEL_COUNTED: i64 = 20;
 
+/// Phase 25b (decision 15(b)): the kind of `facet-sel`'s `sel_proj`, a row table without its
+/// projection, loaded and compacted but not swept.
+const SEL_PROJ_KIND: &str = "row (sel_proj, not swept)";
+
 /// One measured point of [`facet_sel`]: a table, a sweep, a selectivity, and each path's
 /// median and fastest time over the iterations.
 #[derive(Clone, Debug)]
 pub struct FacetSelPoint {
-    /// `row` (LSM row table, gated), `row+projection` (reported) or `column` (column-primary,
-    /// gated).
+    /// `row` (LSM row table, gated) or `column` (column-primary, gated). Phase 25b (decision
+    /// 15(b)): `sel_proj`'s `row+projection` points are dropped.
     pub table: &'static str,
     /// `lookup`, `counts` (no residual) or `counts+residual` (an unindexed column keeping
     /// half the rows).
@@ -3330,10 +3007,11 @@ fn facet_sel_table(name: &str) -> nexdb_core::TableDefInput {
 
 /// Phase 24 item 0b (exit 3, "Measurement"): the selectivity sweep `facet-sel`, on `SimVfs`.
 ///
-/// Three tables of `rows` rows each in one LSM engine: `sel_row`, a row table without a
-/// projection (gated; the alternative is the row scan), `sel_proj`, the same with a projection
-/// covering every column the queries read (reported; the alternative is the projection scan),
-/// and `sel_col`, a column-primary table (gated; the alternative is the table-columns scan).
+/// Three tables of `rows` rows each in one LSM engine: `sel_row`, a row table (gated; the
+/// alternative is the row scan), `sel_proj`, the same row table (Phase 25b, decision 15(b):
+/// without its projection, loaded, indexed and compacted as before so the shared cache sees
+/// the same tables, but not swept), and `sel_col`, a column-primary table (gated; the
+/// alternative is the table-columns scan).
 /// Each has bitmap indexes on `sel` (value `k` selects [`FACET_SEL_POINTS`]`[k]` per cent of
 /// the rows for the first six points, value 6 the rest), on `half` (0 or 1, the 50 % point)
 /// and on the counted column `f` (20 values); `r` (0 or 1) is unindexed, for the residual.
@@ -3376,7 +3054,7 @@ pub fn facet_sel(
     use nexdb_txn::IndexColumn;
     const TABLES: [(&str, &str); 3] = [
         ("row", "sel_row"),
-        ("row+projection", "sel_proj"),
+        (SEL_PROJ_KIND, "sel_proj"),
         ("column", "sel_col"),
     ];
     let executor = ThreadExecutor::new();
@@ -3443,36 +3121,13 @@ pub fn facet_sel(
         } else {
             (index("sel", 1), index("half", 2), index("f", 3))
         };
-        let projection = (kind == "row+projection").then(|| {
-            engine
-                .create_projection(&format!("{name}_p"), t, (0..5).map(ColumnId::new).collect())
-                .expect("projection")
-                .0
-        });
-        tables.push((kind, name, t, sel, half, f, projection));
+        tables.push((kind, name, t, sel, half, f));
     }
     let wait = Duration::from_secs(1_800);
     let ts = engine.visible_ts();
-    for (_, _, _, sel, half, f, projection) in &tables {
+    for (_, _, _, sel, half, f) in &tables {
         for i in [sel, half, f] {
             assert!(engine.wait_for_index(i.index, ts, wait), "index attached");
-        }
-        if let Some(p) = projection {
-            assert!(engine.wait_for_coverage(*p, ts, wait), "projection built");
-            let before = engine
-                .projection_stats()
-                .compactions
-                .load(Ordering::Relaxed);
-            engine.compact(*p);
-            while engine
-                .projection_stats()
-                .compactions
-                .load(Ordering::Relaxed)
-                == before
-            {
-                engine.maintain();
-                std::thread::sleep(Duration::from_millis(1));
-            }
         }
     }
     // As `column_scan_side`: the flushing checkpoint installs the runs, then level 0 drains.
@@ -3486,7 +3141,7 @@ pub fn facet_sel(
     // Phase 25 (item A0, decision 17; finding R2-H2): `sel_col` and `sel_proj`'s row tree are
     // rewritten once (`lsm_compact_all`: every run into level 1 and below), in pre and post,
     // so post's `sel_col` reads deep groups and pre a settled Phase 15 layout; `sel_row` stays
-    // as Phase 24b measured it (row 27(b)'s repeat). The projection does not read the row tree.
+    // as Phase 24b measured it (row 27(b)'s repeat).
     let mut compacted: Vec<(&str, u64)> = Vec::new();
     for (kind, name, t, ..) in &tables {
         if *kind != "row" {
@@ -3533,10 +3188,12 @@ pub fn facet_sel(
     }
     let mut points = Vec::new();
     let tx = engine.begin_read_only();
-    for (kind, name, t, sel, half, f, _) in &tables {
+    for (kind, name, t, sel, half, f) in &tables {
+        if *kind == SEL_PROJ_KIND {
+            continue; // Phase 25b (decision 15(b)): not swept
+        }
         let scan_path = match *kind {
             "row" => AccessPath::Row,
-            "row+projection" => AccessPath::TableColumns,
             _ => AccessPath::TableColumns,
         };
         // Phase 24b item 10: by position (the one-index `facet_counts` reads position 0).
@@ -3785,7 +3442,7 @@ pub fn facet_sel(
     drop(tx);
     // Each sweep's crossover between the forced paths: the last point where the bitmap (or
     // fetch) path is faster and the first where the scan is.
-    for (kind, ..) in &tables {
+    for (kind, ..) in tables.iter().filter(|(kind, ..)| *kind != SEL_PROJ_KIND) {
         for sweep in ["lookup", "counts", "counts+residual"] {
             let of: Vec<&FacetSelPoint> = points
                 .iter()

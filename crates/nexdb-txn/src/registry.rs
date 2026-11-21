@@ -22,8 +22,6 @@ use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 pub enum MaintenancePurpose {
     /// A representation build (`subscribe_at_current`).
     Build,
-    /// A projection compaction (held while its segment is built, Phase 11).
-    Compaction,
     /// A checkpoint.
     Checkpoint,
 }
@@ -68,8 +66,6 @@ pub struct PinAges {
     pub read_only: PinAge,
     /// Representation builds.
     pub build: PinAge,
-    /// Pending compactions.
-    pub compaction: PinAge,
     /// Checkpoints.
     pub checkpoint: PinAge,
 }
@@ -302,35 +298,6 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Pins `max(min, version horizon)`, at most `visible_ts`, as `kind`, under the registry
-    /// lock (Phase 11 spec, "Generation swaps": a compaction pins `T' = max(H, T0)`, so the
-    /// swap never uncovers a live snapshot and never starts below its own delta's `T0`).
-    pub fn pin_at_or_above_horizon(
-        this: &Arc<Self>,
-        min: Timestamp,
-        visible: &AtomicU64,
-        kind: PinKind,
-        clock: &dyn Clock,
-    ) -> SnapshotPin {
-        let mut pins = this.pins();
-        let current = visible.load(Ordering::Acquire);
-        let ts = pins
-            .horizons(current)
-            .version
-            .max(min)
-            .min(Timestamp::new(current));
-        let created = clock.now();
-        let (id, state) = pins.add(ts.get(), kind, created);
-        SnapshotPin {
-            ts,
-            id,
-            kind,
-            created,
-            state,
-            registry: this.clone(),
-        }
-    }
-
     /// Pins a historical timestamp as `kind`. It must be at or above the version horizon
     /// (else `SnapshotTooOld`) and at or below `visible_ts` (else `SnapshotInFuture`).
     pub fn pin_at(
@@ -536,7 +503,6 @@ impl SnapshotRegistry {
             read_write: pins.age(PinKind::ReadWrite, now),
             read_only: pins.age(PinKind::ReadOnly, now),
             build: maintenance(MaintenancePurpose::Build),
-            compaction: maintenance(MaintenancePurpose::Compaction),
             checkpoint: maintenance(MaintenancePurpose::Checkpoint),
         }
     }
@@ -585,35 +551,6 @@ mod tests {
         assert_eq!(r.horizon(&visible), Timestamp::new(9));
         assert_eq!(r.pin_count(), 1);
         drop(a2);
-        assert_eq!(r.pin_count(), 0);
-    }
-
-    /// `pin_at_or_above_horizon` pins `max(min, horizon)`, never above `visible_ts`.
-    #[test]
-    fn pin_at_or_above_horizon() {
-        let r = SnapshotRegistry::new();
-        let clock = SimClock::new();
-        let visible = AtomicU64::new(5);
-        let kind = PinKind::Maintenance(MaintenancePurpose::Compaction);
-        let pin = |min: u64| {
-            SnapshotRegistry::pin_at_or_above_horizon(
-                &r,
-                Timestamp::new(min),
-                &visible,
-                kind,
-                &*clock,
-            )
-        };
-        let old = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadOnly, &*clock);
-        visible.store(9, Ordering::Release);
-        let held = pin(3);
-        assert_eq!(held.ts(), Timestamp::new(5), "the horizon is above min");
-        assert_eq!(pin(7).ts(), Timestamp::new(7), "min is above the horizon");
-        assert_eq!(pin(12).ts(), Timestamp::new(9), "never above visible_ts");
-        drop(old);
-        assert_eq!(pin(0).ts(), Timestamp::new(5), "held by the first pin");
-        drop(held);
-        assert_eq!(pin(0).ts(), Timestamp::new(9), "nothing pinned: visible_ts");
         assert_eq!(r.pin_count(), 0);
     }
 
@@ -853,11 +790,11 @@ mod tests {
         let clock = SimClock::new();
         let visible = AtomicU64::new(2);
         let r = SnapshotRegistry::new();
-        let compaction = PinKind::Maintenance(MaintenancePurpose::Compaction);
+        let checkpoint = PinKind::Maintenance(MaintenancePurpose::Checkpoint);
         let a = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
         clock.advance(Duration::from_secs(3));
         let b = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
-        let c = SnapshotRegistry::pin_current(&r, &visible, compaction, &*clock);
+        let c = SnapshotRegistry::pin_current(&r, &visible, checkpoint, &*clock);
         clock.advance(Duration::from_secs(1));
         let ages = r.ages(clock.now());
         let age = |secs, count| PinAge {
@@ -865,7 +802,7 @@ mod tests {
             count,
         };
         assert_eq!(ages.read_only, age(4, 2));
-        assert_eq!(ages.compaction, age(1, 1));
+        assert_eq!(ages.checkpoint, age(1, 1));
         assert_eq!(ages.read_write, PinAge::default());
         drop(a);
         assert_eq!(r.ages(clock.now()).read_only, age(1, 1));

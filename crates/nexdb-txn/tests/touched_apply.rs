@@ -80,8 +80,7 @@ fn a_commit_applies_only_to_the_tables_it_touches() {
         // DDL applies to no table; ALTER calls `schema_changed` once, on its table.
         let before = calls(&e, &tables);
         e.create_index("i", tables[0], ColumnId::new(1)).unwrap();
-        e.create_projection("p", tables[0], vec![ColumnId::new(1)])
-            .unwrap();
+        e.create_index("j", tables[0], ColumnId::ZERO).unwrap();
         let altered = *touched.last().unwrap();
         e.add_column(
             altered,
@@ -162,7 +161,8 @@ fn a_cold_lsm_table_freezes_at_the_drained_visible_ts() {
     assert_eq!(tx.scan(a).unwrap().len(), 2);
 }
 
-/// Phase 21 exit 3 and P1a: with 200 tables, 20 of them indexed (two with a projection too),
+/// Phase 21 exit 3 and P1a: with 200 tables, 20 of them indexed (two with a second index, in
+/// place of the projection since Phase 25b),
 /// a commit touching tables {3, 7} calls exactly their representation writers; the other
 /// writers' `applied` does not change, and lookups on them at the new `visible_ts` are covered
 /// at once (no `NotCovered`, no wait).
@@ -189,40 +189,35 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
             (*t, i)
         })
         .collect();
-    let projections: Vec<(TableId, nexdb_core::ProjectionId)> = [3, 11]
+    let seconds: Vec<(TableId, nexdb_core::IndexId)> = [3, 11]
         .iter()
         .map(|&k| {
             let t = tables[k];
-            let (p, _) = e
-                .create_projection(&format!("p{k}"), t, vec![ColumnId::new(1)])
-                .unwrap();
-            (t, p)
+            let (j, _) = e.create_index(&format!("j{k}"), t, ColumnId::ZERO).unwrap();
+            (t, j)
         })
         .collect();
     let wait = std::time::Duration::from_secs(5);
     for (_, i) in &indexes {
         assert!(e.wait_for_index(*i, e.visible_ts(), wait));
     }
-    for (_, p) in &projections {
-        assert!(e.wait_for_coverage(*p, e.visible_ts(), wait));
+    for (_, j) in &seconds {
+        assert!(e.wait_for_index(*j, e.visible_ts(), wait));
     }
     let reps: Vec<(TableId, nexdb_txn::RepId)> = indexes
         .iter()
+        .chain(&seconds)
         .map(|(t, i)| (*t, nexdb_txn::RepId::Index(*i)))
-        .chain(
-            projections
-                .iter()
-                .map(|(t, p)| (*t, nexdb_txn::RepId::Projection(*p))),
-        )
         .collect();
     let applied = |e: &Engine| -> Vec<Timestamp> {
         reps.iter()
             .map(|(_, r)| e.rep_applied(*r).unwrap())
             .collect()
     };
-    let count = |e: &Engine| -> [u64; 2] {
-        let s = e.sync_stats();
-        [0, 1].map(|k| s.applies[k].load(std::sync::atomic::Ordering::Relaxed))
+    let count = |e: &Engine| -> u64 {
+        e.sync_stats()
+            .applies
+            .load(std::sync::atomic::Ordering::Relaxed)
     };
     let touched = [tables[3], tables[7]];
     let (before, calls_before) = (applied(&e), count(&e));
@@ -239,12 +234,9 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
         assert_eq!(after[k], expected, "{rep:?} of table {t}");
     }
     assert_eq!(
-        [
-            calls_after[0] - calls_before[0],
-            calls_after[1] - calls_before[1]
-        ],
-        [1, 2],
-        "projection and index writer calls: exactly the touched tables'"
+        calls_after - calls_before,
+        3,
+        "index writer calls: exactly the touched tables' (two on table 3, one on table 7)"
     );
     let tx = e.begin();
     assert_eq!(tx.snapshot().read_ts, ts);
@@ -253,11 +245,14 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
         assert_eq!(rows.len(), usize::from(touched.contains(t)), "index of {t}");
         assert_eq!(e.index_coverage(*i).unwrap().upper, ts);
     }
-    for (t, p) in &projections {
-        let batch = tx
-            .scan_projection_columns(*p, &[ColumnId::new(1)], None)
-            .unwrap();
-        assert_eq!(batch.row_ids.len(), usize::from(touched.contains(t)));
+    for (t, j) in &seconds {
+        let rows = tx.index_lookup(*j, &Value::Int64(1)).unwrap();
+        assert_eq!(
+            rows.len(),
+            usize::from(touched.contains(t)),
+            "index j of {t}"
+        );
+        assert_eq!(e.index_coverage(*j).unwrap().upper, ts);
     }
 }
 

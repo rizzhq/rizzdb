@@ -237,9 +237,9 @@ fn prepare_checks_liveness_around_the_admission() {
 }
 
 /// Index queries over the faulted table: a dirty candidate's recheck (`index_lookup`,
-/// `facet_counts`) and the row-store fetch of an index scan without a covering projection
-/// (`fetch_from_store`) return the read error; an id-only scan needs no read and answers;
-/// nothing is poisoned and the answers are exact once the fault is gone.
+/// `facet_counts`) and the row-store fetch of an index scan (`fetch_from_store`) return the read
+/// error; an id-only scan needs no read and answers; nothing is poisoned and the answers are exact
+/// once the fault is gone.
 #[test]
 fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -313,68 +313,6 @@ fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
     );
 }
 
-/// A projection compaction whose build fails with a read error is not retried at once: the
-/// task step reports no progress (no busy loop on `Progress`), the next attempt waits for
-/// `rebuild_backoff × 2^(k−1)` (clock seam), and the compaction installs once reads succeed.
-#[test]
-fn a_failed_projection_compaction_backs_off() {
-    use nexdb_txn::Step;
-    use std::sync::atomic::Ordering::Relaxed;
-    let s = setup();
-    let (e, f) = (&s.engine, s.faulty);
-    let (p, _) = e
-        .create_projection("p", f, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
-    for _ in 0..16 {
-        if e.projection_lifecycle(p) == Some(Lifecycle::Attached) {
-            break;
-        }
-        e.maintain();
-    }
-    assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Attached));
-    while e.maintain() == Step::Progress {}
-    let stats = e.projection_stats();
-    let compactions = stats.compactions.load(Relaxed);
-    let backoff = EngineConfig::default().rebuild_backoff;
-    s.faults.fail_reads(true);
-    e.compact(p);
-    assert_eq!(e.maintain(), Step::Idle, "a failed build is no progress");
-    assert_eq!(stats.failed_builds.load(Relaxed), 1);
-    for _ in 0..100 {
-        assert_eq!(e.maintain(), Step::Idle, "backing off");
-    }
-    assert_eq!(
-        stats.failed_builds.load(Relaxed),
-        1,
-        "no retry before the backoff"
-    );
-    // The k-th consecutive failure waits rebuild_backoff × 2^(k−1).
-    s.clock.advance(backoff);
-    assert_eq!(e.maintain(), Step::Idle);
-    assert_eq!(stats.failed_builds.load(Relaxed), 2);
-    s.clock.advance(backoff);
-    assert_eq!(e.maintain(), Step::Idle);
-    assert_eq!(stats.failed_builds.load(Relaxed), 2, "doubled backoff");
-    s.clock.advance(backoff);
-    assert_eq!(e.maintain(), Step::Idle);
-    assert_eq!(stats.failed_builds.load(Relaxed), 3);
-    assert!(!e.poisoned());
-    // The projection keeps answering from its delta meanwhile.
-    assert_eq!(
-        e.begin_read_only()
-            .scan_projection(p, None)
-            .unwrap()
-            .row_ids,
-        s.faulty_ids
-    );
-    s.faults.fail_reads(false);
-    s.clock.advance(backoff * 4);
-    assert_eq!(e.maintain(), Step::Progress, "the pending request runs");
-    assert_eq!(stats.compactions.load(Relaxed), compactions + 1);
-    assert_eq!(stats.failed_builds.load(Relaxed), 3);
-    assert_eq!(e.maintain(), Step::Idle);
-}
-
 /// `Txn::commit`'s `prepare` fails before the commit mutex: nothing is written (no
 /// timestamp is used, no row of either table is visible, the WAL holds nothing after a reopen),
 /// nothing is poisoned, and the same transaction succeeds when retried.
@@ -430,17 +368,16 @@ fn a_failed_admission_writes_nothing_and_is_retryable() {
     );
 }
 
-/// A projection and an index built from the faulted table: each failed build is a failed
-/// attempt (backoff, `build_failures`), the engine keeps committing to the table, and both
-/// attach and answer exactly once the reads succeed again.
+/// Two indexes built from the faulted table (Phase 25b: the second in place of the
+/// projection): each failed build is a failed attempt (backoff, `build_failures`), the engine
+/// keeps committing to the table, and both attach and answer exactly once the reads succeed
+/// again.
 #[test]
 fn builds_count_a_read_error_as_a_failed_attempt() {
     let s = setup();
     let (e, f) = (&s.engine, s.faulty);
     s.faults.fail_reads(true);
-    let (p, _) = e
-        .create_projection("p", f, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    let (p, _) = e.create_index("p", f, ColumnId::ZERO).unwrap();
     let (i, _) = e.create_index("i", f, ColumnId::new(1)).unwrap();
     for _ in 0..8 {
         e.maintain();
@@ -451,7 +388,7 @@ fn builds_count_a_read_error_as_a_failed_attempt() {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= 2
     );
-    assert_ne!(e.projection_lifecycle(p), Some(Lifecycle::Attached));
+    assert_ne!(e.index_lifecycle(p), Some(Lifecycle::Attached));
     assert_ne!(e.index_lifecycle(i), Some(Lifecycle::Attached));
     assert!(!e.poisoned());
     // Commits to the other table go on (every write to the faulted one reads it first).
@@ -465,13 +402,13 @@ fn builds_count_a_read_error_as_a_failed_attempt() {
     for _ in 0..64 {
         s.clock.advance(std::time::Duration::from_secs(1)); // past every backoff
         e.maintain();
-        if e.projection_lifecycle(p) == Some(Lifecycle::Attached)
+        if e.index_lifecycle(p) == Some(Lifecycle::Attached)
             && e.index_lifecycle(i) == Some(Lifecycle::Attached)
         {
             break;
         }
     }
-    assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Attached));
+    assert_eq!(e.index_lifecycle(p), Some(Lifecycle::Attached));
     assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
     let tx = e.begin();
     let ids: Vec<RowId> = tx
@@ -481,7 +418,7 @@ fn builds_count_a_read_error_as_a_failed_attempt() {
         .map(|(id, _)| id)
         .collect();
     assert_eq!(ids, vec![s.faulty_ids[0], s.faulty_ids[1]]);
-    assert_eq!(tx.scan_projection(p, None).unwrap().row_ids.len(), 3);
+    assert_eq!(tx.facet_counts(p).unwrap().len(), 3, "one key per row");
 }
 
 /// The id-named files in the directory.

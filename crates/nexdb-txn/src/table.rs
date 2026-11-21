@@ -8,7 +8,7 @@
 //! committed data only (transactions overlay their own writes), identifies rows by `RowId`, and
 //! answers reads only for snapshots inside its coverage. All methods take `&self`;
 //! implementations synchronize internally, and a table lock is never held together with a
-//! projection or index lock.
+//! index lock.
 //!
 //! Lock-hold invariant (ADR 0019, Phase 10): every read holds the table lock for a bounded
 //! number of items (a row chain, or a key's `RowId`); scans are chunked, releasing the lock

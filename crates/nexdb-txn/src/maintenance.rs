@@ -1,16 +1,15 @@
 //! Maintenance (Phase 19 split of `lib.rs`): maintenance steps, the per-representation and
 //! storage tasks, rebuilds and compaction requests, and the coverage waits.
 
-use nexdb_core::{IndexId, ProjectionId, TableId, Timestamp};
+use nexdb_core::{IndexId, TableId, Timestamp};
 
 use crate::sync::Ordering;
-use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, projection, root};
+use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, root};
 
 impl EngineInner {
-    /// One maintenance round without an executor: advances every projection (Phase 4) and
-    /// index (Phase 5), each under its own maintenance mutex; a representation another caller
-    /// (or its task) is maintaining is skipped. The only code that changes a projection's
-    /// structure or sets index bits.
+    /// One maintenance round without an executor: advances every index (Phase 5), each under
+    /// its own maintenance mutex; an index another caller (or its task) is maintaining is
+    /// skipped. The only code that sets index bits.
     pub fn maintain(&self) -> Step {
         let mut progress = false;
         for rep in self.rep_ids() {
@@ -62,14 +61,10 @@ impl EngineInner {
 
     /// One step of `rep`; the caller holds its maintenance mutex.
     fn maintain_locked(&self, rep: RepId) -> Step {
-        let progress = match rep {
-            RepId::Projection(p) => self
-                .projection_state(p)
-                .is_some_and(|state| self.maintain_projection(&state)),
-            RepId::Index(i) => self
-                .index_state(i)
-                .is_some_and(|state| self.maintain_index(&state)),
-        };
+        let RepId::Index(i) = rep;
+        let progress = self
+            .index_state(i)
+            .is_some_and(|state| self.maintain_index(&state));
         if progress { Step::Progress } else { Step::Idle }
     }
 
@@ -82,7 +77,7 @@ impl EngineInner {
             .cloned()
     }
 
-    /// Every representation, projections first (map lock: a leaf).
+    /// Every representation, in id order (map lock: a leaf).
     pub(crate) fn rep_ids(&self) -> Vec<RepId> {
         self.maintenance
             .lock()
@@ -234,81 +229,20 @@ impl EngineInner {
             + storage
     }
 
-    /// Requests a rebuild of a projection (also clears `Failed`); its task rebuilds it through
-    /// the handover. Not DDL.
-    pub fn rebuild_projection(&self, p: ProjectionId) {
-        if let Some(shared) = self.projection_state(p) {
-            // Poisoned: nothing to rebuild for.
-            let _ = self.request_sync_rebuild(RepId::Projection(p), &shared.rep);
-        }
-    }
-
-    /// **Measurement only:** rewrites projection `p` now at the version horizon GC last pruned
-    /// the authorities at (a generation swap, Phase 11 spec), whatever the rewrite rule says;
-    /// waits for its task's maintenance mutex. Returns whether the swap installed. The heavy
-    /// latency run forces one every second.
-    #[doc(hidden)]
-    pub fn rewrite_projection(&self, p: ProjectionId) -> bool {
-        let Some(shared) = self.projection_state(p) else {
-            return false;
-        };
-        let Some(mutex) = self.rep_mutex(RepId::Projection(p)) else {
-            return false;
-        };
-        let _rank = locks::ranked(locks::rank::MAINTENANCE);
-        let _guard = mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let horizon = Timestamp::new(self.version_horizon.load(Ordering::Acquire));
-        shared.rep.lifecycle() == Lifecycle::Attached
-            && self.swap_projection(&shared, projection::SwapRequest::Rewrite(horizon))
-    }
-
     /// Resets an index (its writer leaves the commit section); maintenance rebuilds it through
     /// the handover; clears `Failed`. Not DDL.
     pub fn rebuild_index(&self, i: IndexId) {
         self.request_rebuild(i);
     }
 
-    /// Requests a compaction of a projection; its task performs it at its next step
-    /// (a generation swap at `max(version horizon, T0)`, Phase 11).
-    pub fn compact(&self, p: ProjectionId) {
-        self.request_compaction(p);
-    }
-
-    /// Waits until `ts` is covered by projection `p`. Returns `false` at once when `ts` is below
-    /// the coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned.
-    /// Without an executor it runs maintenance itself, waiting for a concurrent caller.
+    /// Waits until `ts` is covered by index `i`. Returns `false` at once when `ts` is below the
+    /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned. Without
+    /// an executor it runs maintenance itself, waiting for a concurrent caller.
     ///
     /// # Panics
     ///
     /// Without an executor, if maintenance stops making progress while `ts` is coverable: an
     /// engine bug.
-    pub fn wait_for_coverage(
-        &self,
-        p: ProjectionId,
-        ts: Timestamp,
-        timeout: std::time::Duration,
-    ) -> bool {
-        self.wait_until_covered(
-            RepId::Projection(p),
-            || {
-                // A `Failed` projection is not rebuilt until requested: not coverable (code
-                // review of items 6 and 7, finding 4).
-                self.projection_state(p)
-                    .filter(|s| s.rep.lifecycle() != Lifecycle::Failed)
-                    .map(|s| s.rep.coverage(&self.locks, self.visible_ts()))
-            },
-            ts,
-            timeout,
-        )
-    }
-
-    /// [`EngineInner::wait_for_coverage`] for index `i`.
-    ///
-    /// # Panics
-    ///
-    /// As [`EngineInner::wait_for_coverage`].
     pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
         self.wait_until_covered(
             RepId::Index(i),
@@ -379,13 +313,8 @@ impl EngineInner {
                 && ctl.rebuilds() > 0
                 && self.clock().now() < ctl.retry_at()
         };
-        match rep {
-            RepId::Projection(p) => self
-                .projection_state(p)
-                .is_some_and(|s| backoff(s.rep.control())),
-            RepId::Index(i) => self
-                .index_state(i)
-                .is_some_and(|s| backoff(s.rep.control())),
-        }
+        let RepId::Index(i) = rep;
+        self.index_state(i)
+            .is_some_and(|s| backoff(s.rep.control()))
     }
 }

@@ -25,8 +25,6 @@ pub struct RetentionStats {
     pub over_budget_passes: u64,
     /// Read-write transactions excluded for their age.
     pub expirations: u64,
-    /// Pending compactions cancelled with their pins.
-    pub cancelled_compactions: u64,
 }
 
 /// Counters behind [`RetentionStats`].
@@ -34,7 +32,6 @@ pub struct RetentionStats {
 pub(crate) struct RetentionCounters {
     over_budget: std::sync::atomic::AtomicBool,
     over_budget_passes: std::sync::atomic::AtomicU64,
-    pub(crate) cancelled_compactions: std::sync::atomic::AtomicU64,
 }
 
 impl EngineInner {
@@ -48,10 +45,8 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let policy = self.config.pin_policy;
-        // 1. Compaction builds whose pins are older than the guarantee are cancelled
-        // (asynchronously: they drop their pins at their next chunk boundary).
+        // 1. (Phase 25b: the projection compactions GC cancelled are deleted with projections.)
         let now = self.clock().now();
-        self.cancel_compactions(|age, _| age > policy.read_only_guarantee);
         let mut horizons = self.horizons(); // excludes expired read-write pins
         // 2. The budget loop (ADR 0017): revoke old read-only horizon holders while over.
         let mut over_budget = false;
@@ -66,14 +61,6 @@ impl EngineInner {
                 policy.read_only_guarantee,
             ) {
                 Revocation::Revoked { .. } => {}
-                Revocation::HolderProtected
-                    if self.cancel_compactions(|_, ts| ts == horizons.version) > 0 =>
-                {
-                    // Asynchronous (Phase 11, ADR 0016 amendment 9): the build drops its pin
-                    // at its next chunk boundary and the horizon advances on the next pass;
-                    // GC does not wait for it under the GC mutex.
-                    break;
-                }
                 Revocation::HolderProtected => {
                     over_budget = true;
                     self.retention
@@ -112,7 +99,6 @@ impl EngineInner {
         }
         self.version_horizon
             .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
-        self.prune_projections(horizon);
         self.prune_indexes(horizon);
         stats
     }
@@ -146,7 +132,6 @@ impl EngineInner {
             revocations,
             over_budget_passes: self.retention.over_budget_passes.load(relaxed),
             expirations,
-            cancelled_compactions: self.retention.cancelled_compactions.load(relaxed),
         }
     }
 }

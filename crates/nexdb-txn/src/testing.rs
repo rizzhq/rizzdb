@@ -760,9 +760,9 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
 /// (Phase 14 items 4 and 5b; pass it as
 /// `FixtureBuilder::derived_files(Arc::new(write_derived_file))`): an index entry gets an index
 /// file of the exact index at the entry's `written_at` (`state`, the model there: bits of
-/// every live row, D empty, `lower = written_at`), written as a checkpoint writes it; a
-/// projection entry gets the segment file of `nexdb_column::file::write_fixture_derived_file`
-/// (the model's rows at `written_at`, `nexdb_column::BLOCK_ROWS` rows per block).
+/// every live row, D empty, `lower = written_at`), written as a checkpoint writes it (Phase
+/// 25b: a projection entry is a fixture of a refused database; it gets the placeholder file of
+/// `nexdb_column::file::write_fixture_derived_file`, removed with the format in item B4).
 ///
 /// # Errors
 ///
@@ -808,7 +808,7 @@ pub fn write_derived_file(
 }
 
 /// What [`check_derived_files`] checked: per persisted entry its key, its file's `written_at`
-/// and the rows (projection) or values (index) it holds.
+/// and the values (index) it holds.
 pub type DerivedChecked = Vec<(nexdb_log::manifest::RepKey, Timestamp, usize)>;
 
 /// Phase 14 content equality (exit criterion 2, 13a's check extended): decodes the file of
@@ -816,8 +816,6 @@ pub type DerivedChecked = Vec<(nexdb_log::manifest::RepKey, Timestamp, usize)>;
 /// `rows_at(written_at)` (the shadow state at the file's `written_at`, e.g.
 /// [`ShadowValidator::state_at`]):
 ///
-/// - a segment file loads (S1–S12, with the engine's `block_rows`) and its rows, in `RowId`
-///   order, are exactly the projection of the table's rows at `written_at`;
 /// - an index file reads (X1–X8) and its bitmaps hold every row's value at `written_at`, a
 ///   row outside D has exactly the bit of its value, every row of D is below the file's
 ///   `next_sequence` (it was inserted, so it has a committed mutation, at or below
@@ -831,10 +829,9 @@ pub type DerivedChecked = Vec<(nexdb_log::manifest::RepKey, Timestamp, usize)>;
 #[allow(clippy::type_complexity)]
 pub fn check_derived_files(
     vfs: &std::sync::Arc<dyn Vfs>,
-    block_rows: usize,
     rows_at: &dyn Fn(Timestamp) -> Option<BTreeMap<TableId, TableRows>>,
 ) -> std::result::Result<DerivedChecked, String> {
-    check_derived_files_with(vfs, block_rows, rows_at, &|_, _, _, _| None)
+    check_derived_files_with(vfs, rows_at, &|_, _, _, _| None)
 }
 
 /// [`check_derived_files`] with a version history (code review of item 5b, L4):
@@ -850,7 +847,6 @@ pub fn check_derived_files(
 #[allow(clippy::type_complexity)]
 pub fn check_derived_files_with(
     vfs: &std::sync::Arc<dyn Vfs>,
-    block_rows: usize,
     rows_at: &dyn Fn(Timestamp) -> Option<BTreeMap<TableId, TableRows>>,
     mutated_in: &dyn Fn(TableId, RowId, Timestamp, Timestamp) -> Option<bool>,
 ) -> std::result::Result<DerivedChecked, String> {
@@ -866,50 +862,10 @@ pub fn check_derived_files_with(
         };
         let fail = |what: String| format!("{key:?} (file {}): {what}", entry.file.id.0);
         match *key {
-            RepKey::Projection(p) => {
-                let (def, _) = &state.projections[&p];
-                let table = &state.tables[&def.table].def;
-                let expect =
-                    nexdb_column::file::SegmentFileExpect::for_projection(def, table, block_rows);
-                let loaded = nexdb_column::file::load_segment_file(
-                    vfs.as_ref(),
-                    &names,
-                    &entry.file,
-                    &expect,
-                    entry.replay_from,
-                )
-                .map_err(|e| fail(e.to_string()))?;
-                let at = loaded.header.written_at;
-                let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
-                let expected: Vec<(RowId, Vec<nexdb_core::Value>)> = rows
-                    .get(&def.table)
-                    .into_iter()
-                    .flatten()
-                    .map(|(id, (_, row))| {
-                        let values = def.columns.iter().map(|c| row.slot(table, *c).clone());
-                        (*id, values.collect())
-                    })
-                    .collect();
-                let segment = &loaded.segment;
-                let actual: Vec<(RowId, Vec<nexdb_core::Value>)> = (0..segment.len())
-                    .map(|i| (segment.row_id(i), segment.row(i)))
-                    .collect();
-                if actual != expected {
-                    let first = actual
-                        .iter()
-                        .zip(&expected)
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(actual.len().min(expected.len()));
-                    return Err(fail(format!(
-                        "rows at written_at {at} differ: {} in the file, {} in the state, \
-                         first difference at {first}: {:?} vs {:?}",
-                        actual.len(),
-                        expected.len(),
-                        actual.get(first),
-                        expected.get(first)
-                    )));
-                }
-                out.push((*key, at, actual.len()));
+            RepKey::Projection(_) => {
+                return Err(fail(
+                    "a projection's entry (projections are retired)".to_owned(),
+                ));
             }
             RepKey::Index(i) => {
                 let (def, _) = &state.indexes[&i];
@@ -1032,20 +988,11 @@ pub const CONTENT_FALLBACKS: [&str; 5] = [
     "settle read error",
 ];
 
-/// Phase 22 (decision 10): the end of the reason a loaded projection is rebuilt with at a
-/// patch it gets no after-image for (a record replayed only for derived components); a
-/// designed rebuild, not a content fallback.
-pub const PATCH_IN_DERIVED_REPLAY: &str = "patch in derived replay";
-
-/// The durable manifest a recovery starts from, with the tables of the projections its
-/// checkpoint state defines: what [`content_fallbacks`] checks a designed
-/// [`PATCH_IN_DERIVED_REPLAY`] rebuild against. Read before `Engine::open`.
+/// The durable manifest a recovery starts from. Read before `Engine::open`.
 #[derive(Clone, Debug)]
 pub struct RecoveredManifest {
     /// The newest durable manifest.
     pub manifest: ManifestV2,
-    /// The table of every projection the checkpoint state defines.
-    pub projection_tables: BTreeMap<nexdb_core::ProjectionId, TableId>,
 }
 
 /// The manifest a recovery of `vfs` starts from ([`RecoveredManifest`]).
@@ -1054,72 +1001,20 @@ pub struct RecoveredManifest {
 ///
 /// As [`nexdb_log::testing::manifest_state_without_lsm_rows`].
 pub fn recovered_manifest(vfs: &std::sync::Arc<dyn Vfs>) -> Result<RecoveredManifest> {
-    let (manifest, state) = nexdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
-    let projection_tables = state
-        .projections
-        .iter()
-        .map(|(id, (def, _))| (*id, def.table))
-        .collect();
-    Ok(RecoveredManifest {
-        manifest,
-        projection_tables,
-    })
+    let (manifest, _) = nexdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
+    Ok(RecoveredManifest { manifest })
 }
 
-/// Whether `key` was rebuilt for `why` as decision 10 designs it: a projection, the reason a
-/// "replay error (record at T)" ending in [`PATCH_IN_DERIVED_REPLAY`], and `T` in the
-/// projection's derived-only range of `recovered` (above its own `replay_from`, at most its
-/// table's), where the table replays nothing and gives no after-image.
-fn designed_patch_rebuild(
-    key: nexdb_log::manifest::RepKey,
-    why: &str,
-    recovered: &RecoveredManifest,
-) -> bool {
-    let nexdb_log::manifest::RepKey::Projection(p) = key else {
-        return false;
-    };
-    if !why.ends_with(PATCH_IN_DERIVED_REPLAY) {
-        return false;
-    }
-    let Some(ts) = why
-        .strip_prefix("replay error (record at ")
-        .and_then(|rest| rest.split_once(')'))
-        .and_then(|(ts, _)| ts.parse::<u64>().ok())
-    else {
-        return false;
-    };
-    let Some(rep_from) = recovered
-        .manifest
-        .derived
-        .get(&key)
-        .and_then(nexdb_log::manifest::DerivedState::replay_from)
-    else {
-        return false;
-    };
-    let Some(table_from) = recovered
-        .projection_tables
-        .get(&p)
-        .and_then(|t| recovered.manifest.tables.get(t))
-        .map(TableComponent::replay_from)
-    else {
-        return false;
-    };
-    rep_from.get() < ts && ts <= table_from.get()
-}
-
-/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason. With
-/// `recovered` (the manifest the recovery started from, [`recovered_manifest`]), the designed
-/// [`PATCH_IN_DERIVED_REPLAY`] rebuilds of projections at a record in their derived-only range
-/// are left out (code review of items 8c and 8d, M1); without it, none is.
+/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason (Phase
+/// 25b: the designed rebuild of a projection at a patch in its derived-only replay, Phase 22
+/// decision 10, is gone with projections).
 pub fn content_fallbacks(
     report: &nexdb_log::RecoveryReport,
-    recovered: Option<&RecoveredManifest>,
 ) -> Vec<(nexdb_log::manifest::RepKey, String)> {
     report
         .derived_rebuilt
         .iter()
         .filter(|(_, why)| CONTENT_FALLBACKS.iter().any(|r| why.starts_with(r)))
-        .filter(|(key, why)| !recovered.is_some_and(|m| designed_patch_rebuild(*key, why, m)))
         .cloned()
         .collect()
 }

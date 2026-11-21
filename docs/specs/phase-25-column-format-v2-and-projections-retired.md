@@ -3346,6 +3346,101 @@ Clarifications made during implementation (added by implementation commits).
       experiments and the `items_p` creation lose their projections with the engine API in item
       B2 (note 16). The bench's 45 tests pass.
 
+16. **Item B2: projections out of the engine** (`crates/nexdb-txn`, the model `tests/model`, and
+    the bench by compilation; ADR 0035 decisions 1 and 4; exits 10 and 12).
+    - **Deleted files:** `projection.rs`, with the writer, `ProjectionShared`, `ProjectionRoot`,
+      `ProjectionStats`, the task step, both generation swaps (compaction and rewrite), the
+      `Txn` read paths, `fetch_from_projections` and `projection_covers`. Also
+      `projection_tests.rs`, which held `swaps_install_under_saturation`: its index half
+      returns in item B5 as `index::tests::prune_installs_under_saturation`. Also
+      `projection_loom.rs`, `loom_read_guard/projection.rs` and `tests/projection.rs`.
+    - **Deleted API:**
+      - `Engine`: `create_projection`, `drop_projection`, `rebuild_projection`,
+        `rewrite_projection`, `compact`, `wait_for_coverage`, `projection_coverage`,
+        `projection_lifecycle`, `projection_delta_len`, `projection_delta_runs` and
+        `projection_stats`.
+      - `Txn`: `projection`, `projections_of`, `scan_projection`, `scan_projection_columns`,
+        `try_scan_projection_columns`, `scan_projected` and `projection_covers`.
+      - Types and their variants: `RepId::Projection`, `LockClass::Projection` (eight classes),
+        `MaintenancePurpose::Compaction` with `PinAges::compaction`,
+        `SnapshotRegistry::pin_at_or_above_horizon`, the GC's compaction cancellation with
+        `RetentionStats::cancelled_compactions`, the catalog's projection entries with
+        `Lifecycle::DropProjection`, `RepShared::coverage` (no other user), and
+        `EngineInner::chunk_entries`.
+      - Statistics: `IndexStats::projection_fetches` and `fetch_fallbacks`;
+        `RepresentationBytes::segments` and `deltas`; the swap, follower, registration, seal
+        and run-merge fields of `SyncStats`. Its per-kind `applies`, `apply_mutations` and
+        `apply_nanos` become one counter each.
+      - Configuration: `EngineConfig::block_rows` and `compaction_threshold`, which only
+        projections read. `run_merge_policy` stays: the LSM memtables use it.
+    - **Kept for indexes:** the handover, `SyncWriter`/`SyncReps`, `RepShared`/`RepControl`,
+      the failure semantics, `RepPersist` and the checkpoint decisions, and the loaded writers.
+      `Txn::bitmap_scan` and `index_scan` fetch from the table's store only (ADR 0035
+      decision 6).
+    - **Choices the spec left open** (by the ADR):
+      - `RepId` stays an enum with the one variant `Index`. This is the smallest change; a later
+        kind of representation adds a variant.
+      - **Interim refusal until item B4:** `recovery::refuse_projections` refuses a database
+        with `Unsupported` if its catalog history holds `CreateProjection` or `DropProjection`,
+        or its manifest names a `RepKey::Projection` component. The check runs after the plan
+        and again after replay, before the re-persist and `finish`, so nothing is deleted or
+        written (decision 5, D2). `nexdb-log` still decodes those records and keys until B4, and
+        the engine's `RepKey::Projection` arms are `unreachable!`.
+      - **`ProjectionDef` and `ProjectionId` stay in `nexdb-core` until item B4.** The spec lists
+        them under B2, but `nexdb-log`'s `CatalogChange::CreateProjection`/`DropProjection` (B4)
+        and `nexdb-column`'s `file.rs` (B3) still carry them. `nexdb-txn` no longer names them.
+        Exit 10's identifier rule is checked at B5.
+      - `testing::check_derived_files(_with)` lose `block_rows`, and `content_fallbacks` loses
+        its `recovered` argument. The designed rebuild of a projection at a patch in its
+        derived-only replay (Phase 22 decision 10) is deleted with `PATCH_IN_DERIVED_REPLAY`
+        and `RecoveredManifest::projection_tables`. Indexes replay such patches by the patch
+        rule.
+    - **The model** (`tests/model/src/history.rs`, `model.rs`): `HistoryConfig::projection_ratio`,
+      `Op::ScanProjection`, `Op::Compact`, `Op::DropItemsProjection`, `OpResult::Projected` and
+      the targets' projection methods are deleted, and `Pump` is driven by `index_ratio`. A
+      history with `projection_ratio` 0 draws the same numbers as before. The histories of the
+      suites that had it above 0 change; their coverage asserts are re-checked by the DoD.
+    - **Tests rewired** (exit 12's list; persisted, recovery, crash, maintenance, work-bound and
+      drop tests to a second bitmap index, usually on `k`; column paths to the table-columns
+      scan):
+      - `src/`: `checkpoint_capture_tests.rs`, `lib_tests.rs`, `recovery.rs`, `synchronous.rs`,
+        `handover.rs` and `registry.rs` (generic representations are an index or test writers
+        at `RepId::Index(100 + n)`).
+      - `tests/persisted_{crash,decisions,recovery,writes}.rs`, `checkpoint.rs`,
+        `recovery_v2.rs` (fixtures with a second `CreateIndex` in place of `CreateProjection`),
+        `lsm_storage.rs`, `process_kill.rs`, `touched_apply.rs`, `carry_forward.rs`,
+        `maintenance.rs`, `work_bound.rs` (no follower tails, seals or run-merge installs),
+        `drops.rs` (`dropping_two_bitmap_indexes`), `read_errors.rs`, `index.rs`,
+        `schema_evolution.rs` (the added column read by the table-columns scan), `engine.rs`
+        and `stress.rs` (`index_reads_at_fresh_snapshots_under_concurrency`).
+      - `differential.rs`: `indexes_rebuild_after_crash` takes the place of
+        `projections_rebuild_after_crash`. The ordered-index coverage set has ten kinds (no
+        `drop projection`).
+      - **Deleted as projection-only:** `tests/projection.rs`;
+        `differential.rs::projection_scans_match_model_on_10k_histories` and
+        `fresh_snapshots_are_covered_projection` (the index variant stays);
+        `engine.rs::create_projection_rules_and_recovery`; and
+        `read_errors.rs::a_failed_projection_compaction_backs_off`.
+    - **The bench, by compilation** (B5's rewiring, forced here because the engine API is gone).
+      - V1 (the projection's delta fraction) is deleted. V2 reports the index's lag only. V3
+        compares the index with the forced table-columns scan.
+      - The latency run is index-only in every mode (decision 15(a)). `Representations::Both`
+        is deleted, and the heavy mode loses its forced rewrites and compactions. `SyncLine`
+        and `Latencies` lose the projection fields.
+      - `facet-sel`'s `sel_proj` is a row table without its projection: loaded, indexed and
+        compacted, but not swept (decision 15(b)).
+      - `ltm`'s third reader runs index lookups only. `nexdb-memory build-transient`,
+        `rep-bytes` and V4 measure the index only.
+      - The crash loop checks the index and the forced table-columns aggregate, and
+        `capture_bound.rs` uses two indexes.
+      - **Pinned seeds moved** (`tests/crash_loop.rs`, each the first of a `release-checked`
+        search covering its paths): `SEED_LSM` 737 → 897, `PIN_REFERENCE` 22 → 3,
+        `PIN_REFERENCE_PREALLOCATED` 9 → 17, `PIN_LSM` 62 → 132 and `PIN_LSM_PREALLOCATED`
+        32 → 22. `crash_loop_recovers_every_time` (seed 31) still covers its paths.
+    - **New test:** `recovery_v2.rs::a_database_with_a_projection_is_refused`. It covers a
+      projection in the checkpointed history and one created in the replayed tail: both are
+      `Unsupported`, and no file is removed or changed.
+
 ## Outcome (Phase 25a)
 
 | Exit | Outcome |

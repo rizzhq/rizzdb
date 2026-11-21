@@ -289,26 +289,8 @@ impl<T: HasLower> RepShared<T> {
         }
     }
 
-    /// The current coverage `[lower, visible]`, with `visible` a `visible_ts` the caller
-    /// loaded first (same load order as [`RepShared::covered`]); `None` unless the root is
-    /// `Live`, the representation `Attached` and `lower ≤ visible`.
-    pub fn coverage(&self, locks: &LockStats, visible: Timestamp) -> Option<SnapshotInterval> {
-        let root = self.root.load(locks);
-        let lifecycle = self.lifecycle();
-        match &*root {
-            // Not while the lower bound is above `visible` (never an inverted interval).
-            Root::Live(live) if lifecycle == Lifecycle::Attached && live.lower() <= visible => {
-                Some(SnapshotInterval {
-                    lower: live.lower(),
-                    upper: visible,
-                })
-            }
-            _ => None,
-        }
-    }
-
     /// The published root if it is `Live` and the representation `Attached`, whatever the
-    /// snapshot (maintenance: run merges, generation builds, triggers).
+    /// snapshot (maintenance: prunes, triggers).
     pub fn attached_root(&self, locks: &LockStats) -> Option<LiveRoot<T>> {
         let root = self.root.load(locks);
         (matches!(&*root, Root::Live(_)) && self.lifecycle() == Lifecycle::Attached)

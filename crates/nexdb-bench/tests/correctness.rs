@@ -15,7 +15,7 @@ use nexdb_txn::{Engine, ThreadExecutor};
 fn covered(c: &Counters) -> bool {
     c.commits.load(Relaxed) >= 100
         && c.observations.load(Relaxed) >= 150
-        && c.column_answered.load(Relaxed) >= 10
+        && c.columns_answered.load(Relaxed) >= 10
         && c.index_answered.load(Relaxed) >= 10
         && c.historical.load(Relaxed) >= 10
         && c.checkpoints.load(Relaxed) >= 1
@@ -35,7 +35,6 @@ fn workload_matches_the_shadow_oracle() {
         duration: std::time::Duration::from_secs(3),
         until: Some(covered),
         max_duration: std::time::Duration::from_secs(60),
-        compact_every: Some(std::time::Duration::from_millis(500)),
         rebuild_every: Some(std::time::Duration::from_millis(1_000)),
         checkpoint_every: Some(std::time::Duration::from_millis(1_000)),
         oracle_every: std::time::Duration::from_millis(300),

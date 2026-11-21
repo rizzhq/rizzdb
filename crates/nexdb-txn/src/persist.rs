@@ -1,7 +1,7 @@
 //! Checkpoint decisions for persisted representations (Phase 14 spec, "Checkpoint decisions",
 //! work item 5a; ADR 0022 amendments 1, 3 and 4).
 //!
-//! The checkpoint capture (commit section) decides, per projection and index of the catalog at
+//! The checkpoint capture (commit section) decides, per bitmap index of the catalog at
 //! `C`, in O(1) and without I/O: write a file at `C` from the attached writer's root, raise the
 //! entry's `replay_from` to `C` (table unchanged since the entry), keep the entry (changed, but
 //! holding less WAL than the rewrite threshold), or `rebuild-required` (not attached). The
@@ -10,14 +10,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nexdb_column::file::{SegmentFileExpect, write_segment_file};
 use nexdb_core::Timestamp;
 use nexdb_log::files::{FileId, FileRef};
 use nexdb_log::manifest::RepKey;
 use nexdb_log::{DurableMeta, Vfs};
 
 use crate::index::IndexRoot;
-use crate::projection::ProjectionRoot;
 use crate::repr::RepId;
 
 /// Describes a representation's entry in the **current manifest** (Phase 14 spec, "Types and
@@ -79,8 +77,6 @@ impl RepPersist {
 /// published it, at `applied = visible_ts = C`); keeps that generation alive until the
 /// checkpoint's write ends.
 pub(crate) enum RepRoot {
-    /// A projection's root (segment ⊕ delta).
-    Projection(std::sync::Arc<ProjectionRoot>),
     /// An index's root.
     Index(std::sync::Arc<IndexRoot>),
 }
@@ -123,10 +119,8 @@ pub(crate) struct CapturedRep {
 
 /// The manifest key of a representation.
 pub(crate) fn rep_key(rep: RepId) -> RepKey {
-    match rep {
-        RepId::Projection(p) => RepKey::Projection(p),
-        RepId::Index(i) => RepKey::Index(i),
-    }
+    let RepId::Index(i) = rep;
+    RepKey::Index(i)
 }
 
 /// What the capture read for one attached representation.
@@ -194,10 +188,10 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
 /// - **The keep is capped** (code review of item 6, M1): help checkpoints are triggered by
 ///   uninstalled runs, not WAL volume, so in an LSM database without an executor whose user
 ///   never checkpoints every checkpoint may be a help one; an uncapped `Keep` would hold the
-///   WAL without limit and the reopen would replay all of it into the loaded projection's
-///   delta. Once the entry holds back at least `2 × max(cwb / 2, F)` of WAL since its
-///   `replay_wal`, the help checkpoint installs `RebuildRequired` instead: the writer stays
-///   attached, the install releases the WAL, and the next regular checkpoint writes a file.
+///   WAL without limit and the reopen would replay all of it into the loaded index. Once the entry
+///   holds back at least `2 × max(cwb / 2, F)` of WAL since its `replay_wal`, the help checkpoint
+///   installs `RebuildRequired` instead: the writer stays attached, the install releases the WAL,
+///   and the next regular checkpoint writes a file.
 pub(crate) fn decide_capture(i: &Inputs) -> Decided {
     match decide(i) {
         Decided::Write if i.help => {
@@ -222,11 +216,8 @@ fn help_keep_cap(checkpoint_wal_bytes: u64, file_bytes: u64) -> u64 {
 /// Writes the representation's file at the capture's `C` (Phase 14 spec, "Checkpoint
 /// decisions", Write: checkpoint step 4, outside every engine lock; ADR 0022 amendment 1) and
 /// syncs it; returns it with the writer's largest buffer (code review of item 5b, L6); the checkpoint's one `sync_dir` covers it before the manifest names it. `header`
-/// is the capture's (catalog and counters at `C`), `block_rows` the engine's.
+/// is the capture's (catalog and counters at `C`).
 ///
-/// - Projection: the segment file of `root.delta.merge_cursor(C)` (`write_segment_file`, its
-///   header from [`SegmentFileExpect::for_projection`] at `C` with the table's
-///   `next_sequence` there; review of item 2, M2).
 /// - Index: the index file of the `IndexRoot` (`write_index_file`: values in `PMap` order, each
 ///   bitmap's chunks and D serialized; no authority read, no root cell or writer access).
 ///
@@ -240,26 +231,16 @@ fn help_keep_cap(checkpoint_wal_bytes: u64, file_bytes: u64) -> u64 {
 ///
 /// # Panics
 ///
-/// If `header` lacks the representation or its table, or the root is of the other kind
-/// (capture bugs).
+/// If `header` lacks the representation or its table (capture bugs).
 pub(crate) fn write_rep_file(
     vfs: &dyn Vfs,
     id: FileId,
     key: RepKey,
     header: &DurableMeta,
-    block_rows: usize,
     root: &RepRoot,
 ) -> nexdb_core::Result<(FileRef, usize)> {
     let c = header.visible_ts;
     match (key, root) {
-        (RepKey::Projection(p), RepRoot::Projection(root)) => {
-            let (def, _) = &header.projections[&p];
-            let table = &header.tables[&def.table];
-            let file_header = SegmentFileExpect::for_projection(def, &table.def, block_rows)
-                .header(c, table.next_sequence);
-            let (file, stats) = write_segment_file(vfs, id, &file_header, &root.delta)?;
-            Ok((file, stats.max_buffered))
-        }
         (RepKey::Index(i), RepRoot::Index(root)) => {
             let (def, _) = &header.indexes[&i];
             let table = &header.tables[&def.table];
@@ -274,7 +255,9 @@ pub(crate) fn write_rep_file(
             };
             crate::index_file::write_index_file_buffered(vfs, id, &file_header, root)
         }
-        _ => panic!("{key:?}: the captured root is of the other kind"),
+        (RepKey::Projection(_), _) => {
+            unreachable!("a database with a projection is refused at open")
+        }
     }
 }
 

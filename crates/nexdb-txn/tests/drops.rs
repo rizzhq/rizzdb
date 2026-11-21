@@ -1,5 +1,6 @@
-//! Phase 23 item 8 (ADR 0030 decision 7): `drop_index` (ordered and bitmap) and
-//! `drop_projection` on every storage.
+//! Phase 23 item 8 (ADR 0030 decision 7): `drop_index` (ordered and bitmap) on every storage
+//! (Phase 25b: `drop_projection` is deleted with projections; its test drops a second bitmap
+//! index).
 //!
 //! After a drop every read of the representation answers `NotCovered`, also at a snapshot
 //! older than the drop that still lists it; a writer of the table from before a drop of an
@@ -187,12 +188,12 @@ fn dropping_an_index_while_it_builds() {
     }
 }
 
-/// A bitmap index and a projection dropped: their reads answer `NotCovered` at an older
+/// Two bitmap indexes dropped: their reads answer `NotCovered` at an older
 /// snapshot too, `drop_column` of their columns succeeds, the names are free, and a reopen
 /// (after a checkpoint that persisted them, and with the drop in the replayed tail) does not
 /// bring them back.
 #[test]
-fn dropping_a_bitmap_index_and_a_projection() {
+fn dropping_two_bitmap_indexes() {
     for storage in [RowStorage::Reference, RowStorage::Lsm] {
         for drop_in_tail in [false, true] {
             let vfs = SimVfs::new(3);
@@ -200,10 +201,10 @@ fn dropping_a_bitmap_index_and_a_projection() {
             let (t, _) = e.create_table(table()).unwrap();
             load(&e, t, 100);
             let (i, _) = e.create_index("t_a_bitmap", t, A).unwrap();
-            let (p, _) = e.create_projection("t_ab", t, vec![A, B]).unwrap();
+            let (j, _) = e.create_index("t_b_bitmap", t, B).unwrap();
             let ts = e.visible_ts();
             assert!(e.wait_for_index(i, ts, Duration::from_secs(30)));
-            assert!(e.wait_for_coverage(p, ts, Duration::from_secs(30)));
+            assert!(e.wait_for_index(j, ts, Duration::from_secs(30)));
             assert_eq!(
                 e.begin_read_only()
                     .index_lookup(i, &Value::Int64(2))
@@ -216,13 +217,10 @@ fn dropping_a_bitmap_index_and_a_projection() {
             }
             let old = e.begin_read_only();
             e.drop_index(i).unwrap();
-            e.drop_projection(p).unwrap();
+            e.drop_index(j).unwrap();
             assert!(not_covered(old.index_lookup(i, &Value::Int64(2))));
-            assert!(not_covered(old.scan_projection(p, None)));
-            assert!(matches!(
-                e.drop_projection(p),
-                Err(Error::UnknownProjection { .. })
-            ));
+            assert!(not_covered(old.facet_counts(j)));
+            assert!(matches!(e.drop_index(j), Err(Error::UnknownIndex { .. })));
             drop(old);
             e.drop_column(t, B).unwrap();
             let (i2, _) = e.create_index("t_a_bitmap", t, A).unwrap();
@@ -232,7 +230,7 @@ fn dropping_a_bitmap_index_and_a_projection() {
             drop(e);
             let e = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
             let tx = e.begin_read_only();
-            assert!(not_covered(tx.scan_projection(p, None)));
+            assert!(not_covered(tx.facet_counts(j)));
             let ts = e.visible_ts();
             assert!(e.wait_for_index(i2, ts, Duration::from_secs(30)));
             assert_eq!(
