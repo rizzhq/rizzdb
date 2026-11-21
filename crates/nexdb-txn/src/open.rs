@@ -129,8 +129,8 @@ impl EngineInner {
                     version: r.catalog_version,
                     change: Lifecycle::DropIndex(*index),
                 }),
-                // Phase 25b: a history with a projection's change is refused at open
-                // (`recovery::refuse_projections`).
+                // Phase 25b: the format of a history with a projection's change (payload 5) is
+                // refused at its manifest (v6), and payload 6 has no such change.
                 other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
             }
         }

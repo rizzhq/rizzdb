@@ -1,10 +1,11 @@
-//! Manifest files: format 5 (components; Phase 13a spec, "Manifest format 2"; ADR 0012, ADR
-//! 0018 as amended). Formats 3 (Phase 22), 4 (Phase 23) and 5 (Phase 24b) have format 2's
-//! layout under a new magic: format 5 marks a database of Phase 24b's file formats (ADR 0033).
-//! Format 1 (P0, one checkpoint), format 2 (before Phase 22), format 3 (before Phase 23) and
-//! format 4 (before Phase 24b) are recognized and refused, never read (Phases 19, 22, 23 and
-//! 24b, decision D2); the format 1 encoder is kept for the test fixtures. "Format 2" below names
-//! the layout, which format 5 keeps.
+//! Manifest files: format 7 (components; Phase 13a spec, "Manifest format 2"; ADR 0012, ADR
+//! 0018 as amended). Formats 3 (Phase 22) to 7 (Phase 25b) have format 2's layout under a new
+//! magic: format 7 marks a database of Phase 25b's file formats (ADR 0034, ADR 0035). Format 1
+//! (P0, one checkpoint), format 2 (before Phase 22), format 3 (before Phase 23), format 4
+//! (before Phase 24b), format 5 (before Phase 25a) and format 6 (before Phase 25b) are
+//! recognized and refused, never read (Phases 19, 22, 23, 24b, 25a and 25b, decision D2); the
+//! format 1 encoder is kept for the test fixtures. "Format 2" below names the layout, which
+//! format 7 keeps.
 //!
 //! A manifest is `MANIFEST-<n:020>`; `n` is one more than the highest number of any
 //! `MANIFEST-*` name, and recovery uses the highest **valid** one (ADR 0012). A format 2
@@ -15,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use nexdb_core::{Error, IndexId, ProjectionId, Result, TableId, Timestamp};
+use nexdb_core::{Error, IndexId, Result, TableId, Timestamp};
 
 use crate::codec::{Reader, Writer};
 use crate::files::{FileId, FileKind, FileRef};
@@ -34,10 +35,13 @@ pub const MANIFEST_V4_MAGIC: [u8; 8] = *b"NXMAN\0\0\x04";
 /// Format 5 manifest magic (Phase 24b): recognized and refused (a database written before Phase
 /// 25a: its column runs are Phase 15's format 1).
 pub const MANIFEST_V5_MAGIC: [u8; 8] = *b"NXMAN\0\0\x05";
-/// Format 6 manifest magic (Phase 25a, format generation A): the format this binary writes and
-/// reads, in format 2's layout (a database of Phase 25a's formats: column runs of run format 2,
-/// payload format 5, index file version 2).
+/// Format 6 manifest magic (Phase 25a, format generation A): recognized and refused (a database
+/// written before Phase 25b: payload format 5, which may hold column projections).
 pub const MANIFEST_V6_MAGIC: [u8; 8] = *b"NXMAN\0\0\x06";
+/// Format 7 manifest magic (Phase 25b, format generation B): the format this binary writes and
+/// reads, in format 2's layout (a database of Phase 25b's formats: column runs of run format 2,
+/// payload format 6, index file version 2, no projection key).
+pub const MANIFEST_V7_MAGIC: [u8; 8] = *b"NXMAN\0\0\x07";
 /// The `kind_version` of every format 2 entry kind written by this binary.
 pub const ENTRY_KIND_VERSION: u8 = 1;
 /// Largest valid format 2 manifest.
@@ -56,6 +60,9 @@ const KIND_PERSISTED: u8 = 5;
 const KIND_LAST: u8 = KIND_PERSISTED;
 /// The only `state` of a kind 4 entry (`rebuild-required`).
 const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
+/// The `rep` of a column projection's derived entry before Phase 25b: invalid in a format 7
+/// manifest (a broken rule, not a newer binary's key; ADR 0035 decision 5).
+const REP_RETIRED_PROJECTION: u8 = 1;
 /// Fixed part of a manifest: magic, `n`, `checkpoint_ts`, `next_file_id`, `entry_count`.
 const FIXED_LEN: usize = 8 + 8 + 8 + 8 + 4;
 const FILE_REF_LEN: usize = 8 + 8 + 4;
@@ -414,12 +421,11 @@ impl TableComponent {
     }
 }
 
-/// A derived representation (projections and indexes; Phase 13: rebuilt after recovery,
-/// Phase 14: persisted or rebuilt).
+/// A derived representation (Phase 13: rebuilt after recovery, Phase 14: persisted or
+/// rebuilt): a bitmap index. Phase 25b (ADR 0035 decision 5): `rep = 1`, a column projection,
+/// is invalid; an enum, so that a later kind adds a variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RepKey {
-    /// `rep = 1`.
-    Projection(ProjectionId),
     /// `rep = 2`.
     Index(IndexId),
 }
@@ -427,24 +433,23 @@ pub enum RepKey {
 impl RepKey {
     fn encode(self) -> (u8, u32) {
         match self {
-            RepKey::Projection(id) => (1, id.get()),
             RepKey::Index(id) => (2, id.get()),
         }
     }
 
     fn decode(rep: u8, id: u32) -> std::result::Result<Self, String> {
         match rep {
-            1 => Ok(RepKey::Projection(ProjectionId::new(id))),
+            REP_RETIRED_PROJECTION => {
+                Err("derived entry: rep 1 (a column projection, before Phase 25b)".to_owned())
+            }
             2 => Ok(RepKey::Index(IndexId::new(id))),
             _ => Err(format!("derived entry: unknown rep {rep}")),
         }
     }
 
-    /// The kind of the representation's persisted file: a segment file for a projection, an
-    /// index file for an index (Phase 14).
+    /// The kind of the representation's persisted file: an index file (Phase 14).
     pub const fn file_kind(self) -> FileKind {
         match self {
-            RepKey::Projection(_) => FileKind::Segment,
             RepKey::Index(_) => FileKind::Index,
         }
     }
@@ -458,7 +463,7 @@ pub struct DerivedEntry {
     /// WAL records with `commit_ts > replay_from` are replayed into the representation; at
     /// most the manifest's `checkpoint_ts`.
     pub replay_from: Timestamp,
-    /// The `.seg` (projection) or `.idx` (index) file.
+    /// The `.idx` (index) file.
     pub file: FileRef,
 }
 
@@ -510,11 +515,11 @@ pub struct ManifestV2 {
     pub derived: BTreeMap<RepKey, DerivedState>,
 }
 
-/// A decoded manifest. Only format 5 decodes, in format 2's layout (Phases 19, 22, 23 and 24b:
-/// formats 1 to 4 are unsupported).
+/// A decoded manifest. Only format 7 decodes, in format 2's layout (Phases 19, 22, 23, 24b, 25a
+/// and 25b: formats 1 to 6 are unsupported).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnyManifest {
-    /// Format 5 (format 2's layout).
+    /// Format 7 (format 2's layout).
     V2(ManifestV2),
 }
 
@@ -543,14 +548,21 @@ pub const MANIFEST_V4_UNSUPPORTED: &str = "manifest v4, a database written befor
 pub const MANIFEST_V5_UNSUPPORTED: &str = "manifest v5, a database written before Phase 25a, \
      which this binary no longer reads (decision D2)";
 
+/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 6 manifest (a database
+/// written before Phase 25b, decision D2; Phase 25 decision 13: its catalog or derived entries
+/// may hold column projections, which are retired, ADR 0035).
+pub const MANIFEST_V6_UNSUPPORTED: &str = "manifest v6, a database written before Phase 25b, \
+     which this binary no longer reads (decision D2)";
+
 /// Whether an [`ManifestDecode::Unsupported`] reason is one of an older binary's manifest
-/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V5_UNSUPPORTED`]), not a newer one's.
+/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V6_UNSUPPORTED`]), not a newer one's.
 pub fn is_old_manifest_reason(reason: &str) -> bool {
     reason == MANIFEST_V1_UNSUPPORTED
         || reason == MANIFEST_V2_UNSUPPORTED
         || reason == MANIFEST_V3_UNSUPPORTED
         || reason == MANIFEST_V4_UNSUPPORTED
         || reason == MANIFEST_V5_UNSUPPORTED
+        || reason == MANIFEST_V6_UNSUPPORTED
 }
 
 /// What decoding a manifest file found.
@@ -562,7 +574,7 @@ pub enum ManifestDecode {
     Invalid(String),
     /// CRC-valid, but written by a newer binary (an unknown format byte, or an entry with an
     /// unknown kind or `kind_version`), a format 1 manifest ([`MANIFEST_V1_UNSUPPORTED`]) or a
-    /// format 2 to 5 manifest ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V5_UNSUPPORTED`]).
+    /// format 2 to 6 manifest ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V6_UNSUPPORTED`]).
     /// Recovery must not fall back past it (an older manifest may name files the newer one
     /// already retired), so it fails.
     Unsupported(String),
@@ -595,7 +607,8 @@ impl AnyManifest {
             3 => ManifestDecode::Unsupported(MANIFEST_V3_UNSUPPORTED.to_owned()),
             4 => ManifestDecode::Unsupported(MANIFEST_V4_UNSUPPORTED.to_owned()),
             5 => ManifestDecode::Unsupported(MANIFEST_V5_UNSUPPORTED.to_owned()),
-            6 => {
+            6 => ManifestDecode::Unsupported(MANIFEST_V6_UNSUPPORTED.to_owned()),
+            7 => {
                 if let Some(reason) = unsupported_entry(body) {
                     return ManifestDecode::Unsupported(reason);
                 }
@@ -647,6 +660,7 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
         if kind == KIND_DERIVED || kind == KIND_PERSISTED {
             // Body: `rep: u8 | id: u32 | ...`; kind 4 then `state: u8`.
             if let Some(&rep) = entry.first()
+                && rep != REP_RETIRED_PROJECTION
                 && RepKey::decode(rep, 0).is_err()
             {
                 return Some(format!("entry {i}: derived entry: unknown rep {rep}"));
@@ -855,7 +869,7 @@ impl ManifestV2 {
     /// The encoding without any rule check.
     fn serialize(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(&MANIFEST_V6_MAGIC);
+        w.raw(&MANIFEST_V7_MAGIC);
         w.u64(self.n);
         w.u64(self.checkpoint_ts.get());
         w.u64(self.next_file_id.0);
@@ -953,7 +967,7 @@ impl ManifestV2 {
         }
         let body = check_crc(data).ok_or("CRC mismatch")?;
         let mut r = Reader::new(body);
-        if r.bytes(8)? != MANIFEST_V6_MAGIC {
+        if r.bytes(8)? != MANIFEST_V7_MAGIC {
             return Err("magic".to_owned());
         }
         let n = r.u64()?;

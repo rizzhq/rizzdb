@@ -3,17 +3,15 @@
 use std::collections::BTreeMap;
 
 use nexdb_core::{
-    CatalogVersion, IndexDef, IndexId, Key, ProjectionDef, ProjectionId, Row, RowId, TableDef,
-    TableId, Timestamp, TxnId, Value,
+    CatalogVersion, IndexDef, IndexId, Key, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 
 use crate::codec::{
-    DecodeResult, Reader, Writer, get_index_def, get_projection_def, get_row, get_row_id,
-    get_table_def, put_index_def, put_projection_def, put_row, put_row_id, put_table_def, row_len,
+    DecodeResult, Reader, Writer, get_index_def, get_row, get_row_id, get_table_def, put_index_def,
+    put_row, put_row_id, put_table_def, row_len,
 };
 use crate::meta::{
     CatalogLifecycle, CatalogView, DurableMeta, TableMeta, validate_index, validate_meta,
-    validate_projection,
 };
 use crate::record::{CatalogChange, CommitRecord, MutationOp, Record};
 use crate::recovery::{OwnedPrev, ResolvedRows, RowLookup, validate_commit_rows};
@@ -73,8 +71,6 @@ pub struct DurableState {
     pub tables: BTreeMap<TableId, TableState>,
     /// Next transaction id; 0 in the empty state.
     pub next_txn_id: TxnId,
-    /// Projection definitions with their creation timestamps (contents are never persisted).
-    pub projections: BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>,
     /// Index definitions with their creation timestamps (bitmaps are never persisted).
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
     /// Phase 23: readiness and drops of the objects above.
@@ -121,9 +117,6 @@ impl CatalogView for DurableState {
     fn has_table_named(&self, name: &str) -> bool {
         self.tables.values().any(|t| t.def.name == name)
     }
-    fn projections(&self) -> &BTreeMap<ProjectionId, (ProjectionDef, Timestamp)> {
-        &self.projections
-    }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
     }
@@ -151,7 +144,6 @@ impl DurableState {
                     (*id, meta)
                 })
                 .collect(),
-            projections: self.projections.clone(),
             indexes: self.indexes.clone(),
             lifecycle: self.lifecycle.clone(),
         }
@@ -200,7 +192,6 @@ impl DurableState {
             catalog_version: header.catalog_version,
             tables,
             next_txn_id: header.next_txn_id,
-            projections: header.projections.clone(),
             indexes: header.indexes.clone(),
             lifecycle: header.lifecycle.clone(),
         })
@@ -249,9 +240,6 @@ impl DurableState {
                 match &c.change {
                     CatalogChange::CreateTable(def) => {
                         self.tables.insert(def.id, TableState::new(def.clone(), ts));
-                    }
-                    CatalogChange::CreateProjection(def) => {
-                        self.projections.insert(def.id, (def.clone(), ts));
                     }
                     CatalogChange::CreateIndex(def) => {
                         self.indexes.insert(def.id, (def.clone(), ts));
@@ -339,11 +327,6 @@ impl DurableState {
                 put_row(w, row);
             }
         }
-        w.len(self.projections.len());
-        for (def, created_at) in self.projections.values() {
-            put_projection_def(w, def);
-            w.u64(created_at.get());
-        }
         w.len(self.indexes.len());
         for (def, created_at) in self.indexes.values() {
             put_index_def(w, def);
@@ -356,11 +339,6 @@ impl DurableState {
                 w.u32(id.get());
                 w.u64(ts.get());
             }
-        }
-        w.len(self.lifecycle.projection_dropped.len());
-        for (id, ts) in &self.lifecycle.projection_dropped {
-            w.u32(id.get());
-            w.u64(ts.get());
         }
     }
 
@@ -417,23 +395,9 @@ impl DurableState {
             catalog_version,
             tables,
             next_txn_id,
-            projections: BTreeMap::new(),
             indexes: BTreeMap::new(),
             lifecycle: CatalogLifecycle::default(),
         };
-        let n = r.count(15)?;
-        for _ in 0..n {
-            let def = get_projection_def(r)?;
-            let created_at = Timestamp::new(r.u64()?);
-            if created_at > visible_ts {
-                return Err(format!(
-                    "projection {} created after the checkpoint",
-                    def.id
-                ));
-            }
-            validate_projection(&state, &def, Some(created_at))?;
-            state.projections.insert(def.id, (def, created_at));
-        }
         let n = r.count(15)?;
         for _ in 0..n {
             let def = get_index_def(r)?;
@@ -460,23 +424,12 @@ impl DurableState {
             let index = IndexId::new(r.u32()?);
             changes.push((Timestamp::new(r.u64()?), CatalogChange::DropIndex { index }));
         }
-        let n = r.count(12)?;
-        for _ in 0..n {
-            let projection = ProjectionId::new(r.u32()?);
-            changes.push((
-                Timestamp::new(r.u64()?),
-                CatalogChange::DropProjection { projection },
-            ));
-        }
         changes.sort_by_key(|(ts, _)| *ts);
         for (ts, change) in changes {
             if ts > visible_ts {
                 return Err(format!("{change:?} after the checkpoint"));
             }
             let created = match &change {
-                CatalogChange::DropProjection { projection } => {
-                    state.projections.get(projection).map(|(_, t)| *t)
-                }
                 CatalogChange::DropIndex { index } | CatalogChange::IndexReady { index } => {
                     state.indexes.get(index).map(|(_, t)| *t)
                 }
@@ -488,10 +441,7 @@ impl DurableState {
             crate::meta::validate_lifecycle(&state, &change)?;
             state.lifecycle.apply(&change, ts);
         }
-        let ddl = state.tables.len()
-            + state.projections.len()
-            + state.indexes.len()
-            + state.lifecycle.len();
+        let ddl = state.tables.len() + state.indexes.len() + state.lifecycle.len();
         if state.catalog_version.get() != ddl as u64 {
             return Err(format!(
                 "catalog version {} but {ddl} DDL statements",
@@ -499,11 +449,9 @@ impl DurableState {
             ));
         }
         let mut created: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
-        created.extend(state.projections.values().map(|(_, ts)| *ts));
         created.extend(state.indexes.values().map(|(_, ts)| *ts));
         created.extend(state.lifecycle.index_ready.values().copied());
         created.extend(state.lifecycle.index_dropped.values().copied());
-        created.extend(state.lifecycle.projection_dropped.values().copied());
         created.sort();
         if created.windows(2).any(|w| w[0] == w[1]) {
             return Err("two DDL statements share a commit timestamp".to_owned());
@@ -516,9 +464,7 @@ impl DurableState {
 mod tests {
     use super::*;
     use crate::record::{CatalogRecord, CommitRecord, RowMutation};
-    use nexdb_core::{
-        ColumnDef, ColumnId, DataType, IndexDef, IndexId, ProjectionDef, ProjectionId,
-    };
+    use nexdb_core::{ColumnDef, ColumnId, DataType, IndexDef, IndexId};
 
     fn create(ts: u64, id: u32, name: &str) -> Record {
         create_at_version(ts, id, u64::from(id) + 1, name)
@@ -710,58 +656,6 @@ mod tests {
     }
 
     #[test]
-    fn projections_are_validated_and_checkpointed() {
-        let mut s = base();
-        let proj = |id: u32, name: &str, cols: Vec<u16>| {
-            Record::Catalog(CatalogRecord {
-                commit_ts: Timestamp::new(3),
-                catalog_version: CatalogVersion::new(2),
-                change: CatalogChange::CreateProjection(ProjectionDef {
-                    id: ProjectionId::new(id),
-                    name: name.to_owned(),
-                    table: TableId::ZERO,
-                    columns: cols.into_iter().map(ColumnId::new).collect(),
-                }),
-            })
-        };
-        assert!(
-            s.validate(&proj(1, "p", vec![1]))
-                .unwrap_err()
-                .contains("projection id")
-        );
-        assert!(
-            s.validate(&proj(0, "p", vec![]))
-                .unwrap_err()
-                .contains("no columns")
-        );
-        assert!(
-            s.validate(&proj(0, "p", vec![1, 1]))
-                .unwrap_err()
-                .contains("duplicate")
-        );
-        assert!(
-            s.validate(&proj(0, "p", vec![7]))
-                .unwrap_err()
-                .contains("out of range")
-        );
-        s.validate_and_apply(&proj(0, "p", vec![1, 0])).unwrap();
-        assert_eq!(s.catalog_version, CatalogVersion::new(2));
-        let mut w = Writer::new();
-        s.encode(&mut w);
-        let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
-        assert_eq!(decoded, s);
-        let mut bad = s.clone();
-        bad.catalog_version = CatalogVersion::new(5);
-        let mut w = Writer::new();
-        bad.encode(&mut w);
-        assert!(
-            DurableState::decode(&mut Reader::new(&w.into_bytes()))
-                .unwrap_err()
-                .contains("DDL statements")
-        );
-    }
-
-    #[test]
     fn indexes_are_validated_and_checkpointed() {
         let mut s = base();
         let index = |id: u32, name: &str, column: u16| {
@@ -828,8 +722,7 @@ mod tests {
         );
     }
 
-    /// Phase 23 (ADR 0030): ordered indexes, `IndexReady`, `DropIndex` and `DropProjection`
-    /// are validated, applied, counted as DDL statements and checkpointed; a dropped column's
+    /// Phase 23 (ADR 0030): ordered indexes, `IndexReady` and `DropIndex` are validated, applied, counted as DDL statements and checkpointed; a dropped column's
     /// representation no longer blocks `DROP COLUMN`.
     #[test]
     fn lifecycle_changes_are_validated_and_checkpointed() {
@@ -881,19 +774,6 @@ mod tests {
         assert!(err(&s, cat(5, 4, ready(1))).contains("not an ordered index"));
         assert!(err(&s, cat(5, 4, ready(2))).contains("unknown index"));
         assert!(err(&s, cat(5, 4, drop_index(2))).contains("unknown index"));
-        assert!(
-            err(
-                &s,
-                cat(
-                    5,
-                    4,
-                    CatalogChange::DropProjection {
-                        projection: ProjectionId::ZERO
-                    }
-                )
-            )
-            .contains("unknown projection")
-        );
         // DROP COLUMN of the indexed column is refused while the index lives.
         let drop_v = |ts: u64, version: u64| {
             cat(
@@ -907,7 +787,7 @@ mod tests {
                 },
             )
         };
-        assert!(err(&s, drop_v(5, 4)).contains("used by a projection or an index"));
+        assert!(err(&s, drop_v(5, 4)).contains("used by an index"));
         s.validate_and_apply(&cat(5, 4, ready(0))).unwrap();
         assert!(err(&s, cat(6, 5, ready(0))).contains("already ready"));
         s.validate_and_apply(&cat(6, 5, drop_index(0))).unwrap();

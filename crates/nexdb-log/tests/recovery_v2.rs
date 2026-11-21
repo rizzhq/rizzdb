@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, ProjectionDef,
-    ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, Row, RowId, TableDef,
+    TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::codec::FORMAT_1;
@@ -87,7 +87,6 @@ struct Log {
     records: Vec<Record>,
     version: u64,
     tables: u32,
-    projections: u32,
     indexes: u32,
 }
 
@@ -125,17 +124,6 @@ impl Log {
         }));
     }
 
-    fn projection(&mut self, table: u32) {
-        let id = self.projections;
-        self.projections += 1;
-        self.catalog(CatalogChange::CreateProjection(ProjectionDef {
-            id: ProjectionId::new(id),
-            name: format!("p{id}"),
-            table: t(table),
-            columns: vec![ColumnId::new(1)],
-        }));
-    }
-
     fn commit(&mut self, mutations: Vec<RowMutation>) {
         self.records
             .push(commit(self.ts().get(), self.version, mutations));
@@ -151,8 +139,8 @@ fn commit(ts: u64, version: u64, mutations: Vec<RowMutation>) -> Record {
     })
 }
 
-/// 18 records over three tables, an index and a projection (the matrix history):
-/// t0 at 1, t1 at 4, index on t0 at 7, projection on t1 at 11, t2 at 13.
+/// 18 records over three tables and two indexes (the matrix history): t0 at 1, t1 at 4, index
+/// 0 on t0 at 7, index 1 on t1 at 11 (a projection before Phase 25b), t2 at 13.
 fn history() -> Log {
     let mut log = Log::default();
     log.table(); // 1
@@ -165,7 +153,7 @@ fn history() -> Log {
     log.commit(vec![put(0, 0, 0, 9)]); // 8
     log.commit(vec![put(1, 2, 2, 0)]); // 9
     log.commit(vec![del(0, 1)]); // 10
-    log.projection(1); // 11
+    log.index(1); // 11
     log.commit(vec![put(0, 3, 3, 0), del(1, 0)]); // 12
     log.table(); // 13
     log.commit(vec![put(2, 0, 0, 0)]); // 14
@@ -379,7 +367,7 @@ fn matrix() -> Vec<Case> {
         },
         Case {
             name: "derived at checkpoint_ts",
-            builder: b().system_at(12).derived_at(P0, 12),
+            builder: b().system_at(12).derived_at(I1, 12),
             visible: 18,
             replayed: 6,
             torn: false,
@@ -396,7 +384,7 @@ fn matrix() -> Vec<Case> {
             builder: b()
                 .system_at(14)
                 .derived_at(I0, 9)
-                .derived_carried(P0, 12, 14)
+                .derived_carried(I1, 12, 14)
                 .torn_tail(5),
             visible: 17,
             replayed: 8,
@@ -406,7 +394,7 @@ fn matrix() -> Vec<Case> {
 }
 
 const I0: RepKey = RepKey::Index(IndexId::new(0));
-const P0: RepKey = RepKey::Projection(ProjectionId::new(0));
+const I1: RepKey = RepKey::Index(IndexId::new(1));
 
 /// Exit criterion 3 (log level): components at every mix of points recover to the model at
 /// the recovered `visible_ts`, with the report's fields, and a second open changes nothing.
@@ -1120,12 +1108,12 @@ fn open_and_create_refuse_a_torn_format_1_segment() {
 // ---------------------------------------------------------------------------------------------
 
 /// The fixture of the routing tests: the system and every table at 14, the index on t0
-/// persisted at 9, the projection on t1 persisted at 12.
+/// persisted at 9, index 1 on t1 persisted at 12.
 fn derived_fixture() -> FixtureBuilder {
     FixtureBuilder::new(history().records)
         .system_at(14)
         .derived_at(I0, 9)
-        .derived_at(P0, 12)
+        .derived_at(I1, 12)
 }
 
 #[test]
@@ -1137,7 +1125,7 @@ fn fixture_builder_writes_persisted_derived_entries_and_files() {
         .iter()
         .map(|(k, s)| (*k, s.replay_from().map(Timestamp::get)))
         .collect();
-    assert_eq!(points, [(P0, Some(12)), (I0, Some(9))]);
+    assert_eq!(points, [(I0, Some(9)), (I1, Some(12))]);
     assert_eq!(m.min_replay_from(), Timestamp::new(9));
     let names = vfs.list().unwrap();
     for (key, e) in m.persisted_derived() {
@@ -1154,8 +1142,8 @@ fn fixture_builder_writes_persisted_derived_entries_and_files() {
         other => panic!("expected InvalidRecord, got {other:?}"),
     };
     let b = || FixtureBuilder::new(history().records).system_at(14);
-    assert!(refused(b().derived_carried(P0, 11, 13)).contains("changes between 11 and 13"));
-    assert!(refused(b().derived_at(P0, 10)).contains("does not exist at 10"));
+    assert!(refused(b().derived_carried(I1, 11, 13)).contains("changes between 11 and 13"));
+    assert!(refused(b().derived_at(I1, 10)).contains("does not exist at 10"));
     assert!(refused(b().derived_at(I0, 15)).contains("system at 14"));
     assert!(refused(b().derived_carried(I0, 9, 8)).contains("written at 9, replay_from 8"));
 }
@@ -1308,7 +1296,7 @@ fn replay_routes_records_to_derived_components() {
         &vfs,
         vec![(t(0), Timestamp::new(9)), (t(1), Timestamp::new(12))],
     );
-    // 10 (t0) and 12 (t0, t1) only for the index on t0 (the projection on t1 is at 12); 14
+    // 10 (t0) and 12 (t0, t1) only for the index on t0 (index 1 on t1 is at 12); 14
     // (t2, its table at 14) nowhere; 15–18 for their tables.
     assert_eq!(target.validated, [15, 16, 17, 18]);
     let derived_only: Vec<u64> = target

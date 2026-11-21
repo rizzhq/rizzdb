@@ -2055,8 +2055,8 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Done (D4 met on `p25-post-5`; Q3 and two automatic-choice points missed, decision log row 34; the bench and stall fixes for the 50 M run, Review log) | `52ce6d3..944890d`, results |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Implemented (note 15) | `c523f29` |
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
-| B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | |
-| B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Pending | |
+| B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | `269d5fd` |
+| B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Implemented (note 18) | |
 | B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Pending | |
 | B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Pending | |
 
@@ -3507,6 +3507,80 @@ Clarifications made during implementation (added by implementation commits).
     - **Until item B4,** `testing::write_derived_file` gives a projection entry (a fixture of
       a refused database) `nexdb_log::testing::write_placeholder_derived_file`, since the
       segment file writer is deleted.
+
+18. **Item B4: format generation B** (`crates/nexdb-log`, `crates/nexdb-core`, the engine's
+    recovery in `crates/nexdb-txn`; decision 13; ADR 0035 decisions 1 and 5; exits 10 and 11).
+    - **Manifest v7** (`MANIFEST_V7_MAGIC`, format 2's layout). A CRC-valid v6 manifest is
+      `Unsupported` with `MANIFEST_V6_UNSUPPORTED` ("manifest v6, a database written before
+      Phase 25b, …"), named by its file, and recovery never falls back past it; `bootstrap`
+      (`Engine::create`) counts it as a database (`DatabaseExists`). A v8 or newer manifest is
+      a newer binary's (`Unsupported`, "manifest format 8").
+    - **Record payload format 6** (`FORMAT_VERSION = 6`); `PAYLOAD_FORMAT_5` is written by the
+      fixtures only and refused by `decode_record` ("payload format 5 (before Phase 25b) is no
+      longer read"). `SEGMENT_FORMAT` stays 6. A CRC-valid frame of payload 7 or newer is a
+      newer binary's (`Unsupported`, as in Phase 24b). The system component's catalog history
+      is encoded in the payload format, so it changes with it.
+    - **Catalog change tags 1 and 7** are a decode error in payload 6 ("invalid catalog change
+      tag 1 (a column projection, before Phase 25b)"). `CatalogChange::CreateProjection` and
+      `DropProjection` are deleted with `put_`/`get_projection_def`, the catalog's projection
+      map (`DurableMeta`, `DurableState`, `CatalogView`), `CatalogLifecycle::projection_dropped`,
+      `live_projections`, `validate_projection` and the P0 state encoding's projection fields
+      (written by tests only). `DROP COLUMN` of an indexed column says "is used by an index".
+    - **`RepKey::Projection` is deleted.** `RepKey` stays an enum with the one variant `Index`
+      (as `RepId`, note 16), so the engine's `let RepKey::Index(i) = key` bindings replace the
+      `unreachable!` arms. `FileKind::Segment` (`.seg`) is deleted: `FileKind::ALL` has four
+      kinds, `parse_file_name` no longer recognizes `.seg`, and `CheckpointStats::segment_bytes`
+      is deleted.
+    - **`nexdb-core`:** `ProjectionDef`, `ProjectionId`, `Error::UnknownProjection` (no user)
+      and `DataType::is_projectable` are deleted; so are `nexdb-log`'s `p0_type_tag` and
+      `p0_type_from_tag` (segment files' type tags; `index_file_tests.rs` gets a local helper).
+      None of exit 10's identifiers is left in `crates/`, comments included (they are named in
+      words in the refusal messages and the tests' documentation).
+    - **The interim refusal is replaced** (note 16, decision-log row 35(c)):
+      `recovery::refuse_projections` and `nexdb_log::wal::catalog_records_after` are deleted.
+      A database that could hold a projection has a v6 manifest and is refused by the plan, at
+      the manifest, before anything past it is read or anything is written.
+    - **Choices the spec left open** (by the ADR):
+      - A v7 manifest whose derived entry has `rep = 1` (a projection's key before Phase 25b) is
+        **invalid** (a broken rule: "derived entry: rep 1 (a column projection, before Phase
+        25b)"), so recovery falls back to an older manifest as for any broken rule, and not
+        `Unsupported` as an unknown, newer binary's `rep` is. Only corruption can write one.
+      - **A CRC-valid WAL frame that does not decode is corruption** (`WalCorrupted`, naming the
+        decode reason), never a torn tail. Before, it fell through to the tear rules, so a
+        payload-5 record or a tag 1 or 7 as the last frame would have been taken as a torn
+        tail and dropped. A torn frame fails its CRC, so the tear rules are unchanged; a newer
+        payload format is still `Unsupported`.
+    - **Tests and fixtures** (the item changes 33 files in `crates/`, 616 insertions and 888
+      deletions; the mechanical part was smaller than the estimate of about 200 because item B2
+      had already moved the engine's fixtures to indexes):
+      - `nexdb-log`: the codec's strategies and golden bytes are payload 6, tags 1 and 7 are
+        refused, payload 5 joins the refused formats; the manifest tests use index keys 1 and 2
+        in place of the projection's (key order and entry numbers unchanged), refuse v6 and v8,
+        and reject `rep = 1` as invalid; `files.rs`'s `index_kind_and_no_segment_kind` (a
+        `.seg` name is not an id-named file); the checkpointer's persisted-entry test uses
+        index 2 in place of the projection and a table file named by an index entry for the
+        kind check; the state, history and meta tests use indexes; the recovery matrix
+        (`tests/recovery_v2.rs`) has index 1 on `t1` in place of the projection; new
+        `wal::tests::crc_valid_frames_that_do_not_decode_are_corruption`.
+      - `nexdb-txn` (`tests/recovery_v2.rs`): `a_database_written_before_phase_25b_is_refused`
+        replaces `a_database_with_a_projection_is_refused`: a v6 database, without and with a
+        payload-5 `CreateProjection` (tag 1) planted in its WAL tail, is `Unsupported` naming the
+        manifest and "a database written before Phase 25b" on the reference, LSM and column
+        storages, three opens each, and no file is added, removed or changed, nor by
+        `Engine::create` (`DatabaseExists`); `manifest_v6_is_refused_and_nothing_deleted`
+        (`refuses_older_generation(6, …)`); `manifest_v8_is_refused` (was `…_v7_…`); new
+        `a_payload_5_record_or_a_projection_change_under_a_v7_manifest_is_corruption` (a
+        payload-5 commit, a tag 1 and a tag 7 planted above the checkpoint: `WalCorrupted`
+        naming the segment, nothing deleted or rewritten) and `a_leftover_segment_file_is_left_alone`
+        (two `.seg` files, below and above `next_file_id`, survive two opens and checkpoints
+        unchanged and are never in the frozen orphan set).
+    - **DoD, column run and crash campaign** (items B3 and B4). At `269d5fd` (B3) the workspace
+      nextest run passed (1 210). On B4's tree, run one after another: the full definition of
+      done passes (nextest and the tiny run 1 213 passed, 0 skipped; doc tests, loom with the
+      two `nexdb-column` models, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run
+      1 213 passed, no rerun. Recovery's open path changed, so the 300-run local
+      `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 ×
+      reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed.
 
 ## Outcome (Phase 25a)
 

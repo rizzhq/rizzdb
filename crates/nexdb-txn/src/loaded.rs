@@ -3,8 +3,8 @@
 //!
 //! Recovery loads every kind 5 entry's file into a **private** writer ([`LoadedRep`]): an
 //! index's [`LoadedIndexWriter`] (Phase 25b, ADR 0035: indexes are the only persisted
-//! representations; a database with a projection is refused at open,
-//! `recovery::refuse_projections`). Replay hands each loaded writer the records of its table above
+//! representations; a database written before Phase 25b, which may hold a projection, is
+//! refused at its manifest). Replay hands each loaded writer the records of its table above
 //! its own `replay_from`, under `catch_unwind` (a panic drops that writer: reason "replay panic").
 //! At the end of replay, after the authorities, each loaded writer is checked against the
 //! recovered table (`next_sequence`, rule X8), and an index settles its loaded D. The
@@ -198,7 +198,6 @@ fn load_one(
     replay_from: Timestamp,
 ) -> Result<LoadedRep> {
     match key {
-        RepKey::Projection(_) => unreachable!("a database with a projection is refused at open"),
         RepKey::Index(i) => {
             let (def, _) = &catalog.indexes[&i];
             let table = &catalog.tables[&def.table].def;
@@ -247,10 +246,8 @@ pub(crate) fn derived_replay_from(
 
 /// The [`RepId`] of a manifest key.
 pub(crate) fn rep_id(key: RepKey) -> RepId {
-    match key {
-        RepKey::Projection(_) => unreachable!("a database with a projection is refused at open"),
-        RepKey::Index(i) => RepId::Index(i),
-    }
+    let RepKey::Index(i) = key;
+    RepId::Index(i)
 }
 
 /// Recovery step 3 for derived components: gives `record` to every loaded writer of a table it

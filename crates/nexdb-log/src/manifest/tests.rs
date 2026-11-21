@@ -229,11 +229,8 @@ fn manifest(large: bool, max_tables: usize, max_runs: usize) -> impl Strategy<Va
                     derived: derived
                         .into_iter()
                         .map(|((index, id), mut s)| {
-                            let k = if index {
-                                RepKey::Index(IndexId::new(id))
-                            } else {
-                                RepKey::Projection(ProjectionId::new(id))
-                            };
+                            // Phase 25b: the second half of the ids in place of projections.
+                            let k = RepKey::Index(IndexId::new(if index { id } else { id + 64 }));
                             if let DerivedState::Persisted(e) = &mut s {
                                 e.replay_from = e.replay_from.min(Timestamp::new(checkpoint_ts));
                             }
@@ -288,7 +285,7 @@ proptest! {
             .collect();
         let listed: Vec<(FileKind, FileRef)> = m
             .files()
-            .filter(|(k, _)| matches!(k, FileKind::Segment | FileKind::Index))
+            .filter(|(k, _)| matches!(k, FileKind::Index))
             .collect();
         prop_assert_eq!(listed, derived_files);
         let persisted = m.derived.values().filter_map(|s| match s {
@@ -407,11 +404,11 @@ fn base() -> ManifestV2 {
         ]),
         derived: BTreeMap::from([
             (
-                RepKey::Projection(ProjectionId::new(1)),
+                RepKey::Index(IndexId::new(1)),
                 DerivedState::RebuildRequired,
             ),
             (
-                RepKey::Index(IndexId::new(0)),
+                RepKey::Index(IndexId::new(2)),
                 DerivedState::RebuildRequired,
             ),
         ]),
@@ -603,6 +600,17 @@ fn byte_level_rules_are_named() {
     let mut p = split(&m);
     p.entries[3].2[0] = 3;
     rejects(&join(&p), "entry 3: derived entry: unknown rep 3");
+    // Phase 25b (exit 11): rep 1, a column projection's key before Phase 25b, is a broken rule.
+    let mut p = split(&m);
+    p.entries[3].2[0] = 1;
+    rejects(
+        &join(&p),
+        "entry 3: derived entry: rep 1 (a column projection, before Phase 25b)",
+    );
+    assert!(matches!(
+        AnyManifest::decode_outcome(&manifest_name(5), &join(&p)),
+        ManifestDecode::Invalid(_)
+    ));
     let mut p = split(&m);
     p.entries[3].2[5] = 0;
     rejects(&join(&p), "entry 3: derived entry: unknown state 0");
@@ -821,10 +829,14 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let m = base();
     let good = m.encode().unwrap();
     let name = manifest_name(5);
-    assert_eq!(good[..8], MANIFEST_V6_MAGIC);
-    let mut format7 = good.clone();
-    format7[7] = 7;
-    let format7 = resealed(format7);
+    assert_eq!(good[..8], MANIFEST_V7_MAGIC);
+    let mut format8 = good.clone();
+    format8[7] = 8;
+    let format8 = resealed(format8);
+    // Phase 25b (decision 13): a format 6 manifest (before Phase 25b) is refused, never read.
+    let mut format6 = good.clone();
+    format6[..8].copy_from_slice(&MANIFEST_V6_MAGIC);
+    let format6 = resealed(format6);
     // Phase 25a (decision 13): a format 5 manifest (before Phase 25a) is refused, never read.
     let mut format5 = good.clone();
     format5[..8].copy_from_slice(&MANIFEST_V5_MAGIC);
@@ -881,7 +893,8 @@ fn unknown_versions_are_unsupported_not_invalid() {
         (&format3, MANIFEST_V3_UNSUPPORTED),
         (&format4, MANIFEST_V4_UNSUPPORTED),
         (&format5, MANIFEST_V5_UNSUPPORTED),
-        (&format7, "manifest format 7"),
+        (&format6, MANIFEST_V6_UNSUPPORTED),
+        (&format8, "manifest format 8"),
         (&kind_version, "entry 2: unknown kind_version 2 of kind 3"),
         (&kind, "entry 4: unknown kind 9"),
         (&kind6, "entry 4: unknown kind 6"),
@@ -936,12 +949,12 @@ fn persisted(at: u64, id: u64) -> DerivedState {
     })
 }
 
-/// `base()` with the projection persisted at 6 (file 7) and a second index persisted at 10
-/// (file 8): derived entries of kinds 5, 4, 5 in key order (entries 3, 4, 5).
+/// `base()` with index 1 persisted at 6 (file 7) and index 3 persisted at 10 (file 8): derived
+/// entries of kinds 5, 4, 5 in key order (entries 3, 4, 5).
 fn with_persisted() -> ManifestV2 {
     let mut m = base();
     m.derived
-        .insert(RepKey::Projection(ProjectionId::new(1)), persisted(6, 7));
+        .insert(RepKey::Index(IndexId::new(1)), persisted(6, 7));
     m.derived
         .insert(RepKey::Index(IndexId::new(3)), persisted(10, 8));
     m
@@ -954,7 +967,7 @@ fn derived_mut(m: &mut ManifestV2, key: RepKey) -> &mut DerivedEntry {
     }
 }
 
-const P1: RepKey = RepKey::Projection(ProjectionId::new(1));
+const P1: RepKey = RepKey::Index(IndexId::new(1));
 const I3: RepKey = RepKey::Index(IndexId::new(3));
 
 /// Kind 5 entries round-trip beside kind 4; their body is `rep | id | replay_from | FileRef`;
@@ -970,7 +983,7 @@ fn persisted_entries_encode_and_hold_the_wal() {
     let p = split(&m);
     let kinds: Vec<u8> = p.entries.iter().map(|e| e.0).collect();
     assert_eq!(kinds, [1, 2, 3, 5, 4, 5]);
-    let mut body = vec![1];
+    let mut body = vec![2];
     body.extend_from_slice(&1u32.to_le_bytes());
     body.extend_from_slice(&6u64.to_le_bytes());
     body.extend_from_slice(&7u64.to_le_bytes());
@@ -982,13 +995,13 @@ fn persisted_entries_encode_and_hold_the_wal() {
     assert_eq!(
         m.min_replay_from(),
         Timestamp::new(6),
-        "the projection holds the WAL"
+        "index 1 holds the WAL"
     );
     assert_eq!(m.max_replay_from(), Timestamp::new(20), "the LSM table");
     let files: Vec<(FileKind, u64)> = m.files().map(|(k, f)| (k, f.id.0)).collect();
     assert_eq!(
         files[6..],
-        [(FileKind::Segment, 7), (FileKind::Index, 8)],
+        [(FileKind::Index, 7), (FileKind::Index, 8)],
         "derived files after the table files"
     );
     assert_eq!(files.len(), 8);
@@ -1012,8 +1025,8 @@ fn a_13b_manifest_decodes_unchanged() {
     let m = base();
     let p = split(&m);
     // The 13b bytes of the two kind 4 entries, written out by hand.
-    assert_eq!(p.entries[3], (4, 1, vec![1, 1, 0, 0, 0, 1]));
-    assert_eq!(p.entries[4], (4, 1, vec![2, 0, 0, 0, 0, 1]));
+    assert_eq!(p.entries[3], (4, 1, vec![2, 1, 0, 0, 0, 1]));
+    assert_eq!(p.entries[4], (4, 1, vec![2, 2, 0, 0, 0, 1]));
     let decoded = ManifestV2::decode_checked(&manifest_name(5), &join(&p)).unwrap();
     assert_eq!(decoded, m);
     assert!(
@@ -1024,11 +1037,7 @@ fn a_13b_manifest_decodes_unchanged() {
     );
     assert_eq!(decoded.persisted_derived().count(), 0);
     assert_eq!(decoded.min_replay_from(), Timestamp::new(8));
-    assert!(
-        decoded
-            .files()
-            .all(|(k, _)| !matches!(k, FileKind::Segment | FileKind::Index))
-    );
+    assert!(decoded.files().all(|(k, _)| !matches!(k, FileKind::Index)));
 }
 
 #[test]
@@ -1069,8 +1078,8 @@ fn persisted_rules_are_named() {
         "entry 5: derived entries not strictly ascending by (rep, id)",
     );
     let mut p = split(&m);
-    // A kind 4 entry for the persisted projection right after its kind 5 entry.
-    p.entries.insert(4, (4, 1, vec![1, 1, 0, 0, 0, 1]));
+    // A kind 4 entry for persisted index 1 right after its kind 5 entry.
+    p.entries.insert(4, (4, 1, vec![2, 1, 0, 0, 0, 1]));
     rejects(
         &join(&p),
         "entry 4: derived entries not strictly ascending by (rep, id)",

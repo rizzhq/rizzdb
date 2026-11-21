@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::bands::Bands;
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, IndexId, ProjectionId, TableId, Timestamp};
+use crate::ids::{ColumnId, IndexId, TableId, Timestamp};
 use crate::key::Key;
 use crate::value::Value;
 
@@ -368,53 +368,6 @@ pub struct TableDefInput {
     pub primary_key: Vec<ColumnId>,
 }
 
-/// A column projection of a table (ADR 0007).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectionDef {
-    /// Projection identifier.
-    pub id: ProjectionId,
-    /// Name, unique among projections.
-    pub name: String,
-    /// Projected table.
-    pub table: TableId,
-    /// Projected columns, non-empty and distinct.
-    pub columns: Vec<ColumnId>,
-}
-
-impl ProjectionDef {
-    /// Checks the projection against its table.
-    pub fn validate(&self, table: &TableDef) -> Result<()> {
-        let invalid = |message: &str| {
-            Err(Error::InvalidSchema {
-                message: message.to_owned(),
-            })
-        };
-        if self.name.is_empty() {
-            return invalid("empty projection name");
-        }
-        if self.columns.is_empty() {
-            return invalid("projection has no columns");
-        }
-        let mut seen = BTreeSet::new();
-        for c in &self.columns {
-            if c.index() >= table.columns.len() {
-                return invalid("projection column out of range");
-            }
-            if table.is_dropped(*c) {
-                return invalid("projection column is dropped");
-            }
-            if !seen.insert(*c) {
-                return invalid("duplicate projection column");
-            }
-            // ADR 0026 decision 6: projections keep the five P0 types.
-            if !table.columns[c.index()].data_type.is_projectable() {
-                return invalid("projection column of a type projections do not support");
-            }
-        }
-        Ok(())
-    }
-}
-
 /// What kind of index an [`IndexDef`] defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexKind {
@@ -711,10 +664,10 @@ mod tests {
     }
 
     /// Phase 22 (items 3, 5a): columns of the new types are accepted (created or added), as
-    /// key and index columns too, and refused by projections; `DataType::is_valid` is
-    /// checked; `check_row` and `ADD` defaults check values with `DataType::admits`.
+    /// key and index columns too; `DataType::is_valid` is checked; `check_row` and `ADD`
+    /// defaults check values with `DataType::admits`.
     #[test]
-    fn new_types_are_columns_keys_and_index_columns_but_not_projected() {
+    fn new_types_are_columns_keys_and_index_columns() {
         for t in [
             DataType::decimal(12, 2).unwrap(),
             DataType::Date,
@@ -740,16 +693,6 @@ mod tests {
                 },
             };
             assert_eq!(index.validate(&d), Ok(()), "{t:?} index");
-            let projection = ProjectionDef {
-                id: ProjectionId::ZERO,
-                name: "p".to_owned(),
-                table: d.id,
-                columns: vec![ColumnId::ZERO, ColumnId::new(2)],
-            };
-            assert!(
-                matches!(projection.validate(&d), Err(Error::InvalidSchema { .. })),
-                "{t:?} projection"
-            );
         }
         let d = DataType::decimal(4, 2).unwrap();
         let add = |default: Value| SchemaChange::AddColumn {
@@ -1121,13 +1064,6 @@ mod tests {
         let all = Query::table("items").bind(&d5).unwrap().select;
         assert_eq!(all.len(), 4, "SELECT * skips the dropped slot: {all:?}");
         // Representations on a dropped slot are rejected.
-        let p = ProjectionDef {
-            id: ProjectionId::new(0),
-            name: "p".to_owned(),
-            table: TableId::ZERO,
-            columns: vec![ColumnId::new(1)],
-        };
-        assert!(p.validate(&d4).is_err());
         let i = IndexDef {
             id: IndexId::new(0),
             name: "i".to_owned(),

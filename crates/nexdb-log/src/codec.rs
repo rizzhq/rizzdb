@@ -7,17 +7,22 @@ use std::sync::Arc;
 
 use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId,
-    IndexKind, Json, MAX_KEY_COLUMNS, ProjectionDef, ProjectionId, Row, RowId, SchemaChange,
-    TableDef, TableId, TableStorage, Timestamp, TimestampMicros, TxnId, Value,
+    IndexKind, Json, MAX_KEY_COLUMNS, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
+    Timestamp, TimestampMicros, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
 /// Record payload format version written by this binary (Phase 9 spec, "Payload"; format 3:
 /// Phase 22, ADR 0025; format 4: Phase 23, ADR 0029/0030; format 5: Phase 24b, ADR 0033, a
-/// bitmap `CreateIndex` with positions and bands). It is the payload format of WAL segment
-/// format 6.
-pub const FORMAT_VERSION: u8 = 5;
+/// bitmap `CreateIndex` with positions and bands; format 6: Phase 25b, ADR 0035, catalog change
+/// tags 1 and 7, a column projection's create and drop, invalid). It is the payload format of
+/// WAL segment format 6.
+pub const FORMAT_VERSION: u8 = 6;
+/// The payload format of Phases 24b and 25a (WAL segment format 6): written only by the test
+/// fixtures, never read ([`decode_record`] refuses it, decision D2; a database of these phases
+/// is refused at its manifest first).
+pub const PAYLOAD_FORMAT_5: u8 = 5;
 /// The payload format of Phase 23 (WAL segment format 5): written only by the test fixtures,
 /// never read ([`decode_record`] refuses it, decision D2).
 pub const PAYLOAD_FORMAT_4: u8 = 4;
@@ -452,33 +457,6 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
     })
 }
 
-/// The one-byte tag of a P0 data type in projection segment files ([`put_data_type`]'s tags
-/// 0–4; projections hold only the five P0 types, ADR 0026 decision 6).
-///
-/// # Panics
-///
-/// Panics for any other type (a projection definition refuses them).
-pub fn p0_type_tag(t: DataType) -> u8 {
-    assert!(t.is_projectable(), "{t:?} is not a projection type");
-    let mut w = Writer::new();
-    put_data_type(&mut w, t);
-    w.into_bytes()[0]
-}
-
-/// The P0 data type of a one-byte projection-file tag ([`p0_type_tag`]).
-///
-/// # Errors
-///
-/// An unknown tag or the tag of a non-P0 type.
-pub fn p0_type_from_tag(tag: u8) -> DecodeResult<DataType> {
-    let t = get_data_type(&mut Reader::new(&[tag]))?;
-    if t.is_projectable() {
-        Ok(t)
-    } else {
-        Err(format!("data type tag {tag} is not a projection type"))
-    }
-}
-
 /// The catalog record's tag of a storage kind.
 fn storage_tag(storage: TableStorage) -> u8 {
     match storage {
@@ -562,34 +540,6 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
         primary_key,
         storage: Default::default(),
         evolution: Default::default(),
-    })
-}
-
-/// Encodes a projection definition.
-pub fn put_projection_def(w: &mut Writer, def: &ProjectionDef) {
-    w.u32(def.id.get());
-    w.str(&def.name);
-    w.u32(def.table.get());
-    w.len(def.columns.len());
-    for c in &def.columns {
-        w.u16(c.get());
-    }
-}
-
-/// Decodes a projection definition (structure only).
-pub fn get_projection_def(r: &mut Reader<'_>) -> DecodeResult<ProjectionDef> {
-    let id = ProjectionId::new(r.u32()?);
-    let name = r.str()?;
-    let table = TableId::new(r.u32()?);
-    let n = r.count(2)?;
-    let columns = (0..n)
-        .map(|_| r.u16().map(ColumnId::new))
-        .collect::<DecodeResult<Vec<_>>>()?;
-    Ok(ProjectionDef {
-        id,
-        name,
-        table,
-        columns,
     })
 }
 
@@ -741,10 +691,6 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
                         w.u8(storage_tag(def.storage));
                     }
                 }
-                CatalogChange::CreateProjection(def) => {
-                    w.u8(1);
-                    put_projection_def(&mut w, def);
-                }
                 CatalogChange::CreateIndex(def) => {
                     w.u8(2);
                     put_index_def(&mut w, def);
@@ -774,10 +720,6 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
                     w.u8(6);
                     w.u32(index.get());
                 }
-                CatalogChange::DropProjection { projection } => {
-                    w.u8(7);
-                    w.u32(projection.get());
-                }
                 CatalogChange::IndexReady { index } => {
                     w.u8(8);
                     w.u32(index.get());
@@ -790,9 +732,10 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
 
 /// Decodes a record payload of a segment in `expected_format`; the whole input must be
 /// consumed. A payload of the other format, or an unknown `kind_version`, is an error, and so
-/// is any format 1 (P0), format 2 (before Phase 22), format 3 (before Phase 23) or format 4
-/// (before Phase 24b) payload: they are no longer read (Phases 19, 22, 23 and 24b, decision
-/// D2).
+/// is any format 1 (P0), format 2 (before Phase 22), format 3 (before Phase 23), format 4
+/// (before Phase 24b) or format 5 (before Phase 25b) payload: they are no longer read (Phases
+/// 19, 22, 23, 24b and 25b, decision D2). Catalog change tags 1 and 7 (a column projection's
+/// create and drop, before Phase 25b) are invalid (ADR 0035 decision 5).
 pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -807,6 +750,9 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     }
     if version == PAYLOAD_FORMAT_4 || expected_format == PAYLOAD_FORMAT_4 {
         return Err("payload format 4 (before Phase 24b) is no longer read".to_owned());
+    }
+    if version == PAYLOAD_FORMAT_5 || expected_format == PAYLOAD_FORMAT_5 {
+        return Err("payload format 5 (before Phase 25b) is no longer read".to_owned());
     }
     if version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
@@ -866,7 +812,6 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                     }
                     CatalogChange::CreateTable(def)
                 }
-                1 => CatalogChange::CreateProjection(get_projection_def(&mut r)?),
                 2 => CatalogChange::CreateIndex(get_index_def(&mut r)?),
                 // Phase 16: ALTER TABLE (structure only; `validate_meta` checks the change).
                 3 => {
@@ -905,12 +850,16 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                 6 => CatalogChange::DropIndex {
                     index: IndexId::new(r.u32()?),
                 },
-                7 => CatalogChange::DropProjection {
-                    projection: ProjectionId::new(r.u32()?),
-                },
                 8 => CatalogChange::IndexReady {
                     index: IndexId::new(r.u32()?),
                 },
+                // Phase 25b (ADR 0035 decision 5): a column projection's create (1) and drop
+                // (7) are no longer catalog changes.
+                t @ (1 | 7) => {
+                    return Err(format!(
+                        "invalid catalog change tag {t} (a column projection, before Phase 25b)"
+                    ));
+                }
                 t => return Err(format!("invalid catalog change tag {t}")),
             };
             Record::Catalog(CatalogRecord {
@@ -1043,26 +992,6 @@ pub(crate) mod strategies {
                     catalog_version: CatalogVersion::new(cv),
                     mutations,
                 })),
-            (
-                any::<u64>(),
-                any::<u64>(),
-                any::<u32>(),
-                "[a-z]{0,4}",
-                any::<u32>(),
-                prop::collection::vec(any::<u16>(), 0..4)
-            )
-                .prop_map(|(ts, cv, id, name, table, cols)| Record::Catalog(
-                    CatalogRecord {
-                        commit_ts: Timestamp::new(ts),
-                        catalog_version: CatalogVersion::new(cv),
-                        change: CatalogChange::CreateProjection(ProjectionDef {
-                            id: ProjectionId::new(id),
-                            name,
-                            table: TableId::new(table),
-                            columns: cols.into_iter().map(ColumnId::new).collect(),
-                        }),
-                    }
-                )),
             (any::<u64>(), any::<u64>(), table_def()).prop_map(|(ts, cv, def)| Record::Catalog(
                 CatalogRecord {
                     commit_ts: Timestamp::new(ts),
@@ -1091,16 +1020,13 @@ pub(crate) mod strategies {
                     }
                 )),
             // Phase 23: readiness and drops.
-            (any::<u64>(), any::<u64>(), any::<u32>(), 0u8..3).prop_map(|(ts, cv, id, kind)| {
+            (any::<u64>(), any::<u64>(), any::<u32>(), 0u8..2).prop_map(|(ts, cv, id, kind)| {
                 Record::Catalog(CatalogRecord {
                     commit_ts: Timestamp::new(ts),
                     catalog_version: CatalogVersion::new(cv),
                     change: match kind {
                         0 => CatalogChange::DropIndex {
                             index: IndexId::new(id),
-                        },
-                        1 => CatalogChange::DropProjection {
-                            projection: ProjectionId::new(id),
                         },
                         _ => CatalogChange::IndexReady {
                             index: IndexId::new(id),
@@ -1349,12 +1275,6 @@ mod tests {
         let decoded: Vec<_> = (0..5).map(|_| get_data_type(&mut r).unwrap()).collect();
         assert_eq!(decoded[2], DataType::decimal(14, 2).unwrap());
         assert_eq!(decoded[4], DataType::Timestamp);
-        assert_eq!(p0_type_tag(DataType::Json), 4);
-        assert_eq!(p0_type_from_tag(3), Ok(DataType::Text));
-        assert!(
-            p0_type_from_tag(6).is_err(),
-            "Date is not a projection type"
-        );
 
         let reject = |bytes: &[u8]| {
             let mut r = Reader::new(bytes);
@@ -1411,7 +1331,7 @@ mod tests {
                 op: MutationOp::Delete,
             }],
         });
-        let mut expected = vec![5, 1, 1];
+        let mut expected = vec![6, 1, 1];
         for n in [7u64, 8, 1] {
             expected.extend_from_slice(&n.to_le_bytes());
         }
@@ -1437,7 +1357,7 @@ mod tests {
                 evolution: Default::default(),
             }),
         });
-        let mut expected = vec![5, 2, 1];
+        let mut expected = vec![6, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
@@ -1475,7 +1395,7 @@ mod tests {
             catalog_version: CatalogVersion::new(2),
             change: CatalogChange::CreateTable(def.clone()),
         });
-        let mut expected = vec![5, 2, 1];
+        let mut expected = vec![6, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.push(0);
@@ -1522,7 +1442,7 @@ mod tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![stock],
         });
-        let mut head = vec![5, 1, 1];
+        let mut head = vec![6, 1, 1];
         for n in [7u64, 8, 1] {
             head.extend_from_slice(&n.to_le_bytes());
         }
@@ -1580,7 +1500,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![5, 2, 1];
+            let mut v = vec![6, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -1644,7 +1564,7 @@ mod tests {
             })
         };
         let head = || {
-            let mut v = vec![5, 2, 1];
+            let mut v = vec![6, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(2); // CreateIndex
@@ -1740,7 +1660,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![5, 2, 1];
+            let mut v = vec![6, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -1790,12 +1710,6 @@ mod tests {
                 },
             ),
             (
-                7,
-                CatalogChange::DropProjection {
-                    projection: ProjectionId::new(0x0102),
-                },
-            ),
-            (
                 8,
                 CatalogChange::IndexReady {
                     index: IndexId::new(0x0102),
@@ -1807,6 +1721,18 @@ mod tests {
             expected.extend_from_slice(&0x0102u32.to_le_bytes());
             assert_eq!(encode_record(&record), expected);
             assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(record));
+        }
+        // Phase 25b (exit 11): tags 1 and 7, a column projection's create and drop in payload
+        // format 5, are invalid in payload format 6 (the WAL's corruption error).
+        for tag in [1u8, 7] {
+            let mut bytes = head(tag);
+            bytes.extend_from_slice(&0x0102u32.to_le_bytes());
+            assert_eq!(
+                decode_record(&bytes, FORMAT_VERSION),
+                Err(format!(
+                    "invalid catalog change tag {tag} (a column projection, before Phase 25b)"
+                ))
+            );
         }
     }
 
@@ -1838,9 +1764,9 @@ mod tests {
                 .contains("unknown version 2 of record kind 1")
         );
         assert!(
-            decode_record(&[6, 1, 1], 6)
+            decode_record(&[7, 1, 1], 7)
                 .unwrap_err()
-                .contains("unknown format version 6")
+                .contains("unknown format version 7")
         );
         // Phase 22 (decision D2): payload format 2 is written by the fixtures only, never read.
         let v2 = encode_record_as(&commit, PAYLOAD_FORMAT_2);
@@ -1858,6 +1784,15 @@ mod tests {
             assert_eq!(
                 decode_record(&v4, expected_format),
                 Err("payload format 4 (before Phase 24b) is no longer read".to_owned())
+            );
+        }
+        // Phase 25b (decision D2): payload format 5 likewise.
+        let v5 = encode_record_as(&commit, PAYLOAD_FORMAT_5);
+        assert_eq!(v5[..3], [PAYLOAD_FORMAT_5, KIND_COMMIT, KIND_VERSION]);
+        for expected_format in [PAYLOAD_FORMAT_5, FORMAT_VERSION] {
+            assert_eq!(
+                decode_record(&v5, expected_format),
+                Err("payload format 5 (before Phase 25b) is no longer read".to_owned())
             );
         }
         // Phase 23 (decision D2): payload format 3 likewise.

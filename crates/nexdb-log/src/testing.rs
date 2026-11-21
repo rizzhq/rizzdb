@@ -14,7 +14,7 @@ use crate::checkpoint::CHECKPOINT_MAGIC;
 use crate::codec::{FORMAT_1, Writer, encode_record_as};
 use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
 use crate::files::{
-    FILE_ID_LEASE, FileId, FileKind, FileRef, HEADER_LEN, SMALL_FOOTER_LEN, SmallFooter, corrupted,
+    FILE_ID_LEASE, FileId, FileRef, HEADER_LEN, SMALL_FOOTER_LEN, SmallFooter, corrupted,
     encode_header, file_name,
 };
 use crate::history::CatalogHistory;
@@ -219,9 +219,7 @@ impl std::fmt::Debug for DerivedFiles {
 /// A placeholder derived file (fixtures that exercise `nexdb-log` only, which never decodes
 /// derived files): the 16-byte header of the key's kind, a body of `written_at` and the
 /// representation id, and a 32-byte footer whose last four bytes are the CRC of the first 28
-/// (the `FileRef::footer_crc`): a [`crate::files::SmallFooter`] for an index file, the
-/// segment footer's layout (`meta_offset | meta_len | meta_crc | reserved | "NXSF" |
-/// footer_crc`, the body as its meta region) for a segment file. Synced.
+/// (the `FileRef::footer_crc`): a [`crate::files::SmallFooter`] of an index file. Synced.
 ///
 /// # Errors
 ///
@@ -235,30 +233,16 @@ pub fn write_placeholder_derived_file(
     let kind = key.file_kind();
     let mut body = Writer::new();
     body.u64(state.visible_ts.get());
-    body.u32(match key {
-        RepKey::Projection(p) => p.get(),
-        RepKey::Index(i) => i.get(),
-    });
+    let RepKey::Index(index) = key;
+    body.u32(index.get());
     let body = body.into_bytes();
     let header = encode_header(kind, id);
-    let footer: [u8; SMALL_FOOTER_LEN] = match kind {
-        FileKind::Index => SmallFooter {
-            body_len: body.len() as u64,
-            count: 0,
-            body_crc: crc32c::crc32c_append(crc32c::crc32c(&header), &body),
-        }
-        .encode(),
-        _ => {
-            let mut f = [0u8; SMALL_FOOTER_LEN];
-            f[0..8].copy_from_slice(&(HEADER_LEN as u64).to_le_bytes());
-            f[8..16].copy_from_slice(&(body.len() as u64).to_le_bytes());
-            f[16..20].copy_from_slice(&crc32c::crc32c(&body).to_le_bytes());
-            f[24..28].copy_from_slice(b"NXSF");
-            let crc = crc32c::crc32c(&f[..28]);
-            f[28..32].copy_from_slice(&crc.to_le_bytes());
-            f
-        }
-    };
+    let footer: [u8; SMALL_FOOTER_LEN] = SmallFooter {
+        body_len: body.len() as u64,
+        count: 0,
+        body_crc: crc32c::crc32c_append(crc32c::crc32c(&header), &body),
+    }
+    .encode();
     let mut file = vfs.create(&file_name(id, kind))?;
     file.append(&header)?;
     file.append(&body)?;
@@ -278,7 +262,7 @@ pub fn write_placeholder_derived_file(
 /// table created at or before it is at `system_at` unless set otherwise
 /// ([`FixtureBuilder::table_at`], [`FixtureBuilder::table_carried`]); its file holds the
 /// table's rows at `written_at` and its entry the `next_sequence` at `replay_from`. Every
-/// projection and index of the catalog at `system_at` is `rebuild-required` (kind 4) unless
+/// bitmap index of the catalog at `system_at` is `rebuild-required` (kind 4) unless
 /// persisted ([`FixtureBuilder::derived_at`], [`FixtureBuilder::derived_carried`], Phase 14):
 /// then its entry is kind 5 at `replay_from` with a file written from the model at
 /// `written_at` by [`FixtureBuilder::derived_files`]' writer. The WAL holds the records from
@@ -515,9 +499,8 @@ impl FixtureBuilder {
 
         let catalog = history.meta_at(ts(self.system_at));
         let mut derived: BTreeMap<RepKey, DerivedState> = catalog
-            .live_projections()
-            .map(|(&id, _)| RepKey::Projection(id))
-            .chain(catalog.bitmap_indexes().map(|(&id, _)| RepKey::Index(id)))
+            .bitmap_indexes()
+            .map(|(&id, _)| RepKey::Index(id))
             .map(|k| (k, DerivedState::RebuildRequired))
             .collect();
         for (&key, &(written_at, replay_from)) in &self.derived {
@@ -528,11 +511,12 @@ impl FixtureBuilder {
                 )));
             }
             let written = &models[&written_at];
-            let table = match key {
-                RepKey::Projection(p) => written.projections.get(&p).map(|(d, _)| d.table),
-                RepKey::Index(i) => written.indexes.get(&i).map(|(d, _)| d.table),
-            }
-            .ok_or_else(|| invalid(format!("{key:?} does not exist at {written_at}")))?;
+            let RepKey::Index(index) = key;
+            let table = written
+                .indexes
+                .get(&index)
+                .map(|(d, _)| d.table)
+                .ok_or_else(|| invalid(format!("{key:?} does not exist at {written_at}")))?;
             let at_replay = &models[&replay_from].tables[&table];
             let at_write = &written.tables[&table];
             if at_write.rows != at_replay.rows || at_write.next_sequence != at_replay.next_sequence

@@ -1147,72 +1147,246 @@ fn p0_databases_are_refused_through_the_engine() {
     }
 }
 
-/// Phase 25b (ADR 0035 decision 5; spec note 16): a database whose catalog holds a projection,
-/// checkpointed (the plan's history) or created or dropped in the replayed WAL tail, is refused
-/// with `Unsupported` on every storage before anything is written: no file is added (no
-/// pre-replay lease manifest, no spilled run), removed or changed, however often it is opened.
-/// Item B4's format generation refuses such a database at its manifest first.
+/// Puts one frame of `payload` (its first record at `ts`, the next of the log) in WAL segment
+/// `ts`: after the header of the empty segment the writer opened there, or in a new segment.
+/// Returns the segment's name.
+fn plant_frame(vfs: &SimVfs, ts: Timestamp, payload: &[u8]) -> String {
+    let name = segment_name(ts);
+    if vfs.list().unwrap().contains(&name) {
+        rewrite(vfs, &name, |data| {
+            let header = SegmentHeader::parse(data).unwrap();
+            assert!(
+                data[HEADER_LEN..].iter().all(|b| *b == 0),
+                "an empty segment"
+            );
+            data.truncate(HEADER_LEN);
+            data.extend_from_slice(&header.frame(payload, Timestamp::ZERO));
+        });
+    } else {
+        let header = SegmentHeader::new(ts, 0x25b);
+        let mut data = header.encode();
+        data.extend_from_slice(&header.frame(payload, Timestamp::ZERO));
+        let mut f = vfs.create(&name).unwrap();
+        f.append(&data).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+    }
+    name
+}
+
+/// Rewrites the newest manifest of `vfs` (format 7) to manifest format `format`, resealed.
+fn rewrite_manifest_format(vfs: &SimVfs, format: u8) -> String {
+    let manifest = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .max()
+        .unwrap();
+    rewrite(vfs, &manifest, |data| {
+        assert_eq!(data[..8], *b"NXMAN\0\0\x07", "this binary writes format 7");
+        data[7] = format;
+        let body = data.len() - 4;
+        let crc = crc32c::crc32c(&data[..body]);
+        data[body..].copy_from_slice(&crc.to_le_bytes());
+    });
+    manifest
+}
+
+/// Phase 25b exit 11 (format generation B; ADR 0035 decision 5; spec note 18): a database
+/// written before Phase 25b (manifest format 6), with or without a column projection (here a
+/// payload format 5 creation of a projection, catalog change tag 1, in a WAL segment above the
+/// checkpoint), is refused with `Unsupported` naming the manifest and "a database written
+/// before Phase 25b" on every storage, at the manifest, before anything is read past it or
+/// written: no file is added (no pre-replay lease manifest, no spilled run), removed or
+/// changed, however often it is opened.
 #[test]
-fn a_database_with_a_projection_is_refused() {
-    let mut created = history();
-    created[10] = catalog(
-        11,
-        4,
-        CatalogChange::CreateProjection(nexdb_core::ProjectionDef {
-            id: nexdb_core::ProjectionId::new(0),
-            name: "p0".to_owned(),
-            table: t(1),
-            columns: vec![ColumnId::new(1)],
-        }),
-    );
-    let mut dropped = created.clone();
-    dropped.push(catalog(
-        19,
-        6,
-        CatalogChange::DropProjection {
-            projection: nexdb_core::ProjectionId::new(0),
-        },
-    ));
+fn a_database_written_before_phase_25b_is_refused() {
     let storages = [
         nexdb_txn::RowStorage::Reference,
         nexdb_txn::RowStorage::Lsm,
         nexdb_txn::RowStorage::Column,
     ];
-    // `system_at` 14: the create checkpointed (the drop, if any, in the tail); 8: in the tail.
-    for (records, what) in [(&created, "create"), (&dropped, "create and drop")] {
-        for system_at in [14, 8] {
-            for storage in storages {
-                let case = format!("{what}, system at {system_at}, {storage:?}");
-                let vfs = fixture(
-                    &FixtureBuilder::new(records.clone()).system_at(system_at),
-                    1,
+    for with_projection in [false, true] {
+        // `current_database`: the table at 1, four commits at 2..=5.
+        let vfs = current_database(7);
+        let visible = Timestamp::new(5);
+        if with_projection {
+            // Payload format 5: kind catalog, kind version 1, `commit_ts`, catalog version 2,
+            // tag 1, then the projection's id, name, table and columns.
+            let ts = visible.next();
+            let mut w = nexdb_log::codec::Writer::new();
+            w.u8(nexdb_log::codec::PAYLOAD_FORMAT_5);
+            w.u8(nexdb_log::codec::KIND_CATALOG);
+            w.u8(nexdb_log::codec::KIND_VERSION);
+            w.u64(ts.get());
+            w.u64(2);
+            w.u8(1);
+            w.u32(0);
+            w.str("p0");
+            w.u32(0);
+            w.len(1);
+            w.u16(1);
+            plant_frame(&vfs, ts, &w.into_bytes());
+        }
+        let manifest = rewrite_manifest_format(&vfs, 6);
+        let files = snapshot(&vfs);
+        for storage in storages {
+            let case = format!("projection {with_projection}, {storage:?}");
+            for _ in 0..3 {
+                let config = EngineConfig {
+                    row_storage: storage,
+                    ..config(InvalidRecordPolicy::Fail, &[])
+                };
+                match Engine::open(shared(&vfs), config) {
+                    Err(Error::Unsupported { message }) => assert!(
+                        message.contains(&manifest)
+                            && message.contains("a database written before Phase 25b"),
+                        "{case}: {message}"
+                    ),
+                    Err(e) => panic!("{case}: expected Unsupported, got {e:?}"),
+                    Ok(_) => panic!("{case}: expected Unsupported, got an engine"),
+                }
+                let after = snapshot(&vfs);
+                let names =
+                    |s: &[(String, Vec<u8>)]| s.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+                assert_eq!(
+                    names(&after),
+                    names(&files),
+                    "{case}: files added or removed"
                 );
-                let files = snapshot(&vfs);
-                for _ in 0..3 {
-                    let config = EngineConfig {
-                        row_storage: storage,
-                        ..config(InvalidRecordPolicy::Fail, &[])
-                    };
-                    match Engine::open(shared(&vfs), config) {
-                        Err(Error::Unsupported { message }) => {
-                            assert!(message.contains("projection"), "{case}: {message}");
-                        }
-                        Err(e) => panic!("{case}: expected Unsupported, got {e:?}"),
-                        Ok(_) => panic!("{case}: expected Unsupported, got an engine"),
-                    }
-                    let after = snapshot(&vfs);
-                    let names =
-                        |s: &[(String, Vec<u8>)]| s.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
-                    assert_eq!(
-                        names(&after),
-                        names(&files),
-                        "{case}: files added or removed"
-                    );
-                    assert!(after == files, "{case}: a file changed");
+                assert!(after == files, "{case}: a file changed");
+            }
+        }
+        assert!(matches!(
+            Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
+            Err(Error::DatabaseExists)
+        ));
+        assert_eq!(snapshot(&vfs), files, "create removed nothing");
+    }
+}
+
+/// Phase 25b exit 11: a payload format 5 record cannot be reached through a v6 manifest (which
+/// is refused first), so one planted in a WAL segment above the checkpoint of a v7 database is
+/// the WAL's corruption (a CRC-valid frame that does not decode), whatever the record holds: a
+/// commit, or a column projection's creation (change tag 1) or drop (tag 7) in payload format
+/// 6. Nothing is deleted or rewritten.
+#[test]
+fn a_payload_5_record_or_a_projection_change_under_a_v7_manifest_is_corruption() {
+    for (what, format, tag) in [
+        ("payload 5", nexdb_log::codec::PAYLOAD_FORMAT_5, None),
+        ("tag 1", nexdb_log::codec::FORMAT_VERSION, Some(1u8)),
+        ("tag 7", nexdb_log::codec::FORMAT_VERSION, Some(7u8)),
+    ] {
+        // `current_database`: the table at 1, four commits at 2..=5.
+        let vfs = current_database(7);
+        let visible = Timestamp::new(5);
+        let ts = visible.next();
+        let mut w = nexdb_log::codec::Writer::new();
+        w.u8(format);
+        match tag {
+            None => {
+                // An empty commit record.
+                w.u8(nexdb_log::codec::KIND_COMMIT);
+                w.u8(nexdb_log::codec::KIND_VERSION);
+                w.u64(ts.get());
+                w.u64(999);
+                w.u64(1);
+                w.len(0);
+            }
+            Some(tag) => {
+                w.u8(nexdb_log::codec::KIND_CATALOG);
+                w.u8(nexdb_log::codec::KIND_VERSION);
+                w.u64(ts.get());
+                w.u64(2);
+                w.u8(tag);
+                w.u32(0);
+                if tag == 1 {
+                    w.str("p0");
+                    w.u32(0);
+                    w.len(1);
+                    w.u16(1);
                 }
             }
         }
+        let segment = plant_frame(&vfs, ts, &w.into_bytes());
+        let files = snapshot(&vfs);
+        match open(&vfs) {
+            Err(Error::WalCorrupted { file, reason, .. }) => {
+                assert_eq!(file, segment, "{what}");
+                let expected = match tag {
+                    None => "payload format 5 (before Phase 25b) is no longer read".to_owned(),
+                    Some(t) => format!("invalid catalog change tag {t}"),
+                };
+                assert!(reason.contains(&expected), "{what}: {reason}");
+            }
+            Err(e) => panic!("{what}: expected WalCorrupted, got {e:?}"),
+            Ok(_) => panic!("{what}: expected WalCorrupted, got an engine"),
+        }
+        // Nothing is deleted or rewritten (the open may extend the id lease first).
+        let after = snapshot(&vfs);
+        for f in &files {
+            assert!(after.contains(f), "{what}: {} deleted or changed", f.0);
+        }
     }
+}
+
+/// Phase 25b exit 11: a `.seg` file (a column projection's segment file before Phase 25b) in
+/// the directory of a v7 database is no longer an id-named file: recovery neither reads nor
+/// deletes it (not an orphan, not referenced), and the database opens and checkpoints with it
+/// in place, unchanged.
+#[test]
+fn a_leftover_segment_file_is_left_alone() {
+    let vfs = current_database(7);
+    let e = open(&vfs).unwrap();
+    e.checkpoint().unwrap();
+    drop(e);
+    let next_id = match newest_valid_manifest(&vfs, &vfs.list().unwrap())
+        .unwrap()
+        .unwrap()
+    {
+        AnyManifest::V2(m) => m.next_file_id.get(),
+    };
+    // Below `next_file_id`: as an `.idx` of that id would be, an orphan.
+    let names = [
+        format!("{:020}.seg", next_id - 1),
+        format!("{:020}.seg", next_id + 5),
+    ];
+    for name in &names {
+        let mut f = vfs.create(name).unwrap();
+        f.append(b"NXSEG\0\0\x01 a projection's segment file")
+            .unwrap();
+        f.sync().unwrap();
+        assert_eq!(parse_file_name(name), None, "{name}");
+    }
+    vfs.sync_dir().unwrap();
+    let before: Vec<_> = snapshot(&vfs)
+        .into_iter()
+        .filter(|(n, _)| n.ends_with(".seg"))
+        .collect();
+    for k in 100..102 {
+        let e = open(&vfs).unwrap();
+        assert!(
+            e.recovery_report()
+                .orphans_kept
+                .iter()
+                .all(|n| !n.ends_with(".seg"))
+        );
+        let mut tx = e.begin();
+        tx.insert(t(0), Row::new(vec![Value::Int64(k), Value::Int64(1)]))
+            .unwrap();
+        tx.commit().unwrap();
+        e.checkpoint().unwrap();
+        drop(e);
+    }
+    let after: Vec<_> = snapshot(&vfs)
+        .into_iter()
+        .filter(|(n, _)| n.ends_with(".seg"))
+        .collect();
+    assert_eq!(
+        after, before,
+        "the .seg files are neither deleted nor changed"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1283,10 +1457,19 @@ fn manifest_v5_is_refused_and_nothing_deleted() {
     refuses_older_generation(5, None, "a database written before Phase 25a");
 }
 
-/// Phase 25a exit 1: a v7 (or newer) manifest is a newer binary's: refused with `Unsupported`
-/// and nothing deleted.
+/// Phase 25b exit 11 (format generation B; decision 13): a format 6 manifest is refused with
+/// `Unsupported` naming the file and "a database written before Phase 25b", and nothing is
+/// deleted. The WAL segment format does not change in Phase 25b (its payload format does, which
+/// a v6 manifest's refusal covers: `a_database_written_before_phase_25b_is_refused`).
 #[test]
-fn manifest_v7_is_refused() {
+fn manifest_v6_is_refused_and_nothing_deleted() {
+    refuses_older_generation(6, None, "a database written before Phase 25b");
+}
+
+/// Phase 25a exit 1 and Phase 25b exit 11: a v8 (or newer) manifest is a newer binary's:
+/// refused with `Unsupported` and nothing deleted.
+#[test]
+fn manifest_v8_is_refused() {
     let vfs = current_database(7);
     let manifest = vfs
         .list()
@@ -1296,7 +1479,7 @@ fn manifest_v7_is_refused() {
         .max()
         .unwrap();
     rewrite(&vfs, &manifest, |data| {
-        data[7] = 7;
+        data[7] = 8;
         let body = data.len() - 4;
         let crc = crc32c::crc32c(&data[..body]);
         data[body..].copy_from_slice(&crc.to_le_bytes());
@@ -1304,7 +1487,7 @@ fn manifest_v7_is_refused() {
     let files = snapshot(&vfs);
     match open(&vfs) {
         Err(Error::Unsupported { message }) => {
-            assert!(message.contains("manifest format 7"), "{message}");
+            assert!(message.contains("manifest format 8"), "{message}");
         }
         Err(e) => panic!("expected Unsupported, got {e:?}"),
         Ok(_) => panic!("expected Unsupported, got an engine"),
@@ -1329,7 +1512,7 @@ fn refuses_older_generation(manifest_format: u8, segment_format: Option<u8>, pha
         .max()
         .unwrap();
     rewrite(&vfs, &manifest, |data| {
-        assert_eq!(data[..8], *b"NXMAN\0\0\x06", "this binary writes format 6");
+        assert_eq!(data[..8], *b"NXMAN\0\0\x07", "this binary writes format 7");
         data[7] = manifest_format;
         let body = data.len() - 4;
         let crc = crc32c::crc32c(&data[..body]);
@@ -1474,10 +1657,8 @@ fn check_loaded_representations(e: &Engine, loaded: &[nexdb_log::manifest::RepKe
     use nexdb_log::manifest::RepKey;
     let ts = e.visible_ts();
     for key in loaded {
-        let (lifecycle, coverage) = match key {
-            RepKey::Projection(_) => unreachable!("no projections (Phase 25b)"),
-            RepKey::Index(i) => (e.index_lifecycle(*i), e.index_coverage(*i)),
-        };
+        let RepKey::Index(i) = key;
+        let (lifecycle, coverage) = (e.index_lifecycle(*i), e.index_coverage(*i));
         assert_eq!(
             lifecycle,
             Some(nexdb_txn::Lifecycle::Attached),

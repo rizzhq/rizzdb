@@ -63,11 +63,6 @@ id_newtype! {
 }
 
 id_newtype! {
-    /// Projection identifier, assigned sequentially from 0.
-    ProjectionId(u32)
-}
-
-id_newtype! {
     /// Index identifier, assigned sequentially from 0.
     IndexId(u32)
 }

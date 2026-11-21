@@ -5,14 +5,12 @@
 //! catalog records against it and validates every replayed record against the catalog at
 //! `commit_ts − 1`. Objects are never removed, but a table's definition is versioned (Phase 16:
 //! `AlterTable`), so the catalog at `ts` is the objects created at or before `ts`, each table
-//! with its newest definition at or before `ts`. Phase 23 (ADR 0030): dropped indexes and
-//! projections stay (their drops and readiness are lifecycle records, at their timestamps).
+//! with its newest definition at or before `ts`. Phase 23 (ADR 0030): dropped indexes stay
+//! (their drops and readiness are lifecycle records, at their timestamps).
 
 use std::collections::BTreeMap;
 
-use nexdb_core::{
-    CatalogVersion, IndexDef, IndexId, ProjectionDef, ProjectionId, TableDef, TableId, Timestamp,
-};
+use nexdb_core::{CatalogVersion, IndexDef, IndexId, TableDef, TableId, Timestamp};
 
 use crate::meta::{CatalogView, DurableMeta, validate_meta};
 use crate::record::{CatalogChange, CatalogRecord, Record};
@@ -53,9 +51,6 @@ impl CatalogView for At<'_> {
     fn has_table_named(&self, name: &str) -> bool {
         self.meta.has_table_named(name)
     }
-    fn projections(&self) -> &BTreeMap<ProjectionId, (ProjectionDef, Timestamp)> {
-        &self.meta.projections
-    }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.meta.indexes
     }
@@ -67,7 +62,7 @@ impl CatalogView for At<'_> {
 impl CatalogHistory {
     /// The history of a format 1 (P0) meta state (P0 only: P0 has no `AlterTable`, so a table's
     /// definition there is its creation's), whose DDL only creates objects: one record
-    /// per table, projection and index, ordered by creation timestamp, with versions `1, 2, …`.
+    /// per table and index, ordered by creation timestamp, with versions `1, 2, …`.
     ///
     /// # Errors
     ///
@@ -83,14 +78,6 @@ impl CatalogHistory {
                 0,
                 id.get(),
                 CatalogChange::CreateTable(t.def.clone()),
-            ));
-        }
-        for (id, (def, ts)) in &meta.projections {
-            changes.push((
-                *ts,
-                1,
-                id.get(),
-                CatalogChange::CreateProjection(def.clone()),
             ));
         }
         for (id, (def, ts)) in &meta.indexes {
@@ -194,8 +181,6 @@ impl CatalogHistory {
                 t.def = def.clone();
             }
         }
-        let mut projections = self.current.projections.clone();
-        projections.retain(|_, (_, created)| *created <= ts);
         let mut indexes = self.current.indexes.clone();
         indexes.retain(|_, (_, created)| *created <= ts);
         DurableMeta {
@@ -203,7 +188,6 @@ impl CatalogHistory {
             catalog_version: self.version_at(ts),
             next_txn_id: Default::default(),
             tables,
-            projections,
             indexes,
             lifecycle: self.current.lifecycle.at(ts),
         }
@@ -371,11 +355,13 @@ mod tests {
         h.push(&rec(
             6,
             4,
-            CatalogChange::CreateProjection(ProjectionDef {
-                id: ProjectionId::new(0),
-                name: "p".to_owned(),
+            CatalogChange::CreateIndex(IndexDef {
+                id: IndexId::new(0),
+                name: "i".to_owned(),
                 table: TableId::ZERO,
-                columns: vec![ColumnId::new(2)],
+                kind: nexdb_core::IndexKind::Bitmap {
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(2))],
+                },
             }),
         ))
         .unwrap();
@@ -442,10 +428,11 @@ mod tests {
         }
     }
 
-    /// A valid DDL sequence from `(gap, op, target)` steps: op 0 creates a table, 1 a
-    /// projection, 2 an index (on table `target % tables`, a table if none exists yet).
+    /// A valid DDL sequence from `(gap, op, target)` steps: op 0 creates a table, 1 and 2 an
+    /// index (on table `target % tables`, a table if none exists yet; Phase 25b: op 1 created a
+    /// projection).
     fn ddl(steps: &[(u64, u8, u32)]) -> Vec<CatalogRecord> {
-        let (mut tables, mut projections, mut indexes) = (0u32, 0u32, 0u32);
+        let (mut tables, mut indexes) = (0u32, 0u32);
         let mut ts = 0u64;
         let mut out = Vec::new();
         for (version, &(gap, op, target)) in (1u64..).zip(steps) {
@@ -453,14 +440,6 @@ mod tests {
             let change = if op == 0 || tables == 0 {
                 tables += 1;
                 CatalogChange::CreateTable(table_def(tables - 1))
-            } else if op == 1 {
-                projections += 1;
-                CatalogChange::CreateProjection(ProjectionDef {
-                    id: ProjectionId::new(projections - 1),
-                    name: format!("p{projections}"),
-                    table: TableId::new(target % tables),
-                    columns: vec![ColumnId::new(1)],
-                })
             } else {
                 indexes += 1;
                 CatalogChange::CreateIndex(IndexDef {
@@ -563,14 +542,16 @@ mod tests {
                 },
                 "table id 5, expected 1",
             ),
-            // A projection on a missing table.
+            // An index on a missing table.
             (
                 CatalogRecord {
-                    change: CatalogChange::CreateProjection(ProjectionDef {
-                        id: ProjectionId::new(0),
-                        name: "p".to_owned(),
+                    change: CatalogChange::CreateIndex(IndexDef {
+                        id: IndexId::new(0),
+                        name: "i".to_owned(),
                         table: TableId::new(4),
-                        columns: vec![ColumnId::new(0)],
+                        kind: nexdb_core::IndexKind::Bitmap {
+                            columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(0))],
+                        },
                     }),
                     ..records[1].clone()
                 },

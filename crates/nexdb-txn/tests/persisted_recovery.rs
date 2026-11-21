@@ -557,10 +557,8 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
             .collect();
         assert_eq!(r.derived_loaded, loaded, "{what}");
         for k in &loaded {
-            let attached = match k {
-                RepKey::Projection(_) => unreachable!("no projections (Phase 25b)"),
-                RepKey::Index(i) => e.index_lifecycle(*i),
-            };
+            let RepKey::Index(i) = k;
+            let attached = e.index_lifecycle(*i);
             assert_eq!(attached, Some(Lifecycle::Attached), "{what}: {k:?} at open");
         }
         attach(&e); // the rebuilt ones through the handover
