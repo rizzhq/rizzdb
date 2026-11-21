@@ -1,5 +1,5 @@
-//! Query core for NexDB (Phase 6 spec): rule-based access-path selection over the row store,
-//! column projections and bitmap indexes, batch operators and plan printing.
+//! Query core for NexDB (Phase 6 spec): rule-based access-path selection over the table's
+//! store (row or column-primary) and its secondary indexes, batch operators and plan printing.
 //!
 //! ```ignore
 //! let q = Query::table("items").filter(col("category").eq(lit("books")))

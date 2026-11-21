@@ -7,8 +7,8 @@ use std::ops::Bound;
 
 use nexdb_core::query::{AccessPath, BoundExpr, BoundQuery, CmpOp, Order, Query};
 use nexdb_core::{
-    ColumnId, DataType, Error, IndexDef, KeyRange, ProjectionDef, Result, TableDef, TableId,
-    TableStorage, Value, ValueRange,
+    ColumnId, DataType, Error, IndexDef, KeyRange, Result, TableDef, TableId, TableStorage, Value,
+    ValueRange,
 };
 
 use crate::reader::Reader;
@@ -34,13 +34,6 @@ pub enum Scan {
     },
     /// Full row-store scan.
     RowFull,
-    /// Projection scan with an optional one-column pushdown.
-    Column {
-        /// The projection.
-        projection: ProjectionDef,
-        /// Pushed-down range.
-        pushdown: Option<ValueRange>,
-    },
     /// Phase 24 (ADR 0032 decision 4; replaces the one-value index lookup): the rows meeting
     /// every condition, each an equality or an `OR` of equalities on one column with a bitmap
     /// index; several indexes of the table are intersected (`Txn::bitmap_scan`).
@@ -134,7 +127,6 @@ impl Scan {
     pub fn path(&self) -> AccessPath {
         match self {
             Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull => AccessPath::Row,
-            Self::Column { .. } => AccessPath::Column,
             Self::Bitmap { .. } | Self::OrderedIndex { .. } => AccessPath::Index,
             Self::TableColumns { .. } => AccessPath::TableColumns,
         }
@@ -366,10 +358,10 @@ fn bitmap_conditions(
 
 /// Phase 24 (ADR 0032 decision 5; spec "The selectivity rule"): the largest share of the
 /// table's rows a bitmap scan may return to replace the row path (a key range or the full row
-/// scan) or a covering projection's scan (item 9: the bitmap scan then fetches from the
-/// projection). Item 9 set it from the measured crossovers (decision 15, spec note 11; default
-/// before data 0.3): on the `p24-pre` sweep the bitmap lookup beats the row scan at every
-/// point through 50 % (0.68 × there).
+/// scan), where it fetches its rows from the row store. Item 9 set it from the measured
+/// crossovers (decision 15, spec note 11; default before data 0.3): on the `p24-pre` sweep the
+/// bitmap lookup beats the row scan at every point through 50 % (0.68 × there). Phase 25b
+/// (ADR 0035 decision 6): the projection case of ADR 0032 decision 5 is gone with projections.
 pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
 
 /// Phase 24: the largest share to replace the table-columns scan of a column-primary table, where
@@ -384,28 +376,12 @@ pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
 pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.35;
 
 /// Phase 24 (item 8b; item 9's refinement of decision 15, spec note 11): the fraction by where
-/// the bitmap scan fetches its rows. `Txn::bitmap_scan` fetches from a projection holding the
-/// needed columns that covers the snapshot at run time (`Txn::projection_covers`, no wait),
-/// else from the table's store. The `p24-pre` sweep measured fetches from a projection and
-/// from the row store faster than the alternative's scan through 50 %: the row fraction. A
-/// column-primary table's store misses the block cache from 1 %: the column fraction, against
-/// the table-columns scan and against a projection that does not cover the snapshot now
-/// (review of items 9–10, M1: the plan's projection comes from the catalog, while the bitmap
-/// scan's fetch source is decided by coverage, so the rule asks the same no-wait question).
-fn bitmap_fraction(
-    reader: &impl Reader,
-    def: &TableDef,
-    projections: &[ProjectionDef],
-    needed: &[ColumnId],
-    alternative: &Scan,
-) -> f64 {
-    let column_store = def.storage == TableStorage::Column
-        && !projections.iter().any(|p| {
-            needed.iter().all(|c| p.columns.contains(c)) && reader.projection_covers(p.id)
-        });
+/// the bitmap scan fetches its rows, which is the table's store (Phase 25b, ADR 0035 decision
+/// 6: no projection fetch source). A column-primary table's alternative is its table-columns
+/// scan, against which the column fraction applies; every other alternative is a row path.
+fn bitmap_fraction(alternative: &Scan) -> f64 {
     match alternative {
         Scan::TableColumns { .. } => BITMAP_MAX_FRACTION_COLUMN,
-        Scan::Column { .. } if column_store => BITMAP_MAX_FRACTION_COLUMN,
         _ => BITMAP_MAX_FRACTION_ROW,
     }
 }
@@ -614,22 +590,6 @@ fn keep_of(
     }
 }
 
-fn column_scan(
-    def: &TableDef,
-    projections: &[ProjectionDef],
-    needed: &[ColumnId],
-    conjuncts: &[(ColumnId, CmpOp, Value)],
-) -> Option<Scan> {
-    let projection = projections
-        .iter()
-        .find(|p| needed.iter().all(|c| p.columns.contains(c)))?;
-    let pushdown = pushdown_of(def, &projection.columns, conjuncts);
-    Some(Scan::Column {
-        projection: projection.clone(),
-        pushdown,
-    })
-}
-
 /// The pushdown of a columnar scan over `columns`: the first usable conjunct on one of them
 /// that is not Json (Phase 7b's rule).
 fn pushdown_of(
@@ -677,9 +637,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let table = reader.table_id(&query.table)?;
     let def = reader.table_def(table)?;
     let bound = query.bind(&def)?;
-    let needed = bound.needed_columns();
     let conjuncts = usable_conjuncts(&def, bound.filter.as_ref());
-    let projections = reader.projections_of(table);
     let indexes = reader.indexes_of(table);
     let unavailable = |path| Error::AccessPathUnavailable { path };
     let scan = match query.force {
@@ -689,15 +647,11 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             None => ordered_scan(reader, &def, &indexes, &bound, &conjuncts)?
                 .ok_or_else(|| unavailable(AccessPath::Index))?,
         },
-        Some(AccessPath::Column) => column_scan(&def, &projections, &needed, &conjuncts)
-            // Phase 15: a column-primary table answers without a projection.
-            .or_else(|| full_scan(&def, &conjuncts))
-            .ok_or_else(|| unavailable(AccessPath::Column))?,
         Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
         None => match row_scan(&def, &conjuncts)? {
             point @ Scan::RowPoint { .. } => point,
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
-            // seek; then the index, a covering projection, the table-columns scan.
+            // seek; then the index, the table-columns scan.
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
             // Phase 24 (item 8b): the ordered-index rule keeps priority and captures no bitmap
             // root; then the bitmap scan only if the selectivity rule prefers it to the path
@@ -705,11 +659,9 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             row => match ordered_scan(reader, &def, &indexes, &bound, &conjuncts)? {
                 Some(ordered) => ordered,
                 None => {
-                    let alternative = column_scan(&def, &projections, &needed, &conjuncts)
-                        .or_else(|| full_scan(&def, &conjuncts))
-                        .unwrap_or(row);
+                    let alternative = full_scan(&def, &conjuncts).unwrap_or(row);
                     select_bitmap(reader, table, &def, &indexes, bound.filter.as_ref(), || {
-                        bitmap_fraction(reader, &def, &projections, &needed, &alternative)
+                        bitmap_fraction(&alternative)
                     })
                     .unwrap_or(alternative)
                 }
@@ -872,19 +824,6 @@ impl fmt::Display for Plan {
                 Self::bound(upper, false)
             ),
             Scan::RowFull => format!("RowScan {table}"),
-            Scan::Column {
-                projection,
-                pushdown,
-            } => match pushdown {
-                None => format!("ColumnScan {}", projection.name),
-                Some(r) => format!(
-                    "ColumnScan {} pushdown={} in {}, {}",
-                    projection.name,
-                    self.column_name(r.column),
-                    Self::bound(&r.lower, true),
-                    Self::bound(&r.upper, false)
-                ),
-            },
             Scan::Bitmap { conds, estimate } => {
                 let conds: Vec<String> = conds
                     .iter()

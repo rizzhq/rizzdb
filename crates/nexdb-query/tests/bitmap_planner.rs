@@ -376,9 +376,9 @@ fn rule_a(id: i64) -> i64 {
 }
 
 /// Item 8b: an LSM engine with tables of the same 1 000 rows `(id, a, b, e)`: `tr` (row
-/// table), `tp` (row table with a projection of every column), `tc` (column-primary) and,
-/// item 9, `tcp` (column-primary with a projection of `id, a, b`), each with bitmap indexes on
-/// `a` and `b` built after the load (clean), and an ordered index on `tr(e)`.
+/// table) and `tc` (column-primary), each with bitmap indexes on `a` and `b` built after the
+/// load (clean), and an ordered index on `tr(e)`. Phase 25b (ADR 0035): the projection tables
+/// `tp` and `tcp` are deleted with projections.
 fn rule_engine() -> Engine {
     rule_engine_with(nexdb_txn::TestHooks::default())
 }
@@ -388,7 +388,7 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
         Arc::new(SimVfs::new(8)),
         EngineConfig {
             row_storage: RowStorage::Lsm,
-            column_primary_tables: vec!["tc".to_owned(), "tcp".to_owned()],
+            column_primary_tables: vec!["tc".to_owned()],
             test,
             ..EngineConfig::default()
         },
@@ -399,7 +399,7 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
         data_type: DataType::Int64,
         nullable: false,
     };
-    for name in ["tr", "tp", "tc", "tcp"] {
+    for name in ["tr", "tc"] {
         let (t, _) = e
             .create_table(TableDefInput {
                 name: name.to_owned(),
@@ -428,19 +428,6 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
                 .unwrap();
             assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(60)));
         }
-        if name == "tp" {
-            let (p, _) = e
-                .create_projection("tp_p", t, (0..4).map(ColumnId::new).collect())
-                .unwrap();
-            assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
-        }
-        // Item 9: a column-primary table with a projection of `id, a, b` only.
-        if name == "tcp" {
-            let (p, _) = e
-                .create_projection("tcp_p", t, (0..3).map(ColumnId::new).collect())
-                .unwrap();
-            assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
-        }
         if name == "tr" {
             let (i, _) = e
                 .create_ordered_index("tr_e", t, vec![ColumnId::new(3)], false)
@@ -463,8 +450,8 @@ fn planned(tx: &Txn<'_>, q: &Query) -> String {
 /// scan fetches its rows (spec note 11; Phase 25a note 13 for the column fraction): a
 /// candidates bound at most 0.35 × 1 000 takes the
 /// bitmap scan against the table-columns scan (fetches from the column-primary store), at most
-/// 0.7 × 1 000 against the row path (the row store) and a covering projection (the
-/// projection); just above, the alternative.
+/// 0.7 × 1 000 against the row path (the row store); just above, the alternative. Phase 25b
+/// (ADR 0035 decision 6): the projection case is deleted.
 #[test]
 fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     assert!((nexdb_query::BITMAP_MAX_FRACTION_ROW - 0.7).abs() < f64::EPSILON);
@@ -484,18 +471,6 @@ fn the_selectivity_rule_chooses_by_fraction_and_alternative() {
     assert!(planned(&tx, &q("tc", &[6])).contains("BitmapScan tc_a in (6) est=2"));
     assert!(planned(&tx, &q("tc", &[0, 1, 5])).contains("BitmapScan tc_a in (0, 1, 5) est=350"));
     assert!(planned(&tx, &q("tc", &[0, 1, 5, 7])).contains("TableColumnsScan tc"));
-    // A covering projection on a row table: the bitmap scan fetches from the projection,
-    // fraction 0.7.
-    assert!(planned(&tx, &q("tp", &[0, 2, 3])).contains("BitmapScan tp_a in (0, 2, 3) est=695"));
-    assert!(planned(&tx, &q("tp", &[1, 2, 3])).contains("ColumnScan tp_p"));
-    // Item 9: the key is the fetch source, not the storage. On a column-primary table a
-    // projection covering `id, a` gives the row fraction; a query reading `e`, which the
-    // projection lacks, has the table-columns scan as its alternative and the column fraction.
-    assert!(planned(&tx, &q("tcp", &[0, 2, 3])).contains("BitmapScan tcp_a in (0, 2, 3) est=695"));
-    assert!(planned(&tx, &q("tcp", &[1, 2, 3])).contains("ColumnScan tcp_p"));
-    let with_e = |a: &[i64]| q("tcp", a).select(["id", "e"]);
-    assert!(planned(&tx, &with_e(&[0, 1, 5])).contains("BitmapScan tcp_a in (0, 1, 5) est=350"));
-    assert!(planned(&tx, &with_e(&[0, 1, 5, 7])).contains("TableColumnsScan tcp"));
     // The row path: fraction 0.7 (700 rows).
     assert!(planned(&tx, &q("tr", &[0, 2, 3])).contains("BitmapScan tr_a in (0, 2, 3) est=695"));
     assert!(planned(&tx, &q("tr", &[1, 2, 3])).contains("RowScan tr"));
@@ -689,38 +664,4 @@ fn an_automatic_bitmap_plan_falls_back_on_not_covered_at_run() {
         drop(tx);
         while e.maintain() != nexdb_txn::Step::Idle {}
     }
-}
-
-/// Review of items 9–10 (M1): the fraction follows the bitmap scan's fetch source at run time.
-/// While `tcp`'s projection is rebuilt it does not cover the snapshot, so a bitmap scan would
-/// fetch from the column-primary store: the column fraction applies against the (catalog)
-/// projection alternative, and 695 candidates no longer take the bitmap scan; 2 still do.
-/// Once the projection covers again, the row fraction is back.
-#[test]
-fn a_projection_that_does_not_cover_now_takes_the_column_fraction() {
-    let e = rule_engine();
-    let q = |a: &[i64]| {
-        let filter = a
-            .iter()
-            .map(|v| col("a").eq(lit(*v)))
-            .reduce(Expr::or)
-            .unwrap();
-        Query::table("tcp").filter(filter).select(["id", "a"])
-    };
-    let tx = e.begin_read_only();
-    let tcp = tx.table_id("tcp").unwrap();
-    let p = tx.projections_of(tcp)[0].id;
-    assert!(planned(&tx, &q(&[0, 2, 3])).contains("BitmapScan tcp_a in (0, 2, 3) est=695"));
-    drop(tx);
-    e.rebuild_projection(p);
-    let tx = e.begin_read_only();
-    assert!(!tx.projection_covers(p), "the projection lags");
-    let text = planned(&tx, &q(&[0, 2, 3]));
-    assert!(text.contains("ColumnScan tcp_p"), "{text}");
-    assert!(planned(&tx, &q(&[6])).contains("BitmapScan tcp_a in (6) est=2"));
-    drop(tx);
-    while e.maintain() != nexdb_txn::Step::Idle {}
-    assert!(e.wait_for_coverage(p, e.visible_ts(), Duration::from_secs(60)));
-    let tx = e.begin_read_only();
-    assert!(planned(&tx, &q(&[0, 2, 3])).contains("BitmapScan tcp_a in (0, 2, 3) est=695"));
 }

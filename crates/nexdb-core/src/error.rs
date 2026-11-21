@@ -87,7 +87,7 @@ pub enum Error {
     /// An `Int64` aggregate left the `i64` range (ADR 0010).
     #[error("numeric overflow")]
     NumericOverflow,
-    /// A forced access path cannot answer the query (no applicable projection or index).
+    /// A forced access path cannot answer the query (no applicable index).
     #[error("access path {path:?} is not applicable")]
     AccessPathUnavailable {
         /// The forced path.

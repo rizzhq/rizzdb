@@ -100,16 +100,6 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             FETCHED.with(|f| f.set(rows.len()));
             rows_to_batch(plan, rows)
         }
-        Scan::Column {
-            projection,
-            pushdown,
-        } if plan.forced => {
-            reader.scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?
-        }
-        Scan::Column {
-            projection,
-            pushdown,
-        } => reader.try_scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?,
         Scan::TableColumns { pushdown } => {
             return Ok(Input::Stream(reader.table_columns(
                 t,

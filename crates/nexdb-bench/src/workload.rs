@@ -197,14 +197,14 @@ fn run_checked(
                 Ok(result) => {
                     assert_eq!(result, row, "{path:?} diverges from the row path: {q:?}");
                     match path {
-                        AccessPath::Column => &counters.column_answered,
+                        AccessPath::TableColumns => &counters.column_answered,
                         _ => &counters.index_answered,
                     }
                     .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(Error::NotCovered { .. }) => {
                     match path {
-                        AccessPath::Column => &counters.column_not_covered,
+                        AccessPath::TableColumns => &counters.column_not_covered,
                         _ => &counters.index_not_covered,
                     }
                     .fetch_add(1, Ordering::Relaxed);
@@ -251,7 +251,7 @@ fn observe(
             let result = run_checked(
                 reader,
                 &aggregate_query(),
-                &[AccessPath::Column],
+                &[AccessPath::TableColumns],
                 cfg.cross_check,
                 counters,
             );
@@ -278,7 +278,7 @@ fn observe(
             let result = run_checked(
                 reader,
                 &facet_query(&category),
-                &[AccessPath::Index, AccessPath::Column],
+                &[AccessPath::Index, AccessPath::TableColumns],
                 cfg.cross_check,
                 counters,
             );

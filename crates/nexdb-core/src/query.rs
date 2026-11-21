@@ -232,13 +232,11 @@ pub enum Order {
 pub enum AccessPath {
     /// The row store.
     Row,
-    /// A column projection.
-    Column,
-    /// A bitmap index.
+    /// A secondary index (bitmap or ordered).
     Index,
     /// Phase 15: the table authority's columnar scan (`Txn::scan_table_columns`); what the
-    /// planner uses for column-primary tables without a covering projection, and forceable on
-    /// every table.
+    /// planner uses for column-primary tables, and forceable on every table. Phase 25b (ADR
+    /// 0035): the projection path `Column` is deleted; this is the one columnar path.
     TableColumns,
 }
 

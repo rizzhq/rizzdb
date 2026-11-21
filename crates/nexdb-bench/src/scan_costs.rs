@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use nexdb_core::query::Query;
 use nexdb_core::{
-    Batch, ColumnId, Error, IndexDef, KeyRange, ProjectionDef, ProjectionId, Result, Row, RowId,
-    TableDef, TableId, Value, ValueRange,
+    Batch, ColumnId, Error, IndexDef, KeyRange, Result, Row, RowId, TableDef, TableId, Value,
+    ValueRange,
 };
 use nexdb_query::{Batches, Reader};
 use nexdb_txn::{Engine, Txn};
@@ -99,9 +99,6 @@ impl Reader for Recorded<'_> {
     fn table_def(&self, t: TableId) -> Result<TableDef> {
         self.tx.table_def(t)
     }
-    fn projections_of(&self, _t: TableId) -> Vec<ProjectionDef> {
-        Vec::new()
-    }
     fn indexes_of(&self, _t: TableId) -> Vec<IndexDef> {
         Vec::new()
     }
@@ -112,17 +109,6 @@ impl Reader for Recorded<'_> {
         unsupported()
     }
     fn scan_range(&self, _t: TableId, _range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        unsupported()
-    }
-    fn scan_projection(&self, _p: ProjectionId, _f: Option<&ValueRange>) -> Result<Batch> {
-        unsupported()
-    }
-    fn scan_projection_columns(
-        &self,
-        _p: ProjectionId,
-        _columns: &[ColumnId],
-        _f: Option<&ValueRange>,
-    ) -> Result<Batch> {
         unsupported()
     }
     fn index_lookup(&self, _i: nexdb_core::IndexId, _v: &Value) -> Result<Vec<(RowId, Row)>> {
