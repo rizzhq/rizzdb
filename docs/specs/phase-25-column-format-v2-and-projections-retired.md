@@ -3101,6 +3101,97 @@ Clarifications made during implementation (added by implementation commits).
       `release-checked` campaign (M12; seeds 1000–1049 × three storages × 0 % and 50 % async):
       300 passed, 0 failed.
 
+13. **Item A10b: the typed fused check, the scan's per-slice work, D4 at 0.1 %, the column
+    fraction** (coordinator's bounded fix item before `p25-post-1`; local, no GCP;
+    `crates/nexdb-core/src/{batch,types}.rs`, `crates/nexdb-lsm/src/{encoding,colblock,run}.rs`,
+    `crates/nexdb-txn/src/lsm/colscan.rs`). **Q2 and Q3 meet ≤ 2.8 ×; D4 at 0.1 % does not
+    (≤ 3 ×): reported, not fixed.** Nothing below is a post run.
+    - **The typed fused check.** `DataType::i64_range` gives every `I64` type's G12 range
+      (`Int64` all of `i64`, `Decimal(p, s)` ±(10^p − 1), `Date` and `Timestamp` their ends), so
+      `i64_ok` no longer builds a `Value` per value; the word-wise path hoists the range.
+      `ValueRange::i64_bounds(t)` turns a filter into inclusive raw bounds once: a bound of
+      `t`'s own type (a `Decimal` of the same scale) is its raw value, a strict one moved by
+      one (`checked_add` / `checked_sub`: past the end of `i64` the range is empty); a bound is
+      of `t` when `Value::try_from_physical(t, ..)` of its integer gives it back (no typed
+      variant named: ADR 0026's dispatch check). Any other bound (another type or scale, NULL,
+      a value of the type outside `t`'s range) is decided once: the derived order ranks the
+      type (and a decimal's scale) first, and an out-of-range bound lies beyond every value,
+      so one sample decides every value of `t`. The
+      scan's step 1 tests the raw `i64`s (no `Value` per value). Tests
+      `i64_range_equals_try_from_physical`, `typed_fused_check_equals_value_check` (every
+      `I64` type, values and bounds at the type's ends, `<`, `≤`, `=`, `>`, `≥`, `BETWEEN`,
+      cross-type and cross-scale bounds), `i64_bounds_are_for_i64_types_only` (now also the
+      `i64` extremes) and `typed_filter_never_passes_a_null` (a nullable `Int64` filter slot,
+      whose stored placeholder lies inside every bound, on bulk slices and around a memtable
+      entry, against the row oracle and the Phase 15 merge). Mutations: each strict
+      adjustment dropped, each saturated instead of checked, each inclusive bound adjusted,
+      the type test dropped (in both forms of it), the typed `≤`s made strict, the NULL test of the bulk path
+      dropped, `filter_evaluations` counted over the range: all fail. `sample > b` → `≥`
+      (and `<` → `≤`) in the cross-type branch are equivalent (a bound of another type or
+      scale never equals a value of `t` in the derived order).
+    - **The scan's per-slice work** (`scan-costs --lines 2000000`, `taskset -c 0`; Q1–Q3 ms,
+      each step on top of the previous):
+      | Step | Q1 | Q2 | Q3 |
+      | --- | --- | --- | --- |
+      | A10, with the lever | 50.3 | 63.1 | 57.0 |
+      | `i64_ok` without a `Value` | 24.7 | 38.4 | 39.7 |
+      | a dense group's row ids in bulk (`first_seq + position`); a slice kept whole decoded straight into the output column | 19.1 | 27.3 | 29.8 |
+      | a clean group's slice counted without walking its sequences (`q = min(q, p + units)`) | 10.7 | 19.5 | 26.0 |
+      | the chunk's columns sized once; the typed filter check; a bulk slice's candidates without a mask | 8.4 | 14.7 | 14.7 |
+      The table-columns stream went from 27.4 to 11.3 ns a row for Q2 (6.3 for Q1); the
+      executor is 0.46 (Q1) and 1.58 ns (Q2) a row. Timers and isolated release measurements
+      (`perf` is not available here: no package, no PMU). Mutations of the clean-slice end,
+      its last sequence, both bulk row-id paths and the whole slice's `values_decoded` fail
+      the colscan tests and `scan_equals_merge_all`. `merge_all.rs` and the property tests are
+      unchanged and green.
+    - **A10's protocol, after** (10 M lines, `taskset -c 0`, median of 5 warm runs; the fresh
+      run and two `--reuse` runs, their median; DuckDB 1.1.3, 1 thread, rerun today; Q1's sum
+      and the Q2 and Q3 checksums equal DuckDB's):
+      | | A10 (note 12) | A10b runs | A10b | DuckDB today | Ratio | Against A10's DuckDB |
+      | --- | --- | --- | --- | --- | --- | --- |
+      | Q2 | 303.2 ms | 88.9, 93.0, 78.5 | 88.9 ms | 33.4 ms | **2.66 ×** | 2.39 × |
+      | Q3 | 264.0 ms | 90.7, 72.9, 75.9 | 75.9 ms | 32.4 ms | **2.34 ×** | 2.07 × |
+      | Q1 (reported) | 258.4 ms | 52.5, 52.4, 47.6 | 52.4 ms | 10.3 ms | 5.1 × | 4.2 × |
+      Exit 3's counters are unchanged (values decoded per row 1, 2 and 1.0384, `groups_bulk =
+      groups_total = 258`, `rows_merged = rows_local = 0`, `values_boxed = 0`); peak RSS 2 106
+      MiB; 14.75 bytes a row on disk.
+    - **D4 at 0.1 %** (`facet-sel --rows 1000000 --iterations 5`, `taskset -c 0`): the column
+      table's forced bitmap lookup p50 **705.7 µs** (A10: 704.6 µs; in-session runs 629–785
+      µs). The row-with-projection table's p50 was 421.7 µs in this run (min 277.0 µs; 1 % at
+      1.07 ms, below A10's 1.51 ms), against 99–135 µs in every earlier run: 1.67 × against
+      this run, **5.55 × against A10's 127.1 µs**; the goal is not met. Where the 0.1 % lookup
+      goes (timers in the engine, 1 010 ids): the bitmap's sets 15–20 µs; the projected point
+      read of the row tree (`rows_in`: `multi_point_read_projected` → `get_sorted_groups`,
+      slots `[0, 3]`) 450–550 µs; `chunked::shape` 50–100 µs. Not the cache (misses 0), not a
+      chunk decoded per id (every group is dense and clean: a computed position, no sequences,
+      timestamps or kinds chunk), not the memtables (empty). In isolation (one run, groups of
+      16 384 entries, 1 011 ids) `get_sorted` costs 144 ns an id with the two slots, 84 with
+      none and 545 with whole rows; at 3 ids a group 227 ns. In the engine an id costs 2–3 ×
+      that, consistent with memory latency (two FOR values read at random positions of ≈ 100 KB
+      chunks, in a 128 MB cache shared by three tables). Fixed here: the per-value
+      intermediate column of `ValueChunk::get` (a FOR value is read directly), the `Arc` clone
+      per value and the second allocation of the sparse row. The dominant cause is the
+      row-at-a-time point read itself (per id a filter probe, an index search, a `Row`, then
+      `shape`'s `Value` pushes): the fix is a batched column fetch that gathers each touched
+      group's positions into typed columns (no `Row`, no `shape`), larger than the item's
+      time box. **The coordinator decides.**
+    - **The column fraction (decision 9), re-swept** (same run): the column table's bitmap
+      lookup beats its table-columns scan through 1 % (0.78 ×) and loses from 3 % (1.27 ×);
+      `counts+residual` crosses at the same points (0.62 ×, 1.57 ×). The faster scan moved the
+      crossover down from A10's 3–7 %. **Proposed: 0.02** (between 1 % and 3 %, on no point's
+      boundary; A10's 0.05 would now pick the bitmap at 3 %, 1.27 × the scan). Not applied:
+      the coordinator decides. With today's 0.002 the automatic choice is above 1.25 × the
+      fastest at 1 % (lookup 1.28 ×, `counts+residual` 1.59 ×).
+    - **Deviations.** D4's goal is missed (above). The proptest regressions file of
+      `nexdb-core` gains five cases found while mutating `i64_bounds` (they pass on the real
+      code and pin edge inputs). The first DoD run failed `check-disallowed` (the typed
+      variants named in `i64_bounds`); fixed in its own commit before the DoD below.
+    - **DoD, column run and crash campaign** at `3b86118`: the full definition of done passes
+      (nextest 1 273 passed, 1 skipped; the tiny run the same; doc tests, loom, docs, fmt,
+      clippy, disallowed), the `NEXDB_STORAGE=column` run 1 273 passed, 1 skipped, no rerun.
+      The 300-run local `release-checked` campaign (seeds 1000–1049 × three storages × 0 % and
+      50 % async): 300 passed, 0 failed.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
