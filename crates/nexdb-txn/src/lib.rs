@@ -913,9 +913,10 @@ impl EngineInner {
         section
     }
 
-    /// The commit section for a maintenance install (handover attach, follower registration
-    /// and swap install, run-merge install, index prune install): signals committers to let it pass, takes the mutex, then wakes
-    /// them. `None` if the mutex is poisoned.
+    /// The commit section for a maintenance install (the handover's subscription and attach,
+    /// a memtable run-merge install or freeze, an index prune install, a checkpoint capture):
+    /// signals committers to let it pass, takes the mutex, then wakes them. `None` if the mutex
+    /// is poisoned.
     pub(crate) fn maintenance_section(&self) -> Option<CommitGuard<'_>> {
         self.maintenance_waiting
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

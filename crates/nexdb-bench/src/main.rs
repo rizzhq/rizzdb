@@ -278,8 +278,8 @@ fn main() {
                     .and_then(|i| args.get(i + 1))
                     .map(String::as_str)
             };
-            // Phase 25 (item A0, decision 8): `--representations index`, the index without
-            // the projection.
+            // Phase 25 (item A0, decision 8): `--representations index`, the index alone;
+            // since Phase 25b every mode with representations is index-only.
             let mode = match (value("--maintenance"), value("--representations")) {
                 (_, Some("0")) => experiments::LatencyMode::Control,
                 (_, Some("index")) => experiments::LatencyMode::IndexOnly,

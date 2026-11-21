@@ -5083,6 +5083,193 @@ mod tests {
             w.apply_mutation(ts.next(), &Applied::insert(&m));
         });
     }
+
+    /// Phase 25b exit 12 (decision-log rows 26 and 35(d)): the index half of the deleted
+    /// projection test `swaps_install_under_saturation`. W = 16 unpaced writers commit 100-row
+    /// updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
+    /// commit), on the reference authority (with tiny LSM memtables the writers would mostly
+    /// wait in the write stall). Under that load an index on `t.v`, which every commit changes,
+    /// and one on `u.g` attach through the handover. Two churn writers then change `g` of the
+    /// same 100 rows of `u` on every commit, so GC's prune installs run against commits that
+    /// change the very rows they install (`prune_rows_skipped`), with committers yielding to
+    /// the waiting install (maintenance priority).
+    ///
+    /// The progress bound counts rounds per phase, not time (spec note 19): at most 10 000
+    /// `maintain()` rounds to each attach, and at most 10 000 `gc()` rounds to the first prune
+    /// install, one round per newly visible commit. The deleted test's 10-s wall clock,
+    /// started with the whole test, failed under machine load (row 26); a 60-s wall clock
+    /// stays only as a hang guard.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // ADR 0011: real threads and a hang guard in a test
+    fn prune_installs_under_saturation() {
+        const KEYS: i64 = 16 * 100 + 300;
+        const ROUNDS: u32 = 10_000;
+        const HANG: std::time::Duration = std::time::Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        let e = Engine::create(
+            std::sync::Arc::new(SimVfs::new(1)),
+            EngineConfig {
+                row_storage: crate::RowStorage::Reference,
+                test: crate::TestHooks {
+                    work_batch: 64,
+                    ..crate::TestHooks::default()
+                },
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let int = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let table = |name: &str, value: &str| {
+            e.create_table(TableDefInput {
+                name: name.to_owned(),
+                columns: vec![int("k"), int(value)],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap()
+            .0
+        };
+        let (t, u) = (table("t", "v"), table("u", "g"));
+        let pair = |a: i64, b: i64| Row::new(vec![Value::Int64(a), Value::Int64(b)]);
+        let mut tx = e.begin();
+        for k in 0..KEYS {
+            tx.insert(t, pair(k, 0)).unwrap();
+        }
+        let u_ids: Vec<RowId> = (0..100)
+            .map(|k| tx.insert(u, pair(k, 0)).unwrap())
+            .collect();
+        tx.commit().unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut writers: Vec<_> = (0..17i64)
+            .map(|w| {
+                let (inner, done) = (e.inner.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let keys = if w < 16 {
+                        w * 100..(w + 1) * 100
+                    } else {
+                        1_600..KEYS
+                    };
+                    let mut v = 0;
+                    while !done.load(StdRelaxed) {
+                        let mut tx = inner.begin();
+                        for k in keys.clone() {
+                            if let Some((id, _)) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
+                                tx.update(t, id, pair(k, v)).unwrap();
+                            }
+                        }
+                        let _ = tx.commit();
+                        v += 1;
+                    }
+                })
+            })
+            .collect();
+        while e.visible_ts().get() < 200 {
+            assert!(
+                started.elapsed() < HANG,
+                "hang guard: the writers did not start"
+            );
+            std::thread::yield_now();
+        }
+        // Each phase gets `ROUNDS` rounds of its own; the wall clock is a hang guard only.
+        let mut rounds = Vec::new();
+        let mut phase = |what: &'static str, mut round: Box<dyn FnMut() -> bool + '_>| {
+            let mut n = 0u32;
+            while !round() {
+                n += 1;
+                assert!(
+                    n <= ROUNDS,
+                    "{what}: no progress in {ROUNDS} rounds under saturation"
+                );
+                assert!(
+                    started.elapsed() < HANG,
+                    "hang guard: {what} after {n} rounds"
+                );
+                std::thread::yield_now();
+            }
+            rounds.push((what, n));
+        };
+        let (i, _) = e.create_index("i", t, ColumnId::new(1)).unwrap();
+        phase(
+            "attach of i",
+            Box::new(|| {
+                e.maintain();
+                e.index_lifecycle(i) == Some(Lifecycle::Attached)
+            }),
+        );
+        let (iu, _) = e.create_index("iu", u, ColumnId::new(1)).unwrap();
+        phase(
+            "attach of iu",
+            Box::new(|| {
+                e.maintain();
+                e.index_lifecycle(iu) == Some(Lifecycle::Attached)
+            }),
+        );
+        for w in 0..2_usize {
+            let (inner, done) = (e.inner.clone(), done.clone());
+            let ids = u_ids[w * 50..(w + 1) * 50].to_vec();
+            writers.push(std::thread::spawn(move || {
+                let mut g = 0;
+                while !done.load(StdRelaxed) {
+                    g += 1;
+                    let mut tx = inner.begin();
+                    for id in &ids {
+                        tx.update_columns(u, *id, &[(ColumnId::new(1), Value::Int64(g % 7))])
+                            .unwrap();
+                    }
+                    let _ = tx.commit();
+                }
+            }));
+        }
+        let skipped = e.index_stats.prune_rows_skipped.load(StdRelaxed);
+        let installs = e.sync_stats.prune_installs.load(StdRelaxed);
+        phase(
+            "first prune install",
+            Box::new(|| {
+                // One round per newly visible commit: the count measures progress in the
+                // writers' commits, not in how fast this thread can call `gc()`.
+                let seen = e.visible_ts();
+                e.gc();
+                while e.visible_ts() == seen && started.elapsed() < HANG {
+                    std::thread::yield_now();
+                }
+                e.sync_stats.prune_installs.load(StdRelaxed) > installs
+            }),
+        );
+        done.store(true, StdRelaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        let st = &e.sync_stats;
+        let stat = |c: &std::sync::atomic::AtomicU64| c.load(StdRelaxed);
+        eprintln!(
+            "rounds {rounds:?}; attaches {}, attach retries {}, forced attaches {} (max {} \
+             mutations), priority waits {}, prune installs {}, prune rows skipped under the \
+             churn {}; {:?}",
+            stat(&st.attaches),
+            stat(&st.attach_retries),
+            stat(&st.forced_attaches),
+            stat(&st.max_forced_attach_mutations),
+            stat(&st.priority_waits),
+            stat(&st.prune_installs),
+            e.index_stats.prune_rows_skipped.load(StdRelaxed) - skipped,
+            started.elapsed(),
+        );
+        assert!(stat(&st.attaches) >= 2, "both indexes attached");
+        assert_eq!(stat(&st.disconnects), 0);
+        // A forced attach applies at most 4 N mutations under the commit section.
+        assert!(stat(&st.max_forced_attach_mutations) <= 4 * 64);
+        let tx = e.begin_read_only();
+        for (index, value) in [(i, 7), (i, KEYS - 1), (iu, 3), (iu, 0)] {
+            assert_eq!(
+                tx.index_lookup(index, &Value::Int64(value)).unwrap(),
+                tx.lookup_by_scan(index, &Value::Int64(value)).unwrap(),
+                "index {index:?} at {value}"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, loom))]

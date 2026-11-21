@@ -302,8 +302,8 @@ fn rejected_ddl_changes_nothing() {
 
 /// Phase 16 item 2a (exit criterion 3, reference storage): rows stored before an `ADD` read the
 /// default on every read path at or after it, and have the old slot count before it; a dropped
-/// slot reads `Null` from the drop on and its values before; an index and a projection created
-/// on the added column build over the old rows.
+/// slot reads `Null` from the drop on and its values before; an index created on the added
+/// column builds over the old rows (Phase 25b: the projection that did too is deleted).
 #[test]
 fn every_read_path_conforms_rows_to_the_snapshot() {
     use nexdb_core::ValueRange;

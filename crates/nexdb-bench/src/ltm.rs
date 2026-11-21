@@ -60,7 +60,7 @@ const BUILD: usize = 1;
 const WORKLOAD: usize = 2;
 const REOPEN: usize = 3;
 const VERIFY: usize = 4;
-/// Keys per projection range of the verification (Phase 14 test plan).
+/// Keys per range of the columnar and index verifications (Phase 14 test plan).
 const VERIFY_RANGE: u64 = 65_536;
 
 /// Options of the run.
@@ -292,7 +292,7 @@ fn check_absent(key: u64, d1: u64, d2: u64) -> Result<(), String> {
     }
 }
 
-/// [`check_read`] for a read that returns only the version (`ver` of a projection row): the
+/// [`check_read`] for a read that returns only the version (`ver` of a table-columns scan row): the
 /// same absence rule and version bounds, no content.
 fn check_version(key: u64, d1: u64, d2: u64, version: Option<u64>) -> Result<(), String> {
     match version {

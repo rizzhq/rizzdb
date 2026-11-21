@@ -1200,7 +1200,7 @@ pub struct EshopReport {
     /// Rows that entered each facet index's dirty set during the measured window
     /// (`Engine::index_dirty_inserts`; Phase 22 exit 6).
     pub facet_dirty_inserts: [u64; 7],
-    /// Index and projection memory at the end (`Engine::representation_bytes`).
+    /// Index memory at the end (`Engine::representation_bytes`).
     pub representation_bytes: String,
     /// Phase 23 item 0: rows the history reads fetched over the measured window, mean and
     /// max per operation.

@@ -222,3 +222,48 @@ if [ -n "$unsafe_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: unsafe confined to peak.rs ok"
+
+# Phase 25b (exit 10, ADR 0035 decision 1): the identifiers of resident column projections and
+# their machinery are deleted. None of them may appear anywhere in `crates/` or the model
+# (`tests/model`), code, comments and test code included, except on a line marked
+# `// legacy: <why>` (or the line after such a marker), as the slot rule allows. An identifier
+# matches as a whole word: a longer name that contains one is not a use. The fixture proves that
+# the check fires: it must report exactly its lines marked `// VIOLATION:`.
+removed_words='ProjectionDef|ProjectionId|create_projection|drop_projection|CatalogChange::CreateProjection|CatalogChange::DropProjection|Scan::Column|AccessPath::Column|FileKind::Segment|RepKey::Projection|GenerationBuild|SwapKind|SegmentBuilder|projection_stats|wait_for_coverage'
+removed_uses() {
+  awk -v words="$removed_words" '
+    FNR == 1 { marked = 0 }
+    {
+      use = ($0 ~ ("(^|[^A-Za-z0-9_])(" words ")([^A-Za-z0-9_]|$)"))
+      line_marked = ($0 ~ /\/\/ legacy:/)
+      if (use && !marked && !line_marked) print FILENAME ":" FNR ": " $0
+      marked = line_marked && !use
+    }
+  ' "$@"
+}
+removed_fixture="$root/tests/fixtures/removed/identifiers.rs"
+fixture_expected=$(grep -c '// VIOLATION:' "$removed_fixture")
+fixture_report=$(removed_uses "$removed_fixture")
+fixture_all=$(grep -c . <<<"$fixture_report")
+fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
+if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
+  [ "$fixture_all" -ne "$fixture_expected" ]; then
+  echo "check-disallowed: the removed-identifier check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
+  echo "$fixture_report" >&2
+  exit 1
+fi
+mapfile -d '' removed_files < <(
+  find "$root/crates" "$root/tests/model" -path '*/target' -prune -o -type f \
+    \( -name '*.rs' -o -name '*.toml' -o -name '*.md' -o -name '*.txt' \) -print0
+)
+if [ "${#removed_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the removed-identifier check" >&2
+  exit 1
+fi
+removed_violations=$(removed_uses "${removed_files[@]}")
+if [ -n "$removed_violations" ]; then
+  echo "check-disallowed: identifiers of retired projections without a '// legacy:' marker (ADR 0035):" >&2
+  echo "$removed_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: removed identifiers ok (${#removed_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
