@@ -2039,7 +2039,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A7 | Late materialization and vectorized pushdown in slices (selection vectors, the 1/8 rules); **DICT `select` per dictionary entry** (the one item that owns it; R2-L7) | `late_materialization_decodes_the_kept_rows`, `dict_select_evaluates_each_entry_once`, and a fold case of the per-entry `select` into `FusedCheck` (R4-L4) | A6b | Implemented (note 10; its per-entry DICT `select` cut, note 9) | `1420a28` |
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Cut (P3; note 9) | |
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 median 2.37 ns locally: the gate is A10's DuckDB ratio) | `b6ae042`, `756e8a0` |
-| A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Pending | |
+| A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Escalated (note 12: Q2 8.15 ×, Q3 7.19 × after the lever; D4 at 0.1 % 5.54 ×; the column fraction proposed, not applied) | `6f1828a` |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Pending | |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Pending | |
@@ -3037,6 +3037,69 @@ Clarifications made during implementation (added by implementation commits).
     - **DoD** at `b6ae042` (after the review: Review log): the full definition of done passes (nextest and the tiny run
       1 265 passed, 1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the
       `NEXDB_STORAGE=column` run 1 265 passed, no rerun. No storage path changed: no campaign.
+
+12. **Item A10: the local protocol, the lever, D4 at 0.1 %, the column fraction** (local, no
+    GCP; `crates/nexdb-lsm/src/encoding.rs`, `crates/nexdb-bench/src/eshop.rs`).
+    **Escalated before `p25-post-1`: Q2 and Q3 above 2.8 × after the lever, and D4's 0.1 %
+    ratio above 3 ×** (decisions 17 and 18). Nothing below is a post run.
+    - **A10's protocol.** `eshop-analytics --lines 10000000 --csv`, release, under
+      `taskset -c 0`, nothing else running (load average 1.0, the run itself); DuckDB 1.1.3
+      (`pip install duckdb==1.1.3`, `PRAGMA threads=1`) on the same CSV, under `taskset -c 0`.
+      Q1's sum and the Q2 and Q3 checksums equal DuckDB's. The bench now reports the median of
+      5 warm runs (`Q1-Q3 warm median of 5`) next to the best of the first 3, and
+      `eshop-analytics --reuse` times the queries over an earlier run's database (local only).
+      | | NexDB warm median of 5 | DuckDB 1.1.3, 1 thread | Ratio |
+      | --- | --- | --- | --- |
+      | Q2, baseline | 370.8 ms | 37.2 ms | **9.97 ×** |
+      | Q3, baseline | 311.0 ms | 36.7 ms | **8.47 ×** |
+      | Q2, with the lever | 303.2 ms (reuse runs 295.7, 303.2, 322.5) | 37.2 ms | **8.15 ×** |
+      | Q3, with the lever | 264.0 ms (225.1, 264.0, 299.4) | 36.7 ms | **7.19 ×** |
+      | Q1 (reported), with the lever | 258.4 ms | 12.6 ms | 20.5 × |
+    - **The lever was applied** (above 2.6 ×): word-wise unpacking. A FOR slot without NULLs
+      decodes each value with one unaligned 8-byte load, a shift and a mask (widths up to 56;
+      the last values of a chunk, and wider widths, byte-wise as before), folding the fused
+      check in the same loop. **Deviation:** one load per value rather than 8 values per step
+      (the same work per value without a block loop). `word_wise_unpacking_equals_byte_wise`
+      (every width 0–64, lengths around the window's end, slices of 1, 3, 8 and the whole
+      chunk, the fused check completing); mutations of the window bound, the mask and the fold
+      fail it, and a width bound of 57 instead of 56 is equivalent (57 + 7 bits fit a word).
+    - **Where the time goes** (for the escalation). `scan-costs --lines 2000000 --reps 9`
+      under `taskset -c 0`: the table-columns stream (scan and pull) costs **27.4 ns a row** for
+      Q2's two slots, the executor 1.67 ns a row, the pull 0.64 ns. A release micro-measurement
+      of `decode_range` with the fused check over a 65 536-value chunk: **2.2 ns a value for
+      `Int64`, 10.3 for `Decimal(14, 2)`, 5.8 for `Date`**: `i64_ok` builds a `Value`
+      (`Value::try_from_physical`) per value of every `I64` type but `Int64`. `amount` is a
+      decimal, so about 8 ns of Q2's row is that check; the remaining ≈ 15 ns a row are the
+      scan's per-slice work outside decoding (positions and candidates vectors, row ids from
+      the sequences, the decoded column appended into the chunk's, the stream), which the cost
+      model put at a few ns. Neither is a listed lever: the coordinator decides.
+    - **Exit 3's counters, locally** (10 M lines, as expected): Q1–Q3 `rows_merged =
+      rows_local = 0`, `groups_bulk = groups_total = 258`; values decoded per row 1.0000,
+      2.0000 and 1.0384 (≤ 1 + 2f + 0.01 = 1.0484, `f` = 0.0192);
+      `values_checked_fused + values_checked_cached` per row 1, 2 and 1 (Q3's gathered slots
+      abandoned, 516); `values_boxed = 0`; the histogram 257 groups of 2^15..2^16 entries and
+      one of 2^13..2^14; 14.75 bytes a row on disk (row tree). Exit 4's analytics-thread ratio
+      and exit 2's counters are covered by `eshop_analytics_completes_at_small_scale`,
+      `eshop_paced_analytics_runs_at_its_rate` and the scan tests; no local paced e-shop run.
+    - **The 50 M run's memory** (note 1): peak RSS 1 069 MiB at 5 M lines and 2 106 MiB at 10 M
+      (linear: ≈ 10.5 GiB at 50 M; the bench VM's 15 GiB holds it, so no fall back to 25 M).
+    - **D4 at 0.1 %** (`facet-sel --rows 1000000 --iterations 5`, `taskset -c 0`): the
+      column-primary forced bitmap lookup p50 704.6 µs against the row-with-projection table's
+      127.1 µs: **5.54 ×, above 3 ×** (1 %: 7.61 / 1.51 ms = 5.03 ×; 3 %: 13.49 / 2.61 ms =
+      5.16 ×). The cost model expected 0.9–1.3 ×.
+    - **The column fraction (decision 9).** The same sweep on the post code: the column
+      table's bitmap lookup beats its table-columns scan through 3 % (0.57 × there) and loses
+      from 7 % (1.01 ×); the `counts+residual` sweep crosses at the same points. With today's
+      `BITMAP_MAX_FRACTION_COLUMN = 0.002` the automatic choice is above 1.25 × the fastest at
+      1 % (3.38 ×) and 3 % (1.76 ×). **Proposed: 0.05** (between 3 % and 7 %, on no point's
+      boundary). Not applied yet: it changes the planner's choice and six test files' pins, and
+      the D4 escalation concerns the same bitmap path; it lands with the coordinator's decision,
+      before `p25-post-1`.
+    - **DoD, column run and crash campaign** at `6f1828a`: the full definition of done passes
+      (nextest and the tiny run 1 269 passed, 1 skipped; doc tests, loom, docs, fmt, clippy,
+      disallowed), the `NEXDB_STORAGE=column` run 1 269 passed, no rerun. The 300-run local
+      `release-checked` campaign (M12; seeds 1000–1049 × three storages × 0 % and 50 % async):
+      300 passed, 0 failed.
 
 ## Review log
 
