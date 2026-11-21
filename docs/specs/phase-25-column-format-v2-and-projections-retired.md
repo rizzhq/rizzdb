@@ -2056,7 +2056,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Implemented (note 15) | `c523f29` |
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
 | B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | `269d5fd` |
-| B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Implemented (note 18) | |
+| B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Implemented (note 18; review of B3–B4: Review log) | `fa01db6` |
 | B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Pending | |
 | B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Pending | |
 
@@ -3549,7 +3549,13 @@ Clarifications made during implementation (added by implementation commits).
         decode reason), never a torn tail. Before, it fell through to the tear rules, so a
         payload-5 record or a tag 1 or 7 as the last frame would have been taken as a torn
         tail and dropped. A torn frame fails its CRC, so the tear rules are unchanged; a newer
-        payload format is still `Unsupported`.
+        payload format is still `Unsupported`. Under `InvalidRecordPolicy::StopBefore` such a
+        frame still fails recovery: the policy covers records that decode and fail a meta,
+        catalog-history or row-level rule, while frame faults (this decode error among them)
+        are storage faults that the reader reports before any policy applies, as its
+        documentation says. This is intended: the operator option truncates at a record it can
+        name, and a frame that does not decode is not one (the same holds for any other invalid
+        frame before a valid one).
     - **Tests and fixtures** (the item changes 33 files in `crates/`, 616 insertions and 888
       deletions; the mechanical part was smaller than the estimate of about 200 because item B2
       had already moved the engine's fixtures to indexes):
@@ -3574,6 +3580,36 @@ Clarifications made during implementation (added by implementation commits).
         naming the segment, nothing deleted or rewritten) and `a_leftover_segment_file_is_left_alone`
         (two `.seg` files, below and above `next_file_id`, survive two opens and checkpoints
         unchanged and are never in the frozen orphan set).
+    - **Review of B3–B4** (Review log; `crates/nexdb-log/src/wal.rs`, `checkpoint.rs`):
+      - **A directory without a valid manifest** (`holds_data`, `legacy_database`; M1). In a
+        format 6 segment, every CRC-valid frame holds data whatever its payload byte: the
+        pre-filter (`plausible_frame`) accepts payload format 5 (Phases 24b and 25a), 6 and
+        anything newer with format 6's payload prefix, and `valid_frame_after` no longer
+        decodes (a CRC-valid frame of this format that does not decode is corruption, which
+        `read_wal` reports). `legacy_database` refuses a format 6 segment whose first CRC-valid
+        frame is of payload format 5 (`PAYLOAD_5_UNSUPPORTED`, "WAL payload format 5, a
+        database written before Phase 25b, …") or newer ("record payload format 7, written by a
+        newer binary"). A leftover `<id:020>.seg` with an id above 1 counts toward
+        `holds_data`, as an id-named file did before. So `Engine::create` refuses such a
+        directory (`DatabaseExists`) and removes nothing, where it removed every file, and
+        `open` reports `Unsupported` (or `ManifestMissing` for a `.seg` or an undecodable
+        current frame) instead of `NotADatabase`.
+      - **A CRC-valid frame after a tear** (`torn_group`; L1, predates B4). The torn-group
+        scan uses `checked_frame` and the same checks as the frame position: a frame of a newer
+        payload format is `Unsupported`, one that does not decode (tag 1 or 7, payload 5)
+        breaks the torn group (`WalCorrupted` at the torn frame), where it was skipped and
+        the tail accepted with `lost_after_tear = 0`.
+      - **Tests** (`wal::review_b4_tests`): the reviewer's torn-tail cases as regression tests
+        (a last frame cut at every byte, with and without a zero tail; every non-zero byte of
+        a frame zeroed, and a torn length; the same tear in an earlier segment; a frame of
+        another salt; an unknown kind or kind version as the last frame);
+        `crc_valid_frame_after_a_tear_that_does_not_decode`;
+        `format_6_frames_hold_data_whatever_their_payload`;
+        `a_manifestless_phase_25a_wal_is_refused_and_kept` and
+        `a_manifestless_newer_payload_wal_is_refused_and_kept` (a junk `<1>.sys`, a CRC-invalid
+        `MANIFEST-1`: `bootstrap` refuses and changes no file, the plan names the segment);
+        `manifestless_undecodable_wal_and_seg_files_hold_data`. `pre_filter_offsets_per_format`
+        checks the format 6 payload bytes 5, 7 and 9 pass and 4 does not.
     - **DoD, column run and crash campaign** (items B3 and B4). At `269d5fd` (B3) the workspace
       nextest run passed (1 210). On B4's tree, run one after another: the full definition of
       done passes (nextest and the tiny run 1 213 passed, 0 skipped; doc tests, loom with the
@@ -3772,6 +3808,9 @@ the work item becomes `Reviewed`.
 | B2 | review of B1–B2 (2d, coverage) | The crash loop's `items` had one persisted representation: two decisions of one checkpoint on one table were no longer covered | `crash.rs`: `items_id`, a bitmap index on `id` banded at a quarter, half and all of the load, created after the setup; after every recovery it equals a fresh build (`check_bitmap_index_fresh`) and its band counts equal the recovered keys'; `CrashStats::items_both_loaded`, asserted `≥ 1` with the Phase 23 paths. Pinned seeds moved (`release-checked` searches, `tests/crash_loop.rs`): `crash_loop_recovers_every_time` 31 → 33, `PIN_REFERENCE` 3 → 20, `PIN_REFERENCE_PREALLOCATED` 17 → 3, `PIN_LSM_PREALLOCATED` 22 → 32; `SEED_LSM` 897 and `PIN_LSM` 132 still cover their paths |
 | B2 | review of B1–B2 (3, robustness) | The crash driver's one-second wall-clock stall timeout ended LSM seed 808 in `WriteStalled` under heavy CPU load (note 16) | The driver's `stall_timeout` is 60 s (`DRIVER_STALL_TIMEOUT`): a stall before the halt that never clears still fails the run. Its `HaltClock` is the system clock until the device halts, then runs 200 times as fast from the moment it first saw the halt (monotonic), so a commit stalled after the halt, whose help steps fail for good, times out in 0.3 s (the read-write pin limit is 4.5 s away). Seed 897 (LSM, 5 000 rows, 8 iterations) took 9.4 s instead of 13.4 s (the post-halt waits) |
 | B2 | review of B1–B2, DoD | The DoD, the column run and a campaign after the fixes | At `bc9e8d3`, one after another: fmt, clippy, disallowed, doc tests, loom and docs pass; nextest and the tiny run 1 251 passed (1 skipped); the `NEXDB_STORAGE=column` run 1 251 passed; no rerun. The recovery and crash-driver paths changed: the 300-run local `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed |
+| B4 | review of B3–B4 (`dddbadc..fa01db6`; M1, medium, reproduced) | `crates/nexdb-log/src/wal.rs:251-326` (`segment_holds_data`, `plausible_frame`, `valid_frame_after`), `checkpoint.rs:110-117` (`legacy_database`): payload 6 under `SEGMENT_FORMAT` 6 left a Phase 25a segment (payload-5 frames) with no plausible or decodable frame, so in a directory without a valid manifest (manifests CRC-invalid or missing, `<1>.sys` and the WAL left) `Engine::create` removed every file and `open` said `NotADatabase`; payload-7 frames did not count either, nor `.seg` files above id 1 once `parse_file_name` dropped them | In format 6 every CRC-valid frame holds data whatever its payload byte (5, 6 or newer, format 6's prefix); `legacy_database` refuses a format 6 segment whose first CRC-valid frame is payload 5 (`PAYLOAD_5_UNSUPPORTED`, "a database written before Phase 25b") or newer (a newer binary's); a leftover `.seg` above id 1 counts toward `holds_data` (note 18). Tests: `a_manifestless_phase_25a_wal_is_refused_and_kept`, `a_manifestless_newer_payload_wal_is_refused_and_kept` (`bootstrap` refuses with no file removed or changed; the plan's `Unsupported` names the segment), `manifestless_undecodable_wal_and_seg_files_hold_data` (`ManifestMissing`), `format_6_frames_hold_data_whatever_their_payload` |
+| B4 | review of B3–B4 (L1, low, reproduced, predates B4) | `crates/nexdb-log/src/wal.rs:341-362` (`torn_group`): a CRC-valid frame after the tear with `synced_through` covering it that did not decode (a tag 1 catalog record, a payload-5 or payload-7 record) was skipped, so the tail was accepted as torn with `lost_after_tear = 0`; a decodable one gave `WalCorrupted` | `torn_group` uses `checked_frame`: a newer payload is `Unsupported`, a frame that does not decode breaks the torn group (`WalCorrupted` at the torn frame). `crc_valid_frame_after_a_tear_that_does_not_decode` (decodable, tag 1, tag 7, payload 5, payload 7, and a frame not covered by a sync still a torn group); the reviewer's torn-tail tests adopted as regression tests (`wal::review_b4_tests`) |
+| B4 | review of B3–B4 (note) | Under `InvalidRecordPolicy::StopBefore` the new decode error still fails recovery: reader errors propagate before the policy | Kept: the policy covers records that decode and fail a rule; frame faults are storage faults (the policy's documentation). A sentence in note 18 |
 
 ## Retro
 

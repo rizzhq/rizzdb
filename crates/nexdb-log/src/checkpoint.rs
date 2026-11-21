@@ -25,8 +25,8 @@ pub use crate::manifest::{
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::vfs::Vfs;
 use crate::wal::{
-    FORMAT_2, FORMAT_3, FORMAT_4, FORMAT_5, SegmentHeader, is_format_1_segment, list_segments,
-    old_format_unsupported, segment_holds_data,
+    FORMAT_2, FORMAT_3, FORMAT_4, FORMAT_5, SegmentHeader, format_6_unsupported,
+    is_format_1_segment, list_segments, old_format_unsupported, segment_holds_data,
 };
 
 /// P0 checkpoint file magic (last byte = format version). P0 checkpoints are no longer read
@@ -45,11 +45,14 @@ pub trait CheckpointSource {
 /// acknowledged: a WAL segment with a valid frame or with an invalid header that is not a torn
 /// empty segment (conservative, as in `read_wal`), a P0 checkpoint above timestamp 0, or an
 /// id-named file with an id above 1 (only a completed bootstrap followed by a checkpoint writes
-/// either; the format 2 bootstrap writes `<1>.sys` only, Phase 13a spec).
+/// either; the format 2 bootstrap writes `<1>.sys` only, Phase 13a spec), a leftover `.seg`
+/// file among them (an older database's projection file, no longer an id-named file since
+/// Phase 25b; review of B4, M1).
 pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
     if names.iter().any(|n| {
         parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO)
             || parse_file_name(n).is_some_and(|(id, _)| id > FileId(1))
+            || leftover_seg_id(n).is_some_and(|id| id > 1)
     }) {
         return Ok(true);
     }
@@ -59,6 +62,17 @@ pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The id of a `<id:020>.seg` name: a column projection's file before Phase 25b, which is no
+/// longer an id-named file ([`parse_file_name`] does not recognize it), but still an older
+/// database's data for [`holds_data`].
+fn leftover_seg_id(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".seg")?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// The `Unsupported` error of a P0 database file (Phase 19, decision D2): `name` is a `format`
@@ -77,7 +91,9 @@ pub fn legacy_unsupported(name: &str, format: &str) -> Error {
 /// format 1 manifest; a P0 checkpoint above timestamp 0; a WAL segment with a genuine format 1
 /// header that holds data (a format 2 header whose format byte was corrupted to 1 is not one:
 /// it stays `WalCorrupted`); since Phase 22, a format 2 or 3 segment that holds data (with
-/// the WAL reader's error for it). Nothing is read beyond what recognizing them needs. `open`
+/// the WAL reader's error for it); since Phase 25b (review of B4, M1), a format 6 segment whose
+/// first CRC-valid frame is of payload format 5 (a database written before Phase 25b) or of a
+/// newer payload format (a newer binary's). Nothing is read beyond what recognizing them needs. `open`
 /// refuses such a directory with this error when no valid manifest exists, `create` as a
 /// directory holding data; no file is removed.
 ///
@@ -114,6 +130,9 @@ pub fn legacy_database(vfs: &dyn Vfs, names: &[String]) -> Result<Option<Error>>
             && segment_holds_data(&data)
         {
             return Ok(old_format_unsupported(&segment, h.format));
+        }
+        if let Some(e) = format_6_unsupported(&segment, &data) {
+            return Ok(Some(e));
         }
     }
     Ok(None)
