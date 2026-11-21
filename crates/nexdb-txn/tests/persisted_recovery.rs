@@ -160,25 +160,19 @@ fn check(
 ) {
     assert_eq!(&rows(e, t), model, "{what}: row store");
     let tx = e.begin_read_only();
-    if let Some(p) = p {
-        for k in [0, 3, 9, 17, 24, 31, 40] {
-            let k = Value::Int64(k);
+    // Every key and value the table holds or held (the tests write keys below 40), and one
+    // above: the whole index compared, as the projection's check compared the whole table.
+    let keys = 0..=model.keys().copied().max().unwrap_or(0).max(40) + 1;
+    let values = 0..=model.values().copied().max().unwrap_or(0).max(9) + 1;
+    for (index, probes, column) in [(p, keys, "key"), (i, values, "value")] {
+        let Some(index) = index else { continue };
+        for x in probes {
+            let x = Value::Int64(x);
             assert_eq!(
-                tx.index_lookup(p, &k)
+                tx.index_lookup(index, &x)
                     .unwrap_or_else(|err| panic!("{what}: {err:?}")),
-                tx.lookup_by_scan(p, &k).unwrap(),
-                "{what}: index lookup of key {k:?}"
-            );
-        }
-    }
-    if let Some(i) = i {
-        for v in 0..8 {
-            let v = Value::Int64(v);
-            assert_eq!(
-                tx.index_lookup(i, &v)
-                    .unwrap_or_else(|err| panic!("{what}: {err:?}")),
-                tx.lookup_by_scan(i, &v).unwrap(),
-                "{what}: index lookup of {v:?}"
+                tx.lookup_by_scan(index, &x).unwrap(),
+                "{what}: index lookup of {column} {x:?}"
             );
         }
     }

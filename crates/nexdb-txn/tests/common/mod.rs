@@ -188,6 +188,8 @@ impl<'e> EngineTarget<'e> {
 
 /// The index on `items.category` histories use.
 pub const ITEMS_INDEX: IndexId = IndexId::ZERO;
+/// Phase 25b: the name of the history's bitmap index on `items(id)` (`HistoryConfig::id_index`).
+pub const ITEMS_ID_INDEX: &str = "items_id";
 
 impl<'e> HistoryTarget for EngineTarget<'e> {
     type Txn = Txn<'e>;
@@ -411,6 +413,11 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         self.engine
             .create_index("items_category", TableId::ZERO, ColumnId::new(1))
             .unwrap();
+    }
+    fn create_id_index(&mut self, items: TableId) -> Result<(), Error> {
+        self.engine
+            .create_index(ITEMS_ID_INDEX, items, ColumnId::ZERO)
+            .map(|_| ())
     }
     fn index_lookup(
         &mut self,

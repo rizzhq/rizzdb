@@ -11,7 +11,7 @@ use crate::codec::{
     PAYLOAD_FORMAT_2, PAYLOAD_FORMAT_3, PAYLOAD_FORMAT_4, decode_record, encode_record,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
-use crate::record::Record;
+use crate::record::{CatalogRecord, Record};
 use crate::vfs::{SyncHandle, Vfs, VfsFile};
 
 /// Maximum encoded record size.
@@ -710,6 +710,49 @@ impl<'a> WalReader<'a> {
         }
         Ok((count, last))
     }
+}
+
+/// The catalog records after `after` in the WAL, read without writing anything and without
+/// decoding a commit record: over the segments a [`WalReader`] at `after` would read, every
+/// CRC-valid frame up to the first invalid one of each segment (or its zero tail) whose payload
+/// is a catalog record of this binary's format is decoded and kept if its timestamp is above
+/// `after`. No header, density or tear rule is applied (a frame failing them is still looked
+/// at), so the result holds every catalog record a replay after `after` would apply, and maybe
+/// more (Phase 25b, item B2: recovery refuses a projection in the WAL tail before it writes
+/// anything; interim until item B4's format generation).
+///
+/// # Errors
+///
+/// The listing's and the reads' I/O errors.
+pub fn catalog_records_after(vfs: &dyn Vfs, after: Timestamp) -> Result<Vec<CatalogRecord>> {
+    let segments = list_segments(vfs)?;
+    let mut found = Vec::new();
+    for (i, (_, name)) in segments.iter().enumerate() {
+        if segments.get(i + 1).is_some_and(|s| s.0 <= after.next()) {
+            continue; // every record here is <= after (the reader's coverage rule)
+        }
+        let data = vfs.open(name)?.read_all()?;
+        let Some(header) = SegmentHeader::parse(&data) else {
+            continue;
+        };
+        if header.record_format() != FORMAT_VERSION {
+            continue; // older formats are refused before recovery writes anything
+        }
+        let mut pos = header.header_len();
+        while pos < data.len() && data[pos..].iter().any(|b| *b != 0) {
+            let Some((payload, len, _)) = checked_frame(&data, pos, &header) else {
+                break;
+            };
+            if payload.get(1) == Some(&KIND_CATALOG)
+                && let Ok(Record::Catalog(c)) = decode_record(payload, header.record_format())
+                && c.commit_ts > after
+            {
+                found.push(c);
+            }
+            pos += len;
+        }
+    }
+    Ok(found)
 }
 
 /// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record

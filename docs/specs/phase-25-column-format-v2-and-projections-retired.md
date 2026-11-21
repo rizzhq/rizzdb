@@ -3382,9 +3382,12 @@ Clarifications made during implementation (added by implementation commits).
         kind of representation adds a variant.
       - **Interim refusal until item B4:** `recovery::refuse_projections` refuses a database
         with `Unsupported` if its catalog history holds `CreateProjection` or `DropProjection`,
-        or its manifest names a `RepKey::Projection` component. The check runs after the plan
-        and again after replay, before the re-persist and `finish`, so nothing is deleted or
-        written (decision 5, D2). `nexdb-log` still decodes those records and keys until B4, and
+        or its manifest names a `RepKey::Projection` component. The check runs right after the
+        plan, over the checkpointed history and the WAL tail's catalog records (read without
+        writing by `nexdb_log::wal::catalog_records_after`), before the pre-replay lease's
+        manifest, a replay spill or any other write: a refused open adds, removes and changes
+        no file (decision 5, D2; the review of B1–B2 found the first version, which checked
+        the tail after replay, adding a manifest per refused open). `nexdb-log` still decodes those records and keys until B4, and
         the engine's `RepKey::Projection` arms are `unreachable!`.
       - **`ProjectionDef` and `ProjectionId` stay in `nexdb-core` until item B4.** The spec lists
         them under B2, but `nexdb-log`'s `CatalogChange::CreateProjection`/`DropProjection` (B4)
@@ -3438,8 +3441,9 @@ Clarifications made during implementation (added by implementation commits).
         `PIN_REFERENCE_PREALLOCATED` 9 → 17, `PIN_LSM` 62 → 132 and `PIN_LSM_PREALLOCATED`
         32 → 22. `crash_loop_recovers_every_time` (seed 31) still covers its paths.
     - **New test:** `recovery_v2.rs::a_database_with_a_projection_is_refused`. It covers a
-      projection in the checkpointed history and one created in the replayed tail: both are
-      `Unsupported`, and no file is removed or changed.
+      projection in the checkpointed history and one created (and dropped) in the WAL tail, on
+      the reference, LSM and column storages, each opened three times: every open is
+      `Unsupported`, and no file is added, removed or changed.
     - **DoD, column run and crash campaign** at `988be73` (items B1 and B2 together), run one
       after another: the full definition of done passes (nextest and the tiny run 1 251 passed,
       1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run
@@ -3447,6 +3451,8 @@ Clarifications made during implementation (added by implementation commits).
       1000–1049 × three storages × 0 % and 50 % async): 300 passed, 0 failed. During the pinned
       seed search, seed 808 (LSM) once ended in `WriteStalled` under heavy local CPU load; it
       passes alone and at `c523f29`: the crash driver's one-second stall timeout is wall-clock.
+      (Fixed in the review of B1–B2: the driver's stall timeout is 60 s, and its `HaltClock`
+      runs 200 times as fast once the device halted; Review log.)
 
 ## Outcome (Phase 25a)
 
@@ -3631,6 +3637,12 @@ the work item becomes `Reviewed`.
 | A10c | review of A10c (`d9c696b..56d066a`; no findings) | An independent review checked version resolution (memtables, L0 in order, deeper levels; Absent only outside every group of a grouped run), cursors, id order and stretch assembly, schema widths (default and NULL), counters and the G checks, and panics; nothing reproduced. Gaps: the commit's proptest never reaches level 2 or runs without groups; `bitmap_plans_equal_the_row_path` requires no automatic bitmap plan on column tables | The reviewer's proptest is adopted as `crates/nexdb-lsm/tests/column_gather_equals_per_key.rs` (L0, levels 1–3 split into runs, runs without groups, narrower rows, versions, tombstones, snapshots; 3 000 cases in review). The planner gap is left: the rule tests pin the column fraction and results are still checked against the row path |
 | A11 | review of item 11 (`52ce6d3..944890d`; 1, cosmetic) | The own-write key count (`own_keys`) was checked against every change of `writes` (insert, update, update_columns, delete; no savepoints or reuse), failed operations (counts change only after every check), key changes (rejected), the key encoding (the snapshot's catalog version; canonical values) and secondary unique indexes (a separate path); a temporary test on all three storages and the model test for seeds 0–60 passed. Cosmetic: `admit_storage`'s `help_error` is not cleared after a later successful help step, so a later timeout may name an older error | Left as is (coordinator: it is still the last help error; the reason is diagnostic only) |
 | A11 | item 11, DoD | The DoD and the column run at `944890d` | nextest, the tiny run and the `NEXDB_STORAGE=column` run 1 281 passed (1 skipped); doc tests, loom, docs, fmt, clippy, disallowed pass. No campaign: the read and storage paths are unchanged (the uniqueness check is a lookup over the same semantics; `admit_storage` changes only its reason text) |
+| B2 | review of B1–B2 (`c523f29..88469e6`; 1, defect, reproduced) | `crates/nexdb-txn/src/recovery.rs:647-680`: `refuse_projections` ran after the plan and after replay, but between them `extend_lease_before_replay` (`Checkpointer::extend_lease`) writes `MANIFEST-(n+1)` and LSM replay may spill runs: a pre-25b database with `CreateProjection`/`DropProjection` in the WAL tail was refused with `Unsupported`, yet each refused open added a manifest (five opens added `MANIFEST-…02..06`; reference, LSM/tiny and column) | The refusal runs once, right after the plan, over the checkpointed history and the WAL tail's catalog records, read by the new `nexdb_log::wal::catalog_records_after` (CRC-valid frames of the segments replay would read, only catalog payloads decoded, nothing written; a superset of what replay applies); the post-replay call is a debug assertion. `a_database_with_a_projection_is_refused` covers the create checkpointed or in the tail and a tail drop, on the reference, LSM and column storages, three opens each, and asserts that no file is added, removed or changed (fails before: "files added or removed"). Doc comment, module docs and note 16 amended |
+| B2 | review of B1–B2 (2a, coverage) | `persisted_recovery.rs::check` probed 7 keys of index `P` where the projection check compared the whole table | Every key from 0 to the model's largest (at least 40) plus one, and every value to the largest (at least 9) plus one, for both indexes |
+| B2 | review of B1–B2 (2b, coverage) | Histories with a projection share and no index share have no representation and no `Pump` | Every suite that had a projection share was checked: `indexes_rebuild_after_crash` already took `index_ratio` 0.3 and the others kept an index share; the model's `execute_steps_calls_back_after_every_op` (projection 0.2 only) takes `index_ratio` 0.2 and asserts a `Pump`. New `HistoryConfig::id_index` (default `false`: histories unchanged, no random number drawn) starts a history with `Op::CreateIdIndex`, a bitmap index `items_id` on `items(id)` that the model records as other DDL, so timestamps stay aligned and seeds reproducible |
+| B2 | review of B1–B2 (2c, coverage) | `differential.rs::representations_load_after_crash` went from projection plus index to one index | `id_index: true`: both `items` indexes; the loaded `items_id` is compared with the model at every key up to the largest plus one. Locally 300 representations checked and 150 of 150 seeds loading both on every storage (minimums 200 and 100) |
+| B2 | review of B1–B2 (2d, coverage) | The crash loop's `items` had one persisted representation: two decisions of one checkpoint on one table were no longer covered | `crash.rs`: `items_id`, a bitmap index on `id` banded at a quarter, half and all of the load, created after the setup; after every recovery it equals a fresh build (`check_bitmap_index_fresh`) and its band counts equal the recovered keys'; `CrashStats::items_both_loaded`, asserted `≥ 1` with the Phase 23 paths. Pinned seeds moved (`release-checked` searches, `tests/crash_loop.rs`): `crash_loop_recovers_every_time` 31 → 33, `PIN_REFERENCE` 3 → 20, `PIN_REFERENCE_PREALLOCATED` 17 → 3, `PIN_LSM_PREALLOCATED` 22 → 32; `SEED_LSM` 897 and `PIN_LSM` 132 still cover their paths |
+| B2 | review of B1–B2 (3, robustness) | The crash driver's one-second wall-clock stall timeout ended LSM seed 808 in `WriteStalled` under heavy CPU load (note 16) | The driver's `stall_timeout` is 60 s (`DRIVER_STALL_TIMEOUT`): a stall before the halt that never clears still fails the run. Its `HaltClock` is the system clock until the device halts, then runs 200 times as fast from the moment it first saw the halt (monotonic), so a commit stalled after the halt, whose help steps fail for good, times out in 0.3 s (the read-write pin limit is 4.5 s away). Seed 897 (LSM, 5 000 rows, 8 iterations) took 9.4 s instead of 13.4 s (the post-halt waits) |
 
 ## Retro
 

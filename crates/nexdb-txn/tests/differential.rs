@@ -954,19 +954,22 @@ fn indexes_rebuild_after_crash() {
     }
 }
 
-/// Phase 14 (item 6, reopen steps in the model suites): histories using the index (Phase 25b:
-/// and no longer a projection), with maintenance and plain or flushing checkpoints at random
-/// steps, crash at a random operation; the reopen loads every representation whose entry is
-/// persisted (never falling back for a file check, a replay panic or a settle read error) and the
-/// loaded index answers the model's state at the recovered timestamp at once.
+/// Phase 14 (item 6, reopen steps in the model suites): histories using the `items` index, and
+/// a second bitmap index on `items.id` created by the history's first op (Phase 25b: in place of the
+/// projection, so a checkpoint decides two representations of one table), with maintenance and
+/// plain or flushing checkpoints at random steps, crash at a random operation; the reopen loads
+/// every representation whose entry is persisted (never falling back for a file check, a replay
+/// panic or a settle read error) and each loaded index answers the model's state at the
+/// recovered timestamp at once.
 #[test]
 fn representations_load_after_crash() {
     use nexdb_log::manifest::RepKey;
-    let (mut loaded, mut checked) = (0usize, 0usize);
+    let (mut loaded, mut checked, mut both) = (0usize, 0usize, 0usize);
     seed::for_each_seed(150, |s| {
         let mut rng = ChaCha8Rng::seed_from_u64(s);
         let cfg = HistoryConfig {
             index_ratio: 0.5,
+            id_index: true,
             ..HistoryConfig::default()
         };
         let ops = generate(s, &cfg);
@@ -981,8 +984,8 @@ fn representations_load_after_crash() {
             &mut common::EngineTarget::new(&engine),
             &ops,
             |target, _| {
+                let e = target.engine;
                 if points.random_bool(0.05) {
-                    let e = target.engine;
                     e.maintain();
                     // Errors after the halt are expected (the crash below).
                     let _ = if points.random_bool(0.5) {
@@ -1006,6 +1009,30 @@ fn representations_load_after_crash() {
         let k = recovered.visible_ts();
         let i = common::ITEMS_INDEX;
         let tx = recovered.begin_read_only();
+        if let Some(j) = tx
+            .index(common::ITEMS_ID_INDEX)
+            .filter(|j| r.derived_loaded.contains(&RepKey::Index(*j)))
+        {
+            // Every key of the model's `items` and one above (bitmap indexes need a NOT NULL
+            // column: `id` in place of the projection's columns).
+            let rows = model.scan_at(ITEMS, k).unwrap();
+            let id = |row: &nexdb_core::Row| match row.values()[0] {
+                nexdb_core::Value::Int64(id) => id,
+                ref v => panic!("items id {v:?}"),
+            };
+            let top = rows.iter().map(|(_, row)| id(row)).max().unwrap_or(0);
+            for key in 0..=top + 1 {
+                let expected: Vec<_> = rows
+                    .iter()
+                    .filter(|(_, row)| id(row) == key)
+                    .cloned()
+                    .collect();
+                let v = nexdb_core::Value::Int64(key);
+                assert_eq!(tx.index_lookup(j, &v).unwrap(), expected, "seed {s} at {k}");
+            }
+            both += usize::from(r.derived_loaded.contains(&RepKey::Index(i)));
+            checked += 1;
+        }
         if r.derived_loaded.contains(&RepKey::Index(i)) {
             for category in nexdb_model::history::CATEGORIES {
                 let v = nexdb_core::Value::Text(Arc::from(category));
@@ -1020,9 +1047,11 @@ fn representations_load_after_crash() {
             checked += 1;
         }
     });
-    eprintln!("representations loaded {loaded}, checked {checked}");
+    eprintln!("representations loaded {loaded}, checked {checked}, both loaded {both}");
     if seed::env_seed().is_none() {
-        assert!(checked >= 50, "loaded representations checked: {checked}");
+        // 300 and 150 locally on every storage.
+        assert!(checked >= 200, "loaded representations checked: {checked}");
+        assert!(both >= 100, "both indexes loaded: {both}");
     }
 }
 

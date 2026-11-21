@@ -10,7 +10,8 @@
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
 //!    `next_txn_id`), the entry checks; a P0 database is refused (`Unsupported`, Phase 19), and
-//!    so is one with a column projection ([`refuse_projections`], Phase 25b);
+//!    so is one with a column projection, checkpointed or in the WAL tail, before anything is
+//!    written ([`refuse_projections`], Phase 25b);
 //! 2. [`EngineReplay::open`]: every table's authority from its component
 //!    ([`EngineInner::open_authority`], rows streamed from its file), then every kind 5 entry's
 //!    file into a private writer (P3: a failing file makes that representation rebuild); then
@@ -603,14 +604,15 @@ impl ReplayTarget for EngineReplay<'_> {
     }
 }
 
-/// Phase 25b (ADR 0035 decisions 1 and 5): a database whose catalog history creates a column
-/// projection, or whose manifest names a projection's component, is refused with
-/// `Unsupported` before anything is deleted or written (projections are deleted, not migrated:
-/// D2). Called after the plan (the checkpointed history and the manifest) and again after
-/// replay (a projection created in the WAL tail). Item B4's format generation refuses such a
-/// database at its manifest first.
-fn refuse_projections(plan: &RecoveryPlan) -> Result<()> {
-    let created = plan.history.records().iter().any(|r| {
+/// Phase 25b (ADR 0035 decisions 1 and 5): a database whose catalog history creates or drops
+/// a column projection, checkpointed (the plan's history) or in the WAL tail above the
+/// checkpoint (`tail`, read by [`nexdb_log::wal::catalog_records_after`] without writing), or
+/// whose manifest names a projection's component, is refused with `Unsupported`. Called right
+/// after the plan, before the pre-replay lease's manifest, a replay spill or any other write:
+/// a refused open adds, removes and changes no file (projections are deleted, not migrated:
+/// D2). Item B4's format generation refuses such a database at its manifest first.
+fn refuse_projections(plan: &RecoveryPlan, tail: &[nexdb_log::CatalogRecord]) -> Result<()> {
+    let created = plan.history.records().iter().chain(tail).any(|r| {
         matches!(
             r.change,
             nexdb_log::CatalogChange::CreateProjection(_)
@@ -645,7 +647,13 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
-    refuse_projections(&plan)?;
+    // Phase 25b: the WAL tail's catalog records, read only when replay reads record bytes.
+    let tail = if plan.replay_bytes() > 0 {
+        nexdb_log::wal::catalog_records_after(vfs.as_ref(), plan.manifest.checkpoint_ts)?
+    } else {
+        Vec::new()
+    };
+    refuse_projections(&plan, &tail)?;
     let checkpointer = plan.checkpointer(vfs.clone(), None);
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     let manifest = std::sync::Mutex::new(checkpointer);
@@ -675,8 +683,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         &mut target,
         config.durable.invalid_record,
     )?;
-    // Phase 25b: a projection created in the replayed tail.
-    refuse_projections(&plan)?;
+    // Phase 25b: the pre-pass read every catalog record replay applied.
+    debug_assert!(refuse_projections(&plan, &[]).is_ok());
     target.end_replay(replayed.visible_ts)?;
     // Phase 14 recovery step 4, after the authorities: the after-replay sequence checks and
     // the index settles.
