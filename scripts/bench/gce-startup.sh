@@ -268,6 +268,11 @@ set -eE
 echo "run=$RUN commit=$COMMIT suite=$SUITE start=$(date -Is)"
 declare -F "suite_$SUITE" > /dev/null || { echo "unknown suite $SUITE"; false; }
 
+# Open files: the LSM keeps one descriptor per run file (about 24 per million lines at the
+# analytics load); the inherited soft limit of 1024 failed the 50 M line run (p25-analytics-50m-1).
+# Raise it to 1 Mi, or to the hard limit if that is lower; recorded in host.txt.
+ulimit -n 1048576 || ulimit -n "$(ulimit -Hn)" || true
+
 # Disks: the local NVMe SSD and the pd-balanced comparison disk.
 apt-get update -qq && apt-get install -y -qq build-essential git fio jq pkg-config time unzip >/dev/null
 mount_disk() { mkfs.ext4 -q -F "$1"; mkdir -p "$2"; mount -o noatime "$1" "$2"; }
@@ -276,7 +281,7 @@ mount_disk /dev/disk/by-id/google-nexdb-pd /mnt/pd
 
 # Host metadata.
 { echo "commit: $COMMIT"; echo "suite: $SUITE"; echo "machine: $(md instance/machine-type | awk -F/ '{print $NF}')"
-  echo "zone: $ZONE"; echo "kernel: $(uname -r)"; lscpu | grep -E 'Model name|^CPU\(s\)'
+  echo "zone: $ZONE"; echo "kernel: $(uname -r)"; echo "ulimit_n: $(ulimit -n)"; lscpu | grep -E 'Model name|^CPU\(s\)'
   free -g | head -2; lsblk -o NAME,MODEL,SIZE,ROTA,MOUNTPOINT; mount | grep /mnt/
 } > "$OUT/host.txt"
 
