@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
+use nexdb_column::{DeltaRoot, DeltaWriter, MemSchema};
 use nexdb_core::{DataType, Error, Row, RowId, TableId, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_log::files::FileId;
@@ -69,8 +69,8 @@ fn row(v: u64) -> Vec<Value> {
 }
 
 fn mem_writers() -> (DeltaWriter, KeyLogWriter) {
-    let segment = Arc::new(Segment::build(Timestamp::ZERO, &TYPES, 4, Vec::new()));
-    (DeltaWriter::new(segment, 0, 4, 4), KeyLogWriter::new(4, 4))
+    let schema = Arc::new(MemSchema::new(&TYPES));
+    (DeltaWriter::new(schema, 0, 4, 4), KeyLogWriter::new(4, 4))
 }
 
 struct Frozen {

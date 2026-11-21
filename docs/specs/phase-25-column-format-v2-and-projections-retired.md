@@ -2055,7 +2055,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Done (D4 met on `p25-post-5`; Q3 and two automatic-choice points missed, decision log row 34; the bench and stall fixes for the 50 M run, Review log) | `52ce6d3..944890d`, results |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Implemented (note 15) | `c523f29` |
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
-| B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Pending | |
+| B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | |
 | B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Pending | |
 | B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Pending | |
 | B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Pending | |
@@ -3453,6 +3453,60 @@ Clarifications made during implementation (added by implementation commits).
       passes alone and at `c523f29`: the crash driver's one-second stall timeout is wall-clock.
       (Fixed in the review of B1–B2: the driver's stall timeout is 60 s, and its `HaltClock`
       runs 200 times as fast once the device halted; Review log.)
+
+17. **Item B3: `nexdb-column` reduced to the delta log** (`crates/nexdb-column`, the LSM's
+    `SchemaSnapshot` in `crates/nexdb-txn/src/lsm.rs`; ADR 0035 decision 3; exit 10).
+    - **Deleted files:** `file.rs` with `file/tests.rs` (segment files), `generation.rs`
+      (`GenerationBuild`, `SwapKind`, `Stale`), `merge.rs` (`Overlay`, `ScanStats`, the
+      segment merge) and `segment.rs` (`Segment`, `SegmentBuilder`, `BLOCK_ROWS`, the blocks,
+      encoders, `ZoneMap` and `BlockFilter`), and `proptest-regressions/view.txt` (its seeds
+      were of inputs with a segment). `nexdb-column` no longer depends on `nexdb-log` or
+      `crc32c`, and the bench's unused dependency on `nexdb-column` is dropped.
+    - **Deleted API:** `DeltaRoot::merge_scan`, `fetch` and `merge_cursor` with `MergeCursor`
+      (`view.rs`'s scan and fetch over segment rows), `DeltaWriter::copy_entry` (generation
+      builds only) and `DeltaWriter::segment`; from the oracle `DeltaStore`, `for_segment`,
+      `after`, `fetch` and `merge_scan`.
+    - **`Segment` becomes `MemSchema`** (`schema.rs`, column types only): `DeltaWriter::new`
+      takes an `Arc<MemSchema>`, `DeltaRoot::segment` is `DeltaRoot::schema` and
+      `DeltaWriter::segment` is `DeltaWriter::schema`; the LSM's `SchemaSnapshot::segment`
+      is `mem_schema`.
+    - **Choices the spec left open** (by the ADR):
+      - A `Text` value's code is its index in the generation's string arena. The memtable's
+        segment was empty, so it had no dictionary and every code was already an overflow
+        code: the stored values and their reads do not change.
+      - The `t0` bound of the reads (`newest_at`, `versions_of`, `cursor`) is dropped. The
+        LSM's segment was built at `t0 = 0` and commit timestamps start at 1, so it never
+        excluded an entry. `DeltaCursor` loses its visit count, which only `MergeCursor` read.
+      - The oracle keeps `new`, `apply`, `versions`, `prune`, `prune_step`, `compact_slots` and
+        `version_count`, and gains `visible_at` (the rows visible at a snapshot), the read its
+        tests and the loom model compare.
+    - **Tests** (the delta log's tests and loom models stay, rewired from the segment merge to
+      the LSM reads):
+      - `view.rs`: `delta_log_equals_the_oracle` checks `newest_at`, `values`, `versions_of`,
+        `cursor`, the rows visible at every snapshot and the counts (`version_count`,
+        `entries_at_or_below`, `reclaimable_at`) on histories with run merges installed at
+        once, later or never, from the final root and from earlier ones; it absorbs
+        `lsm_reads_equal_the_oracle` and its `heap_bytes` check. `sparse_rows_equal_the_oracle`
+        and `reads_in_any_order_and_row_set_growth` (was `fetch_in_any_order_and_row_set_growth`)
+        read with `newest_at`; `a_root_does_not_change_when_the_writer_moves_on` and
+        `strings_are_interned` (was `overflow_strings_are_interned`) read the visible rows
+        through a cursor. `heap_bytes_is_proportional`, `row_set_heap_follows_rows_touched`,
+        `stale_merges_are_refused` and `reclaimable_entries_follow_the_horizon` are unchanged
+        but for the schema.
+      - `delta.rs`: `prune_keeps_the_version_visible_at_the_horizon`,
+        `prune_steps_equal_the_full_prune` and `prune_compacts_dead_slots` compare
+        `visible_at`.
+      - **Deleted as segment-only:** `merge_cursor_calls_are_bounded_by_max`,
+        `merge_replaces_hides_and_adds_by_row_id`, `zone_maps_prune_segment_rows_only`,
+        `merge_scan_equals_row_by_row_merge`, `all_null_text_and_empty_segments`, and the
+        segment, generation and segment-file tests with their files.
+      - Loom: `loom_root_publishes_whole_commits` reads through a cursor and
+        `loom_reads_see_the_row_set_of_their_root` (was `loom_fetch_sees_the_row_set_of_its_root`)
+        with `newest_at`; `nexdb-txn`'s `loom_excluded_reader_never_sees_pruned_representations`
+        reads the oracle's `visible_at` in place of a projection's merge scan.
+    - **Until item B4,** `testing::write_derived_file` gives a projection entry (a fixture of
+      a refused database) `nexdb_log::testing::write_placeholder_derived_file`, since the
+      segment file writer is deleted.
 
 ## Outcome (Phase 25a)
 
