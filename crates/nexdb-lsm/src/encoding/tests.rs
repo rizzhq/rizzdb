@@ -962,3 +962,53 @@ fn fused_check_folds_contiguous_slices() {
     )
     .unwrap();
 }
+
+/// Item A10 (the word-wise lever): a FOR slot without NULLs decodes word-wise; for every width
+/// 0–64 and lengths around the 8-byte window's end, every slice equals the byte-wise values
+/// (`get`), with the fused check completing as before.
+#[test]
+fn word_wise_unpacking_equals_byte_wise() {
+    let s = spec(DataType::Int64, false);
+    for width in 0..=64u32 {
+        for n in [1usize, 2, 7, 8, 9, 63, 64, 65, 200] {
+            let span: u64 = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let values: Vec<Value> = (0..n)
+                .map(|j| {
+                    let d = if n == 1 {
+                        span
+                    } else {
+                        span / (n as u64 - 1) * j as u64
+                    };
+                    i((i64::MIN as u64).wrapping_add(d) as i64)
+                })
+                .collect();
+            let (e, bytes) = encode(s, &values);
+            if e != Encoding::For {
+                continue;
+            }
+            let c = ValueChunk::full(bytes, s, u32::try_from(n).unwrap()).unwrap();
+            let want: Vec<Value> = (0..n).map(|j| c.get(j).unwrap()).collect();
+            assert_eq!(want, values, "width {width} n {n}");
+            for step in [1, 3, 8, n] {
+                let mut f = FusedCheck::new(&c);
+                let mut col = Column::empty(DataType::Int64);
+                let mut at = 0;
+                while at < n {
+                    let to = (at + step).min(n);
+                    c.decode_range(at..to, &mut col, Some(&mut f)).unwrap();
+                    at = to;
+                }
+                assert_eq!(decoded_of(&col), want, "width {width} n {n} step {step}");
+                f.finish(&c, None).unwrap();
+            }
+        }
+    }
+}
+
+fn decoded_of(col: &Column) -> Vec<Value> {
+    (0..col.len()).map(|j| col.get(j)).collect()
+}
