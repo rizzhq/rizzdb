@@ -153,7 +153,12 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     let before = e.begin();
     insert(&e, &[(1, "a")]);
     e.create_index("i", T, CAT).unwrap();
-    e.create_projection("p", T, vec![ColumnId::ZERO]).unwrap();
+    // Phase 25b: a second table's DDL in place of the projection's.
+    e.create_table(TableDefInput {
+        name: "u".to_owned(),
+        ..table()
+    })
+    .unwrap();
     let tx = e.begin();
     assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(3));
     assert_eq!(tx.index("i"), Some(I));
@@ -248,10 +253,10 @@ fn projected(rows: Vec<(nexdb_core::RowId, Row)>) -> Vec<(nexdb_core::RowId, Vec
         .collect()
 }
 
-/// `index_scan` (Phase 7c spec): exact rows from the index, values from a covering projection
-/// (or the row store when none covers), own writes merged by `RowId`.
+/// `index_scan` (Phase 7c spec): exact rows from the index, values from the table's store
+/// (Phase 25b: no projection fetch source), own writes merged by `RowId`.
 #[test]
-fn index_scan_fetches_from_a_projection_or_the_store() {
+fn index_scan_fetches_from_the_store() {
     let e = engine(1_000);
     insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "c")]);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
@@ -269,18 +274,13 @@ fn index_scan_fetches_from_a_projection_or_the_store() {
         }
     };
     check(&e.begin());
-    assert!(stat(&e, |s| &s.store_fetches) > 0, "no projection yet");
-    e.create_projection("p", T, vec![ColumnId::ZERO, CAT, ColumnId::new(2)])
-        .unwrap();
-    assert!(e.wait_for_coverage(nexdb_core::ProjectionId::ZERO, e.visible_ts(), WAIT));
-    set_cat(&e, 1, "b"); // dirty, and in the projection's delta
+    assert!(stat(&e, |s| &s.store_fetches) > 0, "from the store");
+    set_cat(&e, 1, "b"); // dirty
     insert(&e, &[(6, "a")]);
     delete(&e, 4);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    assert!(e.wait_for_coverage(nexdb_core::ProjectionId::ZERO, e.visible_ts(), WAIT));
     let mut tx = e.begin();
     check(&tx);
-    assert!(stat(&e, |s| &s.projection_fetches) > 0);
     assert!(stat(&e, |s| &s.rechecked) > 0, "dirty rows were rechecked");
     let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
     tx.update(T, r2, row(2, "c")).unwrap();
@@ -288,8 +288,6 @@ fn index_scan_fetches_from_a_projection_or_the_store() {
     let (r6, _) = tx.get_by_pk(T, &[Value::Int64(6)]).unwrap().unwrap();
     tx.delete(T, r6).unwrap();
     check(&tx);
-    drop(tx);
-    assert_eq!(stat(&e, |s| &s.fetch_fallbacks), 0);
 }
 
 #[test]

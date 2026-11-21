@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    Bands, Batch, BitmapColumn, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row,
-    RowId, TableId, Value,
+    Bands, Batch, BitmapColumn, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, TableId,
+    Value,
 };
 
 use crate::index::{IndexRoot, merge_batch};
@@ -583,8 +583,8 @@ impl Txn<'_> {
     /// this transaction's writes overlaid (Invariant 1: the rows a filtered scan returns).
     /// Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one
     /// `multi_get` of the condition columns; the write set's rows are taken from their own
-    /// images. The values come from a covering projection, else the row store (as
-    /// [`Txn::index_scan`]).
+    /// images. The values come from the table's store (as [`Txn::index_scan`]; Phase 25b, ADR
+    /// 0035 decision 6: no projection fetch source).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
@@ -663,22 +663,9 @@ impl Txn<'_> {
             }
         }
         let ids: Vec<RowId> = exact.iter().map(RowId::new).collect();
-        // The columns: a projection covering the snapshot and every column, else the store.
-        let projections: Vec<ProjectionDef> = self
-            .projections_of(s.table)
-            .into_iter()
-            .filter(|p| columns.iter().all(|c| p.columns.contains(c)))
-            .collect();
-        let covering = projections.iter().any(|p| self.projection_covers(p.id));
+        // The columns, from the table's store.
         let authority = self.reader_of(s.table);
-        let fetched = if covering && !columns.is_empty() {
-            match self.fetch_from_projections(&projections, &ids, columns) {
-                Some(batch) => batch,
-                None => self.fetch_from_store(&*authority, &table, &ids, columns)?,
-            }
-        } else {
-            self.fetch_from_store(&*authority, &table, &ids, columns)?
-        };
+        let fetched = self.fetch_from_store(&*authority, &table, &ids, columns)?;
         let own: Vec<(RowId, &Row)> = own
             .into_iter()
             .filter_map(|(id, op)| match op {

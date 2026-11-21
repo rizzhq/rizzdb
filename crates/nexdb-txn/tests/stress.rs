@@ -482,33 +482,26 @@ fn readers_never_see_a_partial_transfer() {
     );
 }
 
-/// Phase 4, exit criterion 6, and Phase 11, exit criteria 1 and 7: with a real maintenance
-/// thread, 4 writers, GC every 2 ms (rewrites and index prune installs, `work_batch = 7`),
-/// compactions, run merges and checkpoints, 4 readers run forced column scans and forced index
-/// lookups and facet counts at fresh snapshots without waiting: once the projection and the
-/// index are attached, every forced read is answered and equals the row path at the same
-/// snapshot (the row path is itself verified against the model by
-/// `concurrent_transactions_match_the_model`).
+/// Phase 11, exit criteria 1 and 7: with a real maintenance thread, 4 writers, GC every 2 ms
+/// (index prune installs, `work_batch = 7`) and checkpoints, 4 readers run forced index
+/// lookups and facet counts at fresh snapshots without waiting: once the index is attached,
+/// every forced read is answered and equals the row path at the same snapshot (the row path is
+/// itself verified against the model by `concurrent_transactions_match_the_model`). Phase 25b
+/// (ADR 0035): the projection half (forced column scans, compactions, rewrites and run merges)
+/// is deleted with projections.
 #[test]
-fn projection_scans_under_concurrency() {
+fn index_reads_at_fresh_snapshots_under_concurrency() {
     use nexdb_core::ColumnId;
     use nexdb_txn::ThreadExecutor;
-    let (mut answered, mut compactions, mut rewrites, mut merges) = (0usize, 0usize, 0usize, 0u64);
     let (mut index_answered, mut prune_installs) = (0usize, 0u64);
     // At least 20 seeds, then more until the coverage asserted below is reached (capped): how
     // much maintenance runs between the writers' commits depends on the machine's load.
     for seed in 0..MAX_SEEDS {
-        if seed >= MIN_SEEDS
-            && compactions >= 20
-            && rewrites >= 20
-            && merges >= 20
-            && prune_installs >= 20
-        {
+        if seed >= MIN_SEEDS && prune_installs >= 20 {
             break;
         }
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
-            block_rows: 8,
             executor: Some(executor.clone()),
             test: TestHooks {
                 work_batch: 7,
@@ -519,18 +512,10 @@ fn projection_scans_under_concurrency() {
         let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
         let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
         engine.create_table(items_table()).unwrap();
-        let (p, _) = engine
-            .create_projection("p", ITEMS, vec![ColumnId::ZERO, ColumnId::new(2)])
-            .unwrap();
         let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
-        assert!(engine.wait_for_coverage(
-            p,
-            engine.visible_ts(),
-            std::time::Duration::from_secs(10)
-        ));
         assert!(engine.wait_for_index(i, engine.visible_ts(), std::time::Duration::from_secs(10)));
         let done = AtomicBool::new(false);
-        let (a, ia) = std::thread::scope(|scope| {
+        let ia = std::thread::scope(|scope| {
             let _stop = StopOnDrop(&done);
             for w in 0..4u64 {
                 let e = &engine;
@@ -557,9 +542,6 @@ fn projection_scans_under_concurrency() {
             scope.spawn(|| {
                 let mut round = 0u32;
                 while !done.load(Ordering::Acquire) {
-                    if round.is_multiple_of(8) {
-                        engine.compact(p);
-                    }
                     if round.is_multiple_of(16) {
                         engine.checkpoint().unwrap();
                     }
@@ -572,15 +554,10 @@ fn projection_scans_under_concurrency() {
                 .map(|_| {
                     let e = &engine;
                     scope.spawn(move || {
-                        let (mut answered, mut index_answered) = (0, 0);
+                        let mut index_answered = 0;
                         for round in 0..100 {
                             let txn = e.begin_read_only();
                             let ts = txn.snapshot().read_ts;
-                            let batch = txn
-                                .scan_projection(p, None)
-                                .unwrap_or_else(|err| panic!("fresh snapshot {ts}: {err:?}"));
-                            assert_eq!(batch, txn.scan_projected(p, None).unwrap(), "at {ts}");
-                            answered += 1;
                             let v = Value::text(["a", "b", "c"][round % 3]);
                             let rows = txn
                                 .index_lookup(i, &v)
@@ -593,24 +570,16 @@ fn projection_scans_under_concurrency() {
                             index_answered += 1;
                             std::thread::yield_now();
                         }
-                        (answered, index_answered)
+                        index_answered
                     })
                 })
                 .collect();
-            let total = readers
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
+            let total: usize = readers.into_iter().map(|h| h.join().unwrap()).sum();
             done.store(true, Ordering::Release);
             total
         });
-        answered += a;
         index_answered += ia;
         prune_installs += engine.sync_stats().prune_installs.load(Ordering::Relaxed);
-        let st = engine.projection_stats();
-        compactions += st.compactions.load(Ordering::Relaxed);
-        rewrites += st.rewrites.load(Ordering::Relaxed);
-        merges += engine.sync_stats().run_merges.load(Ordering::Relaxed);
         drop(engine);
         assert!(
             executor.panics().is_empty(),
@@ -618,19 +587,11 @@ fn projection_scans_under_concurrency() {
             executor.panics()
         );
     }
-    eprintln!(
-        "answered {answered} (index {index_answered}), compactions {compactions}, rewrites {rewrites}, run merges {merges}, prune installs {prune_installs}"
-    );
+    eprintln!("index answered {index_answered}, prune installs {prune_installs}");
     assert!(
         prune_installs >= 20,
         "index prune installs ran under concurrency: {prune_installs}"
     );
-    assert!(
-        compactions >= 20,
-        "compactions ran under concurrency: {compactions}"
-    );
-    assert!(rewrites >= 20, "rewrites ran under concurrency: {rewrites}");
-    assert!(merges >= 20, "run merges ran under concurrency: {merges}");
 }
 
 /// Phase 5, exit criterion 4: with a real maintenance thread, concurrent writers, GC and rebuild
@@ -643,15 +604,9 @@ fn index_queries_under_concurrency() {
     const CATS: [&str; 4] = ["a", "b", "c", "d"];
     let (mut answered, mut not_covered) = (0usize, 0usize);
     let (mut skipped, mut discarded, mut pruned, mut resets) = (0usize, 0usize, 0usize, 0usize);
-    let mut projection_fetches = 0usize;
     // At least 20 seeds, then more until the coverage asserted below is reached (capped).
     for seed in 0..MAX_SEEDS {
-        if seed >= MIN_SEEDS
-            && pruned >= 250
-            && projection_fetches >= 50
-            && resets >= 20
-            && answered >= 1_000
-        {
+        if seed >= MIN_SEEDS && pruned >= 250 && resets >= 20 && answered >= 1_000 {
             break;
         }
         let executor = ThreadExecutor::new();
@@ -664,15 +619,7 @@ fn index_queries_under_concurrency() {
         let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
         engine.create_table(items_table()).unwrap();
         let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
-        // A projection holding the scanned columns: index_scan fetches from it when it covers
-        // (Phase 7c), while maintenance pumps, prunes and compacts it concurrently.
-        let (p, _) = engine
-            .create_projection(
-                "p",
-                ITEMS,
-                vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-            )
-            .unwrap();
+        // Phase 25b: `index_scan` fetches the scanned columns from the table's store.
         let scanned = [ColumnId::new(2), ColumnId::ZERO, ColumnId::new(1)];
         let done = AtomicBool::new(false);
         let (a, n) = std::thread::scope(|scope| {
@@ -716,9 +663,6 @@ fn index_queries_under_concurrency() {
                     if round % 10 == 0 || (attached && !reset_this_seed) {
                         reset_this_seed |= attached;
                         engine.rebuild_index(i);
-                    }
-                    if round % 7 == 0 {
-                        engine.compact(p);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -784,12 +728,6 @@ fn index_queries_under_concurrency() {
         discarded += st.prune_rows_skipped.load(Ordering::Relaxed);
         pruned += st.bits_pruned.load(Ordering::Relaxed);
         resets += st.resets.load(Ordering::Relaxed);
-        projection_fetches += st.projection_fetches.load(Ordering::Relaxed);
-        assert_eq!(
-            st.fetch_fallbacks.load(Ordering::Relaxed),
-            0,
-            "index and projection agree"
-        );
         drop(engine);
         assert!(
             executor.panics().is_empty(),
@@ -803,11 +741,6 @@ fn index_queries_under_concurrency() {
     // The seed loop runs until these hold; prunes and prune rows skipped depend on timing
     // and are only reported.
     assert!(pruned >= 250, "bits pruned under concurrency: {pruned}");
-    eprintln!("index scans fetched from the projection: {projection_fetches}");
-    assert!(
-        projection_fetches >= 50,
-        "projection fetches: {projection_fetches}"
-    );
     assert!(
         resets >= 20,
         "resets of a built index under concurrency: {resets}"

@@ -127,7 +127,7 @@ impl LockClass {
             LockClass::Commit => rank::COMMIT,
             LockClass::Catalog => rank::ROOT,
             LockClass::Authority => rank::AUTHORITY,
-            LockClass::Projection | LockClass::Index => rank::ROOT,
+            LockClass::Index => rank::ROOT,
             LockClass::Registry | LockClass::Subscription | LockClass::Durability => rank::LEAF,
             LockClass::Lsm => rank::LSM,
         }
@@ -218,8 +218,6 @@ pub enum LockClass {
     Catalog,
     /// An authority's internal lock.
     Authority,
-    /// A projection's state lock (the projection map is not timed).
-    Projection,
     /// An index's state lock (the index map is not timed).
     Index,
     /// The snapshot registry.
@@ -237,11 +235,10 @@ pub enum LockClass {
 
 impl LockClass {
     /// Every class, in declaration order.
-    pub const ALL: [LockClass; 9] = [
+    pub const ALL: [LockClass; 8] = [
         LockClass::Commit,
         LockClass::Catalog,
         LockClass::Authority,
-        LockClass::Projection,
         LockClass::Index,
         LockClass::Registry,
         LockClass::Subscription,

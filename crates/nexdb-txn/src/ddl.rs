@@ -1,15 +1,15 @@
-//! DDL (Phase 19 split of `lib.rs`): tables, projections, indexes and schema changes.
+//! DDL (Phase 19 split of `lib.rs`): tables, indexes and schema changes.
 
 use nexdb_core::{
-    BitmapColumn, ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId,
-    Result, TableDef, TableDefInput, TableId, Timestamp, Value,
+    BitmapColumn, ColumnDef, ColumnId, Error, IndexDef, IndexId, Result, TableDef, TableDefInput,
+    TableId, Timestamp, Value,
 };
 use nexdb_log::{CatalogChange, CatalogRecord, Record};
 
-use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, ProjectionEntry};
+use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry};
 use crate::open::lsm_unsupported;
 use crate::sync::{Arc, Ordering, write};
-use crate::{EngineInner, RepId, RowStorage, anatomy, index, projection, synchronous};
+use crate::{EngineInner, RepId, RowStorage, anatomy, index, synchronous};
 
 impl EngineInner {
     /// Publishes a DDL commit in its drained section (Phase 21 spec, "Catalog snapshot"): the
@@ -165,90 +165,6 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Creates a column projection of a table (auto-commit DDL, ADR 0007/0012).
-    pub fn create_projection(
-        &self,
-        name: &str,
-        table: TableId,
-        columns: Vec<ColumnId>,
-    ) -> Result<(ProjectionId, Timestamp)> {
-        let Some(mut section) = self.committer_section() else {
-            return Err(Error::Poisoned);
-        };
-        section.set_kind(anatomy::SectionKind::Ddl);
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(Error::Poisoned);
-        }
-        let (def, version) = {
-            let store = section.catalog.clone();
-            let latest = store.catalog.latest_catalog_version();
-            let table_def = store.catalog.table_def(latest, table)?;
-            let id = ProjectionId::new(u32::try_from(store.catalog.projections.len()).map_err(
-                |_| Error::InvalidSchema {
-                    message: "too many projections".to_owned(),
-                },
-            )?);
-            let def = ProjectionDef {
-                id,
-                name: name.to_owned(),
-                table,
-                columns,
-            };
-            def.validate(table_def)?;
-            if store.catalog.projections.iter().any(|e| {
-                e.def.name == def.name && !store.catalog.projection_dropped(latest, e.def.id)
-            }) {
-                return Err(Error::TableExists { name: def.name });
-            }
-            (def, latest.next())
-        };
-        let commit_ts = section.durable.meta().visible_ts.next();
-        let record = CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change: CatalogChange::CreateProjection(def.clone()),
-        };
-        self.ddl_append(&mut section, &Record::Catalog(record), "create_projection")?;
-        let id = def.id;
-        let state = projection::ProjectionShared::new(
-            def.clone(),
-            &section
-                .catalog
-                .catalog
-                .table_def(version, def.table)
-                .cloned()
-                .expect("validated table"),
-        );
-        let published = Record::Catalog(CatalogRecord {
-            commit_ts,
-            catalog_version: version,
-            change: CatalogChange::CreateProjection(def.clone()),
-        });
-        section.push_history(&published);
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
-        let previous = self.publish_ddl(
-            &mut section,
-            commit_ts,
-            |next| {
-                next.catalog.add_projection(ProjectionEntry {
-                    commit_ts,
-                    version,
-                    def,
-                });
-            },
-            |section| {
-                // Inserted before publication, so a snapshot that sees the projection finds it.
-                write(&self.projections).insert(id, std::sync::Arc::new(state));
-                section.publish(&published, &[]);
-            },
-        );
-        drop(section);
-        drop(previous);
-        self.add_rep(RepId::Projection(id));
-        self.spawn_task(RepId::Projection(id));
-        Ok((id, commit_ts))
-    }
-
     /// Phase 16 (ADR 0020): adds a column with a default (auto-commit DDL): rows stored before
     /// read `default` in it. Returns the new slot and the commit timestamp.
     ///
@@ -288,7 +204,7 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// As [`Self::rename_column`]; `ColumnInUse` if a projection or an index references it.
+    /// As [`Self::rename_column`]; `ColumnInUse` if an index references it.
     pub fn drop_column(&self, table: TableId, column: ColumnId) -> Result<Timestamp> {
         self.alter_table(table, nexdb_core::SchemaChange::DropColumn { column })
             .map(|(_, ts)| ts)
@@ -325,18 +241,13 @@ impl EngineInner {
                 });
             }
             if let nexdb_core::SchemaChange::DropColumn { column } = &change {
-                // Phase 23: dropped representations no longer reference the column.
-                let projected = store.catalog.projections.iter().any(|e| {
-                    e.def.table == table
-                        && e.def.columns.contains(column)
-                        && !store.catalog.projection_dropped(latest, e.def.id)
-                });
+                // Phase 23: dropped indexes no longer reference the column.
                 let indexed = store.catalog.indexes.iter().any(|e| {
                     e.def.table == table
                         && e.def.columns().contains(column)
                         && !store.catalog.index_dropped(latest, e.def.id)
                 });
-                if projected || indexed {
+                if indexed {
                     return Err(Error::ColumnInUse {
                         table,
                         column: *column,
@@ -714,20 +625,7 @@ impl EngineInner {
     ///
     /// `UnknownIndex` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
     pub fn drop_index(&self, i: IndexId) -> Result<Timestamp> {
-        self.drop_representation(RepId::Index(i))
-    }
-
-    /// Phase 23 (ADR 0030 decision 7): drops projection `p` (`DropProjection`), as
-    /// [`EngineInner::drop_index`] drops a bitmap index. Returns the drop's timestamp.
-    ///
-    /// # Errors
-    ///
-    /// `UnknownProjection` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
-    pub fn drop_projection(&self, p: ProjectionId) -> Result<Timestamp> {
-        self.drop_representation(RepId::Projection(p))
-    }
-
-    fn drop_representation(&self, rep: RepId) -> Result<Timestamp> {
+        let rep = RepId::Index(i);
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
@@ -738,31 +636,16 @@ impl EngineInner {
         let (version, change, ordered) = {
             let store = &section.catalog;
             let latest = store.catalog.latest_catalog_version();
-            match rep {
-                RepId::Index(i) => {
-                    let def = store.catalog.index_def(latest, i)?;
-                    if store.catalog.index_dropped(latest, i) {
-                        return Err(Error::UnknownIndex { index: i });
-                    }
-                    let ordered = def.is_ordered().then(|| store.table(def.table).clone());
-                    (
-                        latest.next(),
-                        CatalogChange::DropIndex { index: i },
-                        ordered,
-                    )
-                }
-                RepId::Projection(p) => {
-                    store.catalog.projection_def(latest, p)?;
-                    if store.catalog.projection_dropped(latest, p) {
-                        return Err(Error::UnknownProjection { projection: p });
-                    }
-                    (
-                        latest.next(),
-                        CatalogChange::DropProjection { projection: p },
-                        None,
-                    )
-                }
+            let def = store.catalog.index_def(latest, i)?;
+            if store.catalog.index_dropped(latest, i) {
+                return Err(Error::UnknownIndex { index: i });
             }
+            let ordered = def.is_ordered().then(|| store.table(def.table).clone());
+            (
+                latest.next(),
+                CatalogChange::DropIndex { index: i },
+                ordered,
+            )
         };
         let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
@@ -773,14 +656,11 @@ impl EngineInner {
         self.ddl_append(&mut section, &record, "drop")?;
         section.push_history(&record);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
-        if let (Some(table), RepId::Index(i)) = (&ordered, rep) {
+        if let Some(table) = &ordered {
             // Drained: no commit applies between the record and the detach.
             table.sink.index_dropped(i, commit_ts);
         }
-        let lifecycle = match rep {
-            RepId::Index(i) => crate::catalog::Lifecycle::DropIndex(i),
-            RepId::Projection(p) => crate::catalog::Lifecycle::DropProjection(p),
-        };
+        let lifecycle = crate::catalog::Lifecycle::DropIndex(i);
         let locks = self.locks.clone();
         let previous = self.publish_ddl(
             &mut section,
@@ -796,17 +676,8 @@ impl EngineInner {
                 // A representation's writer leaves the commit section with the drop; its root
                 // empties and its epoch moves, so a build in progress cannot attach.
                 section.sync.retire(rep);
-                match rep {
-                    RepId::Index(i) => {
-                        if let Some(s) = self.index_state(i) {
-                            section.sync.retired.push(s.rep.reset(&locks));
-                        }
-                    }
-                    RepId::Projection(p) => {
-                        if let Some(s) = self.projection_state(p) {
-                            section.sync.retired.push(s.rep.reset(&locks));
-                        }
-                    }
+                if let Some(s) = self.index_state(i) {
+                    section.sync.retired.push(s.rep.reset(&locks));
                 }
                 section.publish(&record, &[]);
             },
@@ -814,18 +685,9 @@ impl EngineInner {
         drop(section);
         drop(previous);
         // Outside the section: the maps, the task and the build.
-        match rep {
-            RepId::Index(i) => {
-                write(&self.indexes).remove(&i);
-            }
-            RepId::Projection(p) => {
-                write(&self.projections).remove(&p);
-            }
-        }
+        write(&self.indexes).remove(&i);
         self.remove_rep(rep);
-        if let RepId::Index(i) = rep {
-            self.end_dropped_build(i);
-        }
+        self.end_dropped_build(i);
         self.lsm_env.progress.bump();
         Ok(commit_ts)
     }

@@ -19,9 +19,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, ProjectionDef,
-    ProjectionId, Row, RowId, TableDef, TableDefInput, TableId, TableStorage, Timestamp, TxnId,
-    Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, Row, RowId, TableDef,
+    TableDefInput, TableId, TableStorage, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
 use nexdb_log::codec::FORMAT_1;
@@ -104,7 +103,8 @@ fn catalog(ts: u64, version: u64, change: CatalogChange) -> Record {
     })
 }
 
-/// 18 records: t0 at 1, t1 at 4, an index on t0 at 7, a projection on t1 at 11, t2 at 13.
+/// 18 records: t0 at 1, t1 at 4, an index on t0 at 7, an index on t1 at 11, t2 at 13 (Phase
+/// 25b: the second index in place of the projection on t1).
 fn history() -> Vec<Record> {
     vec![
         catalog(1, 1, CatalogChange::CreateTable(def(0))),
@@ -131,11 +131,13 @@ fn history() -> Vec<Record> {
         catalog(
             11,
             4,
-            CatalogChange::CreateProjection(ProjectionDef {
-                id: ProjectionId::new(0),
-                name: "p0".to_owned(),
+            CatalogChange::CreateIndex(IndexDef {
+                id: IndexId::new(1),
+                name: "i1".to_owned(),
                 table: t(1),
-                columns: vec![ColumnId::new(1)],
+                kind: nexdb_core::IndexKind::Bitmap {
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(1))],
+                },
             }),
         ),
         commit(12, 4, vec![put(0, 3, 3, 0), del(1, 0)]),
@@ -1070,7 +1072,7 @@ fn stop_before_crash_at_every_operation_through_the_engine() {
 
 /// A P0 database: the bootstrap's empty P0 checkpoint named by `MANIFEST-1`, a P0 checkpoint at
 /// 8 (tables t0 and t1, the index) named by `MANIFEST-2`; WAL format 1 for records 1..=12 (the
-/// projection's creation among them) and format 2 for 13..=18.
+/// second index's creation among them) and format 2 for 13..=18.
 fn p0_fixture(seed: u64) -> SimVfs {
     let records = history();
     let vfs = SimVfs::new(seed);
@@ -1142,6 +1144,47 @@ fn p0_databases_are_refused_through_the_engine() {
             "{format}"
         );
         assert_eq!(snapshot(&vfs), files, "{format}: create removed nothing");
+    }
+}
+
+/// Phase 25b (ADR 0035 decision 5; spec note 16): a database whose catalog holds a projection,
+/// checkpointed (the plan's history) or created in the replayed WAL tail, is refused with
+/// `Unsupported` before the re-persist and the orphan cleanup: no file it held is removed or
+/// changed. Item B4's format generation refuses such a database at its manifest first.
+#[test]
+fn a_database_with_a_projection_is_refused() {
+    let mut records = history();
+    records[10] = catalog(
+        11,
+        4,
+        CatalogChange::CreateProjection(nexdb_core::ProjectionDef {
+            id: nexdb_core::ProjectionId::new(0),
+            name: "p0".to_owned(),
+            table: t(1),
+            columns: vec![ColumnId::new(1)],
+        }),
+    );
+    for system_at in [14, 8] {
+        let vfs = fixture(
+            &FixtureBuilder::new(records.clone()).system_at(system_at),
+            1,
+        );
+        let files = snapshot(&vfs);
+        match open(&vfs) {
+            Err(Error::Unsupported { message }) => {
+                assert!(message.contains("projection"), "{system_at}: {message}");
+            }
+            Err(e) => panic!("{system_at}: expected Unsupported, got {e:?}"),
+            Ok(_) => panic!("{system_at}: expected Unsupported, got an engine"),
+        }
+        let after = snapshot(&vfs);
+        for file in &files {
+            assert!(
+                after.contains(file),
+                "{system_at}: {} removed or changed",
+                file.0
+            );
+        }
     }
 }
 
@@ -1383,10 +1426,9 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
 // ---------------------------------------------------------------------------------------------
 
 const I0: nexdb_log::manifest::RepKey = nexdb_log::manifest::RepKey::Index(IndexId::new(0));
-const P0: nexdb_log::manifest::RepKey =
-    nexdb_log::manifest::RepKey::Projection(ProjectionId::new(0));
+const I1: nexdb_log::manifest::RepKey = nexdb_log::manifest::RepKey::Index(IndexId::new(1));
 
-/// A builder writing real segment and index files (the model's representation at each
+/// A builder writing real index files (the model's representation at each
 /// entry's `written_at`).
 fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
     FixtureBuilder::new(records).derived_files(Arc::new(nexdb_txn::testing::write_derived_file))
@@ -1395,7 +1437,7 @@ fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
 /// The reasons criterion 5 never allows (a fallback that could hide a crash bug; "file read
 /// error" and "replay error" since the code review of item 6, L2 and L3).
 fn assert_no_content_fallback(e: &Engine, what: &str) {
-    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report(), None);
+    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report());
     assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
 }
 
@@ -1406,7 +1448,7 @@ fn check_loaded_representations(e: &Engine, loaded: &[nexdb_log::manifest::RepKe
     let ts = e.visible_ts();
     for key in loaded {
         let (lifecycle, coverage) = match key {
-            RepKey::Projection(p) => (e.projection_lifecycle(*p), e.projection_coverage(*p)),
+            RepKey::Projection(_) => unreachable!("no projections (Phase 25b)"),
             RepKey::Index(i) => (e.index_lifecycle(*i), e.index_coverage(*i)),
         };
         assert_eq!(
@@ -1418,17 +1460,7 @@ fn check_loaded_representations(e: &Engine, loaded: &[nexdb_log::manifest::RepKe
     }
     let wait = std::time::Duration::from_secs(10);
     let tx = e.begin_read_only();
-    if let Some(p) = tx.projection("p0") {
-        if !loaded.contains(&RepKey::Projection(p)) {
-            assert!(e.wait_for_coverage(p, ts, wait), "{what}: {p:?} rebuilt");
-        }
-        assert_eq!(
-            tx.scan_projection(p, None).unwrap(),
-            tx.scan_projected(p, None).unwrap(),
-            "{what}: {p:?}"
-        );
-    }
-    if let Some(i) = tx.index("i0") {
+    for i in ["i0", "i1"].into_iter().filter_map(|name| tx.index(name)) {
         if !loaded.contains(&RepKey::Index(i)) {
             assert!(e.wait_for_index(i, ts, wait), "{what}: {i:?} rebuilt");
         }
@@ -1465,8 +1497,8 @@ fn derived_matrix() -> Vec<DerivedCase> {
                 .system_at(14)
                 .table_at(t(1), 8)
                 .derived_at(I0, 9)
-                .derived_at(P0, 12),
-            loaded: vec![P0, I0],
+                .derived_at(I1, 12),
+            loaded: vec![I0, I1],
             rebuilt: vec![],
         },
         DerivedCase {
@@ -1475,8 +1507,8 @@ fn derived_matrix() -> Vec<DerivedCase> {
                 .system_at(14)
                 .table_at(t(0), 8)
                 .derived_at(I0, 12)
-                .derived_at(P0, 14),
-            loaded: vec![P0, I0],
+                .derived_at(I1, 14),
+            loaded: vec![I0, I1],
             rebuilt: vec![],
         },
         DerivedCase {
@@ -1484,21 +1516,21 @@ fn derived_matrix() -> Vec<DerivedCase> {
             builder: b()
                 .system_at(16)
                 .derived_carried(I0, 13, 15)
-                .derived_carried(P0, 16, 16),
-            loaded: vec![P0, I0],
+                .derived_carried(I1, 16, 16),
+            loaded: vec![I0, I1],
             rebuilt: vec![],
         },
         DerivedCase {
             name: "kind 4 beside a persisted entry",
             builder: b().system_at(14).derived_at(I0, 10),
             loaded: vec![I0],
-            rebuilt: vec![(P0, "rebuild-required")],
+            rebuilt: vec![(I1, "rebuild-required")],
         },
         DerivedCase {
             name: "representation created after the manifest",
             builder: b().system_at(10).derived_at(I0, 8),
             loaded: vec![I0],
-            rebuilt: vec![(P0, "created in the tail")],
+            rebuilt: vec![(I1, "created in the tail")],
         },
     ];
     let torn: Vec<DerivedCase> = cases
@@ -1594,8 +1626,9 @@ fn engine_recovery_with_derived_components_crashed_at_every_operation() {
     );
 }
 
-/// 10 records: t0 at 1, an index on t0 at 3 and a projection on t0 at 4 (two representations
-/// on one table), then updates and deletes.
+/// 10 records: t0 at 1, an index on t0's `v` at 3 and one on its `k` at 4 (two representations
+/// on one table; Phase 25b: the second index in place of the projection), then updates and
+/// deletes.
 fn two_rep_history() -> Vec<Record> {
     vec![
         catalog(1, 1, CatalogChange::CreateTable(def(0))),
@@ -1615,11 +1648,13 @@ fn two_rep_history() -> Vec<Record> {
         catalog(
             4,
             3,
-            CatalogChange::CreateProjection(ProjectionDef {
-                id: ProjectionId::new(0),
-                name: "p0".to_owned(),
+            CatalogChange::CreateIndex(IndexDef {
+                id: IndexId::new(1),
+                name: "i1".to_owned(),
                 table: t(0),
-                columns: vec![ColumnId::new(1)],
+                kind: nexdb_core::IndexKind::Bitmap {
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::ZERO)],
+                },
             }),
         ),
         commit(5, 3, vec![put(0, 1, 1, 1)]),
@@ -1632,9 +1667,9 @@ fn two_rep_history() -> Vec<Record> {
 }
 
 /// Per-writer filtering (item 3 review L3): two derived components on one table at different
-/// points (the index at 5, the projection at 8; the table at 9). A record is applied to a
-/// component only above its own `replay_from`: an injected panic at 7 for the projection never
-/// fires (the projection loads), at 9 it does ("replay panic"); at 7 for the index it does.
+/// points (the index `i0` at 5, `i1` at 8; the table at 9). A record is applied to a
+/// component only above its own `replay_from`: an injected panic at 7 for `i1` never
+/// fires (`i1` loads), at 9 it does ("replay panic"); at 7 for `i0` it does.
 /// Records 6–9 are derived-only (the table holds them).
 #[test]
 fn two_components_on_one_table_skip_what_their_files_hold() {
@@ -1643,23 +1678,15 @@ fn two_components_on_one_table_skip_what_their_files_hold() {
     let builder = derived_builder(records.clone())
         .system_at(9)
         .derived_at(I0, 5)
-        .derived_at(P0, 8);
+        .derived_at(I1, 8);
     for (inject, loaded, panicked) in [
-        (None, vec![P0, I0], None),
-        (
-            Some((RepId::Projection(ProjectionId::new(0)), 7)),
-            vec![P0, I0],
-            None,
-        ),
-        (
-            Some((RepId::Projection(ProjectionId::new(0)), 9)),
-            vec![I0],
-            Some(P0),
-        ),
-        (Some((RepId::Index(IndexId::new(0)), 7)), vec![P0], Some(I0)),
+        (None, vec![I0, I1], None),
+        (Some((RepId::Index(IndexId::new(1)), 7)), vec![I0, I1], None),
+        (Some((RepId::Index(IndexId::new(1)), 9)), vec![I0], Some(I1)),
+        (Some((RepId::Index(IndexId::new(0)), 7)), vec![I1], Some(I0)),
         (
             Some((RepId::Index(IndexId::new(0)), 10)),
-            vec![P0],
+            vec![I1],
             Some(I0),
         ),
     ] {
@@ -1695,7 +1722,7 @@ fn stop_before_with_persisted_derived_entries() {
             .system_at(16)
             .table_at(t(0), 12)
             .derived_at(I0, 9)
-            .derived_at(P0, 14)
+            .derived_at(I1, 14)
             .records_per_segment(2),
         5,
     );
@@ -1707,23 +1734,23 @@ fn stop_before_with_persisted_derived_entries() {
         r.truncated.as_ref().map(|t| t.first_lost),
         Some(Timestamp::new(19))
     );
-    assert_eq!(r.derived_loaded, [P0, I0]);
+    assert_eq!(r.derived_loaded, [I0, I1]);
     assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
-    check_loaded_representations(&e, &[P0, I0], "truncated");
+    check_loaded_representations(&e, &[I0, I1], "truncated");
     let m = e.current_manifest();
     assert_eq!(m.min_replay_from(), Timestamp::new(18));
     drop(e);
     let e = open(&vfs).unwrap();
-    assert_eq!(e.recovery_report().derived_loaded, [P0, I0]);
-    check_loaded_representations(&e, &[P0, I0], "reopened");
+    assert_eq!(e.recovery_report().derived_loaded, [I0, I1]);
+    check_loaded_representations(&e, &[I0, I1], "reopened");
 }
 
-/// S10 and X8 after replay: a file whose `next_sequence` is above the recovered table's (a
+/// X8 after replay: a file whose `next_sequence` is above the recovered table's (a
 /// crafted file: its rows are valid, its header names 100 more sequences than the table ever
 /// had) is dropped to rebuild ("file check"), the other loads, the open succeeds.
 #[test]
 fn a_file_sequence_above_the_recovered_table_rebuilds() {
-    for key in [P0, I0] {
+    for key in [I0, I1] {
         let crafted = move |vfs: &dyn Vfs,
                             id: nexdb_log::files::FileId,
                             k: nexdb_log::manifest::RepKey,
@@ -1740,7 +1767,7 @@ fn a_file_sequence_above_the_recovered_table_rebuilds() {
             .derived_files(Arc::new(crafted))
             .system_at(14)
             .derived_at(I0, 12)
-            .derived_at(P0, 12);
+            .derived_at(I1, 12);
         let e = open(&fixture(&builder, 1)).unwrap();
         let r = e.recovery_report().clone();
         assert_eq!(
@@ -1750,9 +1777,8 @@ fn a_file_sequence_above_the_recovered_table_rebuilds() {
             r.derived_rebuilt
         );
         let (k, why) = &r.derived_rebuilt[0];
-        let rule = if key == P0 { "S10" } else { "X8" };
         assert!(
-            *k == key && why.starts_with(&format!("file check: {rule}: ")),
+            *k == key && why.starts_with("file check: X8: "),
             "{key:?}: {why}"
         );
         assert_eq!(r.derived_loaded.len(), 1);

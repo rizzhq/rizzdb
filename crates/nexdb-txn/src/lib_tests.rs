@@ -143,14 +143,11 @@ fn wait_until_covered_times_out_on_sim_clock() {
         clock: clock.clone(),
         ..EngineConfig::default()
     });
-    let (p, _) = e
-        .create_projection("p", TableId::ZERO, vec![ColumnId::ZERO])
-        .unwrap();
+    let (p, _) = e.create_index("i", TableId::ZERO, ColumnId::ZERO).unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
-            let covered =
-                e.wait_for_coverage(p, e.visible_ts(), std::time::Duration::from_secs(3600));
+            let covered = e.wait_for_index(p, e.visible_ts(), std::time::Duration::from_secs(3600));
             done.store(true, Ordering::Release);
             covered
         });
@@ -498,9 +495,7 @@ fn waiting_during_a_concurrent_maintenance_round() {
         primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
-    let (p, _) = e
-        .create_projection("p", TableId::ZERO, vec![ColumnId::ZERO])
-        .unwrap();
+    let (p, _) = e.create_index("i", TableId::ZERO, ColumnId::ZERO).unwrap();
     let mut tx = e.begin();
     tx.insert(TableId::ZERO, Row::new(vec![Value::Int64(1)]))
         .unwrap();
@@ -508,12 +503,12 @@ fn waiting_during_a_concurrent_maintenance_round() {
     let held = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let mutex = e.rep_mutex(RepId::Projection(p)).unwrap();
+            let mutex = e.rep_mutex(RepId::Index(p)).unwrap();
             let _guard = mutex.lock().unwrap();
             held.wait();
             std::thread::sleep(std::time::Duration::from_millis(50));
         });
         held.wait();
-        assert!(e.wait_for_coverage(p, e.visible_ts(), std::time::Duration::from_secs(1)));
+        assert!(e.wait_for_index(p, e.visible_ts(), std::time::Duration::from_secs(1)));
     });
 }

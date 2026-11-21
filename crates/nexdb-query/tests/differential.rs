@@ -238,7 +238,6 @@ fn config() -> EngineConfig {
             ..DurableConfig::default()
         },
         stream_capacity: 3,
-        block_rows: 4,
         // Phase 13b exit criterion 1: LSM tables with tiny settings (every history freezes,
         // flushes and compacts; `EngineTarget` runs storage work after random commits).
         row_storage: nexdb_txn::RowStorage::Lsm,

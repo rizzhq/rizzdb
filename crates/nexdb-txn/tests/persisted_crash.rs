@@ -1,13 +1,14 @@
 //! Phase 14 work item 8, exit criterion 5: a `SimVfs` crash at every operation index of a
-//! checkpoint that writes a segment and an index file, of a checkpoint that turns a
-//! representation `rebuild-required`, of a checkpoint that raises the representations'
-//! `replay_from` without writing, and of a recovery that loads both files, replays a tail,
+//! checkpoint that writes two index files, of a checkpoint that turns a representation
+//! `rebuild-required`, of a checkpoint that raises the representations' `replay_from` without
+//! writing, and of a recovery that loads both files, replays a tail,
 //! settles a loaded dirty set and re-persists while rule A holds its LSM table below the
 //! representations. After every crash the recovery equals the model (the operation changes no
 //! rows), loads exactly the representations the durable manifest persisted, never falls back
 //! for a file check, a read error, a replay panic or error or a settle read error, and the
 //! representations answer forced queries like the row store; the next recovery that writes a
-//! manifest leaves exactly the referenced files.
+//! manifest leaves exactly the referenced files. Phase 25b (ADR 0035): the second
+//! representation is a bitmap index `J (k)` in place of the projection `P (k, v)`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -16,18 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, ProjectionId, Row, TableDefInput, TableId, Timestamp,
-    Value,
+    ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::manifest::{DerivedState, RepKey, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RepId, RowStorage, TestHooks};
 
 const WAIT: Duration = Duration::from_secs(10);
-const P: ProjectionId = ProjectionId::ZERO;
 const I: IndexId = IndexId::ZERO;
-const KP: RepKey = RepKey::Projection(P);
+const J: IndexId = IndexId::new(1);
 const KI: RepKey = RepKey::Index(I);
+const KJ: RepKey = RepKey::Index(J);
 
 fn table(name: &str) -> TableDefInput {
     let col = |name: &str| ColumnDef {
@@ -101,12 +101,11 @@ fn rows_of(e: &EngineInner, t: TableId) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Waits until the projection and the index cover `visible_ts` (no executor: maintenance runs
-/// in the waits).
+/// Waits until both indexes cover `visible_ts` (no executor: maintenance runs in the waits).
 fn attach(e: &EngineInner) {
     let ts = e.visible_ts();
-    assert!(e.wait_for_coverage(P, ts, WAIT));
     assert!(e.wait_for_index(I, ts, WAIT));
+    assert!(e.wait_for_index(J, ts, WAIT));
 }
 
 fn derived(e: &EngineInner, key: RepKey) -> DerivedState {
@@ -124,8 +123,8 @@ struct Expected {
     u: Vec<(i64, i64)>,
 }
 
-/// A database with tables `t` (rows 0..40) and `u` (rows 0..5), the projection `P (k, v)` and
-/// the index `I (v)` on `t`, attached, and one checkpoint that persisted both.
+/// A database with tables `t` (rows 0..40) and `u` (rows 0..5), the indexes `I (v)` and
+/// `J (k)` on `t`, attached, and one checkpoint that persisted both.
 fn base(seed: u64, inject: Option<(RepId, Timestamp)>) -> (SimVfs, Engine, TableId, TableId) {
     let vfs = SimVfs::new(seed);
     let e = Engine::create(shared(&vfs), config(inject)).unwrap();
@@ -133,19 +132,18 @@ fn base(seed: u64, inject: Option<(RepId, Timestamp)>) -> (SimVfs, Engine, Table
     let (u, _) = e.create_table(table("u")).unwrap();
     put(&e, t, 0..40, 0);
     put(&e, u, 0..5, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
+    e.create_index("j", t, ColumnId::ZERO).unwrap();
     attach(&e);
     e.checkpoint().unwrap();
-    assert!(matches!(derived(&e, KP), DerivedState::Persisted(_)));
     assert!(matches!(derived(&e, KI), DerivedState::Persisted(_)));
+    assert!(matches!(derived(&e, KJ), DerivedState::Persisted(_)));
     (vfs, e, t, u)
 }
 
 /// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]).
 fn assert_no_content_fallback(e: &EngineInner, what: &str) {
-    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report(), None);
+    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report());
     assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
 }
 
@@ -163,39 +161,36 @@ fn check(e: &EngineInner, persisted: &BTreeSet<RepKey>, expected: &Expected, wha
     let loaded: BTreeSet<RepKey> = r.derived_loaded.iter().copied().collect();
     assert_eq!(&loaded, persisted, "{what}: {:?}", r.derived_rebuilt);
     let ts = e.visible_ts();
-    if loaded.contains(&KP) {
-        assert_eq!(
-            e.projection_lifecycle(P),
-            Some(nexdb_txn::Lifecycle::Attached),
-            "{what}"
-        );
-        assert_eq!(
-            e.projection_coverage(P).map(|c| c.upper),
-            Some(ts),
-            "{what}"
-        );
-    }
-    if loaded.contains(&KI) {
-        assert_eq!(
-            e.index_lifecycle(I),
-            Some(nexdb_txn::Lifecycle::Attached),
-            "{what}"
-        );
-        assert_eq!(e.index_coverage(I).map(|c| c.upper), Some(ts), "{what}");
+    for (key, i) in [(KI, I), (KJ, J)] {
+        if loaded.contains(&key) {
+            assert_eq!(
+                e.index_lifecycle(i),
+                Some(nexdb_txn::Lifecycle::Attached),
+                "{what}: {key:?}"
+            );
+            assert_eq!(
+                e.index_coverage(i).map(|c| c.upper),
+                Some(ts),
+                "{what}: {key:?}"
+            );
+        }
     }
     attach(e);
     let tx = e.begin_read_only();
-    assert_eq!(
-        tx.scan_projection(P, None).unwrap(),
-        tx.scan_projected(P, None).unwrap(),
-        "{what}: projection"
-    );
     for v in 0..12 {
         let v = Value::Int64(v);
         assert_eq!(
             tx.index_lookup(I, &v).unwrap(),
             tx.lookup_by_scan(I, &v).unwrap(),
             "{what}: index lookup of {v:?}"
+        );
+    }
+    for k in [0, 7, 39, 100] {
+        let k = Value::Int64(k);
+        assert_eq!(
+            tx.index_lookup(J, &k).unwrap(),
+            tx.lookup_by_scan(J, &k).unwrap(),
+            "{what}: index lookup of key {k:?}"
         );
     }
 }
@@ -276,8 +271,8 @@ fn expected(e: &EngineInner, t: TableId, u: TableId) -> Expected {
     }
 }
 
-/// A checkpoint that writes a new segment file and a new index file (both changed since the
-/// base checkpoint; `checkpoint_flushing` forces the write), replacing the old ones.
+/// A checkpoint that writes two new index files (both changed since the base checkpoint;
+/// `checkpoint_flushing` forces the write), replacing the old ones.
 #[test]
 fn a_checkpoint_writing_both_files_crashed_at_every_operation() {
     let fixture = || {
@@ -294,31 +289,27 @@ fn a_checkpoint_writing_both_files_crashed_at_every_operation() {
     let files = |e: &EngineInner| {
         let m = e.current_manifest();
         (
-            m.derived[&KP].persisted().unwrap().file,
             m.derived[&KI].persisted().unwrap().file,
+            m.derived[&KJ].persisted().unwrap().file,
         )
     };
     let old = files(&e);
     e.checkpoint_flushing().unwrap();
     let after = e.checkpoint_stats();
     assert!(
-        after.segment_bytes > before.segment_bytes,
-        "a segment file was written"
-    );
-    assert!(
         after.index_bytes > before.index_bytes,
-        "an index file was written"
+        "index files were written"
     );
     let new = files(&e);
     assert!(old.0 != new.0 && old.1 != new.1, "both files replaced");
     drop(e);
-    crash_at_every_operation("checkpoint writing .seg and .idx", &fixture, &|_, e| {
+    crash_at_every_operation("checkpoint writing two .idx", &fixture, &|_, e| {
         let _ = e.unwrap().checkpoint_flushing();
     });
 }
 
 /// A checkpoint that turns the index `rebuild-required` (disconnected by an injected panic in
-/// its apply, no executor, so no handover re-attaches it first) and writes the projection.
+/// its apply, no executor, so no handover re-attaches it first) and writes the other index.
 #[test]
 fn a_checkpoint_turning_one_rebuild_required_crashed_at_every_operation() {
     let failing = || {
@@ -342,7 +333,7 @@ fn a_checkpoint_turning_one_rebuild_required_crashed_at_every_operation() {
     let e = e.unwrap();
     e.checkpoint_flushing().unwrap();
     assert_eq!(derived(&e, KI), DerivedState::RebuildRequired);
-    assert!(matches!(derived(&e, KP), DerivedState::Persisted(_)));
+    assert!(matches!(derived(&e, KJ), DerivedState::Persisted(_)));
     drop(e);
     crash_at_every_operation(
         "checkpoint turning the index rebuild-required",
@@ -368,14 +359,14 @@ fn a_checkpoint_raising_crashed_at_every_operation() {
     let (_, e, _) = fixture();
     let e = e.unwrap();
     let old = (
-        *derived(&e, KP).persisted().unwrap(),
         *derived(&e, KI).persisted().unwrap(),
+        *derived(&e, KJ).persisted().unwrap(),
     );
     let before = e.checkpoint_stats();
     e.checkpoint_flushing().unwrap();
     let new = (
-        *derived(&e, KP).persisted().unwrap(),
         *derived(&e, KI).persisted().unwrap(),
+        *derived(&e, KJ).persisted().unwrap(),
     );
     assert_eq!(
         (new.0.file, new.1.file),
@@ -384,11 +375,7 @@ fn a_checkpoint_raising_crashed_at_every_operation() {
     );
     assert!(new.0.replay_from > old.0.replay_from && new.1.replay_from > old.1.replay_from);
     let after = e.checkpoint_stats();
-    assert_eq!(
-        (after.segment_bytes, after.index_bytes),
-        (before.segment_bytes, before.index_bytes),
-        "nothing written"
-    );
+    assert_eq!(after.index_bytes, before.index_bytes, "nothing written");
     drop(e);
     crash_at_every_operation("checkpoint raising both", &fixture, &|_, e| {
         let _ = e.unwrap().checkpoint_flushing();
@@ -411,9 +398,8 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
         put(&e, u, 0..5, 0);
         e.checkpoint().unwrap();
         put(&e, t, 40..50, 0);
-        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-            .unwrap();
         e.create_index("i", t, ColumnId::new(1)).unwrap();
+        e.create_index("j", t, ColumnId::ZERO).unwrap();
         attach(&e);
         // Changed index values under no GC: the index file's dirty set holds them.
         for k in 0..15 {
@@ -423,8 +409,8 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
         let m = e.current_manifest();
         let rep_from = m.derived[&KI].replay_from().expect("the index persisted");
         assert!(
-            m.derived[&KP].replay_from().is_some(),
-            "the projection persisted"
+            m.derived[&KJ].replay_from().is_some(),
+            "the second index persisted"
         );
         let TableComponent::Lsm(entry) = &m.tables[&t] else {
             panic!("an LSM table")
@@ -444,7 +430,7 @@ fn a_recovery_loading_replaying_settling_repersisting_crashed_at_every_operation
     let (vfs, _, _) = fixture();
     let e = Engine::open(shared(&vfs), config(None)).unwrap();
     let r = e.recovery_report();
-    assert_eq!(r.derived_loaded, [KP, KI]);
+    assert_eq!(r.derived_loaded, [KI, KJ]);
     assert!(r.replayed > 0, "a tail replayed");
     assert!(r.settle_rows > 0, "a dirty set settled");
     assert!(r.checkpointed, "re-persisted");
@@ -471,12 +457,11 @@ fn a_13b_database_rebuilds_then_persists_its_representations() {
     let e = Engine::create(shared(&vfs), config(None)).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     put(&e, t, 0..40, 0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
+    e.create_index("j", t, ColumnId::ZERO).unwrap();
     e.checkpoint().unwrap(); // before the builds ran: no executor, nothing attached
-    assert_eq!(derived(&e, KP), DerivedState::RebuildRequired);
     assert_eq!(derived(&e, KI), DerivedState::RebuildRequired);
+    assert_eq!(derived(&e, KJ), DerivedState::RebuildRequired);
     put(&e, t, 0..10, 3);
     let rows = rows_of(&e, t);
     drop(e);
@@ -487,36 +472,30 @@ fn a_13b_database_rebuilds_then_persists_its_representations() {
     assert_eq!(
         r.derived_rebuilt,
         [
-            (KP, "rebuild-required".to_owned()),
-            (KI, "rebuild-required".to_owned())
+            (KI, "rebuild-required".to_owned()),
+            (KJ, "rebuild-required".to_owned())
         ]
     );
     assert_eq!(rows_of(&e, t), rows);
     attach(&e);
     assert_eq!(
-        e.projection_stats()
-            .builds
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-    assert_eq!(
         e.index_stats()
             .builds
             .load(std::sync::atomic::Ordering::Relaxed),
-        1
+        2
     );
     e.checkpoint().unwrap();
-    assert!(matches!(derived(&e, KP), DerivedState::Persisted(_)));
     assert!(matches!(derived(&e, KI), DerivedState::Persisted(_)));
+    assert!(matches!(derived(&e, KJ), DerivedState::Persisted(_)));
     drop(e);
 
     let e = Engine::open(shared(&vfs), config(None)).unwrap();
     let r = e.recovery_report();
-    assert_eq!(r.derived_loaded, [KP, KI]);
+    assert_eq!(r.derived_loaded, [KI, KJ]);
     assert!(r.derived_rebuilt.is_empty());
     assert_eq!(rows_of(&e, t), rows);
     assert_eq!(
-        e.projection_stats()
+        e.index_stats()
             .builds
             .load(std::sync::atomic::Ordering::Relaxed),
         0

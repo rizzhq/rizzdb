@@ -24,8 +24,8 @@ use std::ops::Bound;
 use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{
-    Batch, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row, RowId, SnapshotInterval,
-    TableId, Timestamp, Value,
+    Batch, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, SnapshotInterval, TableId,
+    Timestamp, Value,
 };
 #[cfg(test)]
 use nexdb_log::RowMutation;
@@ -317,13 +317,8 @@ pub struct IndexStats {
     pub rows_cleaned: AtomicUsize,
     /// Candidates in the dirty set, rechecked against the row store (Phase 7c).
     pub rechecked: AtomicUsize,
-    /// Index scans whose columns came from a projection.
-    pub projection_fetches: AtomicUsize,
-    /// Index scans whose columns came from the row store.
+    /// Index scans whose columns came from the table's store (Phase 25b: the only source).
     pub store_fetches: AtomicUsize,
-    /// Projection fetches that found a row missing (index and projection disagree); the scan
-    /// then read the row store. Expected 0.
-    pub fetch_fallbacks: AtomicUsize,
     /// Phase 24 (spec exit 3): index roots captured by `Txn::bitmap_estimate` and
     /// `Txn::facet_candidates_estimate`, one per root (the planner's plan-time cost; a query
     /// the primary-key or ordered-index rule answers captures none).
@@ -2676,8 +2671,8 @@ impl Txn<'_> {
     }
 
     /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
-    /// (Phase 7c spec, "Index scan returning a batch"): values come from a projection that
-    /// covers the snapshot and holds every column, else from the row store; no row is cloned.
+    /// (Phase 7c spec, "Index scan returning a batch"): values come from the table's store
+    /// (Phase 25b: no projection fetch source); no row is cloned.
     pub(crate) fn index_scan_unguarded(
         &self,
         i: IndexId,
@@ -2688,26 +2683,10 @@ impl Txn<'_> {
         let def = self.index_query(i, Some(value))?;
         let captured = self.index_capture(&def, wait)?;
         let table = self.table_def(def.table)?;
-        let projections: Vec<ProjectionDef> = self
-            .projections_of(def.table)
-            .into_iter()
-            .filter(|p| columns.iter().all(|c| p.columns.contains(c)))
-            .collect();
-        // A projection that covers the snapshot now (checked under its lock, released): if
-        // there is none, the authority pass that rechecks also fetches the values.
-        let covering = projections.iter().any(|p| self.projection_covers(p.id));
         let authority = self.reader_of(def.table);
         let ids = self.committed_matches(&def, &captured, value, &*authority)?;
         // No columns: the exact ids are the answer.
-        let from_store = (!covering || columns.is_empty())
-            .then(|| self.fetch_from_store(&*authority, &table, &ids, columns));
-        let committed = match from_store {
-            Some(batch) => batch?,
-            None => match self.fetch_from_projections(&projections, &ids, columns) {
-                Some(batch) => batch,
-                None => self.fetch_from_store(&*authority, &table, &ids, columns)?,
-            },
-        };
+        let committed = self.fetch_from_store(&*authority, &table, &ids, columns)?;
         debug_assert_eq!(committed.row_ids, ids);
         let own = self.own_matches(&def, value);
         Ok(merge_batch(committed, &own, &table, columns))

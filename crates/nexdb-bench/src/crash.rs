@@ -2,7 +2,8 @@
 //! and maintenance until a halt, the file system crashes, the engine recovers and continues.
 //! Each recovery must land on the last acknowledged commit `A`, or on `A + 1` when the commit in
 //! flight had an unknown outcome; contents are compared by key (RowIds of lost inserts may
-//! differ), and the rebuilt projection and index must answer like the row store.
+//! differ), and the rebuilt index must answer like the row store (Phase 25b: the projection
+//! `items_p` is deleted; the forced table-columns aggregate is checked instead).
 //!
 //! With `--storage lsm` (Phase 13b exit criterion 3) the table is an LSM table with tiny
 //! settings (memtable 4 KiB, run target 16 KiB, L0 trigger 2), the driver also runs storage
@@ -26,7 +27,8 @@
 //! `lines` table, keyed `(order, line)` with `Decimal`, `Date` and `Timestamp` columns: two
 //! lines keyed by the commit's timestamp, or a patch of an earlier line. Every recovery checks
 //! `lines` by key order, point reads and a prefix range against the recovered prefix of those
-//! writes; a projection rebuilt at a patch in its derived-only replay (decision 10) is allowed.
+//! writes (Phase 25b: no representation is rebuilt at a patch in its derived-only replay; the
+//! projection that was, decision 10, is deleted).
 //!
 //! Phase 23 (item 11): the setup adds a non-unique ordered `items(category, value)` and a unique
 //! `lines(price)`, and a separate stream creates and drops a run-time ordered index (one of
@@ -52,7 +54,7 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::data::{ITEMS, Zipf, gen_row};
 use crate::shadow::{Change, Commit, change_of};
-use crate::workload::{INDEX, PROJECTION, engine_config, setup};
+use crate::workload::{INDEX, engine_config, setup};
 
 /// Outcomes of a crash loop.
 #[derive(Debug, Default)]
@@ -87,7 +89,7 @@ pub struct CrashStats {
     pub interleaved_commits: usize,
     /// Recoveries that re-persisted (each checked for content equality like a checkpoint).
     pub repersists: usize,
-    /// Phase 14 content equality (exit criterion 2): persisted segment and index files decoded
+    /// Phase 14 content equality (exit criterion 2): persisted index files decoded
     /// and checked against the shadow state at their `written_at`, after every checkpoint and
     /// every recovery (the files it loaded or its re-persist wrote).
     pub derived_files_checked: usize,
@@ -103,8 +105,6 @@ pub struct CrashStats {
     pub async_lost: usize,
     /// Phase 20: recoveries that found a torn group (valid frames after the tear).
     pub torn_groups: usize,
-    /// Phase 22: projections rebuilt at a patch in their derived-only replay (decision 10).
-    pub patch_rebuilds: usize,
     /// Phase 22: `lines` rows checked after recoveries (composite keys, new types, patches).
     pub lines_checked: usize,
     /// Phase 22: acknowledged `items` patches (`Txn::update_columns`).
@@ -154,7 +154,6 @@ fn check_derived(
     validator: &ShadowValidator,
     previous: Option<&ShadowValidator>,
     states: &mut FileStates,
-    block_rows: usize,
     stats: &mut CrashStats,
 ) {
     let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
@@ -165,9 +164,8 @@ fn check_derived(
             .or_else(|| states.get(&ts).cloned())
     };
     let mutated_in = |t, id, after, upto| validator.mutated_in(t, id, after, upto);
-    let checked =
-        nexdb_txn::testing::check_derived_files_with(&shared, block_rows, &rows_at, &mutated_in)
-            .unwrap_or_else(|e| panic!("content equality of a derived file: {e}"));
+    let checked = nexdb_txn::testing::check_derived_files_with(&shared, &rows_at, &mutated_in)
+        .unwrap_or_else(|e| panic!("content equality of a derived file: {e}"));
     let held: BTreeSet<Timestamp> = checked.iter().map(|(_, at, _)| *at).collect();
     for at in &held {
         if !states.contains_key(at)
@@ -203,11 +201,9 @@ fn recovered_entries(
     (recovered, persisted)
 }
 
-/// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]); a
-/// projection's rebuild at a patch in its derived-only range of `recovered` is designed.
-fn assert_no_content_fallback(engine: &Engine, recovered: &nexdb_txn::testing::RecoveredManifest) {
-    let fallbacks =
-        nexdb_txn::testing::content_fallbacks(engine.recovery_report(), Some(recovered));
+/// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]).
+fn assert_no_content_fallback(engine: &Engine) {
+    let fallbacks = nexdb_txn::testing::content_fallbacks(engine.recovery_report());
     assert!(fallbacks.is_empty(), "rebuilt after a crash: {fallbacks:?}");
 }
 
@@ -239,10 +235,6 @@ fn engine_contents(engine: &Engine) -> Contents {
 fn check_representations(engine: &Engine, expected: &Contents) {
     let ts = engine.visible_ts();
     let wait = Duration::from_secs(60);
-    assert!(
-        engine.wait_for_coverage(PROJECTION, ts, wait),
-        "projection rebuilt"
-    );
     assert!(engine.wait_for_index(INDEX, ts, wait), "index rebuilt");
     // Per category: count, SUM(value) (`None` if all values are NULL), keys.
     let mut per_category: BTreeMap<Arc<str>, (i64, Option<i64>, BTreeSet<i64>)> = BTreeMap::new();
@@ -1123,7 +1115,6 @@ pub fn crash_loop_durability(
     let mut next_id = rows;
     let mut stats = CrashStats::default();
     let mut checked = 0;
-    let block_rows = crash_config(storage, preallocate).block_rows;
     let mut file_states = FileStates::new();
     check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
     for _ in 0..iterations {
@@ -1268,14 +1259,7 @@ pub fn crash_loop_durability(
                         panic!("checkpoint at {ts} differs from the state at its visible_ts: {e}")
                     }
                 }
-                check_derived(
-                    &vfs,
-                    &validator,
-                    None,
-                    &mut file_states,
-                    block_rows,
-                    &mut stats,
-                );
+                check_derived(&vfs, &validator, None, &mut file_states, &mut stats);
                 checked = engine.current_manifest().n;
                 stats.installs_checked += 1;
                 stats.checkpoints += 1;
@@ -1542,39 +1526,22 @@ pub fn crash_loop_durability(
         }
         drop(engine);
         vfs = vfs.crash(rng.random());
-        let (recovered, persisted) = recovered_entries(&vfs);
+        let (_, persisted) = recovered_entries(&vfs);
         engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage, preallocate))
             .expect("recover");
         // Phase 14 exit criterion 5: the representations the chosen manifest persisted are
         // loaded and attached when `open` returns; no forbidden fallback.
-        assert_no_content_fallback(&engine, &recovered);
+        assert_no_content_fallback(&engine);
         let loaded: BTreeSet<_> = engine
             .recovery_report()
             .derived_loaded
             .iter()
             .copied()
             .collect();
-        // Phase 22 (decision 10): a projection is rebuilt at a patch in its derived-only
-        // replay; every other persisted representation loads.
-        let patch_rebuilt: BTreeSet<_> = engine
-            .recovery_report()
-            .derived_rebuilt
-            .iter()
-            .filter(|(_, why)| why.ends_with(nexdb_txn::testing::PATCH_IN_DERIVED_REPLAY))
-            .map(|(key, _)| *key)
-            .collect();
-        assert!(
-            patch_rebuilt
-                .iter()
-                .all(|k| matches!(k, nexdb_log::manifest::RepKey::Projection(_))),
-            "only projections are rebuilt at a patch: {patch_rebuilt:?}"
-        );
-        stats.patch_rebuilds += patch_rebuilt.len();
+        // Every persisted representation loads (Phase 25b: the projection rebuilt at a patch
+        // in its derived-only replay, Phase 22 decision 10, is deleted).
         assert_eq!(
-            loaded
-                .union(&patch_rebuilt)
-                .copied()
-                .collect::<BTreeSet<_>>(),
+            loaded,
             persisted,
             "loaded representations: {:?}",
             engine.recovery_report().derived_rebuilt
@@ -1609,7 +1576,6 @@ pub fn crash_loop_durability(
             &validator,
             Some(&previous),
             &mut file_states,
-            block_rows,
             &mut stats,
         );
         drop(previous);
@@ -1687,8 +1653,7 @@ pub struct RecoveryTimes {
     pub bytes: usize,
     /// `Engine::open` (checkpoint load, WAL replay, re-persist).
     pub open: Duration,
-    /// Rebuilding the projection and the index after recovery (one maintenance round builds
-    /// both).
+    /// Rebuilding the index after recovery.
     pub rebuild: Duration,
 }
 
@@ -1725,7 +1690,6 @@ pub fn recovery_times(rows: i64, tail: usize, seed: u64) -> RecoveryTimes {
     let ts = engine.visible_ts();
     let wait = Duration::from_secs(600);
     let t = Instant::now();
-    assert!(engine.wait_for_coverage(PROJECTION, ts, wait));
     assert!(engine.wait_for_index(INDEX, ts, wait));
     let rebuild = t.elapsed();
     RecoveryTimes {
@@ -1742,16 +1706,15 @@ pub fn recovery_times(rows: i64, tail: usize, seed: u64) -> RecoveryTimes {
 pub struct RecoveryOpen {
     /// `Engine::open`.
     pub open: Duration,
-    /// From the start of `open` until both representations cover `visible_ts` (the criterion's
-    /// figure).
+    /// From the start of `open` until the index covers `visible_ts` (the criterion's figure).
     pub covered: Duration,
     /// Representations loaded at open, and rebuilt (with the reason).
     pub loaded: usize,
     /// Representations rebuilt after open, with the reason.
     pub rebuilt: Vec<String>,
-    /// `ProjectionStats::builds` + `IndexStats::builds` after the representations covered.
+    /// `IndexStats::builds` after the index covered.
     pub builds: usize,
-    /// Segment and index file bytes the loads read, and the load time.
+    /// Index file bytes the loads read, and the load time.
     pub bytes_read: u64,
     /// Loading the derived files.
     pub load: Duration,
@@ -1791,18 +1754,13 @@ fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> R
     let open = t.elapsed();
     let ts = engine.visible_ts();
     let wait = Duration::from_secs(600);
-    assert!(engine.wait_for_coverage(PROJECTION, ts, wait));
     assert!(engine.wait_for_index(INDEX, ts, wait));
     let covered = t.elapsed();
     let report = engine.recovery_report();
     let builds = engine
-        .projection_stats()
+        .index_stats()
         .builds
-        .load(std::sync::atomic::Ordering::Relaxed)
-        + engine
-            .index_stats()
-            .builds
-            .load(std::sync::atomic::Ordering::Relaxed);
+        .load(std::sync::atomic::Ordering::Relaxed);
     RecoveryOpen {
         open,
         covered,
@@ -1823,10 +1781,10 @@ fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> R
 }
 
 /// Phase 14 exit criterion 3, measured: the L1 table (`rows` rows, LSM storage, `SimVfs`) with
-/// its projection and index, closed after `checkpoint_flushing()` (nothing replayed, no
-/// re-persist in the timed path), opened twice from the same durable state: once loading the
-/// representations, once with `TestHooks::load_representations = false`. Each figure is the
-/// time from `open` until both representations cover `visible_ts`.
+/// its index (Phase 25b: no projection), closed after `checkpoint_flushing()` (nothing
+/// replayed, no re-persist in the timed path), opened twice from the same durable state: once
+/// loading the representations, once with `TestHooks::load_representations = false`. Each figure is
+/// the time from `open` until the index covers `visible_ts`.
 ///
 /// With `dirty_updates > 0` (the large-D run, no target): a read-only snapshot is held while
 /// that many single-row category updates of random keys commit (100 per transaction) and while
@@ -1877,7 +1835,7 @@ pub fn recovery_loaded_vs_rebuilt(
     drop(engine);
     let loaded = open_and_cover(&vfs, seed, true, storage);
     assert!(
-        loaded.rebuilt.is_empty() && loaded.loaded == 2 && loaded.builds == 0,
+        loaded.rebuilt.is_empty() && loaded.loaded == 1 && loaded.builds == 0,
         "the loaded open rebuilt: {loaded:?}"
     );
     let rebuilt = open_and_cover(&vfs, seed, false, storage);

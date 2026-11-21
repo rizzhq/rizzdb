@@ -221,7 +221,7 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
     let (rid, _) = tx.get_by_pk(t, &[Value::Int64(2)]).unwrap().unwrap();
     tx.delete(t, rid).unwrap();
     tx.commit().unwrap();
-    e.create_projection("p", t, vec![ColumnId::new(1)]).unwrap();
+    e.create_index("j", t, ColumnId::ZERO).unwrap();
     e.checkpoint().unwrap();
     let m2 = e.current_manifest();
     assert_ne!(
@@ -232,7 +232,7 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
     assert_eq!(m2.derived.len(), 2, "rebuild-required entries");
     let names = vfs.list().unwrap();
     let sys = read_system_file(&vfs, &names, &m2.system.file.unwrap(), m2.checkpoint_ts).unwrap();
-    assert_eq!(sys.history.records().len(), 3, "table, index, projection");
+    assert_eq!(sys.history.records().len(), 3, "table and two indexes");
     let (_, state) = manifest_state(&shared(&vfs)).unwrap();
     assert_eq!(sys.next_txn_id, state.next_txn_id);
     let rows: BTreeMap<RowId, (Timestamp, Row)> = e

@@ -2,10 +2,10 @@
 //! exit criterion 8): over a workload that exercises every bounded operation on a table larger
 //! than 3 N rows, no hold outside the commit section reports more than N = 1 024 work items,
 //! for every lock class but `Commit`, and every commit-section install of the synchronous
-//! representations (handover tail, follower tail, tail seal, run-merge install, prune
-//! install) handles at most N items, each exercised. No executor; one phase commits from a
-//! second thread so handovers and swaps meet concurrent commits (ADR 0011: real threads in
-//! tests).
+//! representations (handover tail, prune install) handles at most N items, each exercised. No
+//! executor; one phase commits from a second thread so handovers meet concurrent commits (ADR
+//! 0011: real threads in tests). Phase 25b (ADR 0035): the projection, its swaps (follower
+//! tails), tail seals and run-merge installs are deleted; a second index takes its place.
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
@@ -48,29 +48,27 @@ fn maintain(e: &Engine) {
 
 /// Every read path at the transaction's snapshot.
 fn read_everything(tx: &nexdb_txn::Txn<'_>) {
-    let p = nexdb_core::ProjectionId::ZERO;
-    let i = nexdb_core::IndexId::ZERO;
+    let (i, j) = (nexdb_core::IndexId::ZERO, nexdb_core::IndexId::new(1));
     assert!(!tx.scan(T).unwrap().is_empty());
     let all = nexdb_core::KeyRange::all();
     tx.scan_range(T, &all).unwrap();
     tx.get_by_pk(T, &[Value::Int64(5)]).unwrap();
-    tx.scan_projection(p, None).unwrap();
-    tx.scan_projected(p, None).unwrap();
+    tx.scan_table_columns(T, &[ColumnId::ZERO, ColumnId::new(2)], None)
+        .unwrap();
     tx.index_lookup(i, &Value::Int64(1)).unwrap();
     tx.facet_counts(i).unwrap();
+    tx.index_lookup(j, &Value::Int64(1)).unwrap();
+    tx.facet_counts(j).unwrap();
 }
 
 /// The `SyncStats` maxima of commit-section installs (Phase 11 spec, "Lock-hold invariant").
 #[derive(Debug, Default, Clone, Copy)]
 struct Installs {
     attach_records: u64,
-    follower_tail: u64,
-    seal: u64,
-    run_install: u64,
     prune_codes: u64,
     prune_containers: u64,
-    /// Forced (more than N) registrations and attaches (code review of items 6 and 7,
-    /// finding 2): expected 0 at this pace.
+    /// Forced (more than N) attaches (code review of items 6 and 7, finding 2): expected 0 at
+    /// this pace.
     forced: u64,
 }
 
@@ -80,21 +78,15 @@ impl Installs {
         let l = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
         Self {
             attach_records: l(&s.max_attach_records),
-            follower_tail: l(&s.max_follower_tail),
-            seal: l(&s.max_seal),
-            run_install: l(&s.max_run_install),
             prune_codes: l(&s.max_prune_install),
             prune_containers: l(&s.max_prune_containers),
-            forced: l(&s.forced_registrations) + l(&s.forced_attaches),
+            forced: l(&s.forced_attaches),
         }
     }
 
     fn max(self, o: Self) -> Self {
         Self {
             attach_records: self.attach_records.max(o.attach_records),
-            follower_tail: self.follower_tail.max(o.follower_tail),
-            seal: self.seal.max(o.seal),
-            run_install: self.run_install.max(o.run_install),
             prune_codes: self.prune_codes.max(o.prune_codes),
             prune_containers: self.prune_containers.max(o.prune_containers),
             forced: self.forced + o.forced,
@@ -105,9 +97,6 @@ impl Installs {
     fn assert_bounded(&self, bound: u64) {
         for (name, v) in [
             ("attach records", self.attach_records),
-            ("follower tail", self.follower_tail),
-            ("seal", self.seal),
-            ("run-merge install", self.run_install),
             ("prune install codes", self.prune_codes),
         ] {
             assert!((1..=bound).contains(&v), "{name}: {v} (bound {bound})");
@@ -117,7 +106,7 @@ impl Installs {
             "prune install containers: {}",
             self.prune_containers
         );
-        assert_eq!(self.forced, 0, "forced registrations or attaches");
+        assert_eq!(self.forced, 0, "forced attaches");
     }
 }
 
@@ -133,8 +122,7 @@ fn maintain_until(e: &Engine, mut done: impl FnMut() -> bool) {
 }
 
 /// While a second thread commits single-row updates: index rebuilds (handover attach with a
-/// tail), compactions and forced rewrites (follower registrations with a tail), and GC, until
-/// both tails were nonempty at least once.
+/// tail) and GC, until the tail was nonempty at least once.
 fn under_commits(e: &Engine, ids: &[RowId]) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let stop = AtomicBool::new(false);
@@ -169,28 +157,21 @@ fn under_commits(e: &Engine, ids: &[RowId]) {
                 round += 1;
             }
         });
-        let p = nexdb_core::ProjectionId::ZERO;
         let i = nexdb_core::IndexId::ZERO;
         let attached = |e: &Engine| e.index_lifecycle(i) == Some(nexdb_txn::Lifecycle::Attached);
         for _ in 0..200 {
             let s = Installs::of(e);
-            if s.attach_records > 0 && s.follower_tail > 0 {
+            if s.attach_records > 0 {
                 break;
             }
             e.rebuild_index(i);
             maintain_until(e, || attached(e));
-            let before = e.projection_stats().compactions.load(Relaxed);
-            e.compact(p);
-            maintain_until(e, || {
-                e.projection_stats().compactions.load(Relaxed) > before
-            });
             e.gc();
-            assert!(e.rewrite_projection(p), "a forced rewrite installs");
         }
         stop.store(true, Relaxed);
     });
     let s = Installs::of(e);
-    assert!(s.attach_records > 0 && s.follower_tail > 0, "{s:?}");
+    assert!(s.attach_records > 0, "{s:?}");
 }
 
 /// The workload of the spec's CI assertion; returns the lock statistics and the
@@ -226,17 +207,12 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
         .map(|k| tx.insert(T, row(k, 0)).unwrap())
         .collect();
     tx.commit().unwrap();
-    e.create_projection(
-        "p",
-        T,
-        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-    )
-    .unwrap();
     e.create_index("i", T, ColumnId::new(1)).unwrap();
+    e.create_index("j", T, ColumnId::new(2)).unwrap();
     maintain(&e); // builds (chunked reads at a pin)
     let old = e.begin_read_only();
     // Two update rounds over every row (one row per commit for the second, so the
-    // projection and index pumps see many records), and deletes of a third.
+    // index pumps see many records), and deletes of a third.
     let mut tx = e.begin();
     for (k, id) in ids.iter().enumerate() {
         tx.update(T, *id, row(k as i64, 1)).unwrap();
@@ -258,26 +234,21 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     read_everything(&middle);
     read_everything(&e.begin_read_only());
     read_everything(&e.begin());
-    // GC with pins held, then released: multi-batch passes of authority, delta and index.
+    // GC with pins held, then released: multi-batch passes of authority and indexes.
     e.gc();
     drop(old);
     e.gc();
     read_everything(&middle);
     drop(middle);
     e.gc();
-    // A compaction (one task step), more GC.
-    e.compact(nexdb_core::ProjectionId::ZERO);
-    maintain(&e);
-    e.gc();
-    read_everything(&e.begin_read_only());
-    // Handovers, swaps and rewrites under concurrent commits (tails), then a final GC.
+    // Handovers under concurrent commits (tails), then a final GC.
     under_commits(&e, &ids);
     maintain(&e);
     e.gc();
     read_everything(&e.begin_read_only());
     e.checkpoint().unwrap();
-    // Phase 14 exit criterion 8 (CI part): the capture decided the attached projection and
-    // index in the commit section, one step per table and representation (the count of
+    // Phase 14 exit criterion 8 (CI part): the capture decided the two attached indexes in the
+    // commit section, one step per table and representation (the count of
     // decisions; that a step's cost does not depend on the data is checked by allocation
     // counts in `nexdb-bench/tests/capture_bound.rs`, code review of item 5a, L1), with no
     // row work (`Commit` holds report none:
@@ -344,10 +315,10 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     // Non-vacuity: the bounded operations of these classes ran with full batches (review of
     // items 6b–10, finding 6). `Catalog` reports 0 (asserted below): its holds are root-cell
     // loads and swaps. `Registry` work comes only from exclusions and revocations, which this workload
-    // does not trigger: `registry_exclusions_report_full_batches` covers it. `Projection`
-    // and `Index` report 0 since Phase 11 (items 6 and 7): their holds are root-cell clones
-    // and swaps (O(1)); their commit-section installs are the `Installs` asserted above and
-    // in `hot_row_index_prune_is_bounded`.
+    // does not trigger: `registry_exclusions_report_full_batches` covers it. `Index` reports
+    // 0 since Phase 11 (item 7): its holds are root-cell clones and swaps (O(1)); its
+    // commit-section installs are the `Installs` asserted above and in
+    // `hot_row_index_prune_is_bounded`.
     for class in [LockClass::Authority, LockClass::Subscription] {
         assert!(
             stats[&class].max_work >= N as u64,
@@ -368,23 +339,20 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     assert_eq!(catalog.max_work, 0);
     assert_eq!(
         LockClass::ALL.len(),
-        9,
-        "the ADR 0019 class list (Store replaced by Catalog in Phase 21)"
+        8,
+        "the ADR 0019 class list (Store replaced by Catalog in Phase 21; Projection deleted in \
+         Phase 25b)"
     );
 }
 
-/// With `work_batch = 7` every bounded operation of the authority, the projection and the
-/// index uses batches of at most 7 items, and every commit-section install handles at most 7.
+/// With `work_batch = 7` every bounded operation of the authority and the indexes uses batches
+/// of at most 7 items, and every commit-section install handles at most 7.
 #[test]
 fn a_lower_work_batch_bounds_every_batch() {
     let (stats, installs) = workload(7);
     eprintln!("{installs:?}");
     installs.assert_bounded(7);
-    for class in [
-        LockClass::Authority,
-        LockClass::Projection,
-        LockClass::Index,
-    ] {
+    for class in [LockClass::Authority, LockClass::Index] {
         assert!(
             stats[&class].max_work <= 7,
             "{class:?}: {} items in one hold",

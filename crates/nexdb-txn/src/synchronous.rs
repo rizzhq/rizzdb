@@ -3,12 +3,13 @@
 //!
 //! Writers of attached synchronous representations live in the commit section
 //! ([`SyncReps`], `CommitSection::sync`) as trait objects, so this framework never names the
-//! projection or index types. Every commit applies to each writer whose table it touches,
-//! under `catch_unwind`: a panic disconnects only that representation (lifecycle
-//! `Disconnected`, empty root, rebuilt by its task); then every attached writer's coverage
-//! advances. Only a panic in the authority apply or the publication itself poisons the
-//! engine ([`PoisonOnUnwind`]). Old roots and writers retired during a section are dropped
-//! after the commit mutex is released ([`Retired`]).
+//! index types (Phase 25b, ADR 0035 decision 4: bitmap indexes are its only representations;
+//! the generation swaps of projections are deleted with them). Every commit applies to each
+//! writer whose table it touches, under `catch_unwind`: a panic disconnects only that
+//! representation (lifecycle `Disconnected`, empty root, rebuilt by its task); then every attached
+//! writer's coverage advances. Only a panic in the authority apply or the publication itself
+//! poisons the engine ([`PoisonOnUnwind`]). Old roots and writers retired during a section are
+//! dropped after the commit mutex is released ([`Retired`]).
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -163,39 +164,6 @@ pub struct SyncStats {
     pub max_forced_attach_mutations: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: StdAtomicU64,
-    /// Generation swaps installed (compactions and rewrites; Phase 11 spec, "Generation
-    /// swaps").
-    pub swaps: StdAtomicU64,
-    /// Swaps abandoned: the source generation or the epoch changed, or the build was
-    /// cancelled.
-    pub swaps_abandoned: StdAtomicU64,
-    /// Catch-up rounds of generation builds, summed.
-    pub swap_rounds: StdAtomicU64,
-    /// Most catch-up rounds of one swap.
-    pub max_swap_rounds: StdAtomicU64,
-    /// Follower registrations (≤ N entries copied under the commit section each).
-    pub follower_registrations: StdAtomicU64,
-    /// Registrations retried because more than N entries were behind.
-    pub registration_retries: StdAtomicU64,
-    /// Most entries a follower registration copied under the commit section (≤ N, except a
-    /// forced registration: see `max_forced_tail`).
-    pub max_follower_tail: StdAtomicU64,
-    /// Registrations that copied more than N entries: the last of
-    /// `REGISTRATION_ATTEMPTS` (3) attempts copies the whole remaining tail, so a swap cannot
-    /// retry forever behind queued multi-row commits (code review of items 6 and 7, finding 2).
-    pub forced_registrations: StdAtomicU64,
-    /// Most entries one such forced registration copied under the commit section.
-    pub max_forced_tail: StdAtomicU64,
-    /// Most registration attempts one swap took (≤ 3).
-    pub max_registration_attempts: StdAtomicU64,
-    /// Followers dropped after a panic in their append (the swap is retried later).
-    pub followers_dropped: StdAtomicU64,
-    /// Run merges installed.
-    pub run_merges: StdAtomicU64,
-    /// Most runs one run-merge install replaced (O(runs) under the commit section).
-    pub max_run_install: StdAtomicU64,
-    /// Most entries one tail seal sorted under the commit section (≤ N).
-    pub max_seal: StdAtomicU64,
     /// Index prune installs (Phase 11 item 7).
     pub prune_installs: StdAtomicU64,
     /// Codes handled by index prune installs, in total.
@@ -208,19 +176,15 @@ pub struct SyncStats {
     pub max_prune_containers: StdAtomicU64,
     /// Persistent-map nodes prune installs copied, in total.
     pub prune_nodes: StdAtomicU64,
-    /// Tails sealed into sorted runs by projection writers (each ≤ N entries sorted).
-    pub seals: StdAtomicU64,
-    /// Run merges installed, by the tier of the merged run (tier 7 counts tiers ≥ 7).
-    pub run_merges_by_tier: [StdAtomicU64; 8],
-    /// Synchronous applies under the commit section, per kind (`[projection, index]`;
-    /// measurement only: counted with `EngineConfig::lock_stats` on).
-    pub applies: [StdAtomicU64; 2],
-    /// Mutations of the records those applies received, per kind (lock statistics only).
-    pub apply_mutations: [StdAtomicU64; 2],
-    /// Time spent in those applies, per kind, in nanoseconds (lock statistics only).
-    pub apply_nanos: [StdAtomicU64; 2],
-    /// Commit-section holds by maintenance installs (handover attach, follower registration,
-    /// swap install, run-merge install, index prune install): incremented when one takes the
+    /// Synchronous applies under the commit section (measurement only: counted with
+    /// `EngineConfig::lock_stats` on; Phase 25b: one kind, the index).
+    pub applies: StdAtomicU64,
+    /// Mutations of the records those applies received (lock statistics only).
+    pub apply_mutations: StdAtomicU64,
+    /// Time spent in those applies, in nanoseconds (lock statistics only).
+    pub apply_nanos: StdAtomicU64,
+    /// Commit-section holds by maintenance installs (handover attach, index prune install):
+    /// incremented when one takes the
     /// section and again when it releases it, so it is odd while one holds it.
     pub maintenance_holds: StdAtomicU64,
     /// Committers' waits for the commit mutex (lock statistics only).
@@ -228,8 +192,8 @@ pub struct SyncStats {
     /// The subset of `commit_waits` that overlapped a section held by a maintenance install
     /// (the commit-mutex wait attributable to maintenance; Phase 11 spec, latency run).
     pub maintenance_waits: WaitHistogram,
-    /// Maintenance episodes in progress: a projection follower registered and not yet
-    /// installed, or an index prune pass with at least one install (latency windows).
+    /// Maintenance episodes in progress: an index prune pass with at least one install
+    /// (latency windows).
     pub maintenance_active: StdAtomicU64,
     /// Maintenance episodes started (with `maintenance_active`, tells whether a commit
     /// overlapped one).
@@ -255,14 +219,6 @@ impl WaitHistogram {
     }
 }
 
-/// Which `SyncStats` per-kind slot a representation uses (`[projection, index]`).
-fn kind_slot(rep: RepId) -> usize {
-    match rep {
-        RepId::Projection(_) => 0,
-        _ => 1,
-    }
-}
-
 /// Counts one maintenance episode while it lives (`SyncStats::maintenance_active`).
 pub(crate) struct Episode<'a>(&'a SyncStats);
 
@@ -285,18 +241,12 @@ impl Drop for Episode<'_> {
 }
 
 impl SyncStats {
-    /// Resets the per-event maxima (measurement windows). `max_seal` is not reset: it
-    /// reports the writers' lifetime maxima.
+    /// Resets the per-event maxima (measurement windows).
     pub fn reset_maxima(&self) {
         for m in [
             &self.max_attach_records,
             &self.max_forced_attach_records,
             &self.max_forced_attach_mutations,
-            &self.max_swap_rounds,
-            &self.max_follower_tail,
-            &self.max_forced_tail,
-            &self.max_registration_attempts,
-            &self.max_run_install,
             &self.max_prune_install,
             &self.max_prune_containers,
         ] {
@@ -364,15 +314,14 @@ impl SyncReps {
             }));
             if let Some(started) = started {
                 let relaxed = std::sync::atomic::Ordering::Relaxed;
-                let slot = kind_slot(*rep);
                 let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let mutations = match record {
                     Record::Commit(c) => u64::try_from(c.mutations.len()).unwrap_or(u64::MAX),
                     Record::Catalog(_) => 0,
                 };
-                stats.applies[slot].fetch_add(1, relaxed);
-                stats.apply_mutations[slot].fetch_add(mutations, relaxed);
-                stats.apply_nanos[slot].fetch_add(nanos, relaxed);
+                stats.applies.fetch_add(1, relaxed);
+                stats.apply_mutations.fetch_add(mutations, relaxed);
+                stats.apply_nanos.fetch_add(nanos, relaxed);
             }
             if applied.is_err() {
                 failed.push(*rep);
@@ -511,7 +460,7 @@ pub(crate) mod testing {
 
     /// A new `Registered` test representation.
     pub(crate) fn shared() -> Arc<LogShared> {
-        Arc::new(RepShared::new(LockClass::Projection))
+        Arc::new(RepShared::new(LockClass::Index))
     }
 
     /// What a dropped probe saw.
@@ -682,7 +631,7 @@ mod tests {
     }
 
     fn rep(n: u32) -> RepId {
-        RepId::Projection(nexdb_core::ProjectionId::new(100 + n))
+        RepId::Index(nexdb_core::IndexId::new(100 + n))
     }
 
     /// Attaches a fresh test writer on `table` at `visible_ts` (the handover's attach step,
@@ -754,7 +703,6 @@ mod tests {
             );
         }
         e.create_table(table("c")).unwrap();
-        e.create_projection("p", B, vec![ColumnId::ZERO]).unwrap();
         let (_, ddl) = e.create_index("i", B, ColumnId::ZERO).unwrap();
         assert_eq!(s.applied(), last, "DDL applies no writer");
         let snapshot = e.begin_read_only().snapshot().read_ts;
@@ -935,7 +883,7 @@ mod loom_tests {
     /// A writer attached at 1 holding commit 1; `visible_ts = 1`.
     fn attached(panic_at: Option<Timestamp>) -> (Arc<LogShared>, SyncReps, Arc<AtomicU64>) {
         let shared = shared();
-        let rep = RepId::Projection(nexdb_core::ProjectionId::ZERO);
+        let rep = RepId::Index(nexdb_core::IndexId::new(100));
         let mut writer = LogWriter::new(rep, T, shared.clone(), Timestamp::ZERO);
         writer.panic_at = panic_at;
         writer.apply_private(&record(1), &[None]);

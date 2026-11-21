@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
-use nexdb_core::{Error, IndexId, ProjectionId, Timestamp, Value};
+use nexdb_core::{Error, IndexId, Timestamp, Value};
 use nexdb_query::{Reader, execute, execute_traced};
 use nexdb_txn::Engine;
 use nexdb_txn::testing::ShadowValidator;
@@ -18,9 +18,7 @@ use rand_chacha::ChaCha8Rng;
 use crate::data::{ITEMS, Zipf, gen_row};
 use crate::shadow::{Commit, Observation, Shadow, change_of};
 
-/// The projection and index the experiment creates.
-pub const PROJECTION: ProjectionId = ProjectionId::ZERO;
-/// The category index.
+/// The category index the experiment creates (Phase 25b: the projection `items_p` is deleted).
 pub const INDEX: IndexId = IndexId::ZERO;
 
 /// Workload parameters.
@@ -40,8 +38,6 @@ pub struct WorkloadConfig {
     pub max_duration: Duration,
     /// GC period.
     pub gc_every: Duration,
-    /// Compaction request period.
-    pub compact_every: Option<Duration>,
     /// Index rebuild period.
     pub rebuild_every: Option<Duration>,
     /// Checkpoint period.
@@ -68,7 +64,6 @@ impl Default for WorkloadConfig {
             until: None,
             max_duration: Duration::MAX,
             gc_every: Duration::from_millis(100),
-            compact_every: Some(Duration::from_secs(5)),
             rebuild_every: Some(Duration::from_secs(60)),
             checkpoint_every: Some(Duration::from_secs(30)),
             cross_check: true,
@@ -95,10 +90,12 @@ pub struct Counters {
     pub historical: AtomicUsize,
     /// Historical reads refused as too old.
     pub too_old: AtomicUsize,
-    /// Forced column executions answered / not covered.
-    pub column_answered: AtomicUsize,
-    /// Forced column executions not covered.
-    pub column_not_covered: AtomicUsize,
+    /// Forced table-columns executions answered (Phase 25b: the forced projection path is
+    /// deleted).
+    pub columns_answered: AtomicUsize,
+    /// Forced table-columns executions not covered (the table's store answers every snapshot:
+    /// expected 0).
+    pub columns_not_covered: AtomicUsize,
     /// Forced index executions answered.
     pub index_answered: AtomicUsize,
     /// Forced index executions not covered.
@@ -107,8 +104,6 @@ pub struct Counters {
     pub auto_answered: AtomicUsize,
     /// Unforced executions that fell back to the row store after `NotCovered`.
     pub auto_fallbacks: AtomicUsize,
-    /// Compaction requests, rebuild requests, checkpoints.
-    pub compactions_requested: AtomicUsize,
     /// Index rebuild requests.
     pub rebuilds_requested: AtomicUsize,
     /// Checkpoints written.
@@ -197,14 +192,14 @@ fn run_checked(
                 Ok(result) => {
                     assert_eq!(result, row, "{path:?} diverges from the row path: {q:?}");
                     match path {
-                        AccessPath::TableColumns => &counters.column_answered,
+                        AccessPath::TableColumns => &counters.columns_answered,
                         _ => &counters.index_answered,
                     }
                     .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(Error::NotCovered { .. }) => {
                     match path {
-                        AccessPath::TableColumns => &counters.column_not_covered,
+                        AccessPath::TableColumns => &counters.columns_not_covered,
                         _ => &counters.index_not_covered,
                     }
                     .fetch_add(1, Ordering::Relaxed);
@@ -464,12 +459,8 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
             // "Shadow validator").
             let mut validator = ShadowValidator::attach(engine).expect("shadow validator");
             let mut history = engine.read_at(engine.visible_ts()).expect("pin");
-            let (mut last_pin, mut last_compact, mut last_rebuild, mut last_ckpt) = (
-                Instant::now(),
-                Instant::now(),
-                Instant::now(),
-                Instant::now(),
-            );
+            let (mut last_pin, mut last_rebuild, mut last_ckpt) =
+                (Instant::now(), Instant::now(), Instant::now());
             let mut last_oracle = Instant::now();
             let oracle_round = |shadow: &Mutex<Shadow>| {
                 let watermark = {
@@ -511,16 +502,6 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                     last_pin = Instant::now();
                 }
                 engine.gc();
-                if cfg
-                    .compact_every
-                    .is_some_and(|d| last_compact.elapsed() >= d)
-                {
-                    engine.compact(PROJECTION);
-                    counters
-                        .compactions_requested
-                        .fetch_add(1, Ordering::Relaxed);
-                    last_compact = Instant::now();
-                }
                 if cfg
                     .rebuild_every
                     .is_some_and(|d| last_rebuild.elapsed() >= d)
@@ -591,8 +572,9 @@ pub fn engine_config(
     }
 }
 
-/// Creates the table, loads `rows` rows, then creates the projection and index, waits until
-/// both cover the load, compacts and collects. Returns the load's commits.
+/// Creates the table, loads `rows` rows, then creates the category index, waits until it covers
+/// the load and collects. Returns the load's commits (Phase 25b: the projection `items_p` and
+/// its compaction are deleted).
 ///
 /// # Panics
 ///
@@ -601,8 +583,8 @@ pub fn setup(engine: &Engine, rows: i64, seed: u64) -> Vec<Commit> {
     setup_with(engine, rows, seed, true)
 }
 
-/// [`setup`], creating the projection and the index only if `representations` (the latency
-/// run's control run has none).
+/// [`setup`], creating the index only if `representations` (the latency run's control run has
+/// none).
 ///
 /// # Panics
 ///
@@ -613,7 +595,7 @@ pub fn setup_with(engine: &Engine, rows: i64, seed: u64, representations: bool) 
         rows,
         seed,
         if representations {
-            Representations::Both
+            Representations::IndexOnly
         } else {
             Representations::None
         },
@@ -625,11 +607,10 @@ pub fn setup_with(engine: &Engine, rows: i64, seed: u64, representations: bool) 
 pub enum Representations {
     /// None (the latency control run).
     None,
-    /// Phase 25 (item A0, decision 8): the index `items_category` only, no projection
-    /// (`latency --representations index`).
+    /// Phase 25 (item A0, decision 8): the index `items_category` (`latency --representations
+    /// index`); since Phase 25b the only representation (the projection `items_p` and the mode
+    /// `Both` are deleted).
     IndexOnly,
-    /// The projection `items_p` and the index `items_category`.
-    Both,
 }
 
 /// [`setup`] with `reps`.
@@ -648,51 +629,14 @@ pub fn setup_reps(engine: &Engine, rows: i64, seed: u64, reps: Representations) 
         engine.gc();
         return commits;
     }
-    if reps == Representations::IndexOnly {
-        engine
-            .create_index("items_category", ITEMS, ColumnId::new(1))
-            .expect("index");
-        let ts = engine.visible_ts();
-        assert!(
-            engine.wait_for_index(INDEX, ts, Duration::from_secs(600)),
-            "index built"
-        );
-        engine.gc();
-        return commits;
-    }
-    engine
-        .create_projection(
-            "items_p",
-            ITEMS,
-            vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-        )
-        .expect("projection");
     engine
         .create_index("items_category", ITEMS, ColumnId::new(1))
         .expect("index");
-    let wait = Duration::from_secs(600);
     let ts = engine.visible_ts();
     assert!(
-        engine.wait_for_coverage(PROJECTION, ts, wait),
-        "projection built"
+        engine.wait_for_index(INDEX, ts, Duration::from_secs(600)),
+        "index built"
     );
-    assert!(engine.wait_for_index(INDEX, ts, wait), "index built");
-    let before = engine
-        .projection_stats()
-        .compactions
-        .load(Ordering::Relaxed);
-    engine.compact(PROJECTION);
-    let deadline = Instant::now() + wait;
-    while engine
-        .projection_stats()
-        .compactions
-        .load(Ordering::Relaxed)
-        == before
-    {
-        assert!(Instant::now() < deadline, "compaction finished");
-        engine.maintain();
-        std::thread::sleep(Duration::from_millis(1));
-    }
     engine.gc();
     commits
 }

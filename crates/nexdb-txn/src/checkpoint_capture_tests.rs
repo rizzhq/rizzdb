@@ -4,14 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nexdb_core::{IndexId, ProjectionId, Timestamp};
+use nexdb_core::{IndexId, Timestamp};
 use nexdb_log::files::{FileId, FileRef};
 use nexdb_log::manifest::{DerivedEntry, DerivedState, ManifestV2, RepKey, SystemEntry};
 
 use crate::checkpoint_capture::{check_derived_file, derived_entry};
 use crate::persist::{CapturedRep, PersistState, RepCapture};
 
-const KP: RepKey = RepKey::Projection(ProjectionId::ZERO);
+/// A second index (Phase 25b: in place of the projection the rules were tested with).
+const KP: RepKey = RepKey::Index(IndexId::new(1));
 const KI: RepKey = RepKey::Index(IndexId::ZERO);
 
 fn file(id: u32) -> FileRef {
@@ -123,9 +124,7 @@ fn a_kind_5_entry_names_a_file_of_its_kind_from_the_manifest_or_this_attempt() {
     // created by this attempt.
     let e = check(KP, entry(20, 11)).unwrap_err().to_string();
     assert!(e.contains("file 11 neither in the current manifest"), "{e}");
-    // The current manifest's file of the other kind (the index's file under the
-    // projection), and a referenced file with another length or CRC.
-    assert!(check(KP, entry(20, 8)).is_err());
+    // A referenced file with another length or CRC.
     let mut other = file(7);
     other.len += 1;
     let state = DerivedState::Persisted(DerivedEntry {
@@ -172,16 +171,15 @@ fn a_persist_mismatch_falls_back_to_rebuild_required_then_writes() {
         tx.commit().unwrap();
     };
     put(0);
-    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    e.create_index("i", t, ColumnId::new(1)).unwrap();
     let wait = std::time::Duration::from_secs(10);
-    assert!(e.wait_for_coverage(ProjectionId::ZERO, e.visible_ts(), wait));
+    assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), wait));
     e.checkpoint().unwrap();
-    let written = e.current_manifest().derived[&KP];
+    let written = e.current_manifest().derived[&KI];
     assert!(written.persisted().is_some());
     // The bug: `RepPersist` names another entry than the manifest's.
     let persist = e
-        .projection_state(ProjectionId::ZERO)
+        .index_state(IndexId::ZERO)
         .unwrap()
         .rep
         .control()
@@ -194,12 +192,12 @@ fn a_persist_mismatch_falls_back_to_rebuild_required_then_writes() {
     put(1); // changed, far below the threshold: `Keep` of the entry at 1
     e.checkpoint().unwrap(); // debug builds panic here
     assert_eq!(
-        e.current_manifest().derived[&KP],
+        e.current_manifest().derived[&KI],
         DerivedState::RebuildRequired
     );
     assert_eq!(persist.load(), PersistState::default());
     assert_eq!(e.checkpoint_stats().derived_mismatches, 1, "counted");
     e.checkpoint().unwrap();
-    let entry = *e.current_manifest().derived[&KP].persisted().unwrap();
+    let entry = *e.current_manifest().derived[&KI].persisted().unwrap();
     assert_eq!(entry.replay_from, e.visible_ts(), "written again");
 }

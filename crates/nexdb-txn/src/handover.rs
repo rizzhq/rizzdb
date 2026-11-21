@@ -560,7 +560,7 @@ mod tests {
     }
 
     fn rep() -> RepId {
-        RepId::Projection(nexdb_core::ProjectionId::new(100))
+        RepId::Index(nexdb_core::IndexId::new(100))
     }
 
     fn put(e: &EngineInner, k: i64) -> Timestamp {
@@ -1074,7 +1074,7 @@ mod loom_tests {
     const T: TableId = TableId::ZERO;
 
     fn rep() -> RepId {
-        RepId::Projection(nexdb_core::ProjectionId::ZERO)
+        RepId::Index(nexdb_core::IndexId::new(100))
     }
 
     /// Commit `ts` puts row `ts` with value `ts`.

@@ -7,17 +7,15 @@ use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{FullStateEntry, TableComponent};
 use nexdb_log::{CatalogChange, CatalogHistory, Checkpointer, Durable, Vfs};
 
-use crate::catalog::{
-    CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry, ProjectionEntry,
-};
+use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
 use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
 use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 use crate::table::TableStorage;
 use crate::{
-    CaptureProbeCell, CommitSection, EngineConfig, EngineInner, ProjectionStats, RepId,
-    RetentionCounters, RowStorage, SnapshotRegistry, Table, anatomy, columnar, conflict, index,
-    loaded, locks, lsm, persist, projection, synchronous, testing,
+    CaptureProbeCell, CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters,
+    RowStorage, SnapshotRegistry, Table, anatomy, columnar, conflict, index, loaded, locks, lsm,
+    persist, synchronous, testing,
 };
 
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
@@ -101,13 +99,6 @@ impl EngineInner {
                     };
                     store.add_table(entry, authority);
                 }
-                CatalogChange::CreateProjection(def) => {
-                    store.catalog.add_projection(ProjectionEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        def: def.clone(),
-                    });
-                }
                 CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
                     commit_ts: r.commit_ts,
                     version: r.catalog_version,
@@ -124,9 +115,8 @@ impl EngineInner {
                         def: def.clone(),
                     });
                 }
-                // Phase 23 (ADR 0030): readiness and drops. The representations of a dropped
-                // index or projection are never built (`DurableMeta::live_projections`,
-                // `bitmap_indexes`).
+                // Phase 23 (ADR 0030): readiness and drops. The representation of a dropped
+                // index is never built (`DurableMeta::bitmap_indexes`).
                 CatalogChange::IndexReady { index } => {
                     store.catalog.add_lifecycle(LifecycleEntry {
                         commit_ts: r.commit_ts,
@@ -139,13 +129,8 @@ impl EngineInner {
                     version: r.catalog_version,
                     change: Lifecycle::DropIndex(*index),
                 }),
-                CatalogChange::DropProjection { projection } => {
-                    store.catalog.add_lifecycle(LifecycleEntry {
-                        commit_ts: r.commit_ts,
-                        version: r.catalog_version,
-                        change: Lifecycle::DropProjection(*projection),
-                    });
-                }
+                // Phase 25b: a history with a projection's change is refused at open
+                // (`recovery::refuse_projections`).
                 other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
             }
         }
@@ -173,20 +158,10 @@ impl EngineInner {
         // The shared states recovery created (the loaded writers hold them), and new ones for
         // representations created in the replayed tail (or every one after `create`).
         let loaded::RepStates {
-            projections: mut recovered_projections,
             indexes: mut recovered_indexes,
             sync_stats,
             index_stats,
         } = states;
-        let mut projections = std::collections::BTreeMap::new();
-        // Phase 23: representations only (not dropped; ordered indexes are table trees).
-        for (_, (def, _)) in meta.live_projections() {
-            let table = &meta.tables[&def.table].def;
-            let shared = recovered_projections.remove(&def.id).unwrap_or_else(|| {
-                std::sync::Arc::new(projection::ProjectionShared::new(def.clone(), table))
-            });
-            projections.insert(def.id, shared);
-        }
         let indexes = meta
             .bitmap_indexes()
             .map(|(_, (def, _))| {
@@ -216,10 +191,8 @@ impl EngineInner {
         let background = AtomicBool::new(config.executor.is_some());
         let executor = config.executor.take();
         let maintenance = meta
-            .live_projections()
-            .map(|(p, _)| RepId::Projection(*p))
-            .chain(meta.bitmap_indexes().map(|(i, _)| RepId::Index(*i)))
-            .map(|rep| (rep, std::sync::Arc::default()))
+            .bitmap_indexes()
+            .map(|(i, _)| (RepId::Index(*i), std::sync::Arc::default()))
             .collect();
         Self {
             config,
@@ -227,8 +200,6 @@ impl EngineInner {
             weak: std::sync::Weak::new(),
             tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
             maintenance: std::sync::Mutex::new(maintenance),
-            projections: RwLock::new(projections),
-            projection_stats: ProjectionStats::default(),
             indexes: RwLock::new(indexes),
             index_stats,
             sync_stats,

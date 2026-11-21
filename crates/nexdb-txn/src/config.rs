@@ -88,8 +88,6 @@ pub struct EngineConfig {
     pub wal_preallocation: WalPreallocation,
     /// Queue capacity of each commit-stream subscription (ADR 0003).
     pub stream_capacity: usize,
-    /// Rows per column segment block (Phase 4).
-    pub block_rows: usize,
     /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
     pub executor: Option<std::sync::Arc<dyn Executor>>,
     /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
@@ -119,12 +117,9 @@ pub struct EngineConfig {
     /// registration) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
-    /// The tiered merge policy of projection delta runs (Phase 11 spec, "Delta log").
+    /// The tiered merge policy of the delta runs of LSM memtables (Phase 11 spec, "Delta
+    /// log").
     pub run_merge_policy: nexdb_column::RunMergePolicy,
-    /// A projection is compacted without a request once its delta holds more than
-    /// `max(compaction_threshold, segment rows / 8)` entries, at least half of them at or
-    /// below the version horizon (default 16 × 1 024; `usize::MAX` disables it).
-    pub compaction_threshold: usize,
     /// How new tables store their rows (Phase 13b; default [`RowStorage::Lsm`] since item 7).
     /// A database's existing tables keep their kind (mixed databases).
     pub row_storage: RowStorage,
@@ -177,7 +172,7 @@ pub struct TestHooks {
     /// **Test only:** read-error injection for one table ([`testing::ReadFaults`], Phase 13b
     /// item 1); `None` (the default) injects nothing.
     pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
-    /// **Measurement only:** load persisted projections and indexes at recovery (default
+    /// **Measurement only:** load persisted indexes at recovery (default
     /// `true`, Phase 14). `false` treats every derived entry as `rebuild-required`: every
     /// representation is rebuilt through the handover after open (exit criterion 3's
     /// comparison).
@@ -232,7 +227,6 @@ impl Default for EngineConfig {
         Self {
             durable: DurableConfig::default(),
             stream_capacity: 65_536,
-            block_rows: 1_024,
             executor: None,
             wal_preallocation: WalPreallocation::default(),
             column_primary_tables: Vec::new(),
@@ -244,7 +238,6 @@ impl Default for EngineConfig {
             max_rebuilds: 5,
             maintenance_priority_wait: std::time::Duration::from_millis(2),
             run_merge_policy: nexdb_column::RunMergePolicy::default(),
-            compaction_threshold: 16 * locks::WORK_BOUND,
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
             stream_batch_rows: 8_192,
@@ -258,7 +251,6 @@ impl std::fmt::Debug for EngineConfig {
         f.debug_struct("EngineConfig")
             .field("durable", &self.durable)
             .field("stream_capacity", &self.stream_capacity)
-            .field("block_rows", &self.block_rows)
             .field("executor", &self.executor.is_some())
             .field("column_primary_tables", &self.column_primary_tables)
             .field("lock_stats", &self.lock_stats)
@@ -269,7 +261,6 @@ impl std::fmt::Debug for EngineConfig {
             .field("max_rebuilds", &self.max_rebuilds)
             .field("maintenance_priority_wait", &self.maintenance_priority_wait)
             .field("run_merge_policy", &self.run_merge_policy)
-            .field("compaction_threshold", &self.compaction_threshold)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
             .field("stream_batch_rows", &self.stream_batch_rows)

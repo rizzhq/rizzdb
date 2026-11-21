@@ -568,56 +568,6 @@ fn commits_after_recovery_use_fresh_ids() {
 }
 
 #[test]
-fn create_projection_rules_and_recovery() {
-    use nexdb_core::ProjectionId;
-    let vfs = SimVfs::new(1);
-    let (e, t) = engine(&vfs);
-    let old = e.begin();
-    assert_eq!(
-        e.create_projection("p", TableId::new(9), vec![ColumnId::ZERO]),
-        Err(Error::UnknownTable {
-            table: TableId::new(9)
-        })
-    );
-    assert!(matches!(
-        e.create_projection("p", t, vec![]),
-        Err(Error::InvalidSchema { .. })
-    ));
-    assert_eq!(
-        e.create_projection("p", t, vec![ColumnId::new(1), ColumnId::ZERO]),
-        Ok((ProjectionId::ZERO, Timestamp::new(2)))
-    );
-    assert_eq!(
-        e.create_projection("p", t, vec![ColumnId::ZERO]),
-        Err(Error::TableExists {
-            name: "p".to_owned()
-        })
-    );
-    assert_eq!(old.projection("p"), None, "invisible to older snapshots");
-    assert_eq!(e.begin().projection("p"), Some(ProjectionId::ZERO));
-    let (t2, _) = e.create_table(kv("second")).unwrap();
-    let (p2, _) = e.create_projection("q", t2, vec![ColumnId::ZERO]).unwrap();
-    let mut tx = e.begin();
-    tx.insert(t, row(1, "a")).unwrap();
-    tx.commit().unwrap();
-    e.checkpoint().unwrap();
-    drop(e);
-    let e = Engine::open(Arc::new(vfs.crash(1)), config()).unwrap();
-    let tx = e.begin();
-    assert_eq!(
-        (tx.projection("p"), tx.projection("q")),
-        (Some(ProjectionId::ZERO), Some(p2))
-    );
-    assert_eq!(tx.table("second"), Ok(t2));
-    let mut tx = e.begin();
-    tx.insert(t2, row(1, "b")).unwrap();
-    assert!(
-        tx.commit().unwrap().is_some(),
-        "catalog version after recovery matches the durable state"
-    );
-}
-
-#[test]
 fn commit_stream_delivers_dense_records_and_disconnects_when_full() {
     let vfs = SimVfs::new(1);
     let e = Engine::create(
@@ -637,7 +587,7 @@ fn commit_stream_delivers_dense_records_and_disconnects_when_full() {
         tx.insert(t, row(k, "a")).unwrap();
         tx.commit().unwrap();
     }
-    e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
+    e.create_index("p", t, ColumnId::ZERO).unwrap();
     let got: Vec<u64> = sub.take(10).iter().map(|r| r.commit_ts().get()).collect();
     assert_eq!(got, vec![2, 3, 4], "commits and DDL, dense from Tb + 1");
     for k in 10..14 {
@@ -694,7 +644,6 @@ fn lock_stats_cover_every_class() {
         )
         .unwrap();
         let (t, _) = e.create_table(kv("kv")).unwrap();
-        e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
         e.create_index("i", t, ColumnId::ZERO).unwrap();
         let mut tx = e.begin();
         for k in 0..50 {
@@ -757,7 +706,6 @@ fn chunked_reads_respect_work_batch() {
         tx.insert(t, row(k, "x")).unwrap();
     }
     tx.commit().unwrap();
-    e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
     e.create_index("i", t, ColumnId::ZERO).unwrap();
     e.maintain();
     let ro = e.begin_read_only();

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableDef, TableId,
-    Timestamp, Value, ValueRange,
+    Timestamp, Value,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -41,11 +41,8 @@ pub struct HistoryConfig {
     /// Probability that a generated `Scan` becomes an [`Op::ScanRange`]. With 0 no extra random
     /// number is drawn.
     pub range_ratio: f64,
-    /// Probability that a generated `Scan` becomes an [`Op::ScanProjection`]; also drives
-    /// `Pump` and `Compact` ops. With 0 no extra random number is drawn and no projection exists.
-    pub projection_ratio: f64,
     /// Probability that a generated `Scan` becomes an [`Op::IndexLookup`] or [`Op::Facets`] on
-    /// `items.category`; also drives `RebuildIndex` (and `Pump` without projections). With 0 no
+    /// `items.category`; also drives `RebuildIndex` and `Pump`. With 0 no
     /// extra random number is drawn and no index exists.
     pub index_ratio: f64,
     /// Probability that a generated `Scan` becomes an [`Op::Query`] (Phase 6); also makes most
@@ -55,8 +52,8 @@ pub struct HistoryConfig {
     /// test authority). With `false` no extra random number is drawn.
     pub insert_only: bool,
     /// Phase 16: probability of an [`Op::AlterItems`] at each step (add, rename or drop of a
-    /// column of `items`: never `id`, `category` or `value`, which the history's projection
-    /// and index use). With 0 no extra random number is drawn.
+    /// column of `items`: never `id`, `category` or `value`, which the history's index and
+    /// queries use). With 0 no extra random number is drawn.
     pub ddl_ratio: f64,
     /// Phase 21: probability that a generated `Scan` becomes an [`Op::GetMany`]. With 0 no
     /// extra random number is drawn.
@@ -69,9 +66,8 @@ pub struct HistoryConfig {
     /// Phase 23 (item 10): probability that a generated `Scan` becomes an ordered-index read
     /// ([`Op::IndexRead`], [`Op::GetByUnique`]) of a live slot ([`ordered_slot`]); a sixteenth
     /// of it is the probability of an ordered-index DDL op at each step ([`Op::CreateOrdered`]
-    /// of a slot not live, else [`Op::DropOrdered`]; and once [`Op::DropItemsProjection`] with
-    /// projections). It also narrows most `items.value`s to `-8..8`. With 0 no extra random
-    /// number is drawn.
+    /// of a slot not live, else [`Op::DropOrdered`]). It also narrows most `items.value`s to
+    /// `-8..8`. With 0 no extra random number is drawn.
     pub ordered_ratio: f64,
     /// Phase 24 (item 7): probability that a generated `Scan` becomes a filtered facet count
     /// ([`Op::FacetCounts`]) or a bitmap scan ([`Op::BitmapQuery`]) over the history's bitmap
@@ -93,7 +89,6 @@ impl Default for HistoryConfig {
             read_only_ratio: 0.2,
             gc_ratio: 0.0,
             range_ratio: 0.0,
-            projection_ratio: 0.0,
             index_ratio: 0.0,
             query_ratio: 0.0,
             insert_only: false,
@@ -419,11 +414,6 @@ pub enum Op {
         lower: Bound<i64>,
         upper: Bound<i64>,
     },
-    /// Scan the `items(id, category, value)` projection, optionally filtered on `value`.
-    ScanProjection {
-        txn: u32,
-        filter: Option<(Bound<f64>, Bound<f64>)>,
-    },
     /// Rows with this category, through the `items.category` index; results in `RowId` order.
     IndexLookup { txn: u32, category: u8 },
     /// Row counts per category, through the index.
@@ -434,8 +424,6 @@ pub enum Op {
     Query { txn: u32, query: Box<Query> },
     /// Run maintenance steps (a no-op for the model).
     Pump { steps: u32 },
-    /// Request a projection compaction (a no-op for the model).
-    Compact,
     /// Commit.
     Commit { txn: u32 },
     /// Abort.
@@ -508,8 +496,6 @@ pub enum Op {
     CreateOrdered { slot: u8 },
     /// Phase 23: drops the ordered index of `slot` (its latest create).
     DropOrdered { slot: u8 },
-    /// Phase 23: drops the `items` projection.
-    DropItemsProjection,
     /// Phase 23: the entries (or rows) of `slot`'s index whose first `eq.len()` components
     /// equal `eq` and whose next one lies in the bounds (`KeyRange::index`), in index order,
     /// at most `limit`.
@@ -664,7 +650,6 @@ impl Op {
             | Op::GetByPk { txn, .. }
             | Op::Scan { txn }
             | Op::ScanRange { txn, .. }
-            | Op::ScanProjection { txn, .. }
             | Op::IndexLookup { txn, .. }
             | Op::Facets { txn }
             | Op::Query { txn, .. }
@@ -689,12 +674,10 @@ impl Op {
             | Op::Abort { txn } => *txn,
             Op::Gc
             | Op::Pump { .. }
-            | Op::Compact
             | Op::RebuildIndex
             | Op::AlterItems { .. }
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
-            | Op::DropItemsProjection
             | Op::CreateFacet
             | Op::DropFacet => {
                 return None;
@@ -727,12 +710,10 @@ pub enum OpResult {
     CommitFailed(Error),
     /// `Abort` done.
     Aborted,
-    /// `Gc`, `Pump`, `Compact` or `RebuildIndex` done.
+    /// `Gc`, `Pump` or `RebuildIndex` done.
     Collected,
     /// Phase 16: `AlterItems` committed.
     Altered,
-    /// `ScanProjection` result: projected rows in `RowId` order.
-    Projected(Vec<(RowId, Vec<Value>)>),
     /// `Facets` result: count per category, in value order, no zeros.
     Facets(Vec<(Value, usize)>),
     /// Phase 23: `IndexRead` entries: the tuple and the `RowId`, in index order.
@@ -1357,17 +1338,6 @@ fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, facet: Option<bo
             Op::Facets { txn }
         };
     }
-    if cfg.projection_ratio > 0.0 && rng.random_bool(cfg.projection_ratio) {
-        let filter = rng.random_bool(0.5).then(|| {
-            let bound = |rng: &mut ChaCha8Rng| match gen_row(rng, value_spread(cfg)).value {
-                None => Bound::Unbounded,
-                Some(v) if rng.random_bool(0.5) => Bound::Included(v),
-                Some(v) => Bound::Excluded(v),
-            };
-            (bound(rng), bound(rng))
-        });
-        return Op::ScanProjection { txn, filter };
-    }
     if cfg.range_ratio > 0.0 && rng.random_bool(cfg.range_ratio) {
         let (lower, upper) = gen_range(rng, cfg.key_space);
         Op::ScanRange { txn, lower, upper }
@@ -1674,7 +1644,6 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     // Phase 23: the generator's view of the ordered-index slots (a failed unique build is
     // still "live" here: its reads and drop answer the same on every target).
     let mut live = [false; 4];
-    let mut projection_dropped = false;
     let slots = if cfg.lines_ratio > 0.0 { 4 } else { 2 };
     // Phase 24b: the generator's view of the `lines` facet index (ops address it only while
     // it is live here; an older snapshot may still predate it or see it dropped).
@@ -1688,11 +1657,6 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
             continue;
         }
         if cfg.ordered_ratio > 0.0 && rng.random_bool(cfg.ordered_ratio / 16.0) {
-            if cfg.projection_ratio > 0.0 && !projection_dropped && rng.random_bool(0.1) {
-                projection_dropped = true;
-                ops.push(Op::DropItemsProjection);
-                continue;
-            }
             let slot = rng.random_range(0..slots);
             let s = usize::from(slot);
             live[s] = !live[s];
@@ -1713,24 +1677,9 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
             });
             continue;
         }
-        if cfg.projection_ratio > 0.0 {
-            match rng.random_range(0..100) {
-                0..15 => {
-                    ops.push(Op::Pump {
-                        steps: rng.random_range(1..=3),
-                    });
-                    continue;
-                }
-                15..18 => {
-                    ops.push(Op::Compact);
-                    continue;
-                }
-                _ => {}
-            }
-        }
         if cfg.index_ratio > 0.0 {
             match rng.random_range(0..100) {
-                0..15 if cfg.projection_ratio == 0.0 => {
+                0..15 => {
                     ops.push(Op::Pump {
                         steps: rng.random_range(1..=3),
                     });
@@ -1962,14 +1911,6 @@ pub trait HistoryTarget {
     ) -> Result<Timestamp, Error> {
         panic!("this history target has no schema changes")
     }
-    /// Creates the `items(id, category, value)` projection (DDL).
-    fn create_items_projection(&mut self);
-    /// Scans that projection, optionally filtered on `value`; rows in `RowId` order.
-    fn scan_projection(
-        &mut self,
-        txn: &Self::Txn,
-        filter: Option<&ValueRange>,
-    ) -> Result<Vec<(RowId, Vec<Value>)>, Error>;
     /// Creates the index on `items.category` (DDL).
     fn create_items_index(&mut self);
     /// Rows whose category is `category`, in `RowId` order.
@@ -1987,8 +1928,6 @@ pub trait HistoryTarget {
     fn query(&mut self, txn: &Self::Txn, query: &Query) -> OpResult;
     /// Runs maintenance steps.
     fn pump(&mut self, steps: u32);
-    /// Requests a projection compaction.
-    fn compact(&mut self);
     /// Commits.
     fn commit(&mut self, txn: Self::Txn) -> Result<Option<Timestamp>, Error>;
     /// Aborts.
@@ -2011,10 +1950,6 @@ pub trait HistoryTarget {
     fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
         let _ = slot;
         panic!("this history target has no ordered indexes")
-    }
-    /// Phase 23: drops the `items` projection.
-    fn drop_items_projection(&mut self) -> Result<(), Error> {
-        panic!("this history target has no drops")
     }
     /// Phase 24b: creates the `lines` facet index ([`FacetTable::LinesFacet`]: `sku`, and
     /// `qty`, `price`, `day`, `placed` banded at [`facet_bounds`]) and waits until it is ready.
@@ -2203,22 +2138,6 @@ impl HistoryTarget for Model {
     ) -> Result<Timestamp, Error> {
         Model::alter_table(self, table, change)
     }
-    fn create_items_projection(&mut self) {
-        self.record_other_ddl();
-        self.projection_created = true;
-    }
-    fn scan_projection(
-        &mut self,
-        txn: &ModelTxn,
-        filter: Option<&ValueRange>,
-    ) -> Result<Vec<(RowId, Vec<Value>)>, Error> {
-        let rows = txn.scan(self, TableId::ZERO)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, row)| (id, row.values()[..3].to_vec()))
-            .filter(|(_, v)| filter.is_none_or(|f| f.matches(&v[2])))
-            .collect())
-    }
     fn create_items_index(&mut self) {
         self.record_other_ddl();
         self.note_bitmap_index();
@@ -2290,16 +2209,6 @@ impl HistoryTarget for Model {
     fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
         let id = self.ordered_slots[&slot];
         self.drop_ordered_index(id)
-    }
-    fn drop_items_projection(&mut self) -> Result<(), Error> {
-        if self.projection_dropped || !self.projection_created {
-            return Err(Error::UnknownProjection {
-                projection: nexdb_core::ProjectionId::ZERO,
-            });
-        }
-        self.projection_dropped = true;
-        self.record_other_ddl();
-        Ok(())
     }
     fn index_range(
         &self,
@@ -2382,16 +2291,6 @@ impl HistoryTarget for Model {
         }
     }
     fn pump(&mut self, _steps: u32) {}
-    fn compact(&mut self) {}
-}
-
-/// The filter of an `Op::ScanProjection` on `items.value`.
-pub fn value_filter(lower: Bound<f64>, upper: Bound<f64>) -> ValueRange {
-    ValueRange {
-        column: ColumnId::new(2),
-        lower: lower.map(Value::float),
-        upper: upper.map(Value::float),
-    }
 }
 
 /// Phase 16: what the generator knows of `items`' columns, to generate valid DDL.
@@ -2526,8 +2425,8 @@ pub fn execute_steps<T: HistoryTarget>(
         })
         .then(|| target.create_table(codes_table()).unwrap().0);
     let lines_key = |order: i64, line: i64| [Value::Int64(order), Value::Int64(line)];
-    // Each representation exists only if the history uses it; `Pump` alone creates the
-    // projection (Phase 4 histories), unless the history uses the index.
+    // Each representation exists only if the history uses it (Phase 25b: the `items`
+    // projection of the Phase 4 histories is deleted with projections).
     let uses_query = ops.iter().any(|op| matches!(op, Op::Query { .. }));
     let uses_index = uses_query
         || ops.iter().any(|op| {
@@ -2546,13 +2445,6 @@ pub fn execute_steps<T: HistoryTarget>(
                     }
             )
         });
-    if ops.iter().any(|op| match op {
-        Op::ScanProjection { .. } | Op::Compact | Op::Query { .. } => true,
-        Op::Pump { .. } => !uses_index,
-        _ => false,
-    }) {
-        target.create_items_projection();
-    }
     if uses_index {
         target.create_items_index();
     }
@@ -2605,7 +2497,6 @@ pub fn execute_steps<T: HistoryTarget>(
                     Some(target.create_ordered(*slot, slot_table(*slot), columns, unique))
                 }
                 Op::DropOrdered { slot } => Some(target.drop_ordered(*slot)),
-                Op::DropItemsProjection => Some(target.drop_items_projection()),
                 Op::CreateFacet => Some(target.create_facet(lines.expect("lines"))),
                 Op::DropFacet => Some(target.drop_facet()),
                 _ => None,
@@ -2626,7 +2517,6 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             match op {
                 Op::Pump { steps } => target.pump(*steps),
-                Op::Compact => target.compact(),
                 Op::RebuildIndex => target.rebuild_index(),
                 _ => target.gc(),
             }
@@ -2686,12 +2576,6 @@ pub fn execute_steps<T: HistoryTarget>(
             Op::Scan { .. } => target
                 .scan(&open[&id], table)
                 .map_or_else(OpResult::Failed, OpResult::Rows),
-            Op::ScanProjection { filter, .. } => {
-                let filter = filter.map(|(l, u)| value_filter(l, u));
-                target
-                    .scan_projection(&open[&id], filter.as_ref())
-                    .map_or_else(OpResult::Failed, OpResult::Projected)
-            }
             Op::IndexLookup { category, .. } => {
                 let category = Value::text(CATEGORIES[usize::from(*category)]);
                 target
@@ -2930,12 +2814,10 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             Op::Gc
             | Op::Pump { .. }
-            | Op::Compact
             | Op::RebuildIndex
             | Op::AlterItems { .. }
             | Op::CreateOrdered { .. }
             | Op::DropOrdered { .. }
-            | Op::DropItemsProjection
             | Op::CreateFacet
             | Op::DropFacet => {
                 unreachable!("handled above")
@@ -2996,7 +2878,6 @@ mod tests {
     fn execute_steps_calls_back_after_every_op() {
         let cfg = HistoryConfig {
             gc_ratio: 0.1,
-            projection_ratio: 0.2,
             ..HistoryConfig::default()
         };
         let ops = generate(5, &cfg);
@@ -3203,7 +3084,6 @@ mod tests {
                     | Op::AlterItems { .. }
                     | Op::ScanRange { .. }
                     | Op::GetMany { .. }
-                    | Op::ScanProjection { .. }
                     | Op::IndexLookup { .. }
                     | Op::Facets { .. }
                     | Op::FacetCounts { .. }
@@ -3211,7 +3091,6 @@ mod tests {
                     | Op::Query { .. }
                     | Op::RebuildIndex
                     | Op::Pump { .. }
-                    | Op::Compact
                     | Op::LineInsert { .. }
                     | Op::LineUpdate { .. }
                     | Op::LineDelete { .. }
@@ -3226,7 +3105,6 @@ mod tests {
                     | Op::CodeScanRange { .. }
                     | Op::CreateOrdered { .. }
                     | Op::DropOrdered { .. }
-                    | Op::DropItemsProjection
                     | Op::CreateFacet
                     | Op::DropFacet
                     | Op::IndexRead { .. }

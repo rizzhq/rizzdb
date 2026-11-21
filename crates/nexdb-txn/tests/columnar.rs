@@ -24,7 +24,6 @@ fn config(columnar: &[&str]) -> EngineConfig {
             ..DurableConfig::default()
         },
         stream_capacity: 8,
-        block_rows: 4,
         test: TestHooks {
             columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
             ..TestHooks::default()
@@ -48,7 +47,6 @@ fn columnar_and_reference_authorities_match_the_model_on_insert_only_histories()
         insert_only: true,
         gc_ratio: 0.05,
         range_ratio: 0.2,
-        projection_ratio: 0.15,
         index_ratio: 0.15,
         ..HistoryConfig::default()
     };

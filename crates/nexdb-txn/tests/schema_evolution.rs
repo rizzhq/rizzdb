@@ -256,13 +256,16 @@ fn a_delete_only_writer_survives_an_add() {
     assert!(e.begin_read_only().scan(t).unwrap().is_empty());
 }
 
-/// `ColumnInUse` for a column a projection or an index references; the other rules return
-/// `InvalidSchema` and change nothing.
+/// `ColumnInUse` for a column an index references (Phase 25b: a bitmap and an ordered index,
+/// the ordered one in place of the projection); the other rules return `InvalidSchema` and
+/// change nothing.
 #[test]
 fn rejected_ddl_changes_nothing() {
     let e = Engine::create(Arc::new(SimVfs::new(3)), reference()).unwrap();
     let (t, _) = e.create_table(table()).unwrap();
-    e.create_projection("p", t, vec![ColumnId::new(2)]).unwrap();
+    // An ordered index on the nullable `w` (bitmap indexes need NOT NULL columns).
+    e.create_ordered_index("p", t, vec![ColumnId::new(2)], false)
+        .unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
     let ts = e.visible_ts();
     for c in [1, 2] {
@@ -402,22 +405,21 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
         assert_eq!(values[1], Value::Null);
         assert_eq!(values[2], Value::Int64(7));
     }
-    // An index and a projection on the added column build over the old rows.
+    // An index on the added column builds over the old rows (Phase 25b: the projection is
+    // deleted; the table-columns scan reads the added column).
     let (i, _) = e.create_index("i", t, n).unwrap();
-    let (p, _) = e
-        .create_projection("p", t, vec![ColumnId::ZERO, n])
-        .unwrap();
     let ts = e.visible_ts();
     let wait = std::time::Duration::from_secs(60);
     assert!(e.wait_for_index(i, ts, wait));
-    assert!(e.wait_for_coverage(p, ts, wait));
     let tx = e.begin_read_only();
     assert_eq!(tx.index_lookup(i, &Value::Int64(7)).unwrap().len(), 4);
     assert_eq!(
         tx.facet_counts(i).unwrap(),
         vec![(Value::Int64(1), 1), (Value::Int64(7), 4)]
     );
-    let projected = tx.scan_projection(p, None).unwrap();
+    let projected = tx
+        .scan_table_columns(t, &[ColumnId::ZERO, n], None)
+        .unwrap();
     assert_eq!(projected.len(), 5);
     assert_eq!(
         projected

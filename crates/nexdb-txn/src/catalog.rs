@@ -18,8 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, Row, TableDef,
-    TableId, Timestamp,
+    CatalogVersion, Error, IndexDef, IndexId, Result, Row, TableDef, TableId, Timestamp,
 };
 use nexdb_log::CommitRecord;
 #[cfg(all(test, loom))]
@@ -40,14 +39,6 @@ pub(crate) struct CatalogEntry {
     pub def: TableDef,
 }
 
-/// One `create_projection` step.
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectionEntry {
-    pub commit_ts: Timestamp,
-    pub version: CatalogVersion,
-    pub def: ProjectionDef,
-}
-
 /// One `create_index` step.
 #[derive(Clone, Debug)]
 pub(crate) struct IndexEntry {
@@ -56,18 +47,16 @@ pub(crate) struct IndexEntry {
     pub def: IndexDef,
 }
 
-/// Phase 23 (ADR 0030): a change to an existing index or projection.
+/// Phase 23 (ADR 0030): a change to an existing index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
     /// An ordered index became readable.
     IndexReady(IndexId),
     /// An index (either kind) was dropped.
     DropIndex(IndexId),
-    /// A projection was dropped.
-    DropProjection(ProjectionId),
 }
 
-/// One `IndexReady`, `DropIndex` or `DropProjection` step.
+/// One `IndexReady` or `DropIndex` step.
 #[derive(Clone, Debug)]
 pub(crate) struct LifecycleEntry {
     pub commit_ts: Timestamp,
@@ -99,11 +88,9 @@ pub struct PruneStep {
 /// (Phase 2 spec, "Catalog history"), unchanged from P0.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
-    /// Table DDL, ascending catalog version (versions are shared with `projections` and
-    /// `indexes`).
+    /// Table DDL, ascending catalog version (versions are shared with `indexes` and
+    /// `lifecycle`).
     pub tables: Vec<CatalogEntry>,
-    /// Projection DDL, ascending catalog version.
-    pub projections: Vec<ProjectionEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
     /// Phase 23: readiness and drops, ascending catalog version.
@@ -126,11 +113,6 @@ impl Catalog {
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
-        let projections = self
-            .projections
-            .iter()
-            .take_while(|e| e.commit_ts <= ts)
-            .map(|e| e.version);
         let indexes = self
             .indexes
             .iter()
@@ -142,7 +124,6 @@ impl Catalog {
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
         tables
-            .chain(projections)
             .chain(indexes)
             .chain(lifecycle)
             .max()
@@ -151,10 +132,9 @@ impl Catalog {
 
     pub fn latest_catalog_version(&self) -> CatalogVersion {
         let t = self.tables.last().map(|e| e.version);
-        let p = self.projections.last().map(|e| e.version);
         let i = self.indexes.last().map(|e| e.version);
         let l = self.lifecycle.last().map(|e| e.version);
-        t.max(p).max(i).max(l).unwrap_or(CatalogVersion::ZERO)
+        t.max(i).max(l).unwrap_or(CatalogVersion::ZERO)
     }
 
     /// Phase 23: records a readiness or a drop.
@@ -212,12 +192,6 @@ impl Catalog {
             .is_some()
     }
 
-    /// Phase 23: whether projection `projection` is dropped at or below `version`.
-    pub fn projection_dropped(&self, version: CatalogVersion, projection: ProjectionId) -> bool {
-        self.happened(version, Lifecycle::DropProjection(projection))
-            .is_some()
-    }
-
     /// Phase 23: the commit timestamp at which ordered index `index` became readable, if it
     /// did at or below `version`.
     #[allow(dead_code)] // Phase 23 item 5: index reads check readiness.
@@ -246,32 +220,6 @@ impl Catalog {
     /// Adds an index definition created at `commit_ts`.
     pub fn add_index(&mut self, entry: IndexEntry) {
         self.indexes.push(entry);
-    }
-
-    pub fn projection_def(
-        &self,
-        version: CatalogVersion,
-        projection: ProjectionId,
-    ) -> Result<&ProjectionDef> {
-        self.projections
-            .iter()
-            .take_while(|e| e.version <= version)
-            .map(|e| &e.def)
-            .find(|d| d.id == projection)
-            .ok_or(Error::UnknownProjection { projection })
-    }
-
-    pub fn projection_by_name(&self, version: CatalogVersion, name: &str) -> Option<ProjectionId> {
-        self.projections
-            .iter()
-            .take_while(|e| e.version <= version)
-            .find(|e| e.def.name == name)
-            .map(|e| e.def.id)
-    }
-
-    /// Adds a projection definition created at `commit_ts`.
-    pub fn add_projection(&mut self, entry: ProjectionEntry) {
-        self.projections.push(entry);
     }
 
     /// Table `table`'s newest definition at or below `version` (Phase 16: a table has one
@@ -576,7 +524,6 @@ mod tests {
         );
         assert!(!catalog.index_dropped(v(3), IndexId::ZERO));
         assert!(catalog.index_dropped(v(4), IndexId::ZERO));
-        assert!(!catalog.projection_dropped(v(4), ProjectionId::ZERO));
         // The definition stays (ids are never reused).
         assert!(catalog.index_def(v(4), IndexId::ZERO).is_ok());
     }

@@ -9,7 +9,8 @@
 //! [`crate::loaded`]):
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
-//!    `next_txn_id`), the entry checks; a P0 database is refused (`Unsupported`, Phase 19);
+//!    `next_txn_id`), the entry checks; a P0 database is refused (`Unsupported`, Phase 19), and
+//!    so is one with a column projection ([`refuse_projections`], Phase 25b);
 //! 2. [`EngineReplay::open`]: every table's authority from its component
 //!    ([`EngineInner::open_authority`], rows streamed from its file), then every kind 5 entry's
 //!    file into a private writer (P3: a failing file makes that representation rebuild); then
@@ -17,7 +18,7 @@
 //! 3. `recovery::replay` into the authorities and the loaded writers (each above its own
 //!    `replay_from`, under `catch_unwind`), under `config.durable.invalid_record`;
 //! 4. `end_replay(visible_ts)` on every authority, then the loaded writers' end of replay
-//!    (`next_sequence` checks, index settles, projection run merges);
+//!    (`next_sequence` checks, index settles);
 //! 5. the re-persist: if anything was replayed, the tail was torn, or the recovery was
 //!    truncated, the engine checkpoint at `visible_ts` (every component then at
 //!    `visible_ts`); dirty tables are written, clean ones carried forward; loaded
@@ -602,6 +603,35 @@ impl ReplayTarget for EngineReplay<'_> {
     }
 }
 
+/// Phase 25b (ADR 0035 decisions 1 and 5): a database whose catalog history creates a column
+/// projection, or whose manifest names a projection's component, is refused with
+/// `Unsupported` before anything is deleted or written (projections are deleted, not migrated:
+/// D2). Called after the plan (the checkpointed history and the manifest) and again after
+/// replay (a projection created in the WAL tail). Item B4's format generation refuses such a
+/// database at its manifest first.
+fn refuse_projections(plan: &RecoveryPlan) -> Result<()> {
+    let created = plan.history.records().iter().any(|r| {
+        matches!(
+            r.change,
+            nexdb_log::CatalogChange::CreateProjection(_)
+                | nexdb_log::CatalogChange::DropProjection { .. }
+        )
+    });
+    let persisted = plan
+        .manifest
+        .derived
+        .keys()
+        .any(|k| matches!(k, RepKey::Projection(_)));
+    if created || persisted {
+        return Err(Error::Unsupported {
+            message: "a database with a column projection (written before Phase 25b) is not \
+                      supported: projections are retired (ADR 0035)"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// `Engine::open`'s recovery (the steps in the module documentation).
 pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<EngineInner> {
     let counters = Arc::<crate::storage::StorageCounters>::default();
@@ -615,6 +645,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
+    refuse_projections(&plan)?;
     let checkpointer = plan.checkpointer(vfs.clone(), None);
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     let manifest = std::sync::Mutex::new(checkpointer);
@@ -644,9 +675,11 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         &mut target,
         config.durable.invalid_record,
     )?;
+    // Phase 25b: a projection created in the replayed tail.
+    refuse_projections(&plan)?;
     target.end_replay(replayed.visible_ts)?;
-    // Phase 14 recovery step 4, after the authorities: the after-replay sequence checks, the
-    // index settles, the projections' run merges.
+    // Phase 14 recovery step 4, after the authorities: the after-replay sequence checks and
+    // the index settles.
     let mut derived = std::mem::take(&mut target.derived);
     let ready = {
         let tables = &target.tables;
@@ -691,9 +724,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
         let by_key: BTreeMap<RepKey, &loaded::Ready> = ready.iter().map(|r| (r.key, r)).collect();
         let reps = header
-            .live_projections()
-            .map(|(&p, _)| RepKey::Projection(p))
-            .chain(header.bitmap_indexes().map(|(&i, _)| RepKey::Index(i)))
+            .bitmap_indexes()
+            .map(|(&i, _)| RepKey::Index(i))
             .map(|key| {
                 // The writer-side mark agrees with the table's last replayed mutation (code
                 // review of item 6, L4): the per-writer filter hands a writer exactly the
@@ -732,13 +764,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             .filter(|r| matches!(r.decision, RepCapture::Write(_)))
             .map(|r| r.key)
             .collect();
-        let capture = CheckpointCapture::for_recovery(
-            header,
-            history.clone(),
-            captured,
-            reps,
-            config.block_rows,
-        );
+        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured, reps);
         write_and_install(&manifest, &vfs, &capture, None)?;
         let (c, _rank) = lock_manifest(&manifest);
         bytes_written = written
@@ -835,7 +861,7 @@ fn attach_inputs(
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use nexdb_core::{IndexId, ProjectionId, TableId, Timestamp};
+    use nexdb_core::{IndexId, TableId, Timestamp};
     use nexdb_log::files::{FileId, FileRef};
     use nexdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
 
@@ -860,10 +886,7 @@ mod tests {
                 Timestamp::new(3),
             )),
         };
-        let (kp, ki) = (
-            RepKey::Projection(ProjectionId::ZERO),
-            RepKey::Index(IndexId::ZERO),
-        );
+        let (kp, ki) = (RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1)));
         let file = FileRef {
             id: FileId(9),
             len: 77,
@@ -884,8 +907,8 @@ mod tests {
         let mut rebuilt = vec![(ki, "z".to_owned())];
         let attach = super::attach_inputs(
             vec![
-                ready(kp, RepId::Projection(ProjectionId::ZERO)),
-                ready(ki, RepId::Index(IndexId::ZERO)),
+                ready(kp, RepId::Index(IndexId::ZERO)),
+                ready(ki, RepId::Index(IndexId::new(1))),
             ],
             &derived,
             &mut rebuilt,

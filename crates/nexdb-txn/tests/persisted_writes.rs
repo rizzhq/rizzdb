@@ -1,9 +1,10 @@
 //! Phase 14 work item 5b: representation files written by checkpoints. `CheckpointStats`
-//! counts the bytes of every segment and index file (and the system and table files) exactly
+//! counts the bytes of every index file (and the system and table files) exactly
 //! as they are on disk while two threads commit; `Engine::representation_bytes` reports the
 //! attached representations. Content equality (exit criterion 2) is checked here after every
 //! checkpoint with concurrent commits, in `checkpoint.rs` (randomized histories, commits
-//! interleaved with the writes) and in `persisted_decisions.rs`.
+//! interleaved with the writes) and in `persisted_decisions.rs`. Phase 25b (ADR 0035): the
+//! second representation is a bitmap index on `s` in place of the projection.
 
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)] // test threads commit
 
@@ -12,9 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, ProjectionId, Row, TableDefInput, TableId, Value,
-};
+use nexdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value};
 use nexdb_log::checkpoint::CheckpointStats;
 use nexdb_log::files::{FileKind, file_name};
 use nexdb_log::{SimVfs, Vfs};
@@ -25,8 +24,7 @@ use rand_chacha::ChaCha8Rng;
 
 const WAIT: Duration = Duration::from_secs(10);
 
-/// `t (k Int64 PK, v Int64, s Text)`: a projection of every column (two writer passes, a
-/// dictionary) and an index on `v`.
+/// `t (k Int64 PK, v Int64, s Text)`: an index on `v` and one on `s` (text values).
 fn table() -> TableDefInput {
     let col = |name: &str, data_type| ColumnDef {
         name: name.to_owned(),
@@ -88,10 +86,6 @@ fn counted(after: &CheckpointStats, before: &CheckpointStats) -> BTreeMap<String
         (FileKind::System, after.system_bytes - before.system_bytes),
         (FileKind::Table, after.table_bytes - before.table_bytes),
         (FileKind::Run, after.run_bytes - before.run_bytes),
-        (
-            FileKind::Segment,
-            after.segment_bytes - before.segment_bytes,
-        ),
         (FileKind::Index, after.index_bytes - before.index_bytes),
     ]
     .into_iter()
@@ -118,15 +112,10 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
     for _ in 0..100 {
         random_commit(&e, t, &mut rng);
     }
-    e.create_projection(
-        "p",
-        t,
-        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-    )
-    .unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
-    assert!(e.wait_for_coverage(ProjectionId::ZERO, e.visible_ts(), WAIT));
+    e.create_index("j", t, ColumnId::new(2)).unwrap();
     assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
+    assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
 
     let mut validator = ShadowValidator::attach_with_history(&e).unwrap();
     let mut checked = 0;
@@ -184,7 +173,6 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
             let vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
             checked += check_derived_files_with(
                 &vfs,
-                config.block_rows,
                 &|ts| validator.state_at(ts),
                 &|t, id, after, upto| validator.mutated_in(t, id, after, upto),
             )
@@ -194,18 +182,15 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
         }
     });
     eprintln!("bytes by kind: {totals:?}");
-    assert!(
-        totals.get("seg").is_some_and(|n| *n > 0) && totals.get("idx").is_some_and(|n| *n > 0),
-        "{totals:?}"
-    );
+    assert!(totals.get("idx").is_some_and(|n| *n > 0), "{totals:?}");
     assert!(
         checked > 30,
         "{checked} files checked against the shadow state"
     );
 }
 
-/// `Engine::representation_bytes`: zero without representations, the segment, delta and
-/// index parts once both are attached, the delta growing with commits.
+/// `Engine::representation_bytes`: zero without representations, the index part once both
+/// indexes are attached (Phase 25b: the projection's segment and delta parts are deleted).
 #[test]
 fn representation_bytes_report_the_attached_representations() {
     let e = Engine::create(
@@ -222,32 +207,24 @@ fn representation_bytes_report_the_attached_representations() {
         random_commit(&e, t, &mut rng);
     }
     assert_eq!(e.representation_bytes().total(), 0);
-    e.create_projection(
-        "p",
-        t,
-        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-    )
-    .unwrap();
     e.create_index("i", t, ColumnId::new(1)).unwrap();
-    assert!(e.wait_for_coverage(ProjectionId::ZERO, e.visible_ts(), WAIT));
-    assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
-    let built = e.representation_bytes();
-    assert!(
-        built.segments > 0 && built.indexes > 0,
-        "both parts reported: {built:?}"
-    );
-    for _ in 0..300 {
-        random_commit(&e, t, &mut rng);
-    }
-    let after = e.representation_bytes();
-    assert!(after.deltas > built.deltas, "{built:?} → {after:?}");
+    let one = {
+        assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
+        e.representation_bytes()
+    };
+    assert!(one.indexes > 0, "the index part reported: {one:?}");
+    e.create_index("j", t, ColumnId::new(2)).unwrap();
+    assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
+    let both = e.representation_bytes();
+    assert!(both.indexes > one.indexes, "{one:?} → {both:?}");
+    assert_eq!(both.total(), both.indexes);
 }
 
 /// Code review of item 5b, L1: a checkpoint attempt that panics in the middle of its writes
-/// (here the test hook, before the last representation write: the system, table and segment
-/// files are on disk) retires the files it created, so the next checkpoint's cleanup deletes
-/// them instead of leaving them as orphans until a recovery's scan; the writer buffer of a
-/// segment file is reported (`CheckpointStats::max_buffered`, L6).
+/// (here the test hook, before the last representation write: the system, table and first
+/// index files are on disk) retires the files it created, so the next checkpoint's cleanup
+/// deletes them instead of leaving them as orphans until a recovery's scan; the writer buffer
+/// of an index file is reported (`CheckpointStats::max_buffered`, L6).
 #[test]
 fn a_panicking_checkpoint_retires_the_files_it_created() {
     let run = |panic_at: Option<u64>| {
@@ -262,11 +239,10 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
         for _ in 0..50 {
             random_commit(&e, t, &mut rng);
         }
-        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(2)])
-            .unwrap();
         e.create_index("i", t, ColumnId::new(1)).unwrap();
-        assert!(e.wait_for_coverage(ProjectionId::ZERO, e.visible_ts(), WAIT));
+        e.create_index("j", t, ColumnId::new(2)).unwrap();
         assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
+        assert!(e.wait_for_index(IndexId::new(1), e.visible_ts(), WAIT));
         let calls = Arc::new(AtomicU64::new(0));
         let counter = calls.clone();
         e.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| {
@@ -280,11 +256,11 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
     let (_, e, _, calls, panicked) = run(None);
     assert!(!panicked && calls >= 3);
     assert!(
-        e.checkpoint_stats().max_buffered >= 1 << 20,
-        "the segment writer's 1 MiB buffer is reported: {:?}",
+        e.checkpoint_stats().max_buffered > 0,
+        "the index writer's buffer is reported: {:?}",
         e.checkpoint_stats()
     );
-    let (vfs, e, t, _, panicked) = run(Some(calls)); // before the index write
+    let (vfs, e, t, _, panicked) = run(Some(calls)); // before the second index write
     assert!(panicked);
     let orphans = |vfs: &SimVfs, e: &EngineInner| -> Vec<String> {
         let referenced: BTreeSet<String> = e
@@ -299,8 +275,8 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
             .collect()
     };
     assert!(
-        orphans(&vfs, &e).iter().any(|n| n.ends_with(".seg")),
-        "the attempt wrote a segment file: {:?}",
+        orphans(&vfs, &e).iter().any(|n| n.ends_with(".idx")),
+        "the attempt wrote an index file: {:?}",
         orphans(&vfs, &e)
     );
     let mut rng = ChaCha8Rng::seed_from_u64(10);

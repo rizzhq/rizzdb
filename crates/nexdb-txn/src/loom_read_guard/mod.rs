@@ -1,13 +1,13 @@
 //! The read-guard loom models (Phase 10 spec, "Liveness of a snapshot"; Phase 11 spec, "Loom
 //! models"): a reader under the read guard (enter, read, leave) against GC (exclude the pin,
 //! compute the horizon, prune). The reader returns the snapshot's data or `SnapshotTooOld`,
-//! never pruned data. [`Guarded`] is the shared harness; Phase 11 items 6 and 7 add one file
-//! per representation (`projection.rs`, `index.rs`) beside the Phase 10 model below.
+//! never pruned data. [`Guarded`] is the shared harness; Phase 11 item 7 adds the index's
+//! model (`index.rs`) beside the Phase 10 model below (Phase 25b: the projection's model is
+//! deleted with projections).
 
 #![allow(clippy::unwrap_used)]
 
 mod index;
-mod projection;
 
 use nexdb_core::{Error, Result, Timestamp};
 

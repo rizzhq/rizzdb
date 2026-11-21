@@ -6,8 +6,8 @@
 //! order"): checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex →
 //! manifest mutex → authority lock → root cells → leaves (registry, subscription queues), as
 //! ranks checked in debug builds ([`locks::rank`]); the manifest mutex is never taken with a
-//! commit, store or authority lock held. An authority lock is never held together with a
-//! projection or index lock; the pin keeps `read_ts` readable.
+//! commit, store or authority lock held. An authority lock is never held together with an
+//! index lock; the pin keeps `read_ts` readable.
 
 mod accessors;
 pub mod anatomy;
@@ -41,7 +41,6 @@ mod pbitmap;
 mod persist;
 mod pipeline;
 mod pmap;
-mod projection;
 mod recovery;
 mod reference;
 pub mod registry;
@@ -76,7 +75,6 @@ pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
 pub use ordered::IndexKeep;
 pub use pipeline::Durability;
-pub use projection::ProjectionStats;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
     SnapshotRegistry,
@@ -368,13 +366,9 @@ pub struct EngineInner {
     tasks: std::sync::Mutex<Option<std::collections::BTreeMap<RepId, TaskHandle>>>,
     /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
     /// `maintain()` never maintain the same representation at once; the only structural
-    /// writer of a projection or setter of index bits holds it.
+    /// setter of index bits holds it.
     maintenance:
         std::sync::Mutex<std::collections::BTreeMap<RepId, std::sync::Arc<std::sync::Mutex<()>>>>,
-    /// Column projection states (map lock is a leaf).
-    pub(crate) projections: projection::Projections,
-    /// Run-wide projection counters.
-    pub(crate) projection_stats: ProjectionStats,
     /// Bitmap indexes (map lock is a leaf).
     pub(crate) indexes: index::Indexes,
     /// Run-wide index counters (shared with the index writers).
@@ -437,7 +431,7 @@ pub struct EngineInner {
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
     pub(crate) registry: Arc<SnapshotRegistry>,
-    /// Serializes `gc()` (lock order: GC mutex, then one registry, authority, projection or
+    /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
     /// index lock at a time).
     gc: std::sync::Mutex<()>,
     retention: RetentionCounters,

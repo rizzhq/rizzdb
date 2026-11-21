@@ -875,16 +875,10 @@ fn historical_reads(cfg: EngineConfig) {
     }
 }
 
-// About 25 % of the counts observed on 2026-11-03 (Phase 11 item 6).
-const REWRITES: usize = 13;
-const COMPACTIONS: usize = 18_000;
-const RUN_MERGES: usize = 375;
-
-/// The projection histories' engine: small batches, so the delta log seals, merges runs and
-/// rewrites (Phase 11).
-fn projection_config() -> EngineConfig {
+/// The representation histories' engine: small batches (Phase 11; Phase 25b: the projection
+/// histories' engine, now for the indexes).
+fn small_batch_config() -> EngineConfig {
     EngineConfig {
-        block_rows: 4,
         test: TestHooks {
             work_batch: 4,
             ..config().test
@@ -893,7 +887,7 @@ fn projection_config() -> EngineConfig {
     }
 }
 
-/// [`projection_config`] for the crash suites: after `halt_after` every device operation
+/// [`small_batch_config`] for the crash suites: after `halt_after` every device operation
 /// fails for good, so a commit stalled on a flush that cannot succeed waits `stall_timeout`
 /// (the engine waits storage I/O errors out by design, Phase 13b spec "Write stall") and fails
 /// with `WriteStalled`. With the default 60 s on the real clock a history whose halt left
@@ -901,7 +895,7 @@ fn projection_config() -> EngineConfig {
 /// commit (`NEXDB_LSM_TINY=1 NEXDB_SEED=3991809560650445925`). The short timeout leaves the
 /// history unchanged: a commit after the halt is not durable either way.
 fn crash_config() -> EngineConfig {
-    let config = projection_config();
+    let config = small_batch_config();
     EngineConfig {
         lsm: nexdb_txn::LsmConfig {
             stall_timeout: std::time::Duration::from_millis(50),
@@ -911,150 +905,16 @@ fn crash_config() -> EngineConfig {
     }
 }
 
-/// Phase 4, exit criterion 1: projection scans (column path) equal the model across maintenance,
-/// compactions, rewrites, run merges and GC.
+/// Phase 4, exit criterion 5, for indexes (Phase 25b: in place of the projection's): index DDL
+/// is durable; after a crash the index is rebuilt and answers exactly the model's state at the
+/// recovered timestamp.
 #[test]
-fn projection_scans_match_model_on_10k_histories() {
-    use std::sync::atomic::Ordering::Relaxed;
-    let cfg = HistoryConfig {
-        gc_ratio: 0.05,
-        projection_ratio: 0.3,
-        ..HistoryConfig::default()
-    };
-    let (mut column, mut fallback) = (0usize, 0usize);
-    let mut totals = [0usize; 8];
-    seed::for_each_seed(10_000, |s| {
-        let ops = generate(s, &cfg);
-        let expected = execute(&mut Model::new(), &ops);
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), projection_config()).unwrap();
-        let mut target = common::EngineTarget::new(&engine);
-        let actual = execute(&mut target, &ops);
-        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
-            assert_eq!(a, b, "op {i}: {:?}", ops[i]);
-        }
-        column += target.column_scans;
-        fallback += target.fallback_scans;
-        let st = engine.projection_stats();
-        let sync = engine.sync_stats();
-        for (slot, v) in totals.iter_mut().zip([
-            st.rewrites.load(Relaxed),
-            st.compactions.load(Relaxed),
-            usize::try_from(sync.run_merges.load(Relaxed)).unwrap(),
-            st.merged_scans.load(Relaxed),
-            st.post_compaction_scans.load(Relaxed),
-            st.pruned_scans.load(Relaxed),
-            st.hidden_by_tombstone.load(Relaxed),
-            st.builds.load(Relaxed),
-        ]) {
-            *slot += v;
-        }
-    });
-    let [
-        rewrites,
-        compactions,
-        run_merges,
-        merged,
-        post_compaction,
-        pruned,
-        hidden,
-        builds,
-    ] = totals;
-    eprintln!(
-        "column {column}, fallback {fallback}, rewrites {rewrites}, compactions {compactions}, run merges {run_merges}, merged {merged}, post-compaction {post_compaction}, pruned {pruned}, hidden {hidden}, builds {builds}"
-    );
-    if seed::env_seed().is_some() {
-        return;
-    }
-    // About 25 % of the counts observed (Phase 4 notes; Phase 11 item 6 for rewrites,
-    // compactions and run merges); the column share observed was 99.8 % (93.6 % before
-    // Phase 11) against the 90 % target.
-    assert!(
-        column * 100 >= (column + fallback) * 85,
-        "column-path share {column}/{}",
-        column + fallback
-    );
-    for (name, actual, minimum) in [
-        ("rewrites", rewrites, REWRITES),
-        ("finished compactions", compactions, COMPACTIONS),
-        ("run merges", run_merges, RUN_MERGES),
-        ("merged scans", merged, 7_000),
-        ("post-compaction scans", post_compaction, 8_000),
-        ("scans with pruned blocks", pruned, 3_700),
-        ("segment rows hidden by tombstones", hidden, 5_000),
-    ] {
-        assert!(
-            actual >= minimum,
-            "coverage: {name} = {actual}, expected at least {minimum}"
-        );
-    }
-}
-
-/// Phase 11, exit criterion 1 (projections): every step of the model histories runs a forced
-/// column query at a snapshot taken right after it, without waiting: once the projection is
-/// attached, it is never `NotCovered` and equals the row store.
-#[test]
-fn fresh_snapshots_are_covered_projection() {
-    use nexdb_model::history::execute_steps;
-    use nexdb_txn::Lifecycle;
-    let cfg = HistoryConfig {
-        gc_ratio: 0.05,
-        projection_ratio: 0.3,
-        ..HistoryConfig::default()
-    };
-    let (mut checked, mut unattached) = (0usize, 0usize);
-    seed::for_each_seed(1_000, |s| {
-        let ops = generate(s, &cfg);
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), projection_config()).unwrap();
-        let p = common::ITEMS_PROJECTION;
-        let mut attached = false;
-        let filter = nexdb_core::ValueRange {
-            column: nexdb_core::ColumnId::new(2),
-            lower: std::ops::Bound::Included(nexdb_core::Value::float(3.0)),
-            upper: std::ops::Bound::Unbounded,
-        };
-        execute_steps(
-            &mut common::EngineTarget::new(&engine),
-            &ops,
-            |target, i| {
-                let e = target.engine;
-                if e.projection_lifecycle(p) != Some(Lifecycle::Attached) {
-                    // Panic-free histories: once attached, a projection stays attached (code
-                    // review of items 6 and 7, finding 6); only steps before its first attach
-                    // are skipped.
-                    assert!(!attached, "op {i}: the projection left Attached, seed {s}");
-                    unattached += 1;
-                    return;
-                }
-                attached = true;
-                let view = e.begin_read_only();
-                let column = view
-                    .scan_projection(p, None)
-                    .unwrap_or_else(|err| panic!("op {i}: {err:?}"));
-                assert_eq!(column, view.scan_projected(p, None).unwrap(), "op {i}");
-                checked += 1;
-                assert_eq!(
-                    view.scan_projection(p, Some(&filter)).unwrap(),
-                    view.scan_projected(p, Some(&filter)).unwrap(),
-                    "op {i}"
-                );
-            },
-        );
-    });
-    eprintln!("fresh snapshots checked {checked}, steps before attach {unattached}");
-    if seed::env_seed().is_none() {
-        assert!(checked >= 100_000, "fresh snapshots checked: {checked}");
-    }
-}
-
-/// Phase 4, exit criterion 5: projection DDL is durable; after a crash the projection is rebuilt
-/// and answers exactly the model's state at the recovered timestamp.
-#[test]
-fn projections_rebuild_after_crash() {
+fn indexes_rebuild_after_crash() {
     let mut checked = 0;
     seed::for_each_seed(300, |s| {
         let mut rng = ChaCha8Rng::seed_from_u64(s);
         let cfg = HistoryConfig {
-            projection_ratio: 0.3,
+            index_ratio: 0.3,
             ..HistoryConfig::default()
         };
         let ops = generate(s, &cfg);
@@ -1068,37 +928,37 @@ fn projections_rebuild_after_crash() {
         drop(engine);
         let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config).unwrap();
         let k = recovered.visible_ts();
-        let p = common::ITEMS_PROJECTION;
-        if recovered.begin().projection("items_p").is_none() {
-            return; // the halt came before the projection DDL was durable
+        let i = common::ITEMS_INDEX;
+        if recovered.begin().index("items_category").is_none() {
+            return; // the halt came before the index DDL was durable
         }
-        assert!(recovered.wait_for_coverage(p, k, std::time::Duration::from_secs(1)));
-        let expected: Vec<_> = model
-            .scan_at(ITEMS, k)
-            .unwrap()
-            .into_iter()
-            .map(|(id, row)| (id, row.values()[..3].to_vec()))
-            .collect();
-        assert_eq!(
-            recovered.begin().scan_projection(p, None).unwrap().rows(),
-            expected,
-            "at {k}"
-        );
+        assert!(recovered.wait_for_index(i, k, std::time::Duration::from_secs(1)));
+        let tx = recovered.begin_read_only();
+        for category in nexdb_model::history::CATEGORIES {
+            let v = nexdb_core::Value::Text(Arc::from(category));
+            let expected: Vec<_> = model
+                .scan_at(ITEMS, k)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, row)| row.values()[1] == v)
+                .collect();
+            assert_eq!(tx.index_lookup(i, &v).unwrap(), expected, "at {k}");
+        }
         checked += 1;
     });
     if seed::env_seed().is_none() {
         assert!(
             checked >= 200,
-            "most crashes leave a durable projection to rebuild: {checked}"
+            "most crashes leave a durable index to rebuild: {checked}"
         );
     }
 }
 
-/// Phase 14 (item 6, reopen steps in the model suites): histories using the projection and
-/// the index, with maintenance and plain or flushing checkpoints at random steps, crash at a
-/// random operation; the reopen loads every representation whose entry is persisted (never
-/// falling back for a file check, a replay panic or a settle read error) and the loaded
-/// projection and index answer the model's state at the recovered timestamp at once.
+/// Phase 14 (item 6, reopen steps in the model suites): histories using the index (Phase 25b:
+/// and no longer a projection), with maintenance and plain or flushing checkpoints at random
+/// steps, crash at a random operation; the reopen loads every representation whose entry is
+/// persisted (never falling back for a file check, a replay panic or a settle read error) and the
+/// loaded index answers the model's state at the recovered timestamp at once.
 #[test]
 fn representations_load_after_crash() {
     use nexdb_log::manifest::RepKey;
@@ -1106,7 +966,6 @@ fn representations_load_after_crash() {
     seed::for_each_seed(150, |s| {
         let mut rng = ChaCha8Rng::seed_from_u64(s);
         let cfg = HistoryConfig {
-            projection_ratio: 0.5,
             index_ratio: 0.5,
             ..HistoryConfig::default()
         };
@@ -1145,23 +1004,8 @@ fn representations_load_after_crash() {
         }
         loaded += r.derived_loaded.len();
         let k = recovered.visible_ts();
-        let p = common::ITEMS_PROJECTION;
         let i = common::ITEMS_INDEX;
         let tx = recovered.begin_read_only();
-        if r.derived_loaded.contains(&RepKey::Projection(p)) {
-            let expected: Vec<_> = model
-                .scan_at(ITEMS, k)
-                .unwrap()
-                .into_iter()
-                .map(|(id, row)| (id, row.values()[..3].to_vec()))
-                .collect();
-            assert_eq!(
-                tx.scan_projection(p, None).unwrap().rows(),
-                expected,
-                "seed {s} at {k}"
-            );
-            checked += 1;
-        }
         if r.derived_loaded.contains(&RepKey::Index(i)) {
             for category in nexdb_model::history::CATEGORIES {
                 let v = nexdb_core::Value::Text(Arc::from(category));
@@ -1358,12 +1202,12 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
 }
 
 /// Phase 23 item 10 (exit 9): histories with ordered-index DDL (`CreateOrdered` waiting for
-/// the build, `DropOrdered`, `DropItemsProjection`), index reads (entries and rows, equality
+/// the build, `DropOrdered`), index reads (entries and rows, equality
 /// prefixes, bounds and limits) and `GetByUnique` on the unique nullable `Float64`
 /// `items(value)`, the composite `items(category, value)`, `lines(day, sku)` (`Date`, `Text`)
 /// and the unique nullable `codes(n)`, interleaved with writes that hit `UniqueViolation`
 /// and index-key write conflicts, equal the model on reference, LSM and column tables; half
-/// of the histories also run projections, the bitmap index and `items` DDL.
+/// of the histories also run the bitmap index and `items` DDL.
 #[test]
 fn ordered_index_histories_match_the_model_on_every_storage() {
     use nexdb_model::history::Op;
@@ -1375,7 +1219,6 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
         ..HistoryConfig::default()
     };
     let mixed = HistoryConfig {
-        projection_ratio: 0.2,
         index_ratio: 0.1,
         ddl_ratio: 0.02,
         ..plain.clone()
@@ -1383,11 +1226,11 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
     let mut seen = std::collections::BTreeMap::<(String, &str), usize>::new();
     for (cfg, n) in [
         (reference_config(), 300),
-        (projection_config(), 300),
+        (small_batch_config(), 300),
         (
             EngineConfig {
                 row_storage: nexdb_txn::RowStorage::Column,
-                ..projection_config()
+                ..small_batch_config()
             },
             300,
         ),
@@ -1426,7 +1269,6 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
                         "unique build failed"
                     }
                     (Op::DropOrdered { .. }, OpResult::Altered) => "drop",
-                    (Op::DropItemsProjection, OpResult::Altered) => "drop projection",
                     (Op::IndexRead { rows: false, .. }, OpResult::Entries(e)) if e.len() > 1 => {
                         "entries"
                     }
@@ -1460,7 +1302,7 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
     if seed::env_seed().is_none() {
         assert_eq!(
             seen.len(),
-            3 * 11,
+            3 * 10,
             "every kind on every storage over the fixed set (master {ORDERED_COVERAGE_MASTER:#x}): {seen:?}"
         );
         assert!(

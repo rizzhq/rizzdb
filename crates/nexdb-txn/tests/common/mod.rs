@@ -4,8 +4,8 @@
 
 use nexdb_core::query::Query;
 use nexdb_core::{
-    ColumnId, Error, IndexId, KeyRange, ProjectionId, Row, RowId, Snapshot, TableDefInput, TableId,
-    Timestamp, Value, ValueRange,
+    ColumnId, Error, IndexId, KeyRange, Row, RowId, Snapshot, TableDefInput, TableId, Timestamp,
+    Value,
 };
 use nexdb_model::history::{
     FacetAnswer, FacetCond, FacetTable, HistoryTarget, IndexBounds, OpResult,
@@ -16,10 +16,6 @@ use nexdb_txn::{Durability, Engine, Txn};
 /// Drives an engine with Phase 0 histories.
 pub struct EngineTarget<'e> {
     pub engine: &'e Engine,
-    /// Projection scans answered by the column path.
-    pub column_scans: usize,
-    /// Projection scans whose snapshot was permanently below coverage (row-store fallback).
-    pub fallback_scans: usize,
     /// Index lookups and facet counts answered by the index path.
     pub index_scans: usize,
     /// Index queries whose snapshot was permanently below coverage (scan fallback).
@@ -99,8 +95,6 @@ impl<'e> EngineTarget<'e> {
     pub fn new(engine: &'e Engine) -> Self {
         Self {
             engine,
-            column_scans: 0,
-            fallback_scans: 0,
             index_scans: 0,
             index_fallbacks: 0,
             query_hook: None,
@@ -191,9 +185,6 @@ impl<'e> EngineTarget<'e> {
         covered
     }
 }
-
-/// The projection histories use.
-pub const ITEMS_PROJECTION: ProjectionId = ProjectionId::ZERO;
 
 /// The index on `items.category` histories use.
 pub const ITEMS_INDEX: IndexId = IndexId::ZERO;
@@ -360,38 +351,10 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             SchemaChange::DropColumn { column } => self.engine.drop_column(table, *column),
         }
     }
-    fn create_items_projection(&mut self) {
-        let columns = vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)];
-        self.engine
-            .create_projection("items_p", TableId::ZERO, columns)
-            .unwrap();
-    }
-    fn scan_projection(
-        &mut self,
-        txn: &Txn<'e>,
-        filter: Option<&ValueRange>,
-    ) -> Result<Vec<(RowId, Vec<Value>)>, Error> {
-        let ts = txn.snapshot().read_ts;
-        let batch = if self.engine.wait_for_coverage(
-            ITEMS_PROJECTION,
-            ts,
-            std::time::Duration::from_secs(5),
-        ) {
-            self.column_scans += 1;
-            txn.scan_projection(ITEMS_PROJECTION, filter)?
-        } else {
-            self.fallback_scans += 1;
-            txn.scan_projected(ITEMS_PROJECTION, filter)?
-        };
-        Ok(batch.rows())
-    }
     fn pump(&mut self, steps: u32) {
         for _ in 0..steps {
             self.engine.maintain();
         }
-    }
-    fn compact(&mut self) {
-        self.engine.compact(ITEMS_PROJECTION);
     }
     fn create_ordered(
         &mut self,
@@ -415,9 +378,6 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         self.engine
             .drop_index(self.ordered_slots[&slot].0)
             .map(|_| ())
-    }
-    fn drop_items_projection(&mut self) -> Result<(), Error> {
-        self.engine.drop_projection(ITEMS_PROJECTION).map(|_| ())
     }
     fn index_range(
         &self,
@@ -460,8 +420,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         if self.index_covers(txn.snapshot().read_ts) {
             let rows = txn.index_lookup(ITEMS_INDEX, category)?;
             // The batch form agrees (Phase 7c): every slot of the snapshot's definition
-            // (Phase 16: four before any `ADD COLUMN`), from a covering projection of all of
-            // them if there is one, else the row store.
+            // (Phase 16: four before any `ADD COLUMN`), from the table's store.
             let slots = txn.table_def(TableId::ZERO)?.columns.len();
             let all: Vec<ColumnId> = (0..slots)
                 .map(|c| ColumnId::new(u16::try_from(c).unwrap()))

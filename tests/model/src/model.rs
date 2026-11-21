@@ -82,7 +82,7 @@ pub struct Model {
     visible_ts: Timestamp,
     /// Append-only table DDL history, ascending catalog version.
     catalog: Vec<CatalogEntry>,
-    /// Other DDL (projections): commit timestamp and the catalog version it produced.
+    /// Other DDL (bitmap indexes): commit timestamp and the catalog version it produced.
     other_ddl: Vec<(Timestamp, CatalogVersion)>,
     tables: BTreeMap<TableId, TableState>,
     /// Phase 23: ordered indexes, by id.
@@ -92,10 +92,6 @@ pub struct Model {
     /// Phase 23: the history's ordered-index slots (`history::ordered_slot`) and their
     /// latest indexes.
     pub(crate) ordered_slots: BTreeMap<u8, IndexId>,
-    /// Phase 23: whether the history dropped the `items` projection.
-    pub(crate) projection_dropped: bool,
-    /// Phase 23: whether the history created the `items` projection.
-    pub(crate) projection_created: bool,
     /// Phase 24b: the `lines` facet indexes, in creation order: id, the catalog version that
     /// created it, and the one that dropped it.
     facets: Vec<(IndexId, CatalogVersion, Option<CatalogVersion>)>,
@@ -145,7 +141,7 @@ impl Model {
         self.catalog_version_at(self.visible_ts)
     }
 
-    /// Records a DDL statement that the model does not interpret (a projection): it consumes a
+    /// Records a DDL statement that the model does not interpret (a bitmap index): it consumes a
     /// commit timestamp and a catalog version, so snapshots stay aligned with the engine.
     pub fn record_other_ddl(&mut self) -> Timestamp {
         let commit_ts = self.visible_ts.next();
@@ -203,7 +199,7 @@ impl Model {
 
     /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `table` (auto-commit DDL). Consumes a
     /// commit timestamp and a catalog version. The model does not know representations:
-    /// histories drop only columns no projection or index references.
+    /// histories drop only columns no index references.
     ///
     /// # Errors
     ///

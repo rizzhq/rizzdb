@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, Weak};
 mod common;
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, Error, IndexId, ProjectionId, Result, Row, RowId, TableDefInput,
-    TableId, Timestamp, Value,
+    ColumnDef, ColumnId, DataType, Error, IndexId, Result, Row, RowId, TableDefInput, TableId,
+    Timestamp, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::files::file_name;
@@ -168,7 +168,7 @@ fn checkpoint_files_equal_the_validated_state() {
         engine.create_table(table("t0")).unwrap();
         let mut tables = 1;
         let mut next_key = 0;
-        let (mut projection, mut index, mut checkpoints, mut reopens) = (false, false, 0, 0);
+        let (mut second, mut index, mut checkpoints, mut reopens) = (false, false, 0, 0);
         let mut derived = Checked::default();
         // Validators of earlier opens: since Phase 14 item 6 a reopen loads the
         // representations and keeps their entries, so a kept or raised file may have been
@@ -181,12 +181,12 @@ fn checkpoint_files_equal_the_validated_state() {
                     engine.create_table(table(&format!("t{tables}"))).unwrap();
                     tables += 1;
                 }
-                63 if !projection => {
-                    let columns = vec![ColumnId::ZERO, ColumnId::new(1)];
+                // Phase 25b: a second index (on the key) in place of the projection.
+                63 if !second => {
                     engine
-                        .create_projection("p", TableId::ZERO, columns)
+                        .create_index("j", TableId::ZERO, ColumnId::ZERO)
                         .unwrap();
-                    projection = true;
+                    second = true;
                 }
                 64 if !index => {
                     engine
@@ -252,16 +252,15 @@ fn checkpoint_files_equal_the_validated_state() {
     let totals = totals.lock().unwrap();
     eprintln!("derived files checked: {totals:?}");
     assert!(
-        totals.segments > 10 && totals.indexes > 10 && totals.raised > 0,
+        totals.indexes > 20 && totals.raised > 0,
         "content equality is not vacuous: {totals:?}"
     );
 }
 
-/// Phase 14 content equality over a run: segment and index files checked, and entries whose
-/// file was written before their `replay_from` (raised or kept).
+/// Phase 14 content equality over a run: index files checked, and entries whose file was
+/// written before their `replay_from` (raised or kept).
 #[derive(Debug, Default)]
 struct Checked {
-    segments: usize,
     indexes: usize,
     raised: usize,
 }
@@ -288,12 +287,12 @@ impl Checked {
                 .find_map(|v| v.mutated_in(t, id, after, upto).filter(|m| *m))
                 .or_else(|| validator.mutated_in(t, id, after, upto))
         };
-        let checked =
-            check_derived_files_with(&vfs, config.block_rows, &rows_at, &mutated_in).unwrap();
+        let _ = config;
+        let checked = check_derived_files_with(&vfs, &rows_at, &mutated_in).unwrap();
         let m = nexdb_log::testing::manifest_state(&vfs).unwrap().0;
         for (key, written_at, _) in checked {
             match key {
-                RepKey::Projection(_) => self.segments += 1,
+                RepKey::Projection(_) => unreachable!("no projections (Phase 25b)"),
                 RepKey::Index(_) => self.indexes += 1,
             }
             if m.derived[&key].replay_from() > Some(written_at) {
@@ -303,7 +302,6 @@ impl Checked {
     }
 
     fn add(&mut self, other: &Checked) {
-        self.segments += other.segments;
         self.indexes += other.indexes;
         self.raised += other.raised;
     }
@@ -333,17 +331,15 @@ fn commits_between_checkpoint_chunks() {
         .map(|k| tx.insert(t, row(k, k % 3)).unwrap())
         .collect();
     tx.commit().unwrap();
-    // Phase 14: an attached projection and index, written by the checkpoint from the roots it
+    // Phase 14: two attached indexes, written by the checkpoint from the roots it
     // captured while the hook commits, collects garbage and runs their maintenance before each
     // file write (so the files are read outside the commit section: a commit from the hook
     // would deadlock otherwise).
-    engine
-        .create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    engine.create_index("p", t, ColumnId::ZERO).unwrap();
     engine.create_index("i", t, ColumnId::new(1)).unwrap();
     let wait = std::time::Duration::from_secs(10);
-    assert!(engine.wait_for_coverage(ProjectionId::ZERO, engine.visible_ts(), wait));
     assert!(engine.wait_for_index(IndexId::ZERO, engine.visible_ts(), wait));
+    assert!(engine.wait_for_index(IndexId::new(1), engine.visible_ts(), wait));
     validator.drain();
     let before = validator.state().clone();
     let ts0 = engine.visible_ts();
@@ -392,12 +388,7 @@ fn commits_between_checkpoint_chunks() {
                 .collect()
         })
     };
-    let checked = check_derived_files(
-        &(Arc::new(vfs.clone()) as Arc<dyn Vfs>),
-        config.block_rows,
-        &rows,
-    )
-    .unwrap();
+    let checked = check_derived_files(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>), &rows).unwrap();
     assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
     assert_eq!(
         checked
@@ -405,8 +396,8 @@ fn commits_between_checkpoint_chunks() {
             .map(|(k, at, _)| (*k, *at))
             .collect::<Vec<_>>(),
         [
-            (RepKey::Projection(ProjectionId::ZERO), ts0),
-            (RepKey::Index(IndexId::ZERO), ts0)
+            (RepKey::Index(IndexId::ZERO), ts0),
+            (RepKey::Index(IndexId::new(1)), ts0)
         ],
         "both written at the checkpoint"
     );
@@ -720,12 +711,11 @@ fn interleaving(
     // Code review of item 5a: a second table, written by a first checkpoint and clean during
     // the interleaved one (carried forward at every crash point).
     let (idle, _) = engine.create_table(table("idle")).unwrap();
-    // Phase 13a item 6 (test plan: 3 tables of which 1 idle, a projection, an index): a third
+    // Phase 13a item 6 (test plan: 3 tables of which 1 idle, two representations): a third
     // table, dirty at the interleaved checkpoint but not written by the hook's commits.
     let (other, _) = engine.create_table(table("other")).unwrap();
-    engine
-        .create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
-        .unwrap();
+    // Phase 25b: an index on the key in place of the projection.
+    engine.create_index("p", t, ColumnId::ZERO).unwrap();
     engine.create_index("i", t, ColumnId::new(1)).unwrap();
     let mut tx = engine.begin();
     for k in 0..IDLE_KEYS {
@@ -810,12 +800,12 @@ fn interleaving(
 /// crash at every operation index of that interleaving recovers every acknowledged commit and
 /// nothing beyond the one in flight.
 ///
-/// Phase 13a item 6 (exit criteria 3 and 7; three tables of which one idle, a projection and
-/// an index): the re-persist's files decode to the recovered state; when a manifest numbered
-/// above the chosen one survived the crash (torn or unsynced), the first recovery deletes no
-/// orphan and keeps that manifest; the next recovery that writes a manifest deletes the kept
-/// orphans and leaves exactly the referenced files, the current manifest and the needed
-/// segment.
+/// Phase 13a item 6 (exit criteria 3 and 7; three tables of which one idle, and two indexes,
+/// one in place of the projection since Phase 25b): the re-persist's files decode to the recovered
+/// state; when a manifest numbered above the chosen one survived the crash (torn or unsynced), the
+/// first recovery deletes no orphan and keeps that manifest; the next recovery that writes a
+/// manifest deletes the kept orphans and leaves exactly the referenced files, the current manifest
+/// and the needed segment.
 #[test]
 fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
     crash_at_every_operation_of_the_interleaving(RowStorage::Reference);
@@ -999,14 +989,17 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
         if halt % 16 == 0 {
             let ts = engine.visible_ts();
             let wait = std::time::Duration::from_secs(10);
-            assert!(engine.wait_for_coverage(ProjectionId::new(0), ts, wait));
             assert!(engine.wait_for_index(IndexId::new(0), ts, wait));
+            assert!(engine.wait_for_index(IndexId::new(1), ts, wait));
             let tx = engine.begin_read_only();
-            let p = ProjectionId::new(0);
-            assert_eq!(
-                tx.scan_projection(p, None).unwrap(),
-                tx.scan_projected(p, None).unwrap()
-            );
+            for (i, v) in [(0, 0), (0, 3), (1, 0), (1, 1)] {
+                let (i, v) = (IndexId::new(i), Value::Int64(v));
+                assert_eq!(
+                    tx.index_lookup(i, &v).unwrap(),
+                    tx.lookup_by_scan(i, &v).unwrap(),
+                    "halt {halt}: {i:?} lookup of {v:?}"
+                );
+            }
         }
     }
     eprintln!(

@@ -7,12 +7,7 @@ use nexdb_core::query::AccessPath;
 
 #[test]
 fn measurement_runs_complete_at_small_scale() {
-    let (points, _, _) = experiments::v1(3_000, 1);
-    assert_eq!(points.len(), 4);
-    assert!(
-        points[2].delta_rows >= 140,
-        "delta fraction is reached: {points:?}"
-    );
+    // Phase 25b (ADR 0035): V1 (the projection's delta fraction) is deleted with projections.
     let v3 = experiments::v3(3_000, 1);
     assert_eq!(v3.len(), 4);
     for p in &v3 {
@@ -39,7 +34,7 @@ fn measurement_runs_complete_at_small_scale() {
         "≤ 1 %: to_rows"
     );
     let (engine, executor, _vfs) = experiments::background_engine(3_000, 1);
-    let r = experiments::v2(&engine, 3_000, 2_000.0, Duration::from_secs(1), false, 1);
+    let r = experiments::v2(&engine, 3_000, 2_000.0, Duration::from_secs(1), 1);
     assert!(r.achieved_rows_per_s > 0.0);
     drop(engine);
     assert!(executor.panics().is_empty());
@@ -78,19 +73,16 @@ fn latency_runs_complete_at_small_scale() {
         assert!(r.single_row_commit.1 > 0, "{mode:?}");
         assert_eq!(r.not_covered.values().sum::<usize>(), 0, "{mode:?}");
         if mode == LatencyMode::Control {
-            assert_eq!(r.sync.applies, [0, 0]);
+            assert_eq!(r.sync.applies, 0);
         } else {
-            assert!(r.sync.applies.iter().all(|n| *n > 0), "{mode:?}");
-        }
-        if mode == LatencyMode::Heavy {
-            assert!(r.swaps[1] >= 1, "forced rewrites installed");
+            assert!(r.sync.applies > 0, "{mode:?}");
         }
     }
 }
 
 /// Phase 25 (item A0, decision 8): `latency --representations index` creates the index and no
-/// projection: the projection applies nothing, the index applies every commit, and the index
-/// facet counts are answered.
+/// projection: the index applies every commit, and the index facet counts are answered
+/// (Phase 25b: the applies count the index only).
 #[test]
 fn latency_index_only_creates_no_projection() {
     let r = experiments::latency(
@@ -102,8 +94,7 @@ fn latency_index_only_creates_no_projection() {
         experiments::LatencyMode::IndexOnly,
     );
     assert!(r.single_row_commit.1 > 0);
-    assert_eq!(r.sync.applies[0], 0, "no projection");
-    assert!(r.sync.applies[1] > 0, "the index applies");
+    assert!(r.sync.applies > 0, "the index applies");
     assert!(
         r.ops
             .get("index facet count (Zipf category)")
@@ -275,11 +266,16 @@ fn item_8_harnesses_complete_at_small_scale() {
         &|| 0,
     );
     assert_eq!(report.verified.1, report.verified.2);
-    assert_eq!((report.reopen_loaded.0, report.reopen_loaded.1), (2, 0));
-    assert_eq!(report.verified_reps.0, report.verified.1, "projection rows");
+    // Phase 25b (ADR 0035): the index is the one representation; the third reader runs index
+    // lookups only.
+    assert_eq!((report.reopen_loaded.0, report.reopen_loaded.1), (1, 0));
+    assert_eq!(
+        report.verified_reps.0, report.verified.1,
+        "the digest's present keys"
+    );
     assert_eq!(report.verified_reps.2, report.verified.1, "index rows");
     assert_eq!(report.verified_reps.3, 0, "no build after the reopen");
-    assert!(report.third_reader[0] > 0 && report.third_reader[1] > 0);
+    assert!(report.third_reader[0] == 0 && report.third_reader[1] > 0);
     // Phase 23 item 12: the ordered index (built after the load, the index reader, ready at
     // the reopen, its full verification).
     assert_eq!(report.ordered.2, report.verified.1, "ordered-index entries");
@@ -365,14 +361,14 @@ fn representation_bytes_match_the_allocator() {
     );
 }
 
-/// Phase 14 item 7: `recovery --storage lsm` at small scale; the loaded open attaches both
-/// representations with no build (the function asserts it) and the forced rebuild builds both;
-/// with the large-D tail the loaded open settles the dirty rows.
+/// Phase 14 item 7: `recovery --storage lsm` at small scale; the loaded open attaches the
+/// index with no build (the function asserts it) and the forced rebuild builds it (Phase 25b:
+/// no projection); with the large-D tail the loaded open settles the dirty rows.
 #[test]
 fn loaded_recovery_runs_complete_at_small_scale() {
     let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 0, 1, nexdb_txn::RowStorage::Lsm);
-    assert_eq!(r.rebuilt.builds, 2, "{r:?}");
-    assert_eq!(r.rebuilt.rebuilt.len(), 2, "{r:?}");
+    assert_eq!(r.rebuilt.builds, 1, "{r:?}");
+    assert_eq!(r.rebuilt.rebuilt.len(), 1, "{r:?}");
     let r =
         nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 2_000, 1, nexdb_txn::RowStorage::Lsm);
     assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
@@ -440,7 +436,8 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
     let rows = 20_000;
     let before = experiments::facet_sel_conversions();
     let points = experiments::facet_sel(rows, 1, 3, multi).expect("facet-sel");
-    assert_eq!(points.len(), 3 * 3 * experiments::FACET_SEL_POINTS.len());
+    // Phase 25b (decision 15(b)): two swept tables; `sel_proj` is loaded but not swept.
+    assert_eq!(points.len(), 2 * 3 * experiments::FACET_SEL_POINTS.len());
     assert_eq!(
         experiments::facet_sel_conversions() - before,
         3 * points.len() as u64,

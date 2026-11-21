@@ -1,15 +1,15 @@
 //! Engine accessors (Phase 19 split of `lib.rs`): transaction entry, horizons and pins,
-//! commit-stream subscription, projection and index accessors, the id lease, representation
+//! commit-stream subscription, index accessors, the id lease, representation
 //! bytes and the engine as a checkpoint source.
 
-use nexdb_core::{Error, IndexId, ProjectionId, Result, TableId, Timestamp, TxnId};
+use nexdb_core::{Error, IndexId, Result, TableId, Timestamp, TxnId};
 use nexdb_log::CheckpointSource;
 
 use crate::authority::lock_manifest;
 use crate::sync::Ordering;
 use crate::{
     CheckpointHook, EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges,
-    PinKind, ProjectionStats, ReadTxn, SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
+    PinKind, ReadTxn, SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
 };
 
 impl EngineInner {
@@ -54,33 +54,6 @@ impl EngineInner {
         Ok((pin.ts(), pin, sub))
     }
 
-    /// A projection's current coverage `[lower, visible_ts]` (`None` while not attached).
-    pub fn projection_coverage(&self, p: ProjectionId) -> Option<nexdb_core::SnapshotInterval> {
-        self.projection_interval(p)?
-    }
-
-    /// Number of entries (versions) in a projection's delta log (Phase 7 measurements; 0
-    /// while not attached).
-    pub fn projection_delta_len(&self, p: ProjectionId) -> Option<usize> {
-        let shared = self.projection_state(p)?;
-        Some(
-            shared
-                .rep
-                .attached_root(&self.locks)
-                .map_or(0, |root| root.delta.version_count()),
-        )
-    }
-
-    /// A projection's lifecycle state.
-    pub fn projection_lifecycle(&self, p: ProjectionId) -> Option<Lifecycle> {
-        Some(self.projection_state(p)?.rep.lifecycle())
-    }
-
-    /// Run-wide projection counters.
-    pub fn projection_stats(&self) -> &ProjectionStats {
-        &self.projection_stats
-    }
-
     /// An index's current coverage (`None` while not built).
     pub fn index_coverage(&self, i: IndexId) -> Option<nexdb_core::SnapshotInterval> {
         let visible = self.visible_ts();
@@ -91,10 +64,8 @@ impl EngineInner {
     /// position; Phase 21: not a read bound). `None` for an unknown representation.
     #[doc(hidden)]
     pub fn rep_applied(&self, rep: crate::RepId) -> Option<Timestamp> {
-        match rep {
-            crate::RepId::Projection(p) => Some(self.projection_state(p)?.rep.applied()),
-            crate::RepId::Index(i) => Some(self.index_state(i)?.rep.applied()),
-        }
+        let crate::RepId::Index(i) = rep;
+        Some(self.index_state(i)?.rep.applied())
     }
 
     /// An index's lifecycle state (Phase 11: synchronous).
@@ -271,23 +242,14 @@ impl EngineInner {
         self.registry.pin_count()
     }
 
-    /// Heap of every attached projection and index (Phase 14 spec, "Out": representations are
-    /// resident, reported here and not part of `LsmConfig::memory_budget`): per projection its
-    /// published segment and delta log ([`nexdb_column::Segment::heap_bytes`],
-    /// [`nexdb_column::DeltaRoot::heap_bytes`]), per index its published root and the writer's
-    /// tables as of its last publication. Estimates from slot sizes and lengths. Loads each
-    /// published root (a root-cell hold of an `Arc` clone each) and reads it with no lock:
-    /// O(representations + segment blocks + index values and chunks), no row work. Not
-    /// counted: a representation that is not attached (its build), a swap's follower
-    /// generation, and old generations readers still hold.
+    /// Heap of every attached index (Phase 14 spec, "Out": representations are resident,
+    /// reported here and not part of `LsmConfig::memory_budget`): per index its published root
+    /// and the writer's tables as of its last publication. Estimates from slot sizes and
+    /// lengths. Loads each published root (a root-cell hold of an `Arc` clone each) and reads
+    /// it with no lock: O(indexes + index values and chunks), no row work. Not counted: an
+    /// index that is not attached (its build) and old roots readers still hold.
     pub fn representation_bytes(&self) -> RepresentationBytes {
         let mut out = RepresentationBytes::default();
-        for p in self.projection_states() {
-            if let root::Root::Live(r) = &*p.rep.root.load(&self.locks) {
-                out.segments += r.delta.segment.heap_bytes();
-                out.deltas += r.delta.heap_bytes();
-            }
-        }
         for i in self.index_states() {
             if let root::Root::Live(r) = &*i.rep.root.load(&self.locks) {
                 let tables = i.tables_bytes.load(std::sync::atomic::Ordering::Relaxed);
@@ -298,14 +260,10 @@ impl EngineInner {
     }
 }
 
-/// The heap of the attached projections and indexes ([`EngineInner::representation_bytes`],
-/// estimates; Phase 14).
+/// The heap of the attached indexes ([`EngineInner::representation_bytes`], estimates; Phase
+/// 14; Phase 25b: the projections' segment and delta parts are deleted).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepresentationBytes {
-    /// The projections' published segments.
-    pub segments: usize,
-    /// The projections' published delta logs (chunks, arenas, runs, row sets).
-    pub deltas: usize,
     /// The indexes' published roots (bitmaps, D) and their writers' tables (latest values,
     /// interned values, D maps).
     pub indexes: usize,
@@ -314,7 +272,7 @@ pub struct RepresentationBytes {
 impl RepresentationBytes {
     /// The sum of every part.
     pub fn total(&self) -> usize {
-        self.segments + self.deltas + self.indexes
+        self.indexes
     }
 }
 
