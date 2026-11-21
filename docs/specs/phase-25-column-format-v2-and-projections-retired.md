@@ -3289,6 +3289,11 @@ Clarifications made during implementation (added by implementation commits).
       test runs on 60 rows with `a = id % 6` (20 candidates within 21). Separate fractions for
       the lookup and the `Fetch` counts would remove the 50 % miss; not done (one constant,
       decision 9).
+    - **DoD, column run and crash campaign** at `95efd95`, run one after another: the full
+      definition of done passes (nextest and the tiny run 1 278 passed, 1 skipped; doc tests,
+      loom, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run 1 278 passed, 1
+      skipped, no rerun. The 300-run local `release-checked` campaign (seeds 1000–1049 × three
+      storages × 0 % and 50 % async): 300 passed, 0 failed.
 
 ## Review log
 
