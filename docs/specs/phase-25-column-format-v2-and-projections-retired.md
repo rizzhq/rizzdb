@@ -3174,14 +3174,24 @@ Clarifications made during implementation (added by implementation commits).
       row-at-a-time point read itself (per id a filter probe, an index search, a `Row`, then
       `shape`'s `Value` pushes): the fix is a batched column fetch that gathers each touched
       group's positions into typed columns (no `Row`, no `shape`), larger than the item's
-      time box. **The coordinator decides.**
+      time box. **D4 missed locally; decision deferred to A11's GCP reading and the user**
+      (coordinator: the `p25-post` medians on GCP are authoritative, the local projection
+      numbers unstable at 99–422 µs; no batched column fetch now, it goes to the user as the
+      proposed fix with the GCP numbers).
     - **The column fraction (decision 9), re-swept** (same run): the column table's bitmap
       lookup beats its table-columns scan through 1 % (0.78 ×) and loses from 3 % (1.27 ×);
       `counts+residual` crosses at the same points (0.62 ×, 1.57 ×). The faster scan moved the
       crossover down from A10's 3–7 %. **Proposed: 0.02** (between 1 % and 3 %, on no point's
-      boundary; A10's 0.05 would now pick the bitmap at 3 %, 1.27 × the scan). Not applied:
-      the coordinator decides. With today's 0.002 the automatic choice is above 1.25 × the
-      fastest at 1 % (lookup 1.28 ×, `counts+residual` 1.59 ×).
+      boundary; A10's 0.05 would now pick the bitmap at 3 %, 1.27 × the scan). With the old
+      0.002 the automatic choice was above 1.25 × the fastest at 1 % (lookup 1.28 ×,
+      `counts+residual` 1.59 ×). **Decision (coordinator, decision 9): 0.02, applied** before
+      `p25-post-1` (`crates/nexdb-query/src/plan.rs`). The pins follow: the rule tables gain
+      a value of 20 rows of 1 000 (`a = 8`, taken from `a = 4`, now 27 rows), and
+      `the_selectivity_rule_chooses_by_fraction_and_alternative` checks the boundary (20
+      candidates the bitmap scan, 21 the table-columns scan, on `tc` and on `tcp` without
+      covering); `a_column_primary_table_takes_the_automatic_fetch` keeps its 10 candidates at
+      the fraction on 500 rows (`a = id % 100`) instead of 5 000. ADR 0032's 0.002 is Phase
+      24's value; the ADR is not edited.
     - **Deviations.** D4's goal is missed (above). The proptest regressions file of
       `nexdb-core` gains five cases found while mutating `i64_bounds` (they pass on the real
       code and pin edge inputs). The first DoD run failed `check-disallowed` (the typed

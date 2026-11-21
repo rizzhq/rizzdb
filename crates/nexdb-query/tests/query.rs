@@ -285,7 +285,7 @@ fn forced_paths_fail_instead_of_falling_back() {
     // caught-up automatic plan is the bitmap scan again, without a fallback.
     assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
     // Review of items 7–8b (L3): a selective value (1 'café' row of 507, within both
-    // fractions: item 9's column fraction 0.002 admits 1.01 rows) is a caught-up automatic
+    // fractions: the column fraction 0.02 of Phase 25a item A10b admits 10.14 rows) is a caught-up automatic
     // bitmap scan again, without a fallback.
     let mut tx = e.begin();
     for id in 100..600 {
