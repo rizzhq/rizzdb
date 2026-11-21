@@ -643,22 +643,23 @@ fn explain_facets_names_the_path() {
 }
 
 /// Review of items 9–10 (L2): the automatic `Fetch` path on a column-primary table, whose
-/// fraction (0.002) needs a table of more than 500 rows to admit a candidate. 5 000 rows with
-/// `a = id % 1 000` (5 rows a value): a residual query on one value of `a` with a selection
-/// on the counted `b` estimates 10 candidates, within 0.002 × 5 000, and takes `Fetch`; one on
+/// fraction (0.02 since Phase 25a item A10b) needs a table of more than 50 rows to admit a
+/// candidate. 500 rows with `a = id % 100` (5 rows a value): a residual query on one value of
+/// `a` with a selection on the counted `b` estimates 10 candidates, at 0.02 × 500, and takes
+/// `Fetch`; one on
 /// three values, or with own writes (whose rows add to the estimate), the `Scan`; every path
 /// equals the oracle.
 #[test]
 fn a_column_primary_table_takes_the_automatic_fetch() {
     let (e, t) = engine(RowStorage::Column, 11, nexdb_txn::TestHooks::default());
-    for start in (0..5_000_i64).step_by(1_000) {
+    for start in (0..500_i64).step_by(100) {
         let mut tx = e.begin();
-        for id in start..start + 1_000 {
+        for id in start..start + 100 {
             tx.insert(
                 t,
                 Row::new(vec![
                     Value::Int64(id),
-                    Value::Int64(id % 1_000),
+                    Value::Int64(id % 100),
                     value(2, id % 5),
                     value(3, (id / 7) % 5),
                     value(4, (id / 3) % 5),
@@ -688,12 +689,12 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
         let current = e.begin_read_only();
         let mut own = e.begin();
         for _ in 0..3 {
-            let k = rng.random_range(0..5_000);
+            let k = rng.random_range(0..500);
             write(&mut own, t, &mut rng, k);
         }
         for q in 0..10 {
             let values: Vec<i64> = (0..if q % 2 == 0 { 1 } else { 3 })
-                .map(|_| rng.random_range(0..1_000))
+                .map(|_| rng.random_range(0..100))
                 .collect();
             let filter = values
                 .iter()
