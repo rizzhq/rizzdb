@@ -11,7 +11,9 @@ use nexdb_core::{
     Row, RowId, Value,
 };
 
-use crate::kernels::{Kernel, Layout, Sums, accumulate, cmp_slots, group, select};
+use crate::kernels::{
+    Kernel, Layout, SlotTotals, Step, Sums, accumulate, cmp_slots, group, select,
+};
 use crate::plan::{Plan, Scan, plan};
 use crate::reader::{Batches, Reader};
 
@@ -235,6 +237,10 @@ struct Aggregator<'q> {
     kernel: Option<Kernel>,
     /// The aggregates the kernel sums (`SUM`, `AVG`), in kernel order.
     summed: Vec<usize>,
+    /// The kernel's columns, fixed per query (review of A9's cost: no per-batch setup): the
+    /// summed inputs in kernel order, and every aggregated column once (its NULL check).
+    summed_columns: Vec<ColumnId>,
+    counted_columns: Vec<ColumnId>,
 }
 
 impl<'q> Aggregator<'q> {
@@ -248,6 +254,8 @@ impl<'q> Aggregator<'q> {
             extremes: vec![Vec::new(); q.aggs.len()],
             kernel: None,
             summed: Vec::new(),
+            summed_columns: Vec::new(),
+            counted_columns: Vec::new(),
         };
         if q.group_by.is_empty() {
             a.group_index(Vec::new());
@@ -268,6 +276,14 @@ impl<'q> Aggregator<'q> {
             a.summed = (0..q.aggs.len())
                 .filter(|i| matches!(q.aggs[*i].func, AggFunc::Sum | AggFunc::Avg))
                 .collect();
+            a.summed_columns = a
+                .summed
+                .iter()
+                .map(|i| q.aggs[*i].column.expect("a summed column"))
+                .collect();
+            a.counted_columns = q.aggs.iter().filter_map(|agg| agg.column).collect();
+            a.counted_columns.sort_unstable();
+            a.counted_columns.dedup();
             a.kernel = Some(Kernel::new(!q.group_by.is_empty(), a.summed.len()));
         }
         a
@@ -306,6 +322,7 @@ impl<'q> Aggregator<'q> {
     /// rows it left (a NULL, another type, a key beyond the typed array's span).
     fn fold_all(&mut self, layout: &Layout<'_>, batch: &Batch) {
         let n = batch.len();
+        let mut flushed: Vec<Vec<SlotTotals>> = Vec::new();
         let done = match &mut self.kernel {
             Some(kernel) if n > 0 => {
                 let q = self.q;
@@ -316,27 +333,38 @@ impl<'q> Aggregator<'q> {
                 let no_nulls = |c| crate::kernels::all_valid(&layout.column(batch, c).validity);
                 let key = q.group_by.first().copied();
                 // Each aggregated column once (`COUNT(v)` and `SUM(v)` read one column).
-                let mut counted: Vec<ColumnId> =
-                    q.aggs.iter().filter_map(|agg| agg.column).collect();
-                counted.sort_unstable();
-                counted.dedup();
-                let counted_ok = counted.into_iter().all(no_nulls);
+                let counted_ok = self.counted_columns.iter().copied().all(no_nulls);
                 let keys = key.map(int);
-                let inputs: Option<Vec<&[i64]>> = self
-                    .summed
-                    .iter()
-                    .map(|a| int(q.aggs[*a].column.expect("a summed column")))
-                    .collect();
+                let inputs: Option<Vec<&[i64]>> =
+                    self.summed_columns.iter().map(|c| int(*c)).collect();
                 match (keys, inputs) {
                     (Some(None), _) | (_, None) => 0,
                     (keys, Some(inputs)) if counted_ok && key.is_none_or(no_nulls) => {
-                        kernel.fold(keys.flatten(), &inputs, n)
+                        let keys = keys.flatten();
+                        let mut from = 0;
+                        loop {
+                            match kernel.fold(keys, &inputs, n, from) {
+                                Step::Done => break n,
+                                Step::Rest { from } => break from,
+                                Step::Rebase { from: at, lo, hi } => {
+                                    // The window's integer totals go to the groups (as at
+                                    // `finish`), and new slots cover the rest of the batch.
+                                    let totals = kernel.take_totals();
+                                    kernel.rebase(lo, hi);
+                                    flushed.push(totals);
+                                    from = at;
+                                }
+                            }
+                        }
                     }
                     _ => 0,
                 }
             }
             _ => 0,
         };
+        for totals in flushed {
+            self.merge_totals(totals);
+        }
         crate::kernels::count_kernel_rows(done);
         if done < n {
             let rest: Vec<usize> = (done..n).collect();
@@ -394,11 +422,15 @@ impl<'q> Aggregator<'q> {
 
     /// Adds the kernel's slots to their groups (each typed key becomes a `Value` once, here).
     fn merge_kernel(&mut self) {
-        let Some(kernel) = self.kernel.take() else {
-            return;
-        };
+        if let Some(kernel) = self.kernel.take() {
+            self.merge_totals(kernel.totals());
+        }
+    }
+
+    /// Adds kernel slot totals to their groups (at `finish`, and at a re-base's flush).
+    fn merge_totals(&mut self, totals: Vec<SlotTotals>) {
         let q = self.q;
-        for t in kernel.totals() {
+        for t in totals {
             let g = if q.group_by.is_empty() {
                 0
             } else {

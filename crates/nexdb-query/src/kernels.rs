@@ -661,6 +661,21 @@ pub(crate) struct Kernel {
     sums: Vec<Vec<i64>>,
     /// Per summed aggregate, per slot: what overflowing lanes moved out.
     spill: Vec<Vec<i128>>,
+    /// Rows folded since the slots were last re-based (the re-base's amortization).
+    since_rebase: u64,
+}
+
+/// What [`Kernel::fold`] leaves to its caller.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Every row folded.
+    Done,
+    /// Rows `from..` go to today's path: their keys span more than [`MAX_SPAN`] values, or a
+    /// re-base would not be amortized yet.
+    Rest { from: usize },
+    /// Rows `from..` (keys `lo..=hi`) need other slots: the caller merges
+    /// [`Kernel::take_totals`] into its groups, calls [`Kernel::rebase`] and folds again.
+    Rebase { from: usize, lo: i64, hi: i64 },
 }
 
 /// One slot's totals ([`Kernel::totals`]): its key, rows, and per summed aggregate the sum.
@@ -681,16 +696,56 @@ impl Kernel {
             counts: vec![0; slots * LANES],
             sums: vec![vec![0; slots * LANES]; summed],
             spill: vec![vec![0; slots]; summed],
+            since_rebase: 0,
         }
     }
 
-    /// Folds every row of a batch: `keys` (the group column's values, when grouped) and the
-    /// summed columns' values `inputs` (all of one length, no NULLs). Returns the rows folded:
-    /// all, or the first `i` when row `i`'s key would widen the slots past [`MAX_SPAN`] (the
-    /// caller folds the rest by today's path).
-    pub(crate) fn fold(&mut self, keys: Option<&[i64]>, inputs: &[&[i64]], len: usize) -> usize {
+    /// The slots' totals, the slots emptied (a re-base's flush; the caller merges them).
+    pub(crate) fn take_totals(&mut self) -> Vec<SlotTotals> {
+        let t = self.totals();
+        self.counts.fill(0);
+        for s in &mut self.sums {
+            s.fill(0);
+        }
+        for s in &mut self.spill {
+            s.fill(0);
+        }
+        t
+    }
+
+    /// New, empty slots for the keys `lo..=hi` (at most [`MAX_SPAN`] values; the slots must
+    /// have been taken).
+    pub(crate) fn rebase(&mut self, lo: i64, hi: i64) {
+        let slots = usize::try_from(i128::from(hi) - i128::from(lo) + 1).expect("a span");
+        assert!(slots <= MAX_SPAN, "a re-base within the span bound");
+        debug_assert!(self.counts.iter().all(|c| *c == 0), "slots taken first");
+        self.base = lo;
+        self.slots = slots;
+        self.counts = vec![0; slots * LANES];
+        for s in &mut self.sums {
+            *s = vec![0; slots * LANES];
+        }
+        for s in &mut self.spill {
+            *s = vec![0; slots];
+        }
+        self.since_rebase = 0;
+    }
+
+    /// Folds rows `from..len` of a batch: `keys` (the group column's values, when grouped)
+    /// and the summed columns' values `inputs` (all of one length, no NULLs). The slots grow
+    /// (doubling) to cover new keys up to [`MAX_SPAN`] values. A key beyond decides for the
+    /// rest of the batch from its own key range (computed only then): wider than
+    /// [`MAX_SPAN`], or a re-base not yet amortized (fewer rows folded since the last one than
+    /// the slots), is [`Step::Rest`]; otherwise [`Step::Rebase`] (review of A9, 1).
+    pub(crate) fn fold(
+        &mut self,
+        keys: Option<&[i64]>,
+        inputs: &[&[i64]],
+        len: usize,
+        from: usize,
+    ) -> Step {
         let Some(keys) = keys else {
-            debug_assert!(!self.grouped);
+            debug_assert!(!self.grouped && from == 0);
             self.counts[0] += len as u64;
             for (a, v) in inputs.iter().enumerate() {
                 let sums = &mut self.sums[a][..LANES];
@@ -705,10 +760,10 @@ impl Kernel {
                     add(lane, *x, spill);
                 }
             }
-            return len;
+            return Step::Done;
         };
         debug_assert!(self.grouped);
-        let mut from = 0;
+        let mut from = from;
         loop {
             let stop = match inputs {
                 [v] => grouped_one(
@@ -723,11 +778,20 @@ impl Kernel {
                 ),
                 _ => self.grouped_any(keys, inputs, from),
             };
+            self.since_rebase += (stop - from) as u64;
             if stop == len {
-                return len;
+                return Step::Done;
             }
             if !self.grow(keys[stop]) {
-                return stop;
+                let (lo, hi) = keys[stop..]
+                    .iter()
+                    .fold((i64::MAX, i64::MIN), |(lo, hi), &k| (lo.min(k), hi.max(k)));
+                let span = i128::from(hi) - i128::from(lo) + 1;
+                return if span > MAX_SPAN as i128 || self.since_rebase < self.slots as u64 {
+                    Step::Rest { from: stop }
+                } else {
+                    Step::Rebase { from: stop, lo, hi }
+                };
             }
             from = stop;
         }
@@ -801,6 +865,11 @@ impl Kernel {
         }
         self.base = i64::try_from(new_lo).expect("within i64");
         self.slots = slots;
+        // Every slot's key is an `i64` (`totals` rebuilds keys as `base + slot`).
+        debug_assert!(
+            i128::from(self.base) + self.slots as i128 - 1 <= i128::from(i64::MAX),
+            "the slots' keys are i64 values"
+        );
         true
     }
 

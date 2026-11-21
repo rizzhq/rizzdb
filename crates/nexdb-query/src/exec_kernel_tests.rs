@@ -25,6 +25,7 @@ fn table() -> TableDef {
             c("w", DataType::Int64),
             c("d", DataType::decimal(18, 2).unwrap()),
             c("t", DataType::Text),
+            c("dt", DataType::Date),
         ],
         primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
@@ -32,12 +33,13 @@ fn table() -> TableDef {
     }
 }
 
-const ALL: [ColumnId; 5] = [
+const ALL: [ColumnId; 6] = [
     ColumnId::ZERO,
     ColumnId::new(1),
     ColumnId::new(2),
     ColumnId::new(3),
     ColumnId::new(4),
+    ColumnId::new(5),
 ];
 
 /// One row: `k`, `v`, `w`, `d` (units), `t`; `None` is NULL.
@@ -71,6 +73,11 @@ fn batch_of(rows: &[R]) -> Batch {
             ints(&|r| r.2, DataType::Int64),
             ints(&|r| r.3, DataType::decimal(18, 2).unwrap()),
             text,
+            // `dt`: a date from the key (review of A9, 3: a Date key on the kernel path).
+            ints(
+                &|r| r.0.map(|k| k.rem_euclid(200_000) - 100_000),
+                DataType::Date,
+            ),
         ],
     }
 }
@@ -101,6 +108,7 @@ fn kernel_aggs(q: Query) -> Query {
         .agg(avg("v"))
         .agg(sum("w"))
         .agg(sum("d"))
+        .agg(avg("d"))
         .agg(count("t"))
 }
 
@@ -117,6 +125,9 @@ fn queries() -> Vec<Query> {
         ),
         kernel_aggs(Query::table("t").group_by(["t"])),
         kernel_aggs(Query::table("t").group_by(["k", "t"])),
+        // Review of A9 (3): a Decimal and a Date key on the kernel path.
+        kernel_aggs(Query::table("t").group_by(["d"])),
+        kernel_aggs(Query::table("t").group_by(["dt"])),
     ]
 }
 
@@ -134,7 +145,7 @@ fn value(mode: u8, seed: u64) -> i64 {
 fn rows_strategy() -> impl Strategy<Value = Vec<(Vec<R>, Option<Vec<bool>>)>> {
     // Per test: the key span (small, around 65 536, beyond it, extremes), the value mode and
     // NULL rate; then 1–4 batches of 0–8 192 rows, each optionally filtered.
-    (0u8..4, 0u8..4, 0u8..3, 1usize..5).prop_flat_map(|(keys, vals, nulls, n)| {
+    (0u8..6, 0u8..4, 0u8..3, 1usize..5).prop_flat_map(|(keys, vals, nulls, n)| {
         proptest::collection::vec(
             (
                 prop_oneof![0usize..20, 0usize..8_193, Just(1usize), Just(8_192usize)],
@@ -162,11 +173,22 @@ fn rows_strategy() -> impl Strategy<Value = Vec<(Vec<R>, Option<Vec<bool>>)>> {
                                 0 => (r % 40) as i64,
                                 1 => (r % 65_600) as i64 - 30,
                                 2 => (r % 200_000) as i64 - 100_000,
-                                _ => [i64::MIN, i64::MAX, 0, -1][(r % 4) as usize],
+                                3 => [i64::MIN, i64::MAX, 0, -1][(r % 4) as usize],
+                                // Review of A9 (2): near the extremes, within one window's
+                                // reach, so the doubling growth clamps at `i64::MIN` / `MAX`
+                                // (140 000 values, as first suggested, rarely fit a window).
+                                4 => i64::MIN + (r % 40_000) as i64,
+                                _ => i64::MAX - (r % 40_000) as i64,
                             };
                             let v = value(vals, next());
                             let w = value(vals, next());
-                            let d = (next() % 2_000_000_000_000) as i64 - 1_000_000_000_000;
+                            // Small Decimal keys with the small key span, so a Decimal key
+                            // runs on the kernel too; wide ones otherwise.
+                            let d = if keys == 0 {
+                                k * 25
+                            } else {
+                                (next() % 2_000_000_000_000) as i64 - 1_000_000_000_000
+                            };
                             let opt = |x: i64, r: u64| (!null(r)).then_some(x);
                             (
                                 opt(k, next()),
@@ -386,4 +408,101 @@ fn typed_keys_build_one_value_key_per_group() {
     assert_eq!(folded, 100_000);
     assert_eq!(out.len(), 10);
     assert_eq!(group_key_values() - before, 10, "one key per group");
+}
+
+/// Review of A9 (1): the slots re-base at batch granularity. One outlier key first, then 100
+/// batches of keys 0..9: the kernel re-bases at the second batch and folds every row (not 1
+/// of 100 001); batches alternating between far-apart key ranges re-base each time and equal
+/// the oracle; a re-base not yet amortized (fewer rows since the last one than the slots)
+/// leaves the batch to today's path.
+#[test]
+fn the_kernel_rebases_at_batch_granularity() {
+    let q = summed(true);
+    let mut outlier = vec![all(vec![r(1_000_000_000, 7)])];
+    outlier.extend((0..100).map(|b| all((0..1_000).map(|i| r((i + b) % 10, i)).collect())));
+    let (got, folded) = run(&q, &outlier, false);
+    assert_eq!(got, run(&q, &outlier, true).0);
+    assert!(
+        folded * 100 >= 100_001 * 99,
+        "{folded} of 100 001 by the kernel"
+    );
+    assert_eq!(folded, 100_001);
+    // Alternating ranges 0..100 and 1e9..1e9+100, 1 000 rows a batch.
+    let far = 1_000_000_000;
+    let alternating: Vec<_> = (0..20)
+        .map(|b| {
+            let base = if b % 2 == 0 { 0 } else { far };
+            all((0..1_000).map(|i| r(base + i % 100, i)).collect())
+        })
+        .collect();
+    let (got, folded) = run(&q, &alternating, false);
+    assert_eq!(got, run(&q, &alternating, true).0);
+    assert_eq!(folded, 20_000, "every batch re-bases or fits");
+    // Not amortized: a wide window (keys 0 and 60 000 in 2 rows), then a far batch.
+    let early = vec![
+        all(vec![r(0, 1), r(60_000, 2)]),
+        all(vec![r(far, 3), r(far + 1, 4)]),
+        all((0..70_000).map(|i| r(i % 50, i)).collect()),
+        all(vec![r(far, 5), r(far + 1, 6)]),
+    ];
+    let (got, folded) = run(&q, &early, false);
+    assert_eq!(got, run(&q, &early, true).0);
+    assert_eq!(
+        folded,
+        2 + 70_000 + 2,
+        "the second batch waits (2 rows since the base, 60 001 slots); the fourth re-bases"
+    );
+}
+
+/// Review of A9 (3): Decimal and Date keys, and AVG of a Decimal, run on the kernel path
+/// (`from_physical` rebuilds the key; `avg_finish` divides by the scale's power of ten).
+#[test]
+fn decimal_and_date_keys_run_on_the_kernel() {
+    let rows: Vec<R> = (0..500)
+        .map(|i| (Some(i % 7), Some(i), Some(1), Some((i % 5) * 25), Some(0)))
+        .collect();
+    let batches = vec![all(rows)];
+    for key in ["d", "dt"] {
+        let q = Query::table("t")
+            .group_by([key])
+            .agg(avg("d"))
+            .agg(sum("v"))
+            .agg(count_star());
+        let (got, folded) = run(&q, &batches, false);
+        assert_eq!(folded, 500, "{key}");
+        assert_eq!(got, run(&q, &batches, true).0, "{key}");
+        assert!(
+            matches!(got[0][0], Value::Decimal(_) | Value::Date(_)),
+            "{:?}",
+            got[0]
+        );
+    }
+}
+
+/// Review of A9 (2): the doubling growth stays within `i64` near both extremes. Keys 40 000
+/// from an extreme, then keys at offsets 1, 3, 7, … double the slots, until a window of
+/// 65 536 would pass `i64::MIN` or `i64::MAX` and is clamped there (fails without either
+/// clamp: a base below `i64::MIN`, or slots past `i64::MAX`).
+#[test]
+fn growth_is_clamped_at_the_i64_extremes() {
+    for toward_max in [false, true] {
+        let key = |offset: i64| {
+            if toward_max {
+                i64::MAX - 40_000 + offset
+            } else {
+                i64::MIN + 40_000 - offset
+            }
+        };
+        let mut batches = vec![all(vec![r(key(0), 1)])];
+        let mut offset = 1;
+        while offset < 40_000 {
+            batches.push(all(vec![r(key(offset), 1)]));
+            offset = 2 * offset + 1;
+        }
+        batches.push(all(vec![r(key(40_000), 1)]));
+        let q = summed(true);
+        let (got, folded) = run(&q, &batches, false);
+        assert_eq!(got, run(&q, &batches, true).0, "toward max {toward_max}");
+        assert_eq!(folded, batches.len() as u64, "every key by the kernel");
+    }
 }
