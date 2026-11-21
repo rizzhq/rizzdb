@@ -249,8 +249,9 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert_eq!(report.verified.1, report.verified.2);
     assert!(report.workload.0 > 0);
     let _ = std::fs::remove_dir_all(&dir);
-    // Phase 14 item 7: with the projection and the index (build stage, third reader, a reopen
-    // that loads both, their full verification), and Phase 23's ordered index.
+    // Phase 14 item 7: with the representations (Phase 25b: the index alone; its build stage,
+    // the third reader, a reopen that loads it, its full verification), and Phase 23's
+    // ordered index.
     let report = nexdb_bench::ltm::larger_than_memory(
         &nexdb_bench::ltm::LtmOptions {
             dir: dir.clone(),
@@ -343,9 +344,10 @@ fn handover_builds_stream_within_two_chunks() {
 }
 
 /// Phase 14 item 5b acceptance: `Engine::representation_bytes` against the counting allocator
-/// (`nexdb-memory rep-bytes`): building the `items` projection and then its index over 100 000
-/// rows in an otherwise idle engine, the reported growth of each is within ±25 % of the live
-/// heap growth (the binary asserts it).
+/// (`nexdb-memory rep-bytes`): building the `items` index on `category` and the `tags` index
+/// on `name` over 100 000 rows each in an otherwise idle engine, the reported growth of each is
+/// within ±25 % of the live heap growth (the binary asserts it; Phase 25b: the projection's
+/// build is deleted).
 #[test]
 #[allow(clippy::disallowed_methods)] // runs the measurement binary
 fn representation_bytes_match_the_allocator() {

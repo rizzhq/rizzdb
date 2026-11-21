@@ -113,8 +113,8 @@ pub struct EngineConfig {
     /// Consecutive failed attempts (disconnects, build panics) after which a representation
     /// is `Failed` until a rebuild request or a reopen (default 5).
     pub max_rebuilds: u32,
-    /// The longest a committer waits for a maintenance install (handover attach, follower
-    /// registration) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
+    /// The longest a committer waits for a maintenance install (a handover attach, an index
+    /// prune install) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
     /// The tiered merge policy of the delta runs of LSM memtables (Phase 11 spec, "Delta

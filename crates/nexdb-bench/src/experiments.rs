@@ -706,8 +706,6 @@ fn file_kind(name: &str) -> &'static str {
         "tbl"
     } else if name.ends_with(".sys") {
         "sys"
-    } else if name.ends_with(".seg") {
-        "seg" // a persisted projection (Phase 14)
     } else if name.ends_with(".idx") {
         "idx" // a persisted index (Phase 14)
     } else if name.is_empty() {

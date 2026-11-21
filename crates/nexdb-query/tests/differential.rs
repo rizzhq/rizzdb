@@ -667,3 +667,91 @@ fn queries_match_the_reference_on_the_columnar_authority() {
         );
     }
 }
+
+/// P1 exit criterion 3 as restated by Phase 25b (spec exit 10, finding M13): "forced column
+/// queries at `visible_ts` never return `NotCovered`". With projections retired, the forced
+/// column query is `AccessPath::TableColumns`, which the table's authority answers at every
+/// snapshot at or above its lower bound. After every step of the model histories (GC, storage
+/// work, index rebuilds and disconnects included), a fresh `begin_read_only()` snapshot (at
+/// `visible_ts`) answers the forced table-columns `SELECT *` and `COUNT(*)` without an error,
+/// and both equal the model at that snapshot: on the reference and LSM row tables and on
+/// column-primary tables. The forced-index coverage tests (`fresh_snapshots_are_covered_index`
+/// in `nexdb-txn`) keep the criterion's Phase 11 narrowing for bitmap indexes.
+#[test]
+fn forced_table_columns_at_visible_ts_is_covered() {
+    use nexdb_core::query::{Order, count_star};
+    use nexdb_model::history::{ITEMS, execute_steps};
+
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        index_ratio: 0.2,
+        ..HistoryConfig::default()
+    };
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        let mut checked = 0usize;
+        // About 19 000 snapshots per storage locally (60 histories of about 310 steps).
+        seed::for_each_seed(60, |s| {
+            let ops = generate(s, &cfg);
+            let mut model = Model::new();
+            execute(&mut model, &ops);
+            let engine_config = EngineConfig {
+                row_storage: storage,
+                ..config()
+            };
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();
+            let all = Query::table(ITEMS)
+                .order_by("id", Order::Asc)
+                .force_access_path(AccessPath::TableColumns);
+            let count = Query::table(ITEMS)
+                .agg(count_star())
+                .force_access_path(AccessPath::TableColumns);
+            execute_steps(
+                &mut common::EngineTarget::new(&engine),
+                &ops,
+                |target, i| {
+                    let tx = target.engine.begin_read_only();
+                    let ts = tx.snapshot().read_ts;
+                    assert_eq!(ts, target.engine.visible_ts(), "a fresh snapshot");
+                    let mut expected: Vec<Vec<Value>> = model
+                        .scan_at(TableId::ZERO, ts)
+                        .unwrap()
+                        .into_iter()
+                        .map(|(_, row)| row.values().to_vec())
+                        .collect();
+                    expected.sort();
+                    let rows = match execute_traced(&tx, &all) {
+                        Ok((rows, _)) => rows,
+                        Err(e) => {
+                            panic!("{storage:?} seed {s} op {i}: forced TableColumns at {ts}: {e}")
+                        }
+                    };
+                    let got: Vec<Vec<Value>> = rows.rows().map(|r| r.to_vec()).collect();
+                    assert_eq!(got, expected, "{storage:?} seed {s} op {i} at {ts}");
+                    let counted = execute_traced(&tx, &count)
+                        .unwrap_or_else(|e| {
+                            panic!("{storage:?} seed {s} op {i}: COUNT(*) at {ts}: {e}")
+                        })
+                        .0;
+                    let n = i64::try_from(expected.len()).unwrap();
+                    assert_eq!(
+                        counted.rows().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                        vec![vec![Value::Int64(n)]],
+                        "{storage:?} seed {s} op {i}: COUNT(*) at {ts}"
+                    );
+                    checked += 1;
+                },
+            );
+        });
+        eprintln!("{storage:?}: {checked} fresh snapshots checked");
+        if seed::env_seed().is_none() {
+            assert!(
+                checked >= 10_000,
+                "{storage:?}: snapshots checked: {checked}"
+            );
+        }
+    }
+}

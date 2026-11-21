@@ -179,7 +179,7 @@ A representation's `complete_through` watermark must represent a **contiguous ap
 
 ### Authority and redundancy
 
-Row and column formats should be first-class **query access paths**, but a partition needs an unambiguous authoritative recovery path. Initially this can be a durable commit stream plus an authoritative checkpoint/state representation. Secondary projections can lag and be rebuilt. Column-primary tables exist since P1 Phase 15 (an LSM table whose row-tree runs store column-format blocks, ADR 0015); a table's storage is chosen at creation.
+Row and column formats should be first-class **query access paths**, but a partition needs an unambiguous authoritative recovery path. Initially this can be a durable commit stream plus an authoritative checkpoint/state representation. Secondary representations (indexes) can lag and be rebuilt. A table's storage is chosen at creation: row-primary, or column-primary since P1 Phase 15 (an LSM table whose row-tree runs store column-format row groups, ADR 0015 and ADR 0034). A column layout is a table's own authority, not a redundant copy: resident column projections of row-primary tables were retired in P2 Phase 25b (ADR 0035), so a table that needs columnar scans is created column-primary, and selective or ordered access comes from secondary indexes.
 
 Proposed, non-standard SQL sketch:
 
@@ -190,12 +190,10 @@ CREATE TABLE events (
     occurred_at TIMESTAMP NOT NULL,
     kind TEXT,
     payload JSON
-) WITH (storage = 'hybrid');
+) WITH (storage = 'column');
 
-CREATE PROJECTION events_analytics
-ON events (tenant_id, occurred_at, kind)
-USING COLUMNAR
-ORDER BY (tenant_id, occurred_at);
+CREATE INDEX events_by_tenant_time ON events (tenant_id, occurred_at);
+CREATE INDEX events_by_kind ON events USING BITMAP (kind);
 ```
 
 This syntax illustrates intent; it is not implemented and is not claimed to be standard SQL.
@@ -309,7 +307,7 @@ Once correctness holds, compare selected workloads against PostgreSQL, DuckDB, C
 
 ### First end-to-end experiment
 
-Use a table with at least one million generated records, with `id`, `category`, `value`, and JSON payload columns. Maintain a row representation, a column projection, and a category bitmap index. Concurrently perform randomized updates, historical snapshot reads, aggregates, faceted filters, and background compaction. Check every result against the reference model at the same snapshot; then test crash/recovery and measure overhead.
+Use a table with at least one million generated records, with `id`, `category`, `value`, and JSON payload columns. Maintain the table in row-primary and in column-primary storage, each with a category bitmap index (P0 ran it with a column projection of the row table; projections were retired in Phase 25b, ADR 0035). Concurrently perform randomized updates, historical snapshot reads, aggregates, faceted filters, and background compaction. Check every result against the reference model at the same snapshot; then test crash/recovery and measure overhead.
 
 ## Proposed Rust workspace
 
@@ -321,7 +319,7 @@ nexdb/
 │   ├── nexdb-log/           # Durability, WAL, recovery, checkpoints
 │   ├── nexdb-storage/       # Representation contracts and I/O
 │   ├── nexdb-row/           # Row format
-│   ├── nexdb-column/        # Column segments and delta merge
+│   ├── nexdb-column/        # Delta log: the memtable of LSM tables
 │   ├── nexdb-index/         # Index interfaces and lifecycle
 │   ├── nexdb-query/         # Logical/physical execution
 │   ├── nexdb-sql/           # Parsing, binding, SQL semantics
