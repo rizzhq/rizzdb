@@ -378,8 +378,10 @@ pub const BITMAP_MAX_FRACTION_ROW: f64 = 0.7;
 /// sweep the bitmap lookup beats the table-columns scan at 0.1 % and loses from 1 %, where its
 /// fetches miss the block cache. Phase 25a item A10b (decision 9, spec note 13): on format 2
 /// the lookup and the `Fetch` counts beat the table-columns scan through 1 % and lose from 3 %,
-/// so 0.02 (between the two points).
-pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.02;
+/// so 0.02. Item A10c (the batched column fetch; decision 9's last re-set, spec note 14): the
+/// lookup beats the scan through 50 % and the `Fetch` counts through 25 % (0.91–1.24 ×) and
+/// lose at 50 % (1.8–1.9 ×), so 0.35 (between 25 % and 50 %).
+pub const BITMAP_MAX_FRACTION_COLUMN: f64 = 0.35;
 
 /// Phase 24 (item 8b; item 9's refinement of decision 15, spec note 11): the fraction by where
 /// the bitmap scan fetches its rows. `Txn::bitmap_scan` fetches from a projection holding the

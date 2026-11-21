@@ -3202,6 +3202,94 @@ Clarifications made during implementation (added by implementation commits).
       The 300-run local `release-checked` campaign (seeds 1000–1049 × three storages × 0 % and
       50 % async): 300 passed, 0 failed.
 
+14. **Item A10c: the batched column fetch** (approved by the user after the GCP `p25-post`
+    medians missed D4's precondition and after the spike below; `crates/nexdb-lsm/src/iter.rs`, `crates/nexdb-txn/src/lsm.rs`,
+    `crates/nexdb-query/src/plan.rs`). Local only; D4 is read by one GCP `p25-post` run after
+    this item.
+    - **The D4 miss on GCP** (`p25-post-1` and `-2`, `facet-sel` lookup medians): the column
+      table's bitmap lookup 390–419 µs, 3.54–4.71 ms and 8.87–10.2 ms at 0.1, 1 and 3 %
+      against the row-with-projection table's 100–105 µs, 823–851 µs and 1.80–2.09 ms:
+      3.9–4.0 ×, 4.3–5.5 × and 4.9 ×.
+    - **The spike** (patch kept in the scratchpad, not committed): a typed gather for the
+      compacted, clean and dense case behind an environment switch, in `multi_get`;
+      `facet-sel --rows 1000000 --iterations 5` under `taskset -c 0`, before / after / before /
+      after, load 1.1–2.3: the column lookup 736 / 172 / 470 / 150 µs at 0.1 %, 7.98 / 0.88 /
+      5.06 / 1.00 ms at 1 %, 13.3 / 1.84 / 10.4 / 1.70 ms at 3 % (projection 89–245 µs, 1.1–1.8
+      ms, 2.0–2.8 ms). It confirmed the estimate of 100–150 ns an id: 57–150 ns an id whole
+      call, against 300–500 before. The old path's cost was the per-key layering (a `Seek`, a
+      `RunValue`, a `Row` per id, then `shape`), not memory misses.
+    - **Design.** `nexdb_lsm::multi_point_read_columns(mems, levels, seqs, at, slots, types)`
+      probes each sequence newest first: the non-empty memtables (`newest_at`: an entry there
+      decides), level 0's runs in order, then each deeper level's covering run (a run cursor
+      and a group cursor per source, since the sequences ascend). In a run with groups, a
+      sequence no group's range holds is absent from the run and the next source decides; one
+      in a dense group (dense implies clean: one put per sequence, no continuation) with
+      `max_ts ≤ at` and every requested slot within the group's is gathered at its computed
+      position; anything else (a memtable entry, a run without groups, a non-dense or unclean
+      group, `max_ts > at`, a slot past the group's) goes to `multi_point_read_projected` in
+      one batched call. A touched group's batch is the last one its source opened (group
+      cursors only advance), so each group's slot chunk is read once (`chunks_read` as on the
+      per-key path) and gathered by `ValueChunk::gather` (the per-value G checks), counted in
+      `column_values_decoded`; batches touched in key order are gathered straight into the
+      output, interleaved ones (a level-0 group inside a deeper one) per batch and appended
+      stretch by stretch. Debug builds check a gathered group's density once (G15), as the
+      per-key path does. A tree without runs with groups takes the per-key path for every key.
+      `LsmAuthority::multi_get` with `Projection::Columns` builds the batch from the answer
+      (`columns_in`): gathered values appended, other rows pushed as `Row::slot` reads them (a
+      short row's default), a slot the definition drops NULL; no `Row` and no `shape` for a
+      gathered row. It is the only path; `multi_get_per_key` (test only) keeps the old one as
+      the oracle. Both the lookup (`fetch_from_store`) and the `Fetch` counts go through it.
+    - **Deviation:** a gathered key probes no Bloom filter, so `CacheStats::filter_probes`
+      (and its negatives and false positives) count only the per-key keys; `chunks_read` and
+      `column_values_decoded` count as before (asserted).
+    - **Tests.** `column_fetch_equals_the_per_key_path` (proptest over `run_history`'s random
+      histories: memtables, level 0, tombstones, hot rows' versions in unclean and continued
+      groups, prunes; three snapshots a step; all, half and every third id, with deleted and
+      never-allocated ones; four column sets: the batch equals the per-key path's and the
+      reference's, typed); `a_compacted_table_fetch_gathers_with_the_per_key_counters` (no
+      filter probe, the per-key path's `chunks_read` and `column_values_decoded`, then a
+      memtable entry and older snapshots); `a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null`
+      (`schema_changed`: an added column's default, a row rewritten under it in the memtable,
+      a dropped slot NULL); `interleaved_groups_and_a_tombstone_group_fetch_in_id_order` (a
+      level-0 group inside a level-1 group: two stretches of one batch; a group of consecutive
+      sequences with a tombstone: per-key, its id absent). `column_authority_equals_the_reference`,
+      `facet_paths` and `bitmap_planner` pass. Mutations, all failing the tests: memtables not
+      probed; level 0 not probed; deeper levels probed after level 0 decided; an absent
+      source stopping the probe; the density test dropped; `max_ts ≤ at` dropped; the slot
+      width test dropped; the second stretch of a batch read from its first offset; the
+      per-key answers dropped; their merge left unsorted; the batch taken as in key order
+      when interleaved; a new batch for every key of a group (`chunks_read`); the txn side's
+      flush before a per-key row dropped, and its stretch start reset per key. Dropping the
+      `clean` test is equivalent (dense implies clean) and the test was removed.
+    - **Measurement** (`facet-sel --rows 1000000 --iterations 5`, `taskset -c 0`, before /
+      after / before / after, load 1.1–2.9; lookup p50):
+      | Point | Column before | Column after | Projection (same runs) | After ÷ projection |
+      | --- | --- | --- | --- | --- |
+      | 0.1 % | 644 / 622 µs | **206 / 241 µs** | 123, 104 / 305, 216 µs | 0.67 / 1.11 × (1.7–2.3 × against the before runs' 104–123 µs) |
+      | 1 % | 7.05 / 6.66 ms | **1.04 / 0.99 ms** | 1.24, 1.16 / 1.08, 1.44 ms | 0.96 / 0.69 × |
+      | 3 % | 13.66 / 13.25 ms | **3.82 / 2.19 ms** | 2.62, 5.02 / 3.03, 2.66 ms | 1.26 / 0.82 × |
+      The `Fetch` counts: 0.90 / 0.94 → 0.37 / 0.33 ms, 7.3 / 7.8 → 1.40 / 1.14 ms, 18.3 / 18.1 →
+      3.55 / 3.55 ms. The row table's lookup is unchanged (1.6–2.1 ms at 0.1 %). Against the
+      spike the full fetch costs about 10–15 ns more an id at 1 and 3 % (the general probe and
+      the merge); the first version (a hash map of batches, an enum per key, every batch
+      gathered apart and appended) cost 30–60 % more and was replaced before these runs. A
+      further local run showed 0.1 % at 658 µs while every id was gathered (a diagnostic run:
+      all 126 column-table calls gathered every id): the 0.1 % point is noisy locally.
+    - **The column fraction, decision 9's last re-set** (the same after runs): the column
+      table's lookup beats its table-columns scan through 50 % (0.26–0.45 × at 3 %, 0.60–0.77 ×
+      at 50 %); the `Fetch` counts beat it through 7 % (0.51–0.54 ×), are even at 15 % (0.90–
+      1.01 ×) and 25 % (0.91–1.24 ×), and lose at 50 % (1.82–1.92 ×). One fraction serves both:
+      above 50 % the `Fetch` counts would be chosen at 1.8 ×, below it the lookup's scan at 50 %
+      (1.3–1.6 ×). **Applied: 0.35** (between 25 % and 50 %, on no point's boundary; the
+      coordinator confirms it): every automatic choice within 1.25 × the fastest but the lookup
+      at 50 %. The pins: the rule tables' `a in (0, 1, 5)` holds 350 rows (the boundary: 350
+      candidates the bitmap scan, 351 the scan, on `tc` and `tcp` without covering); the one
+      condition of `a = 2 OR a = 5` (440) stays above it; the known limit's disjoint conditions
+      are `a in (2, 3)` and `a in (0, 1, 4, 5, 8)` (600 and 397 rows); the automatic `Fetch`
+      test runs on 60 rows with `a = id % 6` (20 candidates within 21). Separate fractions for
+      the lookup and the `Fetch` counts would remove the 50 % miss; not done (one constant,
+      decision 9).
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
