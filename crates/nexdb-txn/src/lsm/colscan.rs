@@ -1319,7 +1319,8 @@ impl LsmColumnScan {
         // At most `units` sequences. A clean group holds one entry per sequence, so its slice
         // is counted without walking it (item A10b: the walk cost a sequence read a row).
         let (q, distinct, last) = if meta.clean {
-            let q = q.min(p + units);
+            // No `p + units`: `units` is `max - examined`, up to `usize::MAX` (review of A10b).
+            let q = p + units.min(q.saturating_sub(p));
             debug_assert!(
                 q > p,
                 "a slice holds a sequence: p {p} q {q} b {b} {meta:?}"
