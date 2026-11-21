@@ -591,21 +591,21 @@ impl ValueRange {
     /// raw bounds `(lo, hi)` (empty when `lo > hi`), so that for every value `v` of `t`,
     /// `matches(v)` is `lo ≤ v.physical() ≤ hi`: no `Value` is built per value. A bound of `t`'s
     /// own type and scale converts to its integer (`Excluded` one step inwards); any other
-    /// bound (another type, another decimal scale, NULL) compares to every value of `t` the
-    /// same way in the total `Value` order, so it is decided once. `None` for other types.
+    /// bound (another type, another decimal scale, NULL, a value outside `t`'s range)
+    /// compares to every value of `t` the same way in the total `Value` order, so it is
+    /// decided once. `None` for other types.
     pub fn i64_bounds(&self, t: DataType) -> Option<(i64, i64)> {
         if t.physical() != PhysicalType::I64 {
             return None;
         }
         let sample = Value::from_physical(t, Physical::I64(0));
-        let raw = |b: &Value| match (b, &sample) {
-            (Value::Int64(_), Value::Int64(_))
-            | (Value::Date(_), Value::Date(_))
-            | (Value::Timestamp(_), Value::Timestamp(_)) => match b.physical() {
-                Physical::I64(v) => Some(v),
-                _ => None,
-            },
-            (Value::Decimal(d), Value::Decimal(e)) if d.scale() == e.scale() => Some(d.units()),
+        // A bound that is a value of `t` (its type and, for a decimal, its scale): its raw
+        // integer. Any other bound (another type or scale, NULL, or out of `t`'s range) lies
+        // on one side of every value of `t` in the derived order, so the sample decides it.
+        let raw = |b: &Value| match b.physical() {
+            Physical::I64(v) => Value::try_from_physical(t, Physical::I64(v))
+                .filter(|x| x == b)
+                .map(|_| v),
             _ => None,
         };
         // `None`: the bound excludes every value of `t`.
