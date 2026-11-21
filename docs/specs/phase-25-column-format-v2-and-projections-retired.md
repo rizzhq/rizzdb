@@ -7,8 +7,8 @@
     projection at 0.1, 1 and 3 %. Phase 25b may start with item B1.
   - **Missed, recorded, gates not moved:** exit 3's Q3 at 3.02 × DuckDB (gate ≤ 3 ×; Q2 met at
     2.73 ×), and exit 5's automatic choice at two points (the column lookup at 50 %, 1.436 ×;
-    the row counts+residual at 1 % in one run, 1.327 ×). The Q3 miss awaits the coordinator's
-    decision (decision log row 34(a)).
+    the row counts+residual at 1 % in one run, 1.327 ×). The coordinator kept the Q3 gate and
+    added no fix item; P2 criterion 4 stays open for Phase 27 (decision log row 34(a)).
   - Every other gate of exits 3–6 and 8 is met, and exits 1, 2 and 7 are met with the cuts of
     decision 14. Exit 9 is reported. See [Outcome (Phase 25a)](#outcome-phase-25a).
   - Part B (25b) is approved as a design and is pending.
