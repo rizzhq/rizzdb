@@ -2134,8 +2134,10 @@ pub struct AnalyticsReport {
     pub compact: Duration,
     /// Q1–Q3 cold (first run after a reopen, page cache dropped if allowed).
     pub cold: [Duration; 3],
-    /// Q1–Q3 warm (best of 3).
+    /// Q1–Q3 warm (best of the first 3 warm runs, as before Phase 25a).
     pub warm: [Duration; 3],
+    /// Phase 25a item A10 (A10's protocol, R4-L8): Q1–Q3's median of [`WARM_RUNS`] warm runs.
+    pub warm_median: [Duration; 3],
     /// Whether the page cache was dropped before the cold runs.
     pub caches_dropped: bool,
     /// Q3's day literal (also passed to DuckDB).
@@ -2172,6 +2174,16 @@ impl AnalyticsReport {
         }
         #[allow(clippy::cast_precision_loss)]
         let f = self.scan[2].rows_emitted as f64 / self.scan[2].rows_examined.max(1) as f64;
+        let ms = |d: &[Duration; 3]| {
+            d.map(|x| format!("{:.3}", x.as_secs_f64() * 1e3))
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "Q1-Q3 warm median of {WARM_RUNS} (ms): {}\nQ1-Q3 warm best of 3 (ms): {}\nQ1-Q3 cold (ms): {}\n",
+            ms(&self.warm_median),
+            ms(&self.warm),
+            ms(&self.cold)
+        ));
         out.push_str(&format!(
             "Q3 selected fraction: {f:.4}\norder_lines group-size histogram (entries 2^k..2^(k+1), k = 0..): {:?}\npeak rss: {} MiB\nbytes per row on disk: {:.2} (row tree, {} bytes), {:.2} (every tree, {} bytes)\n",
             self.histogram,
@@ -2213,6 +2225,9 @@ fn drop_caches() -> bool {
     std::process::Command::new("sync").status().is_ok()
         && std::fs::write("/proc/sys/vm/drop_caches", "3").is_ok()
 }
+
+/// Warm runs per query of [`analytics`] (A10's protocol: the median of 5).
+pub const WARM_RUNS: usize = 5;
 
 /// `eshop-analytics` (Phase 18 spec): loads `lines` order lines into a column-primary table in
 /// `dir` (a real directory), writes them to `csv` if given, compacts, reopens and times Q1–Q3
@@ -2289,6 +2304,30 @@ pub fn analytics(
         let status = engine.lsm_status(t).unwrap_or_default();
         report.run_bytes = [status.row_run_bytes, status.run_bytes];
     }
+    timed_queries(dir, &mut report);
+    report
+}
+
+/// Phase 25a item A10 (local only, A10's protocol): [`analytics`]'s query phase over the
+/// database an earlier `analytics` run left in `dir` (no load, no compaction; the load fields
+/// stay zero), so the protocol can be repeated on new code without reloading.
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn analytics_reuse(dir: &std::path::Path, lines: i64) -> AnalyticsReport {
+    let mut report = AnalyticsReport {
+        lines,
+        from_day: analytics_from_day(),
+        ..AnalyticsReport::default()
+    };
+    timed_queries(dir, &mut report);
+    report
+}
+
+/// Reopens `dir`, times Q1–Q3 cold and warm, captures their counters.
+fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport) {
+    let cfg = || config(nexdb_txn::EngineConfig::default());
     report.caches_dropped = drop_caches();
     let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
     let engine = Engine::open(vfs, cfg()).expect("reopen");
@@ -2307,7 +2346,10 @@ pub fn analytics(
         *result = r;
     }
     for q in 0..3 {
-        report.warm[q] = (0..3).map(|_| tx_time(q).0).min().expect("runs");
+        let mut runs: Vec<Duration> = (0..WARM_RUNS).map(|_| tx_time(q).0).collect();
+        report.warm[q] = runs[..3].iter().copied().min().expect("runs");
+        runs.sort_unstable();
+        report.warm_median[q] = runs[WARM_RUNS / 2];
         // Phase 25 (item A0): one more warm run, captured (untimed).
         report.scan[q] = nexdb_txn::capture_scan_stats(|| tx_time(q)).1;
     }
@@ -2317,7 +2359,6 @@ pub fn analytics(
         checksum(&results[1]),
         checksum(&results[2]),
     ];
-    report
 }
 
 fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {

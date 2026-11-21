@@ -1136,6 +1136,56 @@ impl ValueChunk {
             None => false,
         };
         let end = r.end;
+        // Phase 25a item A10 (decision 18, the one lever): a FOR slot without NULLs unpacks
+        // word-wise, one unaligned 8-byte load per value instead of a loop over its bytes.
+        if self.validity.is_none()
+            && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut out.data)
+        {
+            let b = self.body();
+            let t = self.spec.data_type;
+            let packed = h.packed(b);
+            let w = usize::from(h.width);
+            let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+            // Values whose 8-byte window lies inside the packed bytes (the rest byte-wise).
+            let wide = if w == 0 || w > 56 || packed.len() < 8 {
+                0
+            } else {
+                (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
+            };
+            let mut f = if folding { fused.as_deref_mut() } else { None };
+            let mut result = Ok(());
+            let mut n = 0;
+            v.reserve(r.len());
+            for i in r {
+                let d = if i < wide {
+                    let bit = i * w;
+                    let o = bit / 8;
+                    let word = u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
+                    (word >> (bit % 8)) & mask
+                } else {
+                    h.delta(b, i)
+                };
+                let Some(raw) = h.base.checked_add(d) else {
+                    result = Err("G7: FOR: base + delta overflows".to_owned());
+                    break;
+                };
+                let x = unbias(raw);
+                if !i64_ok(t, x) {
+                    result = Err(format!("G12: {x} is not a value of {t:?}"));
+                    break;
+                }
+                if let Some(f) = f.as_deref_mut() {
+                    f.fold_raw(d);
+                }
+                v.push(x);
+                n += 1;
+            }
+            out.validity.extend(std::iter::repeat_n(true, n));
+            if folding && let Some(f) = fused {
+                f.folded(end, result.is_ok());
+            }
+            return result;
+        }
         let mut j = if r.start < self.puts {
             self.data_index(r.start)
         } else {

@@ -202,12 +202,18 @@ fn eshop_analytics(seed: u64) {
     let dir = str_arg("--dir").expect("--dir <empty directory>");
     let lines = i64::try_from(arg("--lines", 10_000_000)).expect("lines");
     let csv = str_arg("--csv");
-    let report = eshop::analytics(
-        std::path::Path::new(&dir),
-        lines,
-        csv.as_deref().map(std::path::Path::new),
-        seed,
-    );
+    // Phase 25a item A10 (local only): `--reuse` times the queries over an earlier run's
+    // database in `--dir`, without loading.
+    let report = if flag("--reuse") {
+        eshop::analytics_reuse(std::path::Path::new(&dir), lines)
+    } else {
+        eshop::analytics(
+            std::path::Path::new(&dir),
+            lines,
+            csv.as_deref().map(std::path::Path::new),
+            seed,
+        )
+    };
     println!("{report:#?}");
     print!("{}", report.counter_lines());
     if let Some(csv) = csv {
