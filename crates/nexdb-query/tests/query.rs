@@ -27,7 +27,9 @@ fn row(id: i64, cat: &str, value: Option<f64>) -> Row {
     ])
 }
 
-/// `items` with the `(id, category, value)` projection and the `category` index, both covered.
+/// `items` with the `category` index, covered. Phase 25b (ADR 0035): the `(id, category,
+/// value)` projection is deleted with projections; the table-columns scan is the forced
+/// columnar path on every table.
 fn engine() -> Engine {
     engine_with(EngineConfig::default())
 }
@@ -46,12 +48,6 @@ fn row_engine() -> Engine {
 fn engine_with(cfg: EngineConfig) -> Engine {
     let e = Engine::create(Arc::new(SimVfs::new(1)), cfg).unwrap();
     e.create_table(items_table()).unwrap();
-    e.create_projection(
-        "items_p",
-        T,
-        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-    )
-    .unwrap();
     e.create_index("items_category", T, ColumnId::new(1))
         .unwrap();
     let mut tx = e.begin();
@@ -72,7 +68,6 @@ fn engine_with(cfg: EngineConfig) -> Engine {
 
 fn catch_up(e: &Engine) {
     let ts = e.visible_ts();
-    assert!(e.wait_for_coverage(nexdb_core::ProjectionId::ZERO, ts, WAIT));
     assert!(e.wait_for_index(nexdb_core::IndexId::ZERO, ts, WAIT));
 }
 
@@ -84,7 +79,7 @@ fn check_all_paths(reader: &impl Reader, q: &Query) -> usize {
     for force in [
         None,
         Some(AccessPath::Row),
-        Some(AccessPath::Column),
+        Some(AccessPath::TableColumns),
         Some(AccessPath::Index),
     ] {
         let mut q = q.clone();
@@ -131,7 +126,7 @@ fn explain_renders_new_type_literals() {
 
 #[test]
 fn selection_rules_and_explain() {
-    let e = engine();
+    let e = row_engine();
     let q = Query::table("items");
     // Rule 1: pk equality → point lookup, even with an index conjunct.
     assert_eq!(
@@ -144,9 +139,9 @@ fn selection_rules_and_explain() {
         "Project [id, category, value, payload]\n  Filter ((category = 'books') AND (id = 3))\n    RowPointLookup items key=3\n"
     );
     // Rule 2: index equality. Phase 24 (item 8b): automatically only within the selectivity
-    // rule's fraction; 'books' holds 3 of the 6 rows, within the fraction against a covering
-    // projection (item 9: the row fraction 0.7, since the bitmap scan fetches from the
-    // projection), so the exact bitmap scan answers the conjunct, as it does forced.
+    // rule's fraction; 'books' holds 3 of the 6 rows, within the row fraction 0.7 against the
+    // row scan (item 9: the bitmap scan fetches from the row store), so the exact bitmap scan
+    // answers the conjunct, as it does forced.
     assert_eq!(
         plan_text(
             &e,
@@ -167,18 +162,23 @@ fn selection_rules_and_explain() {
         "Project [id]\n  BitmapScan items_category in ('books') (forced)\n",
         "the exact index scan answers the conjunct (Phase 7c)"
     );
-    // Rule 3: projection with every needed column, pushdown from a range conjunct.
+    // Rule 3 (Phase 25b, ADR 0035: the covering-projection rule is deleted): a row table
+    // without a usable key or index conjunct is the row scan; the forced table-columns scan
+    // pushes down a range conjunct.
+    let agg = q
+        .clone()
+        .filter(col("value").gt(lit(1.0)))
+        .group_by(["category"])
+        .agg(sum("value"))
+        .order_by("sum(value)", Order::Desc)
+        .limit(2);
     assert_eq!(
-        plan_text(
-            &e,
-            &q.clone()
-                .filter(col("value").gt(lit(1.0)))
-                .group_by(["category"])
-                .agg(sum("value"))
-                .order_by("sum(value)", Order::Desc)
-                .limit(2)
-        ),
-        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        ColumnScan items_p pushdown=value in (1.0, +∞)\n"
+        plan_text(&e, &agg),
+        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        RowScan items\n"
+    );
+    assert_eq!(
+        plan_text(&e, &agg.force_access_path(AccessPath::TableColumns)),
+        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
     );
     // Rule 4: payload is not projected → row store; pk range intersected.
     assert_eq!(
@@ -201,17 +201,14 @@ fn only_top_level_usable_conjuncts_narrow() {
     let tx = e.begin();
     let base = Query::table("items").select(["id", "category"]);
     for (filter, scan) in [
-        (!col("category").eq(lit("books")), "ColumnScan items_p\n"),
+        (!col("category").eq(lit("books")), "RowScan items\n"),
         (
             col("category").eq(lit("books")).or(col("id").eq(lit(2))),
-            "ColumnScan items_p\n",
+            "RowScan items\n",
         ),
-        (col("id").eq(lit(Value::Null)), "ColumnScan items_p\n"),
-        (col("id").ne(lit(5)), "ColumnScan items_p\n"),
-        (
-            lit(5).lt(col("id")),
-            "ColumnScan items_p pushdown=id in (5, +∞)\n",
-        ),
+        (col("id").eq(lit(Value::Null)), "RowScan items\n"),
+        (col("id").ne(lit(5)), "RowScan items\n"),
+        (lit(5).lt(col("id")), "RowRangeScan items range=(5, +∞)\n"),
     ] {
         let q = base.clone().filter(filter);
         let text = explain(&tx, &q).unwrap().to_string();
@@ -231,7 +228,12 @@ fn only_top_level_usable_conjuncts_narrow() {
     }
     // An empty pk intersection returns no rows on every path.
     let q = base.filter(col("id").gt(lit(4)).and(col("id").lt(lit(3))));
-    assert!(explain(&tx, &q).unwrap().to_string().contains("ColumnScan"));
+    assert!(
+        explain(&tx, &q)
+            .unwrap()
+            .to_string()
+            .contains("RowRangeScan")
+    );
     let mut row = q.clone();
     row.force = Some(AccessPath::Row);
     assert!(execute(&tx, &row).unwrap().is_empty());
@@ -244,45 +246,35 @@ fn forced_paths_fail_instead_of_falling_back() {
     let tx = e.begin();
     let q = Query::table("items").select(["payload"]);
     assert_eq!(
-        execute(&tx, &q.clone().force_access_path(AccessPath::Column)),
-        Err(Error::AccessPathUnavailable {
-            path: AccessPath::Column
-        })
-    );
-    assert_eq!(
         execute(&tx, &q.force_access_path(AccessPath::Index)),
         Err(Error::AccessPathUnavailable {
             path: AccessPath::Index
         })
     );
     drop(tx);
-    // A projection and an index being rebuilt (Phase 11: attached, both are synchronous and
-    // never lag): forced paths say NotCovered, auto falls back.
+    // An index being rebuilt (Phase 11: attached, it is synchronous and never lags): the
+    // forced path says NotCovered; the automatic plan leaves the uncovered index out (Phase
+    // 24's selectivity rule estimates without waiting) and answers on the row path.
     let mut tx = e.begin();
     tx.insert(T, row(7, "books", Some(1.0))).unwrap();
     tx.commit().unwrap();
     e.rebuild_index(nexdb_core::IndexId::ZERO);
-    e.rebuild_projection(nexdb_core::ProjectionId::ZERO);
     let tx = e.begin();
     let q = Query::table("items")
         .filter(col("category").eq(lit("books")))
         .agg(count_star());
-    for path in [AccessPath::Column, AccessPath::Index] {
-        assert!(matches!(
-            execute(&tx, &q.clone().force_access_path(path)),
-            Err(Error::NotCovered { .. })
-        ));
-    }
+    assert!(matches!(
+        execute(&tx, &q.clone().force_access_path(AccessPath::Index)),
+        Err(Error::NotCovered { .. })
+    ));
     let (result, trace) = execute_traced(&tx, &q).unwrap();
-    assert!(trace.fallback);
-    assert_eq!(trace.path, AccessPath::Row);
+    assert_eq!((trace.path, trace.fallback), (AccessPath::Row, false));
     assert_eq!(result.to_rows(), vec![vec![Value::Int64(4)]]);
     drop(tx);
     catch_up(&e);
     let (_, trace) = execute_traced(&e.begin(), &q).unwrap();
-    // Phase 24: 'books' holds 4 of the 7 rows, within the fraction against the covering
-    // projection (item 9: 0.7, the bitmap scan fetching from the projection), so the
-    // caught-up automatic plan is the bitmap scan again, without a fallback.
+    // Phase 24: 'books' holds 4 of the 7 rows, within the row fraction 0.7 against the row
+    // scan, so the caught-up automatic plan is the bitmap scan again, without a fallback.
     assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
     // Review of items 7–8b (L3): a selective value (1 'café' row of 507, within both
     // fractions: the column fraction 0.02 of Phase 25a item A10b admits 10.14 rows) is a caught-up automatic
@@ -357,7 +349,7 @@ fn int64_sum_overflow_is_an_error_on_every_path() {
     let q = Query::table("items")
         .filter(col("category").eq(lit("books")))
         .agg(sum("id"));
-    for path in [AccessPath::Row, AccessPath::Column, AccessPath::Index] {
+    for path in [AccessPath::Row, AccessPath::TableColumns, AccessPath::Index] {
         assert_eq!(
             execute(&e.begin(), &q.clone().force_access_path(path)),
             Err(Error::NumericOverflow)
@@ -387,13 +379,6 @@ fn bool_text_and_compound_null_kernels() {
         primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
-    let all = vec![
-        ColumnId::ZERO,
-        ColumnId::new(1),
-        ColumnId::new(2),
-        ColumnId::new(3),
-    ];
-    e.create_projection("t_p", T, all).unwrap();
     e.create_index("t_name", T, ColumnId::new(2)).unwrap();
     let mut tx = e.begin();
     for (id, flag, name, v) in [
@@ -484,7 +469,7 @@ fn grouped_overflow_with_limit_is_an_error_on_every_path() {
         .agg(sum("id"))
         .order_by("category", Order::Asc)
         .limit(1);
-    for path in [None, Some(AccessPath::Row), Some(AccessPath::Column)] {
+    for path in [None, Some(AccessPath::Row), Some(AccessPath::TableColumns)] {
         let mut q = q.clone();
         q.force = path;
         assert_eq!(
@@ -498,8 +483,9 @@ fn grouped_overflow_with_limit_is_an_error_on_every_path() {
     assert_eq!(expected.err(), Some(Error::NumericOverflow));
 }
 
-/// Typed grouping and dictionary kernels (Phase 7b spec): strings added after the segment
-/// (delta and own writes) group and compare with the segment's dictionary strings.
+/// Typed grouping and dictionary kernels (Phase 7b spec): strings added after the stored rows
+/// (newer versions and own writes) group and compare with the stored strings, on every path
+/// (Phase 25b: the table-columns scan in place of the projection's).
 #[test]
 fn typed_grouping_over_dictionary_extras() {
     let e = engine();
@@ -610,10 +596,9 @@ fn index_scans_drop_only_the_answered_conjunct() {
     );
 }
 
-/// Phase 15 planner rules for a column-primary table (no projection): a key equality is a
-/// point lookup, a key range a key-tree seek, everything else the table-columns scan with its
-/// pushdown; a forced `Column` path uses it; a forced `TableColumns` path works on every table;
-/// every path equals the reference evaluator.
+/// Phase 15 planner rules for a column-primary table: a key equality is a point lookup, a key
+/// range a key-tree seek, everything else the table-columns scan with its pushdown; a forced
+/// `TableColumns` path works on every table; every path equals the reference evaluator.
 #[test]
 fn column_table_planner_rules_and_explain() {
     let e = Engine::create(
@@ -653,19 +638,14 @@ fn column_table_planner_rules_and_explain() {
         "HashAggregate group=[category] aggs=[sum(value)]\n  Filter (value > 1.0)\n    TableColumnsScan items pushdown=value in (1.0, +∞)\n"
     );
     assert_eq!(
-        plan_text(&e, &agg.clone().force_access_path(AccessPath::Column)),
+        plan_text(&e, &agg.clone().force_access_path(AccessPath::TableColumns)),
         "HashAggregate group=[category] aggs=[sum(value)]\n  Filter (value > 1.0)\n    TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
     );
     let tx = e.begin();
     let def = tx.table_def(T).unwrap();
     for query in [agg.clone(), q.clone().select(["id", "category"])] {
         let expected = evaluate(&query.bind(&def).unwrap(), tx.scan(T).unwrap()).unwrap();
-        for force in [
-            None,
-            Some(AccessPath::Row),
-            Some(AccessPath::Column),
-            Some(AccessPath::TableColumns),
-        ] {
+        for force in [None, Some(AccessPath::Row), Some(AccessPath::TableColumns)] {
             let mut forced = query.clone();
             forced.force = force;
             matches(&expected, &execute(&tx, &forced).unwrap())
@@ -785,12 +765,7 @@ fn same_on_every_path(e: &Engine, t: TableId, q: &Query) -> nexdb_core::query::R
     let tx = e.begin();
     let def = tx.table_def(t).unwrap();
     let expected = evaluate(&q.bind(&def).unwrap(), tx.scan(t).unwrap()).unwrap();
-    for force in [
-        AccessPath::Row,
-        AccessPath::Column,
-        AccessPath::Index,
-        AccessPath::TableColumns,
-    ] {
+    for force in [AccessPath::Row, AccessPath::Index, AccessPath::TableColumns] {
         match execute(&tx, &q.clone().force_access_path(force)) {
             Err(Error::AccessPathUnavailable { .. }) => {}
             Ok(actual) => matches(&expected, &actual).unwrap_or_else(|m| panic!("{force:?}: {m}")),

@@ -19,7 +19,7 @@ fn measurement_runs_complete_at_small_scale() {
         // B1 (Phase 12): both forced lookups take the zero-copy path (pushdown exactness).
         for (path, t) in [
             (AccessPath::Index, p.index_trace),
-            (AccessPath::Column, p.column_trace),
+            (AccessPath::TableColumns, p.column_trace),
         ] {
             assert_eq!(t.path, path, "{p:?}");
             assert!(!t.fallback, "{p:?}");

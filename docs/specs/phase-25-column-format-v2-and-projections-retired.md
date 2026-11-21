@@ -3307,6 +3307,45 @@ Clarifications made during implementation (added by implementation commits).
       skipped, no rerun. The 300-run local `release-checked` campaign (seeds 1000–1049 × three
       storages × 0 % and 50 % async): 300 passed, 0 failed.
 
+15. **Item B1: projections out of the query layer** (`crates/nexdb-query`, `AccessPath` in
+    `crates/nexdb-core/src/query.rs`; ADR 0035 decisions 1 and 6; exit 10).
+    - **Deleted:** `Scan::Column`, `column_scan`, `AccessPath::Column`, the `ColumnScan` explain
+      line, the forced `Column` arm, and from `Reader` `projections_of`, `scan_projection_columns`,
+      `try_scan_projection_columns` and `projection_covers` with their `Txn` forwards.
+      `bitmap_fraction` is keyed by the alternative alone: the table-columns scan takes
+      `BITMAP_MAX_FRACTION_COLUMN`, every other alternative (a row path) the row fraction; the
+      automatic planner's alternative is the table-columns scan of a column-primary table, else
+      the row path. The constants are unchanged (0.7 and 0.35).
+    - **A choice the spec left open:** `Reader::scan_projection` is deleted too. The spec's list
+      names its three siblings; it has no other caller in the query layer, and only the bench's
+      scan-cost recorder implemented it.
+    - **Tests rewired** (`crates/nexdb-query/tests`):
+      - `query.rs`: the `items` fixture has no projection. `check_all_paths` and the per-path
+        loops force `TableColumns` where they forced `Column`. Goldens: rule 3 is the row scan
+        of a row table plus a forced `TableColumnsScan … pushdown=value in (1.0, +∞) (forced)`;
+        `only_top_level_usable_conjuncts_narrow` expects `RowScan items` and `RowRangeScan items
+        range=(5, +∞)`. `selection_rules_and_explain` runs on the row table: without the
+        projection, a column-primary `items` takes the column fraction, and 3 of 6 rows exceed
+        it. In `forced_paths_fail_instead_of_falling_back`, the forced `Column` refusal is deleted
+        (`TableColumns` answers on every table). With the index rebuilt, the automatic plan is
+        the row path without a fallback, since the selectivity rule leaves an uncovered index out.
+      - `bitmap_planner.rs`: the `tp` and `tcp` tables and their assertions are deleted, and so is
+        `a_projection_that_does_not_cover_now_takes_the_column_fraction` (projection-only
+        behaviour). The row and column-primary fraction boundaries are unchanged.
+      - `differential.rs`: the forced `Column` path, its counts and the projection scan counters
+        are deleted; `projection_ratio` is 0 (the histories after item B2). Most minimums stay as
+        they were. The bitmap-fallback bound is 630, a quarter of the 2 527 observed locally (382
+        before): the plans that took the projection's scan are now bitmap plans or row scans. The
+        column-primary suite counts forced index answers in place of forced `Column` ones. The
+        columnar-authority suite gets the facet-capture hook of the first suite, because its
+        automatic fallbacks were projection fallbacks (519 bitmap fallbacks locally).
+      - `streaming.rs`: the synthetic reader loses the deleted methods.
+    - **The bench, by compilation** (B5's rewiring starts here). `AccessPath::Column` is replaced
+      by `AccessPath::TableColumns` in `crates/nexdb-bench`: the latency readers, the crash
+      loop's aggregate, V1–V3 and `facet-sel`'s `row+projection` scan path. The projection
+      experiments and the `items_p` creation lose their projections with the engine API in item
+      B2 (note 16). The bench's 45 tests pass.
+
 ## Outcome (Phase 25a)
 
 | Exit | Outcome |

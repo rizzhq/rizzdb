@@ -148,7 +148,7 @@ pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration, Duration) {
         assert_eq!(delta_rows, n, "achieved delta fraction");
         let view = engine.read_at(engine.visible_ts()).expect("pin");
         let rq = q.clone().force_access_path(AccessPath::Row);
-        let cq = q.clone().force_access_path(AccessPath::Column);
+        let cq = q.clone().force_access_path(AccessPath::TableColumns);
         assert_eq!(execute(&view, &rq), execute(&view, &cq), "paths agree");
         let (row, column) = interleaved(
             9,
@@ -300,7 +300,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         &Query::table("items")
             .group_by(["category"])
             .agg(count_star())
-            .force_access_path(AccessPath::Column),
+            .force_access_path(AccessPath::TableColumns),
     )
     .expect("counts");
     #[allow(clippy::cast_precision_loss)]
@@ -329,7 +329,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         for q in [&lookup, &count] {
             assert_eq!(
                 execute(&view, &forced(q, AccessPath::Index)),
-                execute(&view, &forced(q, AccessPath::Column))
+                execute(&view, &forced(q, AccessPath::TableColumns))
             );
         }
         let (index_rows, column_rows) = interleaved(
@@ -338,7 +338,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
                 execute(&view, &forced(&lookup, AccessPath::Index)).expect("index");
             },
             || {
-                execute(&view, &forced(&lookup, AccessPath::Column)).expect("column");
+                execute(&view, &forced(&lookup, AccessPath::TableColumns)).expect("column");
             },
         );
         let (index_count, column_count) = interleaved(
@@ -347,7 +347,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
                 execute(&view, &forced(&count, AccessPath::Index)).expect("index");
             },
             || {
-                execute(&view, &forced(&count, AccessPath::Column)).expect("column");
+                execute(&view, &forced(&count, AccessPath::TableColumns)).expect("column");
             },
         );
         // Phase 12 (reported only, outside the timing): the lookup traces and result sizes,
@@ -355,7 +355,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         let (index_result, index_trace) =
             execute_traced(&view, &forced(&lookup, AccessPath::Index)).expect("index");
         let (column_result, column_trace) =
-            execute_traced(&view, &forced(&lookup, AccessPath::Column)).expect("column");
+            execute_traced(&view, &forced(&lookup, AccessPath::TableColumns)).expect("column");
         let to_rows = (target <= 1.0).then(|| {
             (
                 to_rows_median(&index_result),
@@ -457,7 +457,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         let forced = |p| lookup.clone().force_access_path(p);
         assert_eq!(
             execute(&view, &forced(AccessPath::Index)),
-            execute(&view, &forced(AccessPath::Column))
+            execute(&view, &forced(AccessPath::TableColumns))
         );
         let (before_c, before_r) = (stat(|s| &s.candidates), stat(|s| &s.rechecked));
         let (index, column) = interleaved(
@@ -466,7 +466,7 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
                 execute(&view, &forced(AccessPath::Index)).expect("index");
             },
             || {
-                execute(&view, &forced(AccessPath::Column)).expect("column");
+                execute(&view, &forced(AccessPath::TableColumns)).expect("column");
             },
         );
         let (c, r) = (
@@ -1761,7 +1761,7 @@ pub fn latency_with(
                             let q = Query::table("items")
                                 .group_by(["category"])
                                 .agg(sum("value"))
-                                .force_access_path(AccessPath::Column);
+                                .force_access_path(AccessPath::TableColumns);
                             timed("column aggregate scan", t, execute(&tx, &q));
                         }
                         _ => {
@@ -3536,7 +3536,7 @@ pub fn facet_sel(
     for (kind, name, t, sel, half, f, _) in &tables {
         let scan_path = match *kind {
             "row" => AccessPath::Row,
-            "row+projection" => AccessPath::Column,
+            "row+projection" => AccessPath::TableColumns,
             _ => AccessPath::TableColumns,
         };
         // Phase 24b item 10: by position (the one-index `facet_counts` reads position 0).

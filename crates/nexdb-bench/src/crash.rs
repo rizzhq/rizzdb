@@ -259,7 +259,7 @@ fn check_representations(engine: &Engine, expected: &Contents) {
         .group_by(["category"])
         .agg(nexdb_core::query::count_star())
         .agg(nexdb_core::query::sum("value"))
-        .force_access_path(AccessPath::Column);
+        .force_access_path(AccessPath::TableColumns);
     let aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = execute(&tx, &q)
         .expect("column aggregate")
         .rows()
