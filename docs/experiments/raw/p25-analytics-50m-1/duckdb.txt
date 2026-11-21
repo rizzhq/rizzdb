@@ -1,0 +1,5 @@
+== load
+== cold threads=4
+== warm threads=4 (3 rounds)
+== cold threads=1
+== warm threads=1 (3 rounds)

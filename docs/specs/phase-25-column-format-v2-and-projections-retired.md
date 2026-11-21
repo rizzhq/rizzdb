@@ -1,6 +1,18 @@
 # Phase 25 — Column format v2 and vectorized scan; projections retired
 
-- **Status:** Approved for Part A (25a), 2026-11-19, after four agent review rounds; the coordinator verified round 4's arithmetic. Part B (25b) is approved as a design but starts only if exit 5's D4 precondition is met; otherwise it goes back to the user.
+- **Status:** Phase 25a done (2026-11-21): post runs `p25-post-1..3` at `bb6f342` and
+  `p25-post-5` at `eac3fe1` (after A10c), against `p25-pre-1..3` at `aba5f69`
+  ([results](../experiments/phase-25-results.md)).
+  - **D4's precondition is met** (exit 5, `p25-post-5`): 1.66 ×, 0.86 × and 0.92 × the
+    projection at 0.1, 1 and 3 %. Phase 25b may start with item B1.
+  - **Missed, recorded, gates not moved:** exit 3's Q3 at 3.02 × DuckDB (gate ≤ 3 ×; Q2 met at
+    2.73 ×), and exit 5's automatic choice at two points (the column lookup at 50 %, 1.436 ×;
+    the row counts+residual at 1 % in one run, 1.327 ×). The Q3 miss awaits the coordinator's
+    decision (decision log row 34(a)).
+  - Every other gate of exits 3–6 and 8 is met, and exits 1, 2 and 7 are met with the cuts of
+    decision 14. Exit 9 is reported. See [Outcome (Phase 25a)](#outcome-phase-25a).
+  - Part B (25b) is approved as a design and is pending.
+- **Approval:** Part A (25a) approved 2026-11-19, after four agent review rounds; the coordinator verified round 4's arithmetic. Part B (25b) is approved as a design but starts only if exit 5's D4 precondition is met; otherwise it goes back to the user.
   - Round 1's verdict was "approvable after fixes; no redesign": 5 high, 14 medium and 7 low
     findings, plus 3 external claims.
   - Round 2's verdict was "approve after fixes": 3 high, 7 medium and 13 low findings; round 1's
@@ -2040,7 +2052,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A8 | RLE encoding (`I64`, `Bool`), writer choice, `select` per run (cut first) | RLE tests and goldens; RLE fold cases: a run straddling a slice boundary, and equal adjacent runs across the boundary failing G10 (R4-L4) | A7 | Cut (P3; note 9) | |
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 median 2.37 ns locally: the gate is A10's DuckDB ratio) | `b6ae042`, `756e8a0` |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Escalated (note 12: Q2 8.15 ×, Q3 7.19 × after the lever; D4 at 0.1 % 5.54 ×; the column fraction proposed, not applied) | `6f1828a` |
-| A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Pending | |
+| A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Done (D4 met on `p25-post-5`; Q3 and two automatic-choice points missed, decision log row 34; the bench and stall fixes for the 50 M run, Review log) | `52ce6d3..944890d`, results |
 | B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Pending | |
 | B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Pending | |
@@ -3295,6 +3307,29 @@ Clarifications made during implementation (added by implementation commits).
       skipped, no rerun. The 300-run local `release-checked` campaign (seeds 1000–1049 × three
       storages × 0 % and 50 % async): 300 passed, 0 failed.
 
+## Outcome (Phase 25a)
+
+| Exit | Outcome |
+| --- | --- |
+| 1 Run format 2 | Met by items A3–A5 (notes 4–6): goldens, round-trip and random-access property tests, the writer's choice, a corruption test per rule and mode, continuations, directory exactness, generation A. **Cut, not missed** (decision 14): RLE (A8, moved to P3) with its goldens and tests. |
+| 2 Overlap-only scan | Met by A6a–A7, A10b and A10c (notes 7–8, 10, 13–14): the equivalence property test against `merge_all`, the exact counters, late materialization, `values_boxed` 0, and the memory bound. **Cut:** `dict_select_evaluates_each_entry_once` (A7's per-entry DICT `select`). |
+| 3 Analytics, 10 M lines | Q2 met at 2.73 × DuckDB (one thread); **Q3 missed at 3.02 ×** (gate ≤ 3 ×; every run 3.01–3.04 ×). Results equal DuckDB's, and every deterministic counter is exact in every post run. Decision log row 34(a), coordinator's decision pending. |
+| 4 E-shop | Met: paced analytics p50 0.116 × pre, the bulk ratio 0.9944 in every run, the other p50s 0.864–0.943 ×, facet p99 0.928 ×, closed-loop ops/s 1.048 ×, facet p99 ≤ 14.9 ms. |
+| 5 `facet-sel`, D4 | The column-primary forced paths are far within their gates, and the row table's paths are within 0.869–1.058 ×. **D4's precondition is met** on `p25-post-5`: 1.66 ×, 0.86 ×, 0.92 ×. **The automatic choice missed at two points**: the column lookup at 50 % (1.436 ×, accepted in row 33(c)) and the row counts+residual at 1 % in `p25-post-2` (1.327 ×, the same path as the forced one). |
+| 6 Carry-overs | Met: the orphan scan (A1); `facet_plan`'s rule did not fire and facet_global is 0.893 ×, so row 27(a) is closed (34.9 ≤ 37.8 µs); row 27(b) is closed as spread (`p25-pre` 1 % median 15.85 ≤ 16.74 ms); the row build is re-deferred to P3, and the ids-only kind is reported. |
+| 7 Correctness | Met: the full DoD with loom, tiny and column runs at every item (last at `944890d`); crash campaigns of 1 200 runs (A6b) and 300 runs at A10, A10b and A10c, plus 100 after A10b's review fix. None failed. |
+| 8 No regression | Met: every `lsm-reads` gate (0.900–1.041 ×), column-primary point by key warm 0.268 ×, commit p50 0.917 ×, `explain` unchanged. |
+| 9 50 M lines | Reported. `p25-analytics-50m-1` failed on EMFILE (row 33(d)). `p25-analytics-50m-2` at `1840cde`: Q2 2.84 ×, Q3 3.20 × DuckDB on one thread warm (6.1 × and 6.8 × on four threads); load 276 s, peak RSS 317 MiB. |
+
+**What differed from the design.**
+- The cut list of decision 14 applied whole (row 30).
+- Three bounded items were added after escalations: A9's typed kernel (row 29), A10b (the typed
+  fused check and the per-slice work, row 32) and A10c (the batched column fetch, which the user
+  chose, row 33).
+- `BITMAP_MAX_FRACTION_COLUMN` is 0.35, re-set twice (decision 9's budget was one re-set).
+- The open-files limit, the stall reason and the loader's executor and GC were fixed for the
+  50 M run.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
@@ -3457,5 +3492,23 @@ the work item becomes `Reviewed`.
 | A11 | item 11, DoD | The DoD and the column run at `944890d` | nextest, the tiny run and the `NEXDB_STORAGE=column` run 1 281 passed (1 skipped); doc tests, loom, docs, fmt, clippy, disallowed pass. No campaign: the read and storage paths are unchanged (the uniqueness check is a lookup over the same semantics; `admit_storage` changes only its reason text) |
 
 ## Retro
+
+### Phase 25a
+
+- **Measure the gate's ratio where the gate is read, before the post runs.** A10's local
+  protocol settled Q3 at 2.34 ×, and GCP measured 3.02 ×. Locally, D4 swung with the
+  projection's own figure (99–422 µs). One GCP dry run of the gated commands after A10 would
+  have caught both before the three post runs.
+- **Escalations worked better than levers.** Each local miss (A0's model, A9's kernel, A10's
+  ratio, D4 on GCP) was traced to a named cost and fixed in a bounded item. That kept the design
+  but more than doubled Part A's items after A6b.
+- **A single constant serving two paths leaves a known miss.** The 50 % lookup point misses
+  the automatic-choice gate by construction. The spec should either allow per-path fractions or
+  state the expected miss as an accepted difference before the run.
+- **Long loads need an fd and memory check at the target scale.** The first 50 M run failed after
+  50 minutes on an inherited open-files limit. A local check of the open fds at the 5 M RSS
+  check would have projected it.
+
+### Phase 25b
 
 Filled in at phase close.
