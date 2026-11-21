@@ -643,23 +643,22 @@ fn explain_facets_names_the_path() {
 }
 
 /// Review of items 9–10 (L2): the automatic `Fetch` path on a column-primary table, whose
-/// fraction (0.02 since Phase 25a item A10b) needs a table of more than 50 rows to admit a
-/// candidate. 500 rows with `a = id % 100` (5 rows a value): a residual query on one value of
-/// `a` with a selection on the counted `b` estimates 10 candidates, at 0.02 × 500, and takes
-/// `Fetch`; one on
+/// fraction is 0.35 since Phase 25a item A10c. 60 rows with `a = id % 6` (10 rows a value): a
+/// residual query on one value of `a` with a selection on the counted `b` estimates 20
+/// candidates, within 0.35 × 60 = 21, and takes `Fetch`; one on
 /// three values, or with own writes (whose rows add to the estimate), the `Scan`; every path
 /// equals the oracle.
 #[test]
 fn a_column_primary_table_takes_the_automatic_fetch() {
     let (e, t) = engine(RowStorage::Column, 11, nexdb_txn::TestHooks::default());
-    for start in (0..500_i64).step_by(100) {
+    for start in (0..60_i64).step_by(12) {
         let mut tx = e.begin();
-        for id in start..start + 100 {
+        for id in start..start + 12 {
             tx.insert(
                 t,
                 Row::new(vec![
                     Value::Int64(id),
-                    Value::Int64(id % 100),
+                    Value::Int64(id % 6),
                     value(2, id % 5),
                     value(3, (id / 7) % 5),
                     value(4, (id / 3) % 5),
@@ -689,12 +688,12 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
         let current = e.begin_read_only();
         let mut own = e.begin();
         for _ in 0..3 {
-            let k = rng.random_range(0..500);
+            let k = rng.random_range(0..60);
             write(&mut own, t, &mut rng, k);
         }
         for q in 0..10 {
             let values: Vec<i64> = (0..if q % 2 == 0 { 1 } else { 3 })
-                .map(|_| rng.random_range(0..100))
+                .map(|_| rng.random_range(0..6))
                 .collect();
             let filter = values
                 .iter()
@@ -715,9 +714,9 @@ fn a_column_primary_table_takes_the_automatic_fetch() {
             }
         }
     }
-    // 20 one-value queries at the current snapshot estimate 5 + 5 = 10 candidates (`E_b`, the
-    // selected column's, and `E_all`), at the fraction: `Fetch` (20 locally); with own
-    // writes, 3 more rows exceed it, and three-value queries estimate 30: `Scan` (60).
+    // 20 one-value queries at the current snapshot estimate 10 + 10 = 20 candidates (`E_b`, the
+    // selected column's, and `E_all`), within the fraction's 21: `Fetch`; with own writes, 3
+    // more rows exceed it, and three-value queries estimate 40 or 60: `Scan`.
     assert!(
         paths.get("Fetch").copied().unwrap_or(0) >= FETCH_ON_COLUMN_TABLES
             && paths.get("Scan").copied().unwrap_or(0) >= 40,
