@@ -690,9 +690,10 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// `WriteStalled` after `stall_timeout` (clock seam), `StorageCorrupted` if the table's
-    /// tree became corrupt meanwhile, `Poisoned` at once if the engine is poisoned, a help
-    /// step's `Io`; nothing is written.
+    /// `WriteStalled` after `stall_timeout` (clock seam; its reason names the last failed help
+    /// step's error, such as a flush's `Io`, which is waited out until then),
+    /// `StorageCorrupted` if the table's tree became corrupt meanwhile, `Poisoned` at once if
+    /// the engine is poisoned; nothing is written.
     pub(crate) fn admit_storage(&self, table: &Table) -> Result<()> {
         let Some(lsm) = &table.storage else {
             return Ok(());
@@ -716,6 +717,10 @@ impl EngineInner {
         // After a failed help step, no help before the failed job's backoff ends (agent code
         // review of item 7: a failing flush was retried every slice).
         let mut help_not_before: Option<MonoTime> = None;
+        // The last failed help step's error: a timeout after failed help steps names it in
+        // `WriteStalled`'s reason (p25-analytics-50m-1 reported only the stall rule while
+        // every help flush failed with "Too many open files").
+        let mut help_error: Option<Error> = None;
         loop {
             let seen = progress.generation();
             let Some(stall) = self.stall_of(lsm) else {
@@ -736,10 +741,11 @@ impl EngineInner {
             if clock.now() >= deadline {
                 record();
                 counters.stall_timeouts.fetch_add(1, RELAXED);
-                return Err(Error::WriteStalled {
-                    table,
-                    reason: stall.describe(),
-                });
+                let mut reason = stall.describe();
+                if let Some(e) = &help_error {
+                    reason = format!("{reason}; last help error: {e}");
+                }
+                return Err(Error::WriteStalled { table, reason });
             }
             // Without an executor, or when the stalled table's storage task died (it
             // panicked; agent code review of item 6), the committer helps.
@@ -761,7 +767,8 @@ impl EngineInner {
                         record();
                         return Err(e);
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        help_error = Some(e);
                         counters.help_failures.fetch_add(1, RELAXED);
                         help_not_before = Some(self.help_retry_at(stall).unwrap_or_else(|| {
                             retry_after(clock.now(), self.config.rebuild_backoff, 1)

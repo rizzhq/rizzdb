@@ -1163,8 +1163,9 @@ impl Vfs for FailRuns {
 
 /// Finding 8 and a missing test of the review: without an executor a stalled committer whose
 /// help flush fails waits the failure out (no `Io` from `commit()`), and with a `SimClock` it
-/// fails with `WriteStalled` once the clock passes `stall_timeout`; after the fault clears the
-/// next commit helps and succeeds.
+/// fails with `WriteStalled` once the clock passes `stall_timeout`, its reason naming the
+/// failed flush's `Io` (p25-analytics-50m-1 reported only the stall rule); after the fault
+/// clears the next commit helps and succeeds.
 #[test]
 fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     let clock = SimClock::new();
@@ -1192,7 +1193,20 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     assert!(!committer.is_finished(), "the failure is waited out");
     clock.advance(Duration::from_secs(61));
     let err = committer.join().unwrap().unwrap_err();
-    assert!(matches!(err, Error::WriteStalled { .. }), "{err:?}");
+    let Error::WriteStalled { table, reason } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(*table, t);
+    assert!(
+        reason.starts_with(&format!("table {t} has the maximum of frozen memtables")),
+        "{reason}"
+    );
+    // The injected `Io` of the run file's creation (`I/O error in create on "<run>": injected`).
+    assert!(
+        reason.contains("; last help error: I/O error in create on ")
+            && reason.ends_with(".run\": injected"),
+        "{reason}"
+    );
     assert_eq!(e.visible_ts(), visible, "nothing was written");
     assert_eq!(e.lsm_stats().stall_timeouts, 1);
     vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
