@@ -587,6 +587,56 @@ pub struct ValueRange {
 }
 
 impl ValueRange {
+    /// Phase 25a item A10b: the range over a column of `I64` physical type `t` as inclusive
+    /// raw bounds `(lo, hi)` (empty when `lo > hi`), so that for every value `v` of `t`,
+    /// `matches(v)` is `lo ≤ v.physical() ≤ hi`: no `Value` is built per value. A bound of `t`'s
+    /// own type and scale converts to its integer (`Excluded` one step inwards); any other
+    /// bound (another type, another decimal scale, NULL) compares to every value of `t` the
+    /// same way in the total `Value` order, so it is decided once. `None` for other types.
+    pub fn i64_bounds(&self, t: DataType) -> Option<(i64, i64)> {
+        if t.physical() != PhysicalType::I64 {
+            return None;
+        }
+        let sample = Value::from_physical(t, Physical::I64(0));
+        let raw = |b: &Value| match (b, &sample) {
+            (Value::Int64(_), Value::Int64(_))
+            | (Value::Date(_), Value::Date(_))
+            | (Value::Timestamp(_), Value::Timestamp(_)) => match b.physical() {
+                Physical::I64(v) => Some(v),
+                _ => None,
+            },
+            (Value::Decimal(d), Value::Decimal(e)) if d.scale() == e.scale() => Some(d.units()),
+            _ => None,
+        };
+        // `None`: the bound excludes every value of `t`.
+        let lower = match &self.lower {
+            Bound::Unbounded => Some(i64::MIN),
+            Bound::Included(b) => match raw(b) {
+                Some(v) => Some(v),
+                None => (sample > *b).then_some(i64::MIN),
+            },
+            Bound::Excluded(b) => match raw(b) {
+                Some(v) => v.checked_add(1),
+                None => (sample > *b).then_some(i64::MIN),
+            },
+        };
+        let upper = match &self.upper {
+            Bound::Unbounded => Some(i64::MAX),
+            Bound::Included(b) => match raw(b) {
+                Some(v) => Some(v),
+                None => (sample < *b).then_some(i64::MAX),
+            },
+            Bound::Excluded(b) => match raw(b) {
+                Some(v) => v.checked_sub(1),
+                None => (sample < *b).then_some(i64::MAX),
+            },
+        };
+        Some(match (lower, upper) {
+            (Some(lo), Some(hi)) => (lo, hi),
+            _ => (1, 0),
+        })
+    }
+
     /// Checks that each bounded side has the column's type.
     pub fn validate(&self, data_type: DataType) -> Result<()> {
         for bound in [&self.lower, &self.upper] {
@@ -965,6 +1015,140 @@ mod tests {
     fn append_panics_beyond_the_source() {
         let src = column(0, &[Some(1), Some(2)], 0);
         Column::empty(data_type(0)).append(&src, 1..4);
+    }
+
+    /// The `I64` types of the A10b property tests: `Int64`, decimals at precision and scale
+    /// edges, `Date`, `Timestamp`.
+    fn i64_types() -> impl Strategy<Value = DataType> {
+        prop_oneof![
+            Just(DataType::Int64),
+            Just(DataType::Date),
+            Just(DataType::Timestamp),
+            (1u8..=18)
+                .prop_flat_map(|p| (Just(p), 0..=p))
+                .prop_map(|(p, s)| DataType::decimal(p, s).expect("valid")),
+        ]
+    }
+
+    /// A raw integer near the type's edges, near `i64`'s, or anywhere.
+    fn raw_near(t: DataType) -> impl Strategy<Value = i64> {
+        let (lo, hi) = t.i64_range().expect("an I64 type");
+        prop_oneof![
+            (-3i64..=3).prop_map(move |d| lo.saturating_add(d)),
+            (-3i64..=3).prop_map(move |d| hi.saturating_add(d)),
+            (-3i64..=3).prop_map(|d| i64::MIN.saturating_add(d.abs())),
+            (-3i64..=3).prop_map(|d| i64::MAX.saturating_sub(d.abs())),
+            -1_000i64..1_000,
+            any::<i64>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        /// Phase 25a item A10b: `DataType::i64_range` is exactly where
+        /// `Value::try_from_physical` makes a value (the fused check's G12 without a `Value`).
+        #[test]
+        fn i64_range_equals_try_from_physical(
+            (t, v) in i64_types().prop_flat_map(|t| (Just(t), raw_near(t)))
+        ) {
+            let (lo, hi) = t.i64_range().unwrap();
+            prop_assert_eq!(
+                (lo..=hi).contains(&v),
+                Value::try_from_physical(t, Physical::I64(v)).is_some(),
+                "{:?} {}", t, v
+            );
+        }
+
+        /// Phase 25a item A10b: a range's raw `i64` bounds (`ValueRange::i64_bounds`) match
+        /// exactly the values `ValueRange::matches` admits, for every `I64` type, with `<`,
+        /// `≤`, `=`, `>`, `≥` and `BETWEEN` at the edges of the type and of `i64`, and bounds of
+        /// another scale, another type or NULL.
+        #[test]
+        fn typed_fused_check_equals_value_check(
+            (t, vs, a, b, op, other) in i64_types().prop_flat_map(|t| (
+                Just(t),
+                proptest::collection::vec(raw_near(t), 1..16),
+                raw_near(t),
+                raw_near(t),
+                0u8..6,
+                0u8..5,
+            ))
+        ) {
+            let (lo_t, hi_t) = t.i64_range().unwrap();
+            let clamp = |x: i64| x.clamp(lo_t, hi_t);
+            let bound_value = |x: i64| match other {
+                // Another scale, another type, NULL: compared as values, decided once.
+                1 => match t {
+                    DataType::Decimal { precision, scale } if scale < precision => {
+                        Value::decimal(x.clamp(-999, 999), scale + 1).unwrap()
+                    }
+                    _ => Value::Int64(x),
+                },
+                2 => Value::date_days(i32::try_from(x.clamp(-1_000, 1_000)).unwrap()).unwrap(),
+                3 => Value::Null,
+                _ => Value::from_physical(t, Physical::I64(clamp(x))),
+            };
+            let (x, y) = (bound_value(a), bound_value(b));
+            let (lower, upper) = match op {
+                0 => (Bound::Unbounded, Bound::Excluded(x)),
+                1 => (Bound::Unbounded, Bound::Included(x)),
+                2 => (Bound::Included(x.clone()), Bound::Included(x)),
+                3 => (Bound::Excluded(x), Bound::Unbounded),
+                4 => (Bound::Included(x), Bound::Unbounded),
+                _ => (Bound::Included(x), Bound::Included(y)),
+            };
+            let r = ValueRange { column: ColumnId::ZERO, lower, upper };
+            let (lo, hi) = r.i64_bounds(t).unwrap();
+            for v in vs.into_iter().map(clamp) {
+                let value = Value::from_physical(t, Physical::I64(v));
+                prop_assert_eq!(
+                    (lo..=hi).contains(&v),
+                    r.matches(&value),
+                    "{:?} {:?} {}", t, r, v
+                );
+            }
+        }
+    }
+
+    /// A10b: non-`I64` columns have no raw bounds.
+    #[test]
+    fn i64_bounds_are_for_i64_types_only() {
+        let r = ValueRange {
+            column: ColumnId::ZERO,
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+        };
+        assert_eq!(r.i64_bounds(DataType::Int64), Some((i64::MIN, i64::MAX)));
+        assert_eq!(r.i64_bounds(DataType::Text), None);
+        assert_eq!(r.i64_bounds(DataType::Float64), None);
+        // A strict bound at the end of `i64` excludes everything (no wrap, no saturation).
+        let edge = |lower, upper| ValueRange {
+            column: ColumnId::ZERO,
+            lower,
+            upper,
+        };
+        let empty = |r: ValueRange| {
+            let (lo, hi) = r.i64_bounds(DataType::Int64).expect("an i64 type");
+            assert!(lo > hi, "{r:?}: ({lo}, {hi})");
+        };
+        empty(edge(
+            Bound::Excluded(Value::Int64(i64::MAX)),
+            Bound::Unbounded,
+        ));
+        empty(edge(
+            Bound::Unbounded,
+            Bound::Excluded(Value::Int64(i64::MIN)),
+        ));
+        empty(edge(
+            Bound::Excluded(Value::Int64(i64::MAX)),
+            Bound::Included(Value::Int64(i64::MAX)),
+        ));
+        assert_eq!(
+            edge(Bound::Included(Value::Int64(i64::MAX)), Bound::Unbounded)
+                .i64_bounds(DataType::Int64),
+            Some((i64::MAX, i64::MAX))
+        );
     }
 
     /// U2: the logical type of every variant.

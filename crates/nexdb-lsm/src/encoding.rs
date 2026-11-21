@@ -616,9 +616,11 @@ fn i64_value(t: DataType, v: i64) -> Result<Value, String> {
         .ok_or_else(|| format!("G12: {v} is not a value of {t:?}"))
 }
 
-/// Whether `v` is an integer of `I64` type `t` (G12), without building a `Value` for `Int64`.
+/// Whether `v` is an integer of `I64` type `t` (G12), without building a `Value` (item A10b:
+/// `DataType::i64_range`, equal to `Value::try_from_physical`; building a `Value` cost about
+/// 8 ns a decimal).
 fn i64_ok(t: DataType, v: i64) -> bool {
-    t == DataType::Int64 || Value::try_from_physical(t, Physical::I64(v)).is_some()
+    t.i64_range().is_some_and(|(lo, hi)| lo <= v && v <= hi)
 }
 
 /// A Text or Json value from its bytes, checked (G12).
@@ -903,6 +905,20 @@ impl ValueChunk {
         if !self.is_valid(i) {
             return Ok(Value::Null);
         }
+        // Item A10b: a FOR value without an intermediate column (point reads and fetches read
+        // values one at a time; the column cost about 100 ns a value).
+        if let Data::For(h) = &self.data {
+            let t = self.spec.data_type;
+            let x = unbias(
+                h.base
+                    .checked_add(h.delta(self.body(), self.data_index(i)))
+                    .ok_or_else(|| "G7: FOR: base + delta overflows".to_owned())?,
+            );
+            if !i64_ok(t, x) {
+                return Err(format!("G12: {x} is not a value of {t:?}"));
+            }
+            return Ok(Value::from_physical(t, Physical::I64(x)));
+        }
         let mut col = Column::with_capacity(self.spec.data_type, 1);
         self.push_value(self.data_index(i), &mut col, None)?;
         Ok(col.get(0))
@@ -1143,6 +1159,7 @@ impl ValueChunk {
         {
             let b = self.body();
             let t = self.spec.data_type;
+            let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
             let packed = h.packed(b);
             let w = usize::from(h.width);
             let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -1170,7 +1187,7 @@ impl ValueChunk {
                     break;
                 };
                 let x = unbias(raw);
-                if !i64_ok(t, x) {
+                if x < lo || x > hi {
                     result = Err(format!("G12: {x} is not a value of {t:?}"));
                     break;
                 }

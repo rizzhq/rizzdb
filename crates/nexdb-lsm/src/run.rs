@@ -3004,8 +3004,12 @@ impl<'a> Touched<'a> {
             k.rank(i)
         };
         let width = usize::from(m.slots);
+        // Item A10b: the held chunk read in place (no `Arc` clone per value).
         let get = |t: &mut Self, c: usize| -> Result<Value> {
-            let chunk = t.slot(c)?;
+            if t.slots[c].is_none() {
+                t.slot(c)?;
+            }
+            let chunk = t.slots[c].as_ref().expect("held above");
             chunk
                 .slot()
                 .get(j)
@@ -3018,18 +3022,27 @@ impl<'a> Touched<'a> {
                     .collect::<Result<Vec<_>>>()?;
                 (Row::new(values), width)
             }
+            // Item A10b: the sparse row built in place (one allocation): as wide as the group's
+            // slots allow up to the first slot past them, `sparse_row`'s rule.
             Some(slots) => {
-                let mut values = Vec::with_capacity(slots.len());
+                let row_width = slots
+                    .iter()
+                    .filter(|c| **c >= width)
+                    .min()
+                    .copied()
+                    .unwrap_or_else(|| slots.iter().max().map_or(0, |m| m + 1));
+                let mut row = vec![Value::Null; row_width];
                 let mut decoded = 0;
                 for &c in slots {
                     if c < width {
-                        values.push(Some(get(self, c)?));
+                        let v = get(self, c)?;
+                        if c < row_width {
+                            row[c] = v;
+                        }
                         decoded += 1;
-                    } else {
-                        values.push(None);
                     }
                 }
-                (sparse_row(slots, values), decoded)
+                (Row::new(row), decoded)
             }
         };
         if let Some(cache) = &self.run.cache {
