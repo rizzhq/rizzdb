@@ -2250,10 +2250,20 @@ pub fn analytics(
         from_day: analytics_from_day(),
         ..AnalyticsReport::default()
     };
-    let cfg = || config(nexdb_txn::EngineConfig::default());
+    // Phase 25a item 11 (p25-analytics-50m-1): the load runs with a background executor (the
+    // storage and checkpoint tasks flush, compact and checkpoint, so the WAL is truncated, as
+    // a server would) and a GC pass every `GC_COMMITS` commits (it publishes the conflict
+    // horizon, so commits prune the recent-change table; without it the 50 M line load grew
+    // ~175 B of RSS per line). The query phase reopens without an executor and runs no GC.
+    const GC_COMMITS: i64 = 10;
+    let executor = nexdb_txn::ThreadExecutor::new();
     {
         let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
-        let engine = Engine::create(vfs, cfg()).expect("create (empty directory)");
+        let cfg = config(nexdb_txn::EngineConfig {
+            executor: Some(executor.clone()),
+            ..nexdb_txn::EngineConfig::default()
+        });
+        let engine = Engine::create(vfs, cfg).expect("create (empty directory)");
         let (t, _) = engine.create_table(lines_def()).expect("order_lines");
         let mut out = csv.map(|p| {
             let mut w = std::io::BufWriter::new(std::fs::File::create(p).expect("csv"));
@@ -2287,6 +2297,9 @@ pub fn analytics(
             tx.insert(t, row).expect("insert");
             if (i + 1) % 10_000 == 0 {
                 tx.commit().expect("load commit");
+                if (i + 1) % (10_000 * GC_COMMITS) == 0 {
+                    engine.gc();
+                }
                 tx = engine.begin();
             }
         }
@@ -2295,8 +2308,12 @@ pub fn analytics(
         if let Some(w) = out.as_mut() {
             w.flush().expect("csv");
         }
+        // Flush, then let the background tasks finish their compactions before the full
+        // compaction (as `rewrite_settled` of the experiments).
         let t1 = Instant::now();
         engine.checkpoint_flushing().expect("flush");
+        engine.gc();
+        crate::experiments::settle_storage(&engine);
         engine.lsm_compact_all(t).expect("compact");
         engine.checkpoint().expect("checkpoint");
         report.compact = t1.elapsed();
@@ -2304,6 +2321,10 @@ pub fn analytics(
         let status = engine.lsm_status(t).unwrap_or_default();
         report.run_bytes = [status.row_run_bytes, status.run_bytes];
     }
+    // Quiesced: dropping the engine stopped its tasks; no thread of the load is left running
+    // while the queries are timed.
+    nexdb_txn::Executor::shutdown(&*executor);
+    assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     timed_queries(dir, &mut report);
     report
 }
