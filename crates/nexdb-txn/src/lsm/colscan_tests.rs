@@ -1426,3 +1426,31 @@ fn typed_filter_never_passes_a_null() {
         "the entry is merged or local: {s:?}"
     );
 }
+
+/// Review of A10b (M1): a clean group's slice is bounded by the chunk's remaining units
+/// without adding them to its position, so `next_chunk(usize::MAX)` after a chunk that ended
+/// inside a clean group returns every remaining row (the addition panicked in debug builds and
+/// wrapped in release ones, dropping the rest of the table).
+#[test]
+fn a_huge_max_after_a_partial_clean_group_keeps_every_row() {
+    let mut h = H::single_run(64);
+    h.insert(0..50);
+    h.compact();
+    let t = ts(h.now);
+    let projection = Projection::Columns {
+        def: &h.f.def,
+        columns: &KV,
+    };
+    let mut s =
+        h.f.lsm
+            .scan(t, RowIdRange::all(), projection, None)
+            .unwrap();
+    let mut rows = Vec::new();
+    let c = s.next_chunk(3).unwrap();
+    rows.extend(c.fetched.into_batch().unwrap().rows());
+    assert!(c.more);
+    let c = s.next_chunk(usize::MAX).unwrap();
+    rows.extend(c.fetched.into_batch().unwrap().rows());
+    assert!(!c.more);
+    assert_eq!(rows, want(&h.r, t, &KV, None));
+}
