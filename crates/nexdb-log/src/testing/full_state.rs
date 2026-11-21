@@ -182,7 +182,7 @@ impl Checkpointer {
     /// The full-state wrapper (`MirroredDurable`; Phase 13a spec): writes a system
     /// file and one full-state file for **every** table of `header` (no carry-forward), syncs
     /// the directory, and installs a manifest of full-state components at `header.visible_ts`
-    /// with a `rebuild-required` derived entry per projection and index. Then retires the files
+    /// with a `rebuild-required` derived entry per bitmap index. Then retires the files
     /// the previous manifest referenced. Returns `false` without doing anything if every
     /// component of the current manifest is already at `header.visible_ts`. The caller runs
     /// [`Checkpointer::cleanup`] afterwards.
@@ -247,9 +247,8 @@ impl Checkpointer {
         }
         vfs.sync_dir()?;
         let derived = header
-            .live_projections()
-            .map(|(&id, _)| RepKey::Projection(id))
-            .chain(header.bitmap_indexes().map(|(&id, _)| RepKey::Index(id)))
+            .bitmap_indexes()
+            .map(|(&id, _)| RepKey::Index(id))
             .map(|key| (key, DerivedState::RebuildRequired))
             .collect();
         Ok(ManifestV2 {

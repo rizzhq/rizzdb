@@ -1,6 +1,6 @@
 //! Error type shared by all NexDB crates.
 
-use crate::ids::{ColumnId, IndexId, ProjectionId, RowId, SnapshotInterval, TableId, Timestamp};
+use crate::ids::{ColumnId, IndexId, RowId, SnapshotInterval, TableId, Timestamp};
 use crate::key::Key;
 
 /// Errors returned by NexDB operations.
@@ -59,12 +59,6 @@ pub enum Error {
     UnknownTable {
         /// Requested table.
         table: TableId,
-    },
-    /// The projection does not exist in the snapshot's catalog.
-    #[error("unknown projection {projection}")]
-    UnknownProjection {
-        /// Requested projection.
-        projection: ProjectionId,
     },
     /// The index does not exist in the snapshot's catalog.
     #[error("unknown index {index}")]
@@ -262,9 +256,9 @@ pub enum Error {
         /// The table.
         table: TableId,
     },
-    /// Phase 16: `DROP COLUMN` of a column a projection or an index references (P1 has no
-    /// `DROP PROJECTION` or `DROP INDEX`).
-    #[error("column {column} of table {table} is used by a projection or an index")]
+    /// Phase 16: `DROP COLUMN` of a column an index references (Phase 25b: projections are
+    /// retired, ADR 0035).
+    #[error("column {column} of table {table} is used by an index")]
     ColumnInUse {
         /// The table.
         table: TableId,

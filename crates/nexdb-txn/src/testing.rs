@@ -760,9 +760,7 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
 /// (Phase 14 items 4 and 5b; pass it as
 /// `FixtureBuilder::derived_files(Arc::new(write_derived_file))`): an index entry gets an index
 /// file of the exact index at the entry's `written_at` (`state`, the model there: bits of
-/// every live row, D empty, `lower = written_at`), written as a checkpoint writes it (Phase
-/// 25b: a projection entry is a fixture of a refused database; it gets the placeholder file of
-/// `nexdb_log::testing::write_placeholder_derived_file`, removed with the format in item B4).
+/// every live row, D empty, `lower = written_at`), written as a checkpoint writes it.
 ///
 /// # Errors
 ///
@@ -778,9 +776,7 @@ pub fn write_derived_file(
     key: nexdb_log::manifest::RepKey,
     state: &nexdb_log::DurableState,
 ) -> Result<nexdb_log::files::FileRef> {
-    let nexdb_log::manifest::RepKey::Index(index) = key else {
-        return nexdb_log::testing::write_placeholder_derived_file(vfs, id, key, state);
-    };
+    let nexdb_log::manifest::RepKey::Index(index) = key;
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];
     // Phase 24b: every position, by its code (band if banded).
@@ -862,11 +858,6 @@ pub fn check_derived_files_with(
         };
         let fail = |what: String| format!("{key:?} (file {}): {what}", entry.file.id.0);
         match *key {
-            RepKey::Projection(_) => {
-                return Err(fail(
-                    "a projection's entry (projections are retired)".to_owned(),
-                ));
-            }
             RepKey::Index(i) => {
                 let (def, _) = &state.indexes[&i];
                 let table = &state.tables[&def.table].def;

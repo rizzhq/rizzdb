@@ -356,8 +356,8 @@ pub trait ReplayTarget {
     /// The `replay_from` of `table`'s component, or `None` if it has none yet.
     fn replay_from(&self, table: TableId) -> Option<Timestamp>;
 
-    /// The lowest `replay_from` of the persisted derived components (projections and indexes
-    /// loaded from kind 5 entries) over `table`, if any (Phase 14). The default, `None`, is for
+    /// The lowest `replay_from` of the persisted derived components (indexes loaded from
+    /// kind 5 entries) over `table`, if any (Phase 14). The default, `None`, is for
     /// targets without derived components ([`FullStateTarget`], test targets).
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
         let _ = table;
@@ -515,7 +515,7 @@ impl RecoveryPlan {
 /// manifest, records newer manifests and files, and opens and verifies the system file (`FileRef` checks, `body_crc`, decode rules, `replay_from == checkpoint_ts`) and checks
 /// the entries against the history: every table the history created at or before
 /// `checkpoint_ts` has a table entry with `replay_from` at or above its creation, every table
-/// entry is such a table, and every projection and index has exactly one derived entry, kind 4
+/// entry is such a table, and every bitmap index has exactly one derived entry, kind 4
 /// or 5 (and no other derived entry exists), a kind 5 entry with `replay_from` at or above
 /// the representation's creation (Phase 14). Pending loss reports are read.
 ///
@@ -619,13 +619,8 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
     // have none (the drop's next install removes it), and ordered indexes are authority, part
     // of their table's entry (ADR 0029 decision 1).
     let reps: BTreeMap<RepKey, Timestamp> = catalog
-        .live_projections()
-        .map(|(&id, (_, created))| (RepKey::Projection(id), *created))
-        .chain(
-            catalog
-                .bitmap_indexes()
-                .map(|(&id, (_, created))| (RepKey::Index(id), *created)),
-        )
+        .bitmap_indexes()
+        .map(|(&id, (_, created))| (RepKey::Index(id), *created))
         .collect();
     if let Some(r) = reps.keys().find(|r| !m.derived.contains_key(r)) {
         return fail(format!("{r:?} of the catalog has no derived entry"));
@@ -1272,7 +1267,6 @@ impl FullStateTarget {
             visible_ts: meta.visible_ts,
             catalog_version: meta.catalog_version,
             next_txn_id: meta.next_txn_id,
-            projections: meta.projections.clone(),
             indexes: meta.indexes.clone(),
             lifecycle: meta.lifecycle.clone(),
             ..DurableState::default()
@@ -1313,7 +1307,6 @@ impl FullStateTarget {
         state.visible_ts = meta.visible_ts;
         state.catalog_version = meta.catalog_version;
         state.next_txn_id = meta.next_txn_id;
-        state.projections.clone_from(&meta.projections);
         state.indexes.clone_from(&meta.indexes);
         state.lifecycle.clone_from(&meta.lifecycle);
         for (t, m) in &meta.tables {

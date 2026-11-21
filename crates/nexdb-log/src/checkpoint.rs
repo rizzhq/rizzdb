@@ -14,8 +14,9 @@ use crate::files::{
 };
 use crate::manifest::{
     AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MANIFEST_V2_UNSUPPORTED,
-    MANIFEST_V3_UNSUPPORTED, MANIFEST_V4_UNSUPPORTED, MANIFEST_V5_UNSUPPORTED, MAX_MANIFEST_LEN,
-    ManifestDecode, ManifestV2, SystemEntry, TableComponent,
+    MANIFEST_V3_UNSUPPORTED, MANIFEST_V4_UNSUPPORTED, MANIFEST_V5_UNSUPPORTED,
+    MANIFEST_V6_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode, ManifestV2, SystemEntry,
+    TableComponent,
 };
 pub use crate::manifest::{
     MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
@@ -171,9 +172,6 @@ pub struct CheckpointStats {
     pub table_bytes: u64,
     /// Bytes of run files first referenced by an install (13b).
     pub run_bytes: u64,
-    /// Bytes of segment files (persisted projections) first referenced by an install (Phase
-    /// 14).
-    pub segment_bytes: u64,
     /// Bytes of index files (persisted indexes) first referenced by an install (Phase 14).
     pub index_bytes: u64,
     /// The largest buffer a component writer reported ([`Checkpointer::note_buffered`]).
@@ -196,7 +194,6 @@ impl CheckpointStats {
             FileKind::System => self.system_bytes += len,
             FileKind::Table => self.table_bytes += len,
             FileKind::Run => self.run_bytes += len,
-            FileKind::Segment => self.segment_bytes += len,
             FileKind::Index => self.index_bytes += len,
         }
     }
@@ -850,7 +847,8 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
                 || message.ends_with(MANIFEST_V2_UNSUPPORTED)
                 || message.ends_with(MANIFEST_V3_UNSUPPORTED)
                 || message.ends_with(MANIFEST_V4_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V5_UNSUPPORTED) =>
+                || message.ends_with(MANIFEST_V5_UNSUPPORTED)
+                || message.ends_with(MANIFEST_V6_UNSUPPORTED) =>
         {
             return Err(Error::DatabaseExists);
         }

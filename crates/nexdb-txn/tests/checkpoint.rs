@@ -291,10 +291,8 @@ impl Checked {
         let checked = check_derived_files_with(&vfs, &rows_at, &mutated_in).unwrap();
         let m = nexdb_log::testing::manifest_state(&vfs).unwrap().0;
         for (key, written_at, _) in checked {
-            match key {
-                RepKey::Projection(_) => unreachable!("no projections (Phase 25b)"),
-                RepKey::Index(_) => self.indexes += 1,
-            }
+            let RepKey::Index(_) = key;
+            self.indexes += 1;
             if m.derived[&key].replay_from() > Some(written_at) {
                 self.raised += 1;
             }

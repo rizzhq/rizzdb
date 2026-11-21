@@ -98,8 +98,8 @@ fn key_at(seed: u64, ts: u64) -> i64 {
 }
 
 /// The model: key -> value after every commit up to `visible`. Timestamps 1–3 are
-/// `create_table` and two `create_index` (Phase 25b: the second in place of
-/// `create_projection`).
+/// `create_table` and two `create_index` (Phase 25b: the second in place of a projection's
+/// creation).
 fn model(seed: u64, visible: u64) -> BTreeMap<i64, i64> {
     (4..=visible)
         .map(|ts| (key_at(seed, ts), ts as i64))

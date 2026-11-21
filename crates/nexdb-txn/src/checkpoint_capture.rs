@@ -271,12 +271,8 @@ impl EngineInner {
     /// A representation's [`persist::RepPersist`] (the map locks are leaves; taken after the
     /// commit section).
     fn rep_persist(&self, key: RepKey) -> Option<std::sync::Arc<persist::RepPersist>> {
-        match key {
-            RepKey::Projection(_) => {
-                unreachable!("a database with a projection is refused at open")
-            }
-            RepKey::Index(i) => self.index_state(i).map(|s| s.rep.control().persist.clone()),
-        }
+        let RepKey::Index(i) = key;
+        self.index_state(i).map(|s| s.rep.control().persist.clone())
     }
 
     /// **Test only:** the steps of the last checkpoint capture in the commit section, one per

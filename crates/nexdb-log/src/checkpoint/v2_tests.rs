@@ -12,10 +12,7 @@ use crate::state::TableState;
 use crate::testing::{FullStateFiles, STATE_CHUNK_ROWS};
 use crate::vfs::VfsFile;
 use crate::wal::WalWriter;
-use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexDef, IndexId, ProjectionDef, ProjectionId, Row, TableDef,
-    Value,
-};
+use nexdb_core::{ColumnDef, ColumnId, DataType, IndexDef, IndexId, Row, TableDef, Value};
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
@@ -864,7 +861,7 @@ fn retention_follows_the_oldest_replay_point() {
     assert_eq!(all(&vfs), vec![13]);
 }
 
-/// A synthetic derived file of `kind` (segment files are not small files): header, the tag, a
+/// A synthetic derived file of `kind` (a kind that is not small, such as a run): header, the tag, a
 /// footer of zeros with its last four bytes the CRC of the first 28.
 fn synth_derived(vfs: &dyn Vfs, kind: FileKind, id: FileId, tag: u64) -> FileRef {
     if kind.is_small() {
@@ -908,18 +905,19 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
             .map(|(t, _)| t.get())
             .collect()
     };
-    let p0 = RepKey::Projection(ProjectionId::ZERO);
+    // Phase 25b: index 2 in place of the projection (index files only).
+    let p0 = RepKey::Index(IndexId::new(2));
     let i0 = RepKey::Index(IndexId::ZERO);
     let i1 = RepKey::Index(IndexId::new(1));
     let mut log = Vec::new();
 
-    // System and both tables at 12; the projection persisted at 4, index 1 at 8, index 0
+    // System and both tables at 12; index 2 persisted at 4, index 1 at 8, index 0
     // rebuild-required.
     let previous = c.current().clone();
     let mut created = Vec::new();
     let mut next = write_synthetic(&mut c, 12, &[0, 1], false, &mut created, &mut log).unwrap();
     let seg_id = c.allocate().unwrap();
-    let seg = synth_derived(&vfs, FileKind::Segment, seg_id, 4);
+    let seg = synth_derived(&vfs, FileKind::Index, seg_id, 4);
     let idx_id = c.allocate().unwrap();
     let idx = synth_derived(&vfs, FileKind::Index, idx_id, 8);
     vfs.sync_dir().unwrap();
@@ -928,14 +926,14 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     next.derived.insert(i1, persisted_at(8, idx));
 
     // The install check covers derived files: not allocated here, or allocated but missing.
-    let foreign = synth_derived(&vfs, FileKind::Segment, FileId(900), 4);
+    let foreign = synth_derived(&vfs, FileKind::Index, FileId(900), 4);
     let mut bad = next.clone();
     bad.derived.insert(p0, persisted_at(4, foreign));
     assert!(matches!(
         c.install(bad),
         Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("not allocated")
     ));
-    vfs.remove(&file_name(FileId(900), FileKind::Segment))
+    vfs.remove(&file_name(FileId(900), FileKind::Index))
         .unwrap();
     let ghost = c.allocate().unwrap();
     let mut bad = next.clone();
@@ -959,28 +957,33 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     c.install(next).unwrap();
     c.retire_replaced(&previous);
     c.cleanup();
-    assert_eq!(c.stats().segment_bytes - before.segment_bytes, seg.len);
-    assert_eq!(c.stats().index_bytes - before.index_bytes, idx.len);
-    assert_eq!(c.current().min_replay_from(), ts(4));
     assert_eq!(
-        all(&vfs),
-        vec![5, 9, 13],
-        "the projection holds records 5.."
+        c.stats().index_bytes - before.index_bytes,
+        seg.len + idx.len
     );
+    assert_eq!(c.current().min_replay_from(), ts(4));
+    assert_eq!(all(&vfs), vec![5, 9, 13], "index 2 holds records 5..");
     assert_exact(&vfs, c.current());
 
-    // A carried file keeps its kind: the projection's segment file named by an index entry
-    // is refused (review of item 3, L1), although id, length and CRC match.
+    // A carried file keeps its kind: a table file named by an index entry is refused (review
+    // of item 3, L1; Phase 25b: a table file in place of the projection's segment file),
+    // although id, length and CRC match.
     let mut bad = c.current().clone();
-    bad.derived.insert(p0, DerivedState::RebuildRequired);
-    bad.derived.insert(i0, persisted_at(12, seg));
+    let TableComponent::FullState(FullStateEntry {
+        file: Some(table_file),
+        ..
+    }) = bad.tables[&tid(0)]
+    else {
+        panic!("a full-state table with a file")
+    };
+    bad.derived.insert(i0, persisted_at(12, table_file));
     assert!(matches!(
         c.install(bad),
         Err(Error::CheckpointCorrupted { reason, .. })
-            if reason.contains(&format!("file {} referenced as idx", seg_id.0))
+            if reason.contains(&format!("file {} referenced as idx", table_file.id.0))
     ));
 
-    // The projection raised to 12 (same file): index 1 at 8 holds segment 9 only.
+    // Index 2 raised to 12 (same file): index 1 at 8 holds segment 9 only.
     let previous = c.current().clone();
     let mut next = previous.clone();
     next.derived.insert(p0, persisted_at(12, seg));
@@ -1007,11 +1010,11 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
             .contains(&file_name(idx_id, FileKind::Index))
     );
     assert_exact(&vfs, c.current());
-    // The segment file is still referenced; a later rewrite replaces and deletes it.
+    // Index 2's file is still referenced; a later rewrite replaces and deletes it.
     let previous = c.current().clone();
     let mut next = previous.clone();
     let seg2_id = c.allocate().unwrap();
-    let seg2 = synth_derived(&vfs, FileKind::Segment, seg2_id, 12);
+    let seg2 = synth_derived(&vfs, FileKind::Index, seg2_id, 12);
     vfs.sync_dir().unwrap();
     next.derived.insert(p0, persisted_at(12, seg2));
     c.install(next).unwrap();
@@ -1021,18 +1024,18 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     assert!(
         !vfs.list()
             .unwrap()
-            .contains(&file_name(seg_id, FileKind::Segment))
+            .contains(&file_name(seg_id, FileKind::Index))
     );
 
-    // A recovered checkpointer's orphan scan sees derived files: an unreferenced `.seg`
+    // A recovered checkpointer's orphan scan sees derived files: an unreferenced `.idx`
     // below `next_file_id` is an orphan, the referenced one is not.
-    let stray = synth_derived(&vfs, FileKind::Segment, FileId(seg2_id.0 - 1), 1);
+    let stray = synth_derived(&vfs, FileKind::Index, FileId(seg2_id.0 - 1), 1);
     vfs.sync_dir().unwrap();
     let names = vfs.list().unwrap();
     let r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
     assert_eq!(
         r.orphans().unwrap(),
-        vec![file_name(stray.id, FileKind::Segment)]
+        vec![file_name(stray.id, FileKind::Index)]
     );
 }
 
@@ -1132,14 +1135,16 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
             ts(1),
         ),
     );
-    s.projections.insert(
-        ProjectionId::ZERO,
+    s.indexes.insert(
+        IndexId::new(1),
         (
-            ProjectionDef {
-                id: ProjectionId::ZERO,
-                name: "p".to_owned(),
+            IndexDef {
+                id: IndexId::new(1),
+                name: "j".to_owned(),
                 table: tid(1),
-                columns: vec![ColumnId::ZERO],
+                kind: nexdb_core::IndexKind::Bitmap {
+                    columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::ZERO)],
+                },
             },
             ts(1),
         ),
@@ -1178,10 +1183,7 @@ fn write_wraps_a_state_as_full_state_components() {
     }
     assert_eq!(
         m.derived.keys().copied().collect::<Vec<_>>(),
-        vec![
-            RepKey::Projection(ProjectionId::ZERO),
-            RepKey::Index(IndexId::ZERO)
-        ]
+        vec![RepKey::Index(IndexId::ZERO), RepKey::Index(IndexId::new(1))]
     );
     assert!(
         m.derived

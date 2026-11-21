@@ -11,7 +11,7 @@ use crate::codec::{
     PAYLOAD_FORMAT_2, PAYLOAD_FORMAT_3, PAYLOAD_FORMAT_4, decode_record, encode_record,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
-use crate::record::{CatalogRecord, Record};
+use crate::record::Record;
 use crate::vfs::{SyncHandle, Vfs, VfsFile};
 
 /// Maximum encoded record size.
@@ -645,15 +645,21 @@ impl<'a> WalReader<'a> {
                         pos += len;
                     }
                     None => {
-                        // Phase 24b: a CRC-valid frame of a newer payload format is a newer
-                        // binary's record, not a tear or corruption.
-                        if let Some((payload, ..)) = checked_frame(&data, pos, &header)
-                            && payload.first().is_some_and(|f| *f > FORMAT_VERSION)
-                        {
-                            return Err(newer_format_unsupported(
-                                &name,
-                                &format!("record payload format {}", payload[0]),
-                            ));
+                        if let Some((payload, ..)) = checked_frame(&data, pos, &header) {
+                            // Phase 24b: a CRC-valid frame of a newer payload format is a
+                            // newer binary's record, not a tear or corruption.
+                            if payload.first().is_some_and(|f| *f > FORMAT_VERSION) {
+                                return Err(newer_format_unsupported(
+                                    &name,
+                                    &format!("record payload format {}", payload[0]),
+                                ));
+                            }
+                            // Phase 25b (exit 11): any other CRC-valid frame that does not
+                            // decode (an older payload format, catalog change tags 1 and 7) is
+                            // corruption, not a tear: a torn frame fails its CRC.
+                            if let Err(reason) = decode_record(payload, header.record_format()) {
+                                return Err(corrupted(&name, pos, format!("record: {reason}")));
+                            }
                         }
                         let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
                         // ADR 0023 decision 5: a tear in the last segment, with valid frames
@@ -710,49 +716,6 @@ impl<'a> WalReader<'a> {
         }
         Ok((count, last))
     }
-}
-
-/// The catalog records after `after` in the WAL, read without writing anything and without
-/// decoding a commit record: over the segments a [`WalReader`] at `after` would read, every
-/// CRC-valid frame up to the first invalid one of each segment (or its zero tail) whose payload
-/// is a catalog record of this binary's format is decoded and kept if its timestamp is above
-/// `after`. No header, density or tear rule is applied (a frame failing them is still looked
-/// at), so the result holds every catalog record a replay after `after` would apply, and maybe
-/// more (Phase 25b, item B2: recovery refuses a projection in the WAL tail before it writes
-/// anything; interim until item B4's format generation).
-///
-/// # Errors
-///
-/// The listing's and the reads' I/O errors.
-pub fn catalog_records_after(vfs: &dyn Vfs, after: Timestamp) -> Result<Vec<CatalogRecord>> {
-    let segments = list_segments(vfs)?;
-    let mut found = Vec::new();
-    for (i, (_, name)) in segments.iter().enumerate() {
-        if segments.get(i + 1).is_some_and(|s| s.0 <= after.next()) {
-            continue; // every record here is <= after (the reader's coverage rule)
-        }
-        let data = vfs.open(name)?.read_all()?;
-        let Some(header) = SegmentHeader::parse(&data) else {
-            continue;
-        };
-        if header.record_format() != FORMAT_VERSION {
-            continue; // older formats are refused before recovery writes anything
-        }
-        let mut pos = header.header_len();
-        while pos < data.len() && data[pos..].iter().any(|b| *b != 0) {
-            let Some((payload, len, _)) = checked_frame(&data, pos, &header) else {
-                break;
-            };
-            if payload.get(1) == Some(&KIND_CATALOG)
-                && let Ok(Record::Catalog(c)) = decode_record(payload, header.record_format())
-                && c.commit_ts > after
-            {
-                found.push(c);
-            }
-            pos += len;
-        }
-    }
-    Ok(found)
 }
 
 /// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record
@@ -2272,7 +2235,7 @@ mod tests {
             timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
             vec![1]
         );
-        // Payload format 6 in a valid format 6 frame: refused.
+        // Payload format 7 in a valid format 6 frame: refused.
         let vfs = SimVfs::new(3);
         let header = SegmentHeader::new(Timestamp::new(1), 5);
         let mut payload = encode_record(&rec(1, 10));
@@ -2284,10 +2247,51 @@ mod tests {
         f.sync().unwrap();
         match read_wal(&vfs, Timestamp::ZERO) {
             Err(Error::Unsupported { message }) => assert!(
-                message.contains("record payload format 6, written by a newer binary"),
+                message.contains("record payload format 7, written by a newer binary"),
                 "{message}"
             ),
             other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    /// Phase 25b (exit 11): a CRC-valid frame that does not decode is corruption, never a tear,
+    /// even as the last frame: a payload format 5 record (Phase 24b's and 25a's, which a v6
+    /// manifest refuses first) and a catalog record with change tag 1 or 7 (a column
+    /// projection's create or drop) in payload format 6.
+    #[test]
+    fn crc_valid_frames_that_do_not_decode_are_corruption() {
+        let header = SegmentHeader::new(Timestamp::new(1), 5);
+        let mut older = crate::codec::encode_record_as(&rec(2, 10), crate::codec::PAYLOAD_FORMAT_5);
+        assert_eq!(older[0], 5);
+        let catalog = |tag: u8| {
+            let mut p = vec![FORMAT_VERSION, KIND_CATALOG, KIND_VERSION];
+            p.extend_from_slice(&2u64.to_le_bytes());
+            p.extend_from_slice(&1u64.to_le_bytes());
+            p.push(tag);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        };
+        for (payload, reason) in [
+            (
+                std::mem::take(&mut older),
+                "payload format 5 (before Phase 25b) is no longer read",
+            ),
+            (catalog(1), "invalid catalog change tag 1"),
+            (catalog(7), "invalid catalog change tag 7"),
+        ] {
+            let vfs = SimVfs::new(4);
+            let mut bytes = header.encode();
+            bytes.extend_from_slice(&header.frame(&encode_record(&rec(1, 10)), Timestamp::ZERO));
+            bytes.extend_from_slice(&header.frame(&payload, Timestamp::ZERO));
+            let mut f = vfs.create(&segment_name(Timestamp::new(1))).unwrap();
+            f.append(&bytes).unwrap();
+            f.sync().unwrap();
+            match read_wal(&vfs, Timestamp::ZERO) {
+                Err(Error::WalCorrupted { reason: r, .. }) => {
+                    assert!(r.contains(reason), "{r}");
+                }
+                other => panic!("{reason}: expected WalCorrupted, got {other:?}"),
+            }
         }
     }
 

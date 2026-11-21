@@ -1114,7 +1114,6 @@ fn durable_holds(
             || state.visible_ts != ts
             || state.catalog_version != v.catalog_version
             || state.next_txn_id != v.next_txn_id
-            || state.projections != v.projections
             || state.indexes != v.indexes)
     {
         return Err(format!(
@@ -1359,7 +1358,6 @@ pub fn crash_loop_durability(
                     visible_ts: v.visible_ts,
                     catalog_version: v.catalog_version,
                     next_txn_id: v.next_txn_id,
-                    projections: v.projections.clone(),
                     indexes: v.indexes.clone(),
                     lifecycle: v.lifecycle.clone(),
                     ..DurableState::default()

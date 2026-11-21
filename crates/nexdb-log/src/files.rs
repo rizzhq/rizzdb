@@ -4,8 +4,8 @@
 //! Every data file of a format 2 database is named `<id:020>.<ext>` by a [`FileId`] that is
 //! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
 //! by a manifest through a [`FileRef`] (id, length, footer CRC). System and table files end
-//! with the 32-byte [`SmallFooter`], as do index files (Phase 14); run files (Phase 13b) and
-//! segment files (Phase 14) have their own footers with the same role. A file no durable
+//! with the 32-byte [`SmallFooter`], as do index files (Phase 14); run files (Phase 13b) have
+//! their own footer with the same role (Phase 25b: projections' segment files are deleted). A file no durable
 //! manifest references is an orphan: id-named files are written in place, synced, and only a
 //! manifest makes them reachable.
 
@@ -35,9 +35,6 @@ pub enum FileKind {
     Table,
     /// An LSM run (`.run`, Phase 13b).
     Run,
-    /// A persisted projection (`.seg`, Phase 14): block-structured, with its own 32-byte
-    /// footer (magic `NXSF`).
-    Segment,
     /// A persisted bitmap index (`.idx`, Phase 14): a small file (envelope and
     /// [`SmallFooter`]).
     Index,
@@ -45,11 +42,10 @@ pub enum FileKind {
 
 impl FileKind {
     /// Every kind.
-    pub const ALL: [FileKind; 5] = [
+    pub const ALL: [FileKind; 4] = [
         FileKind::System,
         FileKind::Table,
         FileKind::Run,
-        FileKind::Segment,
         FileKind::Index,
     ];
 
@@ -59,13 +55,12 @@ impl FileKind {
             FileKind::System => "sys",
             FileKind::Table => "tbl",
             FileKind::Run => "run",
-            FileKind::Segment => "seg",
             FileKind::Index => "idx",
         }
     }
 
     /// Whether files of this kind end with the [`SmallFooter`] (system, table and index
-    /// files); runs and segments have their own footers.
+    /// files); runs have their own footer.
     pub const fn is_small(self) -> bool {
         matches!(self, FileKind::System | FileKind::Table | FileKind::Index)
     }
@@ -76,7 +71,6 @@ impl FileKind {
             FileKind::System => *b"NXSYS\0\0\x01",
             FileKind::Table => *b"NXTBL\0\0\x01",
             FileKind::Run => *b"NXRUN\0\0\x01",
-            FileKind::Segment => *b"NXSEG\0\0\x01",
             // Phase 24b: version 2 (positions and bands); a version 1 file fails X1 and the
             // index is rebuilt (a derived file, Phase 14 P3).
             FileKind::Index => *b"NXIDX\0\0\x02",
@@ -226,7 +220,7 @@ impl SmallFileWriter {
     ///
     /// # Panics
     ///
-    /// For [`FileKind::Run`] and [`FileKind::Segment`] (their own footers, Phases 13b and 14).
+    /// For [`FileKind::Run`] (its own footer, Phase 13b).
     pub fn create(vfs: &dyn Vfs, kind: FileKind, id: FileId) -> Result<Self> {
         assert!(kind.is_small(), "{kind:?} files are not small files");
         let name = file_name(id, kind);
@@ -577,19 +571,16 @@ mod tests {
         );
     }
 
-    /// Phase 14: `.seg` and `.idx` names and magics; index files are small files, segment
-    /// files are not.
+    /// Phase 14: `.idx` names and magics; index files are small files, runs are not. Phase 25b
+    /// (exit 11): a `.seg` name (a projection's segment file before Phase 25b) is no longer an
+    /// id-named file.
     #[test]
-    fn segment_and_index_kinds() {
-        assert_eq!(
-            parse_file_name("00000000000000000042.seg"),
-            Some((FileId(42), FileKind::Segment))
-        );
+    fn index_kind_and_no_segment_kind() {
+        assert_eq!(parse_file_name("00000000000000000042.seg"), None);
         assert_eq!(
             parse_file_name("00000000000000000043.idx"),
             Some((FileId(43), FileKind::Index))
         );
-        assert_eq!(FileKind::Segment.magic(), *b"NXSEG\0\0\x01");
         assert_eq!(FileKind::Index.magic(), *b"NXIDX\0\0\x02");
         let small: Vec<FileKind> = FileKind::ALL.into_iter().filter(|k| k.is_small()).collect();
         assert_eq!(small, [FileKind::System, FileKind::Table, FileKind::Index]);
@@ -608,10 +599,10 @@ mod tests {
             reason(open_and_read(&vfs, FileKind::Table, &r).unwrap_err()),
             "header magic"
         );
-        let segment = std::panic::catch_unwind(|| {
-            SmallFileWriter::create(&SimVfs::new(0), FileKind::Segment, FileId(1)).map(|_| ())
+        let run = std::panic::catch_unwind(|| {
+            SmallFileWriter::create(&SimVfs::new(0), FileKind::Run, FileId(1)).map(|_| ())
         });
-        assert!(segment.is_err(), "segment files are not small files");
+        assert!(run.is_err(), "runs are not small files");
     }
 
     #[test]

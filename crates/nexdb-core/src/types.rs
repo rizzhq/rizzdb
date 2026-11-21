@@ -549,15 +549,6 @@ impl DataType {
         self.is_key_type() || self == DataType::Float64
     }
 
-    /// Whether a resident projection accepts the type: the five P0 types (ADR 0026 decision
-    /// 6).
-    pub fn is_projectable(self) -> bool {
-        matches!(
-            self,
-            DataType::Int64 | DataType::Float64 | DataType::Bool | DataType::Text | DataType::Json
-        )
-    }
-
     /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
     /// every type but `Json`.
     pub fn is_orderable(self) -> bool {
@@ -1000,7 +991,6 @@ mod tests {
         let keys: Vec<_> = all.iter().filter(|t| t.is_key_type()).collect();
         assert_eq!(keys.len(), 6);
         assert!(all.iter().all(|t| t.is_key_type() == t.is_index_type()));
-        assert_eq!(all.iter().filter(|t| t.is_projectable()).count(), 5);
         assert_eq!(all.iter().filter(|t| t.is_orderable()).count(), 7);
         assert!(DataType::comparable(dec(12, 2), dec(14, 2)));
         assert!(!DataType::comparable(dec(12, 2), dec(12, 3)));

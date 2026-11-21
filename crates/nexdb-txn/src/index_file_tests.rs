@@ -8,13 +8,20 @@ use std::collections::BTreeMap;
 
 use nexdb_core::{ColumnDef, Row, RowId, TableDefInput};
 use nexdb_log::SimVfs;
-use nexdb_log::codec::p0_type_tag;
+use nexdb_log::codec::{Writer as TagWriter, put_data_type};
 use nexdb_log::files::{HEADER_LEN, file_name};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
+
+/// The one-byte codec tag of a P0 data type (the index file's column type).
+fn p0_type_tag(t: DataType) -> u8 {
+    let mut w = TagWriter::new();
+    put_data_type(&mut w, t);
+    w.into_bytes()[0]
+}
 use crate::index::{IndexWriter, SettlePath, WriterImage, exact_root};
 use crate::repr::RepId;
 use crate::{Engine, EngineConfig, ReadTxn};

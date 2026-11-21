@@ -1,8 +1,7 @@
 //! WAL record types (ADR 0002, 0012).
 
 use nexdb_core::{
-    CatalogVersion, ColumnId, IndexDef, ProjectionDef, Row, RowId, TableDef, TableId, Timestamp,
-    TxnId, Value,
+    CatalogVersion, ColumnId, IndexDef, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 
 /// One WAL record: a committed transaction or a DDL statement.
@@ -36,12 +35,6 @@ impl Record {
             Record::Catalog(c) => {
                 let change = match &c.change {
                     CatalogChange::CreateTable(d) => format!("create table {} {:?}", d.id, d.name),
-                    CatalogChange::CreateProjection(d) => {
-                        format!(
-                            "create projection {} {:?} on table {}",
-                            d.id, d.name, d.table
-                        )
-                    }
                     CatalogChange::CreateIndex(d) => {
                         format!("create index {} {:?} on table {}", d.id, d.name, d.table)
                     }
@@ -49,9 +42,6 @@ impl Record {
                         format!("alter table {table}: {change:?}")
                     }
                     CatalogChange::DropIndex { index } => format!("drop index {index}"),
-                    CatalogChange::DropProjection { projection } => {
-                        format!("drop projection {projection}")
-                    }
                     CatalogChange::IndexReady { index } => format!("index {index} ready"),
                 };
                 format!("catalog record at commit_ts {} ({change})", c.commit_ts)
@@ -121,19 +111,12 @@ pub struct CatalogRecord {
 pub enum CatalogChange {
     /// Create a table.
     CreateTable(TableDef),
-    /// Create a column projection (ADR 0007).
-    CreateProjection(ProjectionDef),
     /// Create an index: a bitmap index (ADR 0008) or an ordered index (ADR 0029).
     CreateIndex(IndexDef),
     /// Phase 23 (ADR 0030): drop an index of either kind (change tag 6).
     DropIndex {
         /// The index.
         index: nexdb_core::IndexId,
-    },
-    /// Phase 23 (ADR 0030): drop a column projection (change tag 7).
-    DropProjection {
-        /// The projection.
-        projection: nexdb_core::ProjectionId,
     },
     /// Phase 23 (ADR 0030 decision 6): an ordered index becomes readable (change tag 8).
     IndexReady {

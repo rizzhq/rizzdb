@@ -255,9 +255,6 @@ pub(crate) fn write_rep_file(
             };
             crate::index_file::write_index_file_buffered(vfs, id, &file_header, root)
         }
-        (RepKey::Projection(_), _) => {
-            unreachable!("a database with a projection is refused at open")
-        }
     }
 }
 
