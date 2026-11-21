@@ -2053,8 +2053,8 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 median 2.37 ns locally: the gate is A10's DuckDB ratio) | `b6ae042`, `756e8a0` |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Escalated (note 12: Q2 8.15 ×, Q3 7.19 × after the lever; D4 at 0.1 % 5.54 ×; the column fraction proposed, not applied) | `6f1828a` |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Done (D4 met on `p25-post-5`; Q3 and two automatic-choice points missed, decision log row 34; the bench and stall fixes for the 50 M run, Review log) | `52ce6d3..944890d`, results |
-| B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Pending | |
-| B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Pending | |
+| B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Implemented (note 15) | `c523f29` |
+| B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
 | B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Pending | |
 | B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Pending | |
 | B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Pending | |
@@ -3440,6 +3440,13 @@ Clarifications made during implementation (added by implementation commits).
     - **New test:** `recovery_v2.rs::a_database_with_a_projection_is_refused`. It covers a
       projection in the checkpointed history and one created in the replayed tail: both are
       `Unsupported`, and no file is removed or changed.
+    - **DoD, column run and crash campaign** at `988be73` (items B1 and B2 together), run one
+      after another: the full definition of done passes (nextest and the tiny run 1 251 passed,
+      1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run
+      1 251 passed, 1 skipped, no rerun. The 300-run local `release-checked` campaign (seeds
+      1000–1049 × three storages × 0 % and 50 % async): 300 passed, 0 failed. During the pinned
+      seed search, seed 808 (LSM) once ended in `WriteStalled` under heavy local CPU load; it
+      passes alone and at `c523f29`: the crash driver's one-second stall timeout is wall-clock.
 
 ## Outcome (Phase 25a)
 
