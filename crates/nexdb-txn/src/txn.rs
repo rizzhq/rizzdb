@@ -1,7 +1,7 @@
 //! Transactions: net-effect write sets, overlaid reads, writes and commit (Phase 0 semantics,
 //! Phase 2 spec "Transactions", "Commit section").
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nexdb_core::{
@@ -92,6 +92,12 @@ pub struct Txn<'e> {
     pub(crate) snapshot: Snapshot,
     txn_id: TxnId,
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
+    /// Phase 25a item 11: the primary keys of the write set's rows (its `Insert`, `Update` and
+    /// `Patch` writes; a row's key never changes) per table, each with its number of rows, so
+    /// `insert`'s check of its own writes is one lookup instead of a scan of the table's writes
+    /// (a 10 000-row load transaction was quadratic). Changed with `writes`, by `insert`,
+    /// `update`, `update_columns` and `delete` only.
+    own_keys: HashMap<TableId, HashMap<Key, u32>>,
     /// When `commit()` returns (Phase 20; default [`Durability::Sync`]).
     durability: Durability,
     /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
@@ -246,6 +252,7 @@ impl<'e> Txn<'e> {
             },
             txn_id,
             writes: BTreeMap::new(),
+            own_keys: HashMap::new(),
             durability: Durability::default(),
             catalog,
             indexes: crate::ordered::TxnIndexes::default(),
@@ -1059,40 +1066,58 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let (authority, indexed) = checked?;
+        let (authority, indexed, key) = checked?;
         let id = RowId::new(authority.sink.allocate_sequence());
         self.writes.insert((t, id), WriteOp::Insert(row));
+        self.add_own_key(t, key);
         self.indexes.record(t, id, indexed);
         Ok(id)
     }
 
+    /// Counts a row that entered the write set with `key` (an `Insert`, or the first `Update`
+    /// or `Patch` of a committed row).
+    fn add_own_key(&mut self, t: TableId, key: Key) {
+        *self.own_keys.entry(t).or_default().entry(key).or_insert(0) += 1;
+    }
+
+    /// Uncounts a row of the write set with `key` that left it or became a `Delete`.
+    fn remove_own_key(&mut self, t: TableId, key: &Key) {
+        let keys = self
+            .own_keys
+            .get_mut(&t)
+            .expect("engine bug: a write without its key");
+        let n = keys
+            .get_mut(key)
+            .expect("engine bug: a write without its key");
+        *n -= 1;
+        if *n == 0 {
+            keys.remove(key);
+        }
+    }
+
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
-    /// `key_owner` (ADR 0017) and the own writes.
-    fn insert_check(&self, t: TableId, row: &Row) -> Result<(Arc<Table>, IndexWrite)> {
+    /// `key_owner` (ADR 0017) and the own writes; returns the row's key too.
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<(Arc<Table>, IndexWrite, Key)> {
         let (key, authority) = self.resolve(t, |def| {
             def.check_row(row)?;
             Ok(def.key_of(row))
         })?;
-        let def = self.def_of(t)?;
         let committed = authority
             .reader
             .key_owner(self.snapshot.read_ts, &key)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
             .filter(|_| !self.engine.config.test.break_uniqueness);
+        // An own row with the key (key bytes compare as the key slots' values do: a key
+        // encoding is canonical, one NaN and no -0.0).
         let own = self
-            .writes
-            .range((t, RowId::new(0))..)
-            .take_while(|((wt, _), _)| *wt == t)
-            .any(|(_, op)| {
-                // Own rows compare their key slots with the new row's (no encoding per write).
-                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..)
-                    if def.primary_key.iter().all(|c| r.get(*c) == row.get(*c)))
-            });
+            .own_keys
+            .get(&t)
+            .is_some_and(|keys| keys.contains_key(&key));
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
         }
         let indexed = self.index_check(t, None, None, false, Some(row), &authority)?;
-        Ok((authority, indexed))
+        Ok((authority, indexed, key))
     }
 
     /// Replaces a visible row; the primary key must not change.
@@ -1101,12 +1126,15 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_check(t, id, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let (prev_len, indexed) = checked?;
+        let (prev_len, indexed, key) = checked?;
         let op = match prev_len {
             None => WriteOp::Insert(row),
             Some(len) => WriteOp::Update(row, len),
         };
-        self.writes.insert((t, id), op);
+        // A visible row's write is no `Delete`: a row without one enters the key count.
+        if self.writes.insert((t, id), op).is_none() {
+            self.add_own_key(t, key);
+        }
         self.indexes.record(t, id, indexed);
         Ok(())
     }
@@ -1135,7 +1163,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_columns_check(t, id, changes);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let ((after, prev_len, base_ts), indexed) = checked?;
+        let ((after, prev_len, base_ts), indexed, key) = checked?;
         let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
         changed.sort_unstable();
         let op = match (self.writes.get(&(t, id)), prev_len, base_ts) {
@@ -1151,18 +1179,22 @@ impl<'e> Txn<'e> {
             (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
         };
         self.writes.insert((t, id), op);
+        if let Some(key) = key {
+            self.add_own_key(t, key);
+        }
         self.indexes.record(t, id, indexed);
         Ok(())
     }
 
     /// The checks of [`Txn::update_columns`]: the slots (under the catalog hold), the table's
-    /// storage, the row's read; returns the after-image and what `overlaid_with_prev` reports.
+    /// storage, the row's read; returns the after-image and what `overlaid_with_prev` reports,
+    /// and the row's key if the row has no write yet (it enters `own_keys`).
     fn update_columns_check(
         &self,
         t: TableId,
         id: RowId,
         changes: &[(ColumnId, Value)],
-    ) -> Result<(Overlaid, IndexWrite)> {
+    ) -> Result<(Overlaid, IndexWrite, Option<Key>)> {
         let (checks, authority) = self.resolve(t, |def| {
             if changes.is_empty() {
                 return Err(Error::InvalidSchema {
@@ -1218,12 +1250,22 @@ impl<'e> Txn<'e> {
             Some(&after),
             &authority,
         )?;
-        Ok(((after, prev_len, base_ts), indexed))
+        let key = if self.writes.contains_key(&(t, id)) {
+            None
+        } else {
+            Some(self.def_of(t)?.key_of(&after))
+        };
+        Ok(((after, prev_len, base_ts), indexed, key))
     }
 
     /// The checks of [`Txn::update`]; returns the superseded committed version's length
-    /// (`None` if the row is the transaction's own insert).
-    fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<(Option<u32>, IndexWrite)> {
+    /// (`None` if the row is the transaction's own insert) and the row's key.
+    fn update_check(
+        &self,
+        t: TableId,
+        id: RowId,
+        row: &Row,
+    ) -> Result<(Option<u32>, IndexWrite, Key)> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
         unsupported(&*authority.sink, t, "update")?;
@@ -1233,7 +1275,8 @@ impl<'e> Txn<'e> {
         };
         checked?;
         let def = self.def_of(t)?;
-        if def.key_of(row) != def.key_of(&current) {
+        let key = def.key_of(&current);
+        if def.key_of(row) != key {
             return Err(Error::PrimaryKeyChanged { table: t, row: id });
         }
         let indexed = self.index_check(
@@ -1244,7 +1287,7 @@ impl<'e> Txn<'e> {
             Some(row),
             &authority,
         )?;
-        Ok((prev_len, indexed))
+        Ok((prev_len, indexed, key))
     }
 
     /// Deletes a visible row.
@@ -1254,12 +1297,21 @@ impl<'e> Txn<'e> {
         let checked = self.delete_check(t, id);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
-            (_, None, _) => {
-                self.writes.remove(&(t, id));
+            (key, None, _) => {
+                if self.writes.remove(&(t, id)).is_some() {
+                    self.remove_own_key(t, &key);
+                }
                 self.indexes.forget(t, id);
             }
             (key, Some(len), indexed) => {
-                self.writes.insert((t, id), WriteOp::Delete(key, len));
+                // A visible row's write is no `Delete`: an `Update` or `Patch` leaves the count.
+                if self
+                    .writes
+                    .insert((t, id), WriteOp::Delete(key.clone(), len))
+                    .is_some()
+                {
+                    self.remove_own_key(t, &key);
+                }
                 self.indexes.record(t, id, indexed);
             }
         }

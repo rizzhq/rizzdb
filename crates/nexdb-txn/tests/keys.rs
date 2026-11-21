@@ -400,3 +400,171 @@ fn composite_keys_through_wal_replay() {
         tx.commit().unwrap();
     }
 }
+
+/// Phase 25a item 11 (`insert`'s own-write check is a lookup of the write set's keys, no
+/// longer a scan of the table's writes): `DuplicateKey` exactly when the key is visible in the
+/// transaction's overlaid view, through each way a row enters or leaves the write set: an own
+/// insert, updated and patched and deleted; a committed row updated, patched, deleted and its
+/// key inserted again; a failed insert, which leaves nothing behind; another table's same key.
+#[test]
+fn own_write_uniqueness_follows_every_write_kind() {
+    let dup = |t| Err(Error::DuplicateKey { table: t });
+    for storage in STORAGES {
+        let e = Engine::create(Arc::new(SimVfs::new(5)), config(storage)).unwrap();
+        let (t, _) = e.create_table(lines()).unwrap();
+        let mut other = lines();
+        other.name = "other".to_owned();
+        let (u, _) = e.create_table(other).unwrap();
+        let mut tx = e.begin();
+        for o in 0..3 {
+            tx.insert(t, row(o, "c", 0, 0)).unwrap();
+        }
+        tx.commit().unwrap();
+        let mut tx = e.begin();
+        let qty = |v| [(ColumnId::ZERO, Value::Int64(v))];
+        // An own insert: updated, patched (still the transaction's insert), then deleted.
+        let own = tx.insert(t, row(9, "a", 0, 0)).unwrap();
+        assert_eq!(tx.insert(t, row(9, "a", 0, 1)), dup(t), "{storage:?}");
+        tx.update(t, own, row(9, "a", 0, 2)).unwrap();
+        assert_eq!(tx.insert(t, row(9, "a", 0, 1)), dup(t), "{storage:?}");
+        tx.update_columns(t, own, &qty(3)).unwrap();
+        assert_eq!(tx.insert(t, row(9, "a", 0, 1)), dup(t), "{storage:?}");
+        tx.delete(t, own).unwrap();
+        let again = tx.insert(t, row(9, "a", 0, 4)).unwrap();
+        assert_eq!(tx.insert(t, row(9, "a", 0, 1)), dup(t), "{storage:?}");
+        // The same key in another table is no duplicate.
+        tx.insert(u, row(9, "a", 0, 0)).unwrap();
+        // Committed rows: updated, patched, deleted and inserted again, deleted again.
+        let id = |tx: &nexdb_txn::Txn, o| tx.get_by_pk(t, &key(o, "c", 0)).unwrap().unwrap().0;
+        let (c0, c1, c2) = (id(&tx, 0), id(&tx, 1), id(&tx, 2));
+        assert_eq!(tx.insert(t, row(0, "c", 0, 1)), dup(t), "{storage:?}");
+        tx.update(t, c0, row(0, "c", 0, 5)).unwrap();
+        assert_eq!(tx.insert(t, row(0, "c", 0, 1)), dup(t), "{storage:?}");
+        tx.update_columns(t, c1, &qty(6)).unwrap();
+        assert_eq!(tx.insert(t, row(1, "c", 0, 1)), dup(t), "{storage:?}");
+        tx.delete(t, c1).unwrap();
+        let c1_new = tx.insert(t, row(1, "c", 0, 7)).unwrap();
+        assert_eq!(tx.insert(t, row(1, "c", 0, 1)), dup(t), "{storage:?}");
+        tx.update_columns(t, c1_new, &qty(8)).unwrap();
+        tx.delete(t, c1_new).unwrap();
+        tx.insert(t, row(1, "c", 0, 9)).unwrap();
+        tx.delete(t, c2).unwrap();
+        // A failed insert of an own key leaves no count behind: once the row is deleted, the
+        // key is free.
+        tx.delete(t, again).unwrap();
+        tx.insert(t, row(9, "a", 0, 10)).unwrap();
+        tx.insert(t, row(2, "c", 0, 11)).unwrap();
+        tx.commit().unwrap();
+        let rows = |t| {
+            let mut r: Vec<Vec<Value>> = e
+                .begin_read_only()
+                .scan(t)
+                .unwrap()
+                .into_iter()
+                .map(|(_, r)| r.values().to_vec())
+                .collect();
+            r.sort();
+            r
+        };
+        let expected = |rows: &[Row]| {
+            let mut r: Vec<Vec<Value>> = rows.iter().map(|r| r.values().to_vec()).collect();
+            r.sort();
+            r
+        };
+        assert_eq!(
+            rows(t),
+            expected(&[
+                row(0, "c", 0, 5),
+                row(1, "c", 0, 9),
+                row(2, "c", 0, 11),
+                row(9, "a", 0, 10)
+            ]),
+            "{storage:?}"
+        );
+        assert_eq!(rows(u), expected(&[row(9, "a", 0, 0)]), "{storage:?}");
+    }
+}
+
+/// Phase 25a item 11: random inserts, updates, patches and deletes over a small key space in
+/// transactions that commit or abort; every insert fails with `DuplicateKey` exactly when a
+/// model of the overlaid view holds its key, and the committed rows equal the model's.
+/// Seeded: `NEXDB_SEED`.
+#[test]
+fn own_write_uniqueness_matches_a_model() {
+    use rand::{Rng, SeedableRng};
+    use std::collections::BTreeMap;
+    let seeds: Vec<u64> = match std::env::var("NEXDB_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => (0..6).collect(),
+    };
+    for seed in seeds {
+        let storage = STORAGES[seed as usize % 3];
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let e = Engine::create(Arc::new(SimVfs::new(seed)), config(storage)).unwrap();
+        let (t, _) = e.create_table(lines()).unwrap();
+        let skus = ["a", "b"];
+        // The committed rows: key -> (id, qty).
+        let mut committed: BTreeMap<(i64, usize, i32), (RowId, i64)> = BTreeMap::new();
+        for round in 0..8 {
+            let mut tx = e.begin();
+            let mut model = committed.clone();
+            for _ in 0..150 {
+                let k = (
+                    rng.random_range(0..4),
+                    rng.random_range(0..2),
+                    rng.random_range(0..2),
+                );
+                let r = |q| row(k.0, skus[k.1], k.2, q);
+                let q = rng.random_range(0..1000);
+                match (rng.random_range(0..4), model.get(&k).copied()) {
+                    (0, Some(_)) | (_, None) => {
+                        let got = tx.insert(t, r(q));
+                        match model.entry(k) {
+                            std::collections::btree_map::Entry::Occupied(_) => assert_eq!(
+                                got,
+                                Err(Error::DuplicateKey { table: t }),
+                                "seed {seed}"
+                            ),
+                            std::collections::btree_map::Entry::Vacant(v) => {
+                                v.insert((got.unwrap(), q));
+                            }
+                        }
+                    }
+                    (1, Some((id, _))) => {
+                        tx.update(t, id, r(q)).unwrap();
+                        model.insert(k, (id, q));
+                    }
+                    (2, Some((id, _))) => {
+                        tx.update_columns(t, id, &[(ColumnId::ZERO, Value::Int64(q))])
+                            .unwrap();
+                        model.insert(k, (id, q));
+                    }
+                    (_, Some((id, _))) => {
+                        tx.delete(t, id).unwrap();
+                        model.remove(&k);
+                    }
+                }
+            }
+            if round % 3 == 2 {
+                drop(tx);
+            } else {
+                tx.commit().unwrap();
+                committed = model;
+            }
+            let mut got: Vec<(RowId, Vec<Value>)> = e
+                .begin_read_only()
+                .scan(t)
+                .unwrap()
+                .into_iter()
+                .map(|(id, r)| (id, r.values().to_vec()))
+                .collect();
+            got.sort();
+            let mut expected: Vec<(RowId, Vec<Value>)> = committed
+                .iter()
+                .map(|(k, &(id, q))| (id, row(k.0, skus[k.1], k.2, q).values().to_vec()))
+                .collect();
+            expected.sort();
+            assert_eq!(got, expected, "seed {seed} {storage:?} round {round}");
+        }
+    }
+}
