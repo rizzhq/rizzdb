@@ -151,6 +151,8 @@ suite_ops-pre() {
     --commit-rate 30
   run_cmd lsm-reads-unsettled "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000 \
     --unsettled
+  # Exit 9's recovery gate needs a pre figure; the p25b-post runs (suite columns) have none.
+  run_cmd recovery-lsm-pre "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
 }
 
 # Phase 26 post runs (p26-post-1..3; exits 4, 8, 9): suite_ops-pre plus the no-regression runs

@@ -1445,6 +1445,17 @@ Clarifications made during implementation (added by implementation commits).
    `open_race_has_one_winner`), `nexdb-log`'s `holds_data_ignores_lock` (bootstrap leftovers and a
    cleanup beside `LOCK`), and the unit tests of both `Vfs` locks.
 
+9. **Coordinator's decisions after item 26a/0–1** (2026-11-22).
+   - Exit 4's read gate covers the latency run's point read and facet count. The latency workload
+     has had no column aggregate reader since Phase 25b, and none is added; scan read cost under
+     the new level-0 shape is gated by `lsm-reads --unsettled` (exit 4, ≤ 1.15 ×).
+   - Exit 9's recovery gate is re-pointed to `p26-pre-1`: `ops-pre` gains `recovery-lsm-pre`
+     (the `p25b-post` runs, suite `columns`, have no recovery run). `ops` therefore runs recovery
+     twice; the post figure is `recovery-lsm`.
+   - Open run handles per million rows divide by the loaded rows; that is the stated unit.
+   - `p26-pre-1` runs at the commit of this note (26a/0's harness plus 26a/1's lock, which writes
+     no bytes on the measured paths).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
