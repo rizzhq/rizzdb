@@ -47,7 +47,7 @@ pub trait CheckpointSource {
 /// id-named file with an id above 1 (only a completed bootstrap followed by a checkpoint writes
 /// either; the format 2 bootstrap writes `<1>.sys` only, Phase 13a spec), a leftover `.seg`
 /// file among them (an older database's projection file, no longer an id-named file since
-/// Phase 25b; review of B4, M1).
+/// Phase 25b; review of B4, M1). The lock file [`crate::LOCK_FILE`] is not data (Phase 26).
 pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
     if names.iter().any(|n| {
         parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO)
@@ -844,7 +844,8 @@ fn empty_system_body() -> Vec<u8> {
 }
 
 /// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database
-/// ([`legacy_database`], a valid manifest or [`holds_data`]), removes leftovers of an interrupted bootstrap, and
+/// ([`legacy_database`], a valid manifest or [`holds_data`]), removes leftovers of an interrupted
+/// bootstrap (never [`crate::LOCK_FILE`], Phase 26), and
 /// durably writes `<1>.sys` (empty history, `replay_from = 0`, `next_txn_id = 0`) and
 /// `MANIFEST-1` with `next_file_id = 1 + FILE_ID_LEASE`.
 ///
@@ -879,10 +880,12 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
     if holds_data(vfs.as_ref(), &names)? {
         return Err(Error::DatabaseExists);
     }
-    for name in &names {
+    // Phase 26 (ADR 0038): the lock file is never deleted.
+    let leftovers: Vec<&String> = names.iter().filter(|n| *n != crate::LOCK_FILE).collect();
+    for name in &leftovers {
         vfs.remove(name)?;
     }
-    if !names.is_empty() {
+    if !leftovers.is_empty() {
         vfs.sync_dir()?;
     }
     let id = FileId(1);

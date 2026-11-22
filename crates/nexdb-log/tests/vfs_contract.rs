@@ -184,6 +184,12 @@ fn default_read_handles_meet_the_contract() {
         fn random_u64(&self) -> u64 {
             self.0.random_u64()
         }
+        fn lock(&self) -> nexdb_core::Result<Box<dyn nexdb_log::VfsLock>> {
+            self.0.lock()
+        }
+        fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
+            self.0.exists(name)
+        }
     }
     read_handles(&Plain(SimVfs::new(2)));
 }

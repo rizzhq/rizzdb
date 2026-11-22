@@ -29,7 +29,7 @@ pub use sim::{SimHold, SimHolds, SimVfs};
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
 pub use vfs::StdVfs;
-pub use vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
+pub use vfs::{LOCK_FILE, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile};
 
 use std::sync::Arc;
 

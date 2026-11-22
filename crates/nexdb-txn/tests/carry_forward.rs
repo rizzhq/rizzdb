@@ -468,6 +468,12 @@ impl Vfs for FaultVfs {
     fn random_u64(&self) -> u64 {
         self.sim.random_u64()
     }
+    fn lock(&self) -> nexdb_core::Result<Box<dyn nexdb_log::VfsLock>> {
+        self.sim.lock()
+    }
+    fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
+        self.sim.exists(name)
+    }
 }
 
 /// Names of the id-named files of the directory that `m` does not reference.

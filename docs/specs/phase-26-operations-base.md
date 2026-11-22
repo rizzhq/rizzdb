@@ -1214,8 +1214,8 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Implemented (notes 1–5; `p26-pre-1` pending) | |
-| 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Pending | |
+| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Implemented (notes 1–5; `p26-pre-1` pending) | `fedd290` |
+| 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Implemented (notes 6–8) | |
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Pending | |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Pending | |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Pending | |
@@ -1405,7 +1405,7 @@ Clarifications made during implementation (added by implementation commits).
    settle and no flushing checkpoint after them; the kinds then reopen the engine as usual, so
    the updates are read from whatever runs the storage tasks wrote and from the replayed WAL.
    It runs the LSM and the column-primary tables only (the reference table has no level 0); the
-   reports' run names end in ` unsettled`.
+   reports' run names end in ` unsettled`. Locally at 1 M rows (release) it took 2 min 9 s.
 3. **Item 26a/0, `manifest-install`** (`crates/nexdb-bench/src/manifest_install.rs`). Each case
    is a fresh engine on `SimVfs` with no executor. The other runs come from one-row flushes of
    `max(1, runs / 20)` other LSM tables, at most ten per tree (below `l0_stop`); then a target
@@ -1423,6 +1423,27 @@ Clarifications made during implementation (added by implementation commits).
    (`SUITE_RE`), so it needs no change. `p26-pre-1` is suite `ops-pre` at item 26a/0's commit.
    **For the coordinator:** `p25b-post-1..3` ran `columns`, which has no `recovery-lsm`, so
    exit 9's `recovery-lsm` gate has no pre in them.
+6. **Item 26a/1, the lock's place and lifetime.** The guard is a field of `Engine` (the handle),
+   declared after `inner`, so it is released after `Engine::drop` stopped the tasks and sealed
+   the WAL and after the shared state dropped; item 26b/1 moves it into `EngineInner`. Both
+   `create` and `open` lock the `Vfs` they are given as their first file operation, before the
+   `CheckedVfs` wrap (which forwards `lock` and `exists`, tested in
+   `checked_vfs::tests::lock_and_exists_are_forwarded`). A refused `create` returns
+   `DatabaseLocked` before `DatabaseExists` is decided.
+7. **Item 26a/1, `StdVfs::lock`.** `LOCK` is opened with create and no truncate; the process-wide
+   set holds the lock file's canonical path (`fs::canonicalize`, so two spellings of one
+   directory conflict) and is checked before `File::try_lock`. The guard closes the file, then
+   removes the entry. `SimVfs::lock` is not an operation of the crash model (not counted, never
+   halted, no file); `SimVfs::exists` is one (counted, halted). The private `SimVfs::lock` helper
+   (its state mutex) is renamed `state` so that `lock` means the trait method. `Vfs::exists` has
+   no caller yet (item 26a/3's tolerant remove).
+8. **Item 26a/1, rewired tests: none.** The whole workspace passed with the lock in place
+   (1 235 tests): no test kept two engines open on one directory; the crash loops and the
+   recovery tests open `crash()`'d instances, which are unlocked. The exit-5 tests are in
+   `crates/nexdb-txn/tests/dir_lock.rs` (`second_open_is_locked`, `child_process_open_is_locked`,
+   `crash_releases_the_lock`, `lock_file_survives_bootstrap_and_cleanup`,
+   `open_race_has_one_winner`), `nexdb-log`'s `holds_data_ignores_lock` (bootstrap leftovers and a
+   cleanup beside `LOCK`), and the unit tests of both `Vfs` locks.
 
 ## Review log
 

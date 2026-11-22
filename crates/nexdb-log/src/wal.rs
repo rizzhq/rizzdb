@@ -3042,6 +3042,12 @@ mod tests {
         fn random_u64(&self) -> u64 {
             self.values.lock().unwrap().remove(0)
         }
+        fn lock(&self) -> Result<Box<dyn crate::vfs::VfsLock>> {
+            self.vfs.lock()
+        }
+        fn exists(&self, name: &str) -> Result<bool> {
+            self.vfs.exists(name)
+        }
     }
 
     fn salts(vfs: &SimVfs) -> Vec<u64> {

@@ -237,6 +237,13 @@ pub enum Error {
     /// The directory already holds a database.
     #[error("database already exists")]
     DatabaseExists,
+    /// Another engine holds the directory's lock (Phase 26, ADR 0038): in this process or in
+    /// another one. Nothing in the directory was touched.
+    #[error("database locked: {message}")]
+    DatabaseLocked {
+        /// Which directory, and by what the lock is held if known.
+        message: String,
+    },
     /// The operation is not supported by the table's authority (Phase 8: updates and deletes
     /// on the append-only columnar test authority). Raised at operation time; nothing reaches
     /// the commit.

@@ -1149,6 +1149,12 @@ impl Vfs for FailRuns {
     fn random_u64(&self) -> u64 {
         self.inner.random_u64()
     }
+    fn lock(&self) -> nexdb_core::Result<Box<dyn nexdb_log::VfsLock>> {
+        self.inner.lock()
+    }
+    fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
+        self.inner.exists(name)
+    }
 }
 
 /// Finding 8 and a missing test of the review: without an executor a stalled committer whose
