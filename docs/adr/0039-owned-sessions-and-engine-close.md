@@ -1,6 +1,6 @@
 # 0039. Owned sessions and the engine's close
 
-- **Status:** Proposed
+- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
@@ -32,6 +32,12 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
    - A committer reads `closed` inside the commit section before it is assigned a timestamp. If
      it is set, the commit returns `Error::Closed` and appends nothing. The section orders the
      check against the seal, so no frame follows the seal.
+   - **No storage work after the close.** A committer also reads `closed` at `commit()` entry and
+     in the write-stall loop before each wait and help step, so a stalled committer neither
+     flushes, nor compacts, nor checkpoints after the tasks stopped. Storage and checkpoint
+     steps and `maintain()` check it first.
+   - Waits for work only a task would finish (the coverage wait and `wait_index_ready`) return
+     `Closed` instead of running to their deadline.
    - `Session::begin*` returns `Closed` after the close.
    - A live transaction's reads keep working until it drops; no task runs any more, and nothing
      deletes files.
@@ -57,4 +63,5 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
 - Each access to the engine through a transaction pays one enum branch. The commit p50 gate
   checks it.
 - `BatchStream<'t>` still borrows its transaction. An owned stream is P3 server work.
-- A loom model of commit against close joins the definition of done.
+- A loom model of commit against close, in a `*_loom` module, joins the definition of done.
+  A stress test covers a committer stalled at the close.

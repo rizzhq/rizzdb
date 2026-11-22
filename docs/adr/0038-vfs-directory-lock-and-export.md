@@ -1,6 +1,6 @@
 # 0038. A directory lock and a link-or-copy export in the `Vfs`
 
-- **Status:** Proposed
+- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
@@ -18,7 +18,8 @@ The `Vfs` is one flat directory with create, open, list, rename, remove and sync
 
 LevelDB and RocksDB lock a `LOCK` file with `fcntl(F_SETLK)` and keep a process-wide set of
 locked names, because `fcntl` locks are per process and do not conflict within one
-(`refs/leveldb/util/env_posix.cc:469-497`; RocksDB `env/fs_posix.cc:190-210`). RocksDB's
+(LevelDB's `PosixLockTable`, `refs/leveldb/util/env_posix.cc:499`, used by `LockFile`, `:656`;
+RocksDB `env/fs_posix.cc:190-210`). RocksDB's
 checkpoint links immutable files and copies the rest, falling back to copies when a link fails
 (`utilities/checkpoint/checkpoint_impl.cc:733-742`).
 
@@ -29,27 +30,34 @@ checkpoint links immutable files and copies the rest, falling back to copies whe
    fault wrappers) can lose it to a default.
    - **`StdVfs`** opens `LOCK` (created if missing, never truncated, never deleted) and calls
      `File::try_lock`, which is `flock` on Unix. `flock` locks the open file description, so a
-     second open in the same process conflicts too, and no process-wide set is needed.
-     `WouldBlock` becomes `Error::DatabaseLocked`.
+     second open in the same process conflicts too. `WouldBlock` becomes
+     `Error::DatabaseLocked`.
+   - **`StdVfs` also keeps a process-wide set** of the canonical lock paths it holds, checked
+     before `try_lock`. On Linux NFS, `flock` is emulated with POSIX locks, which do not exclude
+     within one process; the set restores that.
    - **`SimVfs`** keeps a flag in its shared state: clones behave as processes on one directory,
      and `crash()` returns an unlocked instance.
    - `Engine::create` and `Engine::open` lock before any other file operation.
    - Bootstrap's leftover removal (`checkpoint.rs:882-884`) and every cleanup skip `LOCK`.
      `holds_data` ignores it. A lock file is never deleted: deleting it would let another
      process lock a new inode while the old one is still held.
-2. **`Vfs::export(name, len, dest, to, mode) -> Result<Exported>`** places the first `len` bytes
-   of `name` into `dest` as the new name `to`.
+2. **`Vfs::exists(name) -> Result<bool>`** (required) is a stat. Cleanup's tolerant remove uses
+   it instead of a listing.
+3. **`Vfs::export(name, len, dest, to, mode) -> Result<Exported>`** (required) places the first
+   `len` bytes of `name` into `dest` as the new name `to`.
    - The caller guarantees the bytes are durable and will never change.
    - On `Ok` the content is durable in `dest`; the directory entry is durable after
      `dest.sync_dir()`.
-   - The default is a copy (`open_read`, `create`, `append`, `sync`).
+   - A shared helper `copy_export` does the copy (`open_read`, `create`, `append`, `sync`).
+     Implementations without links call it.
    - **`StdVfs`** hard-links when `mode` is `LinkOrCopy`, `dest.local_dir()` is set and `len` is
      the whole file. It copies on `EXDEV`, `EPERM` or `ENOTSUP`.
    - **`SimVfs`** copies the source's durable bytes; fewer durable bytes than `len` is an error.
      The destination's content is durable at once, and its entry is pending until
      `dest.sync_dir()`.
-3. **`Vfs::local_dir(&self) -> Option<&Path>`** names the real directory, if any (default
-   `None`). Wrappers forward all three methods.
+4. **`Vfs::local_dir(&self) -> Option<&Path>`** (required) names the real directory, if any.
+   All four methods are required, so every wrapper (`CheckedVfs` and the test fault wrappers)
+   forwards them explicitly; a default would let a wrapper silently lose a lock or a link.
 
 ## Alternatives considered
 
@@ -71,4 +79,6 @@ checkpoint links immutable files and copies the rest, falling back to copies whe
   files: runs, `.sys`, `.idx` and `.tbl` files, and sealed WAL segments, which are never reused.
   Never the active segment or a manifest.
 - `flock` on network file systems (NFS, some FUSE) may not exclude other hosts. This is a known
-  limit.
+  limit. The process-wide set covers only the same process.
+- Rust opens files with `O_CLOEXEC`, so the lock does not pass through `exec`. A `fork` without
+  `exec` shares the open file description, and with it the lock; NexDB never forks.
