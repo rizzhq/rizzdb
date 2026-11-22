@@ -46,11 +46,11 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0033](0033-multi-column-bitmap-indexes-and-bands.md) | Bitmap indexes over several columns, and numeric bands | Accepted (Phase 24b) |
 | [0034](0034-column-run-format-v2-and-no-merge-scan.md) | Column run format 2: row groups, typed encodings and a scan that merges only overlaps | Accepted (Phase 25a) |
 | [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Proposed (Phase 25b) |
-| [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Proposed (Phase 26a) |
-| [0037](0037-change-driven-storage-policy.md) | A storage policy driven by change volume | Proposed (Phase 26a) |
+| [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Accepted (Phase 26a) |
+| [0037](0037-change-driven-storage-policy.md) | A storage policy driven by change volume | Accepted (Phase 26a) |
 | [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Proposed (Phase 26a/26b) |
-| [0039](0039-owned-sessions-and-engine-close.md) | Owned sessions and the engine's close | Proposed (Phase 26b) |
-| [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Proposed (Phase 26b) |
+| [0039](0039-owned-sessions-and-engine-close.md) | Owned sessions and the engine's close | Accepted (Phase 26b) |
+| [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Accepted (Phase 26b) |
 
 ## Reviews
 

@@ -1,6 +1,6 @@
 # 0038. A directory lock and a link-or-copy export in the `Vfs`
 
-- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
+- **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
