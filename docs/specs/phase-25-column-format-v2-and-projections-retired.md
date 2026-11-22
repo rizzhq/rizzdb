@@ -2057,7 +2057,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
 | B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | `269d5fd` |
 | B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Implemented (note 18; review of B3–B4: Review log) | `fa01db6` |
-| B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Pending | |
+| B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Implemented (note 19) | `7d5cf1d`, `cab8eaa`, spec |
 | B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Pending | |
 
 **Size.** Non-mechanical estimates per item (code and the main tests, as in 24b), with mechanical
@@ -3617,6 +3617,128 @@ Clarifications made during implementation (added by implementation commits).
       1 213 passed, no rerun. Recovery's open path changed, so the 300-run local
       `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 ×
       reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed.
+
+19. **Item B5: tests, bench and README rewired; the saturation test, the identifier rule, P1
+    criterion 3** (`crates/nexdb-txn/src/index.rs`, `crates/nexdb-query/tests/differential.rs`,
+    `scripts/check-disallowed.sh`, `README.md`, and comments across `crates/`; ADR 0035; exits
+    10 and 12; decision-log rows 26, 35 and 37).
+    - **The bench** was rewired in items B1 and B2 (row 35(a); notes 15 and 16). B5 checked it
+      against "Phase 25b: what goes, in order": `latency` is index-only in every mode
+      (`Standard` and `IndexOnly` are the same run), `facet-sel` keeps `sel_proj` as a row
+      table without its projection and drops its `row+projection` points, and `ltm`,
+      `nexdb-memory` (`build-transient`, `rep-bytes`, V4), V1–V3 and the crash loop keep their
+      index parts only. What remained was prose: the e-shop report's `representation_bytes`,
+      `ltm`'s range and version-check comments, the latency flag's comment, the `rep-bytes`
+      test's documentation, and the file-kind classifier's `.seg` arm (no such file is written
+      since item B4) are rewritten or deleted.
+    - **The saturation test** (row 26, row 35(d), exit 12).
+      `index::tests::prune_installs_under_saturation` is the index half of the deleted
+      `swaps_install_under_saturation`: 16 unpaced writers of 100-row updates and one of
+      300-row updates on the reference authority with `work_batch` 64; under that load an
+      index on `t.k` and one on `u.g` attach through the handover; two churn writers then
+      change `g` of the same 100 rows of `u` on every commit while GC's prune installs run.
+      It asserts at most 10 000 rounds per phase (a `maintain()` round per attach, a `gc()`
+      round to the first prune install), a 60-s wall clock as a hang guard only, both
+      attaches, no disconnect, a forced attach within 4 N mutations, and each index's lookup
+      equal to its scan at the end. **Choices the spec left open:**
+      - **A `gc()` round is one `gc()` call after a newly visible commit** (the round waits
+        for `visible_ts` to move, under the hang guard). Counted as bare calls, the first
+        prune install took 6 500–9 400 rounds locally and over 10 000 in about half of the
+        runs: a row is a prune candidate only once the version horizon passes the commit that
+        dirtied it, and the horizon is the oldest open read-write transaction, so the first
+        install waits until every writer has committed once after the attach. That takes a
+        number of commits, not of calls; the spinning thread's call rate set the count.
+        Counted per commit, the first install came after 25–346 rounds locally.
+      - **The first index stays on `t.k`**, as in the deleted test, although under the
+        dirty-on-change rule (Phase 24) the writers' updates never put a row of it into D, so
+        its prune work is nil and the first prune install comes from the churned `u.g`. A
+        first version put it on `t.v`, which every commit changes, so that the 17 saturating
+        writers' commits would contend with its prune installs. Under the load of a full
+        workspace run that version stalled in one of 49 runs (and in 4 of about 300 runs of the
+        test looped beside a workspace run): one `maintain()` call ran for over 190 s in the
+        handover's catch-up (the thread's stack was in the debug-build row check of each
+        applied mutation). Each catch-up round applies what was queued when it started, so
+        when the applying thread is slower than the 19 writers commit, the rounds grow
+        geometrically; `CATCH_UP_ROUNDS` bounds their number, not their size (a finding for
+        the coordinator, decision-log row 37(d); no engine change in this item). On `t.k` the
+        catch-up skips the writers' mutations, and 642 looped runs beside a workspace run had
+        no stall (the slowest 14 s).
+      - **The 50-run note** (exit 12): at `cab8eaa`, 50 consecutive local runs of `cargo
+        nextest run --workspace` with the default test threads (4 cores), one after another,
+        each 1 225 passed, 0 failed; the test took 0.55–3.21 s (median 1.01 s). The 49 runs
+        before the switch back to `t.k` (above) had one failure, in run 47.
+    - **The identifier rule** (exit 10). `scripts/check-disallowed.sh` fails on any of exit
+      10's fifteen identifiers, as a whole word, in any `.rs`, `.toml`, `.md` or `.txt` file
+      under `crates/` and `tests/model` (code, comments and test code alike, which is stricter
+      than the slot rule, since note 18 removed every mention from `crates/`), except on a line
+      marked `// legacy: <why>` or the line after such a marker. Its fixture
+      `tests/fixtures/removed/identifiers.rs` holds 18 lines marked `// VIOLATION:` (each
+      identifier, a braced import, a comment, test code, a marker that covers one line only)
+      and lines that must pass (longer names, `AccessPath::TableColumns`, both marker forms);
+      the script requires exactly the marked lines. **A choice the spec left open:** the
+      model crate (`tests/model`) is included, since it is part of the engine's test surface
+      and held projection operations until item B2. No line needs a marker today.
+    - **P1 exit criterion 3, restated** (finding M13; decision-log row 37). New test
+      `forced_table_columns_at_visible_ts_is_covered` (`nexdb-query`'s differential): after
+      every step of 60 model histories with GC, storage work and index rebuilds, on the
+      reference and LSM row tables and on column-primary tables, a fresh `begin_read_only()`
+      snapshot (asserted equal to `visible_ts`) answers the forced `TableColumns` `SELECT *`
+      (ordered by `id`) and `COUNT(*)` without an error, equal to the model at that snapshot
+      (about 19 000 snapshots per storage locally, at least 10 000 asserted). The forced-index
+      coverage test `fresh_snapshots_are_covered_index` is unchanged.
+    - **README** (exit 10, M13): "Authority and redundancy" describes secondary indexes as
+      what can lag and the table's storage (row- or column-primary, ADR 0015 and 0034) as its
+      only column layout, with the retirement (ADR 0035); the SQL sketch creates a
+      column-primary table with an ordered and a bitmap index in place of `CREATE PROJECTION`;
+      the first end-to-end experiment runs row- and column-primary tables with the category
+      index; the workspace tree's `nexdb-column` is the delta log. The vision sections on
+      column segments describe a column representation in general and stay.
+    - **Prose in `crates/`.** Comments that still described projections as existing are
+      rewritten: the maintenance section's install list (`EngineInner::maintenance_section`:
+      the handover's subscription and attach, run-merge installs and freezes, prune installs,
+      checkpoint captures), `EngineConfig::maintenance_priority_wait`, the schema-evolution
+      test's documentation. The remaining mentions name projections in the past (`Phase 25b:
+      … deleted`), in the refusal messages of old formats, or mean a relational projection
+      (`table::Projection`, the columns a read returns).
+    - **Fate of every test file that used a projection** (exit 12; the details are in notes
+      15–18):
+      - **Deleted as projection-only:** `nexdb-txn`'s `src/projection_tests.rs` (its
+        saturation test's index half is `prune_installs_under_saturation`, above),
+        `src/projection_loom.rs`, `src/loom_read_guard/projection.rs` and `tests/projection.rs`;
+        `nexdb-column`'s `src/file/tests.rs` with the segment, generation and merge tests and
+        `proptest-regressions/view.txt`. Single tests deleted in kept files are listed in notes
+        15 (`bitmap_planner.rs`), 16 (`differential.rs`, `engine.rs`, `read_errors.rs`) and 17
+        (`nexdb-column`'s `view.rs`).
+      - **To a bitmap index** (persisted decisions, recovery, crash, maintenance, work bound,
+        drops): `nexdb-txn`'s `tests/persisted_{crash,decisions,recovery,writes}.rs`,
+        `checkpoint.rs`, `recovery_v2.rs`, `lsm_storage.rs`, `process_kill.rs`,
+        `touched_apply.rs`, `carry_forward.rs`, `maintenance.rs`, `work_bound.rs`, `drops.rs`,
+        `read_errors.rs`, `index.rs`, `engine.rs`, `stress.rs`, `differential.rs`,
+        `common/mod.rs`, and in `src/` `checkpoint_capture_tests.rs`, `lib_tests.rs`,
+        `recovery.rs`, `synchronous.rs`, `handover.rs`, `registry.rs` and the loom models'
+        oracle; `nexdb-log`'s `manifest/tests.rs`, `checkpoint/v2_tests.rs`, the codec, state,
+        history and meta tests and `tests/recovery_v2.rs` (index keys and `CreateIndex` in
+        place of the projection's); the model (`tests/model`: `history.rs`, `model.rs`,
+        `tests/history.rs`); the bench's `crash.rs`, `tests/crash_loop.rs`,
+        `tests/capture_bound.rs`, `ltm.rs`, `bin/memory.rs` and `tests/experiments.rs`.
+      - **To a column-primary table or the table-columns scan** (column access paths):
+        `nexdb-query`'s `tests/query.rs`, `differential.rs`, `streaming.rs` and
+        `bitmap_planner.rs`; `nexdb-txn`'s `tests/schema_evolution.rs` and `columnar.rs`;
+        the bench's V3, latency readers, the crash loop's aggregate, `facet-sel` and
+        `tests/correctness.rs`.
+      - **Schema only** (`Segment` → `MemSchema`): `nexdb-lsm`'s `tests/tree.rs` and the
+        LSM's memtable tests; `index_file_tests.rs` (a local type-tag helper).
+    - **Deleted lines** (exit 10): `git diff --shortstat c523f29~1 cab8eaa -- crates/` (Part B,
+      items B1–B5): 111 files changed, 3 325 insertions, 13 762 deletions.
+    - **DoD, column run, crash campaign** at `cab8eaa`, run one after another: fmt, clippy,
+      disallowed (the new rule included), the 50 nextest runs above (the first is the DoD's),
+      doc tests, loom (47 tests), docs, the tiny run (1 225 passed, 0 skipped) and the
+      `NEXDB_STORAGE=column` run (1 225 passed), no rerun. The 600-run local
+      `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1099 ×
+      reference, LSM and column-primary storage × 0 % and 50 % async): 600 passed, 0 failed.
+      During the investigation of run 47, a second workspace nextest ran beside the load run
+      for a while, as load only; a leftover of it was stopped in the first seconds of the
+      first counted run.
 
 ## Outcome (Phase 25a)
 

@@ -25,7 +25,10 @@ recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic ind
    amendment 8, agent judgment, 2026-11-03): the guarantee holds while the representation is
    `Attached`, for snapshots at or above its lower bound; after a disconnect (a panic in its
    apply), forced queries wait a bounded time (`reattach_wait`, 100 ms) for the rebuilt
-   representation to re-attach and then return `NotCovered`.
+   representation to re-attach and then return `NotCovered`. Restated by P2 Phase 25b
+   ([P2 decision log](p2-decision-log.md) row 37): with projections retired, the forced column
+   query is the table-columns scan, which the table's authority answers at every snapshot at
+   or above its lower bound; bitmap indexes keep the Phase 11 narrowing.
 4. Lock-hold invariant: CI work bound holds; latency run p99.9 hold ≤ 1 ms, single-row commit
    p99 ≤ 5 ms on `SimVfs` (values may be revised after Phase 10 with a recorded reason).
    Phase 10 measured single-row commit p99 515 µs and p99.9 hold ≤ 128 µs for `Store`,
