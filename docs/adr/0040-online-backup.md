@@ -1,6 +1,6 @@
 # 0040. Online backup: a held manifest, exported immutable files and a sealed WAL tail
 
-- **Status:** Proposed
+- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
@@ -28,8 +28,13 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
    - Under the manifest mutex, the checkpointer creates a `FileHold` on its current manifest `M`.
      While the hold lives, cleanup deletes no file `M` references and no WAL segment
      `M.min_replay_from` needs.
-   - Then, inside the commit section, the WAL is sealed: the current segment is synced and a new
-     one started. `T` is the sealed segment's last timestamp.
+   - Then a spare segment is made ready outside every lock. Inside the commit section, the WAL is
+     sealed: the current segment is synced, and the spare is renamed into the next segment and
+     synced, with a directory sync. That is three syncs and a rename; without a spare, also a
+     create and a zero-fill.
+   - `T` is the sealed segment's last timestamp. If the current segment holds no frames, nothing
+     is sealed, and `T` is the WAL's `appended_through`: every frame at or below it is already
+     in sealed segments.
    - The hold comes first, so every component of `M` has `replay_from ≤ T`. A manifest taken after
      the seal could hold a flush above `T` without the WAL records of the same commits, which
      breaks atomic publication in the restore (invariant 2).
@@ -37,8 +42,10 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
    one holding `M.min_replay_from + 1` through `T`, with `Vfs::export` (a link where possible).
    Then `dest.sync_dir()`. The source is listed once, for the segments.
 4. **The manifest last:** `dest` gets a v8 snapshot of `M` with a fresh salt, synced, followed by
-   `dest.sync_dir()`. A backup interrupted earlier leaves no valid manifest, and `open` refuses
-   it. On an error, the backup drops the hold and removes what it created.
+   `dest.sync_dir()`. A backup interrupted earlier leaves no valid manifest: `open` refuses it
+   with `ManifestMissing`, and a new backup into it with `DatabaseExists`. The operator deletes
+   such a directory. On an error without a crash, the backup drops the hold and removes what it
+   created.
 5. **Holds, not a deletion switch.** Only `M`'s files and WAL are kept. Files retired during the
    backup are deleted by the first cleanup after the hold drops. Several backups may hold at
    once.
@@ -57,8 +64,11 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
 
 ## Consequences
 
-- A backup costs one WAL sync and rollover inside the commit section, plus O(files) link or copy
-  operations outside every engine lock but the manifest mutex's short holds.
+- A backup costs one hold of the commit section (three syncs and a rename) and one extra WAL
+  segment, plus O(files) link or copy operations outside every engine lock but the manifest
+  mutex's short holds.
+- A test comparing a restore with the source at `T` must pin a snapshot before the backup, so
+  that `read_at(T)` stays above the version horizon.
 - Disk usage grows during a backup by the files its hold keeps. The report states it.
 - Restore is ordinary recovery; there is no separate code path.
 - Incremental and point-in-time backups, and backups to object storage, are not provided. An

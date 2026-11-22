@@ -1,6 +1,6 @@
 # 0036. The manifest as an edit log
 
-- **Status:** Proposed
+- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
@@ -12,7 +12,7 @@
 Every install today (a flush, a compaction, a trivial move, a GC rewrite, a backfill, a lease
 extension, a checkpoint) writes a new `MANIFEST-<n+1>` holding the whole database
 (`crates/nexdb-log/src/checkpoint.rs:503-567`, `:635-669`):
-- it lists the directory twice, once to number the file (`:504`, `:621-629`) and once to check
+- it lists the directory (`:504`), and that one listing numbers the file (`:621-629`) and checks
   that each new file exists (`:551-554`);
 - it encodes every table entry and every run reference (`:639`);
 - it creates the file, then `sync` and `sync_dir` (`:641-645`);
@@ -35,6 +35,19 @@ a change of one entry, because flushes and checkpoints race on the same entry.
    frames follow, each `salt ‖ seq ‖ len ‖ crc32c ‖ payload`, with `seq` counting from 1. A
    payload is one `ManifestEdit`: a list of ops (`Checkpoint`, `Table` with a `ComponentEdit`,
    `RemoveTable`, `Derived`, `NextFileId`) that apply together or not at all.
+   - **Apply semantics are part of the format.** Payload version 1 means today's rules
+     (`manifest.rs:1229-1295`):
+     - `Replace` sets the entry;
+     - `RaiseReplayFrom` takes the maximum of `replay_from` and of `next_sequence`;
+     - `AddL0Runs` skips runs the entry already names, puts the others at the front of level 0
+       oldest first, and moves `replay_from`, `next_sequence` and `live_bytes` only when `ts`
+       is at or above `replay_from` (below it every run must be skipped);
+     - `InstallBackfill` makes the runs the index tree's last level and its state `Backfilled`;
+     - `ApplyLevelEdit` removes and adds runs at the named levels, and a stale removal is an
+       error.
+
+     Goldens pin each op's result on fixed base entries. Changing any rule bumps the payload
+     version, and the old version is refused like any old format.
 2. **An install appends.** Under the manifest mutex the checkpointer validates the edit against
    the in-memory manifest, appends its frame, calls `sync_data`, and only then applies it. An
    install lists nothing, encodes only the edit and syncs no directory. New files are checked by
@@ -43,13 +56,17 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 3. **Rolls by volume.** A new file with a fresh snapshot is written:
    - when the current file's edit bytes reach `max(manifest_roll_min, snapshot bytes)` (1 MiB;
      tiny 4 KiB), so the bytes written per install are amortized at most twice the edit's;
+   - when the next frame would take the file above `MAX_MANIFEST_LEN` (64 MiB). Above a 32 MiB
+     snapshot this cap, not the volume rule, sets the rolls;
    - on the first install after an open, so a process never appends after another's tear;
    - after a failed append or sync.
 
    A roll creates the file, writes the snapshot including the triggering edit, then `sync` and
    `sync_dir`. The file numbers come from a counter seeded by recovery's listing.
 4. **Recovery.**
-   - Recovery chooses the highest-numbered file whose snapshot is valid, as in ADR 0012.
+   - Recovery chooses the highest-numbered file whose snapshot frame is complete and CRC-valid,
+     as in ADR 0012. A CRC-valid snapshot that fails `decode_checked` is `CheckpointCorrupted`,
+     not a fallback.
    - It applies the edits in order. The first short or CRC-invalid frame ends the log.
    - The rest of the file is searched for the salt. A CRC-valid frame with a higher `seq` after
      the tear is `CheckpointCorrupted` (a hole, not a tear).
@@ -60,8 +77,12 @@ a change of one entry, because flushes and checkpoints race on the same entry.
    for appends and strands the edit's new files (never deleted by this process). It suspends
    deletions until the next successful install, and rolls at the next install. Both states a
    restart can see are consistent, because nothing the edit removed was deleted.
-6. **Cleanup without listing.**
-   - Retired files are queued as `(id, kind)`.
+6. **Cleanup without listing, manifests first.**
+   - Superseded manifests are removed, and the directory synced, before any retired file or WAL
+     segment is removed. While an older manifest can still be chosen, nothing it references is
+     gone.
+   - Retired files are queued as `(id, kind)`. After a failed remove, `Vfs::exists` replaces the
+     listing.
    - Older manifests are those this process knows of (recovery's listing and its own rolls).
    - WAL segments come from the WAL writer's in-memory segment list.
    - P0 checkpoints and temporary files are removed only by recovery.
@@ -79,8 +100,10 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 - **Diffs computed by the checkpointer** from `current` and `next`. Callers would stay unchanged,
   but a flush would log its table's whole entry, which is O(table runs).
 - **Fall back to an older manifest on an invalid edit**, as today for an invalid newest file.
-  After a roll the older files are deleted, so the fallback could reach a state whose files are
-  gone. Refusing is the only safe answer.
+  After a roll the older files are deleted, so the fallback would lose acknowledged edits, whose
+  WAL may also be gone. Refusing is the only safe answer.
+- **Log resolved effects** (the entry after each edit) instead of edits with fixed apply rules.
+  This is format-stable, but a flush would log its table's whole entry, O(table runs).
 - **Append to the recovered file.** This saves one snapshot per open, but appending after bytes a
   crash may have torn needs the hole rule to reason about two writers. LevelDB reuses a log only
   under a size limit and an option (`ReuseManifest`, `db/version_set.cc:994-1023`).
