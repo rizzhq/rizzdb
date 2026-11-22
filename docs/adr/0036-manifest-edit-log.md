@@ -73,7 +73,11 @@ a change of one entry, because flushes and checkpoints race on the same entry.
    - A CRC-valid frame that does not decode or apply is `CheckpointCorrupted`, with **no
      fallback** to an older file, whose files cleanup may have deleted.
    - The resulting manifest must pass every structural rule of `decode_checked`.
-5. **Failure of an append.** The frame may be durable or not. The checkpointer closes the file
+5. **Failure of a roll or an append.** Any failed roll closes the current log, even though the
+   old file is intact. The failed file may survive CRC-valid if its remove failed too, and a
+   later append to the old file would then be hidden from a recovery that chooses the higher
+   number. The next install rolls above every attempted number. After a failed append, the frame
+   may be durable or not. The checkpointer closes the file
    for appends and strands the edit's new files (never deleted by this process). It suspends
    deletions until the next successful install, and rolls at the next install. Both states a
    restart can see are consistent, because nothing the edit removed was deleted.

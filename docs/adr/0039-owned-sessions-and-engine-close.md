@@ -27,8 +27,13 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
 2. **`Session`** (`Clone + Send + Sync + 'static`, from `Engine::session()`) holds
    `Arc<EngineInner>`. It offers `begin`, `begin_read_only`, `read_at`, `sync` and `is_closed`.
    DDL and maintenance stay on `Engine`.
-3. **Close.** `Engine::drop` sets `closed`, stops the tasks, then seals the WAL inside the commit
-   section, as today.
+3. **Close.** `Engine::drop` sets `closed`, then takes a **storage gate** exclusively, then stops
+   the tasks and seals the WAL inside the commit section, as today.
+   - The gate is a reader-writer lock taken before any other engine lock. Every storage, help,
+     checkpoint and `maintain()` step holds its shared side, and acquires it only after reading
+     `closed` as false. So a step in flight at the close finishes before the seal, none starts
+     after it, and the close is not starved. The wait is bounded by one step's work (ADR 0019) or
+     one checkpoint.
    - A committer reads `closed` inside the commit section before it is assigned a timestamp. If
      it is set, the commit returns `Error::Closed` and appends nothing. The section orders the
      check against the seal, so no frame follows the seal.
@@ -38,7 +43,9 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
      steps and `maintain()` check it first.
    - Waits for work only a task would finish (the coverage wait and `wait_index_ready`) return
      `Closed` instead of running to their deadline.
-   - `Session::begin*` returns `Closed` after the close.
+   - `Session::begin*` returns `Closed` after the close. `Session::sync` returns
+     `Ok(durable_ts)` without syncing (the seal synced every commit), or `Poisoned` if the seal
+     failed.
    - A live transaction's reads keep working until it drops; no task runs any more, and nothing
      deletes files.
 4. **The directory lock (ADR 0038) belongs to `EngineInner`** and is released when the last
