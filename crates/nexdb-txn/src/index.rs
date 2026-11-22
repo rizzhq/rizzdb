@@ -5088,11 +5088,11 @@ mod tests {
     /// projection test `swaps_install_under_saturation`. W = 16 unpaced writers commit 100-row
     /// updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
     /// commit), on the reference authority (with tiny LSM memtables the writers would mostly
-    /// wait in the write stall). Under that load an index on `t.v`, which every commit changes,
-    /// and one on `u.g` attach through the handover. Two churn writers then change `g` of the
-    /// same 100 rows of `u` on every commit, so GC's prune installs run against commits that
-    /// change the very rows they install (`prune_rows_skipped`), with committers yielding to
-    /// the waiting install (maintenance priority).
+    /// wait in the write stall). Under that load an index on `t.k` and one on `u.g` attach
+    /// through the handover. Two churn writers then change `g` of the same 100 rows of `u` on
+    /// every commit, so GC's prune installs run against commits that change the very rows they
+    /// install (`prune_rows_skipped`), with committers yielding to the waiting install
+    /// (maintenance priority).
     ///
     /// The progress bound counts rounds per phase, not time (spec note 19): at most 10 000
     /// `maintain()` rounds to each attach, and at most 10 000 `gc()` rounds to the first prune
@@ -5191,7 +5191,7 @@ mod tests {
             }
             rounds.push((what, n));
         };
-        let (i, _) = e.create_index("i", t, ColumnId::new(1)).unwrap();
+        let (i, _) = e.create_index("i", t, ColumnId::ZERO).unwrap();
         phase(
             "attach of i",
             Box::new(|| {
