@@ -1,6 +1,6 @@
 # 0036. The manifest as an edit log
 
-- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
+- **Status:** Proposed (revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
@@ -76,8 +76,14 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 5. **Failure of a roll or an append.** Any failed roll closes the current log, even though the
    old file is intact. The failed file may survive CRC-valid if its remove failed too, and a
    later append to the old file would then be hidden from a recovery that chooses the higher
-   number. The next install rolls above every attempted number. After a failed append, the frame
-   may be durable or not. The checkpointer closes the file
+   number. The next install rolls above every attempted number.
+   - The failed attempts' names count as known manifests, so cleanup removes a surviving stale
+     one after a later roll succeeds.
+   - If a failed roll's remove and directory sync succeeded, deletions are not suspended. If they
+     failed, the roll's files are stranded and deletions are suspended until a roll succeeds.
+     With a full disk they stay suspended (a known limit).
+
+   After a failed append, the frame may be durable or not. The checkpointer closes the file
    for appends and strands the edit's new files (never deleted by this process). It suspends
    deletions until the next successful install, and rolls at the next install. Both states a
    restart can see are consistent, because nothing the edit removed was deleted.
