@@ -1,9 +1,10 @@
 # Phase 26 — Operations base
 
 - **Status:** Draft (2026-11-22), revised after agent review round 1 (1 high, 9 medium, 12 low;
-  verdict "approvable after fixes, no redesign"). Every finding is resolved in the
-  [Review log](#review-log); see [Review rounds](#review-rounds). The open question was decided
-  by the user (protocol (b), decision log row 38).
+  verdict "approvable after fixes, no redesign"), and after round 2 (0 high, 4 medium, 9 low;
+  verdict "approvable after fixes"). Every finding is resolved in the [Review log](#review-log);
+  see [Review rounds](#review-rounds). The open question was decided by the user (protocol (b),
+  decision log row 38).
 - **Plan section:** [`docs/p2-plan.md#phase-26--operations-base`](../p2-plan.md)
 - **ADRs (new, Proposed):**
   - [0036](../adr/0036-manifest-edit-log.md): the manifest as an edit log (format generation C,
@@ -78,6 +79,8 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      - a CRC-valid snapshot that fails `decode_checked` is `CheckpointCorrupted`, not a fallback
        (finding M9: today's rule falls back);
      - a torn last edit is dropped;
+     - a failed roll closes the current log, and the next install rolls above every attempted
+       number (round 2 M4; `failed_roll_then_install`, described in the install algorithm);
      - a CRC-valid edit after a torn one (a hole) is `CheckpointCorrupted`;
      - a CRC-valid edit that does not decode or apply is `CheckpointCorrupted`, never a fallback.
    - **Cleanup order** (finding M9): superseded manifests are removed and the directory synced
@@ -95,11 +98,14 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      memtable is frozen when it is full, by the budget rule, or when the WAL appended since its
      first entry reaches `checkpoint_wal_bytes` (the WAL-retention rule).
    - **Level 0** ([Freeze and level-0 rules](#freeze-and-level-0-rules-adr-0037-item-26a4)):
-     merged into level 1 when its bytes reach the overlapping level-1 bytes (`l0_overlap_ratio`,
-     default 1, decision 7) or when it holds `l0_stop − l0_trigger` runs (8). Otherwise a
-     **tiered intra-L0 merge** takes the newest contiguous group of at least `l0_trigger` runs of
-     similar size (largest ≤ 2 × smallest) into **one** run (finding H1). `l0_stop` and the stall
-     are unchanged.
+     merged into level 1 only when its bytes reach the overlapping level-1 bytes
+     (`l0_overlap_ratio`, default 1, decision 7). Otherwise a **tiered intra-L0 merge** takes the
+     newest maximal contiguous group of at least `l0_trigger` runs of similar size (largest ≤ 4 ×
+     smallest) into **one** run (round 1 H1). At the **cap**, `l0_stop − 2` runs (10) with no such
+     group, the adjacent pair with the smallest sum is merged instead (round 2 M1; the round-1 cap
+     forced an L0 → L1 merge at any `B0`). An **idle tree** (no flush for `checkpoint_wal_bytes` of
+     WAL) may push tombstone-heavy level-0 runs down (round 2 M2). `l0_stop` and the stall are
+     unchanged.
    - **Deterministic gate, clock** (`storage_bytes_ignore_the_clock`): the same 20 000-commit
      sequence, driven without an executor by `maintain()` and `maintain_storage()`, with the
      `SimClock` advanced 1 ms per commit and then 1 s per commit, writes byte-identical totals per
@@ -108,17 +114,40 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      transaction ends before the next begins, and no read-only snapshot is kept), because
      `horizons()` reads the clock for the read-write age limit (`accessors.rs:206-213`; finding
      L12). Fails before: the age rule freezes about 330 times at 1 s per commit and never at 1 ms.
-   - **Deterministic gate, cost** (`l0_cost_per_flushed_byte`, finding H1): a picker simulation
-     in `nexdb-lsm` (no I/O: run sizes and key hulls only, random keys over a level 1 of 32 MiB)
-     feeds 400 flushes of `f ∈ {0.5, 2, 8, 16}` MB for `l0_overlap_ratio ∈ {1, 2, 4}` and reports
-     bytes rewritten per flushed byte at levels 0 and 1. Gates: at the default ratio, at most
-     **6** at every `f`, and the default is the ratio with the lowest maximum over `f` (the
-     figures go in a note; if another ratio wins, it becomes the default before item 26a/4
-     closes). L0 never reaches `l0_stop` in the simulation.
-   - **Work bound and termination** (finding M3): `delete_heavy_l0_terminates` (random keys, half
-     deletes, tiny settings) runs storage steps without new writes until none has work, within
-     the bound of the lexicographic measure in the algorithm section, and checks ADR 0019's work
-     bound per step.
+   - **Deterministic gate, cost** (`l0_cost_per_flushed_byte`; round 1 H1, round 2 M1, L1, L2):
+     a picker simulation in `nexdb-lsm`. It uses run sizes only, no I/O, no tombstones, random
+     keys, `l0_trigger` 4, `l0_stop` 12, and runs one step to completion before the next flush.
+     - **Inputs:** 3 000 flushes per case, for `f ∈ {64 KiB, 128 KiB, 256 KiB, 512 KiB, 1, 2, 4,
+       8, 16}` MB, each as a uniform stream and as a varying stream (sizes uniform in `[f/3, 3f]`,
+       3 seeds). The level-1 overlap `O` is **fixed** per case at 32, 40 and 48 MiB (level 1
+       between its target and target plus one L0 merge; L1 → L2 is not modelled).
+     - **Ratios:** `l0_overlap_ratio ∈ {1, 2, 4}`.
+     - **Measure:** "bytes rewritten per flushed byte" is the output bytes of intra-L0 merges plus
+       those of L0 → L1 merges (inputs `B0 + O`), over the flushed bytes. It is not the bench's
+       `compaction_bytes_by_level`, which counts by input level and includes L1 → L2.
+     - **Gates:** at the default ratio, at most **8** at every case. The default is the ratio with
+       the lowest maximum over all cases; ratios within 5 % of the lowest count as tied, and the
+       smaller ratio wins the tie. The simulation also reports the largest L0 run count, which
+       must stay at most the cap (10). With steps serialized this checks the rule's bound, not the
+       stall, which concurrent flushes can still reach (the stall is the backstop).
+     - **Expected**, from a draft of the simulation (round 2): ratio 1 gives 6.0, 5.5, 4.7, 4.5,
+       4.1, 3.3, 2.9, 2.2 and 1.5 at `O` = 32 MiB, uniform; at most 7.3 over all cases. Ratio 2
+       gives at most 7.1 and ratio 4 at most 8.6. Ratios 1 and 2 tie within 5 %, so the default
+       is 1 (decision 7).
+     - Below 64 KiB the cost grows with `log(O / f)`, about one rewrite per factor 4. Such flushes
+       come from a table with a small share of a busy WAL (the WAL-retention rule), and cost
+       little in absolute bytes; this is a known limit.
+   - **Work bound, termination and reclamation** (round 1 M3, round 2 M2):
+     - `delete_heavy_l0_terminates` (random keys, half deletes, tiny settings) runs storage steps
+       without new writes until none has work, within the bound of the lexicographic measure in
+       the algorithm section, and checks ADR 0019's work bound per step.
+     - `deleted_table_reclaims_when_idle` deletes every row of a table and flushes, then writes
+       `checkpoint_wal_bytes` of WAL to another table. The deleted table's tombstones must reach
+       their base level and be dropped, leaving its run bytes at most one empty run per tree. It
+       fails if push-downs wait only for the byte rule, which never fires on a quiet tree.
+     - `push_downs_are_not_per_flush` runs a delete-heavy stream with a flush every 1/8 of
+       `checkpoint_wal_bytes`, and checks that idle push-downs from level 0 are 0 while the tree
+       keeps flushing (round 2 L4).
 4. **P2 criterion 6 on GCP** (closes P1 criterion 5's rate dependence).
    - **The protocol is equal work, the user's choice** (2026-11-22, decision log row 38; was
      open question 1): `wa-eq-100` commits the same 600 000 transactions at 100 commits/s that
@@ -176,6 +205,15 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      (`root.rs:312-325`) and `wait_index_ready` (`build.rs:635-640`). Reads of a live transaction
      keep working until it drops (`commits_after_close_are_refused`,
      `stalled_commit_after_close_is_refused`, `waits_end_at_close`).
+   - **In-flight storage work ends before the seal** (round 2 M3). Every storage, help,
+     checkpoint and `maintain()` step holds the shared side of a **storage gate**.
+     `Engine::drop` sets `closed`, then takes the gate's exclusive side before it stops the tasks
+     and seals. So a step that started before the close finishes before the seal, and none
+     starts after it (`help_in_flight_finishes_before_seal`: a committer is held inside a help
+     flush by a test hook while the engine drops; its run and edit precede the seal, and nothing
+     follows). The wait is bounded by one step's work (ADR 0019), or one checkpoint.
+   - **`Session::sync` after the close** returns `Ok(durable_ts)` without syncing (the close's
+     seal synced every commit), or `Poisoned` if the seal failed (round 2 L9).
    - **Loom:** a model of one commit racing the close. Either the commit returns `Ok` and its
      frame precedes the seal, or it returns `Closed` and appends nothing (`close_races_commit`,
      in `crates/nexdb-txn/src/close_loom.rs`, so the definition of done's `loom` filter runs it;
@@ -184,7 +222,8 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      outside `nexdb-txn`'s own `txn.rs` and `accessors.rs`.
    - Targeted stress: 1 000 iterations of 8 writers and a close, one writer held in a write
      stall (`close_stress`): no commit acknowledged before the close is lost on reopen, nothing is
-     appended after the seal, and no run or manifest edit is written after it.
+     appended after the seal, and no run or manifest edit is written after it (the storage gate
+     makes this a guarantee, not a race; round 2 M3).
 7. **Export primitive** (ADR 0038).
    - `Vfs::export(name, len, dest, to, mode)` places the first `len` bytes of an immutable file
      in another directory: a hard link where `StdVfs` can make one (same file system, `len` the
@@ -282,7 +321,7 @@ the latency harness's `--commits` stop and per-source byte lines, the `manifest-
 | Cleanup | lists the directory (`:693`) and the segments (`:748`); retired ids are matched to names through the listing (`:711-714`); retired files go before older manifests (`:695-761`) | Older manifests first, then retired `(id, kind)` pairs and segments from the WAL's in-memory list; no listing |
 | Retire after install | `retire_replaced` compares two whole manifests (`:826-835`) | The edit's removed files |
 | Freezes | age rule (`storage.rs:417-428`, `LsmConfig::max_memtable_age`, `lsm.rs:140-141`) | WAL-retention rule |
-| L0 | score = runs / `l0_trigger` (`compact.rs:112-127`); L0 merges take every L0 run plus overlapping L1 | Byte rule, a run-count cap, tiered intra-L0 merges |
+| L0 | score = runs / `l0_trigger` (`compact.rs:112-127`); L0 merges take every L0 run plus overlapping L1 | Byte rule, tiered intra-L0 merges, a pair-merge cap, idle push-downs |
 | Directory | flat, no lock (`vfs.rs:17-62`) | `Vfs::lock`, `Vfs::exists`, `Vfs::export`, `Vfs::local_dir` |
 | Transactions | `Txn<'e>` holds `&'e EngineInner` (`txn.rs:88-89`); `Engine::begin` (`accessors.rs:168-203`) | `EngineRef<'e>`; `Session` and `Txn<'static>` |
 | Close | `Engine::drop` stops tasks and seals (`lib.rs:256-262`, `maintenance.rs:196-213`, `lib.rs:761-768`) | Plus a `closed` flag checked at commit entry, in the stall loop and in the commit section; no help work and no task waits after it; the lock lives in `EngineInner` |
@@ -377,8 +416,8 @@ pub struct FileHold { /* id, the held ManifestV2, its min_replay_from */ }
 pub struct LsmConfig {
     // removed: pub max_memtable_age: Duration,
     /// Level 0 is merged into level 1 once `bytes(L0) × l0_overlap_ratio` reaches the
-    /// overlapping level-1 bytes (1, set by the cost simulation of exit 3), or once it holds
-    /// `l0_stop − l0_trigger` runs; below that, tiered intra-L0 merges.
+    /// overlapping level-1 bytes (1, set by the cost simulation of exit 3); below that, tiered
+    /// intra-L0 merges, and a pair merge at `l0_stop − 2` runs.
     pub l0_overlap_ratio: u64,
     // unchanged: l0_trigger (4; tiny 2), l0_stop (12), checkpoint_wal_bytes (64 MiB), ...
 }
@@ -578,7 +617,15 @@ Under the manifest mutex, as today:
    (`checkpoint.rs:579-619`) after a roll or an append, as after today's install.
 4. **On failure:**
    - after a roll's create: remove the file and sync the directory, as today
-     (`checkpoint.rs:647-661`);
+     (`checkpoint.rs:647-661`). **Any failed roll closes the current log** as well (round 2 M4):
+     if the remove or its directory sync also failed, `MANIFEST-<n+1>` may survive CRC-valid. A
+     later append to `MANIFEST-<n>` would then be invisible to a recovery that chooses `n+1`, and
+     cleanup could delete inputs that `n+1` references. The next install therefore rolls again,
+     to a number above every attempted one (the counter counts attempts). The failed roll's new
+     files stay stranded, and deletions stay suspended until that roll succeeds
+     (`failed_roll_then_install`: a roll fails with its remove failing too, the next install
+     succeeds, and a crash at every later point recovers the highest valid file with all its
+     files present);
    - after an append whose write or sync failed: the frame may or may not be durable. The log is
      **closed** (no further append to that file). The edit's new files are **stranded** (never
      deleted by this process), deletions are suspended, and the next install rolls. A restart
@@ -621,59 +668,107 @@ The full-memtable and budget rules are unchanged. The checkpoint task stays volu
 After this change, no storage, checkpoint or persistence decision reads the clock; the clock is
 read only for pin ages, stall timeouts and backoffs.
 
-**Level 0**, newest run first (`r1, r2, …, rn`), when `n ≥ l0_trigger`. Let `B0` be its bytes and
-`O` the bytes of the level-1 runs overlapping its key hull.
-1. **L0 → L1** (today's L0 merge, or a trivial move) if `O = 0`, `B0 × l0_overlap_ratio ≥ O`, or
-   `n ≥ l0_stop − l0_trigger` (8 at the defaults; tiny: `l0_stop − 2`). The run-count cap
-   keeps level 0 below `l0_stop` whatever the run sizes.
-2. Otherwise a **tiered intra-L0 merge** (finding H1): the newest contiguous group `r_i..r_j` of
-   at least `l0_trigger` runs whose largest is at most twice its smallest. Ties go to the newest
-   group. If no group qualifies, nothing is done until the next flush or the cap.
+**Level 0**, newest run first (`r1, r2, …, rn`). Let `B0` be its bytes and `O` the bytes of the
+level-1 runs overlapping its key hull.
+1. **L0 → L1** (today's L0 merge, or a trivial move) when `n ≥ 1` and `O = 0`, or `n ≥
+   l0_trigger` and `B0 × l0_overlap_ratio ≥ O`. The run-count cap of round 1, which forced an
+   L0 → L1 merge at `l0_stop − l0_trigger` runs whatever `B0`, is gone: with small flushes it
+   fired every time and cost `1 + O / B0` (round 2 M1).
+2. Otherwise, when `n ≥ l0_trigger`, a **tiered intra-L0 merge** (round 1 H1): take the newest
+   start `i` from which a contiguous group `r_i..r_j` of at least `l0_trigger` runs has its
+   largest at most 4 × its smallest, and extend `j` as far as the rule allows (the **maximal**
+   group from the newest qualifying start).
+   - The factor 4 replaces round 1's 2, which varying flush sizes defeated (5.4 rewrites at a
+     0.5 MB mean; round 2 M1).
    - The group's runs are merged into **one** level-0 run at the group's position
      (`ComponentEdit::ApplyLevelEdit` at level 0, `manifest.rs:1277-1288`). An intra-L0 output is
-     **never split** at `run_target_bytes` (8 MiB; finding M3): a split would hand level 0 as many
-     runs as it merged. Level 0 holds at most `O / l0_overlap_ratio` plus the cap's runs, so the
-     output stays below about 2 × `O`.
+     **never split** at `run_target_bytes` (8 MiB; round 1 M3): a split would hand level 0 as many
+     runs as it merged.
    - The drop rule at the horizon is unchanged: shadowed entries go, and tombstones stay unless no
      older run (older L0 runs outside the group, and levels ≥ 1) overlaps their range
      (`compact.rs:37-44`).
    - Contiguity keeps level 0's source order (newer runs hold only newer entries).
-3. **GC push-downs from level 0** (`compact.rs:20-24`; finding M3) obey rule 1: a tombstone-heavy
-   L0 run is pushed down only as part of an L0 → L1 merge that rule 1 allows. Otherwise it waits.
-   It is never re-merged within level 0 for its tombstones, which would keep them and loop. GC
-   rewrites of a level-0 run in place (`droppable ≥ entries / 4`) are unchanged.
+3. **The cap** (round 2 M1): when `n ≥ l0_stop − 2` (10; tiny `l0_stop − 1`) and rules 1 and 2
+   do not apply, merge the adjacent pair with the smallest sum within level 0, as in rule 2. The
+   count drops by one per step, so level 0 stays at most 10 runs plus in-flight flushes
+   (`max_frozen`, 2), the margin to the stall at 12.
+4. **GC push-downs from level 0** (`compact.rs:20-24`; round 1 M3, round 2 M2). A tombstone-heavy
+   level-0 run with `max_ts ≤ H` is pushed down only:
+   - as part of an L0 → L1 merge that rule 1 allows, or
+   - when the tree is **idle by volume**: no flush of this tree for `checkpoint_wal_bytes` of
+     WAL. Then today's push-down (every L0 run plus the overlapping L1 runs into level 1) runs
+     once, and the tree is idle again only after another such interval without a flush.
+
+   A tree that keeps flushing never pushes down from level 0 outside rule 1, so there is no
+   per-flush push-down (round 2 L4). It is never re-merged within level 0 for its tombstones,
+   which would keep them and loop. A fully idle database (no WAL at all) reclaims at its next
+   writes, or at an explicit `checkpoint_flushing` or `lsm_compact_all`; that is a known limit.
+   Push-downs below level 1 and GC rewrites in place (`droppable ≥ entries / 4`) are unchanged.
+5. **Priority in the picker** (round 2 L8). Level 0's score is:
+   - `B0 × l0_overlap_ratio / O`, when rule 1 applies (≥ 1; `O = 0` counts as ∞);
+   - `n / l0_trigger`, when rule 2 or 3 has a group;
+   - **0** otherwise: `n ≥ l0_trigger` with no group and below the cap is no level-0 work, so it
+     blocks neither the scores of levels ≥ 1 nor GC, which runs only when no score is ≥ 1
+     (`compact.rs:362-385`).
+
+   The highest score ≥ 1 is compacted, ties to the lower level, as today. An idle push-down
+   (rule 4) is a GC step.
 
 **Termination without new writes** (amends `compact.rs:27-33`): the measure
 `(Σ over entries of (LEVELS − level), number of level-0 runs)` decreases lexicographically at
 every step.
-- Merges, push-downs and trivial moves move entries down, so the first component decreases.
+- Merges, push-downs (idle ones included) and trivial moves move entries down, so the first
+  component decreases.
 - GC rewrites drop `droppable > 0` entries, so the first component decreases.
-- An intra-L0 merge leaves the first component unchanged or lower (drops), and it lowers the
-  second by at least `l0_trigger − 1`.
+- Intra-L0 and cap merges leave the first component unchanged or lower (drops), and they lower
+  the second by at least 1.
 
-**Cost per flushed byte** (finding H1). Merging every L0 run each time would rewrite the growing
-run every `l0_trigger − 1` flushes, which is quadratic in `O / f`: ≈ 7.8 rewrites per flushed
-byte for `f` = 0.7 MB against 32 MiB, plus ≈ 2 at L0 → L1. Tiered groups rewrite each byte once per
-tier, `log_l0_trigger(O / (l0_overlap_ratio × f))` times, and the L0 → L1 merge then costs at most
-`1 + l0_overlap_ratio` per L0 byte.
+An idle push-down needs a WAL interval without a flush, so without new writes it fires at most
+once per tree.
 
-| Flush size `f` (against `O` = 32 MiB) | Ratio 1: tiers + L0→L1 | Ratio 4 |
-| --- | --- | --- |
-| 0.5 MB (budget freezes of many tables, `checkpoint_flushing`) | ≈ 3 + 2 = 5 | ≈ 2 + 5 = 7 |
-| 2 MB | ≈ 2 + 2 = 4 | ≈ 1 + 5 = 6 |
-| 8 MB | ≈ 0–1 + 2 ≈ 2–3 | ≈ 5 |
-| 16 MB (a full memtable, the usual case after ADR 0037) | ≈ 1.5 | ≈ 3–5 |
+**Cost per flushed byte** (round 1 H1, round 2 M1, L3). Each byte is rewritten once per tier, and
+then once more in the L0 → L1 merge, which costs `(B0 + O) / B0 ≤ 1 + l0_overlap_ratio` per L0
+byte. That bound holds now, because only rule 1 merges into level 1. Expected values (draft
+simulation, uniform flushes, `O` = 32 MiB, `l0_trigger` 4, cap 10):
 
-The model favours ratio 1 at every size. Exit 3's simulation replaces these figures and sets the
-default (decision 7). Under ADR 0037, flushes are memtable-sized in the e-shop and `wa-eq` runs. The
-0.7 MB flushes of `p25-post-1` came from the age rule, which is gone.
+| Flush size `f` | Ratio 1 | Ratio 2 | Ratio 4 |
+| --- | --- | --- | --- |
+| 64 KiB | 6.0 | 6.5 | 7.6 |
+| 256 KiB | 4.7 | 5.5 | 7.1 |
+| 512 KiB | 4.5 | 5.1 | 6.2 |
+| 2 MB | 3.3 | 3.8 | 4.0 |
+| 8 MB | 2.2 | 2.1 | 2.1 |
+| 16 MB | 1.5 | 1.5 | 1.5 |
+| Maximum over all cases (`O` 32–48 MiB, varying sizes) | 7.3 | 7.1 | 8.6 |
+
+At 8 and 16 MB, four runs already give `B0 ≥ O`, so every ratio merges into level 1 at the
+first trigger, about 2.1 and 1.5 (round 2 L3; round 1's "5" and "3–5" for ratio 4 were wrong).
+Exit 3's simulation replaces these figures and sets the default (decision 7).
+- Under ADR 0037, flushes are memtable-sized in the e-shop and `wa-eq` runs.
+- Small flushes come from the budget rule (`storage.rs:430-462`), from the WAL-retention rule
+  on a table with a small share of the WAL, and from `checkpoint_flushing`.
+- The 0.7 MB flushes of `p25-post-1` came from the age rule, which is gone.
+- The simulation has no tombstones. Push-downs from level 0, about half of today's merge bytes
+  (cost model), obey rule 1 or rule 4.
 
 #### Close (ADR 0039; item 26b/1)
 
 `Engine::drop`:
 1. `closed.store(true, Release)`;
-2. stop the tasks (unchanged);
-3. take the commit section and seal the WAL (`lib.rs:761-768`).
+2. take the **storage gate** exclusively (round 2 M3). This waits for in-flight storage, help,
+   checkpoint and `maintain()` steps, each bounded by one step's work (ADR 0019) or one
+   checkpoint;
+3. stop the tasks (unchanged);
+4. take the commit section and seal the WAL (`lib.rs:761-768`).
+
+**The storage gate** is a reader-writer lock, rank 0: it is taken before any other engine lock
+and never under one.
+- A step acquires the shared side only after reading `closed` as false, and reads it again once
+  acquired. A step that finds it set releases the gate and returns `Closed`.
+- New shared acquisitions therefore stop as soon as `closed` is set, so the close cannot be
+  starved.
+- A committer's help step (`storage.rs:747-752`) holds the shared side across the step and
+  releases it before waiting again.
 
 A committer reads `closed` (Acquire) at three points:
 1. at `commit()` entry;
@@ -686,7 +781,9 @@ with the seal, so no frame follows the seal. Points 1 and 2 keep storage work fr
 the tasks stopped (finding M5). Storage and checkpoint steps check the flag first, and so do
 `maintain()` and its helpers. The coverage wait (`root.rs:312-325`) and `wait_index_ready`
 (`build.rs:635-640`) return `Closed`, since no task will finish their work. `Session::begin*`
-checks `closed` first. `EngineInner::drop` (the last `Arc`) releases the directory lock.
+checks `closed` first. `Session::sync` returns `Ok(durable_ts)` without syncing after the close
+(the seal synced every commit), or `Poisoned` if the seal failed. `EngineInner::drop` (the last
+`Arc`) releases the directory lock.
 
 #### Backup (ADR 0040; item 26b/3)
 
@@ -696,7 +793,11 @@ checks `closed` first. `EngineInner::drop` (the last `Arc`) releases the directo
    `M.min_replay_from + 1`.
 3. **Seal** (finding M6). First, outside every lock, make sure a spare segment is ready
    (`wal_spare_step`, `lib.rs:773-777`), so the rollover renames a spare instead of creating and
-   zero-filling a segment inside the section. Then, in the commit section, `Durable::seal_wal`
+   zero-filling a segment inside the section. This is best effort (round 2 L7): a concurrent
+   rollover can take the spare before the section, and `SimVfs` makes no spares
+   (`prefers_preallocation` is false, `vfs.rs:53-58`). The seal then creates its segment inside
+   the section, as any rollover without a spare does; exit 8's hold measurement includes that
+   case. Then, in the commit section, `Durable::seal_wal`
    (`crates/nexdb-log/src/lib.rs:177`, calling `WalWriter::seal`, `wal.rs:1170-1188`) syncs the
    current segment and starts the next one (`next_segment`, `wal.rs:1251-1290`).
    - **Real cost:** the data sync, the spare's rename, its header sync and a directory sync: three
@@ -756,7 +857,7 @@ WAL ≈ 6.0 MB (2.44 ×; finding M2 corrected the draft's 5.4 MB).
 | Source | `p25b-post-1` | Mechanism |
 | --- | --- | --- |
 | Flushes | 10 (all age freezes), 6.6 MB of runs | `max_memtable_age` 60 s |
-| Merges | 14, 318 MB (12, 249 MB) | each L0 merge of 4 small runs rewrites the overlapping L1 (random keys overlap all of it) |
+| Compactions | 14, 318 MB (12, 249 MB); by kind 6 merges, 2 trivial moves, 0 GC, 6 push-downs (4, 4, 0, 4) | with 10 flushes the run-count trigger fires at most about twice; the rest are **tombstone push-downs from level 0** (`compact.rs:20-24`), each taking every L0 run plus the overlapping L1 (random keys overlap all of it). Push-downs carry about half of the merge bytes (round 2 L4) |
 | Window total | 135.2 × logical (110.2 ×) | |
 | Debt (forced flush, L0 drain, settle) | +23.5 × logical (55.7 MB of runs) | the drain rewrites L1, and the settle cascades into L2 |
 | **With debt** | **158.7 × logical = 65 × WAL-only** (136.6 × = 56 ×) | target ≤ 10 × |
@@ -775,7 +876,8 @@ draft quoted the figure without debt).
   ≈ 5.5–6.5 × WAL-only.
 - **Estimate for `wa-eq-100` and `wa-eq`:** ≈ 6.6–8.7 × WAL-only with debt, and both rates within
   a few percent of each other, since the policy and the harness's checkpoints and `gc()` rounds
-  are counted in commits (exit 4). The margin to 10 × is ≈ 1.3–3.4 ×; a miss would come from the
+  are counted in commits (exit 4). The margin to 10 × is a factor of ≈ 1.15–1.5 (round 2 L6;
+  round 1 gave the difference as a factor); a miss would come from the
   drain or the cascade, which the per-source bytes locate.
 
 ### Run plan
@@ -845,6 +947,7 @@ Each exit's tests, with the item that adds them. "Fails before" tests are checke
 parent commit (Phase 24's retro).
 
 - **Exit 1 (26a/2–3):** `installs_and_cleanups_list_nothing` (fails before);
+  `failed_roll_then_install` (round 2 M4);
   `flush_edit_bytes_ignore_other_runs` (fails before); `manifest_bytes_are_amortized` (property,
   seeds via `NEXDB_SEED`); `rolls_at_volume` (the rule's boundary, and a roll after open and
   after a failure); `failed_append_closes_the_log` (`SimVfs::fail_syncs_matching("MANIFEST-")`:
@@ -860,11 +963,13 @@ parent commit (Phase 24's retro).
   op's result on fixed base entries, `AddL0Runs`' skip and below-`replay_from` cases and
   `RaiseReplayFrom`'s maxima included).
 - **Exit 3 (26a/4):** `storage_bytes_ignore_the_clock` (fails before; no pin across commits);
-  `l0_cost_per_flushed_byte` (the picker simulation and its note);
+  `l0_cost_per_flushed_byte` (the picker simulation and its note); `l0_cap_merges_cheapest_pair`;
+  `deleted_table_reclaims_when_idle`; `push_downs_are_not_per_flush`; `l0_score_zero_without_group`
+  (GC runs while level 0 holds `l0_trigger` dissimilar runs);
   `wal_retention_freezes_quiet_memtable` (the WAL rule bounds replay without the age rule);
   `intra_l0_merge_keeps_versions` (property against `merge_all` at random horizons, with
   tombstones over older L1 runs); `intra_l0_output_is_one_run` (inputs above `run_target_bytes`);
-  `tiered_group_selection` (sizes, ties, contiguity); `l0_cap_forces_l1_merge`;
+  `tiered_group_selection` (factor 4, the newest start, the maximal extent, contiguity);
   `tombstone_push_down_waits_for_the_byte_rule`; `delete_heavy_l0_terminates`; the model
   differential and the work-bound tests under tiny settings; the deleted age tests listed in a
   note.
@@ -877,14 +982,16 @@ parent commit (Phase 24's retro).
   engines open on one directory are rewired, and listed in a note.
 - **Exit 6 (26b/1):** compile-time `Send + 'static` assertions; `owned_txns_cross_threads`;
   `commits_after_close_are_refused`; `stalled_commit_after_close_is_refused` (no help flush runs);
-  `waits_end_at_close`; `lock_held_until_last_session`; loom `close_races_commit` (in
+  `waits_end_at_close`; `help_in_flight_finishes_before_seal`; `session_sync_after_close`;
+  `lock_held_until_last_session`; loom `close_races_commit` (in
   `close_loom.rs`); `close_stress` (1 000 iterations, one stalled writer).
 - **Exit 7 (26b/2):** the `Vfs` contract's export cases on both implementations;
   `export_falls_back_to_copy` (`StdVfs` to a directory on another file system where the test host
   has one, otherwise an injected `EXDEV` through a test seam); `sim_export_requires_durable_bytes`.
 - **Exit 8 (26b/3–5):** `backup_equals_snapshot` (50 seeds, a pin taken before the backup);
   `backup_seal_without_frames` (`T` when the current segment is empty);
-  `backup_prepares_a_spare` (no segment create inside the section, `CheckedVfs`);
+  `backup_prepares_a_spare` (`StdVfs` with `WalPreallocation::On` and no concurrent rollover:
+  no segment create inside the section, `CheckedVfs`; round 2 L7);
   `interrupted_backup_is_named` (`ManifestMissing` at open, `DatabaseExists` at a second
   backup); `backup_hold_defers_deletion`;
   `backup_refuses_nonempty_dest`; `backup_during_index_build` (the restore resumes the build);
@@ -918,13 +1025,20 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
    retained only by pins older than 60 s are flushed") becomes "memory retained by pins is bounded
    by the write buffer and its budget rule". The WAL-retention rule bounds replay. This amends
    ADRs 0014 and 0017 through ADR 0037.
-7. **`l0_overlap_ratio = 1`, provisionally, with tiered intra-L0 merges** (finding H1). With
-   tiered groups the model favours ratio 1 at every flush size (≈ 5, 4, 2–3 and 1.5 rewrites per
-   flushed byte at 0.5, 2, 8 and 16 MB, against ≈ 7, 6, 5 and 3–5 at ratio 4). The draft's
-   merge-all rule had it backwards for small flushes (≈ 9.8 at ratio 1 against 6.8 at 4). Exit 3's
-   simulation sets the final default before item 26a/4 closes. Level 0 holds up to `O` in a few
-   tiered runs, at most `l0_stop − l0_trigger` runs (8) before the cap merges it. Reads check those runs behind their Bloom
-   filters, and exit 4's read gates measure the cost.
+7. **`l0_overlap_ratio = 1`, with tiered intra-L0 merges, a pair-merge cap and idle push-downs**
+   (round 1 H1, round 2 M1, M2, L1, L3).
+   - In the draft simulation, ratio 1 has the lowest cost at every flush size up to 2 MB (6.0,
+     4.7, 4.5 and 3.3 rewrites per flushed byte at 64 KiB, 256 KiB, 512 KiB and 2 MB, against 7.6,
+     7.1, 6.2 and 4.0 at ratio 4). All ratios meet at 8 and 16 MB (≈ 2.1 and 1.5).
+   - Over all cases, ratios 1 and 2 tie within 5 % (7.3 and 7.1). The tie rule picks the smaller
+     ratio, which also merges into level 1 least often.
+   - The draft's merge-all rule had it backwards for small flushes (≈ 9.8 at ratio 1 against 6.8
+     at 4), and round 1's L0 → L1 cap cost up to 13.9 at 64 KiB.
+   - Exit 3's simulation sets the final default before item 26a/4 closes.
+   - Level 0 holds up to `max(O / l0_overlap_ratio, l0_trigger × f)` bytes plus the last flush:
+     up to about 2 × `O` with 16 MB flushes (four runs of 16 MB before the trigger; round 2 L9).
+     That is at most 10 runs plus in-flight flushes. Reads check them behind Bloom filters, and
+     exit 4's read gates measure the cost.
 8. **Format generation C** bumps only the manifest magic: the WAL, payload, run and index formats
    do not change (Phase 25's decision 13: bump only what changes).
 9. **`flock`, a lock file that is never deleted, and no holder information.** Deleting a lock file
@@ -936,7 +1050,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
     carries P11. Item 26b/6 measures both parts together, so the GCP batch is paid once. Cut
     rule: at the checkpoint after item 26a/3, if `A = git diff --shortstat <26a/0's last
     commit>..<26a/3's last commit> -- crates/` insertions project the phase above 15 000 lines
-    (the [Size](#work-items) paragraph's `A ÷ 5 010 × 12 660`: 26a/1–3's estimate and the whole
+    (the [Size](#work-items) paragraph's `A ÷ 5 060 × 13 050`: 26a/1–3's estimate and the whole
     phase's, both at the middle ratio 2.6, so the rule no longer fires early; finding L1), the cut
     list applies in order. If it
     is not enough, the coordinator decides; moving a plan item (for example backup) to P3 goes to
@@ -993,8 +1107,8 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Pending | |
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Pending | |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Pending | |
-| 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, the run-count cap and tiered intra-L0 merges (one output run), push-downs under the byte rule; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Pending | |
-| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; waits return `Closed` (M5); the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Pending | |
+| 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume, level 0's score; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Pending | |
+| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate (round 2 M3); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Pending | |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Pending | |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Pending | |
 | 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Pending | |
@@ -1005,7 +1119,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 
 | Item | 26a/0 | 26a/1 | 26a/2 | 26a/3 | 26a/4 | 26b/1 | 26b/2 | 26b/3 | 26b/4 | 26b/5 | 26b/6 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Lines | 350 | 280 | 700 (+200) | 870 | 600 | 400 | 300 (+80) | 680 | 180 | 300 | 100 |
+| Lines | 350 | 280 | 700 (+200) | 890 | 680 | 450 | 300 (+80) | 680 | 180 | 300 | 100 |
 
 26a/3 is above the 500-line guide: the install, the cleanup and its callers must land together,
 since a half-converted checkpointer would list and write full manifests on some paths. It is
@@ -1014,11 +1128,13 @@ reviewed at `ultra`.
 - Round 1 added about 410 lines: 26a/0 +50 (M1, M4), 26a/1 +30 (L3, L5), 26a/2 +50 (M8, M9,
   L11), 26a/3 +20 (M9), 26a/4 +150 (H1, M3), 26b/1 +50 (M5), 26b/2 +80 mechanical (L6), 26b/3 +30
   (M6), 26b/4 +30 (L8).
-- **Phase 26a:** ≈ 2 800 non-mechanical plus 200 mechanical, ≈ 6 080–8 880 inserted at 2.1–3.1 ×.
-- **Phase 26b:** ≈ 1 960 plus 80 mechanical, ≈ 4 200–6 160 inserted.
-- **Together** ≈ 10 300–15 000 inserted, above L (Phase 24b inserted 8 368). The cut rule's
-  figures follow: 26a/1–3 ≈ 1 850 non-mechanical, so the projection is `A ÷ (1 850 × 2.6 + 200)
-  × (4 760 × 2.6 + 280)` = `A ÷ 5 010 × 12 660`, with the threshold at 15 000.
+- Round 2 added about 150 lines: 26a/3 +20 (M4), 26a/4 +80 (M1 cap, M2 idle push-downs, L8
+  score), 26b/1 +50 (M3 gate, L9).
+- **Phase 26a:** ≈ 2 900 non-mechanical plus 200 mechanical, ≈ 6 290–9 190 inserted at 2.1–3.1 ×.
+- **Phase 26b:** ≈ 2 010 plus 80 mechanical, ≈ 4 300–6 310 inserted.
+- **Together** ≈ 10 600–15 500 inserted, above L (Phase 24b inserted 8 368). The cut rule's
+  figures follow: 26a/1–3 ≈ 1 870 non-mechanical, so the projection is `A ÷ (1 870 × 2.6 + 200)
+  × (4 910 × 2.6 + 280)` = `A ÷ 5 060 × 13 050`, with the threshold at 15 000.
 
 **Cut list** (decision 11), applied in order until the projection is at most 15 000:
 1. Hard links: `StdVfs::export` copies only (`Exported::Linked` stays in the type). Exit 8's
@@ -1041,10 +1157,13 @@ model, the backup's hold, and the crash campaigns.
   - 26a/2–3 are deep, and the 600-run campaign runs with manifest sync faults.
 - **The hole check costs a scan of a torn file's tail.** The scan is bounded by the file
   (≤ 64 MiB) and runs only after a tear.
-- **The level-0 rule changes read paths and space.** Level 0 holds up to L1's overlap in at
-  most `l0_stop − l0_trigger` tiered runs. Point reads check them behind Bloom filters, and range
-  and column scans merge them. Exit 4 gates both (`wa-eq-100`'s read operations,
-  `lsm-reads --unsettled`; finding M4). Space holds up to about one extra L1 of bytes.
+- **The level-0 rule changes read paths and space.** Level 0 holds up to about 2 × L1's overlap
+  (16 MB flushes; round 2 L9) in at most 10 runs. Point reads check them behind Bloom filters,
+  and range and column scans merge them. Exit 4 gates both (`wa-eq-100`'s read operations,
+  `lsm-reads --unsettled`; finding M4). Space holds up to about two extra L1s of bytes.
+- **Tombstones stay longer in level 0** (round 2 M2). A tree that keeps flushing pushes
+  tombstones down only with an allowed L0 → L1 merge, and a quiet one only after an idle WAL
+  interval. Deleted space comes back later than today, but it does come back.
 - **The picker simulation may move the default ratio** (finding H1). If a ratio other than 1
   wins, it becomes the default before item 26a/4 closes, and the cost model is recomputed in a
   note before `p26-post-1`.
@@ -1052,7 +1171,7 @@ model, the backup's hold, and the crash campaigns.
   long read-only pin keeps its memtable until the WAL rule fires. The write buffer's budget rule
   bounds the memory.
 - **Criterion 6 may still be missed under equal work.** The estimate (≈ 6.6–8.7 ×) leaves a
-  margin of 1.3–3.4 ×, and the forced drain may be larger than today's (cost model). A miss is
+  margin of a factor of 1.15–1.5, and the forced drain may be larger than today's (cost model). A miss is
   recorded, and the per-source bytes say whether the drain, the cascade or the window caused it.
   The 600-s figure is reported next to the gate either way.
 - **Hard links share inodes.** A link is safe only for files that are never written again. Every
@@ -1079,6 +1198,9 @@ model, the backup's hold, and the crash campaigns.
 - Above a 32 MiB manifest snapshot (about 300 000 runs), the 64 MiB file cap rolls more often
   than the volume rule, and manifest bytes per install rise toward a snapshot per roll.
 - A `fork` without `exec` would share the directory lock with the child; NexDB never forks.
+- Below 64 KiB, flush cost grows with `log(O / f)`. A fully idle database (no WAL at all) does not
+  push tombstones out of level 0 until its next writes or an explicit `checkpoint_flushing` or
+  `lsm_compact_all`.
 - An interrupted backup leaves a directory that the operator deletes (`ManifestMissing` at open).
 
 ## Review rounds
@@ -1097,8 +1219,24 @@ model, the backup's hold, and the crash campaigns.
   gates); they do not change it.
 - The fixes add about 410 estimated lines (Size), and the cut rule is recomputed (L1).
 - Most fixes are local rules and recomputed figures. H1's tiered rule is a new rule in a deep
-  item, so the author recommends a **focused second round** on ADR 0037 and the level-0
-  section only; the coordinator decides (development process, "Review rounds").
+  item, so the author recommended a focused second round; the coordinator ran a full one.
+- **Round 2** (2026-11-22, at `b2e5f80`; verdict "approvable after fixes"): 0 high, 4 medium and
+  9 low findings. The reviewer's picker simulations (random keys, `O` = 32 MiB, trigger 4, stop
+  12, cap 8, 400 flushes) drove M1, L1, L2 and L3. All findings are accepted; none was rejected.
+  - **M1** offered two fixes: an intra-L0 merge at the cap, or documenting `1 + O / (cap × f)`.
+    The spec takes the merge, as a pair merge, after a draft simulation of five cap actions,
+    two size factors and two caps.
+    - Round 1's L0 → L1 cap, at 8 or at 10: up to 32 at 64 KiB with varying sizes.
+    - Merging the cheapest four runs: up to 23.7.
+    - Merging all runs: up to 19.6.
+    - Merging the cheapest adjacent pair, factor 4, cap 10: at most 7.3 at ratio 1 over every
+      case.
+  - **M3** offered a gate or a weaker claim; the spec takes the gate.
+  - **L5** (raw data) is the coordinator's: `docs/experiments/raw/p25b-post-*` is committed with
+    the Phase 25b results and only referenced here.
+  - The round-2 fixes change rules in deep items 26a/3, 26a/4 and 26b/1: the cap action, idle
+    push-downs, the storage gate and the failed-roll rule. **A focused third round on those four
+    rules is recommended**, not a full one; the coordinator decides.
 
 ## Implementation notes
 
@@ -1130,6 +1268,19 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review round 1 (L10, low) | Removing the age rule and the L0 count trigger exceed the plan's wording | Decision 16 |
 | spec | agent review round 1 (L11, low) | A file could reach `2 × snapshot + 1 MiB`, above `MAX_MANIFEST_LEN` past ≈ 31 MiB snapshots | A roll also when the next frame would cross 64 MiB; the weaker amortization above 32 MiB snapshots stated as a limit |
 | spec | agent review round 1 (L12, low) | `horizons()` reads the clock; the clock test must hold no pins across commits | Stated in exit 3's gate and the test plan |
+| spec | agent review round 2 (M1, medium) | The L0 → L1 cap made every L0 → L1 merge at small flushes cost `1 + O / B0` (0.5 MB: ≈ 1.4 + 3.0; 64 KiB ≈ 23 at ratio 1); varying sizes defeated the 2 × rule; gate sizes stopped at 0.5 MB | Only the byte rule merges into level 1; at the cap (10 runs) the cheapest adjacent pair is merged within level 0; group factor 4 and maximal extent from the newest start; the simulation gate now covers 64 KiB–16 MB, uniform and varying streams, `O` 32/40/48 MiB, at most 8 (draft: 7.3 at ratio 1); cost table, decision 7 and ADR 0037 corrected |
+| spec | agent review round 2 (M2, medium) | Quiet trees never push tombstones out of level 0 (`compact.rs:20-24`, `:327-333`); `delete_heavy_l0_terminates` passes trivially | Idle push-down: a tree with no flush for `checkpoint_wal_bytes` of WAL pushes tombstone-heavy L0 runs down once per idle interval; never per flush; tests `deleted_table_reclaims_when_idle`, `push_downs_are_not_per_flush`; a fully idle database reclaims at its next writes or an explicit call (known limit) |
+| spec | agent review round 2 (M3, medium) | Close checks `closed` only at step start; a help step in flight (`storage.rs:747-752`) could write after the seal | A storage gate (reader-writer, rank 0): steps hold it shared after reading `closed`; `Engine::drop` sets `closed`, takes it exclusive, then stops tasks and seals; test `help_in_flight_finishes_before_seal`; `close_stress`'s claim now follows from the gate; ADR 0039 decision 3 |
+| spec | agent review round 2 (M4, medium) | A failed roll whose remove also failed could leave `MANIFEST-<n+1>` CRC-valid while later appends to `n` are acknowledged and cleanup deletes inputs `n+1` references | Any failed roll closes the current log; the next install rolls above every attempted number; files stranded and deletions suspended until it succeeds; test `failed_roll_then_install`; ADR 0036 decision 5 |
+| spec | agent review round 2 (L1, low) | The default-ratio rule could tie (ratios 1 and 2) | Within 5 % counts as tied; the smaller ratio wins |
+| spec | agent review round 2 (L2, low) | The simulation was under-specified (what counts, whether `O` grows, the group's extent, the meaning of "never reaches `l0_stop`") | Defined: intra-L0 plus L0 → L1 output bytes over flushed bytes (not the bench's counter); `O` fixed per case at 32/40/48 MiB; the maximal group from the newest qualifying start; the run-count check is the rule's bound with serialized steps, the stall stays the backstop |
+| spec | agent review round 2 (L3, low) | Ratio-4 figures at 8 and 16 MB were wrong (four runs already give `B0 ≥ O`: ≈ 2.05 and 1.52) | Cost table, decision 7 and ADR 0037 alternatives use the simulated figures |
+| spec | agent review round 2 (L4, low) | The diagnosis misattributed merges: `p25b-post-1` is 6 merges, 2 trivial, 0 GC, 6 push-downs (`p25-post-1` 4, 4, 0, 4); push-downs carry about half of the bytes; the simulation has no tombstones | Cost model row rewritten; ADR 0037's context corrected; push-downs from level 0 now obey the byte rule or the idle rule, and the simulation's lack of tombstones is stated |
+| spec | agent review round 2 (L5, low) | Raw data not committed | The coordinator commits `docs/experiments/raw/p25b-post-*` with the Phase 25b results; the spec only references it |
+| spec | agent review round 2 (L6, low) | "Margin 1.3–3.4 ×" was a difference | A factor of 1.15–1.5 in the cost model and the risks |
+| spec | agent review round 2 (L7, low) | The backup's spare is not guaranteed (a concurrent rollover; `SimVfs` makes none) | Best effort, stated; without a spare the seal creates its segment inside the section, which exit 8's hold measurement includes; `backup_prepares_a_spare` runs on `StdVfs` with preallocation on and no concurrent rollover |
+| spec | agent review round 2 (L8, low) | Level 0's priority in the picker was undefined | Level 0's score: `B0 × r / O` under the byte rule, `n / l0_trigger` with a group or at the cap, else 0, so GC and deeper levels are not blocked; idle push-downs are GC steps; test `l0_score_zero_without_group` |
+| spec | agent review round 2 (L9, low) | Level 0 can hold more than `O` (16 MB flushes: 64 MB); `Session::sync` after close unspecified | Up to about 2 × `O`, in decision 7, the risks and ADR 0037; `Session::sync` after close returns `Ok(durable_ts)` without syncing, or `Poisoned`; test `session_sync_after_close` |
 
 ## Retro
 

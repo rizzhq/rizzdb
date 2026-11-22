@@ -28,7 +28,9 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
    - Under the manifest mutex, the checkpointer creates a `FileHold` on its current manifest `M`.
      While the hold lives, cleanup deletes no file `M` references and no WAL segment
      `M.min_replay_from` needs.
-   - Then a spare segment is made ready outside every lock. Inside the commit section, the WAL is
+   - Then a spare segment is made ready outside every lock, as a best effort: a concurrent
+     rollover can take it, and the simulated file system makes none. Without a spare, the seal
+     creates its segment inside the section, as any such rollover does. Inside the commit section, the WAL is
      sealed: the current segment is synced, and the spare is renamed into the next segment and
      synced, with a directory sync. That is three syncs and a rename; without a spare, also a
      create and a zero-fill.
