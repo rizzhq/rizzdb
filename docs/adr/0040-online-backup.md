@@ -1,0 +1,65 @@
+# 0040. Online backup: a held manifest, exported immutable files and a sealed WAL tail
+
+- **Status:** Proposed
+- **Date:** 2026-11-22
+- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
+- **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
+  ADR 0038 (lock and export); README invariants 2, 3 and 6; architecture review P11
+
+## Context
+
+README invariant 6 names backups among the things compaction and GC must never discard data for,
+but NexDB has no backup. A database is a manifest, immutable files (runs, `.sys`, `.idx`, `.tbl`)
+and WAL segments. Segments are append-only and never reused once sealed (P2 decision log row
+36(b)). Copying the directory while the engine runs would race with cleanup, which deletes files
+as soon as an install stops referencing them. It would also race with the active segment's
+appends.
+
+RocksDB's checkpoint disables all file deletions, lists the live files, links the immutable ones
+and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpoint_impl.cc:480`,
+`:733-742`). SQLite's online backup copies pages and restarts when the source changes.
+
+## Decision
+
+1. **`Engine::backup(dest, options) -> Result<BackupReport>`** writes a database into a separate,
+   empty `dest` and takes `dest`'s lock for the duration. `Engine::open(dest)` recovers it to
+   exactly the commits at or below the backup's timestamp `T`.
+2. **Hold, then seal.**
+   - Under the manifest mutex, the checkpointer creates a `FileHold` on its current manifest `M`.
+     While the hold lives, cleanup deletes no file `M` references and no WAL segment
+     `M.min_replay_from` needs.
+   - Then, inside the commit section, the WAL is sealed: the current segment is synced and a new
+     one started. `T` is the sealed segment's last timestamp.
+   - The hold comes first, so every component of `M` has `replay_from ≤ T`. A manifest taken after
+     the seal could hold a flush above `T` without the WAL records of the same commits, which
+     breaks atomic publication in the restore (invariant 2).
+3. **Export** every file `M` references at its recorded length, and every sealed segment from the
+   one holding `M.min_replay_from + 1` through `T`, with `Vfs::export` (a link where possible).
+   Then `dest.sync_dir()`. The source is listed once, for the segments.
+4. **The manifest last:** `dest` gets a v8 snapshot of `M` with a fresh salt, synced, followed by
+   `dest.sync_dir()`. A backup interrupted earlier leaves no valid manifest, and `open` refuses
+   it. On an error, the backup drops the hold and removes what it created.
+5. **Holds, not a deletion switch.** Only `M`'s files and WAL are kept. Files retired during the
+   backup are deleted by the first cleanup after the hold drops. Several backups may hold at
+   once.
+
+## Alternatives considered
+
+- **Disable all deletions** (RocksDB). It is simpler, but every compaction input of a long backup
+  stays on disk. A hold keeps only the files the backup needs.
+- **Copy the active segment up to its durable length** instead of sealing. This saves one segment
+  and one sync in the commit section, but it reads a file under concurrent appends and needs the
+  WAL's durable length published together with its segment name.
+- **A staging directory renamed into place** (RocksDB). The `Vfs` is flat and has no directories;
+  writing the manifest last gives the same all-or-nothing result.
+- **A logical dump** (rows at a snapshot). It is portable, but it is O(data) CPU and gives no
+  physical copy of the persisted indexes.
+
+## Consequences
+
+- A backup costs one WAL sync and rollover inside the commit section, plus O(files) link or copy
+  operations outside every engine lock but the manifest mutex's short holds.
+- Disk usage grows during a backup by the files its hold keeps. The report states it.
+- Restore is ordinary recovery; there is no separate code path.
+- Incremental and point-in-time backups, and backups to object storage, are not provided. An
+  incremental backup could reuse holds and the edit log (ADR 0036) later.

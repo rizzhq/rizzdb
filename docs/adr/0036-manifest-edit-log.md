@@ -1,0 +1,97 @@
+# 0036. The manifest as an edit log
+
+- **Status:** Proposed
+- **Date:** 2026-11-22
+- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
+- **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
+  install order) on acceptance; ADR 0019 (the manifest mutex, rank 6); ADR 0040 (backups write a
+  snapshot); README invariants 3 and 6; architecture review P9
+
+## Context
+
+Every install today (a flush, a compaction, a trivial move, a GC rewrite, a backfill, a lease
+extension, a checkpoint) writes a new `MANIFEST-<n+1>` holding the whole database
+(`crates/nexdb-log/src/checkpoint.rs:503-567`, `:635-669`):
+- it lists the directory twice, once to number the file (`:504`, `:621-629`) and once to check
+  that each new file exists (`:551-554`);
+- it encodes every table entry and every run reference (`:639`);
+- it creates the file, then `sync` and `sync_dir` (`:641-645`);
+- its callers clone the whole manifest to build `next` (`crates/nexdb-txn/src/lsm.rs:2208`,
+  `checkpoint_capture.rs:478`).
+
+Each cleanup lists the directory again (`:693`, `:748`). All of it runs under the one manifest
+mutex that serializes every table's flushes and compactions. The cost per install is O(total
+runs) bytes and O(directory) listing, and it grows with the database, not with the change. At
+50 M order lines (≈ 1 200 runs), an install writes about 100 KB to record a flush of one run.
+
+ADR 0012 chose "a new file per manifest, highest valid number wins", which made torn writes
+trivially safe. The `ComponentEdit` type (`manifest.rs:1229`) already describes each install as
+a change of one entry, because flushes and checkpoints race on the same entry.
+
+## Decision
+
+1. **A manifest file is a snapshot followed by edits.** `MANIFEST-<n>` (format v8, generation C)
+   starts with a snapshot frame: the v8 magic, a random salt, format 2's body and a CRC32C. Edit
+   frames follow, each `salt ‖ seq ‖ len ‖ crc32c ‖ payload`, with `seq` counting from 1. A
+   payload is one `ManifestEdit`: a list of ops (`Checkpoint`, `Table` with a `ComponentEdit`,
+   `RemoveTable`, `Derived`, `NextFileId`) that apply together or not at all.
+2. **An install appends.** Under the manifest mutex the checkpointer validates the edit against
+   the in-memory manifest, appends its frame, calls `sync_data`, and only then applies it. An
+   install lists nothing, encodes only the edit and syncs no directory. New files are checked by
+   opening each one and comparing its length. The "referenced once" and "same reference" rules
+   use an in-memory index of referenced files.
+3. **Rolls by volume.** A new file with a fresh snapshot is written:
+   - when the current file's edit bytes reach `max(manifest_roll_min, snapshot bytes)` (1 MiB;
+     tiny 4 KiB), so the bytes written per install are amortized at most twice the edit's;
+   - on the first install after an open, so a process never appends after another's tear;
+   - after a failed append or sync.
+
+   A roll creates the file, writes the snapshot including the triggering edit, then `sync` and
+   `sync_dir`. The file numbers come from a counter seeded by recovery's listing.
+4. **Recovery.**
+   - Recovery chooses the highest-numbered file whose snapshot is valid, as in ADR 0012.
+   - It applies the edits in order. The first short or CRC-invalid frame ends the log.
+   - The rest of the file is searched for the salt. A CRC-valid frame with a higher `seq` after
+     the tear is `CheckpointCorrupted` (a hole, not a tear).
+   - A CRC-valid frame that does not decode or apply is `CheckpointCorrupted`, with **no
+     fallback** to an older file, whose files cleanup may have deleted.
+   - The resulting manifest must pass every structural rule of `decode_checked`.
+5. **Failure of an append.** The frame may be durable or not. The checkpointer closes the file
+   for appends and strands the edit's new files (never deleted by this process). It suspends
+   deletions until the next successful install, and rolls at the next install. Both states a
+   restart can see are consistent, because nothing the edit removed was deleted.
+6. **Cleanup without listing.**
+   - Retired files are queued as `(id, kind)`.
+   - Older manifests are those this process knows of (recovery's listing and its own rolls).
+   - WAL segments come from the WAL writer's in-memory segment list.
+   - P0 checkpoints and temporary files are removed only by recovery.
+   - Listing remains in recovery, in backup (ADR 0040), and on error paths.
+7. **Generation C.** A v7 manifest is refused with `Unsupported` naming Phase 26, and nothing is
+   deleted (decision D2, no migration). The WAL, record payload, run and index formats are
+   unchanged.
+
+## Alternatives considered
+
+- **Keep whole manifests and drop only the listing.** This fixes the listing but leaves O(total
+  runs) bytes and an `fsync` plus a directory sync per install.
+- **A `CURRENT` pointer file (LevelDB `db/filename.cc:123-139`).** It is one more file and one more
+  rename per roll. "Highest valid number" already selects the file.
+- **Diffs computed by the checkpointer** from `current` and `next`. Callers would stay unchanged,
+  but a flush would log its table's whole entry, which is O(table runs).
+- **Fall back to an older manifest on an invalid edit**, as today for an invalid newest file.
+  After a roll the older files are deleted, so the fallback could reach a state whose files are
+  gone. Refusing is the only safe answer.
+- **Append to the recovered file.** This saves one snapshot per open, but appending after bytes a
+  crash may have torn needs the hole rule to reason about two writers. LevelDB reuses a log only
+  under a size limit and an option (`ReuseManifest`, `db/version_set.cc:994-1023`).
+
+## Consequences
+
+- An install's I/O is one `sync_data` of a small frame. The manifest mutex's hold no longer grows
+  with the database, and write amplification at low rates no longer pays for whole manifests.
+- Recovery reads a snapshot plus at most about one snapshot's worth of edits.
+- Recovery gains a new failure class (an invalid edit inside a valid file). It is reported, never
+  repaired, and the crash loop and the fault tests must cover it.
+- The test fixtures move one generation (≈ 200 mechanical lines).
+- Revisit if a future manifest needs a second writer (replication, P3): one writer per file is
+  assumed throughout.
