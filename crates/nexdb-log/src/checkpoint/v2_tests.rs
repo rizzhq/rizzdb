@@ -256,6 +256,12 @@ impl Vfs for FaultVfs {
     fn random_u64(&self) -> u64 {
         self.sim.random_u64()
     }
+    fn lock(&self) -> Result<Box<dyn crate::vfs::VfsLock>> {
+        self.sim.lock()
+    }
+    fn exists(&self, name: &str) -> Result<bool> {
+        self.sim.exists(name)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -327,6 +333,36 @@ fn bootstrap_removes_leftovers_but_not_data() {
             Err(Error::DatabaseExists)
         ));
     }
+}
+
+/// Phase 26 (exit 5, ADR 0038): the lock file is not data, and neither the bootstrap's leftover
+/// removal nor a cleanup deletes it.
+#[test]
+fn holds_data_ignores_lock() {
+    let vfs = SimVfs::new(1);
+    vfs.create(crate::LOCK_FILE).unwrap().append(b"").unwrap();
+    // With leftovers of an interrupted bootstrap beside it.
+    synth_file(&vfs, FileKind::System, FileId(1), 0).unwrap();
+    vfs.create(&checkpoint_name(Timestamp::ZERO)).unwrap();
+    assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap());
+    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    assert_eq!(
+        vfs.list().unwrap(),
+        vec![
+            file_name(FileId(1), FileKind::System),
+            crate::LOCK_FILE.to_owned(),
+            manifest_name(1)
+        ]
+    );
+    // A checkpoint retiring the system file, and its cleanup, leave the lock file.
+    let mut log = Vec::new();
+    checkpoint(&mut c, 1, &[], false, &mut log).unwrap();
+    assert!(vfs.list().unwrap().contains(&crate::LOCK_FILE.to_owned()));
+    assert!(
+        !vfs.list().unwrap().contains(&manifest_name(1)),
+        "cleanup ran"
+    );
+    assert!(c.orphans().unwrap().is_empty(), "not an orphan either");
 }
 
 #[test]

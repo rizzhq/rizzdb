@@ -59,7 +59,33 @@ pub trait Vfs: Send + Sync {
     /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
     /// fault decisions; `StdVfs`: from the OS (ADR 0011, amended by ADR 0018).
     fn random_u64(&self) -> u64;
+    /// Takes the directory's exclusive lock (Phase 26, ADR 0038 decision 1), held until the
+    /// returned guard drops. Required, with no default, so no wrapper can lose it (finding L6).
+    /// [`StdVfs`] locks the file [`LOCK_FILE`], which it creates if missing and never deletes;
+    /// `SimVfs` keeps a flag in its shared state, which a crash clears.
+    ///
+    /// # Errors
+    ///
+    /// `DatabaseLocked` while a guard of this directory is alive, in this process or in another
+    /// one; `Io` for any other failure.
+    fn lock(&self) -> Result<Box<dyn VfsLock>>;
+    /// Whether `name` exists: a stat, not a listing (Phase 26, ADR 0038 decision 2). Required,
+    /// like [`Vfs::lock`].
+    ///
+    /// # Errors
+    ///
+    /// I/O errors other than "not found".
+    fn exists(&self, name: &str) -> Result<bool>;
 }
+
+/// The name of [`StdVfs`]'s lock file (ADR 0038). It is not an id-named, segment or manifest
+/// name: no reader parses it, the bootstrap's leftover removal and every cleanup skip it, and
+/// it is never deleted (deleting it would let a second process lock a new inode while the
+/// first still holds the old one).
+pub const LOCK_FILE: &str = "LOCK";
+
+/// A held directory lock ([`Vfs::lock`]); dropping it releases the lock.
+pub trait VfsLock: Send + Sync {}
 
 /// An open file. Writes only append.
 pub trait VfsFile: Send {
@@ -157,6 +183,39 @@ pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) 
 #[derive(Clone, Debug)]
 pub struct StdVfs {
     dir: PathBuf,
+}
+
+/// The canonical paths of the lock files this process holds through [`StdVfs::lock`] (ADR 0038,
+/// finding L5): checked before `flock`, so a second lock in the same process is refused even
+/// where `flock` is emulated by POSIX locks that do not exclude within one process (Linux NFS).
+#[cfg(unix)]
+static HELD_LOCKS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(unix)]
+fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    HELD_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`StdVfs::lock`]'s guard: the locked file and its entry in [`HELD_LOCKS`].
+#[cfg(unix)]
+struct StdLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+#[cfg(unix)]
+impl VfsLock for StdLock {}
+
+#[cfg(unix)]
+impl Drop for StdLock {
+    fn drop(&mut self) {
+        // Closing the file releases the `flock`; then the process-wide entry goes.
+        drop(self.file.take());
+        held_locks().remove(&self.path);
+    }
 }
 
 #[cfg(unix)]
@@ -272,6 +331,41 @@ impl Vfs for StdVfs {
 
     fn prefers_preallocation(&self) -> bool {
         true
+    }
+
+    /// `flock(LOCK_EX | LOCK_NB)` on `LOCK` (`File::try_lock`), after the process-wide set.
+    fn lock(&self) -> Result<Box<dyn VfsLock>> {
+        let locked = |why: &str| Error::DatabaseLocked {
+            message: format!("{}: {why}", self.dir.display()),
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path(LOCK_FILE))
+            .map_err(|e| io_error("lock", LOCK_FILE, e))?;
+        let path =
+            fs::canonicalize(self.path(LOCK_FILE)).map_err(|e| io_error("lock", LOCK_FILE, e))?;
+        if !held_locks().insert(path.clone()) {
+            return Err(locked("held by this process"));
+        }
+        // From here on the guard removes the entry, whatever happens.
+        let mut guard = StdLock { path, file: None };
+        match file.try_lock() {
+            Ok(()) => {
+                guard.file = Some(file);
+                Ok(Box::new(guard))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(locked("held by another process")),
+            Err(std::fs::TryLockError::Error(e)) => Err(io_error("lock", LOCK_FILE, e)),
+        }
+    }
+
+    fn exists(&self, name: &str) -> Result<bool> {
+        self.path(name)
+            .try_exists()
+            .map_err(|e| io_error("exists", name, e))
     }
 }
 
@@ -412,6 +506,55 @@ impl VfsReadFile for StdFile {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Phase 26 (exit 5, ADR 0038): a second lock of one directory is refused in the same
+    /// process (through another `StdVfs` of the same path, a relative spelling included),
+    /// the guard's drop releases it, and `LOCK` stays.
+    #[test]
+    fn std_lock_excludes_within_the_process() {
+        let dir = std::env::temp_dir().join(format!("nexdb-stdvfs-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let a = StdVfs::new(&dir).unwrap();
+        let b = StdVfs::new(dir.join(".")).unwrap();
+        assert!(!a.exists(LOCK_FILE).unwrap());
+        let guard = a.lock().unwrap();
+        assert!(a.exists(LOCK_FILE).unwrap());
+        match b.lock() {
+            Err(Error::DatabaseLocked { message }) => {
+                assert!(message.contains("this process"), "{message}");
+            }
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("a second lock in the process"),
+        }
+        drop(guard);
+        let guard = b.lock().unwrap();
+        drop(guard);
+        assert_eq!(
+            a.list().unwrap(),
+            vec![LOCK_FILE.to_owned()],
+            "never deleted"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The `flock` itself excludes another open file description, without the process-wide
+    /// set (what another process sees).
+    #[test]
+    fn std_lock_flock_excludes_another_description() {
+        let dir = std::env::temp_dir().join(format!("nexdb-stdvfs-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let a = StdVfs::new(&dir).unwrap();
+        let guard = a.lock().unwrap();
+        let other = File::open(a.path(LOCK_FILE)).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        other.try_lock().unwrap();
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn std_vfs_smoke() {

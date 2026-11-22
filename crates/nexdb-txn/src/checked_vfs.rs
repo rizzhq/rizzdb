@@ -178,6 +178,17 @@ impl Vfs for CheckedVfs {
     fn prefers_preallocation(&self) -> bool {
         self.inner.prefers_preallocation()
     }
+
+    /// Forwarded (Phase 26, ADR 0038: required, so this wrapper cannot lose the lock).
+    fn lock(&self) -> Result<Box<dyn nexdb_log::VfsLock>> {
+        self.check.op("lock", Some(nexdb_log::LOCK_FILE));
+        self.inner.lock()
+    }
+
+    fn exists(&self, name: &str) -> Result<bool> {
+        self.check.op("exists", Some(name));
+        self.inner.exists(name)
+    }
 }
 
 struct CheckedFile {
@@ -280,6 +291,48 @@ mod tests {
             CheckedVfs::wrap(Arc::new(SimVfs::new(1)), counters),
             counter,
         )
+    }
+
+    /// Phase 26 (exit 5, ADR 0038): the wrapper forwards the lock and `exists` (required
+    /// methods, finding L6): a lock through it excludes one through another wrapper of the same
+    /// directory and one on the raw file system, on `SimVfs` and on `StdVfs`.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test owns its temporary directory
+    fn lock_and_exists_are_forwarded() {
+        let wrap = |inner: Arc<dyn Vfs>| {
+            CheckedVfs::wrap(
+                inner,
+                VfsCounters {
+                    section_io: Arc::default(),
+                    lists: Arc::default(),
+                },
+            )
+        };
+        let locked = |r: Result<Box<dyn nexdb_log::VfsLock>>| {
+            matches!(r, Err(nexdb_core::Error::DatabaseLocked { .. }))
+        };
+        let sim = SimVfs::new(1);
+        let dir = std::env::temp_dir().join(format!("nexdb-checked-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raws: [Box<dyn Fn() -> Arc<dyn Vfs>>; 2] = [
+            Box::new(move || Arc::new(sim.clone())),
+            Box::new({
+                let dir = dir.clone();
+                move || Arc::new(nexdb_log::StdVfs::new(&dir).unwrap())
+            }),
+        ];
+        for raw in raws {
+            let a = wrap(raw());
+            let guard = a.lock().unwrap();
+            assert!(locked(wrap(raw()).lock()));
+            assert!(locked(raw().lock()));
+            drop(guard);
+            drop(raw().lock().unwrap());
+            assert!(!a.exists("x").unwrap());
+            drop(a.create("x").unwrap());
+            assert!(a.exists("x").unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Phase 26 (item 26a/0): every listing is counted, inside the section or not; no other

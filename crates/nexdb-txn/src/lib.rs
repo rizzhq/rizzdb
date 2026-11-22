@@ -251,6 +251,11 @@ impl Drop for CommitGuard<'_> {
 /// state and stop when the last handle is dropped.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
+    /// The directory's lock (Phase 26, ADR 0038), taken before any other file operation of
+    /// `create`/`open`. Declared after `inner`, so it is released after `Engine::drop` stopped
+    /// the tasks and sealed the WAL, and after the shared state (fields drop in order). Item
+    /// 26b/1 moves it into `EngineInner` (released with the last session).
+    _dir_lock: Box<dyn nexdb_log::VfsLock>,
 }
 
 impl Drop for Engine {
@@ -278,7 +283,7 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     /// Wraps the inner state (which keeps a weak reference to itself for the tasks it spawns)
     /// and spawns one maintenance task per existing representation (Phase 10 spec, F4).
-    fn start(mut inner: EngineInner) -> Self {
+    fn start(mut inner: EngineInner, dir_lock: Box<dyn nexdb_log::VfsLock>) -> Self {
         let inner = std::sync::Arc::new_cyclic(|weak| {
             inner.weak = weak.clone();
             inner
@@ -306,11 +311,21 @@ impl Engine {
         }
         // Phase 23: the builds of indexes recovery left neither ready nor dropped.
         inner.start_index_builds();
-        Self { inner }
+        Self {
+            inner,
+            _dir_lock: dir_lock,
+        }
     }
 
-    /// Creates a database in an empty directory.
+    /// Creates a database in an empty directory. The directory's lock is taken first
+    /// (Phase 26, ADR 0038), before any other file operation.
+    ///
+    /// # Errors
+    ///
+    /// `DatabaseLocked` while another engine holds the directory (in this process or
+    /// another); `DatabaseExists`; the bootstrap's I/O errors.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
         let counters = std::sync::Arc::<storage::StorageCounters>::default();
@@ -322,17 +337,20 @@ impl Engine {
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
         let env =
             lsm::LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
-        Ok(Self::start(EngineInner::from_parts(
-            durable,
-            checkpointer,
-            std::sync::Arc::default(),
-            std::collections::BTreeMap::new(),
-            locks,
-            config,
-            vfs,
-            env,
-            loaded::Recovered::default(),
-        )))
+        Ok(Self::start(
+            EngineInner::from_parts(
+                durable,
+                checkpointer,
+                std::sync::Arc::default(),
+                std::collections::BTreeMap::new(),
+                locks,
+                config,
+                vfs,
+                env,
+                loaded::Recovered::default(),
+            ),
+            dir_lock,
+        ))
     }
 
     /// Opens and recovers a database (Phase 13a spec, "Recovery v2"): every table's authority
@@ -344,13 +362,16 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// The errors of `nexdb_log::recovery::{plan, replay, finish}`, `CheckpointCorrupted` for a
+    /// `DatabaseLocked` while another engine holds the directory (the lock is taken before
+    /// any other file operation; Phase 26, ADR 0038); the errors of
+    /// `nexdb_log::recovery::{plan, replay, finish}`, `CheckpointCorrupted` for a
     /// component file that is not what its manifest recorded, `Unsupported` for an LSM
     /// component (Phase 13b), and the re-persist checkpoint's errors.
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
-        Ok(Self::start(recovery::open(vfs, config)?))
+        Ok(Self::start(recovery::open(vfs, config)?, dir_lock))
     }
 }
 

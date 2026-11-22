@@ -449,6 +449,12 @@ impl Vfs for FailRemove {
     fn random_u64(&self) -> u64 {
         self.sim.random_u64()
     }
+    fn lock(&self) -> nexdb_core::Result<Box<dyn nexdb_log::VfsLock>> {
+        self.sim.lock()
+    }
+    fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
+        self.sim.exists(name)
+    }
 }
 
 /// Review of A1–A2 (M1, L2): a frozen name that cannot be removed. The first install, an LSM

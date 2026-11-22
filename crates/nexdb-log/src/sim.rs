@@ -273,6 +273,9 @@ struct Inner {
     fail_sync_prefix: Option<String>,
     ops: u64,
     halt_after: Option<u64>,
+    /// Phase 26 (ADR 0038): a [`Vfs::lock`] guard of this file system is alive. Not part of the
+    /// crash model: [`SimVfs::crash`] returns an unlocked instance (the process died).
+    locked: bool,
     /// Open handles per file object.
     handles: HashMap<FileId, usize>,
     /// Bytes ever appended, per file name.
@@ -417,6 +420,7 @@ impl SimVfs {
             fail_sync_prefix: None,
             ops: 0,
             halt_after: None,
+            locked: false,
             handles: HashMap::new(),
             appended: BTreeMap::new(),
             holds: HoldLog::default(),
@@ -431,7 +435,7 @@ impl SimVfs {
     }
 
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
-    fn lock(&self) -> Held<'_> {
+    fn state(&self) -> Held<'_> {
         let asked = self.measure.load(Relaxed).then(Instant::now);
         let mut guard = self
             .inner
@@ -454,14 +458,14 @@ impl SimVfs {
     /// other file's operations, the WAL's included; that delay is the waiter's wait, not part
     /// of its hold.
     pub fn measure_holds(&self, on: bool) {
-        self.lock().holds.on = on;
+        self.state().holds.on = on;
         self.measure.store(on, Relaxed);
     }
 
     /// The longest hold and the longest wait since the previous call (or since
     /// [`SimVfs::measure_holds`]), and resets both.
     pub fn take_holds(&self) -> SimHolds {
-        let mut held = self.lock();
+        let mut held = self.state();
         held.started = None; // this hold is not measured
         SimHolds {
             hold: std::mem::take(&mut held.holds.longest),
@@ -471,22 +475,22 @@ impl SimVfs {
 
     /// Makes `append` fail with probability `p` (after writing a random prefix).
     pub fn fail_writes(&self, p: f64) {
-        self.lock().fail_writes = p;
+        self.state().fail_writes = p;
     }
 
     /// Makes `sync` and `sync_dir` fail with probability `p`.
     pub fn fail_syncs(&self, p: f64) {
-        self.lock().fail_syncs = p;
+        self.state().fail_syncs = p;
     }
 
     /// Makes every `sync` of a file whose name starts with `prefix` fail (test helper).
     pub fn fail_syncs_matching(&self, prefix: &str) {
-        self.lock().fail_sync_prefix = Some(prefix.to_owned());
+        self.state().fail_sync_prefix = Some(prefix.to_owned());
     }
 
     /// Turns off all fault injection.
     pub fn clear_faults(&self) {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         inner.fail_writes = 0.0;
         inner.fail_syncs = 0.0;
         inner.fail_sync_prefix = None;
@@ -494,25 +498,25 @@ impl SimVfs {
 
     /// Number of `Vfs`/`VfsFile` calls so far.
     pub fn ops(&self) -> u64 {
-        self.lock().ops
+        self.state().ops
     }
 
     /// Lets `n` more calls succeed (counted from now); every later call fails as halted.
     pub fn halt_after(&self, n: u64) {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         inner.halt_after = Some(inner.ops + n);
     }
 
     /// Whether a halt has been reached.
     pub fn halted(&self) -> bool {
-        let inner = self.lock();
+        let inner = self.state();
         inner.halt_after.is_some_and(|h| inner.ops >= h)
     }
 
     /// The file system that might exist after a crash now. Everything in it is durable, and it
     /// has no faults or halt configured.
     pub fn crash(&self, seed: u64) -> SimVfs {
-        let inner = self.lock();
+        let inner = self.state();
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut entries = inner.durable.clone();
         for op in &inner.pending {
@@ -556,6 +560,7 @@ impl SimVfs {
             fail_sync_prefix: None,
             ops: 0,
             halt_after: None,
+            locked: false,
             handles: HashMap::new(),
             appended: BTreeMap::new(),
             holds: HoldLog::default(),
@@ -564,7 +569,7 @@ impl SimVfs {
 
     /// Bytes ever appended to files whose name starts with `prefix` (write amplification).
     pub fn appended_bytes(&self, prefix: &str) -> u64 {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .appended
             .range(prefix.to_owned()..)
@@ -576,7 +581,7 @@ impl SimVfs {
     /// Bytes ever appended to files whose name ends with `suffix` (Phase 26 item 26a/0: the
     /// bench's bytes per source, `.sys` and `.idx`).
     pub fn appended_bytes_ending(&self, suffix: &str) -> u64 {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .appended
             .iter()
@@ -588,7 +593,7 @@ impl SimVfs {
     /// Open handles of files whose current name ends with `suffix` (Phase 26 item 26a/0: the
     /// open run handles, `.run`, that decision log row 33(d) bounds).
     pub fn open_handles_ending(&self, suffix: &str) -> usize {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .current
             .iter()
@@ -599,7 +604,7 @@ impl SimVfs {
 
     /// Bytes held in memory by file contents (current and durable copies).
     pub fn resident_bytes(&self) -> usize {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .files
             .values()
@@ -610,7 +615,7 @@ impl SimVfs {
     /// Bytes of all durable names' durable contents (test helper): what a crash right now
     /// would keep at most.
     pub fn durable_bytes(&self) -> usize {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .durable
             .values()
@@ -621,7 +626,7 @@ impl SimVfs {
     /// Heap bytes the file objects' buffers hold, including growth slack (test helper; for
     /// subtracting the simulated file system from heap measurements).
     pub fn heap_bytes(&self) -> usize {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .files
             .values()
@@ -631,12 +636,12 @@ impl SimVfs {
 
     /// Number of file objects held (test helper).
     pub fn file_objects(&self) -> usize {
-        self.lock().files.len()
+        self.state().files.len()
     }
 
     /// Durable content of `name` (test helper); `None` if the name is not durable.
     pub fn durable_content(&self, name: &str) -> Option<Vec<u8>> {
-        let inner = self.lock();
+        let inner = self.state();
         inner
             .durable
             .get(name)
@@ -646,7 +651,7 @@ impl SimVfs {
     /// Replaces the content of an existing file, current and durable (test helper for
     /// corruption tests).
     pub fn overwrite(&self, name: &str, data: Vec<u8>) {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         let id = inner.current[name];
         let file = inner.files.get_mut(&id).expect("file exists");
         file.current = Content::from_bytes(&data);
@@ -713,7 +718,7 @@ fn crash_content(durable: &[u8], current: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8
 
 impl Vfs for SimVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "create", name)?;
         if inner.current.contains_key(name) {
             return Err(Error::Io {
@@ -740,7 +745,7 @@ impl Vfs for SimVfs {
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
         let file = self.create(name)?;
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "preallocate", name)?;
         let id = *inner.current.get(name).expect("just created");
         let len = usize::try_from(len).expect("a simulated file fits in memory");
@@ -754,7 +759,7 @@ impl Vfs for SimVfs {
     }
 
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "open", name)?;
         let id = *inner.current.get(name).ok_or_else(|| Error::Io {
             op: "open",
@@ -770,7 +775,7 @@ impl Vfs for SimVfs {
     }
 
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "open_read", name)?;
         let id = *inner.current.get(name).ok_or_else(|| Error::Io {
             op: "open_read",
@@ -786,13 +791,13 @@ impl Vfs for SimVfs {
     }
 
     fn list(&self) -> Result<Vec<String>> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "list", "")?;
         Ok(inner.current.keys().cloned().collect())
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "rename", from)?;
         let id = inner.current.remove(from).ok_or_else(|| Error::Io {
             op: "rename",
@@ -809,7 +814,7 @@ impl Vfs for SimVfs {
     }
 
     fn remove(&self, name: &str) -> Result<()> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "remove", name)?;
         if inner.current.remove(name).is_none() {
             return Err(Error::Io {
@@ -826,7 +831,7 @@ impl Vfs for SimVfs {
     }
 
     fn sync_dir(&self) -> Result<()> {
-        let mut inner = self.lock();
+        let mut inner = self.state();
         Self::begin(&mut inner, "sync_dir", "")?;
         let p = inner.fail_syncs;
         if p > 0.0 && inner.rng.random_bool(p) {
@@ -843,7 +848,45 @@ impl Vfs for SimVfs {
     }
 
     fn random_u64(&self) -> u64 {
-        self.lock().random.random()
+        self.state().random.random()
+    }
+
+    /// The `locked` flag of the shared state: clones behave as processes on one directory. Not
+    /// an operation of the crash model (no file, not counted, never halted).
+    fn lock(&self) -> Result<Box<dyn crate::vfs::VfsLock>> {
+        let mut inner = self.state();
+        if inner.locked {
+            return Err(Error::DatabaseLocked {
+                message: "the simulated directory is locked by another engine".to_owned(),
+            });
+        }
+        inner.locked = true;
+        Ok(Box::new(SimLock {
+            inner: self.inner.clone(),
+        }))
+    }
+
+    fn exists(&self, name: &str) -> Result<bool> {
+        let mut inner = self.state();
+        Self::begin(&mut inner, "exists", name)?;
+        Ok(inner.current.contains_key(name))
+    }
+}
+
+/// [`SimVfs`]'s lock guard: clears the flag of the state it was taken on (a crashed instance
+/// has its own, unlocked state).
+struct SimLock {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl crate::vfs::VfsLock for SimLock {}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locked = false;
     }
 }
 
@@ -855,19 +898,19 @@ struct SimFile {
 
 impl VfsFile for SimFile {
     fn len(&self) -> Result<u64> {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         SimVfs::begin(&mut inner, "len", &self.name)?;
         Ok(inner.files[&self.id].current.len() as u64)
     }
 
     fn read_all(&self) -> Result<Vec<u8>> {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         SimVfs::begin(&mut inner, "read", &self.name)?;
         Ok(inner.files[&self.id].current.to_vec())
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         SimVfs::begin(&mut inner, "read_at", &self.name)?;
         let current = &inner.files[&self.id].current;
         let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
@@ -876,7 +919,7 @@ impl VfsFile for SimFile {
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         SimVfs::begin(&mut inner, "append", &self.name)?;
         let p = inner.fail_writes;
         let written = if p > 0.0 && inner.rng.random_bool(p) {
@@ -914,7 +957,7 @@ impl VfsFile for SimFile {
     }
 
     fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         SimVfs::begin(&mut inner, "sync_handle", &self.name)?;
         *inner.handles.entry(self.id).or_default() += 1;
         Ok(Box::new(SimSyncHandle(SimFile {
@@ -948,7 +991,7 @@ impl VfsReadFile for SimFile {
 
     /// One `read_at` operation (rule 1), copying from the file's current content.
     fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         SimVfs::begin(&mut inner, "read_at", &self.name)?;
         let current = &inner.files[&self.id].current;
         let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
@@ -966,7 +1009,7 @@ impl SimFile {
 /// Syncs file object `id` (named `name`): rule 3 on a failure, else its durable content
 /// becomes its current content.
 fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<()> {
-    let mut inner = vfs.lock();
+    let mut inner = vfs.state();
     SimVfs::begin(&mut inner, op, name)?;
     let p = inner.fail_syncs;
     let matches = inner
@@ -1009,7 +1052,7 @@ fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<(
 
 impl Drop for SimFile {
     fn drop(&mut self) {
-        let mut inner = self.vfs.lock();
+        let mut inner = self.vfs.state();
         inner.holds.label("close", &self.name);
         if let Some(n) = inner.handles.get_mut(&self.id) {
             *n -= 1;
@@ -1031,6 +1074,40 @@ mod tests {
         if sync {
             f.sync().unwrap();
         }
+    }
+
+    /// Phase 26 (exit 5, ADR 0038): clones share one lock, a guard's drop releases it, and a
+    /// crash returns an unlocked file system while the crashed one stays locked. The lock is
+    /// not an operation of the crash model.
+    #[test]
+    fn lock_is_shared_by_clones_and_cleared_by_a_crash() {
+        let vfs = SimVfs::new(1);
+        let guard = vfs.lock().unwrap();
+        let other = vfs.clone();
+        assert!(matches!(other.lock(), Err(Error::DatabaseLocked { .. })));
+        assert_eq!(vfs.ops(), 0, "not counted");
+        assert!(vfs.list().unwrap().is_empty(), "no file");
+        let crashed = vfs.crash(1);
+        let crashed_guard = crashed.lock().unwrap();
+        assert!(matches!(vfs.lock(), Err(Error::DatabaseLocked { .. })));
+        drop(guard);
+        let again = other.lock().unwrap();
+        assert!(matches!(crashed.lock(), Err(Error::DatabaseLocked { .. })));
+        drop((again, crashed_guard));
+        vfs.halt_after(0);
+        drop(vfs.lock().unwrap());
+        assert!(vfs.exists("x").is_err(), "exists is an operation");
+    }
+
+    /// `exists` is a lookup of the current name.
+    #[test]
+    fn exists_sees_current_names() {
+        let vfs = SimVfs::new(1);
+        assert!(!vfs.exists("a").unwrap());
+        write(&vfs, "a", b"1", false);
+        assert!(vfs.exists("a").unwrap());
+        vfs.remove("a").unwrap();
+        assert!(!vfs.exists("a").unwrap());
     }
 
     /// The bench's counters by suffix: bytes appended, and handles open on current names.
@@ -1163,7 +1240,7 @@ mod tests {
         let holder = {
             let vfs = vfs.clone();
             std::thread::spawn(move || {
-                let mut held = vfs.lock();
+                let mut held = vfs.state();
                 held.started = None; // not measured: only the waiter's figures are
                 locked_tx.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(200));

@@ -574,6 +574,12 @@ impl Vfs for HookVfs {
     fn random_u64(&self) -> u64 {
         self.inner.random_u64()
     }
+    fn lock(&self) -> Result<Box<dyn nexdb_log::VfsLock>> {
+        self.inner.lock()
+    }
+    fn exists(&self, name: &str) -> Result<bool> {
+        self.inner.exists(name)
+    }
 }
 
 impl VfsFile for HookFile {
