@@ -1,6 +1,14 @@
 # Phase 25 — Column format v2 and vectorized scan; projections retired
 
-- **Status:** Phase 25a done (2026-11-21): post runs `p25-post-1..3` at `bb6f342` and
+- **Status:** Implemented. Phase 25 is closed (2026-11-22), with each miss recorded.
+  - **Phase 25b done (2026-11-22):** post runs `p25b-post-1..3` at `3ae6c65` against
+    `p25-post-1..3`, with `p25-post-5` read where A10c changed the path
+    ([results](../experiments/phase-25b-results.md)). Exits 10–12 are met by items B1–B5
+    (notes 15–19). Every no-regression gate of exit 13 is met (0.819–1.041 ×). One clause is
+    missed: "criterion 4 still met". Q3 is 3.14 × DuckDB, as in Phase 25a (row 34(a)). NexDB's
+    Q3 moved 1.014 × and DuckDB's printed time 33 → 32 ms. Decision log row 40 holds the
+    coordinator's pending decision. See [Outcome (Phase 25b)](#outcome-phase-25b).
+- **Phase 25a done (2026-11-21):** post runs `p25-post-1..3` at `bb6f342` and
   `p25-post-5` at `eac3fe1` (after A10c), against `p25-pre-1..3` at `aba5f69`
   ([results](../experiments/phase-25-results.md)).
   - **D4's precondition is met** (exit 5, `p25-post-5`): 1.66 ×, 0.86 × and 0.92 × the
@@ -11,7 +19,6 @@
     added no fix item; P2 criterion 4 stays open for Phase 27 (decision log row 34(a)).
   - Every other gate of exits 3–6 and 8 is met, and exits 1, 2 and 7 are met with the cuts of
     decision 14. Exit 9 is reported. See [Outcome (Phase 25a)](#outcome-phase-25a).
-  - Part B (25b) is approved as a design and is pending.
 - **Approval:** Part A (25a) approved 2026-11-19, after four agent review rounds; the coordinator verified round 4's arithmetic. Part B (25b) is approved as a design but starts only if exit 5's D4 precondition is met; otherwise it goes back to the user.
   - Round 1's verdict was "approvable after fixes; no redesign": 5 high, 14 medium and 7 low
     findings, plus 3 external claims.
@@ -2058,7 +2065,7 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | `269d5fd` |
 | B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Implemented (note 18; review of B3–B4: Review log) | `fa01db6` |
 | B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Implemented (note 19) | `7d5cf1d`, `cab8eaa`, spec |
-| B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Pending | |
+| B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Done (same kernel, so no control run; every no-regression gate met; criterion 4's Q3 missed at 3.14 ×, as in 25a, decision log row 40; `wa-lsm-100` explained by in-window compactions and the segment files, results) | `3ae6c65` measured, results |
 
 **Size.** Non-mechanical estimates per item (code and the main tests, as in 24b), with mechanical
 lines separate.
@@ -3763,6 +3770,26 @@ Clarifications made during implementation (added by implementation commits).
 - The open-files limit, the stall reason and the loader's executor and GC were fixed for the
   50 M run.
 
+## Outcome (Phase 25b)
+
+Measured on `p25b-post-1..3` at `3ae6c65` (item B5's code, `cab8eaa`, plus docs) against
+`p25-post-1..3` (decision 15). `p25-post-5` is the pre for the paths A10c changed. Every run used
+the same kernel, so no control run was made. See
+[phase-25b-results.md](../experiments/phase-25b-results.md).
+
+| Exit | Outcome |
+| --- | --- |
+| 10 Removal | Met by items B1–B5 (notes 15–19): the fifteen identifiers are gone from `crates/` and `tests/model`, and `check-disallowed.sh`'s rule enforces it; `nexdb-column` is the delta log (`MemSchema`); the README and P1 criterion 3 are restated (row 37(a)); deleted lines: 111 files, 3 325 insertions, 13 762 deletions over `c523f29~1..cab8eaa`. |
+| 11 Generation B | Met by item B4 (note 18): manifest v7, payload 6, tags 1 and 7 invalid, v6 refused with nothing deleted, `.seg` files left alone (rows 36(a)–(d)). |
+| 12 Tests rewired | Met by items B1–B5 (notes 15–19): the fate of every test file in note 19; `prune_installs_under_saturation` replaces the saturation test and passed 50 consecutive workspace runs at `cab8eaa` (row 37(b)). |
+| 13 No regression | Met: paced p50s 0.844–0.993 ×, closed-loop ops/s 0.998 ×, every `lsm-reads` kind 0.941–1.002 × (column-primary point by key 0.844 ×, 1.000 × against `p25-post-5`), commit p50 0.967 ×, `facet-sel` forced paths on `sel_row` 0.819–1.041 × and `sel_col` 0.901–1.031 ×, Q2 and Q3 warm 1.015 × and 1.014 ×. **Missed: "criterion 4 still met"**, Q3 at 3.14 × DuckDB (3.02 × in 25a; Q2 met at 2.77 ×). Most of the rise is DuckDB's 1 ms timer (33 → 32 ms in two runs). The miss is carried by row 34(a) and needs the coordinator's confirmation (row 40). **Reported:** `wa-lsm-100` 124.9 and 148.4 with debt, against 120.8 and 147.2. The spread comes from in-window push-downs (≈ 10.5 each, 4–6 on both commits) and level-1 merges (≈ 3.5 each, 0 in 25a, 1–2 in 25b), net of the segment files removed (−2.75, or −5.6 with debt). Peak RSS is unchanged, except `wa-lsm-100`'s harness samples (1.30 ×) and the analytics loader's row 33(d) fixes (0.055 ×). |
+
+**What differed from the design.**
+- The bench was rewired in B1–B2 instead of B5 (row 35(a)). This also removed `wa-lsm-100`'s
+  column-aggregate reader, which made its readers 30 × busier. Decision 15(a) named only `items_p`.
+- The exit 12 saturation test counts `gc()` rounds per commit, not per call (row 37(b)).
+- The catch-up liveness defect found in B5 moved to P3 (row 37(d)).
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
@@ -3955,4 +3982,16 @@ the work item becomes `Reviewed`.
 
 ### Phase 25b
 
-Filled in at phase close.
+- **Name every workload difference a deletion causes, not only the deleted object.** Decision
+  15(a) named `items_p`. The rewiring also removed the reader that scanned it, so `wa-lsm-100`'s
+  readers made 30 × more operations and its peak RSS rose 1.30 × in harness sample vectors. Both
+  were explainable, but only after the run.
+- **Do not read a quantized figure from single runs.** `wa-lsm-100` moves ≈ 10.5 per in-window
+  push-down. Comparing one post run with one pre run suggested a 16 % rise where the medians differ
+  by 0.9 %. Report reported figures by source (WAL, flush, compaction kind, representation files),
+  as here, and gate them on equal work (Phase 26, row 38).
+- **A ratio to a millisecond-resolution timer needs its resolution stated in the gate.** Q3 is
+  within 1.4 % of 25a's NexDB time, but its DuckDB ratio moved 0.12 because DuckDB printed 32
+  instead of 33 ms.
+- **Deletion phases are cheap to measure and costly to test.** B6 took three runs and no
+  re-runs. The 50-consecutive-runs rule took about 10 h (row 37's process note).

@@ -314,5 +314,6 @@ Reported only; Phase 27 gates it with three runs (decision 7).
 
 ## Part B (Phase 25b)
 
-Pending: item B6 (`p25b-post-1..3` against `p25-post-1..3`, decision 15). The spec names
-`phase-25b-results.md` for these results; this section will link them.
+Item B6's results (`p25b-post-1..3` at `3ae6c65` against `p25-post-1..3`, decision 15) are in
+[phase-25b-results.md](phase-25b-results.md). Every no-regression gate of exit 13 is met. Q3
+stays above criterion 4's 3 × DuckDB (3.14 ×; NexDB's own Q3 1.014 ×), as in Part A.
