@@ -1,6 +1,6 @@
 # 0037. A storage policy driven by change volume
 
-- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
+- **Status:** Proposed (revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0014 decisions 4 (level-0 compaction) and 9 (size- and age-based
@@ -40,21 +40,33 @@ ADR 0014 decision 9 met it with the age rule.
 2. **Level 0 is merged into level 1 by bytes.** Let `n` be level 0's run count, `B0` its bytes
    and `O` the bytes of the level-1 runs overlapping its key hull.
    - **L0 → L1** (today's merge or trivial move) when `O = 0`, or `n ≥ l0_trigger` and
-     `B0 × l0_overlap_ratio ≥ O`. The default ratio is 1, set by the phase's picker simulation;
-     ratios within 5 % tie, and the smaller wins. Only this rule merges into level 1, so an L0 →
-     L1 merge costs at most `1 + l0_overlap_ratio` per level-0 byte.
+     `B0 × l0_overlap_ratio ≥ O`. The default ratio is **not fixed here**. A pre-registered
+     selection on the real picker chooses it from {1, 2, 4}: the lowest maximum cost over every
+     gated case and seed, with ratios within 5 % tied and the smaller winning. Only this rule
+     merges into level 1, so an L0 → L1 merge costs at most `1 + l0_overlap_ratio` per level-0
+     byte.
    - Otherwise, when `n ≥ l0_trigger`, a **tiered intra-L0 merge**: from the newest start whose
      contiguous group of at least `l0_trigger` runs has its largest at most 4 × its smallest,
      the maximal such group is merged into **one** level-0 run at its place. The output is never
      split at `run_target_bytes`. Today's drop rule applies: tombstones are kept unless no older
      run overlaps their range.
    - **Cap:** at `l0_stop − 2` runs with no group, the adjacent pair with the smallest sum is
-     merged within level 0, which keeps level 0 below the stall.
-   - **GC push-downs from level 0** happen as part of an L0 → L1 merge the byte rule allows, or
-     once when the tree is **idle by volume**: no flush of this tree for `checkpoint_wal_bytes`
-     of WAL. A tree that keeps flushing never pushes down outside the byte rule. A
-     tombstone-heavy run is never re-merged within level 0, which would keep its tombstones and
-     loop.
+     merged within level 0, into one run that is never split. The drop rule counts the older
+     level-0 runs outside the pair. After its steps level 0 holds at most `l0_stop − 2` runs.
+     Flushes that land during a long compaction can still reach the stall, which remains the
+     backstop.
+   - **GC push-downs from level 0** happen as part of an L0 → L1 merge the byte rule allows,
+     or when the tree is **idle by volume** and within a cost limit.
+     - **Idle:** this tree's part of the memtables holds no entry (work item 9's traffic flag,
+       kept, with its trivial-move exception), and there has been no write into or run-writing
+       flush of this tree for `checkpoint_wal_bytes` (C) of global WAL. The mark is in memory
+       and resets at open.
+     - **Cost limit:** the WAL appended since the tree's previous idle push-down is at least
+       `max(C, 4 × (B0 + O))`.
+
+     A trickle-written tree is therefore not idle. A tree that keeps flushing never pushes down
+     outside the byte rule. A tombstone-heavy run is never re-merged within level 0, which would
+     keep its tombstones and loop.
    - **Picker priority:** level 0's score is `B0 × r / O` under the byte rule, `n / l0_trigger`
      with a group or at the cap, and 0 otherwise, so level 0 without a group blocks neither
      deeper levels nor GC.
@@ -69,12 +81,16 @@ ADR 0014 decision 9 met it with the age rule.
    - **Clock independence:** the same commit sequence, driven deterministically and holding no
      pin across commits (pin ages read the clock), writes byte-identical run, system, index and
      manifest totals whether the simulated clock advances 1 ms or 1 s per commit.
-   - **Cost:** a picker simulation reports bytes rewritten per flushed byte (intra-L0 plus
-     L0 → L1 output bytes) for uniform and varying flushes of 64 KiB to 16 MB, against a fixed
-     level-1 overlap of 32, 40 and 48 MiB. It must be at most 8 everywhere at the default ratio,
-     and it chooses the ratio. Below 64 KiB the cost grows with `log(O / f)`.
+   - **Cost:** a simulation over the real picker reports bytes rewritten per flushed byte
+     (intra-L0 plus L0 → L1 output bytes) as a distribution over 10 seeds.
+     - It covers uniform and varying flushes of 64 KiB to 16 MB, each case run to 50 × `O`
+       flushed bytes, against a fixed level-1 overlap of 32, 40 and 48 MiB.
+     - The chosen ratio's maximum must be at most 8; otherwise the phase stops for a decision.
+     - Adversarial size streams cost about `log2(O / f)` and are reported, not gated. Below
+       64 KiB the cost grows with `log(O / f)`.
    - **Reclamation:** a table whose rows were all deleted reclaims its space once it has been
-     idle for `checkpoint_wal_bytes` of WAL.
+     idle for `checkpoint_wal_bytes` of WAL. A table written once per 1.05 C makes no idle
+     push-down.
 
 ## Alternatives considered
 

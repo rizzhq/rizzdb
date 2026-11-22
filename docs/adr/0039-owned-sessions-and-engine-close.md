@@ -1,6 +1,6 @@
 # 0039. Owned sessions and the engine's close
 
-- **Status:** Proposed (revised after the Phase 26 spec's review round 1, 2026-11-22)
+- **Status:** Proposed (revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
@@ -27,13 +27,19 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
 2. **`Session`** (`Clone + Send + Sync + 'static`, from `Engine::session()`) holds
    `Arc<EngineInner>`. It offers `begin`, `begin_read_only`, `read_at`, `sync` and `is_closed`.
    DDL and maintenance stay on `Engine`.
-3. **Close.** `Engine::drop` sets `closed`, then takes a **storage gate** exclusively, then stops
-   the tasks and seals the WAL inside the commit section, as today.
-   - The gate is a reader-writer lock taken before any other engine lock. Every storage, help,
-     checkpoint and `maintain()` step holds its shared side, and acquires it only after reading
-     `closed` as false. So a step in flight at the close finishes before the seal, none starts
-     after it, and the close is not starved. The wait is bounded by one step's work (ADR 0019) or
-     one checkpoint.
+3. **Close.** `Engine::drop` sets `closed`, takes a **storage gate** exclusively and releases it
+   at once (a barrier), then stops the tasks and seals the WAL inside the commit section, as
+   today, and then sets `sealed`.
+   - **The gate** is a reader-writer lock at rank 0. Its shared side is taken only at outermost
+     entry points: task steps, a committer's help, and the public maintenance and checkpoint
+     calls. A thread-local flag lets nested entry points skip it, since a nested read lock behind
+     a waiting writer would deadlock. It is never taken while an engine lock is held.
+   - An entry point acquires the shared side only after reading `closed` as false, and re-reads
+     it once acquired. So a step in flight at the close finishes before the barrier passes, and
+     one acquiring after it leaves. The close is not starved, and it waits at most one step's
+     work (ADR 0019) or one checkpoint.
+   - **Holding the exclusive side across `stop_tasks` would deadlock.** A task blocked on the
+     shared side behind the writer would be joined by `stop_tasks`, hence the barrier.
    - A committer reads `closed` inside the commit section before it is assigned a timestamp. If
      it is set, the commit returns `Error::Closed` and appends nothing. The section orders the
      check against the seal, so no frame follows the seal.
@@ -43,9 +49,11 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
      steps and `maintain()` check it first.
    - Waits for work only a task would finish (the coverage wait and `wait_index_ready`) return
      `Closed` instead of running to their deadline.
-   - `Session::begin*` returns `Closed` after the close. `Session::sync` returns
-     `Ok(durable_ts)` without syncing (the seal synced every commit), or `Poisoned` if the seal
-     failed.
+   - `Session::begin*` returns `Closed` after the close.
+   - `Session::sync` returns `Ok(durable_ts)` without syncing only once `sealed` is set, and syncs
+     normally before that. It returns `Poisoned` if the seal failed.
+   - `EngineInner::sync` and the flush's durable hook never short-circuit, so a flush in flight
+     during the close still makes its data durable before it installs.
    - A live transaction's reads keep working until it drops; no task runs any more, and nothing
      deletes files.
 4. **The directory lock (ADR 0038) belongs to `EngineInner`** and is released when the last
