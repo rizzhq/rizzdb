@@ -1,6 +1,6 @@
 # 0007. Column representation: segments at T0 with delta merge by RowId
 
-- **Status:** Accepted (2026-11-01, with the Phase 4 spec)
+- **Status:** Superseded by [ADR 0035](0035-resident-projections-retired.md) (2026-11-22); accepted 2026-11-01, with the Phase 4 spec
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-4
 - **Related:** ADR 0003, ADR 0005, ADR 0006, ADR 0012, README invariants 1 and 5, README "Snapshot-aware column reads", open questions 4 and 5
