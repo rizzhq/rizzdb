@@ -88,8 +88,8 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
 4. **P2 criterion 6 on GCP** (closes P1 criterion 5's rate dependence).
    - **Gate (Phase 18's target, unchanged):** write amplification at 100 commits/s, debt
      included, is at most **10 × WAL-only**, as the median of `p26-post-1..3`.
-   - **The protocol is the user's choice** (open question 1). The recommended protocol is
-     equal work: `wa-eq-100` commits the same 600 000 transactions at 100 commits/s that
+   - **The protocol is equal work, the user's choice** (2026-11-22, decision log row 38; was
+     open question 1): `wa-eq-100` commits the same 600 000 transactions at 100 commits/s that
      `wa-eq` commits at the default rate (≈ 1 000 commits/s), and both must also be within
      **1.2 ×** of each other ("follows change at every rate").
    - **Reported in every protocol:** the 600-s `wa-lsm-100` (P1's protocol, comparable with
@@ -636,8 +636,7 @@ At decision log row 25's rates (`c3-standard-4-lssd` Spot, $0.08–0.09 an hour)
   moves its results, the coordinator re-points exit 9 before `p26-post-1`.
 - The criterion-6 runs stay on `SimVfs` (row 4: a byte ratio); `backup-*` and `recovery-lsm` run
   on the real disks.
-- If open question 1 chooses (a) or (c), `wa-eq-100` is dropped from both suites, which saves
-  ≈ $0.4.
+- The user chose protocol (b), so `wa-eq-100` and `wa-eq` run in both suites (≈ $0.4).
 
 ### References
 
@@ -771,7 +770,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 
 ## Open questions
 
-1. **Protocol of criterion 6 at 100 commits/s** (the user's: decision log row 6 forbids an agent
+1. **Decided by the user on 2026-11-22: (b), equal work** (decision log row 38). **Protocol of criterion 6 at 100 commits/s** (the user's: decision log row 6 forbids an agent
    from changing how a target is measured after seeing data; this spec was written after
    `p25-post`'s 600-s figure). The target, ≤ 10 × WAL-only at 100 commits/s with debt, is the
    same in every option.
@@ -853,9 +852,8 @@ model, the backup's hold, and the crash campaigns.
 - **Removing the age rule moves ADR 0017's guarantee** from time to memory. A quiet table under a
   long read-only pin keeps its memtable until the WAL rule fires. The write buffer's budget rule
   bounds the memory.
-- **Open question 1 may leave criterion 6 missed.** Under protocol (a) the miss is expected and
-  recorded; the mechanism (a drain charged to little change) is then the input for the P2
-  review.
+- **Criterion 6 may still be missed under equal work.** The expectation (≈ 6–7 ×) is a model;
+  a miss is recorded, and the 600-s figure is reported next to the gate either way.
 - **Hard links share inodes.** A link is safe only for files that are never written again. Every
   exported kind is write-once (runs, `.sys`, `.idx`, `.tbl`, sealed segments; segments are never
   reused, row 36(b)). The active segment and manifests are never exported.
