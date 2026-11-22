@@ -250,7 +250,11 @@ fn extend_replica(n: usize, chunk: usize, batch: usize) -> f64 {
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> ScanCosts {
     // A directory that already holds the table (an earlier run's) is reused.
-    let reuse = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some());
+    // `LOCK` alone (left by a failed open) is not a table.
+    let reuse = std::fs::read_dir(dir).is_ok_and(|d| {
+        d.flatten()
+            .any(|e| e.file_name() != std::ffi::OsStr::new(nexdb_log::LOCK_FILE))
+    });
     if reuse {
         println!("scan-costs: reusing the table in {}", dir.display());
     } else {

@@ -539,6 +539,8 @@ fn lsm_reads_unsettled_completes() {
     );
     let by_key = &reports[0].reads["point by key"];
     assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON);
+    // Unsettled: the reads see a non-empty level 0 (no settle, no flushing checkpoint).
+    assert!(reports[0].shape.0[0] > 0, "{:?}", reports[0].shape);
 }
 
 /// Phase 26 (item 26a/0, exit 1): the `manifest-install` command measures both cases.
