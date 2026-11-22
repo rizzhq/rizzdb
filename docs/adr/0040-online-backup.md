@@ -1,6 +1,6 @@
 # 0040. Online backup: a held manifest, exported immutable files and a sealed WAL tail
 
-- **Status:** Proposed (revised after the Phase 26 spec's review rounds 1–2, 2026-11-22)
+- **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–2, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),

@@ -1,13 +1,14 @@
 # Phase 26 — Operations base
 
-- **Status:** Draft (2026-11-22), revised after agent review round 1 (1 high, 9 medium, 12 low;
+- **Status:** Approved (2026-11-22) by the coordinator after three agent review rounds (decision
+  log row 39); not started. Revised after agent review round 1 (1 high, 9 medium, 12 low;
   verdict "approvable after fixes, no redesign"), and after round 2 (0 high, 4 medium, 9 low;
   verdict "approvable after fixes"), and after the focused round 3 (1 high, 4 medium, 5 low;
   verdict "approvable after fixes"). Every finding is resolved in the [Review log](#review-log);
   see [Review rounds](#review-rounds). The open question was decided by the user (protocol (b),
   decision log row 38).
 - **Plan section:** [`docs/p2-plan.md#phase-26--operations-base`](../p2-plan.md)
-- **ADRs (new, Proposed):**
+- **ADRs (new, Accepted 2026-11-22):**
   - [0036](../adr/0036-manifest-edit-log.md): the manifest as an edit log (format generation C,
     manifest v8). On acceptance it amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2",
     install order).

@@ -1,6 +1,6 @@
 # 0039. Owned sessions and the engine's close
 
-- **Status:** Proposed (revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
+- **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
