@@ -1,0 +1,60 @@
+# 0039. Owned sessions and the engine's close
+
+- **Status:** Proposed
+- **Date:** 2026-11-22
+- **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
+- **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
+  hold), ADR 0023 (sealing the WAL on close), ADR 0038 (the lock's lifetime); README invariants 2
+  and 3; architecture review P11
+
+## Context
+
+`Txn<'e>` holds `&'e EngineInner` (`crates/nexdb-txn/src/txn.rs:88-89`), and `Engine::begin`
+returns `Txn<'_>` (`accessors.rs:168-203`). A transaction cannot outlive a borrow of the
+`Engine`, so it cannot be stored in a connection object, moved to a spawned thread, or held
+across calls of a server. The rest of the transaction state is already owned: the snapshot pin
+holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
+
+`Engine` wraps `Arc<EngineInner>`. Its `Drop` stops the tasks and seals the WAL
+(`lib.rs:256-262`, `maintenance.rs:196-213`, `lib.rs:761-768`). Background tasks hold a
+`Weak<EngineInner>` (`lib.rs:286-296`).
+
+## Decision
+
+1. **`Txn<'e>` holds an `EngineRef<'e>`**, either `Borrowed(&'e EngineInner)` or
+   `Shared(Arc<EngineInner>)`, which dereferences to `EngineInner`. `Engine::begin` and the
+   borrowed API are unchanged. `OwnedTxn = Txn<'static>`.
+2. **`Session`** (`Clone + Send + Sync + 'static`, from `Engine::session()`) holds
+   `Arc<EngineInner>`. It offers `begin`, `begin_read_only`, `read_at`, `sync` and `is_closed`.
+   DDL and maintenance stay on `Engine`.
+3. **Close.** `Engine::drop` sets `closed`, stops the tasks, then seals the WAL inside the commit
+   section, as today.
+   - A committer reads `closed` inside the commit section before it is assigned a timestamp. If
+     it is set, the commit returns `Error::Closed` and appends nothing. The section orders the
+     check against the seal, so no frame follows the seal.
+   - `Session::begin*` returns `Closed` after the close.
+   - A live transaction's reads keep working until it drops; no task runs any more, and nothing
+     deletes files.
+4. **The directory lock (ADR 0038) belongs to `EngineInner`** and is released when the last
+   `Arc` drops, that is, after the last session and transaction. Another process cannot open the
+   directory while a stale transaction still reads its files.
+5. **Pins of owned transactions** follow ADR 0017's age limits unchanged.
+
+## Alternatives considered
+
+- **A separate `OwnedTxn` type.** It would duplicate the transaction's code (≈ 2 100 lines) and
+  every `Reader` implementation.
+- **A generic handle parameter** (`Txn<H: Deref<Target = EngineInner>>`). It is zero-cost, but it
+  changes the 85 `Txn<'…>` sites outside `txn.rs` and every signature that names a transaction.
+- **Keep the engine alive until the last session** (no close on `Engine::drop`). Dropping the
+  handle would then no longer close the database, and tasks would need strong references.
+- **Close waits for sessions to end.** A forgotten transaction would hang the close.
+
+## Consequences
+
+- A server (P3) can hold owned transactions per connection, and tests can move them between
+  threads.
+- Each access to the engine through a transaction pays one enum branch. The commit p50 gate
+  checks it.
+- `BatchStream<'t>` still borrows its transaction. An owned stream is P3 server work.
+- A loom model of commit against close joins the definition of done.
