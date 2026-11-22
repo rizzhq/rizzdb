@@ -17,7 +17,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0004](0004-timestamps-and-identifiers.md) | Timestamps and identifiers | Accepted |
 | [0005](0005-snapshot-isolation-first-committer-wins.md) | Snapshot isolation with first-committer-wins | Accepted |
 | [0006](0006-snapshot-registry-and-gc-horizon.md) | Snapshot registry and GC horizon | Accepted |
-| [0007](0007-column-segments-with-delta-merge.md) | Column segments at T0 with delta merge by RowId | Accepted |
+| [0007](0007-column-segments-with-delta-merge.md) | Column segments at T0 with delta merge by RowId | Superseded by 0035 |
 | [0008](0008-bitmap-index-candidate-superset.md) | Bitmap index as candidate superset with recheck | Accepted |
 | [0009](0009-own-batch-type-arrow-later.md) | Own lightweight batch type; Arrow and DataFusion later | Accepted |
 | [0010](0010-p0-data-types.md) | Data types for P0 | Accepted |
@@ -45,7 +45,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0032](0032-filtered-facet-counts-and-bitmap-selection.md) | Filtered facet counts and bitmap selection in the planner | Accepted (Phase 24) |
 | [0033](0033-multi-column-bitmap-indexes-and-bands.md) | Bitmap indexes over several columns, and numeric bands | Accepted (Phase 24b) |
 | [0034](0034-column-run-format-v2-and-no-merge-scan.md) | Column run format 2: row groups, typed encodings and a scan that merges only overlaps | Accepted (Phase 25a) |
-| [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Proposed (Phase 25b) |
+| [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Accepted (Phase 25b) |
 | [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Accepted (Phase 26a) |
 | [0037](0037-change-driven-storage-policy.md) | A storage policy driven by change volume | Accepted (Phase 26a) |
 | [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Proposed (Phase 26a/26b) |
