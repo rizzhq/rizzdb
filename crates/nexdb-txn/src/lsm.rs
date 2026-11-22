@@ -992,6 +992,8 @@ pub struct LsmStatus {
     /// (the block cache's unit; `row_run_bytes / row_blocks` is the average block's file
     /// bytes, metadata included).
     pub row_blocks: usize,
+    /// Phase 26 (item 26a/0): level 0's run file bytes, row tree and key tree.
+    pub level0_bytes: [u64; 2],
 }
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
@@ -1775,6 +1777,10 @@ impl LsmAuthority {
             index_trees: index_levels.len(),
             index_runs: index_levels.iter().map(Levels::run_count).sum(),
             corrupt_index_trees,
+            level0_bytes: [
+                root.version.rows().level_bytes(0),
+                root.version.keys().level_bytes(0),
+            ],
         }
     }
 

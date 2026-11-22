@@ -12,6 +12,7 @@ pub mod disk;
 pub mod eshop;
 pub mod experiments;
 pub mod ltm;
+pub mod manifest_install;
 pub mod peak;
 pub mod scan_costs;
 pub mod shadow;

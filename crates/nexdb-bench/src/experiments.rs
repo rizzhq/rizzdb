@@ -596,6 +596,16 @@ pub struct LatencyOptions {
     /// so the window starts at another point of the level-0 cycle (code review of work item 9,
     /// M3: with `K = 0` every run starts with three level-0 runs per tree).
     pub l0_phase: usize,
+    /// Phase 26 (item 26a/0, exit 4's equal work): `--commits N` ends the window after exactly
+    /// `N` committed write transactions instead of after the window's duration.
+    pub commits: Option<usize>,
+    /// Phase 26 (finding M1): `--checkpoint-commits N`, a harness checkpoint after every `N`
+    /// committed transactions instead of every `checkpoint_every`; the window's due ones are
+    /// caught up before the window closes, so a run of `C` commits runs `C / N` of them.
+    pub checkpoint_commits: Option<usize>,
+    /// Phase 26 (finding M1): `--gc-commits N`, an `Engine::gc` round after every `N`
+    /// committed transactions instead of every 100 ms (caught up like the checkpoints).
+    pub gc_commits: Option<usize>,
 }
 
 impl Default for LatencyOptions {
@@ -605,7 +615,90 @@ impl Default for LatencyOptions {
             segment_size: None,
             checkpoint_every: Duration::from_secs(10),
             l0_phase: 0,
+            commits: None,
+            checkpoint_commits: None,
+            gc_commits: None,
         }
+    }
+}
+
+/// Bytes written per source (Phase 26 item 26a/0; exit 4's "bytes per source"): a snapshot of
+/// the counters, or (from [`ByteSources::since`]) the bytes between two snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByteSources {
+    /// WAL segments (`wal-*`).
+    pub wal: u64,
+    /// Run bytes flushes installed.
+    pub flush: u64,
+    /// Run bytes compactions installed, per kind: merge, trivial move (0), GC rewrite,
+    /// push-down.
+    pub merge_by_kind: [u64; 4],
+    /// Every `.run` file's appended bytes (flushes and compactions, installed or not).
+    pub run: u64,
+    /// System files (`.sys`: checkpoints' catalog and history).
+    pub sys: u64,
+    /// Persisted index files (`.idx`).
+    pub idx: u64,
+    /// Full-state table files (`.tbl`; reference tables only).
+    pub tbl: u64,
+    /// Manifests (`MANIFEST-*`).
+    pub manifest: u64,
+}
+
+impl ByteSources {
+    /// The counters now.
+    pub fn take(engine: &Engine, vfs: &SimVfs) -> Self {
+        let s = engine.lsm_stats();
+        Self {
+            wal: vfs.appended_bytes("wal-"),
+            flush: s.flush_bytes,
+            merge_by_kind: s.compaction_bytes_by_kind,
+            run: vfs.appended_bytes_ending(".run"),
+            sys: vfs.appended_bytes_ending(".sys"),
+            idx: vfs.appended_bytes_ending(".idx"),
+            tbl: vfs.appended_bytes_ending(".tbl"),
+            manifest: vfs.appended_bytes("MANIFEST-"),
+        }
+    }
+
+    /// The bytes written since `before`.
+    #[must_use]
+    pub fn since(&self, before: &Self) -> Self {
+        Self {
+            wal: self.wal - before.wal,
+            flush: self.flush - before.flush,
+            merge_by_kind: std::array::from_fn(|i| self.merge_by_kind[i] - before.merge_by_kind[i]),
+            run: self.run - before.run,
+            sys: self.sys - before.sys,
+            idx: self.idx - before.idx,
+            tbl: self.tbl - before.tbl,
+            manifest: self.manifest - before.manifest,
+        }
+    }
+}
+
+/// One sample of level 0 during a latency run (Phase 26 item 26a/0: "L0's run count and bytes
+/// over time").
+#[derive(Clone, Copy, Default)]
+pub struct Level0Sample {
+    /// Seconds since the window started.
+    pub second: u64,
+    /// Transactions committed so far in the window.
+    pub commits: usize,
+    /// Level-0 runs of the row tree and of the key tree.
+    pub runs: [usize; 2],
+    /// Level-0 bytes of the row tree and of the key tree.
+    pub bytes: [u64; 2],
+}
+
+impl std::fmt::Debug for Level0Sample {
+    /// One line: `t=10s commits=9876 rows 3 runs 123456 B keys 3 runs 34567 B`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "t={}s commits={} rows {} runs {} B keys {} runs {} B",
+            self.second, self.commits, self.runs[0], self.bytes[0], self.runs[1], self.bytes[1]
+        )
     }
 }
 
@@ -1014,6 +1107,27 @@ pub struct Latencies {
     pub anatomy: AnatomyReport,
     /// LSM storage figures during the run (`None` for the reference authority).
     pub lsm: Option<LsmLine>,
+    /// Phase 26 (item 26a/0): write transactions committed in the window (with `--commits N`
+    /// exactly `N`).
+    pub commits: usize,
+    /// Phase 26 (finding M1): the harness's checkpoints and `Engine::gc` rounds in the window
+    /// (equal counts are part of exit 4's equal-work protocol).
+    pub harness_checkpoints_gc: [u64; 2],
+    /// Phase 26 (item 26a/0): bytes per source written in the window.
+    pub window_bytes: ByteSources,
+    /// Phase 26 (item 26a/0): bytes per source written by the debt step (LSM tables only).
+    pub debt_bytes: Option<ByteSources>,
+    /// Phase 26 (finding M2): exit 4's statistic `r`, `write_amplification_with_debt ÷
+    /// write_amplification[0]` (LSM tables only).
+    pub with_debt_over_wal: Option<f64>,
+    /// Phase 26 (item 26a/0): level 0 every 10 s of the window (LSM tables only).
+    pub level0: Vec<Level0Sample>,
+    /// Of `level0`, the most runs in one tree and the most bytes in one tree.
+    pub level0_max: (usize, u64),
+    /// Phase 26 (exit 11, decision log row 33(d)): at the window's end, open handles of run
+    /// files (`SimVfs`), the runs the published roots name, and the handles per million loaded
+    /// rows.
+    pub open_run_handles: (usize, usize, f64),
 }
 
 /// LSM storage figures of a latency run (Phase 13b item 8), deltas over the measurement
@@ -1030,6 +1144,8 @@ pub struct LsmLine {
     pub run_bytes_per_wal_byte: f64,
     /// Stalled commits, stall timeouts, stall p99 / max bucket upper bound.
     pub stalls: (u64, u64, Duration, Duration),
+    /// Phase 26 (round 3 L1): the total stall time.
+    pub stall_time: Duration,
     /// Help calls, helper checkpoints (no executor in this run: expected 0).
     pub help: [u64; 2],
     /// Non-WAL `Vfs` operations inside the commit section (release builds count them;
@@ -1096,6 +1212,7 @@ impl LsmLine {
                 histogram_quantile(&stall, 0.99),
                 max_bucket,
             ),
+            stall_time: Duration::from_nanos(a.stall_nanos - before.stall_nanos),
             help: [
                 a.help_calls - before.help_calls,
                 a.help_checkpoints - before.help_checkpoints,
@@ -1364,9 +1481,15 @@ pub fn latency_with(
     let reps0 = engine.checkpoint_stats();
     let rep_bytes = |s: &nexdb_log::checkpoint::CheckpointStats| s.index_bytes - reps0.index_bytes;
     let manifest0 = vfs.appended_bytes("MANIFEST-");
+    let sources0 = ByteSources::take(&engine, &vfs);
     let done = AtomicBool::new(false);
     let logical = AtomicUsize::new(0);
     let commits = AtomicUsize::new(0);
+    // Phase 26 (`--commits N`): write transactions begun and not refunded; a writer begins one
+    // only while fewer than `N` are, and refunds it if it commits nothing, so exactly `N`
+    // commit.
+    let issued = AtomicUsize::new(0);
+    let harness = Mutex::new(([0u64; 2], Vec::<Level0Sample>::new()));
     let samples: Mutex<BTreeMap<&'static str, Vec<Duration>>> = Mutex::new(BTreeMap::new());
     let not_covered: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     let pins: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
@@ -1387,14 +1510,21 @@ pub fn latency_with(
     let sync_stats = engine.sync_stats();
     std::thread::scope(|scope| {
         for w in 0..2u64 {
-            let (record, done, logical, commits, zipf, next_id) =
-                (&record, &done, &logical, &commits, &zipf, &next_id);
+            let (record, done, logical, commits, zipf, next_id, issued) =
+                (&record, &done, &logical, &commits, &zipf, &next_id, &issued);
             let engine = &engine;
             scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed * 10 + w);
                 let interval = Duration::from_secs_f64(2.0 / commit_rate);
                 let mut intended = Instant::now();
                 while !done.load(Ordering::Acquire) {
+                    if let Some(n) = opts.commits
+                        && issued.fetch_add(1, Ordering::AcqRel) >= n
+                    {
+                        // The other writer holds the last ones (it refunds or commits them).
+                        issued.fetch_sub(1, Ordering::AcqRel);
+                        break;
+                    }
                     intended += interval;
                     if let Some(wait) = intended.checked_duration_since(Instant::now()) {
                         std::thread::sleep(wait);
@@ -1434,7 +1564,10 @@ pub fn latency_with(
                         || sync_stats.maintenance_episodes.load(Ordering::Relaxed) != episodes;
                     if let Ok(Some(_)) = result {
                         logical.fetch_add(bytes, Ordering::Relaxed);
-                        commits.fetch_add(1, Ordering::Relaxed);
+                        let c = commits.fetch_add(1, Ordering::AcqRel) + 1;
+                        if opts.commits.is_some_and(|n| c >= n) {
+                            done.store(true, Ordering::Release);
+                        }
                         record("write txn (from intended start)", intended.elapsed());
                         if single_row {
                             record("single-row commit() call", commit_call);
@@ -1447,6 +1580,8 @@ pub fn latency_with(
                                 commit_call,
                             );
                         }
+                    } else if opts.commits.is_some() {
+                        issued.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
             });
@@ -1503,8 +1638,38 @@ pub fn latency_with(
             let (mut last_sample, mut last_versions, mut last_ckpt) = (now, now, now);
             let mut last_pin = now;
             let mut last_window = now;
-            while started.elapsed() < window {
+            let mut last_level0 = now;
+            // Harness checkpoints and gc rounds so far (Phase 26, finding M1).
+            let (mut checkpoints, mut gc_rounds) = (0u64, 0u64);
+            let due = |every: Option<usize>, done: u64| {
+                every.is_some_and(|k| {
+                    commits.load(Ordering::Acquire) as u64 >= (done + 1) * k as u64
+                })
+            };
+            let checkpoint = |checkpoints: &mut u64| {
+                let t = Instant::now();
+                engine.checkpoint().expect("checkpoint");
+                record("checkpoint", t.elapsed());
+                *checkpoints += 1;
+            };
+            let level0 = || {
+                let s = engine.lsm_status(ITEMS).unwrap_or_default();
+                Level0Sample {
+                    second: started.elapsed().as_secs(),
+                    commits: commits.load(Ordering::Acquire),
+                    runs: [s.row_runs[0], s.key_runs[0]],
+                    bytes: s.level0_bytes,
+                }
+            };
+            let mut samples = Vec::new();
+            while !done.load(Ordering::Acquire)
+                && (opts.commits.is_some() || started.elapsed() < window)
+            {
                 std::thread::sleep(Duration::from_millis(10));
+                if opts.storage.is_lsm() && last_level0.elapsed() >= Duration::from_secs(10) {
+                    samples.push(level0());
+                    last_level0 = Instant::now();
+                }
                 if last_window.elapsed() >= Duration::from_secs(1) {
                     anatomy_windows.lock().expect("anatomy").push((
                         started.elapsed().as_secs(),
@@ -1535,8 +1700,15 @@ pub fn latency_with(
                 }
                 if last_sample.elapsed() >= Duration::from_millis(100) {
                     validator.drain();
-                    engine.gc();
+                    if opts.gc_commits.is_none() {
+                        engine.gc();
+                        gc_rounds += 1;
+                    }
                     last_sample = Instant::now();
+                }
+                if due(opts.gc_commits, gc_rounds) {
+                    engine.gc();
+                    gc_rounds += 1;
                 }
                 // Counting versions walks the row store under its read lock, which delays
                 // commits; sample it once a second and report how long it holds the lock.
@@ -1547,15 +1719,31 @@ pub fn latency_with(
                     backlogs.lock().expect("backlogs").push(versions);
                     last_versions = Instant::now();
                 }
-                if !opts.checkpoint_every.is_zero() && last_ckpt.elapsed() >= opts.checkpoint_every
+                if opts.checkpoint_commits.is_some() {
+                    if due(opts.checkpoint_commits, checkpoints) {
+                        checkpoint(&mut checkpoints);
+                    }
+                } else if !opts.checkpoint_every.is_zero()
+                    && last_ckpt.elapsed() >= opts.checkpoint_every
                 {
-                    let t = Instant::now();
-                    engine.checkpoint().expect("checkpoint");
-                    record("checkpoint", t.elapsed());
+                    checkpoint(&mut checkpoints);
                     last_ckpt = Instant::now();
                 }
             }
             done.store(true, Ordering::Release);
+            // The window's due commit-driven rounds, so their counts are `commits / N`.
+            while due(opts.gc_commits, gc_rounds) {
+                engine.gc();
+                gc_rounds += 1;
+            }
+            while due(opts.checkpoint_commits, checkpoints) {
+                checkpoint(&mut checkpoints);
+            }
+            if opts.storage.is_lsm() {
+                samples.push(level0());
+            }
+            validator.drain();
+            *harness.lock().expect("harness") = ([checkpoints, gc_rounds], samples);
         });
     });
     drop(rolling);
@@ -1637,6 +1825,26 @@ pub fn latency_with(
         let rechecked = engine.index_stats().rechecked.load(Ordering::Relaxed) - rechecked0;
         out.rechecks_per_index_query = rechecked as f64 / answered.max(1) as f64;
     }
+    out.commits = commits.load(Ordering::Acquire);
+    let (counts, level0) = harness.into_inner().expect("harness");
+    out.harness_checkpoints_gc = counts;
+    out.level0_max = level0.iter().fold((0, 0), |(r, b), s| {
+        (
+            r.max(s.runs[0]).max(s.runs[1]),
+            b.max(s.bytes[0]).max(s.bytes[1]),
+        )
+    });
+    out.level0 = level0;
+    out.window_bytes = ByteSources::take(&engine, &vfs).since(&sources0);
+    {
+        let roots = engine.lsm_status(ITEMS).map_or(0, |s| {
+            s.row_runs.iter().chain(&s.key_runs).sum::<usize>() + s.index_runs
+        });
+        let handles = vfs.open_handles_ending(".run");
+        #[allow(clippy::cast_precision_loss)]
+        let per_million = handles as f64 * 1e6 / rows.max(1) as f64;
+        out.open_run_handles = (handles, roots, per_million);
+    }
     if opts.storage.is_lsm() {
         out.lsm = Some(LsmLine::since(
             &lsm0.0,
@@ -1644,6 +1852,7 @@ pub fn latency_with(
             &engine,
             vfs.appended_bytes("wal-") - wal0,
         ));
+        let debt0 = ByteSources::take(&engine, &vfs);
         // The window's owed work (exit criterion 11): flush the memtables, drain level 0,
         // settle; the files and manifests written meanwhile count against the window.
         let files0 = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-");
@@ -1659,6 +1868,7 @@ pub fn latency_with(
         settle_storage(&engine);
         engine.checkpoint().expect("checkpoint");
         let debt = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-") - files0;
+        out.debt_bytes = Some(ByteSources::take(&engine, &vfs).since(&debt0));
         let runs1 = engine.lsm_stats();
         out.debt_run_bytes = Some([
             runs1.row_tree_bytes - runs0.row_tree_bytes,
@@ -1670,6 +1880,9 @@ pub fn latency_with(
             let logical = logical.load(Ordering::Relaxed).max(1) as f64;
             out.write_amplification_with_debt =
                 Some(out.write_amplification[1] + debt as f64 / logical);
+            out.with_debt_over_wal = out
+                .write_amplification_with_debt
+                .map(|d| d / out.write_amplification[0].max(f64::MIN_POSITIVE));
         }
     }
     out.locks = lock_lines(&locks0, engine.lock_stats());
@@ -1892,12 +2105,30 @@ pub struct ReadsReport {
 /// # Panics
 ///
 /// On engine errors.
-#[allow(clippy::too_many_lines)]
 pub fn lsm_reads(
     rows: i64,
     ops: usize,
     seed: u64,
     storage: nexdb_txn::RowStorage,
+) -> Vec<ReadsReport> {
+    lsm_reads_with(rows, ops, seed, storage, false)
+}
+
+/// [`lsm_reads`]; with `unsettled` (Phase 26 item 26a/0, `lsm-reads --unsettled`, finding M4)
+/// `rows / 10` updates of random present keys follow the settled load (1 000 per commit),
+/// and the kinds read that state with no settle and no flushing checkpoint after the updates:
+/// level 0 as the storage policy left it (the run names end in ` unsettled`).
+///
+/// # Panics
+///
+/// On engine errors.
+#[allow(clippy::too_many_lines)]
+pub fn lsm_reads_with(
+    rows: i64,
+    ops: usize,
+    seed: u64,
+    storage: nexdb_txn::RowStorage,
+    unsettled: bool,
 ) -> Vec<ReadsReport> {
     let vfs = Arc::new(SimVfs::new(seed));
     let config = || {
@@ -1936,15 +2167,41 @@ pub fn lsm_reads(
         settle_storage(&engine);
         engine.checkpoint_flushing().expect("checkpoint");
     }
+    if unsettled {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed * 17 + 3);
+        let n = usize::try_from(rows / 10).expect("fits");
+        let mut done = 0;
+        while done < n {
+            let mut tx = engine.begin();
+            for _ in 0..1_000.min(n - done) {
+                // A present key (every tenth was deleted above).
+                let key = loop {
+                    let k = rng.random_range(0..rows);
+                    if k % 10 != 0 {
+                        break k;
+                    }
+                };
+                if let Some((rid, old)) = tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read") {
+                    let mut values = old.values().to_vec();
+                    values[2] = Value::Int64(rng.random_range(0..1_000_000));
+                    tx.update(ITEMS, rid, nexdb_core::Row::new(values))
+                        .expect("update");
+                }
+                done += 1;
+            }
+            tx.commit().expect("update commit");
+        }
+    }
     drop(engine);
     assert!(executor.panics().is_empty());
+    let suffix = if unsettled { " unsettled" } else { "" };
     let mut reports = [
         ReadsReport {
-            run: format!("{storage:?} cold"),
+            run: format!("{storage:?} cold{suffix}"),
             ..ReadsReport::default()
         },
         ReadsReport {
-            run: format!("{storage:?} warm"),
+            run: format!("{storage:?} warm{suffix}"),
             ..ReadsReport::default()
         },
     ];

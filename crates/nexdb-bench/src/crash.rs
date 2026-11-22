@@ -1872,6 +1872,9 @@ pub struct RecoveryOpen {
     pub load: Duration,
     /// Loaded dirty-set rows settled at the end of replay, and the settle time.
     pub settle: (u64, Duration),
+    /// Phase 26 (exit 11, decision log row 33(d)): open handles of run files once the index
+    /// covered, and per million loaded rows.
+    pub open_run_handles: (usize, f64),
 }
 
 /// [`recovery_loaded_vs_rebuilt`]'s figures (Phase 14 exit criterion 3).
@@ -1891,7 +1894,13 @@ pub struct LoadedRecovery {
     pub ratio: f64,
 }
 
-fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> RecoveryOpen {
+fn open_and_cover(
+    vfs: &SimVfs,
+    seed: u64,
+    load: bool,
+    storage: RowStorage,
+    rows: i64,
+) -> RecoveryOpen {
     let config = EngineConfig {
         row_storage: storage,
         test: TestHooks {
@@ -1902,7 +1911,7 @@ fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> R
     };
     let crashed = vfs.crash(seed);
     let t = Instant::now();
-    let engine = Engine::open(Arc::new(crashed), config).expect("recover");
+    let engine = Engine::open(Arc::new(crashed.clone()), config).expect("recover");
     let open = t.elapsed();
     let ts = engine.visible_ts();
     let wait = Duration::from_secs(600);
@@ -1913,7 +1922,11 @@ fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> R
         .index_stats()
         .builds
         .load(std::sync::atomic::Ordering::Relaxed);
+    let handles = crashed.open_handles_ending(".run");
+    #[allow(clippy::cast_precision_loss)]
+    let per_million = handles as f64 * 1e6 / rows.max(1) as f64;
     RecoveryOpen {
+        open_run_handles: (handles, per_million),
         open,
         covered,
         loaded: report.derived_loaded.len(),
@@ -1985,12 +1998,12 @@ pub fn recovery_loaded_vs_rebuilt(
     engine.checkpoint_flushing().expect("checkpoint");
     drop(snapshot);
     drop(engine);
-    let loaded = open_and_cover(&vfs, seed, true, storage);
+    let loaded = open_and_cover(&vfs, seed, true, storage, rows);
     assert!(
         loaded.rebuilt.is_empty() && loaded.loaded == 1 && loaded.builds == 0,
         "the loaded open rebuilt: {loaded:?}"
     );
-    let rebuilt = open_and_cover(&vfs, seed, false, storage);
+    let rebuilt = open_and_cover(&vfs, seed, false, storage, rows);
     let ratio = loaded.covered.as_secs_f64() / rebuilt.covered.as_secs_f64();
     LoadedRecovery {
         rows,

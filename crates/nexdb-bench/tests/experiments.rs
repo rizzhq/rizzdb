@@ -117,6 +117,7 @@ fn latency_run_records_segment_size_and_anatomy() {
         checkpoint_every: Duration::from_secs(10),
         // Two flushing rounds before the window (code review of item 9, M3).
         l0_phase: 2,
+        ..experiments::LatencyOptions::default()
     };
     let r = experiments::latency_with(
         5_000,
@@ -483,4 +484,72 @@ fn facet_sel_at_small_scale(multi: bool) -> Vec<experiments::FacetSelPoint> {
         }
     }
     points
+}
+
+/// Phase 26 (item 26a/0, exit 4's equal work): `--commits N` commits exactly `N`, the
+/// checkpoints and gc rounds follow the commit count, and the per-source bytes, level-0 samples
+/// and open run handles are reported on today's engine.
+#[test]
+fn latency_by_commits_reports_counts_and_sources() {
+    let opts = experiments::LatencyOptions {
+        storage: nexdb_txn::RowStorage::Lsm,
+        commits: Some(3_000),
+        checkpoint_commits: Some(1_000),
+        gc_commits: Some(100),
+        ..experiments::LatencyOptions::default()
+    };
+    let r = experiments::latency_with(
+        5_000,
+        Duration::from_secs(3_600), // ignored with `commits`
+        5_000.0,
+        1,
+        false,
+        experiments::LatencyMode::Standard,
+        &opts,
+    );
+    assert_eq!(r.commits, 3_000);
+    assert_eq!(r.harness_checkpoints_gc, [3, 30]);
+    let w = r.window_bytes;
+    assert!(w.wal > 0 && w.manifest > 0 && w.sys > 0, "{w:?}");
+    assert!(
+        w.run >= w.flush + w.merge_by_kind.iter().sum::<u64>(),
+        "{w:?}"
+    );
+    let debt = r.debt_bytes.expect("LSM debt");
+    assert!(debt.flush > 0, "the debt step flushes: {debt:?}");
+    assert!(r.with_debt_over_wal.is_some_and(|x| x >= 1.0), "{r:?}");
+    let last = r.level0.last().expect("a final level-0 sample");
+    assert_eq!(last.commits, 3_000);
+    assert!(
+        r.open_run_handles.0 > 0 && r.open_run_handles.1 > 0,
+        "{r:?}"
+    );
+}
+
+/// Phase 26 (item 26a/0, finding M4): `lsm-reads --unsettled` reads the updated, unsettled
+/// state and names its runs.
+#[test]
+fn lsm_reads_unsettled_completes() {
+    let reports = experiments::lsm_reads_with(5_000, 200, 1, nexdb_txn::RowStorage::Lsm, true);
+    assert_eq!(reports.len(), 2);
+    assert!(
+        reports[0].run.ends_with("cold unsettled"),
+        "{}",
+        reports[0].run
+    );
+    let by_key = &reports[0].reads["point by key"];
+    assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON);
+}
+
+/// Phase 26 (item 26a/0, exit 1): the `manifest-install` command measures both cases.
+#[test]
+fn manifest_install_completes() {
+    let r = nexdb_bench::manifest_install::manifest_install(100, 20, 1);
+    assert!(
+        r.small.other_runs >= 10 && r.large.other_runs >= 100,
+        "{r:?}"
+    );
+    assert_eq!(r.large.installs, 20);
+    assert!(r.large.manifest_bytes_per_install > 0.0, "{r:?}");
+    assert!(r.median_ratio > 0.0);
 }
