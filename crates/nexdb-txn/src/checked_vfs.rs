@@ -6,6 +6,9 @@
 //! append, sync and rollover (with its directory sync) are the commit section's only I/O by
 //! design (ADR 0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
 //! release builds count it (`LsmStats::section_io`, expected 0).
+//!
+//! Phase 26 (item 26a/0): it also counts every `Vfs::list` call (`LsmStats::vfs_lists`), so
+//! exit 1's "no directory listing on an install or cleanup path" can be asserted (item 26a/3).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +20,15 @@ use nexdb_log::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 #[derive(Clone, Debug)]
 struct Check {
     counter: Arc<AtomicU64>,
+}
+
+/// The counters a [`CheckedVfs`] adds to: commit-section violations and directory listings.
+#[derive(Clone, Debug)]
+pub(crate) struct VfsCounters {
+    /// Non-WAL operations inside the commit section (`LsmStats::section_io`).
+    pub section_io: Arc<AtomicU64>,
+    /// `Vfs::list` calls (`LsmStats::vfs_lists`; Phase 26 exit 1).
+    pub lists: Arc<AtomicU64>,
 }
 
 /// Where this thread is in a WAL rollover inside the commit section: a directory sync is
@@ -82,14 +94,18 @@ impl Check {
 pub(crate) struct CheckedVfs {
     inner: Arc<dyn Vfs>,
     check: Check,
+    lists: Arc<AtomicU64>,
 }
 
 impl CheckedVfs {
-    /// Wraps `inner`, counting violations in `counter`.
-    pub(crate) fn wrap(inner: Arc<dyn Vfs>, counter: Arc<AtomicU64>) -> Arc<dyn Vfs> {
+    /// Wraps `inner`, counting violations and listings in `counters`.
+    pub(crate) fn wrap(inner: Arc<dyn Vfs>, counters: VfsCounters) -> Arc<dyn Vfs> {
         Arc::new(Self {
             inner,
-            check: Check { counter },
+            check: Check {
+                counter: counters.section_io,
+            },
+            lists: counters.lists,
         })
     }
 }
@@ -133,6 +149,7 @@ impl Vfs for CheckedVfs {
 
     fn list(&self) -> Result<Vec<String>> {
         self.check.op("list", Some("the directory listing"));
+        self.lists.fetch_add(1, Ordering::Relaxed);
         self.inner.list()
     }
 
@@ -255,10 +272,36 @@ mod tests {
 
     fn vfs() -> (Arc<dyn Vfs>, Arc<AtomicU64>) {
         let counter = Arc::new(AtomicU64::new(0));
+        let counters = VfsCounters {
+            section_io: counter.clone(),
+            lists: Arc::default(),
+        };
         (
-            CheckedVfs::wrap(Arc::new(SimVfs::new(1)), counter.clone()),
+            CheckedVfs::wrap(Arc::new(SimVfs::new(1)), counters),
             counter,
         )
+    }
+
+    /// Phase 26 (item 26a/0): every listing is counted, inside the section or not; no other
+    /// operation is.
+    #[test]
+    fn listings_are_counted() {
+        let lists = Arc::new(AtomicU64::new(0));
+        let vfs = CheckedVfs::wrap(
+            Arc::new(SimVfs::new(1)),
+            VfsCounters {
+                section_io: Arc::default(),
+                lists: lists.clone(),
+            },
+        );
+        let mut f = vfs.create("1.run").unwrap();
+        f.append(b"data").unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        assert_eq!(lists.load(Ordering::Relaxed), 0);
+        assert_eq!(vfs.list().unwrap(), vec!["1.run".to_owned()]);
+        let _ = vfs.list().unwrap();
+        assert_eq!(lists.load(Ordering::Relaxed), 2);
     }
 
     /// Outside the commit section everything is allowed; inside it the WAL is.

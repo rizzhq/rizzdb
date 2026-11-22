@@ -1214,7 +1214,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Pending | |
+| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Implemented (notes 1–5; `p26-pre-1` pending) | |
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Pending | |
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Pending | |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Pending | |
@@ -1372,6 +1372,57 @@ model, the backup's hold, and the crash campaigns.
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+1. **Item 26a/0, the latency harness** (`crates/nexdb-bench/src/experiments.rs`).
+   - `--commits N` ends the window after exactly `N` committed write transactions: a writer
+     reserves a slot before it begins one and refunds it when the transaction commits nothing
+     (its key was deleted), so neither writer overshoots. `--seconds` is ignored then.
+   - `--checkpoint-commits N` and `--gc-commits N` replace the 10-s checkpoints and the 100-ms
+     `gc()` rounds. The controller polls every 10 ms, and the rounds still due when the window
+     closes are caught up before it closes, so a run of `C` commits runs exactly `⌊C / N⌋` of
+     each: `wa-eq` and `wa-eq-100` report `harness_checkpoints_gc: [100, 6000]`. The shadow
+     validator still drains every 100 ms (a check, not engine work).
+   - Per-source bytes are `window_bytes` and `debt_bytes` (`ByteSources`): WAL, flushes, merges
+     by kind (merge, trivial move, GC rewrite, push-down; a new counter
+     `LsmStats::compaction_bytes_by_kind`), every `.run` byte, `.sys`, `.idx`, `.tbl` and the
+     manifest. Exit 4's statistic `r` is printed as `with_debt_over_wal`.
+   - Level 0 is sampled every 10 s and once at the window's end (`level0`, `level0_max`), from a
+     new `LsmStatus::level0_bytes`. The stall time is `LsmLine::stall_time`.
+   - The open run handles (exit 11) are the `SimVfs` handles of `.run` files at the window's end
+     (`SimVfs::open_handles_ending`), beside the runs the published root names, and the handles
+     per million **loaded** rows (`--rows`, not the live row count). `recovery-lsm` reports
+     them per open, after the index covers (`RecoveryOpen::open_run_handles`).
+   - **The read operations of exit 4** (for the coordinator): since Phase 25b the latency run's
+     readers do point reads and index facet counts only; the projection's column aggregate
+     scan is gone (decision 15(a) of Phase 25b; the reader's share became a point read). The
+     read gate of `wa-eq-100` can therefore cover only `point read` and `index facet count
+     (Zipf category)`; nothing was added to the workload.
+   - A local run at 100 000 rows and 10 000 commits (release, 2 000 commits/s) printed every
+     line: 10 000 commits, `[100, 100]` rounds with `--checkpoint-commits 100 --gc-commits 100`,
+     `r` = 14.3.
+2. **Item 26a/0, `lsm-reads --unsettled`.** After the settled load (and its deletes of every tenth
+   key), `rows / 10` updates of random present keys commit, 1 000 per transaction, with no
+   settle and no flushing checkpoint after them; the kinds then reopen the engine as usual, so
+   the updates are read from whatever runs the storage tasks wrote and from the replayed WAL.
+   It runs the LSM and the column-primary tables only (the reference table has no level 0); the
+   reports' run names end in ` unsettled`.
+3. **Item 26a/0, `manifest-install`** (`crates/nexdb-bench/src/manifest_install.rs`). Each case
+   is a fresh engine on `SimVfs` with no executor. The other runs come from one-row flushes of
+   `max(1, runs / 20)` other LSM tables, at most ten per tree (below `l0_stop`); then a target
+   table's one-row `lsm_flush` (its run's write and install) is timed `--installs` times (200),
+   its level 0 drained untimed every eighth flush. The run write is constant, so the time's
+   growth is the install's. On today's engine (release build, this machine): median 0.42 ms with
+   10 other runs and 2.72 ms with 2 000, **ratio 6.5**; 16 KB and 173 KB of manifest per
+   install, one listing per install. Exit 1's figure (≤ 2) is measured again after item 26a/3.
+4. **Item 26a/0, `CheckedVfs`** counts every `Vfs::list` into `LsmStats::vfs_lists`
+   (bootstrap's and recovery's included); item 26a/3 asserts it.
+5. **Item 26a/0, suites** (`scripts/bench/gce-startup.sh`). `ops-pre` runs `wa-eq-100`, `wa-eq`,
+   `wa-lsm-100`, `wa-lsm-30` and `lsm-reads-unsettled`; `ops` adds `eshop-nvme`,
+   `eshop-paced-nvme`, `latency-lsm` and `lsm-reads` with `columns`' arguments, and
+   `recovery-lsm`; item 26b/4 adds `backup-*`. The gateway checks suite names by pattern only
+   (`SUITE_RE`), so it needs no change. `p26-pre-1` is suite `ops-pre` at item 26a/0's commit.
+   **For the coordinator:** `p25b-post-1..3` ran `columns`, which has no `recovery-lsm`, so
+   exit 9's `recovery-lsm` gate has no pre in them.
 
 ## Review log
 

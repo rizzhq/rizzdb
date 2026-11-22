@@ -607,7 +607,7 @@ impl ReplayTarget for EngineReplay<'_> {
 /// `Engine::open`'s recovery (the steps in the module documentation).
 pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<EngineInner> {
     let counters = Arc::<crate::storage::StorageCounters>::default();
-    let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
+    let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.vfs_counters());
     let probe = config.durable.phase_probe.clone();
     let mark = |phase| {
         if let Some(p) = &probe {

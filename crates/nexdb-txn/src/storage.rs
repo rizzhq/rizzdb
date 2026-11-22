@@ -108,6 +108,8 @@ pub(crate) struct StorageCounters {
     pub compactions_by_kind: [StdAtomicU64; 4],
     /// Bytes installed compactions wrote, per input level.
     pub compaction_bytes_by_level: [StdAtomicU64; 7],
+    /// Bytes installed compactions wrote, per kind (Phase 26 item 26a/0).
+    pub compaction_bytes_by_kind: [StdAtomicU64; 4],
     pub run_merges: StdAtomicU64,
     pub corrupt_trees: StdAtomicU64,
     pub age_freezes: StdAtomicU64,
@@ -128,6 +130,8 @@ pub(crate) struct StorageCounters {
     /// Release builds: `Vfs` operations inside the commit section on non-WAL files
     /// (`CheckedVfs`; expected 0).
     pub section_io: std::sync::Arc<StdAtomicU64>,
+    /// Phase 26 (item 26a/0): `Vfs::list` calls through the engine's `CheckedVfs`.
+    pub vfs_lists: std::sync::Arc<StdAtomicU64>,
     /// Phase 15: column blocks a columnar scan read from the file or took from the cache.
     pub column_blocks_read: StdAtomicU64,
     /// Phase 15: bytes of those blocks.
@@ -159,6 +163,14 @@ pub(crate) struct StorageCounters {
 }
 
 impl StorageCounters {
+    /// The counters the engine's `CheckedVfs` adds to.
+    pub(crate) fn vfs_counters(&self) -> crate::checked_vfs::VfsCounters {
+        crate::checked_vfs::VfsCounters {
+            section_io: self.section_io.clone(),
+            lists: self.vfs_lists.clone(),
+        }
+    }
+
     /// Counts an installed compaction of `kind` from input `level` that wrote `bytes`.
     pub(crate) fn record_compaction(
         &self,
@@ -175,6 +187,7 @@ impl StorageCounters {
         };
         self.compactions_by_kind[k].fetch_add(1, RELAXED);
         self.compaction_bytes_by_level[level.min(6)].fetch_add(bytes, RELAXED);
+        self.compaction_bytes_by_kind[k].fetch_add(bytes, RELAXED);
     }
 
     /// A root publication replaced `removed` memtable bytes by `added`.
@@ -210,6 +223,9 @@ pub struct LsmStats {
     pub compactions_by_kind: [u64; 4],
     /// Bytes installed compactions wrote, per input level (L0 → L1 at index 0).
     pub compaction_bytes_by_level: [u64; 7],
+    /// Phase 26 (item 26a/0): bytes installed compactions wrote, per kind (as
+    /// `compactions_by_kind`).
+    pub compaction_bytes_by_kind: [u64; 4],
     /// Memtable run merges installed.
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
@@ -253,6 +269,10 @@ pub struct LsmStats {
     /// `Vfs` operations on non-WAL files inside the commit section (release builds count
     /// them; debug builds panic). Expected 0.
     pub section_io: u64,
+    /// Phase 26 (item 26a/0; exit 1): `Vfs::list` calls the engine made, recovery's and the
+    /// bootstrap's included. Counted, not yet asserted (item 26a/3 asserts that it stays
+    /// unchanged after `open`/`create` returns).
+    pub vfs_lists: u64,
     /// Phase 15: column blocks columnar scans read (raw: from the cache's bytes or the file).
     pub column_blocks_read: u64,
     /// Phase 15: bytes of those blocks (their length on disk).
@@ -286,6 +306,9 @@ impl StorageCounters {
             compaction_bytes_by_level: std::array::from_fn(|i| {
                 self.compaction_bytes_by_level[i].load(RELAXED)
             }),
+            compaction_bytes_by_kind: std::array::from_fn(|i| {
+                self.compaction_bytes_by_kind[i].load(RELAXED)
+            }),
             run_merges: self.run_merges.load(RELAXED),
             corrupt_trees: self.corrupt_trees.load(RELAXED),
             age_freezes: self.age_freezes.load(RELAXED),
@@ -308,6 +331,7 @@ impl StorageCounters {
             help_nanos: self.help_nanos.load(RELAXED),
             help_histogram: self.help_times.counts(),
             section_io: self.section_io.load(RELAXED),
+            vfs_lists: self.vfs_lists.load(RELAXED),
             column_blocks_read: self.column_blocks_read.load(RELAXED),
             column_bytes_read: self.column_bytes_read.load(RELAXED),
             column_values_decoded: self.column_values_decoded.load(RELAXED),

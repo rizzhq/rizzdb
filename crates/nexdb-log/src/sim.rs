@@ -573,6 +573,30 @@ impl SimVfs {
             .sum()
     }
 
+    /// Bytes ever appended to files whose name ends with `suffix` (Phase 26 item 26a/0: the
+    /// bench's bytes per source, `.sys` and `.idx`).
+    pub fn appended_bytes_ending(&self, suffix: &str) -> u64 {
+        let inner = self.lock();
+        inner
+            .appended
+            .iter()
+            .filter(|(name, _)| name.ends_with(suffix))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// Open handles of files whose current name ends with `suffix` (Phase 26 item 26a/0: the
+    /// open run handles, `.run`, that decision log row 33(d) bounds).
+    pub fn open_handles_ending(&self, suffix: &str) -> usize {
+        let inner = self.lock();
+        inner
+            .current
+            .iter()
+            .filter(|(name, _)| name.ends_with(suffix))
+            .map(|(_, id)| inner.handles.get(id).copied().unwrap_or(0))
+            .sum()
+    }
+
     /// Bytes held in memory by file contents (current and durable copies).
     pub fn resident_bytes(&self) -> usize {
         let inner = self.lock();
@@ -1007,6 +1031,24 @@ mod tests {
         if sync {
             f.sync().unwrap();
         }
+    }
+
+    /// The bench's counters by suffix: bytes appended, and handles open on current names.
+    #[test]
+    fn suffix_counters_count_bytes_and_open_handles() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "1.run", &[1; 10], true);
+        write(&vfs, "2.run", &[2; 5], true);
+        write(&vfs, "3.sys", &[3; 7], true);
+        assert_eq!(vfs.appended_bytes_ending(".run"), 15);
+        assert_eq!(vfs.appended_bytes_ending(".sys"), 7);
+        assert_eq!(vfs.open_handles_ending(".run"), 0);
+        let a = vfs.open_read("1.run").unwrap();
+        let b = vfs.open_read("1.run").unwrap();
+        let c = vfs.open_read("3.sys").unwrap();
+        assert_eq!(vfs.open_handles_ending(".run"), 2);
+        drop((a, b, c));
+        assert_eq!(vfs.open_handles_ending(".run"), 0);
     }
 
     #[test]

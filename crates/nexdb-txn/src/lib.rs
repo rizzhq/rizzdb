@@ -314,7 +314,7 @@ impl Engine {
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
         let counters = std::sync::Arc::<storage::StorageCounters>::default();
-        let vfs = checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
+        let vfs = checked_vfs::CheckedVfs::wrap(vfs, counters.vfs_counters());
         if config.row_storage.is_lsm() {
             config.durable.segment_size = config.durable.segment_size.min(config.lsm.segment_cap());
         }

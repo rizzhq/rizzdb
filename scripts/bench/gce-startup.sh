@@ -134,6 +134,39 @@ suite_analytics-50m() {
   suite_analytics
 }
 
+# Phase 26 (exit 4, decision log row 38: equal work): the pre run p26-pre-1 on item 26a/0's
+# engine (unchanged), and the criterion-6 part of the post runs. wa-eq-100 and wa-eq commit
+# the same 600 000 transactions at 100 commits/s and at the default rate (≈ 1 000), with
+# checkpoints and gc rounds counted in commits (finding M1); P1's 600-s run at 100 and
+# 30 commits/s is reported beside them; lsm-reads --unsettled reads an unsettled level 0
+# (finding M4). All on SimVfs (row 4: a byte ratio).
+suite_ops-pre() {
+  run_cmd wa-eq-100 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+    --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100
+  run_cmd wa-eq "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+    --checkpoint-commits 6000 --gc-commits 100
+  run_cmd wa-lsm-100 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+    --commit-rate 100
+  run_cmd wa-lsm-30 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+    --commit-rate 30
+  run_cmd lsm-reads-unsettled "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000 \
+    --unsettled
+}
+
+# Phase 26 post runs (p26-post-1..3; exits 4, 8, 9): suite_ops-pre plus the no-regression runs
+# compared with p25b-post-1..3 (the same arguments as suite_columns). Item 26b/4 adds
+# backup-nvme and backup-pd.
+suite_ops() {
+  suite_ops-pre
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
+    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}" --analytics-rate 5
+  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
+    --representations index
+  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
