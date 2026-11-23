@@ -6,6 +6,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+pub mod backup;
 pub mod crash;
 pub mod data;
 pub mod disk;

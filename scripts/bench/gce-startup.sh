@@ -156,8 +156,10 @@ suite_ops-pre() {
 }
 
 # Phase 26 post runs (p26-post-1..3; exits 4, 8, 9): suite_ops-pre plus the no-regression runs
-# compared with p25b-post-1..3 (the same arguments as suite_columns). Item 26b/4 adds
-# backup-nvme and backup-pd.
+# compared with p25b-post-1..3 (the same arguments as suite_columns), and exit 8's
+# backup-nvme (item 26b/4): 20 backups of a 1 M-row LSM database under 100 commits/s on the
+# NVMe disk, a window of equal length without, a restore check. backup-pd is cut (the spec's
+# cut-list item 2: every export copies, so a second file system measures nothing new).
 suite_ops() {
   suite_ops-pre
   run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
@@ -170,6 +172,8 @@ suite_ops() {
   run_cmd lsm-reads-unsettled-updates "$BIN/nexdb-experiment" lsm-reads --rows 1000000 \
     --ops 20000 --unsettled-updates 6
   run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd backup-nvme "$BIN/nexdb-experiment" backup --dir /mnt/nvme/backup \
+    --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20 --copy
 }
 
 suite_analytics() {
@@ -199,7 +203,8 @@ run_cmd() {
   echo "wall_seconds: $((SECONDS - t0))" >> "$OUT/$name.time"
   [ "$rc" -eq 0 ] || echo "$name exit $rc" >> "$OUT/failures.txt"
   # Free the disk for the next command (each command uses its own directory).
-  rm -rf /mnt/nvme/commit-disk /mnt/pd/commit-disk /mnt/nvme/eshop* /mnt/pd/eshop*
+  rm -rf /mnt/nvme/commit-disk /mnt/pd/commit-disk /mnt/nvme/eshop* /mnt/pd/eshop* \
+    /mnt/nvme/backup*
   upload
   return 0
 }

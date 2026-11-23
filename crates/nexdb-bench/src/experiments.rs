@@ -770,9 +770,9 @@ pub struct AnatomyReport {
     pub top: Vec<AnatomyLine>,
     /// Per pipeline phase, its longest duration in any hold of the run, µs.
     pub phase_max_us: [u64; nexdb_txn::anatomy::PHASES],
-    /// Per section kind (`Commit`, `Ddl`, `Maintenance`, `Checkpoint`, `Other`), the longest
-    /// hold, µs.
-    pub kind_max_us: [u64; 5],
+    /// Per section kind (`Commit`, `Ddl`, `Maintenance`, `Checkpoint`, `Other`, `Seal`), the
+    /// longest hold, µs.
+    pub kind_max_us: [u64; 6],
     /// Windows whose longest hold is at least 1 ms, by the hold's largest part (a phase of a
     /// commit, else the kind).
     pub dominant: BTreeMap<String, usize>,

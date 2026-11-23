@@ -1224,7 +1224,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Reviewed (notes 38–44, 50) | `4b3cc9b`, the review fix of 26b/1–2 |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Reviewed (notes 45–50) | `775033f`, the review fix of 26b/1–2 |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Implemented (notes 51–55) | |
-| 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Pending | |
+| 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Implemented (notes 56–59; `backup-pd` cut, note 26) | |
 | 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Pending | |
 | 26b/6 | Measurement: `p26-post-1..3` (plus the control if needed); `docs/experiments/phase-26-results.md` | Exits 4, 8 (GCP part) and 9 met, or each miss recorded | 26b/5 | Pending | |
 
@@ -2063,6 +2063,62 @@ Clarifications made during implementation (added by implementation commits).
     1250–1299 × reference, LSM and column-primary storage × 0 % and 50 % `Async`,
     `--rows 300 --iterations 2`) passed 300 of 300; the crash loop has no backup stream yet
     (item 26b/5).
+56. **Item 26b/4, the command** (`crates/nexdb-bench/src/backup.rs`; `nexdb-experiment backup
+    --dir D --dest E [--rows N] [--commit-rate R] [--backups K] [--copy]`, defaults 1 M rows,
+    100 commits/s, 20 backups). The database is the latency run's `items` table on LSM storage
+    with the category index, on `StdVfs` in `D`, loaded, settled and checkpointed; lock
+    statistics are on. Two writers paced at `R / 2` each run the latency run's mix (a fifth
+    inserts, a tenth deletes, the rest updates). After one unmeasured second, the **backups
+    window** runs the `K` backups in a row, each into its own `E/backup-<i>`. Then, between the
+    windows, the source's rows at the last backup's `T` are read under a read-only pin taken
+    before that backup (`horizon ≤ T` asserted), and the **window without backups** runs as long
+    as the backups window took. A commit belongs to the window it started in. After the
+    writers stop, the last backup is opened (the restore time): it must recover to exactly `T`,
+    and its rows, with their ids, must equal the source's at `T`. The other backups are removed
+    at the end.
+    - **`--copy`** is kept as the spec names it and maps to `ExportMode::Copy`. Without it the
+      mode is `LinkOrCopy`, which also copies since cut-list item 1 (note 26), so both measure
+      the same; the suite passes `--copy`, which says what is measured.
+    - **Reported** per backup: its duration, the seal's hold of the commit section (note 57),
+      `T`, files, segments, copied, linked and held retired bytes; the series' p50 and maximum;
+      per window its length, commits, failed commits, `commit()` p50, p99 and maximum, and the
+      calls of 100 ms or more; the restore's open time and rows. The **gate line** states exit
+      8's commit bound (no `commit()` of 100 ms or more during the backups); the linked-bytes
+      gate is recorded as cut.
+    - **Suite `ops`** gains `backup-nvme` (`--dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest
+      --rows 1000000 --commit-rate 100 --backups 20 --copy`), and `run_cmd` removes
+      `/mnt/nvme/backup*` after it. `backup-pd` is not added (cut-list item 2, note 26). The dry
+      run (`NEXDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh ops`) lists it last.
+    - Test `backup_bench_restores_at_small_scale` (`tests/experiments.rs`; 2 000 rows, three
+      backups at 200 commits/s, the restore check inside the run, only the last backup kept).
+57. **Item 26b/4, the seal's hold** (`crates/nexdb-txn/src/anatomy.rs`, measurement only).
+    The commit-section anatomy gains a sixth kind, `SectionKind::Seal`, set by the backup's
+    seal (`seal_for_backup`), which was labelled `Maintenance` like the installs it shares
+    `maintenance_section` with. The command takes the anatomy window before each backup and
+    reads the `Seal` kind's longest hold after it. `AnatomyWindow::kind_max` and the latency
+    run's `kind_max_us` have six entries (the new one last, so the others keep their indexes).
+    The close's seal (`seal_on_close`) keeps its kind (`Other`).
+58. **Item 26b/4, the local run** (release, `StdVfs` on this machine's disk, which shares the
+    4-core VM's I/O; not a gate, exit 8's figures are GCP's): `backup --rows 1000000
+    --commit-rate 100 --backups 20 --copy` took 25 s (load 9.5 s). Each backup took 186–404 ms
+    (p50 234 ms) and copied 111–190 MB of 26 files and 1–20 segments; the seal held the section
+    0.38–1.89 ms (p50 0.72 ms); held retired bytes 0 (no compaction ran in the 5-s window).
+    Commits in the backups window: p50 3.05 ms, p99 25.5 ms, max 45.1 ms, none of 100 ms or
+    more; in the window without: p50 1.64 ms, p99 5.62 ms, max 11.2 ms (502 commits each).
+    The restore opened in 386 ms with 1 000 051 rows equal to the source at `T`.
+59. **Item 26b/4, an observation for the coordinator: the WAL tail grows by a segment per
+    backup.** Each backup seals the current segment and starts a new one (exit 8: "each
+    backup adds one segment"), and with no checkpoint advancing `min_replay_from` in the window
+    the `n`-th backup exports `n` segments. On `StdVfs` the bench's segments are preallocated
+    to their full size (4 MiB), and step 5 exports each sealed segment at its length, zero-fill
+    included, so the copied bytes rise by 4 194 304 B per backup (111 → 190 MB above). Recovery
+    reads the zero tail as the end of the log, so this is correct; exporting a sealed segment
+    only up to its last frame would save it but needs the frame end from the WAL, which the
+    spec does not provide. Reported in `backup-nvme`, not changed here.
+    **Size:** the item inserts 433 lines under `crates/` (7 deleted), against the estimate of
+    180 non-mechanical lines (≈ 470 inserted at the middle ratio 2.6): 350 in the command's
+    module (about a third doc comments and the report's lines), 40 in the test, 40 in `main`,
+    the anatomy and the seal.
 70. **Item 26a/4 follow-up, the explicit idle mark** (coordinator's analysis after the review;
     `checkpoint_capture.rs`, `LsmAuthority::mark_explicit_idle`, `tree_activity`). Rule 4 and
     the known limit promise that a fully idle database reclaims at an explicit
