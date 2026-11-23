@@ -1038,6 +1038,19 @@ impl Vfs for FailIndexReads {
     fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
         self.0.exists(name)
     }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn nexdb_log::Vfs,
+        to: &str,
+        mode: nexdb_log::ExportMode,
+    ) -> nexdb_core::Result<nexdb_log::Exported> {
+        self.0.export(name, len, dest, to, mode)
+    }
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.0.local_dir()
+    }
 }
 
 /// Code review of item 6, L2: an I/O error reading a representation file is not a content

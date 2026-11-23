@@ -189,6 +189,20 @@ impl Vfs for CheckedVfs {
         self.check.op("exists", Some(name));
         self.inner.exists(name)
     }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn nexdb_log::Vfs,
+        to: &str,
+        mode: nexdb_log::ExportMode,
+    ) -> nexdb_core::Result<nexdb_log::Exported> {
+        self.check.op("export", Some(name));
+        self.inner.export(name, len, dest, to, mode)
+    }
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.inner.local_dir()
+    }
 }
 
 struct CheckedFile {
@@ -295,7 +309,8 @@ mod tests {
 
     /// Phase 26 (exit 5, ADR 0038): the wrapper forwards the lock and `exists` (required
     /// methods, finding L6): a lock through it excludes one through another wrapper of the same
-    /// directory and one on the raw file system, on `SimVfs` and on `StdVfs`.
+    /// directory and one on the raw file system, on `SimVfs` and on `StdVfs`; item 26b/2: it
+    /// forwards `export` and `local_dir` too.
     #[test]
     #[allow(clippy::disallowed_methods)] // the test owns its temporary directory
     fn lock_and_exists_are_forwarded() {
@@ -331,6 +346,16 @@ mod tests {
             assert!(!a.exists("x").unwrap());
             drop(a.create("x").unwrap());
             assert!(a.exists("x").unwrap());
+            // Phase 26 item 26b/2: `export` and `local_dir` too.
+            assert_eq!(a.local_dir(), raw().local_dir().map(|_| dir.as_path()));
+            let mut f = a.create("y").unwrap();
+            f.append(b"abc").unwrap();
+            f.sync().unwrap();
+            let dest = SimVfs::new(9);
+            let done = a.export("y", 2, &dest, "z", nexdb_log::ExportMode::default());
+            assert_eq!(done.unwrap(), nexdb_log::Exported::Copied { bytes: 2 });
+            assert_eq!(dest.open("z").unwrap().read_all().unwrap(), b"ab");
+            a.remove("y").unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

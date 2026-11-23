@@ -288,6 +288,19 @@ impl Vfs for FaultVfs {
     fn exists(&self, name: &str) -> Result<bool> {
         self.sim.exists(name)
     }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn crate::vfs::Vfs,
+        to: &str,
+        mode: crate::vfs::ExportMode,
+    ) -> nexdb_core::Result<crate::vfs::Exported> {
+        self.sim.export(name, len, dest, to, mode)
+    }
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.sim.local_dir()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

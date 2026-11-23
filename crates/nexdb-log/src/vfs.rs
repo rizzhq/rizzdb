@@ -76,6 +76,105 @@ pub trait Vfs: Send + Sync {
     ///
     /// I/O errors other than "not found".
     fn exists(&self, name: &str) -> Result<bool>;
+    /// Places the first `len` bytes of `name` in `dest` as the new file `to` (Phase 26, ADR
+    /// 0038 decision 3; the online backup's primitive). The caller guarantees that those bytes
+    /// are durable and never change (write-once files: runs, `.sys`, `.idx`, `.tbl`, sealed
+    /// segments). On `Ok` the content is durable in `dest`; its directory entry is durable
+    /// after `dest.sync_dir()`, which the caller runs (once for many exports). Required, like
+    /// [`Vfs::lock`]; a wrapper forwards it or calls [`copy_export`].
+    ///
+    /// `mode` asks for a hard link where one is possible ([`ExportMode::LinkOrCopy`]) or for
+    /// a copy. Phase 26 cut-list item 1 (spec note 26): every implementation copies, so the
+    /// result is always [`Exported::Copied`]; [`Exported::Linked`] stays in the type.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if `name` is missing or shorter than `len` (`SimVfs`: has fewer than `len`
+    /// durable bytes), if `to` exists in `dest`, or for any read, write or sync failure. A
+    /// failed export may leave a partial `to` in `dest`; the caller removes it.
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn Vfs,
+        to: &str,
+        mode: ExportMode,
+    ) -> Result<Exported>;
+    /// The real directory behind this `Vfs`, if any (Phase 26, ADR 0038 decision 4):
+    /// [`StdVfs`]'s, `None` for the simulated file system. Required, like [`Vfs::lock`].
+    fn local_dir(&self) -> Option<&std::path::Path>;
+}
+
+/// How [`Vfs::export`] may place a file (ADR 0038 decision 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportMode {
+    /// A hard link where the implementation can make one, else a copy.
+    #[default]
+    LinkOrCopy,
+    /// Always a copy.
+    Copy,
+}
+
+/// What [`Vfs::export`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exported {
+    /// The destination is a hard link to the source (no implementation makes one since
+    /// Phase 26's cut-list item 1).
+    Linked,
+    /// The destination is a synced copy of `bytes` bytes.
+    Copied {
+        /// The bytes copied (the export's `len`).
+        bytes: u64,
+    },
+}
+
+/// The chunk [`copy_export`] reads and appends at a time.
+const EXPORT_CHUNK: usize = 1 << 20;
+
+/// The shared copy of [`Vfs::export`]: reads the first `len` bytes of `name` from `src`
+/// (`open_read`, `read_into` in 1 MiB chunks), creates `to` in `dest`, appends them and
+/// `sync`s it. The directory entry is left to the caller's `dest.sync_dir()`.
+///
+/// # Errors
+///
+/// `Io` if `name` is shorter than `len` (checked before `to` is created), and the errors of
+/// the reads, the create, the appends and the sync.
+pub fn copy_export(
+    src: &dyn Vfs,
+    name: &str,
+    len: u64,
+    dest: &dyn Vfs,
+    to: &str,
+) -> Result<Exported> {
+    let file = src.open_read(name)?;
+    let have = file.len()?;
+    if have < len {
+        return Err(io_error(
+            "export",
+            name,
+            format!("{have} bytes, {len} to export"),
+        ));
+    }
+    let mut out = dest.create(to)?;
+    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(EXPORT_CHUNK)];
+    let mut at = 0u64;
+    while at < len {
+        let want = usize::try_from(len - at)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = file.read_into(at, &mut buf[..want])?;
+        if n == 0 {
+            return Err(io_error(
+                "export",
+                name,
+                "the file shrank during the export",
+            ));
+        }
+        out.append(&buf[..n])?;
+        at += n as u64;
+    }
+    out.sync()?;
+    Ok(Exported::Copied { bytes: len })
 }
 
 /// The name of [`StdVfs`]'s lock file (ADR 0038). It is not an id-named, segment or manifest
@@ -366,6 +465,23 @@ impl Vfs for StdVfs {
         self.path(name)
             .try_exists()
             .map_err(|e| io_error("exists", name, e))
+    }
+
+    /// A copy ([`copy_export`]) in every mode: hard links are Phase 26's cut-list item 1
+    /// (spec note 26), so `mode` and `dest.local_dir()` are not consulted.
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn Vfs,
+        to: &str,
+        _mode: ExportMode,
+    ) -> Result<Exported> {
+        copy_export(self, name, len, dest, to)
+    }
+
+    fn local_dir(&self) -> Option<&Path> {
+        Some(&self.dir)
     }
 }
 

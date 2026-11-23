@@ -580,6 +580,19 @@ impl Vfs for HookVfs {
     fn exists(&self, name: &str) -> Result<bool> {
         self.inner.exists(name)
     }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn nexdb_log::Vfs,
+        to: &str,
+        mode: nexdb_log::ExportMode,
+    ) -> nexdb_core::Result<nexdb_log::Exported> {
+        self.inner.export(name, len, dest, to, mode)
+    }
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.inner.local_dir()
+    }
 }
 
 impl VfsFile for HookFile {

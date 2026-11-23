@@ -939,6 +939,57 @@ impl Vfs for SimVfs {
         Self::begin(&mut inner, "exists", name)?;
         Ok(inner.current.contains_key(name))
     }
+
+    /// A copy of the source's **durable** content (ADR 0038 decision 3; spec decision 10: no
+    /// link model): one operation here, then `dest`'s `create`, appends and `sync`, so the
+    /// copy's bytes are durable in `dest` and its directory entry stays pending until
+    /// `dest.sync_dir()`. The durable pages are shared under the mutex (no whole-file copy,
+    /// rule 9) and copied out after it is released. Always [`crate::vfs::Exported::Copied`].
+    ///
+    /// # Errors
+    ///
+    /// `Io` if `name` is missing or has fewer than `len` durable bytes (exporting unsynced
+    /// bytes is a caller bug), and `dest`'s errors.
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn Vfs,
+        to: &str,
+        _mode: crate::vfs::ExportMode,
+    ) -> Result<crate::vfs::Exported> {
+        let durable = {
+            let mut inner = self.state();
+            Self::begin(&mut inner, "export", name)?;
+            let id = *inner.current.get(name).ok_or_else(|| Error::Io {
+                op: "export",
+                file: name.to_owned(),
+                message: "not found".to_owned(),
+            })?;
+            inner.files[&id].durable.clone()
+        };
+        let want = usize::try_from(len).unwrap_or(usize::MAX);
+        if durable.len() < want {
+            return Err(Error::Io {
+                op: "export",
+                file: name.to_owned(),
+                message: format!("{} durable bytes, {len} to export", durable.len()),
+            });
+        }
+        let mut out = dest.create(to)?;
+        let mut at = 0;
+        while at < want {
+            let end = (at + PAGE).min(want);
+            out.append(&durable.read(at, end))?;
+            at = end;
+        }
+        out.sync()?;
+        Ok(crate::vfs::Exported::Copied { bytes: len })
+    }
+
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// [`SimVfs`]'s lock guard: clears the flag of the state it was taken on (a crashed instance

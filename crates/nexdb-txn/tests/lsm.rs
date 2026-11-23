@@ -455,6 +455,19 @@ impl Vfs for FailRemove {
     fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
         self.sim.exists(name)
     }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn nexdb_log::Vfs,
+        to: &str,
+        mode: nexdb_log::ExportMode,
+    ) -> nexdb_core::Result<nexdb_log::Exported> {
+        self.sim.export(name, len, dest, to, mode)
+    }
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.sim.local_dir()
+    }
 }
 
 /// Review of A1–A2 (M1, L2): a frozen name that cannot be removed. The first install, an LSM

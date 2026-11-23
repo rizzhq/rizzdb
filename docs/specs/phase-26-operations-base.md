@@ -1219,8 +1219,8 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Reviewed (notes 10–15) | `2bd687a` |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Reviewed (notes 16–25) | `18aa2d3`, the review fix of 26a/2–3 |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Reviewed (notes 27–37) | `8a3d703`, the review fix of 26a/4 |
-| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Implemented (notes 38–44) | |
-| 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Pending | |
+| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Implemented (notes 38–44) | `4b3cc9b` |
+| 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Implemented (notes 45–49) | |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Pending | |
 | 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Pending | |
 | 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Pending | |
@@ -1918,6 +1918,57 @@ Clarifications made during implementation (added by implementation commits).
     (`release-checked`, seeds 1200–1249 × reference, LSM and column-primary storage × 0 % and
     50 % `Async`, `--rows 300 --iterations 2`; fresh seeds after note 37's 1150–1199): 300
     passed, 0 failed.
+45. **Item 26b/2, the interface** (`crates/nexdb-log/src/vfs.rs`). `Vfs::export` and
+    `Vfs::local_dir` have the spec's signatures and no default; `ExportMode`, `Exported` and
+    `copy_export` are re-exported from `nexdb_log`'s root.
+    - `copy_export(src, name, len, dest, to)` opens the source with `open_read`, checks that it
+      has `len` bytes **before** it creates `to` (a short source creates nothing), copies in
+      1 MiB chunks through `read_into` and `append`, then `sync`s the copy. It returns
+      `Copied { bytes: len }`. A failure after the create leaves a partial `to`; the caller
+      removes it (item 26b/3's error cleanup).
+    - **The directory entry is the caller's** `dest.sync_dir()`, as the spec's contract states;
+      `export` does not sync `dest`'s directory. The coordinator's "data sync, then dir sync" is
+      read as that order (the export's `sync`, then the caller's one `sync_dir` after all its
+      exports), so a backup pays one directory sync, not one per file.
+46. **Item 26b/2, the implementations.**
+    - **`StdVfs`** copies in every mode (`copy_export`); `mode` and `dest.local_dir()` are not
+      consulted, so `Exported::Linked` is never returned (cut-list item 1, note 26). Its
+      `local_dir` is its directory.
+    - **`SimVfs`** clones the source's durable content under its mutex (pages shared, rule 9: no
+      whole-file copy under the mutex), checks it has `len` bytes, and copies it out through
+      `dest`'s `create`, `append` (64 KiB pages) and `sync`. The export is one operation of the
+      source (`export`, counted and halted); `dest`'s calls are `dest`'s operations, so the
+      copy is durable at once and its entry pending until `dest.sync_dir()`, whatever wrapper
+      `dest` is. Its `local_dir` is `None`.
+47. **Item 26b/2, wrappers.** All ten forward both methods to the wrapped `Vfs`: `CheckedVfs`;
+    in `nexdb-log` the test wrappers of `wal.rs` (`ScriptedRandom`), `checkpoint/edit_log_tests.rs`,
+    `checkpoint/v2_tests.rs` and `tests/vfs_contract.rs` (`Plain`); in `nexdb-txn`'s tests
+    `lsm_storage.rs` (`FailRuns`), `lsm.rs` (`FailRemove`), `carry_forward.rs`, `checkpoint.rs`
+    (`HookVfs`) and `persisted_recovery.rs` (`FailIndexReads`). `CheckedVfs` passes the export
+    through its operation check as `export`, so an export inside the commit section is an
+    engine bug like any other file operation there.
+48. **Item 26b/2, tests.**
+    - `export_contract` in `crates/nexdb-log/tests/vfs_contract.rs`, run on `SimVfs` → `SimVfs`
+      and on `StdVfs` → another `StdVfs` directory: a 2.5 MB file (three copy chunks) in both
+      modes, a prefix, an empty export, a missing source, a source shorter than `len` (nothing
+      created), an existing destination name, the destination's listing, the source unchanged.
+    - `sim_export_requires_durable_bytes`: unsynced bytes are refused; the copy's bytes are
+      durable, its entry is lost by some of 32 crashes before `dest.sync_dir()` and kept by all
+      after it; one source operation; a halted export touches nothing in `dest`.
+    - `std_vfs_export_copies`: `LinkOrCopy` copies (the source keeps one link, the destination is
+      another inode); `local_dir`.
+    - `checked_vfs::tests::lock_and_exists_are_forwarded` also checks `export` and `local_dir`.
+    - **Not added:** the link test and the second-file-system fallback (cut-list items 1 and 2).
+      **The injected-`EXDEV` test is dropped too:** with copy-only `StdVfs` there is no link
+      attempt, so no `EXDEV`, `EPERM` or `ENOTSUP` fallback path exists to inject into; a seam
+      for it would test code that is not there. `std_vfs_export_copies` checks instead that
+      `LinkOrCopy` never links. The test returns with links.
+49. **Item 26b/2, size and checks.** The item inserts 469 lines under `crates/` (3 deleted),
+    against the estimate of 300 non-mechanical plus 80 mechanical lines; with links cut, about
+    120 are the interface, `copy_export` and both implementations, about 130 the wrappers'
+    forwarding, and about 220 tests. The definition of done passed in full (1 309 tests, also
+    with `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column`; loom). No engine path changed, so no
+    crash campaign ran.
 
 ## Review log
 

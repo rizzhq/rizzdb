@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use nexdb_core::Error;
-use nexdb_log::{SimVfs, Vfs};
+use nexdb_log::{ExportMode, Exported, SimVfs, Vfs};
 
 /// Behavior every `Vfs` implementation shares, on an empty directory.
 fn contract(vfs: &dyn Vfs) {
@@ -121,9 +121,123 @@ fn read_handles(vfs: &dyn Vfs) {
     vfs.sync_dir().unwrap();
 }
 
+/// `Vfs::export` (Phase 26 exit 7, ADR 0038 decision 3) from `src` into the empty `dest`: the
+/// first `len` bytes arrive as a new file, also across several copy chunks, in either mode
+/// (copy only since cut-list item 1: always `Copied`); a prefix, an empty export; a missing
+/// source, one shorter than `len` (which creates nothing) and an existing destination name
+/// fail; the source is unchanged.
+fn export_contract(src: &dyn Vfs, dest: &dyn Vfs) {
+    let data: Vec<u8> = (0..2_500_000u32).map(|i| (i % 253) as u8).collect();
+    let mut f = src.create("e.run").unwrap();
+    f.append(&data).unwrap();
+    f.sync().unwrap();
+    src.sync_dir().unwrap();
+    let len = data.len() as u64;
+    for (to, mode) in [
+        ("whole", ExportMode::LinkOrCopy),
+        ("copy", ExportMode::Copy),
+    ] {
+        let done = src.export("e.run", len, dest, to, mode).unwrap();
+        assert_eq!(done, Exported::Copied { bytes: len }, "{mode:?}");
+        assert_eq!(dest.open(to).unwrap().read_all().unwrap(), data, "{mode:?}");
+    }
+    let done = src.export("e.run", 1_000, dest, "prefix", ExportMode::default());
+    assert_eq!(done.unwrap(), Exported::Copied { bytes: 1_000 });
+    assert_eq!(
+        dest.open("prefix").unwrap().read_all().unwrap(),
+        &data[..1_000]
+    );
+    src.export("e.run", 0, dest, "empty", ExportMode::default())
+        .unwrap();
+    assert!(dest.open("empty").unwrap().is_empty().unwrap());
+    assert!(matches!(
+        src.export("missing", 1, dest, "m", ExportMode::default()),
+        Err(Error::Io { .. })
+    ));
+    assert!(matches!(
+        src.export("e.run", len + 1, dest, "long", ExportMode::default()),
+        Err(Error::Io { .. })
+    ));
+    assert!(
+        !dest.exists("long").unwrap(),
+        "nothing created for a short source"
+    );
+    assert!(
+        src.export("e.run", 10, dest, "whole", ExportMode::default())
+            .is_err(),
+        "an existing destination name"
+    );
+    dest.sync_dir().unwrap();
+    assert_eq!(
+        dest.list().unwrap(),
+        ["copy", "empty", "prefix", "whole"].map(str::to_owned)
+    );
+    assert_eq!(
+        src.open("e.run").unwrap().read_all().unwrap(),
+        data,
+        "unchanged"
+    );
+    src.remove("e.run").unwrap();
+    src.sync_dir().unwrap();
+}
+
 #[test]
 fn sim_vfs_meets_the_contract() {
     contract(&SimVfs::new(1));
+    let (src, dest) = (SimVfs::new(4), SimVfs::new(5));
+    export_contract(&src, &dest);
+    assert_eq!(src.local_dir(), None);
+}
+
+/// `SimVfs::export` copies the source's **durable** bytes only (exporting unsynced bytes is a
+/// caller bug): fewer durable bytes than `len` fail before the destination is created. The
+/// copy's bytes are durable at once, its directory entry only after `dest.sync_dir()`: a crash
+/// before it may lose the entry (never the bytes of a kept entry), a crash after it keeps the
+/// whole copy. The export is one operation of the source (halts).
+#[test]
+fn sim_export_requires_durable_bytes() {
+    let src = SimVfs::new(6);
+    let mut f = src.create("f").unwrap();
+    f.append(&[7u8; 100]).unwrap();
+    f.sync().unwrap();
+    f.append(&[8u8; 50]).unwrap();
+    src.sync_dir().unwrap();
+    let dest = SimVfs::new(7);
+    let r = src.export("f", 150, &dest, "g", ExportMode::default());
+    assert!(matches!(r, Err(Error::Io { op: "export", .. })), "{r:?}");
+    assert!(!dest.exists("g").unwrap());
+    let before = src.ops();
+    src.export("f", 100, &dest, "g", ExportMode::default())
+        .unwrap();
+    assert_eq!(src.ops(), before + 1, "one operation of the source");
+    // Before `dest.sync_dir()`: some crash loses the entry; a kept one has every byte.
+    let mut lost = 0;
+    for seed in 0..32 {
+        let crashed = dest.crash(seed);
+        match crashed.open("g") {
+            Ok(g) => assert_eq!(g.read_all().unwrap(), vec![7u8; 100], "seed {seed}"),
+            Err(_) => lost += 1,
+        }
+    }
+    assert!(
+        lost > 0,
+        "the directory entry is pending until dest.sync_dir()"
+    );
+    dest.sync_dir().unwrap();
+    for seed in 0..32 {
+        let crashed = dest.crash(seed);
+        assert_eq!(
+            crashed.open("g").unwrap().read_all().unwrap(),
+            vec![7u8; 100]
+        );
+    }
+    // Halted: the export fails before it touches `dest`.
+    src.halt_after(0);
+    assert!(
+        src.export("f", 100, &dest, "h", ExportMode::default())
+            .is_err()
+    );
+    assert!(!dest.exists("h").unwrap());
 }
 
 /// `SimVfs` read handles count as operations (halts) and keep their file object alive after
@@ -190,6 +304,19 @@ fn default_read_handles_meet_the_contract() {
         fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
             self.0.exists(name)
         }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn nexdb_log::Vfs,
+            to: &str,
+            mode: nexdb_log::ExportMode,
+        ) -> nexdb_core::Result<nexdb_log::Exported> {
+            self.0.export(name, len, dest, to, mode)
+        }
+        fn local_dir(&self) -> Option<&std::path::Path> {
+            self.0.local_dir()
+        }
     }
     read_handles(&Plain(SimVfs::new(2)));
 }
@@ -206,4 +333,45 @@ fn std_vfs_meets_the_contract() {
     remove_dir(&dir);
     contract(&nexdb_log::StdVfs::new(&dir).unwrap());
     remove_dir(&dir);
+}
+
+/// `StdVfs::export` (Phase 26 exit 7) into another directory: the shared contract, then a copy
+/// in every mode, never a link (cut-list item 1, spec note 26): the source keeps one link and
+/// the destination is another inode. `local_dir` names the directory.
+#[cfg(unix)]
+#[test]
+fn std_vfs_export_copies() {
+    // Test-only inspection and cleanup of the temporary directories.
+    #[allow(clippy::disallowed_methods)]
+    fn remove_dir(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[allow(clippy::disallowed_methods)]
+    fn inode(path: &std::path::Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).unwrap();
+        (m.ino(), m.nlink())
+    }
+    let base = std::env::temp_dir().join(format!("nexdb-vfs-export-{}", std::process::id()));
+    remove_dir(&base);
+    let (a, b) = (base.join("src"), base.join("dest"));
+    let src = nexdb_log::StdVfs::new(&a).unwrap();
+    let dest = nexdb_log::StdVfs::new(&b).unwrap();
+    assert_eq!(src.local_dir(), Some(a.as_path()));
+    export_contract(&src, &dest);
+    let mut f = src.create("r.run").unwrap();
+    f.append(b"immutable").unwrap();
+    f.sync().unwrap();
+    src.sync_dir().unwrap();
+    let done = src.export("r.run", 9, &dest, "r.run", ExportMode::LinkOrCopy);
+    assert_eq!(done.unwrap(), Exported::Copied { bytes: 9 });
+    dest.sync_dir().unwrap();
+    let (source, copy) = (inode(&a.join("r.run")), inode(&b.join("r.run")));
+    assert_eq!(source.1, 1, "the source has no second link");
+    assert_ne!(source.0, copy.0, "the destination is another file");
+    assert_eq!(
+        dest.open("r.run").unwrap().read_all().unwrap(),
+        b"immutable"
+    );
+    remove_dir(&base);
 }

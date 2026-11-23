@@ -474,6 +474,19 @@ impl Vfs for FaultVfs {
     fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
         self.sim.exists(name)
     }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn nexdb_log::Vfs,
+        to: &str,
+        mode: nexdb_log::ExportMode,
+    ) -> nexdb_core::Result<nexdb_log::Exported> {
+        self.sim.export(name, len, dest, to, mode)
+    }
+    fn local_dir(&self) -> Option<&std::path::Path> {
+        self.sim.local_dir()
+    }
 }
 
 /// Names of the id-named files of the directory that `m` does not reference.
