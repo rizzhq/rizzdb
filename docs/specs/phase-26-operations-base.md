@@ -1649,6 +1649,15 @@ Clarifications made during implementation (added by implementation commits).
     LSM and column-primary storage × 0 % and 50 % `Async`, `--rows 300 --iterations 2`): 600
     passed, 0 failed.
 
+26. **Cut checkpoint after the review of 26a/2–3** (coordinator, 2026-11-23; decision log row 41).
+    A = `git diff --shortstat fedd290..3ae9dd0 -- crates/` insertions (6 062) minus `bbedad4`
+    (35, an unrelated test fix) = 6 027; projection ≈ 15 544 > 15 000. Cut-list items 1–3
+    apply: `StdVfs::export` copies only (`Exported::Linked` stays in the type; exit 8's
+    linked-bytes gate is cut, not missed), no `backup-pd` and no second-file-system fallback
+    test (the injected-`EXDEV` test stays), no `Session::read_at` / `Session::sync`. Item 4 is
+    not cut (the `manifest-install` command already exists). Projected ≈ 15 070; no further
+    cuts.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
