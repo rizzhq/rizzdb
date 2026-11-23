@@ -1216,7 +1216,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | --- | --- | --- | --- | --- | --- |
 | 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Reviewed (notes 1–5, 9; `p26-pre-1` pending) | `fedd290` |
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Reviewed (notes 6–8) | |
-| 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Pending | |
+| 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Implemented (notes 10–15) | |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Pending | |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Pending | |
 | 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Pending | |
@@ -1455,6 +1455,80 @@ Clarifications made during implementation (added by implementation commits).
    - Open run handles per million rows divide by the loaded rows; that is the stated unit.
    - `p26-pre-1` runs at the commit of this note (26a/0's harness plus 26a/1's lock, which writes
      no bytes on the measured paths).
+10. **Item 26a/2, the snapshot frame's end.** Format 2's body has no length field, so recovery
+    finds the snapshot's end from its framing (`entry_count`, then each entry's `body_len`) and
+    checks the CRC there (`snapshot_frame_len`, `crates/nexdb-log/src/manifest.rs`). A framing
+    that runs past the file is a torn snapshot, and so is a framing that ends at the wrong place
+    (an `entry_count` one too small puts the CRC check on an entry's bytes). Format 7's rule "bytes
+    after the last entry" is gone: edit frames follow the snapshot. The fixed part grows by the
+    salt (44 bytes, `entry_count` at offset 40).
+11. **Item 26a/2, format bytes and the size cap.**
+    - Bytes 0 to 7 keep the older formats' rule, a CRC over the whole file. When it is valid, the
+      file is refused as that format (7: `MANIFEST_V7_UNSUPPORTED`, "a database written before
+      Phase 26", now in `is_old_manifest_reason` with formats 1 to 6); otherwise it is torn.
+    - A byte of 9 or more is refused on the magic alone ("manifest format N", a newer binary's).
+      Its layout is unknown, so no CRC can be checked, and skipping it could hide a newer file.
+    - A manifest file above `MAX_MANIFEST_LEN` (64 MiB) is `CheckpointCorrupted`, reported
+      unread. Before Phase 26 it was skipped as invalid; a writer never makes one (exit 1c), and
+      falling back past it could drop acknowledged edits.
+    - `create` on a directory whose newest manifest is corrupted says `DatabaseExists`.
+12. **Item 26a/2, the edit payload's encoding** (`crates/nexdb-log/src/manifest/edit.rs`, module
+    documentation; goldens in `edit_op_goldens` and `edit_frame_golden`).
+    - Tree kinds are `1` rows, `2` keys, `3` index plus its id. Levels are one byte (a level
+      above 255 is written as 255, which the apply rules refuse anyway).
+    - `Replace` carries the table's entry and `Derived` a derived entry exactly as the snapshot
+      frames them (kind, `kind_version`, `body_len`, body). `Derived` has a sub-tag, `0` removed
+      (then `rep`, `id`) or `1` set (then the entry).
+    - **Unsupported** (a newer binary's, Data formats' rule extended): a payload version other
+      than 1, an unknown op tag, `ComponentEdit` sub-tag or `Derived` sub-tag, and in a carried
+      entry an unknown kind, `kind_version`, `rep` or kind 4 state (the snapshot's rules).
+    - **Invalid** (corrupted): an unknown tree tag or index state, rep 1 (a retired projection),
+      an entry of the wrong kind for its op, a payload not consumed exactly.
+13. **Item 26a/2, the apply rules the spec did not state** (part of payload version 1;
+    `ManifestEdit::apply_to`, goldens `edit_apply_goldens_*`).
+    - The ops of one edit apply in order, and later ops see the earlier ones' results.
+    - `Checkpoint`: an equal `checkpoint_ts` is allowed. It sets the system entry's
+      `replay_from` to it, as `decode_checked` requires.
+    - `RemoveTable` of a table without an entry is an error. So is `Derived { state: None }` of
+      a representation without one. `Derived { state: Some }` creates or replaces the entry.
+    - `NextFileId` below the current `next_file_id` is an error; an equal one is allowed.
+    - The manifest-wide rules (`ManifestV2::check`: ids below `next_file_id` and referenced
+      once, derived points at most `checkpoint_ts`, the system's `replay_from`) are checked once
+      after the last edit (recovery step 5), not per edit. An op that fails leaves the manifest
+      partly changed; recovery fails, and item 26a/3's install validates first.
+14. **Item 26a/2, recovery's read** (`decode_v8`).
+    - A CRC-valid frame whose `seq` is not the last applied plus one (repeated, skipped, or not
+      starting at 1) is `CheckpointCorrupted`, like a frame that does not decode.
+    - The hole check searches the bytes from the tear on for the file's salt. A CRC-valid frame
+      there with a higher `seq` is a hole. One with a `seq` at or below the last applied edit is
+      not a lost edit and is ignored, and a frame under another salt is not this file's.
+    - An unsupported edit fails recovery with `Unsupported` ("`MANIFEST-n` was written by a newer
+      binary: edit N: ..."), never a tear.
+    - `ManifestDecode` gains `Corrupted`, which `newest_valid_manifest` returns as
+      `CheckpointCorrupted` naming the file. `Invalid` now means torn only.
+15. **Item 26a/2, writers and fixtures.**
+    - Until item 26a/3 every manifest write (install, lease extension, bootstrap, the
+      fixture builder) writes a format 8 file that holds only its snapshot, under a new salt
+      (`Vfs::random_u64`). On `SimVfs` this draws one more value per manifest from the seeded
+      random stream, so a seeded run's WAL salts differ from before.
+    - `ManifestV2::encode` takes the salt.
+    - New fixture helpers in `nexdb_log::testing`: `rewrite_manifest_format` (a snapshot-only
+      file to an older layout without the salt, or a newer format byte) and
+      `append_manifest_edit`.
+    - Tests changed:
+      - `oversized_manifest_is_skipped_unread` is now `oversized_manifest_is_corruption_unread`.
+      - `newest_valid_manifest_spans_both_formats` expects corruption for its broken snapshot.
+      - `manifest_v8_is_refused` became `newer_manifest_is_refused` (formats 9 and 255).
+    - Exit 2's tests:
+      - in `nexdb-log`'s `manifest/edit_tests.rs`: `torn_snapshot_falls_back`,
+        `torn_last_edit_is_dropped`, `edit_after_tear_is_corruption`,
+        `invalid_edit_is_corruption`, `invalid_snapshot_is_corruption`,
+        `final_manifest_breaks_a_rule_is_corruption`, `unknown_op_is_unsupported`,
+        `edit_decode_classifies_failures`, `edits_after_the_snapshot_are_applied`, the golden
+        encodings and `edit_apply_goldens_*`, one per op;
+      - in `nexdb-txn`'s `tests/recovery_v2.rs`: `v7_manifest_is_refused`,
+        `newer_manifest_is_refused`, `appended_edits_are_recovered` and
+        `invalid_edit_refuses_open_and_deletes_nothing`, the last on every storage.
 
 ## Review log
 

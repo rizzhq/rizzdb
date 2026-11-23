@@ -93,6 +93,64 @@ pub fn write_manifest_v1(vfs: &dyn Vfs, m: &Manifest) -> Result<()> {
     vfs.sync_dir()
 }
 
+/// Rewrites a format 8 manifest file that holds only its snapshot frame (what this binary's
+/// writers produce until item 26a/3) to manifest format `format` (Phase 26 fixtures): for an
+/// older format (1 to 7) format 2's layout without the salt, sealed by a CRC over the whole
+/// file, as those formats were; for a newer one (9 and above) only the format byte, which is
+/// refused on the magic alone.
+///
+/// # Panics
+///
+/// If `data` is not a format 8 snapshot-only file, or `format` is 0 or 8.
+pub fn rewrite_manifest_format(data: &mut Vec<u8>, format: u8) {
+    assert_eq!(
+        data[..8],
+        crate::manifest::MANIFEST_V8_MAGIC,
+        "this binary writes format 8"
+    );
+    assert!(format != 0 && format != 8, "format {format}");
+    if format >= 9 {
+        data[7] = format;
+        return;
+    }
+    let crc = crc32c::crc32c(&data[..data.len() - 4]);
+    assert_eq!(
+        data[data.len() - 4..],
+        crc.to_le_bytes(),
+        "a snapshot-only file"
+    );
+    let mut old = data[..8].to_vec();
+    old[7] = format;
+    old.extend_from_slice(&data[16..data.len() - 4]);
+    let crc = crc32c::crc32c(&old);
+    old.extend_from_slice(&crc.to_le_bytes());
+    *data = old;
+}
+
+/// Appends `edit` as frame `seq` to the format 8 manifest `name` (its salt read from the
+/// snapshot frame), synced: what item 26a/3's installs write, for the recovery tests.
+///
+/// # Errors
+///
+/// I/O errors; `InvalidRecord` if `name` is not a format 8 manifest or the edit is too large.
+pub fn append_manifest_edit(
+    vfs: &dyn Vfs,
+    name: &str,
+    seq: u64,
+    edit: &crate::manifest::ManifestEdit,
+) -> Result<()> {
+    let data = vfs.open(name)?.read_all()?;
+    let bad = |reason: String| nexdb_core::Error::InvalidRecord { reason };
+    if data.get(..8) != Some(crate::manifest::MANIFEST_V8_MAGIC.as_slice()) {
+        return Err(bad(format!("{name} is not a format 8 manifest")));
+    }
+    let salt = u64::from_le_bytes(data[8..16].try_into().expect("8 bytes"));
+    let frame = crate::manifest::edit_frame(salt, seq, edit).map_err(bad)?;
+    let mut file = vfs.open(name)?;
+    file.append(&frame)?;
+    file.sync()
+}
+
 /// Writes one WAL segment named after its first record holding `records` (dense), in
 /// `format` 1 to 4 (from format 3 on, frames with `synced_through = commit_ts − 1`), synced; with `cut > 0` the last `cut` bytes are left out (a torn tail).
 /// `previous_salt` is avoided for format 2. Returns the name and the salt.
@@ -547,7 +605,9 @@ impl FixtureBuilder {
             derived,
         };
         let name = manifest_name(manifest.n);
-        let bytes = manifest.encode().map_err(|rule| corrupted(&name, rule))?;
+        let bytes = manifest
+            .encode(vfs.random_u64())
+            .map_err(|rule| corrupted(&name, rule))?;
         let mut file = vfs.create(&name)?;
         file.append(&bytes)?;
         file.sync()?;

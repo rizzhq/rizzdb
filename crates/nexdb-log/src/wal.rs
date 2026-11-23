@@ -3490,7 +3490,7 @@ mod review_b4_tests {
             &crate::files::file_name(crate::files::FileId(1), crate::files::FileKind::System),
             b"junk system file",
         );
-        let mut manifest = crate::manifest::MANIFEST_V7_MAGIC.to_vec();
+        let mut manifest = crate::manifest::MANIFEST_V8_MAGIC.to_vec();
         manifest.extend_from_slice(&[0xab; 40]);
         put(&vfs, &crate::checkpoint::manifest_name(1), &manifest);
         if let Some(bytes) = segment {

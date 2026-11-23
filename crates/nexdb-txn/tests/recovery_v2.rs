@@ -1174,7 +1174,8 @@ fn plant_frame(vfs: &SimVfs, ts: Timestamp, payload: &[u8]) -> String {
     name
 }
 
-/// Rewrites the newest manifest of `vfs` (format 7) to manifest format `format`, resealed.
+/// Rewrites the newest manifest of `vfs` (format 8, snapshot only) to manifest format `format`
+/// (`nexdb_log::testing::rewrite_manifest_format`).
 fn rewrite_manifest_format(vfs: &SimVfs, format: u8) -> String {
     let manifest = vfs
         .list()
@@ -1184,11 +1185,7 @@ fn rewrite_manifest_format(vfs: &SimVfs, format: u8) -> String {
         .max()
         .unwrap();
     rewrite(vfs, &manifest, |data| {
-        assert_eq!(data[..8], *b"NXMAN\0\0\x07", "this binary writes format 7");
-        data[7] = format;
-        let body = data.len() - 4;
-        let crc = crc32c::crc32c(&data[..body]);
-        data[body..].copy_from_slice(&crc.to_le_bytes());
+        nexdb_log::testing::rewrite_manifest_format(data, format);
     });
     manifest
 }
@@ -1466,33 +1463,130 @@ fn manifest_v6_is_refused_and_nothing_deleted() {
     refuses_older_generation(6, None, "a database written before Phase 25b");
 }
 
-/// Phase 25a exit 1 and Phase 25b exit 11: a v8 (or newer) manifest is a newer binary's:
-/// refused with `Unsupported` and nothing deleted.
+/// Phase 26 exit 2 (format generation C; decision 8): a format 7 manifest is refused with
+/// `Unsupported` naming the file and "a database written before Phase 26", nothing is deleted,
+/// and `create` says `DatabaseExists`. The WAL segment and payload formats do not change in
+/// Phase 26.
 #[test]
-fn manifest_v8_is_refused() {
-    let vfs = current_database(7);
-    let manifest = vfs
-        .list()
+fn v7_manifest_is_refused() {
+    refuses_older_generation(7, None, "a database written before Phase 26");
+}
+
+/// The newest manifest of `vfs`.
+fn newest_manifest_name(vfs: &SimVfs) -> String {
+    vfs.list()
         .unwrap()
         .into_iter()
         .filter(|n| n.starts_with("MANIFEST-"))
         .max()
-        .unwrap();
+        .unwrap()
+}
+
+/// Phase 26 exit 2 through the engine: the edits appended to the newest manifest are part of
+/// it at open (here a lease raised to 5 000, which every later manifest keeps), and a torn last
+/// edit is dropped.
+#[test]
+fn appended_edits_are_recovered() {
+    use nexdb_log::files::FileId;
+    use nexdb_log::manifest::{EditOp, ManifestEdit};
+    let vfs = current_database(7);
+    let manifest = newest_manifest_name(&vfs);
+    let lease = |next| ManifestEdit::new(vec![EditOp::NextFileId { next: FileId(next) }]);
+    nexdb_log::testing::append_manifest_edit(&vfs, &manifest, 1, &lease(5_000)).unwrap();
+    nexdb_log::testing::append_manifest_edit(&vfs, &manifest, 2, &lease(6_000)).unwrap();
+    // The second frame torn: its last byte missing.
     rewrite(&vfs, &manifest, |data| {
-        data[7] = 8;
-        let body = data.len() - 4;
-        let crc = crc32c::crc32c(&data[..body]);
-        data[body..].copy_from_slice(&crc.to_le_bytes());
+        data.pop();
     });
+    let before = state(&open(&current_database(7)).unwrap());
+    let plan = nexdb_log::recovery::plan(&shared(&vfs)).unwrap();
+    assert_eq!(
+        plan.manifest.next_file_id,
+        FileId(5_000),
+        "the first edit only"
+    );
+    assert_eq!(state(&open(&vfs).unwrap()), before);
+    // Every later manifest keeps the lease.
+    let names = vfs.list().unwrap();
+    let AnyManifest::V2(m) = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
+    assert!(m.next_file_id.0 >= 5_000, "{}", m.next_file_id.0);
+    assert_eq!(state(&open(&vfs).unwrap()), before);
+}
+
+/// Phase 26 exit 2 through the engine (ADR 0036 decision 4): a CRC-valid edit that does not
+/// apply is `CheckpointCorrupted` naming the manifest, on every storage, every time, with no
+/// fallback to the previous manifest and nothing added, removed or changed; `create` says
+/// `DatabaseExists`.
+#[test]
+fn invalid_edit_refuses_open_and_deletes_nothing() {
+    use nexdb_log::manifest::{EditOp, ManifestEdit};
+    let vfs = current_database(7);
+    let manifest = newest_manifest_name(&vfs);
+    assert!(
+        vfs.list()
+            .unwrap()
+            .iter()
+            .filter(|n| n.starts_with("MANIFEST-"))
+            .count()
+            >= 1
+    );
+    let missing = ManifestEdit::new(vec![EditOp::RemoveTable {
+        table: TableId::new(77),
+    }]);
+    nexdb_log::testing::append_manifest_edit(&vfs, &manifest, 1, &missing).unwrap();
     let files = snapshot(&vfs);
-    match open(&vfs) {
-        Err(Error::Unsupported { message }) => {
-            assert!(message.contains("manifest format 8"), "{message}");
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        for _ in 0..2 {
+            let config = EngineConfig {
+                row_storage: storage,
+                ..config(InvalidRecordPolicy::Fail, &[])
+            };
+            match Engine::open(shared(&vfs), config) {
+                Err(Error::CheckpointCorrupted { file, reason }) => {
+                    assert_eq!(file, manifest);
+                    assert!(
+                        reason.contains("edit 1 does not apply")
+                            && reason.contains("RemoveTable of table 77"),
+                        "{reason}"
+                    );
+                }
+                Err(e) => panic!("{storage:?}: expected CheckpointCorrupted, got {e:?}"),
+                Ok(_) => panic!("{storage:?}: expected CheckpointCorrupted, got an engine"),
+            }
+            assert!(snapshot(&vfs) == files, "{storage:?}: a file changed");
         }
-        Err(e) => panic!("expected Unsupported, got {e:?}"),
-        Ok(_) => panic!("expected Unsupported, got an engine"),
     }
-    assert_eq!(snapshot(&vfs), files, "open removed nothing");
+    assert!(matches!(
+        Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
+        Err(Error::DatabaseExists)
+    ));
+    assert!(snapshot(&vfs) == files, "create changed a file");
+}
+
+/// Phase 26 exit 2: a v9 (or newer) manifest is a newer binary's: refused with `Unsupported`
+/// naming it, on the magic alone, and nothing deleted.
+#[test]
+fn newer_manifest_is_refused() {
+    for format in [9, 0xff] {
+        let vfs = current_database(7);
+        let manifest = rewrite_manifest_format(&vfs, format);
+        let files = snapshot(&vfs);
+        match open(&vfs) {
+            Err(Error::Unsupported { message }) => assert!(
+                message.contains(&manifest)
+                    && message.contains("written by a newer binary")
+                    && message.contains(&format!("manifest format {format}")),
+                "{message}"
+            ),
+            Err(e) => panic!("expected Unsupported, got {e:?}"),
+            Ok(_) => panic!("expected Unsupported, got an engine"),
+        }
+        assert_eq!(snapshot(&vfs), files, "open removed nothing");
+    }
 }
 
 /// A database of this binary rewritten to manifest format `manifest_format`, one rewritten to
@@ -1512,11 +1606,7 @@ fn refuses_older_generation(manifest_format: u8, segment_format: Option<u8>, pha
         .max()
         .unwrap();
     rewrite(&vfs, &manifest, |data| {
-        assert_eq!(data[..8], *b"NXMAN\0\0\x07", "this binary writes format 7");
-        data[7] = manifest_format;
-        let body = data.len() - 4;
-        let crc = crc32c::crc32c(&data[..body]);
-        data[body..].copy_from_slice(&crc.to_le_bytes());
+        nexdb_log::testing::rewrite_manifest_format(data, manifest_format);
     });
 
     let mut cases = vec![(vfs, manifest)];

@@ -13,10 +13,8 @@ use crate::files::{
     parse_file_name,
 };
 use crate::manifest::{
-    AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MANIFEST_V2_UNSUPPORTED,
-    MANIFEST_V3_UNSUPPORTED, MANIFEST_V4_UNSUPPORTED, MANIFEST_V5_UNSUPPORTED,
-    MANIFEST_V6_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode, ManifestV2, SystemEntry,
-    TableComponent,
+    AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode,
+    ManifestV2, SystemEntry, TableComponent, is_old_manifest_reason,
 };
 pub use crate::manifest::{
     MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
@@ -636,8 +634,12 @@ impl Checkpointer {
         mark(self.probe.as_ref(), Phase::ManifestWrite);
         next.n = self.next_manifest_number(names);
         let name = manifest_name(next.n);
-        let bytes = next.encode().map_err(|rule| corrupted(&name, rule))?;
         let vfs = self.vfs.as_ref();
+        // Phase 26 item 26a/2: a format 8 file holding only its snapshot (item 26a/3 appends
+        // edits).
+        let bytes = next
+            .encode(vfs.random_u64())
+            .map_err(|rule| corrupted(&name, rule))?;
         let mut file = vfs.create(&name)?;
         let written = file
             .append(&bytes)
@@ -856,22 +858,22 @@ fn empty_system_body() -> Vec<u8> {
 pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
     mark(probe.as_ref(), Phase::Create);
     let names = vfs.list()?;
-    // A valid manifest first (cheap); an older database's v1 or v2 manifest is `Unsupported`
+    // A valid manifest first (cheap); an older database's v1 to v7 manifest is `Unsupported`
     // there and counts as a database too. Only a manifest-less directory pays for the legacy
     // scan, which reads the WAL segments (Phase 19 review).
     match newest_valid_manifest(vfs.as_ref(), &names) {
         Ok(Some(_)) => return Err(Error::DatabaseExists),
         Ok(None) => {}
         Err(Error::Unsupported { message })
-            if message.ends_with(MANIFEST_V1_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V2_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V3_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V4_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V5_UNSUPPORTED)
-                || message.ends_with(MANIFEST_V6_UNSUPPORTED) =>
+            if message
+                .split_once(": ")
+                .is_some_and(|(_, reason)| is_old_manifest_reason(reason)) =>
         {
             return Err(Error::DatabaseExists);
         }
+        // Phase 26 (ADR 0036 decision 4): a CRC-valid snapshot whose file is corrupted is a
+        // database too (`open` reports the corruption).
+        Err(Error::CheckpointCorrupted { .. }) => return Err(Error::DatabaseExists),
         Err(e) => return Err(e),
     }
     if legacy_database(vfs.as_ref(), &names)?.is_some() {
@@ -905,7 +907,9 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
         derived: BTreeMap::new(),
     };
     let name = manifest_name(1);
-    let bytes = manifest.encode().map_err(|rule| corrupted(&name, rule))?;
+    let bytes = manifest
+        .encode(vfs.random_u64())
+        .map_err(|rule| corrupted(&name, rule))?;
     let mut file = vfs.create(&name)?;
     file.append(&bytes)?;
     file.sync()?;

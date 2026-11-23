@@ -1169,7 +1169,7 @@ fn plan_checks_and_counts_persisted_entries() {
     let install = |m: &nexdb_log::manifest::ManifestV2| {
         let vfs = fixture(&derived_fixture(), 1);
         let mut f = vfs.create(&manifest_name(m.n)).unwrap();
-        f.append(&m.encode().unwrap()).unwrap();
+        f.append(&m.encode(vfs.random_u64()).unwrap()).unwrap();
         f.sync().unwrap();
         vfs.sync_dir().unwrap();
         match recovery::plan(&shared(&vfs)) {
@@ -1206,7 +1206,8 @@ fn plan_checks_and_counts_persisted_entries() {
     e.replay_from = Timestamp::new(7);
     let vfs = fixture(&derived_fixture(), 1);
     let mut f = vfs.create(&manifest_name(2)).unwrap();
-    f.append(&at_creation.encode().unwrap()).unwrap();
+    f.append(&at_creation.encode(vfs.random_u64()).unwrap())
+        .unwrap();
     f.sync().unwrap();
     vfs.sync_dir().unwrap();
     assert_eq!(

@@ -1,18 +1,22 @@
-//! Manifest files: format 7 (components; Phase 13a spec, "Manifest format 2"; ADR 0012, ADR
-//! 0018 as amended). Formats 3 (Phase 22) to 7 (Phase 25b) have format 2's layout under a new
-//! magic: format 7 marks a database of Phase 25b's file formats (ADR 0034, ADR 0035). Format 1
-//! (P0, one checkpoint), format 2 (before Phase 22), format 3 (before Phase 23), format 4
-//! (before Phase 24b), format 5 (before Phase 25a) and format 6 (before Phase 25b) are
-//! recognized and refused, never read (Phases 19, 22, 23, 24b, 25a and 25b, decision D2); the
-//! format 1 encoder is kept for the test fixtures. "Format 2" below names the layout, which
-//! format 7 keeps.
+//! Manifest files: format 8 (format generation C; ADR 0036, Phase 26 spec, "Manifest v8"), a
+//! snapshot frame in format 2's layout (Phase 13a spec, "Manifest format 2"; ADR 0012, ADR 0018
+//! as amended) with a per-file salt, followed by edit frames ([`ManifestEdit`]). Formats 3
+//! (Phase 22) to 7 (Phase 25b) had format 2's layout under a new magic and no salt or edits.
+//! Format 1 (P0, one checkpoint), format 2 (before Phase 22), format 3 (before Phase 23), format
+//! 4 (before Phase 24b), format 5 (before Phase 25a), format 6 (before Phase 25b) and format 7
+//! (before Phase 26) are recognized and refused, never read (Phases 19, 22, 23, 24b, 25a, 25b
+//! and 26, decision D2); the format 1 encoder is kept for the test fixtures. "Format 2" below
+//! names the layout of the snapshot's body, which format 8 keeps.
 //!
-//! A manifest is `MANIFEST-<n:020>`; `n` is one more than the highest number of any
-//! `MANIFEST-*` name, and recovery uses the highest **valid** one (ADR 0012). A format 2
-//! manifest is valid only if its CRC matches and it satisfies every structural rule of
-//! [`ManifestV2::decode_checked`], so a semantically broken newest manifest falls back to the
-//! previous one like a torn one. A CRC-valid format 1 manifest is unsupported, so recovery
-//! never falls back past it.
+//! A manifest is `MANIFEST-<n:020>`, and recovery uses the highest-numbered file whose snapshot
+//! frame is complete and CRC-valid (ADR 0012, ADR 0036 decision 4); a torn snapshot falls back
+//! to the previous file. Everything after a CRC-valid snapshot is reported, never skipped
+//! (cleanup may already have deleted what an older manifest references): a snapshot that
+//! breaks a structural rule of [`ManifestV2::decode_checked`], a CRC-valid edit frame that does
+//! not decode or apply, a CRC-valid frame after a torn one (a hole) and a final manifest that
+//! breaks a rule are `CheckpointCorrupted` ([`ManifestDecode::Corrupted`]). The first short or
+//! CRC-invalid edit frame ends the log (a torn tail). A CRC-valid manifest of an older format or
+//! of a newer binary is unsupported, so recovery never falls back past it either.
 
 use std::collections::BTreeMap;
 
@@ -38,13 +42,23 @@ pub const MANIFEST_V5_MAGIC: [u8; 8] = *b"NXMAN\0\0\x05";
 /// Format 6 manifest magic (Phase 25a, format generation A): recognized and refused (a database
 /// written before Phase 25b: payload format 5, which may hold column projections).
 pub const MANIFEST_V6_MAGIC: [u8; 8] = *b"NXMAN\0\0\x06";
-/// Format 7 manifest magic (Phase 25b, format generation B): the format this binary writes and
-/// reads, in format 2's layout (a database of Phase 25b's formats: column runs of run format 2,
-/// payload format 6, index file version 2, no projection key).
+/// Format 7 manifest magic (Phase 25b, format generation B): recognized and refused (a database
+/// written before Phase 26: a whole manifest per file, no salt, no edits).
 pub const MANIFEST_V7_MAGIC: [u8; 8] = *b"NXMAN\0\0\x07";
+/// Format 8 manifest magic (Phase 26a, format generation C; ADR 0036): the format this binary
+/// writes and reads, a snapshot frame (format 2's layout plus a salt) and edit frames. Run
+/// files, index file version 2, WAL segment format 6 and payload format 6 are unchanged.
+pub const MANIFEST_V8_MAGIC: [u8; 8] = *b"NXMAN\0\0\x08";
+/// The payload version of every edit frame this binary writes and reads: it names the encoding
+/// **and** the apply rules of every [`EditOp`] (ADR 0036 decision 1). Changing either is a new
+/// version, and this one is then refused like any old format (decision D2).
+pub const EDIT_PAYLOAD_VERSION: u8 = 1;
+/// An edit frame's header: `salt: u64 | seq: u64 | len: u32 | crc32c: u32`.
+pub const EDIT_HEADER_LEN: usize = 8 + 8 + 4 + 4;
 /// The `kind_version` of every format 2 entry kind written by this binary.
 pub const ENTRY_KIND_VERSION: u8 = 1;
-/// Largest valid format 2 manifest.
+/// Largest manifest file (snapshot and edits; ADR 0036 decision 3: a writer rolls before an
+/// edit frame would take the file above it), and largest snapshot frame (refused at encode).
 pub const MAX_MANIFEST_LEN: usize = 64 << 20;
 /// Largest `level_count` of an LSM tree.
 pub const MAX_LSM_LEVELS: usize = 7;
@@ -60,11 +74,14 @@ const KIND_PERSISTED: u8 = 5;
 const KIND_LAST: u8 = KIND_PERSISTED;
 /// The only `state` of a kind 4 entry (`rebuild-required`).
 const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
-/// The `rep` of a column projection's derived entry before Phase 25b: invalid in a format 7
+/// The `rep` of a column projection's derived entry before Phase 25b: invalid in a format 8
 /// manifest (a broken rule, not a newer binary's key; ADR 0035 decision 5).
 const REP_RETIRED_PROJECTION: u8 = 1;
-/// Fixed part of a manifest: magic, `n`, `checkpoint_ts`, `next_file_id`, `entry_count`.
-const FIXED_LEN: usize = 8 + 8 + 8 + 8 + 4;
+/// Fixed part of a snapshot frame: magic, salt, `n`, `checkpoint_ts`, `next_file_id`,
+/// `entry_count`.
+const FIXED_LEN: usize = 8 + 8 + 8 + 8 + 8 + 4;
+/// Where the salt sits in a snapshot frame (after the magic).
+const SALT_AT: usize = 8;
 const FILE_REF_LEN: usize = 8 + 8 + 4;
 /// Smallest encoded `RunRef`: a `FileRef`, four `u64`s and two empty keys.
 const MIN_RUN_REF_LEN: usize = FILE_REF_LEN + 4 * 8 + 2 * 4;
@@ -515,11 +532,11 @@ pub struct ManifestV2 {
     pub derived: BTreeMap<RepKey, DerivedState>,
 }
 
-/// A decoded manifest. Only format 7 decodes, in format 2's layout (Phases 19, 22, 23, 24b, 25a
-/// and 25b: formats 1 to 6 are unsupported).
+/// A decoded manifest. Only format 8 decodes: its snapshot (format 2's layout) with its edits
+/// applied (Phases 19, 22, 23, 24b, 25a, 25b and 26: formats 1 to 7 are unsupported).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnyManifest {
-    /// Format 7 (format 2's layout).
+    /// Format 8: the snapshot with every edit of the log applied.
     V2(ManifestV2),
 }
 
@@ -554,67 +571,85 @@ pub const MANIFEST_V5_UNSUPPORTED: &str = "manifest v5, a database written befor
 pub const MANIFEST_V6_UNSUPPORTED: &str = "manifest v6, a database written before Phase 25b, \
      which this binary no longer reads (decision D2)";
 
+/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 7 manifest (a database
+/// written before Phase 26, decision D2; Phase 26 decision 8: format generation C changes only
+/// the manifest, ADR 0036 decision 7).
+pub const MANIFEST_V7_UNSUPPORTED: &str = "manifest v7, a database written before Phase 26, \
+     which this binary no longer reads (decision D2)";
+
+/// The reasons of the older formats 1 to 7, by format byte.
+const OLD_MANIFEST_REASONS: [&str; 7] = [
+    MANIFEST_V1_UNSUPPORTED,
+    MANIFEST_V2_UNSUPPORTED,
+    MANIFEST_V3_UNSUPPORTED,
+    MANIFEST_V4_UNSUPPORTED,
+    MANIFEST_V5_UNSUPPORTED,
+    MANIFEST_V6_UNSUPPORTED,
+    MANIFEST_V7_UNSUPPORTED,
+];
+
 /// Whether an [`ManifestDecode::Unsupported`] reason is one of an older binary's manifest
-/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V6_UNSUPPORTED`]), not a newer one's.
+/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V7_UNSUPPORTED`]), not a newer one's.
 pub fn is_old_manifest_reason(reason: &str) -> bool {
-    reason == MANIFEST_V1_UNSUPPORTED
-        || reason == MANIFEST_V2_UNSUPPORTED
-        || reason == MANIFEST_V3_UNSUPPORTED
-        || reason == MANIFEST_V4_UNSUPPORTED
-        || reason == MANIFEST_V5_UNSUPPORTED
-        || reason == MANIFEST_V6_UNSUPPORTED
+    OLD_MANIFEST_REASONS.contains(&reason)
 }
 
 /// What decoding a manifest file found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestDecode {
-    /// A valid manifest.
+    /// A valid manifest: the snapshot with the edits of its log applied (a torn last edit
+    /// dropped).
     Valid(AnyManifest),
-    /// Torn, CRC mismatch or a broken rule: recovery falls back to an older manifest.
+    /// Torn: no complete, CRC-valid snapshot frame (shorter than its framing, a CRC mismatch,
+    /// or no manifest magic). Recovery falls back to an older manifest (ADR 0036 decision 4).
     Invalid(String),
-    /// CRC-valid, but written by a newer binary (an unknown format byte, or an entry with an
-    /// unknown kind or `kind_version`), a format 1 manifest ([`MANIFEST_V1_UNSUPPORTED`]) or a
-    /// format 2 to 6 manifest ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V6_UNSUPPORTED`]).
-    /// Recovery must not fall back past it (an older manifest may name files the newer one
-    /// already retired), so it fails.
+    /// A CRC-valid snapshot that breaks a structural rule, a CRC-valid edit frame that does not
+    /// decode or apply (or carries the wrong `seq`), a CRC-valid frame after a torn one (a
+    /// hole), a final manifest that breaks a rule, or a file above [`MAX_MANIFEST_LEN`]: a
+    /// writer's bug, reported as `CheckpointCorrupted` and **never** a fallback, since cleanup
+    /// may already have deleted the files an older manifest references (ADR 0036 decision 4,
+    /// Phase 26 finding M9).
+    Corrupted(String),
+    /// CRC-valid, but written by a newer binary (an unknown format byte, an entry with an
+    /// unknown kind or `kind_version`, an edit with an unknown payload version or op), a
+    /// format 1 manifest ([`MANIFEST_V1_UNSUPPORTED`]) or a format 2 to 7 manifest
+    /// ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V7_UNSUPPORTED`]). Recovery must not fall back
+    /// past it (an older manifest may name files the newer one already retired), so it fails.
+    /// A format byte above 8 is refused on the magic alone: its layout is unknown, so no CRC
+    /// can be checked.
     Unsupported(String),
 }
 
 impl AnyManifest {
-    /// Decodes a manifest by its magic; `None` unless valid.
+    /// Decodes a manifest file by its magic; `None` unless valid.
     pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
         match Self::decode_outcome(name, data) {
             ManifestDecode::Valid(m) => Some(m),
-            ManifestDecode::Invalid(_) | ManifestDecode::Unsupported(_) => None,
+            ManifestDecode::Invalid(_)
+            | ManifestDecode::Corrupted(_)
+            | ManifestDecode::Unsupported(_) => None,
         }
     }
 
-    /// Decodes a manifest, telling invalid manifests from unsupported ones (format 1 among
-    /// them).
+    /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (Phase
+    /// 26 spec, "Recovery of a manifest", steps 1–5).
     pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
         if data.len() > MAX_MANIFEST_LEN {
-            return ManifestDecode::Invalid(format!("length {} above 64 MiB", data.len()));
+            return ManifestDecode::Corrupted(format!("length {} above 64 MiB", data.len()));
         }
-        let Some(body) = check_crc(data) else {
-            return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
-        };
-        if body.len() < 8 || body[..7] != MANIFEST_MAGIC[..7] {
-            return ManifestDecode::Invalid("magic".to_owned());
+        if data.len() < 8 || data[..7] != MANIFEST_MAGIC[..7] {
+            return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
         }
-        match body[7] {
-            1 => ManifestDecode::Unsupported(MANIFEST_V1_UNSUPPORTED.to_owned()),
-            2 => ManifestDecode::Unsupported(MANIFEST_V2_UNSUPPORTED.to_owned()),
-            3 => ManifestDecode::Unsupported(MANIFEST_V3_UNSUPPORTED.to_owned()),
-            4 => ManifestDecode::Unsupported(MANIFEST_V4_UNSUPPORTED.to_owned()),
-            5 => ManifestDecode::Unsupported(MANIFEST_V5_UNSUPPORTED.to_owned()),
-            6 => ManifestDecode::Unsupported(MANIFEST_V6_UNSUPPORTED.to_owned()),
-            7 => {
-                if let Some(reason) = unsupported_entry(body) {
-                    return ManifestDecode::Unsupported(reason);
-                }
-                match ManifestV2::decode_checked(name, data) {
-                    Ok(m) => ManifestDecode::Valid(AnyManifest::V2(m)),
-                    Err(rule) => ManifestDecode::Invalid(rule),
+        match data[7] {
+            8 => decode_v8(name, data),
+            // Formats 0 to 7 ended in a CRC over the whole file.
+            v @ 0..=7 => {
+                if check_crc(data).is_none() {
+                    ManifestDecode::Invalid("torn or CRC mismatch".to_owned())
+                } else if v == 0 {
+                    ManifestDecode::Unsupported("manifest format 0".to_owned())
+                } else {
+                    ManifestDecode::Unsupported(OLD_MANIFEST_REASONS[usize::from(v) - 1].to_owned())
                 }
             }
             v => ManifestDecode::Unsupported(format!("manifest format {v}")),
@@ -636,11 +671,115 @@ impl AnyManifest {
     }
 }
 
-/// The entry framing (kind, `kind_version`, `body_len`) of a CRC-valid format 2 body: the
-/// first entry with an unknown kind or `kind_version`, or a derived entry (kind 4 or 5) with an
-/// unknown `rep` or a kind 4 entry with an unknown `state`, if any: a newer binary may add a
+/// The length of the snapshot frame at the start of a format 8 file, CRC included, from its
+/// framing (`entry_count` and each entry's `body_len`); the reason if the framing runs past the
+/// file (a torn snapshot).
+fn snapshot_frame_len(data: &[u8]) -> std::result::Result<usize, String> {
+    let mut r = Reader::new(data);
+    r.bytes(FIXED_LEN - 4)
+        .map_err(|_| "torn: shorter than the fixed part".to_owned())?;
+    // Each entry is at least its 6-byte framing.
+    let count = r
+        .count(6)
+        .map_err(|_| "torn: entry_count exceeds the file".to_owned())?;
+    for i in 0..count {
+        let framed = r.bytes(2).and_then(|_| r.u32());
+        let len = framed.map_err(|_| format!("torn: entry {i}: framing past the file"))?;
+        r.bytes(len as usize)
+            .map_err(|_| format!("torn: entry {i}: body_len exceeds the file"))?;
+    }
+    r.bytes(4)
+        .map_err(|_| "torn: no room for the snapshot's CRC".to_owned())?;
+    Ok(data.len() - r.remaining())
+}
+
+/// Recovery's read of one format 8 file (Phase 26 spec, "Recovery of a manifest"; ADR 0036
+/// decision 4): the snapshot, then the edit frames in order up to the first short or
+/// CRC-invalid one, the hole check over the rest, and the final rules.
+fn decode_v8(name: &str, data: &[u8]) -> ManifestDecode {
+    let end = match snapshot_frame_len(data) {
+        Ok(end) => end,
+        Err(reason) => return ManifestDecode::Invalid(reason),
+    };
+    let Some(body) = check_crc(&data[..end]) else {
+        return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
+    };
+    if let Some(reason) = unsupported_entry(body) {
+        return ManifestDecode::Unsupported(reason);
+    }
+    let mut m = match ManifestV2::decode_body(name, body) {
+        Ok(m) => m,
+        Err(rule) => return ManifestDecode::Corrupted(format!("snapshot: {rule}")),
+    };
+    let salt = u64::from_le_bytes(body[SALT_AT..SALT_AT + 8].try_into().expect("8 bytes"));
+    let mut at = end;
+    let mut seq = 0u64;
+    while let Some((frame_seq, payload)) = edit_frame_at(data, at, salt) {
+        if frame_seq != seq + 1 {
+            return ManifestDecode::Corrupted(format!(
+                "edit frame at offset {at}: seq {frame_seq}, expected {}",
+                seq + 1
+            ));
+        }
+        let edit = match ManifestEdit::decode(payload) {
+            Ok(edit) => edit,
+            Err(EditDecodeError::Unsupported(reason)) => {
+                return ManifestDecode::Unsupported(format!("edit {frame_seq}: {reason}"));
+            }
+            Err(EditDecodeError::Invalid(reason)) => {
+                return ManifestDecode::Corrupted(format!("edit {frame_seq}: {reason}"));
+            }
+        };
+        if let Err(reason) = edit.apply_to(&mut m) {
+            return ManifestDecode::Corrupted(format!("edit {frame_seq} does not apply: {reason}"));
+        }
+        seq = frame_seq;
+        at += EDIT_HEADER_LEN + payload.len();
+    }
+    // The hole check: a single writer appends a frame only after the previous one synced and
+    // never appends after a failure, so a genuine tear is the last frame. Any CRC-valid frame
+    // of this file after it with a higher `seq` is an acknowledged edit that must not be
+    // dropped (the WAL's salted-tear rule).
+    let salt_bytes = salt.to_le_bytes();
+    for i in at..data.len().saturating_sub(EDIT_HEADER_LEN - 1) {
+        if data[i..i + 8] == salt_bytes
+            && let Some((later, _)) = edit_frame_at(data, i, salt)
+            && later > seq
+        {
+            return ManifestDecode::Corrupted(format!(
+                "a CRC-valid edit frame (seq {later}, offset {i}) after the tear at offset {at} \
+                 (a hole after edit {seq})"
+            ));
+        }
+    }
+    if let Err(rule) = m.check() {
+        return ManifestDecode::Corrupted(format!("after {seq} edits: {rule}"));
+    }
+    ManifestDecode::Valid(AnyManifest::V2(m))
+}
+
+/// The complete, CRC-valid edit frame of this file (`salt`) at `at`, as its `seq` and payload;
+/// `None` if it is short, of another salt or fails its CRC.
+fn edit_frame_at(data: &[u8], at: usize, salt: u64) -> Option<(u64, &[u8])> {
+    let header = data.get(at..at.checked_add(EDIT_HEADER_LEN)?)?;
+    let u64_at = |i: usize| u64::from_le_bytes(header[i..i + 8].try_into().expect("8 bytes"));
+    if u64_at(0) != salt {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[16..20].try_into().expect("4 bytes")) as usize;
+    let crc = u32::from_le_bytes(header[20..24].try_into().expect("4 bytes"));
+    let start = at + EDIT_HEADER_LEN;
+    let payload = data.get(start..start.checked_add(len)?)?;
+    let mut digest = crc32c::crc32c(&header[..20]);
+    digest = crc32c::crc32c_append(digest, payload);
+    (digest == crc).then_some((u64_at(8), payload))
+}
+
+/// The entry framing (kind, `kind_version`, `body_len`) of a CRC-valid format 8 snapshot body:
+/// the first entry with an unknown kind or `kind_version`, or a derived entry (kind 4 or 5) with
+/// an unknown `rep` or a kind 4 entry with an unknown `state`, if any: a newer binary may add a
 /// representation or a derived state without a new kind, so these are unsupported too (review
-/// of Phase 14 item 3, L2). Framing errors are left to the full decode (invalid).
+/// of Phase 14 item 3, L2). Framing errors are left to the full decode (corrupted).
 fn unsupported_entry(body: &[u8]) -> Option<String> {
     let mut r = Reader::new(body.get(FIXED_LEN - 4..)?);
     let count = r.u32().ok()?;
@@ -649,41 +788,52 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
         let kind_version = r.u8().ok()?;
         let len = r.u32().ok()? as usize;
         let entry = r.bytes(len).ok()?;
-        if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
-            return Some(format!("entry {i}: unknown kind {kind}"));
-        }
-        if kind_version != ENTRY_KIND_VERSION {
-            return Some(format!(
-                "entry {i}: unknown kind_version {kind_version} of kind {kind}"
-            ));
-        }
-        if kind == KIND_DERIVED || kind == KIND_PERSISTED {
-            // Body: `rep: u8 | id: u32 | ...`; kind 4 then `state: u8`.
-            if let Some(&rep) = entry.first()
-                && rep != REP_RETIRED_PROJECTION
-                && RepKey::decode(rep, 0).is_err()
-            {
-                return Some(format!("entry {i}: derived entry: unknown rep {rep}"));
-            }
-            if kind == KIND_DERIVED
-                && let Some(&state) = entry.get(5)
-                && state != DERIVED_STATE_REBUILD_REQUIRED
-            {
-                return Some(format!("entry {i}: derived entry: unknown state {state}"));
-            }
+        if let Some(reason) = unsupported_entry_kind(kind, kind_version, entry) {
+            return Some(format!("entry {i}: {reason}"));
         }
     }
     None
 }
 
-/// The valid manifest with the highest number, if any. Invalid ones (torn,
-/// CRC, a broken format 2 rule, longer than [`MAX_MANIFEST_LEN`]) are skipped.
+/// Whether one entry (kind, `kind_version`, body) is a newer binary's (see
+/// [`unsupported_entry`]); edits reuse it for the entries they carry.
+fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -> Option<String> {
+    if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
+        return Some(format!("unknown kind {kind}"));
+    }
+    if kind_version != ENTRY_KIND_VERSION {
+        return Some(format!(
+            "unknown kind_version {kind_version} of kind {kind}"
+        ));
+    }
+    if kind == KIND_DERIVED || kind == KIND_PERSISTED {
+        // Body: `rep: u8 | id: u32 | ...`; kind 4 then `state: u8`.
+        if let Some(&rep) = entry.first()
+            && rep != REP_RETIRED_PROJECTION
+            && RepKey::decode(rep, 0).is_err()
+        {
+            return Some(format!("derived entry: unknown rep {rep}"));
+        }
+        if kind == KIND_DERIVED
+            && let Some(&state) = entry.get(5)
+            && state != DERIVED_STATE_REBUILD_REQUIRED
+        {
+            return Some(format!("derived entry: unknown state {state}"));
+        }
+    }
+    None
+}
+
+/// The valid manifest with the highest number, if any. Torn ones (no complete, CRC-valid
+/// snapshot frame) are skipped (ADR 0012's rule, ADR 0036 decision 4).
 ///
 /// # Errors
 ///
-/// `Unsupported` if a CRC-valid manifest numbered above every valid one was written by a newer
-/// binary or is a format 1 or format 2 manifest ([`ManifestDecode::Unsupported`], naming it);
-/// I/O errors.
+/// `CheckpointCorrupted` naming the file if the highest file with a CRC-valid snapshot is
+/// [`ManifestDecode::Corrupted`] (a broken snapshot, an invalid edit, a hole, a broken final
+/// manifest, a file above [`MAX_MANIFEST_LEN`]): never a fallback. `Unsupported` if a
+/// CRC-valid manifest numbered above every valid one was written by a newer binary or is of an
+/// older format ([`ManifestDecode::Unsupported`], naming it); I/O errors.
 pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<AnyManifest>> {
     let mut manifests: Vec<_> = names
         .iter()
@@ -692,12 +842,17 @@ pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<A
     manifests.sort();
     for (_, name) in manifests.into_iter().rev() {
         let file = vfs.open(name)?;
-        if file.len()? > MAX_MANIFEST_LEN as u64 {
-            continue;
-        }
-        match AnyManifest::decode_outcome(name, &file.read_all()?) {
+        let len = file.len()?;
+        let outcome = if len > MAX_MANIFEST_LEN as u64 {
+            // Not read: a writer never makes a file this long.
+            ManifestDecode::Corrupted(format!("length {len} above 64 MiB"))
+        } else {
+            AnyManifest::decode_outcome(name, &file.read_all()?)
+        };
+        match outcome {
             ManifestDecode::Valid(m) => return Ok(Some(m)),
             ManifestDecode::Invalid(_) => {}
+            ManifestDecode::Corrupted(reason) => return Err(crate::files::corrupted(name, reason)),
             ManifestDecode::Unsupported(reason) if is_old_manifest_reason(&reason) => {
                 return Err(Error::Unsupported {
                     message: format!("{name}: {reason}"),
@@ -737,18 +892,34 @@ fn get_key(r: &mut Reader<'_>) -> std::result::Result<Box<[u8]>, String> {
     Ok(r.bytes(n)?.into())
 }
 
+fn put_run(w: &mut Writer, run: &RunRef) {
+    put_file_ref(w, &run.file);
+    w.u64(run.entries);
+    w.u64(run.data_bytes);
+    w.u64(run.min_ts.get());
+    w.u64(run.max_ts.get());
+    put_key(w, &run.min_key);
+    put_key(w, &run.max_key);
+}
+
+fn get_run(r: &mut Reader<'_>) -> std::result::Result<RunRef, String> {
+    Ok(RunRef {
+        file: get_file_ref(r)?,
+        entries: r.u64()?,
+        data_bytes: r.u64()?,
+        min_ts: Timestamp::new(r.u64()?),
+        max_ts: Timestamp::new(r.u64()?),
+        min_key: get_key(r)?,
+        max_key: get_key(r)?,
+    })
+}
+
 fn put_tree(w: &mut Writer, tree: &LsmTree) {
     w.u8(u8::try_from(tree.levels.len()).unwrap_or(u8::MAX));
     for level in &tree.levels {
         w.len(level.len());
         for run in level {
-            put_file_ref(w, &run.file);
-            w.u64(run.entries);
-            w.u64(run.data_bytes);
-            w.u64(run.min_ts.get());
-            w.u64(run.max_ts.get());
-            put_key(w, &run.min_key);
-            put_key(w, &run.max_key);
+            put_run(w, run);
         }
     }
 }
@@ -763,15 +934,7 @@ fn get_tree(r: &mut Reader<'_>) -> std::result::Result<LsmTree, String> {
         let runs = r.count(MIN_RUN_REF_LEN)?;
         let mut level = Vec::with_capacity(runs);
         for _ in 0..runs {
-            level.push(RunRef {
-                file: get_file_ref(r)?,
-                entries: r.u64()?,
-                data_bytes: r.u64()?,
-                min_ts: Timestamp::new(r.u64()?),
-                max_ts: Timestamp::new(r.u64()?),
-                min_key: get_key(r)?,
-                max_key: get_key(r)?,
-            });
+            level.push(get_run(r)?);
         }
         levels.push(level);
     }
@@ -784,6 +947,133 @@ fn put_entry(w: &mut Writer, kind: u8, kind_version: u8, body: &[u8]) {
     w.u8(kind_version);
     w.len(body.len());
     w.raw(body);
+}
+
+/// A table component as one entry (kind 2 or 3; snapshots and `Replace` edits).
+fn put_component(w: &mut Writer, c: &TableComponent) {
+    let mut body = Writer::new();
+    let kind = match c {
+        TableComponent::FullState(e) => {
+            body.u32(e.table.get());
+            body.u64(e.replay_from.get());
+            body.u64(e.next_sequence);
+            put_file_ref(
+                &mut body,
+                &e.file.unwrap_or(FileRef {
+                    id: FileId(0),
+                    len: 0,
+                    footer_crc: 0,
+                }),
+            );
+            KIND_FULL_STATE
+        }
+        TableComponent::Lsm(e) => {
+            body.u32(e.table.get());
+            body.u64(e.replay_from.get());
+            body.u64(e.next_sequence);
+            body.u64(e.live_bytes);
+            put_tree(&mut body, &e.rows);
+            put_tree(&mut body, &e.keys);
+            // Phase 23 (manifest v4): the index trees.
+            body.u16(u16::try_from(e.indexes.len()).expect("index trees fit a u16"));
+            for i in &e.indexes {
+                body.u32(i.index.get());
+                body.u8(i.state.tag());
+                put_tree(&mut body, &i.tree);
+            }
+            KIND_LSM
+        }
+    };
+    put_entry(w, kind, ENTRY_KIND_VERSION, &body.into_bytes());
+}
+
+/// The body of a kind 2 or 3 entry, consumed exactly.
+fn get_component(kind: u8, bytes: &[u8]) -> std::result::Result<TableComponent, String> {
+    let mut b = Reader::new(bytes);
+    let table = TableId::new(b.u32()?);
+    let replay_from = Timestamp::new(b.u64()?);
+    let next_sequence = b.u64()?;
+    let c = if kind == KIND_FULL_STATE {
+        TableComponent::FullState(FullStateEntry {
+            table,
+            replay_from,
+            next_sequence,
+            file: Some(get_file_ref(&mut b)?),
+        })
+    } else {
+        let live_bytes = b.u64()?;
+        let rows = get_tree(&mut b).map_err(|e| format!("LSM table {table} rows tree: {e}"))?;
+        let keys = get_tree(&mut b).map_err(|e| format!("LSM table {table} keys tree: {e}"))?;
+        let count = b.u16()?;
+        let mut indexes: Vec<IndexTreeEntry> = Vec::new();
+        for _ in 0..count {
+            let index = IndexId::new(b.u32()?);
+            let tag = b.u8()?;
+            let state = IndexTreeState::from_tag(tag)
+                .ok_or_else(|| format!("LSM table {table} index {index}: state {tag}"))?;
+            let tree = get_tree(&mut b)
+                .map_err(|e| format!("LSM table {table} index {index} tree: {e}"))?;
+            if indexes.last().is_some_and(|l| l.index >= index) {
+                return Err(format!(
+                    "LSM table {table}: index trees not ascending by id"
+                ));
+            }
+            indexes.push(IndexTreeEntry { index, state, tree });
+        }
+        TableComponent::Lsm(LsmEntry {
+            table,
+            replay_from,
+            next_sequence,
+            live_bytes,
+            rows,
+            keys,
+            indexes,
+        })
+    };
+    b.finish()
+        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    Ok(c)
+}
+
+/// A derived state as one entry (kind 4 or 5; snapshots and `Derived` edits).
+fn put_derived(w: &mut Writer, key: RepKey, state: &DerivedState) {
+    let (rep, id) = key.encode();
+    let mut body = Writer::new();
+    body.u8(rep);
+    body.u32(id);
+    let kind = match state {
+        DerivedState::RebuildRequired => {
+            body.u8(DERIVED_STATE_REBUILD_REQUIRED);
+            KIND_DERIVED
+        }
+        DerivedState::Persisted(e) => {
+            body.u64(e.replay_from.get());
+            put_file_ref(&mut body, &e.file);
+            KIND_PERSISTED
+        }
+    };
+    put_entry(w, kind, ENTRY_KIND_VERSION, &body.into_bytes());
+}
+
+/// The body of a kind 4 or 5 entry, consumed exactly.
+fn get_derived(kind: u8, bytes: &[u8]) -> std::result::Result<(RepKey, DerivedState), String> {
+    let mut b = Reader::new(bytes);
+    let rep = b.u8()?;
+    let id = b.u32()?;
+    let state = if kind == KIND_DERIVED {
+        match b.u8()? {
+            DERIVED_STATE_REBUILD_REQUIRED => DerivedState::RebuildRequired,
+            s => return Err(format!("derived entry: unknown state {s}")),
+        }
+    } else {
+        DerivedState::Persisted(DerivedEntry {
+            replay_from: Timestamp::new(b.u64()?),
+            file: get_file_ref(&mut b)?,
+        })
+    };
+    b.finish()
+        .map_err(|e| format!("body not consumed exactly ({e})"))?;
+    Ok((RepKey::decode(rep, id)?, state))
 }
 
 /// Checks the rules of one LSM tree of an entry at `replay_from`.
@@ -850,26 +1140,29 @@ fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
 }
 
 impl ManifestV2 {
-    /// The format 2 encoding.
+    /// The format 8 encoding of a manifest file holding only its snapshot frame, under `salt`
+    /// (`Vfs::random_u64`, new per file; ADR 0036 decision 1).
     ///
     /// # Errors
     ///
     /// The violated rule if the manifest breaks one (an entry without a file — the in-memory
     /// manifest of an upgrade, review 13a-2.1 —, a file id outside `1..next_file_id` or
     /// referenced twice, a broken LSM tree), or if the encoding exceeds [`MAX_MANIFEST_LEN`].
-    pub fn encode(&self) -> std::result::Result<Vec<u8>, String> {
+    pub fn encode(&self, salt: u64) -> std::result::Result<Vec<u8>, String> {
         self.validate()?;
-        let bytes = self.serialize();
+        let bytes = self.serialize(salt);
         if bytes.len() > MAX_MANIFEST_LEN {
             return Err(format!("length {} above 64 MiB", bytes.len()));
         }
         Ok(bytes)
     }
 
-    /// The encoding without any rule check.
-    fn serialize(&self) -> Vec<u8> {
+    /// The snapshot frame without any rule check: magic, salt, format 2's body, CRC32C over
+    /// all of it.
+    fn serialize(&self, salt: u64) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(&MANIFEST_V7_MAGIC);
+        w.raw(&MANIFEST_V8_MAGIC);
+        w.u64(salt);
         w.u64(self.n);
         w.u64(self.checkpoint_ts.get());
         w.u64(self.next_file_id.0);
@@ -886,90 +1179,48 @@ impl ManifestV2 {
         );
         put_entry(&mut w, KIND_SYSTEM, ENTRY_KIND_VERSION, &body.into_bytes());
         for c in self.tables.values() {
-            let mut body = Writer::new();
-            let kind = match c {
-                TableComponent::FullState(e) => {
-                    body.u32(e.table.get());
-                    body.u64(e.replay_from.get());
-                    body.u64(e.next_sequence);
-                    put_file_ref(
-                        &mut body,
-                        &e.file.unwrap_or(FileRef {
-                            id: FileId(0),
-                            len: 0,
-                            footer_crc: 0,
-                        }),
-                    );
-                    KIND_FULL_STATE
-                }
-                TableComponent::Lsm(e) => {
-                    body.u32(e.table.get());
-                    body.u64(e.replay_from.get());
-                    body.u64(e.next_sequence);
-                    body.u64(e.live_bytes);
-                    put_tree(&mut body, &e.rows);
-                    put_tree(&mut body, &e.keys);
-                    // Phase 23 (manifest v4): the index trees.
-                    body.u16(u16::try_from(e.indexes.len()).expect("index trees fit a u16"));
-                    for i in &e.indexes {
-                        body.u32(i.index.get());
-                        body.u8(i.state.tag());
-                        put_tree(&mut body, &i.tree);
-                    }
-                    KIND_LSM
-                }
-            };
-            put_entry(&mut w, kind, ENTRY_KIND_VERSION, &body.into_bytes());
+            put_component(&mut w, c);
         }
         for (key, state) in &self.derived {
-            let (rep, id) = key.encode();
-            let mut body = Writer::new();
-            body.u8(rep);
-            body.u32(id);
-            let kind = match state {
-                DerivedState::RebuildRequired => {
-                    body.u8(DERIVED_STATE_REBUILD_REQUIRED);
-                    KIND_DERIVED
-                }
-                DerivedState::Persisted(e) => {
-                    body.u64(e.replay_from.get());
-                    put_file_ref(&mut body, &e.file);
-                    KIND_PERSISTED
-                }
-            };
-            put_entry(&mut w, kind, ENTRY_KIND_VERSION, &body.into_bytes());
+            put_derived(&mut w, *key, state);
         }
         seal(w)
     }
 
-    /// Decodes a format 2 manifest file; `None` if it is torn, fails its CRC or breaks a rule.
+    /// Decodes a format 8 manifest file (its snapshot and its edits); `None` unless valid.
     pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
         Self::decode_checked(name, data).ok()
     }
 
-    /// [`ManifestV2::decode`], naming the violated rule (Phase 13a spec, "Manifest decode
-    /// rules"): length ≤ 64 MiB; magic and CRC; `n` equals the name; known kind and
-    /// `kind_version`; entries consumed exactly; exactly one system entry, first, with
-    /// `replay_from == checkpoint_ts`; table entries (kinds 2 and 3) before derived entries,
-    /// tables strictly ascending by id, derived entries (kinds 4 and 5 together) strictly
-    /// ascending by `(rep, id)`, so each key once; every system and full-state entry names a
-    /// file; every file id (derived files included) in `1..next_file_id` and referenced once;
-    /// LSM trees: `level_count` in `1..=7`, level 0 `max_ts` non-increasing, levels ≥ 1
-    /// sorted by `min_key` with `max_key[i] < min_key[i+1]`, every run `min_key ≤ max_key` and
-    /// `min_ts ≤ max_ts ≤ replay_from`; a kind 5 entry's `replay_from ≤ checkpoint_ts`
-    /// (Phase 14 spec, "Manifest entry kind 5").
+    /// [`ManifestV2::decode`], naming the reason: a torn file, a broken rule, an invalid edit
+    /// or an unsupported format ([`AnyManifest::decode_outcome`]). The snapshot's rules (Phase
+    /// 13a spec, "Manifest decode rules"): length ≤ 64 MiB; magic and CRC; `n` equals the name;
+    /// known kind and `kind_version`; entries consumed exactly; exactly one system entry,
+    /// first, with `replay_from == checkpoint_ts`; table entries (kinds 2 and 3) before derived
+    /// entries, tables strictly ascending by id, derived entries (kinds 4 and 5 together)
+    /// strictly ascending by `(rep, id)`, so each key once; every system and full-state entry
+    /// names a file; every file id (derived files included) in `1..next_file_id` and
+    /// referenced once; LSM trees: `level_count` in `1..=7`, level 0 `max_ts` non-increasing,
+    /// levels ≥ 1 sorted by `min_key` with `max_key[i] < min_key[i+1]`, every run `min_key ≤
+    /// max_key` and `min_ts ≤ max_ts ≤ replay_from`; a kind 5 entry's `replay_from ≤
+    /// checkpoint_ts` (Phase 14 spec, "Manifest entry kind 5"). The manifest after the last
+    /// edit satisfies the same in-memory rules ([`ManifestV2::check`]).
     pub fn decode_checked(name: &str, data: &[u8]) -> std::result::Result<Self, String> {
-        if data.len() > MAX_MANIFEST_LEN {
-            return Err(format!("length {} above 64 MiB", data.len()));
+        match AnyManifest::decode_outcome(name, data) {
+            ManifestDecode::Valid(AnyManifest::V2(m)) => Ok(m),
+            ManifestDecode::Invalid(reason)
+            | ManifestDecode::Corrupted(reason)
+            | ManifestDecode::Unsupported(reason) => Err(reason),
         }
-        if data.len() < FIXED_LEN + 4 {
-            return Err("torn: shorter than the fixed part".to_owned());
-        }
-        let body = check_crc(data).ok_or("CRC mismatch")?;
+    }
+
+    /// Decodes a CRC-valid snapshot frame without its CRC (from the magic on), with its rules.
+    fn decode_body(name: &str, body: &[u8]) -> std::result::Result<Self, String> {
         let mut r = Reader::new(body);
-        if r.bytes(8)? != MANIFEST_V7_MAGIC {
+        if r.bytes(8)? != MANIFEST_V8_MAGIC {
             return Err("magic".to_owned());
         }
+        let _salt = r.u64()?;
         let n = r.u64()?;
         if parse_manifest_name(name) != Some(n) {
             return Err(format!("number {n} differs from the name {name:?}"));
@@ -996,11 +1247,6 @@ impl ManifestV2 {
                     "unknown kind_version {kind_version} of kind {kind}"
                 )));
             }
-            let mut b = Reader::new(bytes);
-            let consumed = |b: &Reader<'_>| {
-                b.finish()
-                    .map_err(|e| at(format!("body not consumed exactly ({e})")))
-            };
             match kind {
                 KIND_SYSTEM => {
                     if system.is_some() {
@@ -1009,60 +1255,19 @@ impl ManifestV2 {
                     if i != 0 {
                         return Err(at("system entry not first".to_owned()));
                     }
+                    let mut b = Reader::new(bytes);
                     let replay_from = Timestamp::new(b.u64().map_err(at)?);
                     let file = get_file_ref(&mut b).map_err(at)?;
-                    consumed(&b)?;
+                    b.finish()
+                        .map_err(|e| at(format!("body not consumed exactly ({e})")))?;
                     system = Some(SystemEntry {
                         replay_from,
                         file: Some(file),
                     });
                 }
                 KIND_FULL_STATE | KIND_LSM => {
-                    let table = TableId::new(b.u32().map_err(at)?);
-                    let replay_from = Timestamp::new(b.u64().map_err(at)?);
-                    let next_sequence = b.u64().map_err(at)?;
-                    let c = if kind == KIND_FULL_STATE {
-                        TableComponent::FullState(FullStateEntry {
-                            table,
-                            replay_from,
-                            next_sequence,
-                            file: Some(get_file_ref(&mut b).map_err(at)?),
-                        })
-                    } else {
-                        let live_bytes = b.u64().map_err(at)?;
-                        let rows = get_tree(&mut b)
-                            .map_err(|e| at(format!("LSM table {table} rows tree: {e}")))?;
-                        let keys = get_tree(&mut b)
-                            .map_err(|e| at(format!("LSM table {table} keys tree: {e}")))?;
-                        let count = b.u16().map_err(at)?;
-                        let mut indexes: Vec<IndexTreeEntry> = Vec::new();
-                        for _ in 0..count {
-                            let index = IndexId::new(b.u32().map_err(at)?);
-                            let tag = b.u8().map_err(at)?;
-                            let state = IndexTreeState::from_tag(tag).ok_or_else(|| {
-                                at(format!("LSM table {table} index {index}: state {tag}"))
-                            })?;
-                            let tree = get_tree(&mut b).map_err(|e| {
-                                at(format!("LSM table {table} index {index} tree: {e}"))
-                            })?;
-                            if indexes.last().is_some_and(|l| l.index >= index) {
-                                return Err(at(format!(
-                                    "LSM table {table}: index trees not ascending by id"
-                                )));
-                            }
-                            indexes.push(IndexTreeEntry { index, state, tree });
-                        }
-                        TableComponent::Lsm(LsmEntry {
-                            table,
-                            replay_from,
-                            next_sequence,
-                            live_bytes,
-                            rows,
-                            keys,
-                            indexes,
-                        })
-                    };
-                    consumed(&b)?;
+                    let c = get_component(kind, bytes).map_err(at)?;
+                    let table = c.table();
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
@@ -1077,21 +1282,7 @@ impl ManifestV2 {
                     tables.insert(table, c);
                 }
                 _ => {
-                    let rep = b.u8().map_err(at)?;
-                    let id = b.u32().map_err(at)?;
-                    let state = if kind == KIND_DERIVED {
-                        match b.u8().map_err(at)? {
-                            DERIVED_STATE_REBUILD_REQUIRED => DerivedState::RebuildRequired,
-                            s => return Err(at(format!("derived entry: unknown state {s}"))),
-                        }
-                    } else {
-                        DerivedState::Persisted(DerivedEntry {
-                            replay_from: Timestamp::new(b.u64().map_err(at)?),
-                            file: get_file_ref(&mut b).map_err(at)?,
-                        })
-                    };
-                    consumed(&b)?;
-                    let key = RepKey::decode(rep, id).map_err(at)?;
+                    let (key, state) = get_derived(kind, bytes).map_err(at)?;
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
@@ -1121,6 +1312,16 @@ impl ManifestV2 {
         };
         m.validate()?;
         Ok(m)
+    }
+
+    /// The in-memory rules of [`ManifestV2::decode_checked`] (every rule but the byte-level
+    /// ones): recovery checks them on the manifest after the last edit (ADR 0036 decision 4).
+    ///
+    /// # Errors
+    ///
+    /// The violated rule.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        self.validate()
     }
 
     /// The rules an in-memory manifest can break (every rule but the byte-level ones).
@@ -1220,6 +1421,9 @@ impl ManifestV2 {
 // ---------------------------------------------------------------------------------------------
 // Edits
 // ---------------------------------------------------------------------------------------------
+
+mod edit;
+pub use edit::{EditDecodeError, EditOp, ManifestEdit, edit_frame};
 
 /// How a checkpoint (or a 13b flush or compaction) changes one table's entry. Edits, not whole
 /// entries: 13b's flushes and compactions install the same table's entry while a checkpoint
