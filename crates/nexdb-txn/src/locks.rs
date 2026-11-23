@@ -91,8 +91,10 @@ fn reports_work() -> bool {
 }
 
 /// Lock ranks (Phase 13a spec, "Lock order", review 13a-2.7): a thread takes locks in
-/// non-decreasing rank; equal ranks are allowed only at [`rank::AUTHORITY`] (a debug
-/// cross-check may read one authority while another's guard is alive) and [`rank::LEAF`].
+/// non-decreasing rank; equal ranks are allowed only at [`rank::GATE`] (another engine's gate,
+/// reached from inside a step; one engine's gate is taken once per thread, `crate::close`),
+/// [`rank::AUTHORITY`] (a debug cross-check may read one authority while another's guard is
+/// alive) and [`rank::LEAF`].
 /// Debug builds check the order with a thread-local stack of held ranks, pushed by the timed
 /// helpers (and by `ranked` for the untimed mutexes) and popped when the guard drops.
 pub mod rank {
@@ -153,7 +155,7 @@ pub(crate) struct RankGuard {
 
 /// Records that this thread takes a lock of rank `r`; panics (debug builds) if that breaks
 /// the rank order: a rank below the highest held one, or an equal one other than
-/// [`rank::AUTHORITY`] and [`rank::LEAF`].
+/// [`rank::GATE`], [`rank::AUTHORITY`] and [`rank::LEAF`].
 pub(crate) fn ranked(r: u8) -> RankGuard {
     #[cfg(all(debug_assertions, not(loom)))]
     {
@@ -161,7 +163,9 @@ pub(crate) fn ranked(r: u8) -> RankGuard {
             let mut held = held.borrow_mut();
             if let Some(&top) = held.iter().max() {
                 assert!(
-                    r > top || (r == top && (r == rank::AUTHORITY || r == rank::LEAF)),
+                    r > top
+                        || (r == top
+                            && (r == rank::GATE || r == rank::AUTHORITY || r == rank::LEAF)),
                     "engine bug: lock of rank {r} taken while holding rank {top} (held: {held:?})"
                 );
             }

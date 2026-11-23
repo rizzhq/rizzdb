@@ -806,9 +806,10 @@ impl EngineInner {
         }
     }
 
-    /// Steps 1 and 2 of the close (`Engine::drop`): sets `closed`, wakes the waits only a task
-    /// would end (stalled committers, `wait_index_ready`, forced queries waiting for a
-    /// re-attach), so they return `Closed`, then passes the storage gate's barrier.
+    /// Steps 1 and 2 of the close (`Engine::drop`): sets `closed` and passes the storage gate's
+    /// barrier, then wakes the waits only a task would end (stalled committers,
+    /// `wait_index_ready`, forced queries waiting for a re-attach), which hold no gate, so they
+    /// return `Closed`.
     fn close(&self) {
         self.close.close();
         self.lsm_env.progress.bump();

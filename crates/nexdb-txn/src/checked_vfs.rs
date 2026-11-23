@@ -79,6 +79,20 @@ impl Check {
         if allowed {
             return;
         }
+        self.violation(op, name);
+    }
+
+    /// Phase 26 (review of 26b/1–2, N3): an operation that is never a commit-section
+    /// operation, whatever its file (`export`, a bulk copy): flagged inside the section, and
+    /// the rollover state is left as it is.
+    fn never_in_section(&self, op: &str, name: &str) {
+        if crate::locks::in_commit_section() {
+            self.violation(op, Some(name));
+        }
+    }
+
+    /// Counts (release) or panics on (debug) a commit-section violation.
+    fn violation(&self, op: &str, name: Option<&str>) {
         self.counter.fetch_add(1, Ordering::Relaxed);
         #[cfg(debug_assertions)]
         panic!(
@@ -197,7 +211,9 @@ impl Vfs for CheckedVfs {
         to: &str,
         mode: nexdb_log::ExportMode,
     ) -> nexdb_core::Result<nexdb_log::Exported> {
-        self.check.op("export", Some(name));
+        // Never in the commit section, the WAL's included: the export and so every operation
+        // of `dest` it makes (Phase 26, review of 26b/1–2, N3; the backup exports outside it).
+        self.check.never_in_section("export", name);
         self.inner.export(name, len, dest, to, mode)
     }
     fn local_dir(&self) -> Option<&std::path::Path> {
@@ -416,6 +432,35 @@ mod tests {
         let _section = crate::locks::enter_commit_section();
         let _ = handle.read_at(0, 4);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    /// Phase 26 (review of 26b/1–2, N3): an export inside the commit section is flagged even
+    /// of a WAL segment (a bulk copy is never a section operation) and leaves the rollover
+    /// state alone: a segment's create and header sync, then an export, still allow the
+    /// rollover's directory sync, which is not counted.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "export of wal-"))]
+    fn an_export_in_the_commit_section_is_an_engine_bug() {
+        let (vfs, counter) = vfs();
+        let dest = SimVfs::new(3);
+        let _section = crate::locks::enter_commit_section();
+        let mut w = vfs.create("wal-00000000000000000001.log").unwrap();
+        w.append(b"header").unwrap();
+        w.sync().unwrap();
+        let _ = vfs.export(
+            "wal-00000000000000000001.log",
+            6,
+            &dest,
+            "copy",
+            nexdb_log::ExportMode::Copy,
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        vfs.sync_dir().unwrap();
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            1,
+            "the rollover's sync is still allowed"
+        );
     }
 
     /// `read_into` is checked like `read_at`: allowed outside the commit section, reads the

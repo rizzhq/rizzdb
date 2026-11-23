@@ -9,28 +9,70 @@
 //! `closed` and leaves. Holding the exclusive side across `stop_tasks` would deadlock: a task
 //! blocked on the shared side behind the waiting writer is joined there (round 3 H1).
 //!
-//! The gate is taken once per thread (round 3 M1): a thread-local depth counter marks a thread
-//! that holds it, and a nested entry point (help → checkpoint, `maintain()` → storage step,
-//! a checkpoint hook's commit with a help step) only counts. Re-acquiring would deadlock behind
-//! a waiting writer (`std` read locks are writer-preferring), and the debug rank checker refuses
-//! it. An outermost acquisition is ranked [`locks::rank::GATE`] (0), so debug builds check that
-//! no engine lock is held when it is taken.
+//! The gate is taken once per thread and engine (round 3 M1): a thread-local depth counter per
+//! `CloseState` (keyed by its address; review of 26b/1–2, L1) marks a thread that holds that
+//! engine's gate, and a nested entry point of the same engine (help → checkpoint, `maintain()`
+//! → storage step, a checkpoint hook's commit with a help step) only counts. Re-acquiring would
+//! deadlock behind a waiting writer (`std` read locks are writer-preferring), and the debug rank
+//! checker refuses it. An entry point of **another** engine reached from inside a step takes
+//! that engine's gate, so that engine's close waits for it too. An outermost acquisition is
+//! ranked [`locks::rank::GATE`] (0), so debug builds check that no engine lock is held when it
+//! is taken (another engine's gate, also rank 0, is allowed).
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use nexdb_core::{Error, Result};
 
 use crate::locks;
 use crate::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
 
+/// Per engine whose gate this thread holds (its `CloseState`'s address), how many of its entry
+/// points the thread is inside; an engine with none has no entry. Short: a thread is inside at
+/// most a few engines' steps at once.
+type Depths = Vec<(usize, u32)>;
+
 #[cfg(not(loom))]
 std::thread_local! {
-    /// How many entry points this thread is inside (0: it does not hold the gate).
-    static GATE_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static GATE_DEPTH: RefCell<Depths> = const { RefCell::new(Vec::new()) };
 }
 #[cfg(loom)]
 loom::thread_local! {
-    static GATE_DEPTH: Cell<u32> = Cell::new(0);
+    static GATE_DEPTH: RefCell<Depths> = RefCell::new(Vec::new());
+}
+
+/// This thread's depth in the engine keyed `key` (0: it does not hold that gate).
+fn depth(key: usize) -> u32 {
+    GATE_DEPTH.with(|d| {
+        d.borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(0, |e| e.1)
+    })
+}
+
+/// Adds one entry point of the engine keyed `key` to this thread's depths.
+fn push(key: usize) {
+    GATE_DEPTH.with(|d| {
+        let mut d = d.borrow_mut();
+        match d.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 += 1,
+            None => d.push((key, 1)),
+        }
+    });
+}
+
+/// Leaves one entry point of the engine keyed `key`.
+fn pop(key: usize) {
+    // `try_with`: a guard dropped during thread teardown records nothing.
+    let _ = GATE_DEPTH.try_with(|d| {
+        let mut d = d.borrow_mut();
+        if let Some(i) = d.iter().position(|(k, _)| *k == key) {
+            d[i].1 -= 1;
+            if d[i].1 == 0 {
+                d.swap_remove(i);
+            }
+        }
+    });
 }
 
 /// The close's state: the `closed` flag and the storage gate.
@@ -48,6 +90,8 @@ pub(crate) struct CloseState {
 /// of this thread, nothing (a depth count) at a nested one. Released when dropped.
 #[must_use]
 pub(crate) struct GateGuard<'a> {
+    /// The engine's key (its `CloseState`'s address).
+    key: usize,
     /// `Some` at the outermost entry point; dropped before the rank.
     _read: Option<RwLockReadGuard<'a, ()>>,
     _rank: Option<locks::RankGuard>,
@@ -55,7 +99,7 @@ pub(crate) struct GateGuard<'a> {
 
 impl Drop for GateGuard<'_> {
     fn drop(&mut self) {
-        GATE_DEPTH.with(|d| d.set(d.get() - 1));
+        pop(self.key);
     }
 }
 
@@ -84,6 +128,12 @@ impl CloseState {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// This engine's key in the thread-local depths: its address, stable while a guard
+    /// borrows it.
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
     /// `Err(Closed)` once the engine was closed.
     pub(crate) fn check(&self) -> Result<()> {
         if self.is_closed() {
@@ -93,16 +143,18 @@ impl CloseState {
         }
     }
 
-    /// Enters an entry point: `Err(Closed)` if the engine was closed. At the outermost entry
-    /// point of this thread it reads `closed`, takes the gate's shared side (never with an
-    /// engine lock held: rank 0) and reads `closed` again, so a step either finishes before
-    /// the close's barrier passes or does not start. A nested entry point reads `closed` and
-    /// only counts.
+    /// Enters an entry point: `Err(Closed)` if the engine was closed. At this thread's
+    /// outermost entry point of this engine it reads `closed`, takes the gate's shared side
+    /// (never with an engine lock held: rank 0) and reads `closed` again, so a step either
+    /// finishes before the close's barrier passes or does not start. A nested entry point of
+    /// the same engine reads `closed` and only counts.
     pub(crate) fn enter(&self) -> Result<GateGuard<'_>> {
         self.check()?;
-        if GATE_DEPTH.with(Cell::get) > 0 {
-            GATE_DEPTH.with(|d| d.set(d.get() + 1));
+        let key = self.key();
+        if depth(key) > 0 {
+            push(key);
             return Ok(GateGuard {
+                key,
                 _read: None,
                 _rank: None,
             });
@@ -115,11 +167,12 @@ impl CloseState {
             drop(rank);
             return Err(Error::Closed);
         }
-        GATE_DEPTH.with(|d| d.set(1));
+        push(key);
         #[cfg(test)]
         self.outermost
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(GateGuard {
+            key,
             _read: Some(shared),
             _rank: Some(rank),
         })
@@ -131,10 +184,11 @@ impl CloseState {
         self.outermost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// **Test only:** whether this thread holds the gate (is inside an entry point).
+    /// **Test only:** whether this thread holds this engine's gate (is inside one of its entry
+    /// points).
     #[cfg(test)]
-    pub(crate) fn held_here() -> bool {
-        GATE_DEPTH.with(Cell::get) > 0
+    pub(crate) fn held_here(&self) -> bool {
+        depth(self.key()) > 0
     }
 
     /// The close (steps 1 and 2 of the algorithm): sets `closed`, then takes the gate's
@@ -142,9 +196,9 @@ impl CloseState {
     /// the gate has left, and every later one sees `closed` and does nothing.
     pub(crate) fn close(&self) {
         debug_assert_eq!(
-            GATE_DEPTH.with(Cell::get),
+            depth(self.key()),
             0,
-            "engine bug: the engine is closed from inside one of its entry points"
+            "engine bug: the engine is closed from inside one of its own entry points"
         );
         self.closed.store(true, Ordering::Release);
         drop(write(&self.gate));

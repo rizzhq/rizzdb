@@ -330,8 +330,12 @@ fn help_in_flight_finishes_before_seal() {
     );
     {
         let (entered, release) = (entered.clone(), release.clone());
+        let gate_of = Arc::downgrade(&e.inner);
         let hook = move || {
-            assert!(CloseState::held_here(), "a help step holds the gate");
+            assert!(
+                gate_of.upgrade().unwrap().close.held_here(),
+                "a help step holds the gate"
+            );
             entered.store(true, SeqCst);
             while !release.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
@@ -468,7 +472,7 @@ fn nested_entry_points_take_the_gate_once() {
     {
         let f = fired.clone();
         e.set_checkpoint_hook(Some(Arc::new(move |inner: &EngineInner| {
-            assert!(CloseState::held_here(), "the checkpoint holds the gate");
+            assert!(inner.close.held_here(), "the checkpoint holds the gate");
             if !f.swap(true, SeqCst) {
                 for j in 0..100 {
                     insert(inner, t, 10_000 + j * 3..10_000 + j * 3 + 3);
@@ -482,6 +486,58 @@ fn nested_entry_points_take_the_gate_once() {
     assert!(e.lsm_stats().help_calls > help, "the hook's commits helped");
     assert_eq!(outermost(), n + 1, "checkpoint() with nested help steps");
     e.set_checkpoint_hook(None);
-    assert!(!CloseState::held_here(), "released");
+    assert!(!e.close.held_here(), "released");
     assert_eq!(keys_of(&e, t).len(), usize::try_from(k).unwrap() + 300);
+}
+
+/// Review of 26b/1–2, L1: the gate's depth is per engine, not per thread. A thread inside
+/// engine A's step that reaches engine B's entry point takes B's gate, so B's close waits for
+/// it (with a per-thread counter it skipped B's gate and B's barrier passed while the thread
+/// was inside B); and closing A from inside B's step is not "closing from inside its own entry
+/// point".
+#[test]
+fn the_gate_is_per_engine() {
+    let (a, b) = (
+        Arc::new(CloseState::default()),
+        Arc::new(CloseState::default()),
+    );
+    let (inside, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let stepper = {
+        let (a, b, inside, release) = (a.clone(), b.clone(), inside.clone(), release.clone());
+        std::thread::spawn(move || {
+            let in_a = a.enter().unwrap();
+            let in_b = b.enter().unwrap();
+            assert_eq!(b.outermost_entries(), 1, "B's gate taken, not skipped");
+            assert!(a.held_here() && b.held_here());
+            inside.store(true, SeqCst);
+            while !release.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(in_b);
+            assert!(a.held_here() && !b.held_here());
+            drop(in_a);
+        })
+    };
+    eventually("the step inside both engines", || inside.load(SeqCst));
+    let closer = {
+        let b = b.clone();
+        std::thread::spawn(move || b.close())
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !closer.is_finished(),
+        "B's barrier waits for the step inside B"
+    );
+    release.store(true, SeqCst);
+    closer.join().unwrap();
+    stepper.join().unwrap();
+    // Closing engine A from inside engine C's step (no false "own entry point" assertion).
+    let c = CloseState::default();
+    let in_c = c.enter().unwrap();
+    a.close();
+    assert!(a.is_closed() && !c.is_closed());
+    drop(in_c);
 }
