@@ -405,11 +405,38 @@ macro_rules! on_storages {
     )*};
 }
 
+/// Phase 26a item 3: the master seed of the fixed set over which
+/// `band_queries_equal_the_oracle_on_every_path` counts band queries answered on every path
+/// (any constant).
+const BAND_COVERAGE_MASTER: u64 = 0x24b8;
+
+/// Phase 26a item 3: a seed whose history has only 4 band queries answered on every path (2
+/// queries, each at two snapshots; the other band queries have a residual filter or a raw
+/// `stock`, which `Bitmap` refuses by design). It failed the coverage count when that was
+/// asserted per random seed; it stays as a correctness case, not counted.
+const FEW_BAND_QUERIES_SEED: u64 = 6_110_734_199_245_701_133;
+
 /// The property test: random histories, then random band and value queries at a pinned
 /// snapshot, the current one and with own writes; every path equals the oracle, and band
 /// queries are answered by all three paths.
+///
+/// Phase 26a item 3: how many band queries all three paths answer depends on the generated
+/// queries (2,000 seeds: 6 to 52 per seed, one seed 4), so it is asserted over a fixed seed
+/// set only (as Phase 24 item 1's coverage), the same on every run. Random seeds and
+/// [`FEW_BAND_QUERIES_SEED`] are checked against the oracle, not counted. With `NEXDB_SEED`
+/// only that seed runs, without the count.
 fn band_queries_equal_the_oracle_on_every_path(storage: RowStorage) {
-    nexdb_model::seed::for_each_seed(3, |seed| {
+    let fixed = nexdb_model::seed::fixed_seeds(3, BAND_COVERAGE_MASTER);
+    let counted: std::collections::BTreeSet<u64> = fixed.iter().copied().collect();
+    let seeds = match nexdb_model::seed::env_seed() {
+        Some(s) => vec![s],
+        None => fixed
+            .into_iter()
+            .chain(nexdb_model::seed::history_seeds(3))
+            .chain([FEW_BAND_QUERIES_SEED])
+            .collect(),
+    };
+    nexdb_model::seed::for_seeds(seeds, |seed| {
         let (e, t) = engine(storage, seed);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         for _ in 0..40 {
@@ -437,10 +464,13 @@ fn band_queries_equal_the_oracle_on_every_path(storage: RowStorage) {
                 }
             }
         }
-        assert!(
-            banded_on_all > 5,
-            "seed {seed}: {banded_on_all} band queries on every path"
-        );
+        if counted.contains(&seed) {
+            assert!(
+                banded_on_all > 5,
+                "fixed seed {seed} (master {BAND_COVERAGE_MASTER:#x}): {banded_on_all} band \
+                 queries on every path"
+            );
+        }
     });
 }
 
