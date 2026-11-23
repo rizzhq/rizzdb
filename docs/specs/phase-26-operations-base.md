@@ -1221,7 +1221,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Reviewed (notes 27–37) | `8a3d703`, the review fix of 26a/4 |
 | 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Reviewed (notes 38–44, 50) | `4b3cc9b`, the review fix of 26b/1–2 |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Reviewed (notes 45–50) | `775033f`, the review fix of 26b/1–2 |
-| 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Pending | |
+| 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Implemented (notes 51–55) | |
 | 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Pending | |
 | 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Pending | |
 | 26b/6 | Measurement: `p26-post-1..3` (plus the control if needed); `docs/experiments/phase-26-results.md` | Exits 4, 8 (GCP part) and 9 met, or each miss recorded | 26b/5 | Pending | |
@@ -1988,6 +1988,79 @@ Clarifications made during implementation (added by implementation commits).
       service p50 of 2.4 ms). It passed three times alone. Under synthetic load (every core
       busy) it failed both here and on `775033f`, so it is a timing assertion of the bench under
       load, not this change (row 37's process note).
+51. **Item 26b/3, the interface** (`crates/nexdb-txn/src/backup.rs`). `backup`, `BackupOptions`
+    and `BackupReport` are as specified; `backup` is a method of `EngineInner` (like every other
+    engine operation), so `Engine::backup` reaches it through `Deref`. `copied_bytes` includes
+    the manifest's bytes; `linked_bytes` is 0 (copy only, note 26). `held_retired_bytes` is the
+    bytes of the held manifest's files that the current manifest no longer names when the
+    exports end (read under the manifest mutex, O(files)). A test-only hook
+    (`set_backup_hook`, `BackupPoint::{Held, Sealed, Export(name)}`) runs with no engine lock
+    held; the tests commit, flush, compact, checkpoint and run DDL in it.
+52. **Item 26b/3, the steps as implemented.**
+    - **Step 1:** `dest.lock()` first (so the source's own directory, already locked, gets
+      `DatabaseLocked`), then `Poisoned` on a poisoned engine, then `DatabaseExists` if `dest`
+      lists any name but `LOCK`. That is stricter than "no valid manifest, `holds_data` false":
+      any stray file refuses, an interrupted backup included. The backup is an entry point of
+      the storage gate (note 39).
+    - **Step 2:** `Checkpointer::hold()` under the manifest mutex (item 26a/3's holds, already
+      honoured by cleanup: retired files and covered segments).
+    - **Step 3:** `wal_spare_step()` (best effort), then the seal in a **maintenance section**
+      (drained, maintenance priority, like the other installs) through a new
+      `Durable::seal_wal_through`, which returns the WAL's `appended_through` as `T` (in the
+      drained section, `assigned_ts`; debug-asserted). A failed seal poisons the engine (the
+      WAL has failed; `seal_on_close` ignores it only because nothing follows a close).
+    - **Step 4:** one `list_segments` of the source (counted in `vfs_lists`). The first segment
+      is the last one starting at or below `M.min_replay_from + 1`; the chosen ones run from it
+      while they start at or below `T`. If `min_replay_from ≥ T` (a checkpoint at `T` with no
+      replay), the segment holding `T + 1` starts above `T`, so none is chosen, and the
+      manifest alone is the backup.
+    - **Step 5:** each file at its `FileRef::len`, each segment at its current length
+      (`open_read`), through the engine's `CheckedVfs` (an export inside the section would be
+      flagged, note 50), outside every engine lock; then `dest.sync_dir()`.
+    - **Steps 6–7:** `MANIFEST-<M.n>` (`ManifestV2::encode` under `dest.random_u64()`), created,
+      synced, then `dest.sync_dir()`. On an error every name the backup created (or began to)
+      is removed, newest first, and `dest` synced, ignoring their errors; a halted or crashed
+      `dest` keeps them, which is the interrupted backup of exit 8.
+53. **Item 26b/3, tests** (`crates/nexdb-txn/tests/backup.rs`).
+    - `backup_equals_snapshot`: 50 seeds (`seed::for_each_seed`), one LSM row table and one
+      column-primary table (`column_primary_tables`) with a bitmap and an ordered index, a
+      `ThreadExecutor`, four writers on owned transactions (inserts, updates, deletes). The hook
+      forces flushes and a checkpoint between the hold and the seal, and a flush, a compaction
+      or a checkpoint before every export. A read-only pin is taken before the backup; the test
+      asserts `horizon ≤ T`, compares the restore (recovered to exactly `T`) with `read_at(T)`
+      table by table (rows with their ids, definitions), the bitmap index per value and the
+      ordered index's entries with what the rows give, after the restore's own maintenance
+      (a fresh build: no executor in the restore).
+    - `backup_hold_defers_deletion`, `backup_seal_without_frames` (two backups in a row: the
+      second has the same `T` and adds no segment), `backup_prepares_a_spare` (`StdVfs`,
+      `WalPreallocation::On`, no executor: `wal_spares_used` rises by one, `section_io` stays 0),
+      `interrupted_backup_is_named` (a `dest` halted before the manifest's four operations, then
+      crashed; and a failing manifest sync whose backup removes its files, after which the
+      directory takes a new backup), `backup_refuses_nonempty_dest` (a stray file, a database
+      open there, a closed one, the source's directory), `backup_during_index_build`,
+      `backup_after_ddl`.
+    - **`backup_after_ddl` drops an index, not a table:** the engine has no `DROP TABLE`. Between
+      the hold and the seal it creates and writes a table, drops the bitmap index and adds a
+      column.
+    - `backup_crash_points` is item 26b/5's, with the crash loop's backup stream.
+    - **Mutations**, each failing a test: no hold (`backup_hold_defers_deletion`,
+      `backup_equals_snapshot`); the seal before the hold (`backup_equals_snapshot`: a flush
+      between them puts rows above `T` into the held manifest); the first segment skipped (five
+      tests).
+54. **Item 26b/3, size.** The item inserts 838 lines under `crates/` (none deleted), against
+    the estimate of 680 non-mechanical lines (≈ 1 770 inserted at the middle ratio 2.6): about
+    300 in `backup.rs` (half of them doc comments), 20 in `nexdb-log` and the engine's state,
+    and about 520 tests. Copy-only (note 26) removed the link paths.
+55. **Item 26b/3, checks.** Definition of done: fmt, clippy, check-disallowed, doctests, loom and
+    the docs passed. The three nextest runs (plain, `NEXDB_LSM_TINY=1`, `NEXDB_STORAGE=column`)
+    each passed 1 318 of 1 319 tests. Each failure was the same timing test as in note 50,
+    `eshop_paced_analytics_skips_above_its_capacity`: the runs shared the 4-core machine with
+    another session's workspace test run (load ≈ 11; each run took about 1.7 × as long). It
+    passed four times alone afterwards (three under `NEXDB_LSM_TINY=1`), and it fails under
+    load on `775033f` too (note 50). The 300-run crash campaign (`release-checked`, seeds
+    1250–1299 × reference, LSM and column-primary storage × 0 % and 50 % `Async`,
+    `--rows 300 --iterations 2`) passed 300 of 300; the crash loop has no backup stream yet
+    (item 26b/5).
 
 ## Review log
 

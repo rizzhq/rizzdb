@@ -12,6 +12,7 @@
 mod accessors;
 pub mod anatomy;
 pub mod authority;
+mod backup;
 mod batch_stream;
 mod build;
 mod catalog;
@@ -60,6 +61,7 @@ mod txn;
 
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
+pub use backup::{BackupHook, BackupOptions, BackupPoint, BackupReport};
 pub use batch_stream::BatchStream;
 pub use build::IndexBuildState;
 pub use catalog::{GcStats, PruneStep};
@@ -487,6 +489,8 @@ pub struct EngineInner {
     /// Phase 23, **test only:** run in an ordered create's drained section just before its
     /// `CreateIndex` append (review of items 10–11, M-1).
     create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Phase 26, **test only:** run at each point of a backup (`crate::backup`).
+    backup_hook: std::sync::Mutex<Option<BackupHook>>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).

@@ -181,6 +181,18 @@ impl Durable {
         self.wal.seal()
     }
 
+    /// [`Durable::seal_wal`], returning the WAL's `appended_through` (Phase 26, ADR 0040: a
+    /// backup's `T`). Every frame at or below it lies in a sealed segment; the current segment
+    /// starts above it.
+    ///
+    /// # Errors
+    ///
+    /// As [`wal::WalWriter::seal`].
+    pub fn seal_wal_through(&mut self) -> Result<Timestamp> {
+        self.wal.seal()?;
+        Ok(self.wal.appended_through())
+    }
+
     /// The maker of preallocated spare segments (`None` without preallocation; Phase 20
     /// item 4).
     pub fn wal_spare_maker(&self) -> Option<wal::SpareMaker> {
