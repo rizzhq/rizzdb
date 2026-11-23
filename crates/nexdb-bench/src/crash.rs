@@ -1169,6 +1169,25 @@ fn check_installs(
         return;
     }
     validator.drain();
+    // Phase 26 (review of 26a/2–3): the current manifest file's durable bytes alone decode to
+    // the engine's manifest. The engine holds the last acknowledged install's state (an undone
+    // failed install leaves the one before it), and that install synced its frame; a failed
+    // append's unsynced frame is not among the durable bytes. `durable_holds` alone accepts
+    // any durable prefix that decodes; this fails without the append's `sync_data`.
+    let memory = engine.current_manifest();
+    let name = manifest_name(memory.n);
+    let durable = vfs
+        .durable_content(&name)
+        .and_then(|data| nexdb_log::manifest::AnyManifest::decode(&name, &data));
+    match durable {
+        Some(nexdb_log::manifest::AnyManifest::V2(m)) if m == memory => {}
+        Some(nexdb_log::manifest::AnyManifest::V2(m)) => panic!(
+            "install content check: {name}'s durable bytes are not the engine's manifest \
+             (durable checkpoint_ts {}, next_file_id {}; engine {}, {})",
+            m.checkpoint_ts, m.next_file_id.0, memory.checkpoint_ts, memory.next_file_id.0
+        ),
+        None => panic!("install content check: {name}'s durable bytes do not decode"),
+    }
     let (_, compared, lsm) = durable_holds(vfs, validator, None)
         .unwrap_or_else(|e| panic!("install content check: {e}"));
     *checked = n;

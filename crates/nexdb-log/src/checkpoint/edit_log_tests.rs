@@ -297,10 +297,12 @@ fn failed_append_closes_the_log() {
 /// fails too, so `MANIFEST-<n+1>` may survive CRC-valid. The log is closed, the next install
 /// rolls above every attempted number, and its cleanup removes the stale file as a known
 /// manifest. A crash at every operation from the failed roll on recovers the highest valid
-/// file with all its files present.
+/// file with all its files present, and its state is at least the last acknowledged one: that
+/// state or a later attempted one.
 #[test]
 fn failed_roll_then_install() {
-    let scenario = |halt: Option<u64>| -> (TestVfs, Vec<ManifestV2>) {
+    // The states in order (acknowledged and attempted), and the index of the last acknowledged.
+    let scenario = |halt: Option<u64>| -> (TestVfs, Vec<ManifestV2>, usize) {
         let vfs = TestVfs::new(5);
         let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
         let lists = vfs.lists();
@@ -327,23 +329,37 @@ fn failed_roll_then_install() {
             assert!(c.deletions_suspended() && !c.log_open());
             assert!(c.known_manifests().contains(&2));
         }
-        let ok = try_replace(&mut c, 1, 4).and_then(|e| c.install_edit(&e));
+        let mut acked = 1;
+        // Installs `t`'s new file at `at`; records the attempt, and the state if acknowledged.
+        let mut install = |c: &mut Checkpointer, states: &mut Vec<ManifestV2>, t, at| {
+            let acked_before = c.stats().installs;
+            let edit = try_replace(c, t, at);
+            // The edit's allocation may install a lease extension first.
+            if c.stats().installs != acked_before {
+                states.push(c.current().clone());
+                acked = states.len() - 1;
+            }
+            let edit = edit?;
+            let mut attempted = c.current().clone();
+            edit.apply_to(&mut attempted).unwrap();
+            let ok = c.install_edit(&edit);
+            if ok.is_ok() {
+                states.push(c.current().clone());
+                acked = states.len() - 1;
+            } else {
+                states.push(attempted);
+            }
+            ok
+        };
+        let ok = install(&mut c, &mut states, 1, 4);
         if halt.is_none() {
             let ok = ok.as_ref().unwrap();
             assert!(ok.rolled);
             assert_eq!(c.current().n, 3, "above every attempted number");
             assert!(!c.deletions_suspended());
         }
-        if ok.is_ok() {
-            states.push(c.current().clone());
-        }
         c.cleanup();
-        if try_replace(&mut c, 1, 5)
-            .and_then(|e| c.install_edit(&e))
-            .is_ok()
-        {
-            states.push(c.current().clone());
-        }
+        let _ = install(&mut c, &mut states, 1, 5);
         c.cleanup();
         if halt.is_none() {
             let names = vfs.sim.list().unwrap();
@@ -352,9 +368,8 @@ fn failed_roll_then_install() {
             // The failed removes asked `exists` (finding L3), never a listing.
             assert_eq!(vfs.lists(), lists, "no listing on the error path");
         }
-        (vfs, states)
+        (vfs, states, acked)
     };
-    let (_, reference) = scenario(None);
     let start = {
         let vfs = TestVfs::new(5);
         let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
@@ -364,19 +379,19 @@ fn failed_roll_then_install() {
         let _ = replace(&mut c, 0, 3);
         vfs.sim.ops()
     };
-    let (full, _) = scenario(None);
+    let (full, _, _) = scenario(None);
     let total = full.sim.ops() - start;
     assert!(total > 20, "{total} operations");
     for k in 0..=total {
         for seed in [k, k + 1_000] {
-            let (vfs, _) = scenario(Some(k));
+            let (vfs, states, acked) = scenario(Some(k));
             let crashed = vfs.sim.crash(seed);
             let m = chosen(&crashed);
             assert!(
-                reference
+                states[acked..]
                     .iter()
                     .any(|r| r.tables == m.tables && r.checkpoint_ts == m.checkpoint_ts),
-                "op {k}: {m:?}"
+                "op {k} seed {seed}: not at least the last acknowledged state {acked}: {m:?}"
             );
             assert!(
                 files_present(&crashed, &m),
@@ -385,6 +400,32 @@ fn failed_roll_then_install() {
             );
         }
     }
+}
+
+/// Review of 26a/2–3: a failed roll whose file was removed (and the directory synced) neither
+/// strands nor suspends, and its name is forgotten: the next cleanup counts only the manifests
+/// it actually removes.
+#[test]
+fn a_removed_failed_roll_is_forgotten() {
+    let vfs = TestVfs::new(6);
+    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let e = replace(&mut c, 0, 2);
+    c.install_edit(&e).unwrap();
+    c.close_log();
+    let attempt = replace(&mut c, 0, 3);
+    vfs.fail_sync_dirs(1);
+    assert!(c.install_edit(&attempt).is_err());
+    assert!(!c.deletions_suspended() && !c.log_open());
+    assert!(!c.known_manifests().contains(&2), "removed, so forgotten");
+    assert!(!vfs.sim.list().unwrap().contains(&manifest_name(2)));
+    let ok = replace(&mut c, 1, 4);
+    assert!(c.install_edit(&ok).unwrap().rolled);
+    assert_eq!(c.current().n, 3);
+    let deleted = c.stats().deleted;
+    c.cleanup();
+    // `MANIFEST-1` only: the failed attempt's file is gone already.
+    assert_eq!(c.stats().deleted - deleted, 1);
+    assert_eq!(c.known_manifests().iter().copied().collect::<Vec<_>>(), [3]);
 }
 
 /// `cleanup_removes_manifests_first` (finding M9): a crash at every operation of a cleanup
@@ -700,3 +741,5 @@ fn a_hold_defers_deletion_until_dropped() {
         "segments 1 and 4 covered at 9"
     );
 }
+
+mod crash_points;
