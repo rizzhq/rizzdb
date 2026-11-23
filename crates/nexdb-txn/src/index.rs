@@ -2496,7 +2496,7 @@ impl Txn<'_> {
     /// Loads one root covering `read_ts` (ADR 0008: atomic capture; bitmaps and D of the same
     /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
     /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
-    /// rebuild"), else `NotCovered` at once.
+    /// rebuild"), else `NotCovered` at once; `Closed` when the engine closes during the wait.
     pub(crate) fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let ts = self.snapshot.read_ts;
         // Phase 23 (ADR 0030 decision 7): an index of the snapshot's catalog without state
@@ -2506,16 +2506,23 @@ impl Txn<'_> {
             requested: ts,
             coverage: None,
         })?;
+        let closed = || self.engine.close.is_closed();
         let covered = if wait {
             shared.rep.covered_or_wait(
                 &self.engine.locks,
                 ts,
                 self.engine.clock(),
                 self.engine.config.reattach_wait,
+                &closed,
             )
         } else {
             shared.rep.covered(&self.engine.locks, ts)
         };
+        // Phase 26: a forced query waiting for a re-attach at the close returns `Closed` (no
+        // task re-attaches it any more).
+        if wait && covered.is_err() && closed() {
+            return Err(Error::Closed);
+        }
         covered.map_err(|coverage| Error::NotCovered {
             table: def.table,
             requested: ts,

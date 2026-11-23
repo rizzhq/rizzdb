@@ -9,8 +9,12 @@ use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, root};
 impl EngineInner {
     /// One maintenance round without an executor: advances every index (Phase 5), each under
     /// its own maintenance mutex; an index another caller (or its task) is maintaining is
-    /// skipped. The only code that sets index bits.
+    /// skipped. The only code that sets index bits. A maintenance entry point (Phase 26,
+    /// `crate::close`): `Done` after the close.
     pub fn maintain(&self) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
         let mut progress = false;
         for rep in self.rep_ids() {
             progress |= self.maintain_one(rep) == Step::Progress;
@@ -31,8 +35,12 @@ impl EngineInner {
     }
 
     /// One maintenance step of one representation (a task step, Phase 10 spec F4): `Idle` if
-    /// another caller holds its maintenance mutex or nothing was to be done.
+    /// another caller holds its maintenance mutex or nothing was to be done. A maintenance
+    /// entry point (Phase 26, `crate::close`): `Done` after the close.
     pub fn maintain_one(&self, rep: RepId) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done; // unknown representation
         };
@@ -49,6 +57,9 @@ impl EngineInner {
     /// Like [`EngineInner::maintain_one`], but waits for a concurrent caller instead of
     /// returning `Idle`, so `Idle` always means a genuine step without progress.
     fn maintain_blocking(&self, rep: RepId) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done;
         };
@@ -236,8 +247,9 @@ impl EngineInner {
     }
 
     /// Waits until `ts` is covered by index `i`. Returns `false` at once when `ts` is below the
-    /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned. Without
-    /// an executor it runs maintenance itself, waiting for a concurrent caller.
+    /// coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned or closed
+    /// (Phase 26: no task covers it any more). Without an executor it runs maintenance itself,
+    /// waiting for a concurrent caller.
     ///
     /// # Panics
     ///
@@ -268,7 +280,7 @@ impl EngineInner {
         let deadline = self.clock().now().saturating_add(timeout);
         let mut idle = 0;
         loop {
-            if self.poisoned() || ts > self.visible_ts() {
+            if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
                 return false; // a future snapshot cannot be covered
             }
             let Some(coverage) = coverage() else {

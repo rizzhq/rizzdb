@@ -83,10 +83,36 @@ pub enum TxnKind {
     ReadOnly,
 }
 
+/// How a transaction reaches the engine (Phase 26, ADR 0039 decision 1): borrowed
+/// (`Engine::begin`, a `Txn<'e>` of the engine's borrow) or shared (`Session`, an
+/// [`OwnedTxn`] that keeps the engine's state alive). Covariant in `'e`; dereferences to the
+/// engine's state, one predictable branch per access.
+pub(crate) enum EngineRef<'e> {
+    /// `Engine::begin`, `begin_read_only`, `read_at`.
+    Borrowed(&'e EngineInner),
+    /// `Session::begin`, `begin_read_only`.
+    Shared(Arc<EngineInner>),
+}
+
+impl std::ops::Deref for EngineRef<'_> {
+    type Target = EngineInner;
+    fn deref(&self) -> &EngineInner {
+        match self {
+            EngineRef::Borrowed(e) => e,
+            EngineRef::Shared(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 /// A transaction. Dropping it without committing aborts it.
 #[derive(Debug)]
 pub struct Txn<'e> {
-    pub(crate) engine: &'e EngineInner,
     pub(crate) pin: SnapshotPin,
     kind: TxnKind,
     pub(crate) snapshot: Snapshot,
@@ -105,7 +131,15 @@ pub struct Txn<'e> {
     pub(crate) catalog: crate::sync::Arc<CatalogSnapshot>,
     /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
     indexes: crate::ordered::TxnIndexes,
+    /// The engine (Phase 26: borrowed or shared, ADR 0039). Declared last, so an owned
+    /// transaction that holds the last reference drops its pin and catalog snapshot before
+    /// the engine's state (and its directory lock).
+    pub(crate) engine: EngineRef<'e>,
 }
+
+/// A transaction that does not borrow the engine (Phase 26, ADR 0039): from a `Session`,
+/// `Send + 'static`, so it can be stored in a connection or moved to another thread.
+pub type OwnedTxn = Txn<'static>;
 
 /// The watermarks a commit was sequenced against ([`Txn::commit_traced`]; test
 /// instrumentation for the stress test).
@@ -231,7 +265,7 @@ fn sorted_ids(ids: &[RowId]) -> Vec<RowId> {
 }
 
 impl<'e> Txn<'e> {
-    pub(crate) fn new(engine: &'e EngineInner, pin: SnapshotPin, txn_id: TxnId) -> Self {
+    pub(crate) fn new(engine: EngineRef<'e>, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
         let kind = match pin.kind() {
             PinKind::ReadWrite => TxnKind::ReadWrite,
@@ -1454,7 +1488,8 @@ impl<'e> Txn<'e> {
     /// `SnapshotTooOld`, `WriteConflict`, `SchemaChanged`, `TransactionTooLarge` and admission
     /// errors with nothing written; `Poisoned` if the engine was poisoned before the commit was
     /// sequenced; `CommitOutcomeUnknown` for any failure after it was sequenced (its record is
-    /// in the WAL, ADR 0023 decision 6).
+    /// in the WAL, ADR 0023 decision 6); `Closed` after the engine's close (an owned
+    /// transaction, Phase 26), with nothing written, for every kind of transaction.
     pub fn commit(self) -> Result<Option<Timestamp>> {
         self.commit_traced().0
     }
@@ -1462,6 +1497,11 @@ impl<'e> Txn<'e> {
     /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
     pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
+        // Phase 26 (ADR 0039 decision 3), point 1 of 3: after the close every commit returns
+        // `Closed` with nothing written, and no stall help runs.
+        if let Err(e) = self.engine.close.check() {
+            return (Err(e), None);
+        }
         if self.kind == TxnKind::ReadOnly {
             debug_assert!(self.writes.is_empty());
             return (Ok(None), None);
@@ -1476,7 +1516,7 @@ impl<'e> Txn<'e> {
         // durability and visibility, publishing what is ready under the section.
         // `prepare` fails before the commit mutex is taken and before anything is written
         // (Phase 13b spec, review 13b-19): the error is returned as is, nothing is poisoned.
-        let engine = self.engine;
+        let engine = &*self.engine;
         // Phase 20 item 4: where a commit spends its time (measurement only).
         #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
         let now = || engine.locks.enabled().then(std::time::Instant::now);
@@ -1493,6 +1533,12 @@ impl<'e> Txn<'e> {
         section.set_kind(crate::anatomy::SectionKind::Commit);
         if engine.poisoned.load(Ordering::Acquire) {
             return (Err(Error::Poisoned), None);
+        }
+        // Phase 26, point 3: before a timestamp is assigned. The close seals the WAL in this
+        // section after setting `closed`, so a commit that passes here appends before the
+        // seal, and none appends after it (invariants 2 and 3; loom `close_races_commit`).
+        if let Err(e) = engine.close.check() {
+            return (Err(e), None);
         }
         let trace = CommitTrace {
             assigned: Timestamp::new(engine.assigned_ts.load(Ordering::Acquire)),
@@ -1690,7 +1736,7 @@ impl<'e> Txn<'e> {
         tables: &[Arc<Table>],
         trace: CommitTrace,
     ) -> Result<Record> {
-        let engine = self.engine;
+        let engine = &*self.engine;
         // Steps 2–3: prune the recent-change table up to the published conflict horizon
         // (budget: at least as many items as this commit can record, so the table stays
         // bounded at any commit size, Phase 8 review finding 1), then liveness: an expired or
@@ -1826,7 +1872,7 @@ impl<'e> Txn<'e> {
         deltas: Vec<Vec<crate::authority::IndexDelta>>,
         tuples: crate::ordered::WriteIndexes,
     ) -> Result<()> {
-        let engine = self.engine;
+        let engine = &*self.engine;
         // Review of items 3–4c, finding 5: one handle per table the record mutates, in
         // `TableId` order (the publish step asserts it per run, here it fails before the WAL).
         debug_assert!(

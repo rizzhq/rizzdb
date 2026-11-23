@@ -52,8 +52,11 @@ impl EngineInner {
     /// not attached at the capture becomes `rebuild-required` and releases the WAL it held
     /// (Phase 14 invariant P2). A no-op when the current manifest is at `C`, no table is dirty
     /// and no derived entry would change. An error leaves the engine usable and the previous
-    /// manifest in force (ADR 0012); the files the attempt created are retired.
+    /// manifest in force (ADR 0012); the files the attempt created are retired. A checkpoint
+    /// entry point (Phase 26, `crate::close`): `Closed` after the close, and one in flight at
+    /// the close finishes before the WAL is sealed.
     pub fn checkpoint(&self) -> Result<()> {
+        let _gate = self.close.enter()?;
         self.checkpoint_run_with(false)
     }
 
@@ -88,8 +91,10 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// `Poisoned` if the engine is poisoned; the checkpoint's errors.
+    /// `Poisoned` if the engine is poisoned; `Closed` after the engine's close (Phase 26: a
+    /// checkpoint entry point); the checkpoint's errors.
     pub fn checkpoint_flushing(&self) -> Result<()> {
+        let _gate = self.close.enter()?;
         for lsm in self.storage_tables() {
             let Some(section) = self.maintenance_section() else {
                 return Err(Error::Poisoned);

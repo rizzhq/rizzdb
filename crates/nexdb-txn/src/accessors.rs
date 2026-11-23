@@ -7,6 +7,7 @@ use nexdb_log::CheckpointSource;
 
 use crate::authority::lock_manifest;
 use crate::sync::Ordering;
+use crate::txn::{EngineRef, OwnedTxn};
 use crate::{
     CheckpointHook, EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges,
     PinKind, ReadTxn, SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
@@ -166,26 +167,14 @@ impl EngineInner {
 
     /// Begins a read-write transaction at the current snapshot (ADR 0017).
     pub fn begin(&self) -> Txn<'_> {
-        let pin = SnapshotRegistry::pin_current(
-            &self.registry,
-            &self.visible_ts,
-            PinKind::ReadWrite,
-            &*self.config.clock,
-        );
-        let txn_id = TxnId::new(self.next_txn_id.fetch_add(1, Ordering::Relaxed));
-        Txn::new(self, pin, txn_id)
+        let (pin, txn_id) = self.read_write_pin();
+        Txn::new(EngineRef::Borrowed(self), pin, txn_id)
     }
 
     /// Begins a read-only transaction at the current snapshot (ADR 0017): it holds only the
     /// version horizon, rejects writes and never takes the commit mutex.
     pub fn begin_read_only(&self) -> Txn<'_> {
-        let pin = SnapshotRegistry::pin_current(
-            &self.registry,
-            &self.visible_ts,
-            PinKind::ReadOnly,
-            &*self.config.clock,
-        );
-        Txn::new(self, pin, TxnId::ZERO)
+        Txn::new(EngineRef::Borrowed(self), self.read_only_pin(), TxnId::ZERO)
     }
 
     /// A read-only transaction at a historical timestamp, pinned while it lives. `ts` must be
@@ -198,7 +187,29 @@ impl EngineInner {
             PinKind::ReadOnly,
             &*self.config.clock,
         )?;
-        Ok(Txn::new(self, pin, TxnId::ZERO))
+        Ok(Txn::new(EngineRef::Borrowed(self), pin, TxnId::ZERO))
+    }
+
+    /// A read-write transaction's pin at the current snapshot and its id.
+    fn read_write_pin(&self) -> (SnapshotPin, TxnId) {
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::ReadWrite,
+            &*self.config.clock,
+        );
+        let txn_id = TxnId::new(self.next_txn_id.fetch_add(1, Ordering::Relaxed));
+        (pin, txn_id)
+    }
+
+    /// A read-only transaction's pin at the current snapshot.
+    fn read_only_pin(&self) -> SnapshotPin {
+        SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::ReadOnly,
+            &*self.config.clock,
+        )
     }
 
     /// Both GC horizons, computed now (ADR 0017).
@@ -301,3 +312,80 @@ impl CheckpointSource for EngineSource<'_> {
         crate::table::scan_chunk(&*t.reader, self.ts, after, self.engine.work_batch())
     }
 }
+
+/// A handle for transactions that does not borrow the engine (Phase 26, ADR 0039 decision 2):
+/// `Clone + Send + Sync + 'static`, from [`crate::Engine::session`]. Its transactions are
+/// [`OwnedTxn`]s. DDL and maintenance stay on `Engine`.
+///
+/// A session keeps the engine's shared state alive, not the engine open: once the `Engine`
+/// handle drops (the close), `begin*` and every commit return `Error::Closed`, while the reads
+/// of a live transaction keep working until it drops. The directory lock is released when the
+/// last session and transaction drop (ADR 0039 decision 4). Its transactions' pins follow ADR
+/// 0017's age limits unchanged (invariant 6: a pin keeps its snapshot readable).
+#[derive(Clone)]
+pub struct Session {
+    inner: std::sync::Arc<EngineInner>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("closed", &self.is_closed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// A session of the engine whose shared state is `inner`.
+    pub(crate) fn new(inner: std::sync::Arc<EngineInner>) -> Self {
+        Self { inner }
+    }
+
+    /// Begins a read-write transaction at the current snapshot (ADR 0017), as
+    /// `Engine::begin`.
+    ///
+    /// # Errors
+    ///
+    /// `Closed` after the engine's close.
+    pub fn begin(&self) -> Result<OwnedTxn> {
+        self.inner.close.check()?;
+        let (pin, txn_id) = self.inner.read_write_pin();
+        Ok(Txn::new(EngineRef::Shared(self.inner.clone()), pin, txn_id))
+    }
+
+    /// Begins a read-only transaction at the current snapshot (ADR 0017), as
+    /// `Engine::begin_read_only`.
+    ///
+    /// # Errors
+    ///
+    /// `Closed` after the engine's close.
+    pub fn begin_read_only(&self) -> Result<OwnedTxn> {
+        self.inner.close.check()?;
+        let pin = self.inner.read_only_pin();
+        Ok(Txn::new(
+            EngineRef::Shared(self.inner.clone()),
+            pin,
+            TxnId::ZERO,
+        ))
+    }
+
+    /// Whether the engine was closed (its `Engine` handle dropped).
+    pub fn is_closed(&self) -> bool {
+        self.inner.close.is_closed()
+    }
+
+    /// **Test only:** the engine's shared state (its watermarks and test hooks), also after
+    /// the close.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &EngineInner {
+        &self.inner
+    }
+}
+
+// ADR 0039: a session and its transactions leave the engine's borrow.
+const _: () = {
+    const fn owned<T: Send + Sync + Clone + 'static>() {}
+    const fn sendable<T: Send + 'static>() {}
+    owned::<Session>();
+    sendable::<OwnedTxn>();
+};

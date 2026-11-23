@@ -888,9 +888,9 @@ mod tests {
         assert_eq!(e.handover_step(&b), Step::Idle, "terminal");
         // Forced queries on `Failed` do not wait.
         let ts = e.visible_ts();
-        let waited = b
-            .shared
-            .covered_or_wait(&e.locks, ts, &*clock, Duration::from_secs(3_600));
+        let waited =
+            b.shared
+                .covered_or_wait(&e.locks, ts, &*clock, Duration::from_secs(3_600), &|| false);
         assert!(waited.is_err());
         // A rebuild request clears it.
         b.panics.store(0, Relaxed);
@@ -921,7 +921,7 @@ mod tests {
         let wait = e.config.reattach_wait;
         assert!(
             b.shared
-                .covered_or_wait(&e.locks, e.visible_ts(), &*clock, wait)
+                .covered_or_wait(&e.locks, e.visible_ts(), &*clock, wait, &|| false)
                 .is_err(),
             "never attached: at once"
         );
@@ -932,8 +932,10 @@ mod tests {
         assert_eq!(b.shared.lifecycle(), Lifecycle::Disconnected);
         // 1. Times out: the clock passes the deadline while nobody rebuilds.
         let (inner, s, c) = (e.inner.clone(), b.shared.clone(), clock.clone());
-        let waiter =
-            std::thread::spawn(move || s.covered_or_wait(&inner.locks, failed, &*c, wait).err());
+        let waiter = std::thread::spawn(move || {
+            s.covered_or_wait(&inner.locks, failed, &*c, wait, &|| false)
+                .err()
+        });
         while !waiter.is_finished() {
             clock.advance(Duration::from_millis(10));
             b.shared.notify();
@@ -948,7 +950,7 @@ mod tests {
         let start = clock.now();
         let (inner, s, c) = (e.inner.clone(), b.shared.clone(), clock.clone());
         let waiter = std::thread::spawn(move || {
-            s.covered_or_wait(&inner.locks, failed, &*c, wait)
+            s.covered_or_wait(&inner.locks, failed, &*c, wait, &|| false)
                 .map(|r| r.rows(failed))
                 .ok()
         });
