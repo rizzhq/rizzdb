@@ -236,8 +236,13 @@ impl EngineInner {
     }
 
     /// One step of index `i`'s build (see the module documentation): `Done` once it is ready
-    /// or no longer exists, `Idle` while another caller steps it or it backs off.
+    /// or no longer exists, `Idle` while another caller steps it or it backs off. A build
+    /// entry point (Phase 26, `crate::close`): `Done` after the close (the build resumes at the
+    /// next open).
     pub fn build_step(&self, i: IndexId) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
         let Some(job) = self.build_job(i) else {
             return Step::Done;
         };
@@ -293,11 +298,11 @@ impl EngineInner {
                 drop(_rank);
                 match self.checkpoint_flushing() {
                     Ok(()) => Step::Progress,
-                    Err(Error::Poisoned) => Step::Done,
+                    Err(Error::Poisoned | Error::Closed) => Step::Done,
                     Err(_) => Step::Idle,
                 }
             }
-            Err(Error::Poisoned) => Step::Done,
+            Err(Error::Poisoned | Error::Closed) => Step::Done,
             Err(e) if !retryable(&e) => {
                 // Review of 6b/7a (4): a permanent error ends the build; `wait_index_ready`
                 // returns it. The index stays `Building` until it is dropped.
@@ -630,8 +635,9 @@ impl EngineInner {
     /// # Errors
     ///
     /// `UnknownIndex` (also once dropped), `Unsupported` for a bitmap index, `Poisoned`, the
-    /// build's failure (item 7b: `UniqueViolation`), or `NotCovered` when `timeout` passes
-    /// first.
+    /// build's failure (item 7b: `UniqueViolation`), `NotCovered` when `timeout` passes
+    /// first, or `Closed` once the engine is closed (Phase 26: no task finishes the build any
+    /// more; the close wakes this wait).
     pub fn wait_index_ready(&self, i: IndexId, timeout: std::time::Duration) -> Result<Timestamp> {
         let deadline = self.clock().now().saturating_add(timeout);
         loop {
@@ -660,6 +666,7 @@ impl EngineInner {
             if self.poisoned() {
                 return Err(Error::Poisoned);
             }
+            self.close.check()?;
             let table = def.table;
             drop(store);
             if self.clock().now() >= deadline {

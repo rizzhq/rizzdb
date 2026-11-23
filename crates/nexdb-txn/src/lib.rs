@@ -19,6 +19,7 @@ mod checked_vfs;
 mod checkpoint_capture;
 mod chunked;
 pub mod clock;
+mod close;
 mod columnar;
 mod config;
 mod conflict;
@@ -58,7 +59,7 @@ pub mod testing;
 mod txn;
 
 pub(crate) use accessors::EngineSource;
-pub use accessors::RepresentationBytes;
+pub use accessors::{RepresentationBytes, Session};
 pub use batch_stream::BatchStream;
 pub use build::IndexBuildState;
 pub use catalog::{GcStats, PruneStep};
@@ -95,7 +96,7 @@ pub use table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
     SinkCalls, TableProbe, TableReader,
 };
-pub use txn::{CommitTrace, ReadTxn, Txn, TxnKind};
+pub use txn::{CommitTrace, OwnedTxn, ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{Result, TableId, Timestamp};
 use nexdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
@@ -248,20 +249,23 @@ impl Drop for CommitGuard<'_> {
 }
 
 /// A handle to the transactional engine. Background tasks hold a weak reference to the shared
-/// state and stop when the last handle is dropped.
+/// state; dropping the handle closes the engine (Phase 26, ADR 0039 decision 3), while
+/// [`Session`]s and their transactions may keep the shared state alive.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
-    /// The directory's lock (Phase 26, ADR 0038), taken before any other file operation of
-    /// `create`/`open`. Declared after `inner`, so it is released after `Engine::drop` stopped
-    /// the tasks and sealed the WAL, and after the shared state (fields drop in order). Item
-    /// 26b/1 moves it into `EngineInner` (released with the last session).
-    _dir_lock: Box<dyn nexdb_log::VfsLock>,
 }
 
 impl Drop for Engine {
-    /// Stops and drains every maintenance task before the inner state is released; the
-    /// executor stays usable for other engines.
+    /// The close (Phase 26 spec, "Close"; ADR 0039 decision 3): sets `closed` and waits for the
+    /// storage gate's barrier, so every storage, help, checkpoint and maintenance step in
+    /// flight has finished and none starts any more; then stops and drains every task and seals
+    /// the WAL in the commit section, where committers check `closed` before they are assigned
+    /// a timestamp, so no WAL frame follows the seal (invariants 2 and 3: a commit acknowledged
+    /// before the close is durable, one refused with `Closed` wrote nothing). The executor stays usable
+    /// for other engines. Sessions and transactions alive after it get `Closed` at `begin*`
+    /// and at commit; the directory lock is released with the last of them.
     fn drop(&mut self) {
+        self.inner.close();
         self.inner.stop_tasks();
         self.inner.seal_on_close();
     }
@@ -284,6 +288,7 @@ impl Engine {
     /// Wraps the inner state (which keeps a weak reference to itself for the tasks it spawns)
     /// and spawns one maintenance task per existing representation (Phase 10 spec, F4).
     fn start(mut inner: EngineInner, dir_lock: Box<dyn nexdb_log::VfsLock>) -> Self {
+        inner.dir_lock = Some(dir_lock);
         let inner = std::sync::Arc::new_cyclic(|weak| {
             inner.weak = weak.clone();
             inner
@@ -311,10 +316,13 @@ impl Engine {
         }
         // Phase 23: the builds of indexes recovery left neither ready nor dropped.
         inner.start_index_builds();
-        Self {
-            inner,
-            _dir_lock: dir_lock,
-        }
+        Self { inner }
+    }
+
+    /// A handle for owned transactions (Phase 26, ADR 0039 decision 2): it does not borrow
+    /// the engine, and its transactions are `Send + 'static`.
+    pub fn session(&self) -> Session {
+        Session::new(self.inner.clone())
     }
 
     /// Creates a database in an empty directory. The directory's lock is taken first
@@ -491,6 +499,15 @@ pub struct EngineInner {
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
+    /// `crate::close`).
+    pub(crate) close: close::CloseState,
+    /// The directory's lock (Phase 26, ADR 0038 and ADR 0039 decision 4), taken before any other
+    /// file operation of `create`/`open` and set by `Engine::start` (`None` only before it).
+    /// Declared last, so it is released after every other field, when the last `Engine`,
+    /// session or transaction drops: another process cannot open the directory while a stale
+    /// transaction still reads its files.
+    dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
 }
 
 /// A storage-side task (Phase 13b).
@@ -780,6 +797,7 @@ impl EngineInner {
     /// lies in a segment that is not the last one and admits no tear. Errors are ignored (the
     /// next open recovers as after a crash); a poisoned engine does nothing.
     fn seal_on_close(&self) {
+        debug_assert!(self.close.is_closed(), "sealed only after the close");
         if self.poisoned() {
             return;
         }
@@ -788,10 +806,24 @@ impl EngineInner {
         }
     }
 
+    /// Steps 1 and 2 of the close (`Engine::drop`): sets `closed`, wakes the waits only a task
+    /// would end (stalled committers, `wait_index_ready`, forced queries waiting for a
+    /// re-attach), so they return `Closed`, then passes the storage gate's barrier.
+    fn close(&self) {
+        self.close.close();
+        self.lsm_env.progress.bump();
+        for shared in self.index_states() {
+            shared.rep.control().notify();
+        }
+    }
+
     /// Prepares the next preallocated WAL segment if none is ready (outside every lock;
     /// Phase 20 item 4). Returns whether it made one; errors are left to the rollover, which
-    /// then creates its segment itself.
+    /// then creates its segment itself. A storage entry point (nothing after the close).
     pub(crate) fn wal_spare_step(&self) -> bool {
+        let Ok(_gate) = self.close.enter() else {
+            return false;
+        };
         self.wal_spare
             .as_ref()
             .is_some_and(|m| m.make().unwrap_or(false))

@@ -96,6 +96,9 @@ fn reports_work() -> bool {
 /// Debug builds check the order with a thread-local stack of held ranks, pushed by the timed
 /// helpers (and by `ranked` for the untimed mutexes) and popped when the guard drops.
 pub mod rank {
+    /// The storage gate's shared side (Phase 26, ADR 0039 decision 3): taken only at an
+    /// outermost entry point, so with no engine lock held (`crate::close`).
+    pub const GATE: u8 = 0;
     /// `EngineInner::checkpoint_run`.
     pub const CHECKPOINT_RUN: u8 = 1;
     /// The GC mutex.

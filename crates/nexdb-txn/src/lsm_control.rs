@@ -13,6 +13,9 @@ fn not_lsm(table: TableId) -> Error {
     }
 }
 
+/// Every explicit freeze, flush and compaction below is a storage entry point (Phase 26,
+/// `crate::close`): `Closed` after the engine's close, and one in flight at the close finishes
+/// before the WAL is sealed.
 impl EngineInner {
     /// The background storage of `table`, if it is an LSM table.
     fn lsm_storage(&self, table: TableId) -> Result<std::sync::Arc<dyn TableStorage>> {
@@ -35,6 +38,7 @@ impl EngineInner {
     /// `Unsupported` for a table that is not an LSM table; `Poisoned`.
     #[doc(hidden)]
     pub fn lsm_freeze(&self, table: TableId) -> Result<bool> {
+        let _gate = self.close.enter()?;
         let lsm = self.lsm_storage(table)?;
         let Some(section) = self.maintenance_section() else {
             return Err(Error::Poisoned);
@@ -51,6 +55,7 @@ impl EngineInner {
     /// `Unsupported` for a table that is not an LSM table; the flush's errors.
     #[doc(hidden)]
     pub fn lsm_flush(&self, table: TableId) -> Result<bool> {
+        let _gate = self.close.enter()?;
         self.with_lsm_probe(table, |l| l.flush_oldest(&self.manifest))?
     }
 
@@ -62,6 +67,7 @@ impl EngineInner {
     /// `Unsupported` for a table that is not an LSM table; the compaction's errors.
     #[doc(hidden)]
     pub fn lsm_compact(&self, table: TableId) -> Result<bool> {
+        let _gate = self.close.enter()?;
         self.with_lsm_probe(table, |lsm| {
             for tree in lsm.trees() {
                 if lsm.compact(tree, &self.manifest)? {
@@ -80,6 +86,7 @@ impl EngineInner {
     ///
     /// `Unsupported` for a non-LSM table or one with uninstalled runs; a compaction's error.
     pub fn lsm_compact_all(&self, table: TableId) -> Result<()> {
+        let _gate = self.close.enter()?;
         self.lsm_storage(table)?.compact_all(&self.manifest)
     }
 
@@ -94,6 +101,7 @@ impl EngineInner {
     /// entry while level 0 holds runs; the compactions' errors.
     #[doc(hidden)]
     pub fn lsm_drain_level0(&self, table: TableId) -> Result<bool> {
+        let _gate = self.close.enter()?;
         self.with_lsm_probe(table, |lsm| {
             let mut any = false;
             for tree in lsm.trees() {

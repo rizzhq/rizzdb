@@ -1219,7 +1219,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Reviewed (notes 10–15) | `2bd687a` |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Reviewed (notes 16–25) | `18aa2d3`, the review fix of 26a/2–3 |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Reviewed (notes 27–37) | `8a3d703`, the review fix of 26a/4 |
-| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Pending | |
+| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Implemented (notes 38–44) | |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Pending | |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Pending | |
 | 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Pending | |
@@ -1807,6 +1807,117 @@ Clarifications made during implementation (added by implementation commits).
       `SEED_LSM` runs 533 and the column-primary loop 344, and both tests now assert at least one.
     - The 300-run crash campaign after the fix (seeds 1150–1199, the same matrix as note 35):
       300 passed, 0 failed.
+
+38. **Item 26b/1, the close's state** (`crates/nexdb-txn/src/close.rs`). `EngineInner::close` is
+    a `CloseState`: the `closed` flag and the storage gate (a `crate::sync::RwLock<()>`, so the
+    loom models drive the real code) together, instead of a bare `closed: AtomicBool` beside a
+    separate lock. `CloseState::enter` is the entry point's acquisition: it reads `closed`, at
+    the outermost entry point of the thread takes the shared side ranked
+    `locks::rank::GATE` (0, so the debug rank checker refuses it under any engine lock) and
+    reads `closed` again; `CloseState::close` sets the flag and takes and drops the exclusive
+    side (the barrier). The thread-local depth counter is `loom::thread_local!` under loom.
+    - **Nested entry points read `closed` too** (the spec has them only skip the acquisition).
+      A step in flight at the close finishes its own work, but the entry points it reaches after
+      the flag is set do nothing: `maintain()`'s next storage step, a storage step's dead-task
+      checkpoint, a build's `checkpoint_flushing`. They still run under the outer hold, before
+      the barrier passes, so this only shortens the close. A help step's checkpoint
+      (`try_checkpoint`) is not an entry point of its own: it is reached only from `help()`.
+    - What a refused entry point returns: `Step::Done` (task steps, `maintain()`,
+      `maintain_one`, `build_step`), `false` (`maintain_storage()`, `maintain_storage_for`,
+      `wal_spare_step`), `Err(Closed)` (`help()`, `checkpoint()`, `checkpoint_flushing()`, the
+      `lsm_*` freezes, flushes and compactions). A build that meets `Closed` ends its step with
+      `Done` and records no failure; it resumes at the next open.
+39. **Item 26b/1, the entry points that take the gate:** `maintain`, `maintain_one` (the
+    maintenance task's step), `maintain_blocking` (the maintenance `wait_for_index` runs without
+    an executor), `storage_step`, `checkpoint_step`, `wal_spare_step`, `build_step` (the build
+    task's step, and `wait_index_ready`'s without an executor), `help`, `maintain_storage`,
+    `maintain_storage_for`, `checkpoint`, `checkpoint_flushing`, `lsm_freeze`, `lsm_flush`,
+    `lsm_compact`, `lsm_compact_all`, `lsm_drain_level0`. Every task reaches the gate through
+    its step function, so no task closure changed. No existing test took an entry point under
+    an engine lock (the rank checker would have panicked): the 617 `nexdb-txn` tests passed
+    unchanged with the gate in place.
+40. **Item 26b/1, the committer's three checks** (`Txn::commit_traced`, `admit_storage`).
+    - Point 1 is the first statement of `commit_traced`, before the read-only and empty-write-set
+      branches, so **every** commit of a transaction alive at the close returns `Closed` (also a
+      read-only one and an empty one, which append nothing anyway): "every commit" in exit 6.
+    - Point 2 is in the stall loop after the poisoned check, before the deadline, the help step
+      and the wait; a help step that meets the close (`Err(Closed)` from its gate) ends the stall
+      with `Closed` like `Poisoned`.
+    - Point 3 is after the poisoned check in the section, before `validate_and_assign`.
+    - DDL commits are not checked: DDL is on `Engine` only, and the one DDL a task step makes
+      (`drop_index` after a failed build) runs inside the gated `build_step`, before the barrier.
+41. **Item 26b/1, the waits.** `EngineInner::close` (called by `Engine::drop`) wakes them after
+    the barrier: `lsm_env.progress.bump()` ends the stall loop's and `wait_index_ready`'s
+    sleeps, and `RepControl::notify` of every bitmap index ends a forced query's wait for a
+    re-attach. `RepShared::covered_or_wait` gains a `closed` predicate checked under its mutex
+    with the deadline (the four handover tests pass `&|| false`); `Txn::index_capture` maps a
+    failed forced wait at the close to `Closed`. `wait_index_ready` returns `Closed` after its
+    poisoned check. **`wait_for_index`** (not named by the spec) is also a wait only a task ends
+    with an executor; it returns `false` once the engine is closed, as for a poisoned one.
+42. **Item 26b/1, what the cut and the lock moved.**
+    - **No `sealed` flag:** its only reader was `Session::sync`, cut with `Session::read_at`
+      (note 26). `seal_on_close` is unchanged (its errors are still ignored). `Session` offers
+      `begin`, `begin_read_only` and `is_closed`; `session_sync_after_close` is cut with
+      `Session::sync`.
+    - **The directory lock** is `EngineInner::dir_lock: Option<Box<dyn VfsLock>>`, declared last.
+      `from_parts` leaves it `None`, and `Engine::start` sets it before `Arc::new_cyclic`, so it
+      is `Some` for every engine that exists; a failed `open` drops the guard on return as before.
+      Note 6's `Engine::_dir_lock` is gone.
+    - **`Txn::engine` is the last field** (the spec's sketch has it first), so an owned
+      transaction that holds the last `Arc` drops its pin and catalog snapshot before the
+      engine's state and its lock. `OwnedTxn` and `Session` are re-exported from the crate root;
+      the compile-time assertions (`Session: Clone + Send + Sync + 'static`, `OwnedTxn: Send +
+      'static`) are a `const` block in `accessors.rs`. Inside `txn.rs` the three
+      `let engine = self.engine` became `&*self.engine`; no call site outside `nexdb-txn`'s
+      `txn.rs` and `accessors.rs` changed (exit 6), except the four `covered_or_wait` test calls
+      of note 41.
+43. **Item 26b/1, tests.**
+    - In-crate (`crates/nexdb-txn/src/close_tests.rs`, so the tests read the engine's state
+      after the close through the session): `commits_after_close_are_refused`,
+      `lock_held_until_last_session`, `stalled_commit_after_close_is_refused` (no executor, help
+      flushes failing on run syncs, a `SimClock` backoff; after the close the faults are cleared
+      and the clock passes the backoff, and still no help step, flush or commit follows),
+      `waits_end_at_close` (`wait_index_ready` of a build a held executor never runs, a forced
+      `index_lookup` of a bitmap index disconnected by an injected panic, and `wait_for_index`;
+      deadlines of an hour on a `SimClock`), `help_in_flight_finishes_before_seal`,
+      `flush_during_close_syncs_first` and `nested_entry_points_take_the_gate_once` (a test-only
+      count of outermost acquisitions: one per help step with a help checkpoint, one for
+      `maintain()`, `maintain_storage()`, and `checkpoint()` whose hook's commits help).
+    - **`flush_during_close_syncs_first`'s construction:** a flush makes its `freeze_ts` durable
+      at its job's start (`lsm.rs`, `make_durable`), so the window of round 3 M2 is a step that
+      took the gate before the close and starts a flush after it. The test thread is that step:
+      it holds the gate, drops the engine on another thread (the barrier waits), and then flushes
+      a memtable an apply freeze took at a not yet durable `Async` commit; `durable_ts` reaches
+      the frozen commits before the install, and the crash after the close recovers them.
+    - Integration (`crates/nexdb-txn/tests/sessions.rs`): `owned_txns_cross_threads` (four
+      writers' transactions begun on the test thread and committed in `std::thread::spawn`
+      threads, one handed between two threads, a read-only one reading its snapshot on another
+      thread; the file carries `#[allow(clippy::disallowed_methods)]` with the reason) and
+      `close_stress` (1 000 seeds through `seed::for_each_seed`, ≈ 8 s in a debug build): 8
+      writers with a `ThreadExecutor`; writer 0's table has a flush hook that holds its storage
+      task's first flush, inside the gated step, until the close, so writer 0 stalls at
+      `max_frozen` and the close waits for an in-flight step; the close follows writer 0's stall
+      after 0–2 ms. Checked: no file created, removed or appended to after `Engine::drop`
+      returned (nor at the last reference's drop), and after a crash exactly the acknowledged
+      keys of each writer are there (a commit refused with `Closed` left nothing).
+    - Loom (`crates/nexdb-txn/src/close_loom.rs`): `close_races_commit` (entry check, a help step
+      under the gate, the section check and the append, against the close and the seal) and
+      `close_races_task_entry` (a two-step task against the close's flag, stop and join).
+    - **"Fails before":** the tests do not compile on the parent commit (no `Session`). Instead
+      each was checked against a mutation of this item's code, and each fails: without the stall
+      loop's check and the help step's gate, `stalled_commit_after_close_is_refused`; without
+      the barrier, `help_in_flight_finishes_before_seal` and `flush_during_close_syncs_first`;
+      with `EngineInner::sync` short-circuiting after the close,
+      `flush_during_close_syncs_first`; without the commit's and `begin*`'s checks,
+      `close_stress`; without `enter`'s second read of `closed`, both loom models.
+44. **Item 26b/1, size and checks.** The item inserts 1 382 lines under `crates/` (66 deleted),
+    against the estimate of 450 non-mechanical lines (≈ 1 170 inserted at the middle ratio 2.6):
+    about 1 070 are tests and loom models, about 310 engine code and doc comments. The
+    definition of done passed in full (1 307 tests, also with `NEXDB_LSM_TINY=1` and
+    `NEXDB_STORAGE=column`; loom with both close models). The 300-run crash campaign
+    (`release-checked`, seeds 1200–1249 × reference, LSM and column-primary storage × 0 % and
+    50 % `Async`, `--rows 300 --iterations 2`; fresh seeds after note 37's 1150–1199): 300
+    passed, 0 failed.
 
 ## Review log
 

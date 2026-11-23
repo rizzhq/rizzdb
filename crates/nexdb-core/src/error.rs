@@ -244,6 +244,11 @@ pub enum Error {
         /// Which directory, and by what the lock is held if known.
         message: String,
     },
+    /// The engine was closed (Phase 26, ADR 0039 decision 3): its `Engine` handle dropped.
+    /// A session's `begin*`, every commit and every storage step after the close return it;
+    /// nothing was written.
+    #[error("the engine is closed")]
+    Closed,
     /// The operation is not supported by the table's authority (Phase 8: updates and deletes
     /// on the append-only columnar test authority). Raised at operation time; nothing reaches
     /// the commit.

@@ -302,13 +302,16 @@ impl<T: HasLower> RepShared<T> {
     /// `Building` or `CatchingUp`), waits for the re-attach until `wait` has passed on `clock`
     /// (re-checking after every lifecycle store or [`RepControl::notify`]), then returns
     /// `Err(None)`. Otherwise (never attached since create or open, `Failed`, attached but `ts`
-    /// outside) it answers at once (Phase 11 spec, "Queries during a rebuild").
+    /// outside) it answers at once (Phase 11 spec, "Queries during a rebuild"). It also returns
+    /// `Err(None)` once `closed` holds (Phase 26: the engine's close stops the tasks that would
+    /// re-attach it, and notifies every representation after setting its flag).
     pub fn covered_or_wait(
         &self,
         locks: &LockStats,
         ts: Timestamp,
         clock: &dyn Clock,
         wait: std::time::Duration,
+        closed: &dyn Fn() -> bool,
     ) -> Result<LiveRoot<T>, Option<SnapshotInterval>> {
         if let Ok(root) = self.covered(locks, ts) {
             return Ok(root);
@@ -333,7 +336,7 @@ impl<T: HasLower> RepShared<T> {
                 return self.covered(locks, ts).map_err(|_| coverage);
             }
             let now = clock.now();
-            if now >= deadline {
+            if now >= deadline || closed() {
                 return Err(None);
             }
             guard = condvar

@@ -421,12 +421,16 @@ impl EngineInner {
 
     /// One storage step of `lsm` (a task step; spec "Storage tasks"): `Progress` if it did
     /// work. Errors are counted by the step (flush and compaction backoff, corrupt trees) and
-    /// report no progress.
+    /// report no progress. A storage entry point (Phase 26, `crate::close`): `Done` after the
+    /// close, and a step in flight at the close finishes before the WAL is sealed.
     pub(crate) fn storage_step(&self, lsm: &dyn TableStorage) -> Step {
         assert!(
             lsm.storage_started(),
             "engine bug: a storage step before recovery's re-persist"
         );
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
         match self.storage_step_inner(lsm) {
             Ok(true) => Step::Progress,
             Ok(false) | Err(_) => Step::Idle,
@@ -569,8 +573,12 @@ impl EngineInner {
 
     /// One step of the checkpoint task: a checkpoint if one is due.
     /// After a failure it backs off `rebuild_backoff × 2^(k−1)` (clock seam; agent code
-    /// review of item 6: it re-polled every millisecond), keeping a request pending.
+    /// review of item 6: it re-polled every millisecond), keeping a request pending. A
+    /// checkpoint entry point (Phase 26, `crate::close`): `Done` after the close.
     pub(crate) fn checkpoint_step(&self) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
         if !self.checkpoint_due() {
             return Step::Idle;
         }
@@ -624,8 +632,12 @@ impl EngineInner {
     }
 
     /// Without an executor: storage steps of every LSM table, and checkpoint steps, until none
-    /// has work (spec "Storage tasks"). Returns whether any did.
+    /// has work (spec "Storage tasks"). Returns whether any did. A maintenance entry point
+    /// (Phase 26): `false` after the close.
     pub fn maintain_storage(&self) -> bool {
+        let Ok(_gate) = self.close.enter() else {
+            return false;
+        };
         // Phase 20 item 4: the next preallocated WAL segment, as the background task would.
         let mut any = self.wal_spare_step();
         loop {
@@ -645,8 +657,12 @@ impl EngineInner {
         }
     }
 
-    /// Storage steps of `table` until none has work. Returns whether any did.
+    /// Storage steps of `table` until none has work. Returns whether any did (`false` after
+    /// the close, Phase 26).
     pub fn maintain_storage_for(&self, table: TableId) -> bool {
+        let Ok(_gate) = self.close.enter() else {
+            return false;
+        };
         let Some(lsm) = self.storage_of(table) else {
             return false;
         };
@@ -731,7 +747,8 @@ impl EngineInner {
     /// `WriteStalled` after `stall_timeout` (clock seam; its reason names the last failed help
     /// step's error, such as a flush's `Io`, which is waited out until then),
     /// `StorageCorrupted` if the table's tree became corrupt meanwhile, `Poisoned` at once if
-    /// the engine is poisoned; nothing is written.
+    /// the engine is poisoned, `Closed` once the engine is closed (Phase 26: checked before
+    /// every help step and every wait, so no help runs after the close); nothing is written.
     pub(crate) fn admit_storage(&self, table: &Table) -> Result<()> {
         let Some(lsm) = &table.storage else {
             return Ok(());
@@ -776,6 +793,13 @@ impl EngineInner {
                 record();
                 return Err(Error::Poisoned);
             }
+            // Phase 26 (ADR 0039 decision 3), point 2 of 3: a stalled committer neither
+            // flushes, nor compacts, nor checkpoints after the close, and no task will clear
+            // the stall any more (the close wakes this wait).
+            if self.close.is_closed() {
+                record();
+                return Err(Error::Closed);
+            }
             if clock.now() >= deadline {
                 record();
                 counters.stall_timeouts.fetch_add(1, RELAXED);
@@ -797,9 +821,9 @@ impl EngineInner {
                     // A failed help step (a flush's I/O error, retried with backoff by the
                     // next one) is waited out: the commit fails only at `stall_timeout`
                     // (agent code review of item 6).
-                    Err(Error::Poisoned) => {
+                    Err(e @ (Error::Poisoned | Error::Closed)) => {
                         record();
-                        return Err(Error::Poisoned);
+                        return Err(e);
                     }
                     Err(e @ Error::StorageCorrupted { .. }) => {
                         record();
@@ -835,7 +859,12 @@ impl EngineInner {
     /// finished); for the budget rule a freeze of the largest table's active memtable if it has
     /// nothing frozen, then one flush; then, if the table has `l0_stop` uninstalled runs and no
     /// checkpoint runs, a checkpoint (ADR 0014 amendment 12). Returns whether it did work.
+    ///
+    /// A storage entry point (Phase 26, `crate::close`): it holds the storage gate across the
+    /// step (its checkpoint is nested) and releases it before the committer waits again;
+    /// `Closed` after the close.
     fn help(&self, stall: Stall) -> Result<bool> {
+        let _gate = self.close.enter()?;
         let counters = &self.lsm_env.counters;
         counters.help_calls.fetch_add(1, RELAXED);
         let started = self.config.clock.now();

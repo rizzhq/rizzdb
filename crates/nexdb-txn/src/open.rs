@@ -250,6 +250,8 @@ impl EngineInner {
             capture_steps: std::sync::atomic::AtomicU64::new(0),
             capture_probe: CaptureProbeCell::default(),
             _clock_wake: clock_wake,
+            close: crate::close::CloseState::default(),
+            dir_lock: None,
         }
     }
 
