@@ -147,3 +147,20 @@ in 13b) hold the length of a column run's **zone block**, which lies between the
 the footer and is covered by `meta_crc`. The key tree stays in the entries format. A cached
 column block keeps its raw bytes and materializes rows lazily after a whole-block check at
 insert; its charge is fixed at insert as an upper bound (Phase 15 spec, decision 9).
+
+### Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR 0037)
+
+[ADR 0037](0037-change-driven-storage-policy.md) amends decisions 4 and 9 ([Phase 26
+spec](../specs/phase-26-operations-base.md), "Freeze and level-0 rules"):
+
+- **Decision 4, level-0 compaction.** Level 0 is merged into level 1 by bytes: when level 1
+  holds nothing under its key hull, or with at least `l0_trigger` runs once `bytes(L0) ×
+  l0_overlap_ratio` reaches the overlapping level-1 bytes (default ratio 2, set by the phase's
+  pre-registered selection). Below that, a tiered group of at least `l0_trigger` similar runs
+  (largest at most 4 × smallest) is merged into one level-0 run, and at `l0_stop − 2` runs the
+  adjacent pair with the smallest sum is; intra-L0 outputs are never split. Level-0 push-downs
+  of tombstones happen with that byte rule's merge or when the tree is idle by volume, within a
+  cost limit. `l0_stop` and the stall are unchanged; the run-count trigger is gone.
+- **Decision 9, flushes.** The 60 s age rule is deleted: memtables are frozen when full, by the
+  budget rule, or once `checkpoint_wal_bytes` of WAL was appended since their first entry (the
+  WAL-retention rule). No storage decision reads the clock.

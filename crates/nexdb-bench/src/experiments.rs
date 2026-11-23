@@ -631,8 +631,8 @@ pub struct ByteSources {
     /// Run bytes flushes installed.
     pub flush: u64,
     /// Run bytes compactions installed, per kind: merge, trivial move (0), GC rewrite,
-    /// push-down.
-    pub merge_by_kind: [u64; 4],
+    /// push-down, intra-L0 merge (Phase 26 item 26a/4).
+    pub merge_by_kind: [u64; 5],
     /// Every `.run` file's appended bytes (flushes and compactions, installed or not).
     pub run: u64,
     /// System files (`.sys`: checkpoints' catalog and history).
@@ -1151,7 +1151,7 @@ pub struct LsmLine {
     /// Non-WAL `Vfs` operations inside the commit section (release builds count them;
     /// expected 0).
     pub section_io: u64,
-    /// Age and budget freezes, task checkpoints.
+    /// WAL-retention (Phase 26: the age rule's place) and budget freezes, task checkpoints.
     pub freezes_checkpoints: [u64; 3],
     /// At the end: runs per level of the row tree and of the key tree, run metadata bytes, run
     /// file bytes, memtable bytes.
@@ -1159,9 +1159,9 @@ pub struct LsmLine {
     /// Block cache hits, misses, filter probes, filter negatives, filter false positives
     /// (deltas).
     pub cache: [u64; 5],
-    /// Compactions per kind (merge, trivial move, GC rewrite, push-down) and bytes written per
-    /// input level (deltas).
-    pub compactions_by_kind: [u64; 4],
+    /// Compactions per kind (merge, trivial move, GC rewrite, push-down, intra-L0 merge) and
+    /// bytes written per input level (deltas).
+    pub compactions_by_kind: [u64; 5],
     /// See `compactions_by_kind`.
     pub compaction_bytes_by_level: [u64; 7],
 }
@@ -1219,7 +1219,7 @@ impl LsmLine {
             ],
             section_io: a.section_io,
             freezes_checkpoints: [
-                a.age_freezes - before.age_freezes,
+                a.wal_retention_freezes - before.wal_retention_freezes,
                 a.budget_freezes - before.budget_freezes,
                 a.task_checkpoints - before.task_checkpoints,
             ],

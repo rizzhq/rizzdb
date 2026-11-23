@@ -6,31 +6,51 @@
 //!
 //! **Picking** ([`Picker::pick`]), from the in-memory [`Levels`] and the version horizon `H`:
 //!
-//! 1. **Score:** L0 `runs / l0_trigger`; `Li` (1 ≤ i < 6) `bytes(Li) / (level_base_bytes ×
-//!    level_ratio^(i−1))`. The highest score ≥ 1 is compacted (ties: the lower level). Inputs:
-//!    L0 — every L0 run plus the L1 runs overlapping their key hull; `Li` — the first run after
-//!    the level's round-robin cursor (by `min_key`, wrapping) plus the overlapping `Li+1` runs.
-//!    Output level `i + 1`. Inputs without overlap in the output level, pairwise key-disjoint
-//!    (several L0 runs, e.g. insert-only flushes of increasing keys) and without shadowed
-//!    entries or tombstones are a **trivial move** (an edit only; key-disjoint inputs keep the
-//!    source order in one level).
+//! 1. **Score:** `Li` (1 ≤ i < 6) `bytes(Li) / (level_base_bytes × level_ratio^(i−1))`; level
+//!    0 by [`level0_rule`] and [`level0_score`] (Phase 26, ADR 0037 decision 2, below). The
+//!    highest score ≥ 1 is compacted (ties: the lower level). Inputs: `Li` — the first run after
+//!    the level's round-robin cursor (by `min_key`, wrapping) plus the overlapping `Li+1` runs,
+//!    output level `i + 1`; level 0 — its rule's runs. Inputs without overlap in the output
+//!    level, pairwise key-disjoint (several L0 runs, e.g. insert-only flushes of increasing keys)
+//!    and without shadowed entries or tombstones are a **trivial move** (an edit only;
+//!    key-disjoint inputs keep the source order in one level).
 //! 2. **GC** (no score ≥ 1): a run's *droppable* count ([`droppable`]) is a lower bound of what
 //!    rewriting it drops: its shadowed entries if `max_shadow_ts ≤ H`, and its tombstones if it
 //!    is **at its base level** ([`at_base`]: no older run overlaps its key range) and `max_ts ≤
 //!    H`; the two sets may overlap, so the larger of the two counts. A run with `droppable > 0`
 //!    and `droppable ≥ entries / 4` is rewritten in place (**GC compaction**, one output). A run
 //!    not at its base level with `max_ts ≤ H` and `tombstones > 0`, `tombstones ≥ entries / 4`
-//!    is **pushed down** (a merge into the next level; from L0 the L0 compaction), until its
-//!    tombstones are at their base level or at the bottom. A push-down whose inputs have no
-//!    overlap in the next level is a trivial move even with garbage: a rewrite could drop only
-//!    shadowed entries there, and the drops are deferred to the base level.
+//!    is **pushed down** (a merge into the next level; from L0 every L0 run with the
+//!    overlapping L1), until its tombstones are at their base level or at the bottom. A
+//!    push-down whose inputs have no overlap in the next level is a trivial move even with
+//!    garbage: a rewrite could drop only shadowed entries there, and the drops are deferred to
+//!    the base level. A push-down from level 0 that is not a trivial move runs only when the
+//!    tree is **idle by volume** and within its **cost limit** ([`TreeActivity`]).
 //!
-//! **Termination without new writes:** every compaction moves entries to deeper levels or drops
-//! them, and drops never add entries, so `Σ over entries of (LEVELS − level)` strictly
-//! decreases with every merge, push-down and trivial move (entries move down) and every GC
-//! rewrite (it drops `droppable > 0` entries). A GC rewrite leaves `droppable = 0` for its output
-//! at the same `H` (every shadowed entry kept is shadowed by an entry `> H`; a base-level run
-//! with `max_ts ≤ H` keeps no tombstone).
+//! **Level 0** (ADR 0037 decision 2; `r1..rn` newest first, `B0` its bytes, `O` the bytes of the
+//! level-1 runs overlapping its key hull):
+//! 1. **L0 → L1** (every L0 run with the overlapping L1, a merge or a trivial move) when `n ≥ 1`
+//!    and `O = 0`, or `n ≥ l0_trigger` and `B0 × l0_overlap_ratio ≥ O`. Only this rule merges
+//!    into level 1, so it costs at most `1 + l0_overlap_ratio` per level-0 byte.
+//! 2. Else, with `n ≥ l0_trigger`, a **tiered intra-L0 merge**: from the newest start whose
+//!    contiguous group of at least `l0_trigger` runs has its largest at most 4 × its smallest,
+//!    the maximal such group, merged into **one** level-0 run at its place (never split).
+//! 3. Else, with `n ≥ l0_stop − 2` (**the cap**), the adjacent pair with the smallest sum,
+//!    merged into one level-0 run at its place (never split).
+//!
+//! Intra-L0 merges ([`CompactionKind::IntraL0`]) keep a tombstone unless no older run (the
+//! older level-0 runs outside the merged ones, and every level ≥ 1) overlaps its key. Level 0's
+//! score is `B0 × l0_overlap_ratio / O` under rule 1 (`O = 0` counts as ∞), `n / l0_trigger`
+//! under rules 2 and 3, and 0 otherwise, so a level 0 without work blocks neither the deeper
+//! levels nor GC.
+//!
+//! **Termination without new writes** (ADR 0037): the measure `(Σ over entries of (LEVELS −
+//! level), number of level-0 runs)` decreases lexicographically at every step. Merges,
+//! push-downs and trivial moves move entries down and GC rewrites drop `droppable > 0` entries,
+//! so the first component decreases (drops never add entries); intra-L0 merges leave it
+//! unchanged or lower and lower the second by at least 1. A GC rewrite leaves `droppable = 0`
+//! for its output at the same `H` (every shadowed entry kept is shadowed by an entry `> H`; a
+//! base-level run with `max_ts ≤ H` keeps no tombstone).
 //!
 //! **One compaction per tree:** the plan fixes the base-level sources at pick time; its edit
 //! carries the [`Levels::deep_fingerprint`] and is stale ([`LevelEdit::is_current`]) if a level
@@ -39,14 +59,15 @@
 //! **Compaction drop rule** at `H` (read once when the compaction is planned; inputs are
 //! immutable): for each key keep every entry with `ts > H` and the newest entry with `ts ≤ H`,
 //! unless that one is a tombstone and the key is at its base level (no run older than the
-//! output — levels below the output level, and for a level-0 GC rewrite the older level-0 runs —
+//! output — levels below the output level, and for a level-0 output the older level-0 runs —
 //! has `min_key ≤ k ≤ max_key`), in which case it is dropped too; drop every older entry.
 //! Sources newer than the inputs hold only newer entries (source order invariant), so they need
 //! no check. Hence no snapshot at or above `H` loses a version it reads (Invariant 6).
 //!
 //! **Steps** read at most [`MAX_BLOCK_ENTRIES`] input entries **and** write at most one output
 //! block (review 13b-16: dropped entries count). Outputs of merges split when the current one
-//! reaches `run_target_bytes`, only between two keys; a GC rewrite has one output.
+//! reaches `run_target_bytes`, only between two keys; a GC rewrite and an intra-L0 merge have
+//! one output.
 
 use std::sync::Arc;
 
@@ -63,11 +84,25 @@ use crate::run::{
 };
 use crate::version::{LEVELS, LevelEdit, Levels};
 
+/// The default `l0_overlap_ratio` (ADR 0037 decision 2): set by the pre-registered selection
+/// of Phase 26 item 26a/4 over the real level-0 rules (`tests/l0_policy.rs`,
+/// `l0_cost_per_flushed_byte`; spec implementation notes).
+pub const DEFAULT_L0_OVERLAP_RATIO: u64 = 2;
+
+/// The largest run of an intra-L0 group is at most this many times its smallest (ADR 0037).
+pub const L0_GROUP_FACTOR: u64 = 4;
+
 /// Compaction settings (`LsmConfig`'s compaction part).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionConfig {
-    /// L0 runs that give L0 a score of 1 (4).
+    /// The least L0 runs of an L0 → L1 merge under the byte rule and of an intra-L0 group (4).
     pub l0_trigger: usize,
+    /// L0 runs that stall writes (12); the cap merges pairs from `l0_stop − 2` runs on.
+    pub l0_stop: usize,
+    /// Level 0 is merged into level 1 once `B0 × l0_overlap_ratio ≥ O` (ADR 0037).
+    pub l0_overlap_ratio: u64,
+    /// `checkpoint_wal_bytes` (64 MiB): the least WAL of an idle push-down's cost limit.
+    pub idle_wal_bytes: u64,
     /// Target bytes of L1 (32 MiB).
     pub level_base_bytes: u64,
     /// Growth of the target per level (10).
@@ -84,6 +119,9 @@ impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
             l0_trigger: 4,
+            l0_stop: 12,
+            l0_overlap_ratio: DEFAULT_L0_OVERLAP_RATIO,
+            idle_wal_bytes: 64 << 20,
             level_base_bytes: 32 << 20,
             level_ratio: 10,
             run_target_bytes: 8 << 20,
@@ -104,22 +142,183 @@ pub enum CompactionKind {
     Gc,
     /// A tombstone-heavy run merged into the next level (GC picking).
     PushDown,
+    /// Phase 26 (ADR 0037): level-0 runs merged into one level-0 run (a tiered group or the
+    /// cap's pair).
+    IntraL0,
+}
+
+impl CompactionKind {
+    /// Every kind, in the order of the counters' arrays (`LsmStats::compactions_by_kind`).
+    pub const ALL: [CompactionKind; 5] = [
+        CompactionKind::Merge,
+        CompactionKind::TrivialMove,
+        CompactionKind::Gc,
+        CompactionKind::PushDown,
+        CompactionKind::IntraL0,
+    ];
+
+    /// The kind's index in [`CompactionKind::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            CompactionKind::Merge => 0,
+            CompactionKind::TrivialMove => 1,
+            CompactionKind::Gc => 2,
+            CompactionKind::PushDown => 3,
+            CompactionKind::IntraL0 => 4,
+        }
+    }
+}
+
+/// What a tree's writes and flushes allow GC picking to do with level 0 (Phase 26, ADR 0037
+/// decision 2, rule 4), given by the authority, which holds the marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeActivity {
+    /// The traffic flag (Phase 13b work item 9): this tree's part of the memtables holds an
+    /// entry, so a flush into its level 0 is coming.
+    pub traffic: bool,
+    /// `Some(w)` when the tree is **idle by volume** (no traffic, and no write into or
+    /// run-writing flush of this tree for `checkpoint_wal_bytes` of global WAL): `w` is the WAL
+    /// appended since the tree's previous idle push-down (or since open). An idle push-down
+    /// from level 0 needs `w ≥ max(idle_wal_bytes, 4 × (B0 + O))` (the cost limit). `None`:
+    /// not idle.
+    pub idle_wal: Option<u64>,
+}
+
+impl TreeActivity {
+    /// No traffic and idle without a cost limit (tests and tools without WAL).
+    pub const IDLE: TreeActivity = TreeActivity {
+        traffic: false,
+        idle_wal: Some(u64::MAX),
+    };
+
+    /// Write traffic: not idle.
+    pub const TRAFFIC: TreeActivity = TreeActivity {
+        traffic: true,
+        idle_wal: None,
+    };
+
+    /// Whether an idle push-down from level 0 rewriting `bytes` (`B0 + O`) is allowed.
+    pub fn allows_idle_push_down(&self, bytes: u64, config: &CompactionConfig) -> bool {
+        !self.traffic
+            && self.idle_wal.is_some_and(|w| {
+                w >= config
+                    .idle_wal_bytes
+                    .max(bytes.saturating_mul(L0_GROUP_FACTOR))
+            })
+    }
+}
+
+/// What level 0's rules ask for (ADR 0037 decision 2; indices into level 0, newest first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Level0Rule {
+    /// Rule 1: every level-0 run into level 1.
+    IntoLevel1,
+    /// Rule 2: the tiered group `runs` merged into one level-0 run.
+    Group(std::ops::Range<usize>),
+    /// Rule 3, the cap: runs `i` and `i + 1` merged into one level-0 run.
+    Pair(usize),
+}
+
+/// Level 0's rule over its run sizes (`sizes`, newest first: bytes) and `overlap` (`O`, the
+/// bytes of the level-1 runs overlapping its key hull); `None` when no rule applies (see the
+/// module documentation). The picker calls it on the tree's level 0, and the cost simulation
+/// (`tests/l0_policy.rs`) on synthetic sizes. O(runs × l0_trigger).
+pub fn level0_rule(sizes: &[u64], overlap: u64, config: &CompactionConfig) -> Option<Level0Rule> {
+    let n = sizes.len();
+    let trigger = config.l0_trigger.max(1);
+    let b0: u64 = sizes.iter().sum();
+    if n >= 1 && overlap == 0
+        || n >= trigger && b0.saturating_mul(config.l0_overlap_ratio.max(1)) >= overlap
+    {
+        return Some(Level0Rule::IntoLevel1);
+    }
+    if n >= trigger {
+        let similar = |runs: &[u64]| {
+            let (lo, hi) = runs
+                .iter()
+                .fold((u64::MAX, 0), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
+            hi <= lo.saturating_mul(L0_GROUP_FACTOR)
+        };
+        // A window that fails stays failed when it grows, so the newest start is the first
+        // whose `l0_trigger` runs qualify, and its group extends while the rule holds.
+        if let Some(i) = (0..=n - trigger).find(|&i| similar(&sizes[i..i + trigger])) {
+            let mut j = i + trigger;
+            while j < n && similar(&sizes[i..=j]) {
+                j += 1;
+            }
+            return Some(Level0Rule::Group(i..j));
+        }
+    }
+    if n >= level0_cap(config) {
+        // The first (newest) pair of the smallest sum.
+        let i = (0..n - 1)
+            .min_by_key(|&i| sizes[i].saturating_add(sizes[i + 1]))
+            .expect("at least two runs");
+        return Some(Level0Rule::Pair(i));
+    }
+    None
+}
+
+/// The run count from which the cap merges pairs: `l0_stop − 2` (at least 2).
+pub fn level0_cap(config: &CompactionConfig) -> usize {
+    config.l0_stop.saturating_sub(2).max(2)
+}
+
+/// Level 0's score for `rule` (ADR 0037 decision 2, rule 5): `B0 × l0_overlap_ratio / O` under
+/// rule 1 (`O = 0`: 2^64), `n / l0_trigger` under rules 2 and 3, else 0.
+pub fn level0_score(
+    rule: Option<&Level0Rule>,
+    sizes: &[u64],
+    overlap: u64,
+    config: &CompactionConfig,
+) -> Score {
+    match rule {
+        Some(Level0Rule::IntoLevel1) if overlap == 0 => (1 << 64, 1),
+        Some(Level0Rule::IntoLevel1) => {
+            let b0: u64 = sizes.iter().sum();
+            (
+                u128::from(b0) * u128::from(config.l0_overlap_ratio.max(1)),
+                u128::from(overlap),
+            )
+        }
+        Some(Level0Rule::Group(_) | Level0Rule::Pair(_)) => {
+            (sizes.len() as u128, config.l0_trigger.max(1) as u128)
+        }
+        None => (0, 1),
+    }
+}
+
+/// Level 0's run sizes (newest first) and `O`, the bytes of the level-1 runs overlapping its
+/// key hull.
+pub fn level0_shape(levels: &Levels) -> (Vec<u64>, u64) {
+    let l0 = levels.level(0);
+    let sizes = l0.iter().map(|r| r.run().file.len).collect();
+    let min = l0.iter().map(|r| &r.props().min_key).min();
+    let max = l0.iter().map(|r| &r.props().max_key).max();
+    let overlap = match (min, max) {
+        (Some(min), Some(max)) => levels
+            .overlapping(1, min, max)
+            .iter()
+            .map(|r| r.run().file.len)
+            .sum(),
+        _ => 0,
+    };
+    (sizes, overlap)
 }
 
 /// A score as a fraction `num / den`.
-type Score = (u128, u128);
+pub type Score = (u128, u128);
 
-/// The score of level `l` (L0: runs over `l0_trigger`; `Li`, 1 ≤ i < 6: bytes over the
-/// level's target); `None` for the last level.
+/// The score of level `l` (L0: [`level0_score`]; `Li`, 1 ≤ i < 6: bytes over the level's
+/// target); `None` for the last level.
 pub fn score(levels: &Levels, l: usize, config: &CompactionConfig) -> Option<(u128, u128)> {
     if l + 1 >= LEVELS {
         return None;
     }
     if l == 0 {
-        return Some((
-            levels.level(0).len() as u128,
-            config.l0_trigger.max(1) as u128,
-        ));
+        let (sizes, overlap) = level0_shape(levels);
+        let rule = level0_rule(&sizes, overlap, config);
+        return Some(level0_score(rule.as_ref(), &sizes, overlap, config));
     }
     let exp = u32::try_from(l - 1).expect("few levels");
     let target = u128::from(config.level_base_bytes.max(1))
@@ -165,7 +364,7 @@ pub struct CompactionPlan {
     pub kind: CompactionKind,
     /// The input level.
     pub level: usize,
-    /// The output level (`level` for a GC rewrite, else `level + 1`).
+    /// The output level (`level` for a GC rewrite and an intra-L0 merge, else `level + 1`).
     pub output_level: usize,
     /// Input runs of `level` (level 0: newest first).
     pub inputs: Vec<Arc<RunHandle>>,
@@ -173,7 +372,7 @@ pub struct CompactionPlan {
     pub overlaps: Vec<Arc<RunHandle>>,
     /// The drop rule's horizon (the version horizon when picked).
     pub horizon: Timestamp,
-    /// Older level-0 runs than the output (a level-0 GC rewrite).
+    /// Older level-0 runs than the output (a level-0 GC rewrite or intra-L0 merge).
     older_l0: Vec<Arc<RunHandle>>,
     /// The levels below the output level, each sorted by key.
     older_levels: Vec<Vec<Arc<RunHandle>>>,
@@ -194,7 +393,7 @@ impl CompactionPlan {
         horizon: Timestamp,
         older_l0: Vec<Arc<RunHandle>>,
     ) -> Self {
-        let output_level = if kind == CompactionKind::Gc {
+        let output_level = if matches!(kind, CompactionKind::Gc | CompactionKind::IntraL0) {
             level
         } else {
             level + 1
@@ -252,6 +451,15 @@ impl CompactionPlan {
             kind
         };
         Self::new(levels, kind, level, inputs, overlaps, horizon, Vec::new())
+    }
+
+    /// The bytes of the inputs and the overlapping runs (what a merge rewrites).
+    pub fn input_bytes(&self) -> u64 {
+        self.inputs
+            .iter()
+            .chain(&self.overlaps)
+            .map(|r| r.run().file.len)
+            .sum()
     }
 
     /// Whether `key` is at its base level for this compaction's output: no older run's key
@@ -312,33 +520,31 @@ impl Picker {
     }
 
     /// The next compaction of `levels` at the version horizon `horizon`, if any (see the module
-    /// documentation for the rules), for a tree without write traffic: [`Picker::pick_with`]
-    /// with `traffic = false`.
+    /// documentation for the rules), for an idle tree without a cost limit: [`Picker::pick_with`]
+    /// with [`TreeActivity::IDLE`].
     pub fn pick(
         &mut self,
         levels: &Levels,
         horizon: Timestamp,
         config: &CompactionConfig,
     ) -> Option<CompactionPlan> {
-        self.pick_with(levels, horizon, config, false)
+        self.pick_with(levels, horizon, config, TreeActivity::IDLE)
     }
 
-    /// The next compaction of `levels` at the version horizon `horizon`, if any. With
-    /// `traffic` (this tree's part of the table's memtables holds entries: a flush into its
-    /// level 0 is coming),
-    /// level 0 is not **pushed down** by GC picking (the push-down of a level-0 run is the
-    /// compaction of every level-0 run) unless that is a trivial move (Phase 13b work item 9):
-    /// the next score-picked level-0 compaction takes it down with the following flushes, so a
-    /// tombstone-heavy flush does not rewrite the overlapping level 1 on its own. Every other
-    /// rule is unchanged.
+    /// The next compaction of `levels` at the version horizon `horizon`, if any. GC picking
+    /// pushes level 0 down (every level-0 run with the overlapping level 1) only when that is
+    /// a trivial move (Phase 13b work item 9's exception) or `activity` allows an idle
+    /// push-down ([`TreeActivity::allows_idle_push_down`]; ADR 0037 rule 4): a tree that keeps
+    /// flushing takes its level-0 tombstones down only with the byte rule's L0 → L1 merge.
+    /// Every other rule is unchanged.
     pub fn pick_with(
         &mut self,
         levels: &Levels,
         horizon: Timestamp,
         config: &CompactionConfig,
-        traffic: bool,
+        activity: TreeActivity,
     ) -> Option<CompactionPlan> {
-        self.pick_rules(levels, horizon, config, traffic, false)
+        self.pick_rules(levels, horizon, config, activity, false)
     }
 
     /// [`Picker::pick_with`] with Phase 23's rules for an index tree in `Building` (ADR 0030
@@ -351,10 +557,10 @@ impl Picker {
         levels: &Levels,
         horizon: Timestamp,
         config: &CompactionConfig,
-        traffic: bool,
+        activity: TreeActivity,
         building: bool,
     ) -> Option<CompactionPlan> {
-        let mut plan = self.pick_inner(levels, horizon, config, traffic, building)?;
+        let mut plan = self.pick_inner(levels, horizon, config, activity, building)?;
         plan.keep_tombstones = building;
         Some(plan)
     }
@@ -364,17 +570,24 @@ impl Picker {
         levels: &Levels,
         horizon: Timestamp,
         config: &CompactionConfig,
-        traffic: bool,
+        activity: TreeActivity,
         building: bool,
     ) -> Option<CompactionPlan> {
         self.cursors.resize(LEVELS, None);
+        let (sizes, overlap) = level0_shape(levels);
+        let l0_rule = level0_rule(&sizes, overlap, config);
         let mut best: Option<(usize, Score)> = None;
         for l in 0..LEVELS {
             if building && l + 2 == LEVELS {
                 continue; // its output is the reserved last level
             }
-            let Some((num, den)) = score(levels, l, config) else {
-                continue;
+            let (num, den) = if l == 0 {
+                level0_score(l0_rule.as_ref(), &sizes, overlap, config)
+            } else {
+                let Some(s) = score(levels, l, config) else {
+                    continue;
+                };
+                s
             };
             if num == 0 || num < den {
                 continue;
@@ -386,7 +599,13 @@ impl Picker {
         }
         if let Some((l, _)) = best {
             let inputs = if l == 0 {
-                levels.level(0).to_vec()
+                match l0_rule.expect("a level-0 score has a rule") {
+                    Level0Rule::IntoLevel1 => levels.level(0).to_vec(),
+                    Level0Rule::Group(range) => {
+                        return Picker::intra_l0(levels, range, horizon);
+                    }
+                    Level0Rule::Pair(i) => return Picker::intra_l0(levels, i..i + 2, horizon),
+                }
             } else {
                 let runs = levels.level(l);
                 let i = match &self.cursors[l] {
@@ -449,9 +668,15 @@ impl Picker {
                     };
                     let plan =
                         CompactionPlan::down(levels, CompactionKind::PushDown, l, inputs, horizon);
-                    // Work item 9: under traffic level 0 is pushed down only when that is a
-                    // trivial move (no rewrite); else the level-0 score takes it down.
-                    if traffic && l == 0 && plan.kind != CompactionKind::TrivialMove {
+                    // ADR 0037 rule 4: level 0 is pushed down only by a trivial move (work
+                    // item 9's exception) or when the tree is idle within the cost limit; else
+                    // the byte rule's L0 → L1 merge takes its tombstones down. A level-0
+                    // push-down takes every level-0 run; the later runs are still looked at for
+                    // GC rewrites.
+                    if l == 0
+                        && plan.kind != CompactionKind::TrivialMove
+                        && !activity.allows_idle_push_down(plan.input_bytes(), config)
+                    {
                         continue;
                     }
                     return Some(plan);
@@ -463,6 +688,29 @@ impl Picker {
 }
 
 impl Picker {
+    /// The intra-L0 merge of level 0's runs `range` (newest first; contiguous, so level 0 keeps
+    /// its source order) into one level-0 run at their place (ADR 0037 rules 2 and 3): the older
+    /// level-0 runs after it and every level ≥ 1 count for the drop rule. `None` if `range` is
+    /// empty or beyond level 0. The picker's rules choose `range`; tests call it directly.
+    pub fn intra_l0(
+        levels: &Levels,
+        range: std::ops::Range<usize>,
+        horizon: Timestamp,
+    ) -> Option<CompactionPlan> {
+        let l0 = levels.level(0);
+        (!range.is_empty() && range.end <= l0.len()).then(|| {
+            CompactionPlan::new(
+                levels,
+                CompactionKind::IntraL0,
+                0,
+                l0[range.clone()].to_vec(),
+                Vec::new(),
+                horizon,
+                l0[range.end..].to_vec(),
+            )
+        })
+    }
+
     /// The compaction of every level-0 run into level 1 whatever the score (a merge, or a
     /// trivial move under the usual rule), if level 0 holds a run. Measurement only: the
     /// latency harness drains level 0 after its window to count the compaction work the window
@@ -614,6 +862,11 @@ impl Compaction {
         &self.plan
     }
 
+    /// Bytes of the outputs finished so far (all of them once done).
+    pub fn bytes_written(&self) -> u64 {
+        self.stats.bytes_written
+    }
+
     /// Every file the compaction created so far (finished or not).
     pub fn files(&self) -> &[FileId] {
         &self.files
@@ -683,8 +936,13 @@ impl Compaction {
             self.cursor = Some(self.open()?);
         }
         // A GC rewrite keeps its run's boundaries; Phase 16's whole-level rewrite
-        // (`Picker::rewrite`, several inputs) splits like a merge.
-        let split = self.plan.kind != CompactionKind::Gc || self.plan.inputs.len() > 1;
+        // (`Picker::rewrite`, several inputs) splits like a merge. An intra-L0 merge has one
+        // output (ADR 0037: a split would hand level 0 as many runs as it merged).
+        let split = match self.plan.kind {
+            CompactionKind::Gc => self.plan.inputs.len() > 1,
+            CompactionKind::IntraL0 => false,
+            _ => true,
+        };
         let h = self.plan.horizon;
         loop {
             let cursor = self.cursor.as_mut().expect("opened above");

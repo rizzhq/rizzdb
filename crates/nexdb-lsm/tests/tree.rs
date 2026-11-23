@@ -24,8 +24,8 @@ use nexdb_lsm::key::row_key;
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, KeyLogRoot, KeyLogWriter,
     LEVELS, LevelEdit, Levels, Mem, MergeCursor, Origin, Picker, RunCursor, RunHandle, RunOptions,
-    RunValue, RunWriter, Seek, StepWork, Tree, Version, deep_fingerprint, multi_point_read,
-    multi_point_read_projected, point_read,
+    RunValue, RunWriter, Seek, StepWork, Tree, TreeActivity, Version, deep_fingerprint,
+    multi_point_read, multi_point_read_projected, point_read,
 };
 use proptest::prelude::*;
 
@@ -82,6 +82,9 @@ struct Frozen {
 fn tiny_config() -> CompactionConfig {
     CompactionConfig {
         l0_trigger: 2,
+        l0_stop: 12,
+        l0_overlap_ratio: nexdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO,
+        idle_wal_bytes: 1 << 20,
         level_base_bytes: 2_048,
         level_ratio: 2,
         run_target_bytes: 700,
@@ -143,6 +146,15 @@ fn assert_no_candidates_but(h: &Harness, traffic: bool) {
                 }
             }
         }
+    }
+}
+
+/// The picks' view of a tree: write traffic, or idle without a cost limit.
+fn activity(traffic: bool) -> TreeActivity {
+    if traffic {
+        TreeActivity::TRAFFIC
+    } else {
+        TreeActivity::IDLE
     }
 }
 
@@ -230,7 +242,8 @@ struct Harness {
     fresh: u64,
     models: [Model; 2],
     kinds: BTreeMap<String, u64>,
-    /// Picks see write traffic (work item 9: no level-0 push-down).
+    /// Picks see write traffic (work item 9: no level-0 push-down); without it the tree is idle
+    /// without a cost limit ([`TreeActivity::IDLE`]).
     traffic: bool,
 }
 
@@ -263,6 +276,11 @@ impl Harness {
             kinds: BTreeMap::new(),
             traffic: false,
         }
+    }
+
+    /// What the picks see.
+    fn activity(&self) -> TreeActivity {
+        activity(self.traffic)
     }
 
     fn count(&mut self, what: &str) {
@@ -418,17 +436,16 @@ impl Harness {
                 &levels,
                 Timestamp::new(self.horizon),
                 &self.config,
-                self.traffic,
+                self.activity(),
             ) else {
                 return;
             };
-            if self.traffic
-                && plan.level == 0
-                && !matches!(plan.kind, CompactionKind::Gc | CompactionKind::TrivialMove)
-            {
-                // Work item 9: under traffic level 0 is rewritten into L1 only by its score.
-                assert!(
-                    levels.level(0).len() >= self.config.l0_trigger,
+            if self.traffic && plan.level == 0 {
+                // ADR 0037 rule 4: under traffic level 0 leaves only by its own rules (a merge
+                // into L1, an intra-L0 merge, a trivial move), never by a push-down.
+                assert_ne!(
+                    plan.kind,
+                    CompactionKind::PushDown,
                     "a level-0 push-down under traffic: {plan:?}"
                 );
             }
@@ -479,10 +496,11 @@ impl Harness {
             let levels = &running.at_pick;
             let out_level = plan.output_level;
             let input_ids: Vec<FileId> = plan.inputs.iter().map(|r| r.id()).collect();
-            let first_input = levels
+            // A level-0 output's older runs are the level-0 runs after its last (oldest) input.
+            let last_input = levels
                 .level(plan.level)
                 .iter()
-                .position(|r| r.id() == input_ids[0])
+                .position(|r| r.id() == *input_ids.last().unwrap())
                 .unwrap();
             let base = |k: &[u8]| {
                 levels.runs().all(|(l, r)| {
@@ -494,7 +512,7 @@ impl Harness {
                                 .iter()
                                 .position(|x| x.id() == r.id())
                                 .unwrap()
-                                > first_input);
+                                > last_input);
                     let contains = *r.props().min_key <= *k && *k <= *r.props().max_key;
                     !(older && contains)
                 })
@@ -505,8 +523,25 @@ impl Harness {
                 got.extend(entries_of(&self.open(r, tree).unwrap()));
             }
             assert_eq!(got, expected, "{:?} output", plan.kind);
-            if plan.kind == CompactionKind::Gc {
+            if plan.kind == CompactionKind::Gc && plan.inputs.len() == 1 {
                 assert!(edit.added.len() <= 1, "a GC rewrite has one output");
+            }
+            if plan.kind == CompactionKind::IntraL0 {
+                // ADR 0037: one output, never split, at the inputs' place in level 0.
+                assert!(edit.added.len() <= 1, "an intra-L0 merge has one output");
+                assert_eq!(edit.level, 0);
+                // (Flushes since the pick put newer runs in front.)
+                let at = self.manifest[t].levels[0]
+                    .iter()
+                    .position(|r| r.file.id == input_ids[0])
+                    .unwrap();
+                let next = edit.apply(&self.manifest[t]).unwrap();
+                if let Some(out) = edit.added.first() {
+                    assert_eq!(
+                        next.levels[0][at].file.id, out.file.id,
+                        "at the group's place"
+                    );
+                }
             }
             for pair in edit.added.windows(2) {
                 assert!(
@@ -749,7 +784,7 @@ impl Harness {
                             &levels,
                             Timestamp::new(self.horizon),
                             &self.config,
-                            self.traffic,
+                            self.activity(),
                         )
                         .is_none()
                     {
@@ -869,7 +904,7 @@ fn deep_trees_read_equal_the_model_and_settle() {
     let (cases, deep) = (Cell::new(0u32), Cell::new(0u32));
     runner
         .run(
-            &(ops_with(DEEP_KEYS, 150..360), any::<bool>()),
+            &(ops_with(DEEP_KEYS, 250..460), any::<bool>()),
             |(ops, to_now)| {
                 let mut h = Harness::with_space(deep_config(), DEEP_KEYS, DEEP_SPACE);
                 run_ops(&mut h, &ops);
@@ -1084,6 +1119,9 @@ fn a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs() {
         ..tiny_config()
     };
     let mut h = Harness::new(config);
+    // ADR 0037: a level 1 under level 0's key hull, so level 0's byte rule (`O = 0`) does not
+    // take it down first.
+    fence(&mut h, 1);
     // Older L0 run, then a newer one with shadowed garbage and a tombstone over the older run.
     put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
     put_run(
@@ -1157,12 +1195,14 @@ fn a_merge_into_l2_keeps_a_tombstone_over_a_value_deeper_than_l3() {
 fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collected() {
     // At pick time the base-level check of a level-0 run includes the older level-0 runs: the
     // tombstone hides the older run, so it is not droppable in place; the run is pushed down
-    // (the level-0 compaction), whose output is the base level and drops it.
+    // (every level-0 run with the overlapping level 1), whose output is the base level and drops
+    // it.
     let config = CompactionConfig {
         l0_trigger: 100,
         ..tiny_config()
     };
     let mut h = Harness::new(config);
+    fence(&mut h, 1);
     put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
     put_run(
         &mut h,
@@ -1173,36 +1213,68 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
     h.horizon = 5;
     assert!(!at_base(h.version.keys(), 0, 0));
     assert_eq!(droppable(h.version.keys(), 0, 0, Timestamp::new(5)), 0);
-    // Work item 9: not under write traffic (the level-0 score takes it down later).
+    // ADR 0037 rule 4: not under write traffic (nor when not idle).
     assert!(
         Picker::new()
-            .pick_with(h.version.keys(), Timestamp::new(5), &config, true)
+            .pick_with(
+                h.version.keys(),
+                Timestamp::new(5),
+                &config,
+                TreeActivity::TRAFFIC
+            )
             .is_none()
     );
     let plan = Picker::new()
         .pick(h.version.keys(), Timestamp::new(5), &config)
         .unwrap();
     assert_eq!(plan.kind, CompactionKind::PushDown);
-    assert_eq!(plan.inputs.len(), 2);
+    assert_eq!((plan.inputs.len(), plan.overlaps.len()), (2, 1));
     h.settle();
     let keys = h.version.keys();
     assert_eq!(keys.run_count(), 1);
-    assert_eq!(entries_of(&keys.level(1)[0]), vec![(k(2), 5, owner(5))]);
+    assert_eq!(
+        entries_of(&keys.level(1)[0]),
+        vec![
+            (k(0), 1, owner(0)),
+            (k(2), 5, owner(5)),
+            (k(9), 1, owner(9))
+        ]
+    );
     h.check();
 }
 
-/// Work item 9: under write traffic a tombstone-heavy level-0 run waits for the level-0 score
-/// (no push-down of its own), then leaves with the other level-0 runs and its tombstone drops
-/// at the base level.
+/// A level-1 run spanning keys 0 to 9 (two entries at `ts`), under level 0's key hull of the
+/// tests below: level 0's byte rule then needs `B0 × l0_overlap_ratio ≥ O` (ADR 0037).
+fn fence(h: &mut Harness, ts: u64) {
+    put_run(
+        h,
+        Tree::Keys,
+        1,
+        &[(k(0), ts, owner(0)), (k(9), ts, owner(9))],
+    );
+}
+
+/// ADR 0037 rule 4 (spec exit 3, `tombstone_push_down_waits_for_the_byte_rule`): a
+/// tombstone-heavy level-0 run of a tree that is not idle waits for level 0's byte rule (no
+/// push-down of its own, under traffic or without an idle interval or within the cost limit),
+/// then leaves with the other level-0 runs in the L0 → L1 merge, and its tombstone drops at the
+/// base level.
 #[test]
-fn under_traffic_level_zero_tombstones_wait_for_the_score() {
+fn tombstone_push_down_waits_for_the_byte_rule() {
     let config = CompactionConfig {
         l0_trigger: 3,
+        idle_wal_bytes: 1_000,
+        level_base_bytes: 1 << 30,
         ..tiny_config()
     };
-    let mut h = Harness::new(config);
-    h.traffic = true;
-    put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
+    let mut h = Harness::with_space(config, KEYS, 400);
+    // A wide level 1 (O far above the level-0 bytes).
+    let wide: Vec<Entry> = std::iter::once(0)
+        .chain(100..400)
+        .map(|n| (k(n), 1, owner(n)))
+        .collect();
+    put_run(&mut h, Tree::Keys, 1, &wide);
+    put_run(&mut h, Tree::Keys, 0, &[(k(1), 2, owner(1))]);
     put_run(
         &mut h,
         Tree::Keys,
@@ -1210,30 +1282,72 @@ fn under_traffic_level_zero_tombstones_wait_for_the_score() {
         &[(k(1), 4, None), (k(2), 5, owner(5))],
     );
     h.horizon = 6;
-    let pick = |h: &Harness, traffic| {
-        Picker::new().pick_with(h.version.keys(), Timestamp::new(6), &config, traffic)
+    let keys = h.version.keys().clone();
+    let pick = |activity| Picker::new().pick_with(&keys, Timestamp::new(6), &config, activity);
+    let busy = pick(TreeActivity::TRAFFIC);
+    assert!(busy.is_none(), "no push-down under traffic: {busy:?}");
+    let quiet = |idle_wal| TreeActivity {
+        traffic: false,
+        idle_wal,
     };
-    assert!(pick(&h, true).is_none(), "no push-down under traffic");
-    assert_eq!(pick(&h, false).unwrap().kind, CompactionKind::PushDown);
+    assert!(
+        pick(quiet(None)).is_none(),
+        "no push-down without an idle interval"
+    );
+    let bytes = keys.level_bytes(0) + keys.level_bytes(1);
+    let limit = config.idle_wal_bytes.max(4 * bytes);
+    assert!(pick(quiet(Some(limit - 1))).is_none(), "the cost limit");
+    let plan = pick(quiet(Some(limit))).unwrap();
+    assert_eq!(plan.kind, CompactionKind::PushDown, "an idle push-down");
+    // Under traffic: the byte rule holds once level 0 has `l0_trigger` runs and
+    // `B0 × l0_overlap_ratio ≥ O`.
+    h.traffic = true;
     put_run(&mut h, Tree::Keys, 0, &[(k(3), 6, owner(6))]);
-    let plan = pick(&h, true).unwrap();
-    assert_eq!(plan.kind, CompactionKind::Merge, "the level-0 score");
-    assert_eq!(plan.inputs.len(), 3);
+    assert!(
+        Picker::new()
+            .pick_with(
+                h.version.keys(),
+                Timestamp::new(6),
+                &config,
+                TreeActivity::TRAFFIC
+            )
+            .is_none_or(|p| p.kind == CompactionKind::IntraL0),
+        "below the byte rule at the default ratio"
+    );
+    h.config = CompactionConfig {
+        l0_overlap_ratio: 1_000,
+        ..config
+    };
+    let plan = Picker::new()
+        .pick_with(
+            h.version.keys(),
+            Timestamp::new(6),
+            &h.config,
+            TreeActivity::TRAFFIC,
+        )
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::Merge, "the byte rule");
+    assert_eq!((plan.inputs.len(), plan.overlaps.len()), (3, 1));
     h.settle();
     let keys = h.version.keys();
-    assert_eq!(keys.run_count(), 1);
+    assert!(keys.level(0).is_empty());
+    let got: Vec<Entry> = keys.level(1).iter().flat_map(entries_of).collect();
+    let mut want = wide.clone();
+    want.insert(1, (k(2), 5, owner(5)));
+    want.insert(2, (k(3), 6, owner(6)));
     assert_eq!(
-        entries_of(&keys.level(1)[0]),
-        vec![(k(2), 5, owner(5)), (k(3), 6, owner(6))],
+        got, want,
         "the tombstone and the value it hides dropped at the base level"
     );
     h.check();
 }
 
-/// Work item 9 (code review of item 9, L5): under write traffic a level-0 push-down that is
-/// a trivial move (nothing overlaps in L1) still runs: it rewrites nothing.
+/// ADR 0037 rule 1: a level 0 without level-1 overlap (`O = 0`) goes into level 1 whatever its
+/// run count, under traffic too (a merge when it holds garbage, else a trivial move). Work
+/// item 9's trivial push-down under traffic is subsumed: a level-0 push-down without overlap is
+/// rule 1's step.
 #[test]
-fn under_traffic_a_trivial_level_zero_push_down_still_runs() {
+fn level_zero_without_overlap_goes_down_under_traffic() {
     let config = CompactionConfig {
         l0_trigger: 100,
         ..tiny_config()
@@ -1251,19 +1365,36 @@ fn under_traffic_a_trivial_level_zero_push_down_still_runs() {
     h.horizon = 5;
     assert!(!at_base(h.version.keys(), 0, 0));
     let plan = Picker::new()
-        .pick_with(h.version.keys(), Timestamp::new(5), &config, true)
-        .expect("a push-down under traffic");
-    assert_eq!(plan.kind, CompactionKind::TrivialMove, "{plan:?}");
-    let moved = h.version.keys().level(0)[0].id();
-    let files = h.next_id;
+        .pick_with(
+            h.version.keys(),
+            Timestamp::new(5),
+            &config,
+            TreeActivity::TRAFFIC,
+        )
+        .expect("rule 1 under traffic");
+    assert_eq!(
+        (plan.kind, plan.level, plan.output_level),
+        (CompactionKind::Merge, 0, 1),
+        "{plan:?}"
+    );
     h.compact_steps(Tree::Keys, 100);
     assert!(h.version.keys().level(0).is_empty());
     assert_eq!(
-        h.version.keys().level(1)[0].id(),
-        moved,
-        "moved, not rewritten"
+        entries_of(&h.version.keys().level(1)[0]),
+        vec![(k(1), 4, None), (k(2), 5, owner(5))],
+        "the tombstone kept over level 2"
     );
-    assert_eq!(h.next_id, files, "no file written by the move");
+    // Without garbage: a trivial move.
+    put_run(&mut h, Tree::Keys, 0, &[(k(20), 6, owner(6))]);
+    let plan = Picker::new()
+        .pick_with(
+            h.version.keys(),
+            Timestamp::new(5),
+            &config,
+            TreeActivity::TRAFFIC,
+        )
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::TrivialMove, "{plan:?}");
     h.check();
 }
 
@@ -1518,7 +1649,7 @@ fn scores_pick_the_highest_level_and_round_robin() {
 #[test]
 fn every_kind_occurs_in_random_histories() {
     // Deterministic coverage of the proptest's operations: merges, trivial moves, GC
-    // rewrites and push-downs all happen.
+    // rewrites, push-downs and intra-L0 merges (ADR 0037) all happen.
     use rand::{Rng, SeedableRng};
     let seed = nexdb_model::seed::env_seed().unwrap_or(0x13b4);
     eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run every_kind_occurs");
@@ -1528,9 +1659,26 @@ fn every_kind_occurs_in_random_histories() {
         // Every other history on deep trees (a larger key space, longer), so kinds occur below
         // L1 too.
         let deep = round % 2 == 1;
-        let (keys, len) = if deep { (DEEP_KEYS, 300) } else { (KEYS, 150) };
+        // Every fourth history: many keys under a large level 1 (ADR 0037), so level 0 stays
+        // below the byte rule and its runs are merged within level 0 (groups and the cap).
+        let wide = round % 4 == 0;
+        let (keys, len) = if deep || wide {
+            (DEEP_KEYS, 300)
+        } else {
+            (KEYS, 150)
+        };
         let mut h = if deep {
             Harness::with_space(deep_config(), DEEP_KEYS, DEEP_SPACE)
+        } else if wide {
+            Harness::with_space(
+                CompactionConfig {
+                    level_base_bytes: 1 << 14,
+                    l0_overlap_ratio: 1,
+                    ..tiny_config()
+                },
+                DEEP_KEYS,
+                DEEP_SPACE,
+            )
         } else {
             Harness::new(tiny_config())
         };
@@ -1570,7 +1718,7 @@ fn every_kind_occurs_in_random_histories() {
         }
     }
     eprintln!("{total:?}");
-    for kind in ["flush", "Merge", "TrivialMove", "Gc", "PushDown"] {
+    for kind in ["flush", "Merge", "TrivialMove", "Gc", "PushDown", "IntraL0"] {
         assert!(
             total.get(kind).copied().unwrap_or(0) > 0,
             "{kind} never ran: {total:?}"
@@ -1614,11 +1762,11 @@ fn a_building_tree_never_compacts_into_the_reserved_last_level() {
     let levels = h.version.keys();
     let horizon = Timestamp::new(10);
     let normal = Picker::new()
-        .pick_with(levels, horizon, &config, false)
+        .pick_with(levels, horizon, &config, TreeActivity::IDLE)
         .unwrap();
     assert_eq!(normal.level, l5, "not building: level 5 is over its target");
     assert_eq!(normal.output_level, l5 + 1);
-    let building = Picker::new().pick_rules(levels, horizon, &config, false, true);
+    let building = Picker::new().pick_rules(levels, horizon, &config, TreeActivity::IDLE, true);
     assert!(
         building.is_none(),
         "a building tree picks nothing into the last level: {building:?}"
@@ -1633,9 +1781,150 @@ fn a_building_tree_never_compacts_into_the_reserved_last_level() {
     );
     let levels = h.version.keys();
     let gc = Picker::new()
-        .pick_rules(levels, horizon, &config, false, true)
+        .pick_rules(levels, horizon, &config, TreeActivity::IDLE, true)
         .unwrap();
     assert_eq!(gc.kind, CompactionKind::Gc);
     assert_eq!(gc.output_level, l5);
     assert!(gc.keep_tombstones && !gc.at_base(&k(3)));
+}
+
+/// ADR 0037 rule 5 (spec exit 3, `l0_score_zero_without_group`): a level 0 with `l0_trigger`
+/// runs of dissimilar sizes, below the byte rule and the cap, scores 0, so GC still runs.
+#[test]
+fn l0_score_zero_without_group() {
+    let config = CompactionConfig {
+        l0_trigger: 2,
+        level_base_bytes: 1 << 30,
+        ..tiny_config()
+    };
+    let mut h = Harness::with_space(config, KEYS, 300);
+    let wide: Vec<Entry> = (30..300).map(|n| (k(n), 1, owner(n))).collect();
+    put_run(&mut h, Tree::Keys, 1, &wide);
+    // A level-1 run with shadowed garbage (GC work at its base level).
+    put_run(
+        &mut h,
+        Tree::Keys,
+        2,
+        &[(k(5), 3, owner(3)), (k(5), 2, owner(2))],
+    );
+    // Level 0: two runs more than 4 × apart, under the wide run's hull.
+    let big: Vec<Entry> = (31..64).map(|n| (k(n), 5, owner(n))).collect();
+    put_run(&mut h, Tree::Keys, 0, &big);
+    put_run(&mut h, Tree::Keys, 0, &[(k(32), 6, owner(1))]);
+    h.horizon = 6;
+    let keys = h.version.keys();
+    let sizes: Vec<u64> = keys.level(0).iter().map(|r| r.run().file.len).collect();
+    assert!(sizes[1] > 4 * sizes[0], "{sizes:?}");
+    assert_eq!(
+        nexdb_lsm::compact::score(keys, 0, &config),
+        Some((0, 1)),
+        "no level-0 work"
+    );
+    let plan = Picker::new()
+        .pick_with(keys, Timestamp::new(6), &config, TreeActivity::TRAFFIC)
+        .unwrap();
+    assert_eq!((plan.kind, plan.level), (CompactionKind::Gc, 2), "{plan:?}");
+    h.check();
+}
+
+/// ADR 0037 rule 2 (spec exit 3, `intra_l0_output_is_one_run`): an intra-L0 merge whose inputs
+/// exceed `run_target_bytes` writes one run, at the merged runs' place in level 0.
+#[test]
+fn intra_l0_output_is_one_run() {
+    let config = tiny_config(); // run target 700 bytes
+    let mut h = Harness::new(config);
+    let wide: Vec<Entry> = (0..64).map(|n| (k(n), 1, owner(n))).collect();
+    put_run(&mut h, Tree::Keys, 1, &wide);
+    for (i, ts) in [2u64, 3, 4].into_iter().enumerate() {
+        let entries: Vec<Entry> = (0..40)
+            .map(|n| (k(n + i as u64), ts, owner(ts * 100 + n)))
+            .collect();
+        put_run(&mut h, Tree::Keys, 0, &entries);
+    }
+    let input_bytes: u64 = h.version.keys().level(0)[..2]
+        .iter()
+        .map(|r| r.run().file.len)
+        .sum();
+    assert!(input_bytes > 2 * config.run_target_bytes, "{input_bytes}");
+    let plan = Picker::intra_l0(h.version.keys(), 0..2, Timestamp::ZERO).unwrap();
+    assert_eq!((plan.kind, plan.output_level), (CompactionKind::IntraL0, 0));
+    h.compactions[1] = Some(Running {
+        job: Compaction::new(plan, &config),
+        at_pick: h.version.keys().clone(),
+    });
+    h.compact_steps(Tree::Keys, 1_000_000);
+    let l0 = h.version.keys().level(0);
+    assert_eq!(l0.len(), 2, "one output for two inputs");
+    assert_eq!(
+        (l0[0].props().min_ts, l0[0].props().max_ts),
+        (Timestamp::new(3), Timestamp::new(4))
+    );
+    assert_eq!(
+        l0[1].props().max_ts,
+        Timestamp::new(2),
+        "the oldest run stays behind it"
+    );
+    h.check();
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+    /// ADR 0037 rule 2 (spec exit 3, `intra_l0_merge_keeps_versions`): an intra-L0 merge of a
+    /// random contiguous group of random level-0 runs (puts and tombstones, over older level-0
+    /// runs and level-1 runs holding the same keys) at a random horizon writes exactly the drop
+    /// rule's output of a merge of its inputs, with the older level-0 runs outside the group and
+    /// level 1 as the older runs; reads at every `T ≥ H` equal the model.
+    #[test]
+    fn intra_l0_merge_keeps_versions(
+        runs in prop::collection::vec(
+            prop::collection::vec((0u64..12, prop::option::weighted(0.6, 0u64..100)), 1..8),
+            2..7,
+        ),
+        l1 in prop::collection::vec(0u64..12, 0..8),
+        from in 0usize..6,
+        len in 1usize..6,
+        back in 0u64..20,
+    ) {
+        let config = CompactionConfig { l0_trigger: 100, ..tiny_config() };
+        let mut h = Harness::new(config);
+        let mut ts = 1;
+        if !l1.is_empty() {
+            let mut keys = l1.clone();
+            keys.sort_unstable();
+            keys.dedup();
+            let entries: Vec<Entry> = keys.iter().map(|n| (k(*n), 1, owner(*n))).collect();
+            put_run(&mut h, Tree::Keys, 1, &entries);
+        }
+        // Level 0, oldest first; versions newest first per key within a run.
+        for writes in &runs {
+            let mut entries: Vec<Entry> = Vec::new();
+            let mut by_key: BTreeMap<u64, Vec<(u64, Option<u64>)>> = BTreeMap::new();
+            for (n, v) in writes {
+                ts += 1;
+                by_key.entry(*n).or_default().push((ts, *v));
+            }
+            for (n, versions) in by_key {
+                for (t, v) in versions.into_iter().rev() {
+                    entries.push((k(n), t, v.map(RunValue::Owner)));
+                }
+            }
+            put_run(&mut h, Tree::Keys, 0, &entries);
+        }
+        h.horizon = ts.saturating_sub(back);
+        let n0 = h.version.keys().level(0).len();
+        let from = from.min(n0 - 1);
+        let to = (from + len).min(n0);
+        let plan = Picker::intra_l0(h.version.keys(), from..to, Timestamp::new(h.horizon)).unwrap();
+        h.compactions[1] = Some(Running {
+            job: Compaction::new(plan, &config),
+            at_pick: h.version.keys().clone(),
+        });
+        // `install_compaction` checks the output against the drop rule over the inputs with
+        // the test's own base check.
+        h.compact_steps(Tree::Keys, 1_000_000);
+        prop_assert!(h.compactions[1].is_none());
+        prop_assert!(h.version.keys().level(0).len() <= n0 - (to - from) + 1);
+        h.check();
+    }
 }

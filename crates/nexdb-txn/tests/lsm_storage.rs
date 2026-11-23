@@ -1,4 +1,5 @@
-//! Phase 13b item 6: storage tasks, write stalls and help, the age and budget rules, corrupt
+//! Phase 13b item 6: storage tasks, write stalls and help, the WAL-retention (Phase 26: the
+//! age rule's place) and budget rules, corrupt
 //! trees, the checkpoint task, and crash tests at every operation of a flush (a table with an
 //! entry, and an entry-less table with its creating checkpoint), of a recovery that spills and
 //! re-persists (a table created in the replayed tail included) and of the lost-run scenario's
@@ -539,47 +540,68 @@ fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
 // Storage rules
 // ---------------------------------------------------------------------------------------------
 
-/// Spec "Storage tasks", the age rule (the flushing rule of ADR 0017): an active memtable with
-/// one entry is frozen and flushed once it is older than `max_memtable_age` (`SimClock`), so
-/// the next checkpoint releases its WAL.
+/// Phase 26 exit 3 (ADR 0037 decision 1, `wal_retention_freezes_quiet_memtable`): the age
+/// rule is gone; a quiet table's active memtable is frozen and flushed once `checkpoint_wal_bytes`
+/// of WAL was appended since its first entry (the **WAL-retention rule**), with the clock never
+/// advanced, so the next checkpoint releases its WAL: replay stays bounded by volume.
 #[test]
-fn the_age_rule_freezes_and_flushes_an_old_memtable() {
+fn wal_retention_freezes_quiet_memtable() {
     let clock = SimClock::new();
     let mut cfg = config(1 << 20);
     cfg.clock = clock.clone();
+    cfg.lsm.checkpoint_wal_bytes = 64 << 10;
     let vfs = SimVfs::new(4);
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
+    let (u, _) = e.create_table(table("u")).unwrap();
     e.checkpoint().unwrap();
     insert(&e, t, 0..1);
     let committed = e.visible_ts();
-    clock.advance(Duration::from_secs(59));
+    let from = e.wal_appended_bytes();
+    // Other tables' traffic, up to just below the rule.
+    let mut k = 10;
+    while e.wal_appended_bytes() - from < (64 << 10) - 2_048 {
+        insert(&e, u, k..k + 8);
+        k += 8;
+    }
     e.maintain_storage();
-    assert!(e.lsm_status(t).unwrap().active_since.is_some(), "not yet");
-    clock.advance(Duration::from_secs(2));
+    assert!(
+        e.lsm_status(t).unwrap().active_since.is_some(),
+        "below the rule: not frozen"
+    );
+    assert_eq!(e.lsm_stats().wal_retention_freezes, 0);
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 0);
+    while e.wal_appended_bytes() - from < 64 << 10 {
+        insert(&e, u, k..k + 8);
+        k += 8;
+    }
     assert!(e.maintain_storage());
     let status = e.lsm_status(t).unwrap();
+    // Flushed (and, over an empty level 1, moved there: ADR 0037 rule 1).
     assert_eq!(
-        (status.active_since, status.frozen, status.row_runs[0]),
+        (
+            status.active_since,
+            status.frozen,
+            status.row_runs.iter().sum::<usize>()
+        ),
         (None, 0, 1)
     );
-    assert_eq!(e.lsm_stats().age_freezes, 1);
+    // `t`'s freeze, and maybe `u`'s (its first entry is as old).
+    assert!(e.lsm_stats().wal_retention_freezes >= 1);
     assert!(lsm_entry(&e, t).replay_from >= committed);
-    for k in 1..40 {
-        insert(&e, TableId::ZERO, k * 10..k * 10 + 1);
-    }
+    insert(&e, u, k..k + 1);
     e.checkpoint().unwrap();
-    // Work item 9: the checkpoint keeps the later commits' small memtable in the WAL, so the
-    // WAL is released up to the age flush's freeze point: no segment before the one holding
-    // the first later commit is kept.
+    // The WAL holding the entry is released: no segment before the first later commit's.
     let segments = nexdb_log::wal::list_segments(&vfs).unwrap();
     assert!(
-        segments.len() < 2 || segments[1].0 > committed.next(),
+        segments.first().is_none_or(|s| s.0 > committed.next()),
         "the WAL holding the entry is released: {segments:?}"
     );
-    assert!(
-        lsm_entry(&e, t).replay_from < e.visible_ts(),
-        "the later commits are held"
+    let start = nexdb_txn::Clock::now(&*SimClock::new());
+    assert_eq!(
+        nexdb_txn::Clock::now(&*clock),
+        start,
+        "the clock never moved"
     );
 }
 
