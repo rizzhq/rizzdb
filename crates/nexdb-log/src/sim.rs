@@ -15,6 +15,9 @@
 //! 6. [`SimVfs::halt_after`] stops all operations after a number of calls.
 //! 7. A file object no directory entry (current or durable), pending operation or open handle
 //!    refers to is freed (Phase 7: long runs must not keep removed checkpoints and segments).
+//!    Phase 26: found by per-object reference counts, and `sync_dir` replays the pending
+//!    operations on the durable entries, so neither scans the directory (an install's time
+//!    must not grow with the database's files, exit 1).
 //! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
 //!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
 //!    for halts or faults (Phase 9 spec, "File interface").
@@ -278,6 +281,10 @@ struct Inner {
     locked: bool,
     /// Open handles per file object.
     handles: HashMap<FileId, usize>,
+    /// Phase 26: per file object, the directory entries (current and durable) and pending
+    /// `Create` and `Rename` operations that refer to it; a file object whose count and
+    /// handles are both zero is freed (rule 7) without a scan of every file.
+    refs: HashMap<FileId, u32>,
     /// Bytes ever appended, per file name.
     appended: BTreeMap<String, u64>,
     /// Hold measurement (Phase 13b item 2a, [`SimVfs::measure_holds`]): the operation in
@@ -335,20 +342,76 @@ impl HoldLog {
 
 impl Inner {
     /// Frees file objects nothing refers to any more (rule 7).
-    fn free_unreferenced(&mut self) {
-        let mut live: std::collections::HashSet<FileId> = self
-            .current
-            .values()
-            .chain(self.durable.values())
-            .copied()
-            .collect();
-        for op in &self.pending {
-            if let DirOp::Create { id, .. } | DirOp::Rename { id, .. } = op {
-                live.insert(*id);
+    fn add_ref(&mut self, id: FileId) {
+        *self.refs.entry(id).or_default() += 1;
+    }
+
+    /// Drops one reference to `id`, freeing the file object if nothing refers to it any more.
+    fn drop_ref(&mut self, id: FileId) {
+        let Some(n) = self.refs.get_mut(&id) else {
+            return;
+        };
+        *n -= 1;
+        if *n == 0 {
+            self.refs.remove(&id);
+            self.free_if_unreferenced(id);
+        }
+    }
+
+    /// Frees `id` if no directory entry, pending operation or open handle refers to it (rule
+    /// 7).
+    fn free_if_unreferenced(&mut self, id: FileId) {
+        if !self.refs.contains_key(&id) && !self.handles.contains_key(&id) {
+            self.files.remove(&id);
+        }
+    }
+
+    /// The reference counts of a file system whose current and durable entries are `entries`
+    /// and that has no pending operation.
+    fn refs_of(entries: &BTreeMap<String, FileId>) -> HashMap<FileId, u32> {
+        let mut refs = HashMap::new();
+        for id in entries.values() {
+            *refs.entry(*id).or_default() += 2;
+        }
+        refs
+    }
+
+    /// `sync_dir`'s effect: the pending operations applied to the durable entries in order
+    /// (which makes them equal the current ones), each adjusting the reference counts.
+    fn apply_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for op in &pending {
+            match op {
+                DirOp::Create { name, id } => {
+                    self.add_ref(*id);
+                    if let Some(old) = self.durable.insert(name.clone(), *id) {
+                        self.drop_ref(old);
+                    }
+                }
+                DirOp::Remove { name } => {
+                    if let Some(old) = self.durable.remove(name) {
+                        self.drop_ref(old);
+                    }
+                }
+                DirOp::Rename { from, to, id } => {
+                    if self.durable.get(from) == Some(id) {
+                        self.durable.remove(from);
+                        if let Some(old) = self.durable.insert(to.clone(), *id) {
+                            self.drop_ref(old);
+                        }
+                    }
+                }
             }
         }
-        live.extend(self.handles.keys());
-        self.files.retain(|id, _| live.contains(id));
+        for op in &pending {
+            if let DirOp::Create { id, .. } | DirOp::Rename { id, .. } = op {
+                self.drop_ref(*id);
+            }
+        }
+        debug_assert_eq!(
+            self.durable, self.current,
+            "pending operations replay the directory"
+        );
     }
 }
 
@@ -412,6 +475,7 @@ impl SimVfs {
             next_id: 0,
             current: BTreeMap::new(),
             durable: BTreeMap::new(),
+            refs: HashMap::new(),
             pending: Vec::new(),
             rng: ChaCha8Rng::seed_from_u64(seed),
             random: random_stream(seed),
@@ -550,6 +614,7 @@ impl SimVfs {
         Self::from_inner(Inner {
             files,
             next_id: inner.next_id,
+            refs: Inner::refs_of(&entries),
             current: entries.clone(),
             durable: entries,
             pending: Vec::new(),
@@ -731,10 +796,12 @@ impl Vfs for SimVfs {
         inner.next_id += 1;
         inner.files.insert(id, FileObj::default());
         inner.current.insert(name.to_owned(), id);
+        inner.add_ref(id);
         inner.pending.push(DirOp::Create {
             name: name.to_owned(),
             id,
         });
+        inner.add_ref(id);
         *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
@@ -804,29 +871,32 @@ impl Vfs for SimVfs {
             file: from.to_owned(),
             message: "not found".to_owned(),
         })?;
-        inner.current.insert(to.to_owned(), id);
+        if let Some(old) = inner.current.insert(to.to_owned(), id) {
+            inner.drop_ref(old);
+        }
         inner.pending.push(DirOp::Rename {
             from: from.to_owned(),
             to: to.to_owned(),
             id,
         });
+        inner.add_ref(id);
         Ok(())
     }
 
     fn remove(&self, name: &str) -> Result<()> {
         let mut inner = self.state();
         Self::begin(&mut inner, "remove", name)?;
-        if inner.current.remove(name).is_none() {
+        let Some(id) = inner.current.remove(name) else {
             return Err(Error::Io {
                 op: "remove",
                 file: name.to_owned(),
                 message: "not found".to_owned(),
             });
-        }
+        };
         inner.pending.push(DirOp::Remove {
             name: name.to_owned(),
         });
-        inner.free_unreferenced();
+        inner.drop_ref(id);
         Ok(())
     }
 
@@ -841,9 +911,7 @@ impl Vfs for SimVfs {
                 message: "injected".to_owned(),
             });
         }
-        inner.durable = inner.current.clone();
-        inner.pending.clear();
-        inner.free_unreferenced();
+        inner.apply_pending();
         Ok(())
     }
 
@@ -1058,7 +1126,7 @@ impl Drop for SimFile {
             *n -= 1;
             if *n == 0 {
                 inner.handles.remove(&self.id);
-                inner.free_unreferenced();
+                inner.free_if_unreferenced(self.id);
             }
         }
     }

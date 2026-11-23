@@ -289,19 +289,20 @@ fn the_no_op_rule_writes_a_newly_attached_representation() {
     let vfs = SimVfs::new(4);
     let (e, _t, _u) = fixture(&vfs, config(64 << 20));
     e.checkpoint().unwrap();
-    let n = e.current_manifest().n;
+    // Phase 26: installs are counted (an appended edit keeps the manifest's number).
+    let n = e.checkpoint_stats().installs;
     e.checkpoint().unwrap();
-    assert_eq!(e.current_manifest().n, n, "unchanged: no install");
+    assert_eq!(e.checkpoint_stats().installs, n, "unchanged: no install");
     let c = e.visible_ts();
     attach(&e);
     assert_eq!(e.visible_ts(), c, "attaching commits nothing");
     e.checkpoint().unwrap();
-    assert_eq!(e.current_manifest().n, n + 1);
+    assert_eq!(e.checkpoint_stats().installs, n + 1);
     assert_eq!(persisted(&e, KP).replay_from, c);
     assert_eq!(persisted(&e, KI).replay_from, c);
     e.checkpoint().unwrap();
     assert_eq!(
-        e.current_manifest().n,
+        e.checkpoint_stats().installs,
         n + 1,
         "raised to the same C: no install"
     );
@@ -376,9 +377,9 @@ fn a_rebuild_between_capture_and_install_makes_the_next_checkpoint_write() {
         },
         "raised by the capture before the rebuild"
     );
-    let n = e.current_manifest().n;
+    let n = e.checkpoint_stats().installs;
     e.checkpoint().unwrap();
-    assert_eq!(e.current_manifest().n, n + 1, "not a no-op");
+    assert_eq!(e.checkpoint_stats().installs, n + 1, "not a no-op");
     let p2 = persisted(&e, KP);
     assert_eq!(p2.replay_from, c);
     assert_ne!(p2.file, p1.file, "the rebuilt incarnation is written");

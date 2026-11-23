@@ -607,7 +607,7 @@ mod faulty {
             // The inner table reads itself; a faulted read fails the write as a real chunk
             // read would, after the file id was allocated (the engine retires it).
             if self.faults.reads.load(std::sync::atomic::Ordering::SeqCst) {
-                files.allocate()?;
+                files.allocate(nexdb_log::files::FileKind::Table)?;
                 self.faults.check_read()?;
             }
             self.durable.write_checkpoint(ticket, pin_ts, files)

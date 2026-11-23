@@ -760,6 +760,9 @@ fn interleaving(
     // not commit again).
     let s = shared.clone();
     engine.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| s.fire())));
+    // Phase 26: the interleaved checkpoint rolls (a new manifest file a crash may tear, the
+    // torn-newer case); the LSM installs inside it append edits after the roll.
+    engine.close_manifest_log();
     let ops0 = sim.ops();
     if let Some(n) = halt {
         sim.halt_after(n);

@@ -10,7 +10,7 @@ use nexdb_core::{ColumnId, Key, Result, Row, RowId, TableDef, Timestamp, Value};
 
 use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
-use nexdb_log::files::FileId;
+use nexdb_log::files::{FileId, FileKind};
 pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
 use nexdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
@@ -130,7 +130,7 @@ pub struct CheckpointTicket {
 pub struct ComponentFiles<'a> {
     manifest: &'a std::sync::Mutex<Checkpointer>,
     vfs: &'a dyn Vfs,
-    created: Vec<FileId>,
+    created: Vec<(FileId, FileKind)>,
     max_buffered: usize,
     before_read: Option<&'a (dyn Fn() + 'a)>,
 }
@@ -179,15 +179,16 @@ impl<'a> ComponentFiles<'a> {
 
     /// The next file id (a short hold of the manifest mutex; may write a lease-extension
     /// manifest). Never call it with a store or authority lock held (asserted in debug
-    /// builds). The id is recorded as created by this checkpoint.
+    /// builds). The id is recorded as created by this checkpoint, as a file of `kind` (Phase
+    /// 26: a failed attempt retires it by name).
     ///
     /// # Errors
     ///
     /// The lease extension's error.
-    pub fn allocate(&mut self) -> Result<FileId> {
+    pub fn allocate(&mut self, kind: FileKind) -> Result<FileId> {
         let (mut checkpointer, _rank) = lock_manifest(self.manifest);
         let id = checkpointer.allocate()?;
-        self.created.push(id);
+        self.created.push((id, kind));
         Ok(id)
     }
 
@@ -216,8 +217,8 @@ impl<'a> ComponentFiles<'a> {
         self.max_buffered = self.max_buffered.max(bytes);
     }
 
-    /// The ids allocated through these files, in allocation order.
-    pub(crate) fn created(&self) -> &[FileId] {
+    /// The files allocated through these files, in allocation order.
+    pub(crate) fn created(&self) -> &[(FileId, FileKind)] {
         &self.created
     }
 
@@ -324,7 +325,7 @@ pub(crate) fn write_full_state(
     files: &mut ComponentFiles<'_>,
 ) -> Result<ComponentEdit> {
     debug_assert_eq!(pin_ts, ticket.ts, "rows are read at the checkpoint's pin");
-    let id = files.allocate()?;
+    let id = files.allocate(FileKind::Table)?;
     let mut writer = TableFileWriter::new(
         files.vfs(),
         id,
