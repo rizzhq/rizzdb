@@ -690,6 +690,9 @@ pub(crate) trait TableStorage: Send + Sync {
     fn corruption(&self) -> Option<nexdb_core::Error>;
     fn task_dead(&self) -> bool;
     fn mark_task_dead(&self);
+    /// Phase 26 (spec note 70): after an explicit flushing checkpoint, marks every tree without
+    /// traffic idle until its next flush, write or idle push-down from level 0.
+    fn mark_explicit_idle(&self);
     /// Freezes a non-empty active memtable at `at` (the caller's drained `visible_ts`, from
     /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
     /// sequenced, unpublished commit at or below a later freeze point); whether it froze.

@@ -87,7 +87,10 @@ impl EngineInner {
     /// freeze on. A plain checkpoint keeps small memtables in the WAL
     /// (Phase 13b work item 9; a reopen then replays at most about `1.5 ×
     /// LsmConfig::checkpoint_wal_bytes` of WAL for them, which the WAL-retention rule bounds
-    /// by volume; ADR 0037).
+    /// by volume; ADR 0037). Afterwards every LSM tree without traffic counts as idle until
+    /// its next flush, write or idle push-down from level 0, so a quiet tree's tombstone-heavy
+    /// level 0 is pushed down by the next storage steps without the volume interval and the
+    /// cost limit, once per call (ADR 0037 rule 4; spec note 70).
     ///
     /// # Errors
     ///
@@ -102,7 +105,16 @@ impl EngineInner {
             // Drained: the freeze point is the section's `visible_ts` (P7).
             lsm.freeze(self.drained_visible_ts(&section));
         }
-        self.checkpoint_run_with(true)
+        self.checkpoint_run_with(true)?;
+        // Spec note 70 (ADR 0037 rule 4): an explicit flushing checkpoint marks the quiet trees
+        // idle, so the next storage step may push their tombstone-heavy level 0 down (its own
+        // flushes just reset the volume mark). The index build's checkpoint (`build.rs`) counts
+        // too: it is rare (an install waiting for a table entry or `replay_from`), and costs at
+        // most one push-down per quiet tree.
+        for lsm in self.storage_tables() {
+            lsm.mark_explicit_idle();
+        }
+        Ok(())
     }
 
     /// A stalled helper's checkpoint (ADR 0014 amendment 12): runs only if the checkpoint-run

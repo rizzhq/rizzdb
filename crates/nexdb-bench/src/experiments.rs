@@ -2111,13 +2111,30 @@ pub fn lsm_reads(
     seed: u64,
     storage: nexdb_txn::RowStorage,
 ) -> Vec<ReadsReport> {
-    lsm_reads_with(rows, ops, seed, storage, false)
+    lsm_reads_with(rows, ops, seed, storage, Unsettled::Settled)
 }
 
-/// [`lsm_reads`]; with `unsettled` (Phase 26 item 26a/0, `lsm-reads --unsettled`, finding M4)
-/// `rows / 10` updates of random present keys follow the settled load (1 000 per commit),
-/// and the kinds read that state with no settle and no flushing checkpoint after the updates:
-/// level 0 as the storage policy left it (the run names end in ` unsettled`).
+/// The state `lsm-reads` reads after its settled load (Phase 26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsettled {
+    /// The settled load itself.
+    Settled,
+    /// Item 26a/0 (`--unsettled`, finding M4): `rows / 10` updates, no settle and no flushing
+    /// checkpoint after them (run names end in ` unsettled`).
+    Updates,
+    /// Spec note 71 (`--unsettled-updates N`, reported, not gated): `N` rounds of `rows / 10`
+    /// updates, each round's memtable frozen and flushed (one level-0 run per round unless the
+    /// storage task merges them), then read with no settle: several flushes' worth of updates
+    /// in level 0, so the tiered level 0's read cost shows (run names end in
+    /// ` unsettled-updates N`).
+    FlushedUpdates(usize),
+}
+
+/// [`lsm_reads`] reading the state `unsettled` names: with [`Unsettled::Updates`] (Phase 26
+/// item 26a/0, finding M4) `rows / 10` updates of random present keys follow the settled load
+/// (1 000 per commit), and the kinds read that state with no settle and no flushing
+/// checkpoint after the updates: level 0 as the storage policy left it; with
+/// [`Unsettled::FlushedUpdates`] several such rounds, each flushed.
 ///
 /// # Panics
 ///
@@ -2128,7 +2145,7 @@ pub fn lsm_reads_with(
     ops: usize,
     seed: u64,
     storage: nexdb_txn::RowStorage,
-    unsettled: bool,
+    unsettled: Unsettled,
 ) -> Vec<ReadsReport> {
     let vfs = Arc::new(SimVfs::new(seed));
     let config = || {
@@ -2167,8 +2184,13 @@ pub fn lsm_reads_with(
         settle_storage(&engine);
         engine.checkpoint_flushing().expect("checkpoint");
     }
-    if unsettled {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed * 17 + 3);
+    let (rounds, flushed) = match unsettled {
+        Unsettled::Settled => (0, false),
+        Unsettled::Updates => (1, false),
+        Unsettled::FlushedUpdates(n) => (n, true),
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(seed * 17 + 3);
+    for _ in 0..rounds {
         let n = usize::try_from(rows / 10).expect("fits");
         let mut done = 0;
         while done < n {
@@ -2191,10 +2213,19 @@ pub fn lsm_reads_with(
             }
             tx.commit().expect("update commit");
         }
+        if flushed {
+            // The round's memtable as one level-0 run (the storage task may flush it first).
+            engine.lsm_freeze(ITEMS).expect("freeze");
+            while engine.lsm_flush(ITEMS).expect("flush") {}
+        }
     }
     drop(engine);
     assert!(executor.panics().is_empty());
-    let suffix = if unsettled { " unsettled" } else { "" };
+    let suffix = match unsettled {
+        Unsettled::Settled => String::new(),
+        Unsettled::Updates => " unsettled".to_owned(),
+        Unsettled::FlushedUpdates(n) => format!(" unsettled-updates {n}"),
+    };
     let mut reports = [
         ReadsReport {
             run: format!("{storage:?} cold{suffix}"),

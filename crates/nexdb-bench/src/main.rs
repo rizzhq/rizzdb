@@ -352,14 +352,19 @@ fn main() {
             // Phase 26 (item 26a/0, finding M4): `--unsettled` reads after a tenth of the rows
             // was updated, with no settle or flushing checkpoint; only the tables with a
             // level 0 (LSM and column-primary).
-            let unsettled = flag("--unsettled");
+            // Spec note 71: `--unsettled-updates N`, N such rounds, each flushed (reported).
+            let unsettled = match count_arg("--unsettled-updates") {
+                Some(n) => experiments::Unsettled::FlushedUpdates(n),
+                None if flag("--unsettled") => experiments::Unsettled::Updates,
+                None => experiments::Unsettled::Settled,
+            };
             // Phase 25 (item A0): and a column-primary table (its own kinds only).
             for storage in [
                 nexdb_txn::RowStorage::Reference,
                 nexdb_txn::RowStorage::Lsm,
                 nexdb_txn::RowStorage::Column,
             ] {
-                if unsettled && !storage.is_lsm() {
+                if unsettled != experiments::Unsettled::Settled && !storage.is_lsm() {
                     continue;
                 }
                 experiments::lsm_reads_with(rows(), ops, seed, storage, unsettled);
@@ -448,7 +453,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--installs N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N]"
             );
             std::process::exit(2);
         }
