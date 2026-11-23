@@ -717,13 +717,13 @@ fn the_checkpoint_task_follows_wal_volume() {
     e.checkpoint().unwrap();
     e.maintain_storage();
     assert_eq!(e.lsm_stats().task_checkpoints, 0);
-    let n = e.current_manifest().n;
+    let n = e.current_manifest().checkpoint_ts;
     for k in 0..60 {
         insert(&e, t, k * 3 + 10..k * 3 + 13);
     }
     e.maintain_storage();
     assert!(e.lsm_stats().task_checkpoints >= 1);
-    assert!(e.current_manifest().n > n);
+    assert!(e.current_manifest().checkpoint_ts > n);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -27,7 +27,7 @@ impl FileId {
 }
 
 /// The kind of an id-named file, which fixes its extension and header magic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FileKind {
     /// The system component (`.sys`): catalog history and `next_txn_id`.
     System,

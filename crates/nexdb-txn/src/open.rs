@@ -44,7 +44,7 @@ impl EngineInner {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         durable: Durable,
-        checkpointer: Checkpointer,
+        mut checkpointer: Checkpointer,
         history: std::sync::Arc<CatalogHistory>,
         tables: std::collections::BTreeMap<TableId, std::sync::Arc<Table>>,
         locks: std::sync::Arc<locks::LockStats>,
@@ -58,6 +58,8 @@ impl EngineInner {
             attach,
             last_mutation,
         } = recovered;
+        // Phase 26 (ADR 0036 decision 3): the manifest's volume rule.
+        checkpointer.set_roll_min(config.lsm.manifest_roll_min);
         let mut authorities = tables;
         let meta = durable.meta().clone();
         // Phase 20: the WAL was synced through the recovered (or created) state.

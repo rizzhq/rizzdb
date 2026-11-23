@@ -1423,7 +1423,7 @@ impl ManifestV2 {
 // ---------------------------------------------------------------------------------------------
 
 mod edit;
-pub use edit::{EditDecodeError, EditOp, ManifestEdit, edit_frame};
+pub use edit::{EditDecodeError, EditOp, EditUndo, ManifestEdit, edit_frame};
 
 /// How a checkpoint (or a 13b flush or compaction) changes one table's entry. Edits, not whole
 /// entries: 13b's flushes and compactions install the same table's entry while a checkpoint

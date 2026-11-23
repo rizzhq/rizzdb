@@ -1216,8 +1216,8 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | --- | --- | --- | --- | --- | --- |
 | 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Reviewed (notes 1–5, 9; `p26-pre-1` pending) | `fedd290` |
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Reviewed (notes 6–8) | |
-| 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Implemented (notes 10–15) | |
-| 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Pending | |
+| 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Implemented (notes 10–15) | `2bd687a` |
+| 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Implemented (notes 16–24) | |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Pending | |
 | 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Pending | |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Pending | |
@@ -1472,6 +1472,9 @@ Clarifications made during implementation (added by implementation commits).
       unread. Before Phase 26 it was skipped as invalid; a writer never makes one (exit 1c), and
       falling back past it could drop acknowledged edits.
     - `create` on a directory whose newest manifest is corrupted says `DatabaseExists`.
+    - **Confirmed by the coordinator** (2026-11-22): a file above 64 MiB is
+      `CheckpointCorrupted`, because the writer never produces one (L11 rolls first); `create`
+      over a corrupted manifest says `DatabaseExists`, because it never deletes data.
 12. **Item 26a/2, the edit payload's encoding** (`crates/nexdb-log/src/manifest/edit.rs`, module
     documentation; goldens in `edit_op_goldens` and `edit_frame_golden`).
     - Tree kinds are `1` rows, `2` keys, `3` index plus its id. Levels are one byte (a level
@@ -1496,6 +1499,9 @@ Clarifications made during implementation (added by implementation commits).
       once, derived points at most `checkpoint_ts`, the system's `replay_from`) are checked once
       after the last edit (recovery step 5), not per edit. An op that fails leaves the manifest
       partly changed; recovery fails, and item 26a/3's install validates first.
+    - **Confirmed by the coordinator** (2026-11-22): removing a missing table or derived entry
+      is an error (strict apply), since edits are derived from the in-memory manifest that
+      holds them.
 14. **Item 26a/2, recovery's read** (`decode_v8`).
     - A CRC-valid frame whose `seq` is not the last applied plus one (repeated, skipped, or not
       starting at 1) is `CheckpointCorrupted`, like a frame that does not decode.
@@ -1529,6 +1535,118 @@ Clarifications made during implementation (added by implementation commits).
       - in `nexdb-txn`'s `tests/recovery_v2.rs`: `v7_manifest_is_refused`,
         `newer_manifest_is_refused`, `appended_edits_are_recovered` and
         `invalid_edit_refuses_open_and_deletes_nothing`, the last on every storage.
+16. **Item 26a/3, the install** (`Checkpointer::install_edit`, `crates/nexdb-log/src/checkpoint.rs`).
+    - The edit is applied to the current manifest in place (`ManifestEdit::apply_undoable`,
+      O(touched entries)) and undone if a check fails. The checks compare the touched parts'
+      files before and after with the referenced-file index. A new file is checked with
+      `Vfs::exists` and then `open_read(..).len()`; I/O errors pass through unchanged, and a
+      broken rule is `CheckpointCorrupted`. Debug builds also run `ManifestV2::check` on the
+      result (O(manifest)).
+    - The checkpoint capture's derived-file and full-state-file checks now compare against the
+      representation's or the table's own current entry (O(1)), not every file of the manifest.
+    - `install(next)` (whole manifests: recovery's tests and the full-state writer path) is a
+      roll. It returns an `InstallOutcome` too.
+17. **Item 26a/3, rolls and the counter.**
+    - The bootstrap's `MANIFEST-1` stays open for appends (this process wrote and synced it). A
+      recovered checkpointer starts closed, so its first install rolls.
+    - The counter starts above every `MANIFEST-*` of recovery's listing. Every attempt takes a
+      number and joins the known manifests, failed ones included.
+    - The volume rule is checked before the append: the file rolls once its edit bytes already
+      reach `max(roll_min, snapshot bytes)`. A roll writes the current manifest with the edit
+      applied.
+    - `LsmConfig::manifest_roll_min` (1 MiB; tiny 4 KiB) is set on the checkpointer when the
+      engine starts.
+    - New stats: `rolls` (the bootstrap's file counts as one) and `edit_bytes`. `installs`
+      counts every installed change.
+18. **Item 26a/3, failures.**
+    - A failed append closes the log, strands the edit's new files and suspends deletions.
+    - A failed roll closes the log. It strands and suspends only if removing its file, or the
+      directory sync after that, failed.
+    - Any successful install lifts the suspension; after a failure that install is always a
+      roll.
+    - Lease extensions still skip the runtime orphan scan (Phase 25's R2-M4).
+19. **Item 26a/3, cleanup.**
+    - The order is ADR 0036 decision 6's: superseded known manifests and a `sync_dir` first,
+      then the retired `(id, kind)` files, then covered segments.
+    - Segments come from the WAL writer's `SegmentList`. It is seeded by its listing at create
+      and recovery, gets an entry at each rollover, and is handed over by `Durable::create` and
+      `recovery::finish`. A checkpointer without the list deletes no segment (some unit tests).
+    - P0 checkpoints and `.tmp` files are removed by `Checkpointer::remove_leftovers` from
+      recovery's listing, in `recovery::finish`.
+    - The orphan scans that list (`orphans`, `remove_orphans`) run in recovery only.
+20. **Item 26a/3, holds** (no user yet).
+    - `Checkpointer::hold()` registers the current files and `min_replay_from` in a registry
+      shared with the `FileHold`, guarded by a leaf mutex (O(1) per release).
+    - A hold is registered under the manifest mutex, and cleanup reads the registry under it.
+    - **Deviation:** the release takes the registry's leaf lock, not the manifest mutex (the
+      Checkpointer section says the manifest mutex). A release during a cleanup only keeps a
+      file one cleanup longer. Item 26b/3 can still take the mutex if the backup needs to.
+21. **Item 26a/3, retirement and the callers.**
+    - `RetireQueue` holds `(FileId, FileKind)`, and `ComponentFiles::allocate` takes the kind.
+    - The checkpoint is one edit:
+      - `Checkpoint`;
+      - `Derived` for every captured representation whose state changes, and `Derived(None)`
+        for an entry no captured representation names;
+      - `Table` for every captured table whose entry changes;
+      - `RemoveTable` for a manifest table missing from the capture.
+    - The checkpoint retires the outcome's files at once. The LSM installs (flush, compaction,
+      trivial move, GC rewrite, backfill) send one `Table` edit and ignore the outcome: their
+      runs are retired when their handles drop, because an older `Version` may still read them.
+    - The lease extension is one `NextFileId` edit.
+    - The crash loop's install hook counts `CheckpointStats::installs`, since an appended edit
+      keeps the manifest's number. Its durability check used to require the whole manifest file to be
+      durable. Now the file's durable bytes must decode on their own and be a prefix of what the
+      crash kept. After a halted append the current file ends in an unsynced frame, which a
+      crash may drop (a torn tail) or keep (CRC-valid). Both states are consistent (ADR 0036
+      decision 5). Random seeds of the async crash loops found these cases, on LSM storage with
+      and without preallocation.
+22. **Item 26a/3, tests.**
+    - Exit 1's tests:
+      - in `nexdb-log`'s `checkpoint/edit_log_tests.rs`: `failed_roll_then_install`,
+        `failed_append_closes_the_log`, `rolls_at_volume`, `manifest_bytes_are_amortized` (24
+        seeds), `retire_by_edit`, `cleanup_removes_manifests_first` (exit 2), and
+        `a_hold_defers_deletion_until_dropped`, `an_install_appends_one_synced_frame`,
+        `install_edit_checks_its_files`, `a_frame_past_the_size_cap_rolls`. The failed-roll and
+        failed-append tests also assert that the error paths list nothing (`Vfs::exists`
+        answers);
+      - in `nexdb-txn`'s `tests/manifest_log.rs`: `installs_and_cleanups_list_nothing` (row and
+        column-primary tables, tiny settings, after create and after open) and
+        `flush_edit_bytes_ignore_other_runs` (219 bytes with 10 or 2 000 other runs).
+    - The "fails before" check is by note 3's figures: on the parent commit an install listed
+      once and wrote 16 KB or 173 KB. The new tests use item 26a/3's API, so they do not compile
+      there.
+    - Rewired tests:
+      - a test hook `Engine::close_manifest_log` makes the next install roll. It is used by the
+        roll-failure tests of `carry_forward.rs` (3) and by the interleaved checkpoint of
+        `checkpoint.rs` (the torn-newer case);
+      - tests that counted installs by manifest number count `checkpoint_stats().installs`
+        (`persisted_decisions.rs`, `lsm_campaign.rs`), or use `checkpoint_ts`
+        (`lsm_storage.rs`);
+      - `lsm_campaign`'s minimum operation count is 2 (an append and its sync);
+      - several `v2_tests` expectations follow the new numbering and order.
+    - The crash loop's pinned seeds were searched again (`release-checked`, from 0):
+      `PIN_REFERENCE` 4, `PIN_REFERENCE_PREALLOCATED` 21, `PIN_LSM` 24, `PIN_LSM_PREALLOCATED` 76, and `SEED_LSM` 950
+      (searched from 897).
+23. **Item 26a/3, `manifest-install` and `SimVfs`.**
+    - The first local run after the conversion gave a ratio of 3.64. Bytes were equal (219 per
+      install) and there were no listings.
+    - A profile showed 76 % of a timed flush in `SimVfs`'s rule 7 (freeing file objects): it
+      scanned every file at each `remove`, `sync_dir` and file close, and `sync_dir` cloned the
+      directory map. That is the simulated file system's own cost, not the engine's.
+    - `SimVfs` now frees by per-object reference counts, and `sync_dir` replays the pending
+      operations on the durable entries (debug builds assert that this equals the current
+      entries). The crash model and the random streams are unchanged.
+    - Release build, this machine: median 164 µs with 10 other runs and 175 µs with 2 000,
+      **ratio 1.07** (a second run 1.04). Before the phase it was 6.5 (note 3).
+24. **Item 26a/3, the cut checkpoint** (decision 11). `A` is the inserted lines of items
+    26a/1–3: `f436c3e` and `07df571` (26a/1, 742), `2bd687a` (26a/2, 2 708) and item 26a/3's
+    commit (2306), so `A` = 5756. The projection is `A ÷ 5 060 × 13 050` ≈ 14845, below the
+    threshold of 15 000, so the cut rule does not fire and nothing is cut. The margin is small
+    (about 1.0 %). Item 26a/3 is over its estimate: about 1 000 of its inserted lines are tests,
+    1 300 of item 26a/2's are, and rustfmt spreads the goldens.
+25. **Item 26a/3, the 600-run crash campaign** (`release-checked`, seeds 1000–1099 × reference,
+    LSM and column-primary storage × 0 % and 50 % `Async`, `--rows 300 --iterations 2`): 600
+    passed, 0 failed.
 
 ## Review log
 

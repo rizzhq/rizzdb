@@ -41,7 +41,7 @@ use nexdb_core::{
 #[cfg(all(test, not(loom)))]
 use nexdb_log::MutationOp;
 use nexdb_log::checkpoint::RetireQueue;
-use nexdb_log::files::{FileId, corrupted};
+use nexdb_log::files::{FileId, FileKind, corrupted};
 use nexdb_log::manifest::{IndexTreeState, LsmEntry, LsmTree, RunRef};
 use nexdb_log::{Checkpointer, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
@@ -163,6 +163,9 @@ pub struct LsmConfig {
     /// Phase 23 (decision 15): an index backfill's sort buffer; a full buffer is spilled as a
     /// temporary run (4 MiB; tiny 4 KiB). Not charged to the memtable budget.
     pub backfill_buffer_bytes: usize,
+    /// Phase 26 (ADR 0036 decision 3): a manifest file rolls to a new snapshot once its edits
+    /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
+    pub manifest_roll_min: u64,
 }
 
 /// The environment variable that makes every [`LsmConfig::default`] tiny in debug builds
@@ -214,6 +217,7 @@ impl LsmConfig {
             group_bytes: nexdb_lsm::run::DEFAULT_GROUP_BYTES,
             max_group_entries: nexdb_lsm::group::MAX_GROUP_ENTRIES,
             backfill_buffer_bytes: 4 << 20,
+            manifest_roll_min: nexdb_log::checkpoint::MANIFEST_ROLL_MIN,
         }
     }
 
@@ -231,6 +235,7 @@ impl LsmConfig {
             group_bytes: [1 << 10, 4 << 10],
             max_group_entries: 128,
             backfill_buffer_bytes: 4 << 10,
+            manifest_roll_min: 4 << 10,
             ..Self::standard()
         }
     }
@@ -432,7 +437,9 @@ impl LsmEnv {
         Ok(std::sync::Arc::new(
             RunHandle::open_format(&*self.vfs, run, tree, table, format)?
                 .with_cache(self.cache.clone())
-                .on_drop(std::sync::Arc::new(move |id| retire.retire(id))),
+                .on_drop(std::sync::Arc::new(move |id| {
+                    retire.retire(id, FileKind::Run)
+                })),
         ))
     }
 }
@@ -1941,7 +1948,9 @@ impl LsmAuthority {
     }
 
     fn retire(&self, ids: impl IntoIterator<Item = FileId>) {
-        self.env.retire.retire_all(ids);
+        self.env
+            .retire
+            .retire_all(ids.into_iter().map(|id| (id, FileKind::Run)));
     }
 
     /// Drives the oldest frozen memtable's flush to its install (`flush` mutex held).
@@ -2207,17 +2216,18 @@ impl LsmAuthority {
         Ok(())
     }
 
-    /// Applies `edit` to this table's entry of the current manifest and installs the result
-    /// (manifest mutex held); returns the installed entry.
+    /// Installs `edit` of this table's entry (manifest mutex held; Phase 26: one edit
+    /// appended to the manifest, O(entry), no clone of the manifest); returns the installed
+    /// entry. The runs it stopped referencing are retired when their handles drop, not from
+    /// the outcome: an older `Version` may still read them.
     fn install_edit(&self, m: &mut Checkpointer, edit: &ComponentEdit) -> Result<LsmEntry> {
         let id = self.def.id;
-        let mut next = m.current().clone();
-        let name = nexdb_log::checkpoint::manifest_name(next.n + 1);
-        let entry = edit
-            .apply(id, next.tables.get(&id))
-            .map_err(|reason| corrupted(&name, format!("table {id}: {reason}")))?;
-        next.tables.insert(id, entry);
-        m.install(next)?;
+        m.install_edit(&nexdb_log::manifest::ManifestEdit::new(vec![
+            nexdb_log::manifest::EditOp::Table {
+                table: id,
+                edit: edit.clone(),
+            },
+        ]))?;
         match &m.current().tables[&id] {
             TableComponent::Lsm(e) => Ok(e.clone()),
             TableComponent::FullState(_) => unreachable!("an LSM edit yields an LSM entry"),

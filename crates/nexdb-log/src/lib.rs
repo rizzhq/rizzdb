@@ -85,7 +85,7 @@ impl Durable {
     /// 1) and the first WAL segment.
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
         let probe = config.phase_probe;
-        let checkpointer = bootstrap(vfs.clone(), probe.clone())?;
+        let mut checkpointer = bootstrap(vfs.clone(), probe.clone())?;
         let wal = WalWriter::create_with(
             vfs,
             Timestamp::new(1),
@@ -94,6 +94,7 @@ impl Durable {
             config.preallocate,
         )?
         .with_probe(probe);
+        checkpointer.set_segments(wal.segment_list());
         let durable = Self {
             meta: DurableMeta::default(),
             wal,

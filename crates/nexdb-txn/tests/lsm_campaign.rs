@@ -166,7 +166,8 @@ fn crash_at_every_operation(
     let total = vfs.ops() - start;
     check(&e);
     drop(e);
-    assert!(total >= 3, "{what}: {total} operations");
+    // Phase 26: an install alone is two operations (an edit frame's append and its sync).
+    assert!(total >= 2, "{what}: {total} operations");
     for k in 0..=total {
         let (vfs, e, expected) = fixture();
         vfs.halt_after(k);
@@ -486,9 +487,11 @@ fn a_lease_extension_under_compaction_crashed_at_every_operation() {
         &fixture,
         &|e| {
             let before = e.current_manifest();
+            let installs = e.checkpoint_stats().installs;
             let _ = e.lsm_compact(TableId::ZERO);
             let after = e.current_manifest();
-            manifests.set(after.n - before.n);
+            // Phase 26: installs are counted (an appended edit keeps the number).
+            manifests.set(e.checkpoint_stats().installs - installs);
             if after.next_file_id > before.next_file_id {
                 manifests.set(manifests.get() + 100);
             }

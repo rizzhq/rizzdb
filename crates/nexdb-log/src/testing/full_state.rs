@@ -206,16 +206,17 @@ impl Checkpointer {
             return Ok(false);
         }
         mark(self.probe(), Phase::CheckpointWrite);
-        let previous = self.current().clone();
         let mut created = Vec::new();
         let installed = self
             .write_components(header, source, files, &mut created)
             .and_then(|next| self.install(next));
-        if let Err(e) = installed {
-            self.retire_queue().retire_all(created);
-            return Err(e);
+        match installed {
+            Ok(outcome) => self.retire_queue().retire_all(outcome.unreferenced),
+            Err(e) => {
+                self.retire_queue().retire_all(created);
+                return Err(e);
+            }
         }
-        self.retire_replaced(&previous);
         Ok(true)
     }
 
@@ -224,17 +225,17 @@ impl Checkpointer {
         header: &DurableMeta,
         source: &mut dyn CheckpointSource,
         files: &mut dyn FullStateFiles,
-        created: &mut Vec<FileId>,
+        created: &mut Vec<(FileId, FileKind)>,
     ) -> Result<ManifestV2> {
         let ts = header.visible_ts;
         let vfs = self.vfs().clone();
         let id = self.allocate()?;
-        created.push(id);
+        created.push((id, FileKind::System));
         let system = files.write_system(vfs.as_ref(), id, header)?;
         let mut tables = BTreeMap::new();
         for (&table, meta) in &header.tables {
             let id = self.allocate()?;
-            created.push(id);
+            created.push((id, FileKind::Table));
             let (file, buffered) = files.write_table(vfs.as_ref(), id, header, table, source)?;
             self.note_buffered(buffered);
             let entry = FullStateEntry {

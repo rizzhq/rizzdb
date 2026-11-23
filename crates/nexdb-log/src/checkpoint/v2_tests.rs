@@ -86,8 +86,31 @@ fn checkpoint(
     Ok(())
 }
 
+/// The queued ids, in queue order.
+fn queued_ids(c: &Checkpointer) -> Vec<FileId> {
+    c.retire_queue()
+        .queued()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+impl Checkpointer {
+    /// After a successful install: retires the files `previous` referenced that the current
+    /// manifest does not (the tests' stand-in for retiring an install's outcome).
+    fn retire_replaced(&self, previous: &ManifestV2) {
+        let now: BTreeSet<FileId> = self.current().files().map(|(_, f)| f.id).collect();
+        self.retire_queue().retire_all(
+            previous
+                .files()
+                .filter(|(_, f)| !now.contains(&f.id))
+                .map(|(kind, f)| (f.id, kind)),
+        );
+    }
+}
+
 fn log_current(c: &Checkpointer, log: &mut Vec<ManifestV2>) {
-    if log.last().is_none_or(|m| m.n != c.current().n) {
+    if log.last().is_none_or(|m| m != c.current()) {
         log.push(c.current().clone());
     }
 }
@@ -103,13 +126,13 @@ fn write_synthetic(
     at: u64,
     dirty: &[u32],
     raise: bool,
-    created: &mut Vec<FileId>,
+    created: &mut Vec<(FileId, FileKind)>,
     log: &mut Vec<ManifestV2>,
 ) -> Result<ManifestV2> {
     let vfs = c.vfs.clone();
     let mut next = c.current().clone();
     let id = allocate(c, log)?;
-    created.push(id);
+    created.push((id, FileKind::System));
     let system = synth_file(vfs.as_ref(), FileKind::System, id, at)?;
     next.checkpoint_ts = ts(at);
     next.system = SystemEntry {
@@ -118,7 +141,7 @@ fn write_synthetic(
     };
     for &t in dirty {
         let id = allocate(c, log)?;
-        created.push(id);
+        created.push((id, FileKind::Table));
         let file = synth_file(vfs.as_ref(), FileKind::Table, id, at)?;
         let edit = ComponentEdit::Replace(full_state(t, at, file));
         let entry = edit.apply(tid(t), next.tables.get(&tid(t))).unwrap();
@@ -176,11 +199,14 @@ fn assert_exact(vfs: &dyn Vfs, m: &ManifestV2) {
     );
 }
 
-fn segments(vfs: &SimVfs, at: &[u64]) {
+/// WAL segments at `at`, and the segment list of every segment of `vfs` (Phase 26: cleanup
+/// deletes segments from the writer's list, never listing).
+fn segments(vfs: &SimVfs, at: &[u64]) -> SegmentList {
     for &t in at {
         WalWriter::create(shared(vfs), ts(t), 1 << 20, None).unwrap();
     }
     vfs.sync_dir().unwrap();
+    SegmentList::new(list_segments(vfs).unwrap())
 }
 
 /// A `SimVfs` with injectable `remove` and `sync_dir` failures (the review 13a-2.2 and 13a-5
@@ -407,8 +433,10 @@ fn three_leases_of_allocations_write_exactly_three_extension_manifests() {
     );
     assert_eq!(c.stats().lease_extensions, 3);
     assert_eq!(c.stats().installs, 4, "bootstrap + 3 extensions");
+    // Phase 26: each extension is one edit appended to `MANIFEST-1`.
+    assert_eq!(c.stats().rolls, 1, "the bootstrap's snapshot only");
     let m = v2(&vfs);
-    assert_eq!(m.n, 4);
+    assert_eq!(m.n, 1);
     assert_eq!(m.next_file_id, FileId(1 + 4 * FILE_ID_LEASE));
     assert!(ids.iter().all(|&id| id < m.next_file_id.0));
     // An extension changes nothing but the lease.
@@ -423,7 +451,7 @@ fn three_leases_of_allocations_write_exactly_three_extension_manifests() {
     c.cleanup();
     assert_eq!(
         vfs.list().unwrap(),
-        vec![file_name(FileId(1), FileKind::System), manifest_name(4)]
+        vec![file_name(FileId(1), FileKind::System), manifest_name(1)]
     );
 }
 
@@ -439,7 +467,8 @@ fn explicit_lease_extension_covers_the_next_ids() {
     assert_eq!(r.next_id(), FileId(5_001));
     r.extend_lease(10).unwrap();
     assert_eq!(r.current().next_file_id, FileId(5_011));
-    assert_eq!(r.current().n, 3);
+    // Phase 26: the first install after open rolls, above every listed manifest.
+    assert_eq!(r.current().n, 2);
     let before = r.stats().installs;
     for want in 5_001..5_011 {
         assert_eq!(r.allocate().unwrap(), FileId(want));
@@ -575,22 +604,28 @@ fn install_checks_entries_and_files_before_writing() {
     assert_eq!(c.stats().failed_installs, 0);
 }
 
+/// Phase 26: roll numbers come from a counter seeded by recovery's listing (a torn file
+/// numbered 5 there puts the next roll at 6, and cleanup removes it as a known manifest), not
+/// from a listing per install.
 #[test]
 fn checkpoint_numbering_comes_from_the_listing_and_bytes_are_counted() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    bootstrap(shared(&vfs), None).unwrap();
     vfs.create(&manifest_name(5))
         .unwrap()
         .append(b"torn")
         .unwrap();
+    let names = vfs.list().unwrap();
+    let mut c = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
     let mut log = Vec::new();
     let before = *c.stats();
     checkpoint(&mut c, 3, &[0, 1], false, &mut log).unwrap();
-    assert_eq!(c.current().n, 6);
+    // The first allocation's lease extension rolled to 6; a whole-manifest install is a roll.
+    assert_eq!(c.current().n, 7);
     let stats = c.stats();
     assert_eq!(stats.system_bytes - before.system_bytes, 56);
     assert_eq!(stats.table_bytes, 2 * 56);
-    assert_eq!(stats.installs, 2);
+    assert_eq!(stats.installs, 2, "the lease extension and the checkpoint");
     // Carry-forward: only the dirty table's file and the system file are new bytes.
     checkpoint(&mut c, 4, &[1], true, &mut log).unwrap();
     assert_eq!(c.stats().table_bytes, 3 * 56);
@@ -616,11 +651,12 @@ fn failed_manifest_sync_removes_the_manifest_and_keeps_current() {
     assert!(!c.deletions_suspended());
     assert_eq!(c.stats().failed_installs, 1);
     vfs.clear_faults();
-    // The failed attempt's files were retired and are deleted after the next install.
-    assert_eq!(c.retire_queue().queued(), vec![FileId(2), FileId(3)]);
+    // The failed attempt's files were retired and are deleted after the next install, which
+    // rolls above the failed attempt's number (Phase 26, ADR 0036 decision 5).
+    assert_eq!(queued_ids(&c), vec![FileId(2), FileId(3)]);
     checkpoint(&mut c, 4, &[0], false, &mut log).unwrap();
-    assert_eq!(c.current().n, 2);
-    assert!(c.retire_queue().queued().is_empty());
+    assert_eq!(c.current().n, 3);
+    assert!(queued_ids(&c).is_empty());
     assert_exact(&vfs, c.current());
 }
 
@@ -671,7 +707,7 @@ fn failed_install_whose_removal_fails_strands_its_files() {
     assert_eq!(c.current().n, 4);
     assert!(!c.deletions_suspended());
     let names = sim.list().unwrap();
-    for id in &created {
+    for (id, _) in &created {
         assert!(
             names
                 .iter()
@@ -679,10 +715,7 @@ fn failed_install_whose_removal_fails_strands_its_files() {
         );
     }
     assert!(!names.contains(&manifest_name(3)), "older manifest deleted");
-    assert!(
-        c.retire_queue().queued().is_empty(),
-        "stranded ids leave the queue"
-    );
+    assert!(queued_ids(&c).is_empty(), "stranded ids leave the queue");
     assert!(c.remove_orphans().unwrap().is_empty(), "never at runtime");
     let mut r = Checkpointer::recovered(shared(&sim), v2(&sim), &names, None);
     // Recovery deletes orphans only after its own install made a manifest durable.
@@ -700,12 +733,12 @@ fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
     let vfs = SimVfs::new(9);
     let mut c = bootstrap(shared(&vfs), None).unwrap();
     let mut log = Vec::new();
-    segments(&vfs, &[1, 4]);
+    c.set_segments(segments(&vfs, &[1, 4]));
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     checkpoint(&mut c, 5, &[0], false, &mut log).unwrap();
     // Garbage every deletion path would remove: an orphan, an older manifest, a `.tmp`, a
     // covered segment and a retired id.
-    segments(&vfs, &[6]);
+    let list = segments(&vfs, &[6]);
     let orphan = c.allocate().unwrap();
     synth_file(&vfs, FileKind::Table, orphan, 0).unwrap();
     vfs.create(&manifest_name(1)).unwrap();
@@ -713,8 +746,10 @@ fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
     vfs.sync_dir().unwrap();
     let names = vfs.list().unwrap();
     let mut r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
-    r.retire_queue().retire(orphan);
+    r.set_segments(list);
+    r.retire_queue().retire(orphan, FileKind::Table);
     r.cleanup();
+    r.remove_leftovers(&names).unwrap();
     assert_eq!(r.remove_orphans().unwrap(), Vec::<String>::new());
     assert_eq!(vfs.list().unwrap(), names, "nothing deleted");
     assert_eq!(r.stats().deleted, 0);
@@ -724,6 +759,7 @@ fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
     // After the first install, both run.
     r.extend_lease(1).unwrap();
     r.cleanup(); // deletes the retired orphan among the rest
+    r.remove_leftovers(&names).unwrap(); // the `.tmp` (recovery's listing)
     assert_eq!(r.remove_orphans().unwrap(), Vec::<String>::new());
     assert!(r.stats().deleted >= 4);
     assert_exact(&vfs, r.current());
@@ -744,16 +780,14 @@ fn a_failed_remove_keeps_the_file_queued_and_suspends_deletions() {
     vfs.faults().remove_prefix = Some(old_table.clone());
     checkpoint(&mut c, 3, &[0], false, &mut log).unwrap();
     assert!(c.deletions_suspended());
-    let mut queued = c.retire_queue().queued();
+    let mut queued = queued_ids(&c);
     queued.sort();
     // File 2 was removed, but no `sync_dir` followed: it stays queued too.
     assert_eq!(queued, vec![FileId(2), FileId(3)]);
     let names = sim.list().unwrap();
     assert!(names.contains(&old_table));
-    assert!(
-        names.contains(&manifest_name(2)),
-        "later deletions suspended too"
-    );
+    // Phase 26 (finding M9): the superseded manifest went first, before any retired file.
+    assert!(!names.contains(&manifest_name(2)), "manifests first");
 
     // Still suspended without an install, even with the fault gone.
     vfs.faults().remove_prefix = None;
@@ -761,7 +795,7 @@ fn a_failed_remove_keeps_the_file_queued_and_suspends_deletions() {
     assert_eq!(sim.list().unwrap(), names);
     checkpoint(&mut c, 4, &[], false, &mut log).unwrap();
     assert!(!c.deletions_suspended());
-    assert!(c.retire_queue().queued().is_empty());
+    assert!(queued_ids(&c).is_empty());
     assert_exact(&sim, c.current());
 }
 
@@ -780,16 +814,17 @@ fn a_failed_sync_dir_keeps_removed_files_queued_until_a_later_cleanup() {
     vfs.faults().sync_dir_failures = 1;
     c.cleanup();
     assert!(c.deletions_suspended());
-    // Removed from the listing, but not durably: still queued.
-    assert_eq!(c.retire_queue().queued(), vec![FileId(2), FileId(3)]);
+    // Phase 26 (finding M9): the manifests' `sync_dir` failed, so no retired file was removed.
+    assert_eq!(queued_ids(&c), vec![FileId(2), FileId(3)]);
     assert!(
-        !sim.list()
+        sim.list()
             .unwrap()
             .contains(&file_name(FileId(3), FileKind::Table))
     );
+    assert!(!sim.list().unwrap().contains(&manifest_name(2)));
     checkpoint(&mut c, 4, &[], false, &mut log).unwrap();
     // "Not found" counts as removed, followed by a sync_dir.
-    assert!(c.retire_queue().queued().is_empty());
+    assert!(queued_ids(&c).is_empty());
     assert_exact(&sim, c.current());
     assert!(
         sim.list()
@@ -806,15 +841,15 @@ fn a_retired_file_the_current_manifest_references_is_kept() {
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     let file = c.current().tables[&tid(0)].files().next().unwrap().1.id;
-    c.retire_queue().retire(file);
-    c.retire_queue().retire(FileId(77)); // never existed: counts as removed
+    c.retire_queue().retire(file, FileKind::Table);
+    c.retire_queue().retire(FileId(77), FileKind::Table); // never existed: counts as removed
     c.cleanup();
-    assert_eq!(c.retire_queue().queued(), vec![file]);
+    assert_eq!(queued_ids(&c), vec![file]);
     assert_exact(&vfs, c.current());
     assert!(!c.deletions_suspended());
     // Once a manifest drops it, the queued id is deleted.
     checkpoint(&mut c, 3, &[0], false, &mut log).unwrap();
-    assert!(c.retire_queue().queued().is_empty());
+    assert!(queued_ids(&c).is_empty());
     assert_exact(&vfs, c.current());
 }
 
@@ -854,7 +889,7 @@ fn manifests_above_the_chosen_one_survive_the_process() {
 fn retention_follows_the_oldest_replay_point() {
     let vfs = SimVfs::new(1);
     let mut c = bootstrap(shared(&vfs), None).unwrap();
-    segments(&vfs, &[1, 5, 9, 13]);
+    c.set_segments(segments(&vfs, &[1, 5, 9, 13]));
     let mut log = Vec::new();
     // Table 0 at 4, table 1 and the system at 12; a derived entry holds nothing.
     checkpoint(&mut c, 4, &[0, 1], false, &mut log).unwrap();
@@ -933,7 +968,7 @@ fn persisted_at(at: u64, file: FileRef) -> DerivedState {
 fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     let vfs = SimVfs::new(1);
     let mut c = bootstrap(shared(&vfs), None).unwrap();
-    segments(&vfs, &[1, 5, 9, 13]);
+    c.set_segments(segments(&vfs, &[1, 5, 9, 13]));
     let all = |v: &SimVfs| -> Vec<u64> {
         list_segments(v)
             .unwrap()
@@ -1258,10 +1293,7 @@ fn a_failing_wrapper_write_retires_its_files_and_keeps_the_manifest() {
         Err(Error::Poisoned)
     );
     assert_eq!(c.current(), &before);
-    assert_eq!(
-        c.retire_queue().queued(),
-        vec![FileId(2), FileId(3), FileId(4)]
-    );
+    assert_eq!(queued_ids(&c), vec![FileId(2), FileId(3), FileId(4)]);
     c.cleanup();
     assert_exact(&vfs, c.current());
     files.fail_table = None;
@@ -1284,7 +1316,7 @@ const STEPS: [(u64, &[u32]); 4] = [(3, &[0, 1]), (6, &[0]), (9, &[0, 2]), (12, &
 fn crash_setup() -> (SimVfs, Checkpointer) {
     let vfs = SimVfs::new(7);
     let mut c = bootstrap(shared(&vfs), None).unwrap();
-    segments(&vfs, &[1, 4, 7, 10, 13]);
+    c.set_segments(segments(&vfs, &[1, 4, 7, 10, 13]));
     // Leave three ids of the lease: the second checkpoint extends it.
     while c.next_id().0 < FILE_ID_LEASE - 2 {
         c.allocate().unwrap();
@@ -1315,6 +1347,7 @@ fn recover(vfs: &SimVfs, at: u64) -> (ManifestV2, bool, Checkpointer) {
     let highest = highest_file_id(&names).unwrap();
     assert!(highest < chosen.next_file_id, "every file is leased");
     let mut r = Checkpointer::recovered(shared(vfs), chosen.clone(), &names, None);
+    r.set_segments(SegmentList::new(list_segments(vfs).unwrap()));
     r.set_kept_manifests(kept.clone());
     let all: Vec<u32> = chosen.tables.keys().map(|t| t.get()).collect();
     checkpoint(&mut r, at, &all, false, &mut Vec::new()).unwrap();
@@ -1467,10 +1500,7 @@ fn the_real_writer_rejects_a_broken_chunk_contract_before_the_manifest() {
         let err = c.write_from(&header, &mut Scripted(script)).unwrap_err();
         assert!(matches!(err, Error::CheckpointCorrupted { .. }), "{err}");
         assert_eq!(c.current(), &before);
-        assert!(
-            !c.retire_queue().queued().is_empty(),
-            "attempt's files retired"
-        );
+        assert!(!queued_ids(&c).is_empty(), "attempt's files retired");
         c.extend_lease(1).unwrap();
         c.cleanup();
         assert_exact(&vfs, c.current());

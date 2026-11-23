@@ -1114,6 +1114,7 @@ pub fn finish(
         pending,
         torn_reports,
         newer_manifest_exists,
+        names,
         ..
     } = plan;
     if !torn_reports.is_empty() {
@@ -1176,12 +1177,16 @@ pub fn finish(
         None,
         preallocate,
     )?;
+    // Phase 26: cleanup deletes covered segments from the writer's list, never listing.
+    checkpointer.set_segments(wal.segment_list());
 
     if wrote_manifest && !newer_manifest_exists {
         // Reported as the recovery's cleanup, not as a checkpoint's.
         let probe = checkpointer.take_probe();
         mark(probe.as_ref(), Phase::RecoveryCleanup);
         checkpointer.cleanup();
+        // P0 checkpoints and `.tmp` files of recovery's listing (no runtime cleanup lists).
+        let _ = checkpointer.remove_leftovers(&names);
         report.orphans_deleted = checkpointer.remove_orphans().unwrap_or_default();
         checkpointer.set_probe(probe);
     } else {

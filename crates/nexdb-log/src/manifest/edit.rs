@@ -213,6 +213,129 @@ impl ManifestEdit {
     }
 }
 
+impl ManifestEdit {
+    /// [`ManifestEdit::apply_to`], keeping what it replaced (Phase 26 item 26a/3: an install
+    /// validates the applied edit in place, O(edit), and undoes it if a check fails). On an
+    /// error `m` is restored before it is returned.
+    ///
+    /// # Errors
+    ///
+    /// As [`ManifestEdit::apply_to`]; `m` is unchanged then.
+    pub fn apply_undoable(&self, m: &mut ManifestV2) -> std::result::Result<EditUndo, String> {
+        let mut undo = EditUndo::default();
+        for (i, op) in self.ops.iter().enumerate() {
+            undo.save(op, m);
+            if let Err(e) = apply_op(op, m) {
+                undo.restore(m);
+                return Err(format!("op {i}: {e}"));
+            }
+        }
+        Ok(undo)
+    }
+}
+
+/// What an applied edit replaced: each touched part's value before the edit (the system entry
+/// and `checkpoint_ts`, `next_file_id`, table and derived entries, `None` for one the edit
+/// created). [`EditUndo::restore`] puts them back.
+#[derive(Clone, Debug, Default)]
+pub struct EditUndo {
+    checkpoint: Option<(Timestamp, SystemEntry)>,
+    next_file_id: Option<FileId>,
+    tables: Vec<(TableId, Option<super::TableComponent>)>,
+    derived: Vec<(RepKey, Option<DerivedState>)>,
+}
+
+impl EditUndo {
+    fn save(&mut self, op: &EditOp, m: &ManifestV2) {
+        match op {
+            EditOp::Checkpoint { .. } => {
+                if self.checkpoint.is_none() {
+                    self.checkpoint = Some((m.checkpoint_ts, m.system));
+                }
+            }
+            EditOp::Table { table, .. } | EditOp::RemoveTable { table } => {
+                if !self.tables.iter().any(|(t, _)| t == table) {
+                    self.tables.push((*table, m.tables.get(table).cloned()));
+                }
+            }
+            EditOp::Derived { key, .. } => {
+                if !self.derived.iter().any(|(k, _)| k == key) {
+                    self.derived.push((*key, m.derived.get(key).copied()));
+                }
+            }
+            EditOp::NextFileId { .. } => {
+                if self.next_file_id.is_none() {
+                    self.next_file_id = Some(m.next_file_id);
+                }
+            }
+        }
+    }
+
+    /// Restores every part the edit touched.
+    pub fn restore(self, m: &mut ManifestV2) {
+        if let Some((ts, system)) = self.checkpoint {
+            m.checkpoint_ts = ts;
+            m.system = system;
+        }
+        if let Some(next) = self.next_file_id {
+            m.next_file_id = next;
+        }
+        for (t, c) in self.tables {
+            match c {
+                Some(c) => m.tables.insert(t, c),
+                None => m.tables.remove(&t),
+            };
+        }
+        for (k, d) in self.derived {
+            match d {
+                Some(d) => m.derived.insert(k, d),
+                None => m.derived.remove(&k),
+            };
+        }
+    }
+
+    /// The files the touched parts referenced before the edit, with their kinds.
+    pub fn files_before(&self) -> Vec<(crate::files::FileKind, FileRef)> {
+        let mut files = Vec::new();
+        if let Some((_, system)) = &self.checkpoint {
+            files.extend(system.file.map(|f| (crate::files::FileKind::System, f)));
+        }
+        for c in self.tables.iter().filter_map(|(_, c)| c.as_ref()) {
+            files.extend(c.files());
+        }
+        for (k, d) in &self.derived {
+            if let Some(e) = d.as_ref().and_then(DerivedState::persisted) {
+                files.push((k.file_kind(), e.file));
+            }
+        }
+        files
+    }
+
+    /// The files the touched parts of `m` reference now, with their kinds.
+    pub fn files_after(&self, m: &ManifestV2) -> Vec<(crate::files::FileKind, FileRef)> {
+        let mut files = Vec::new();
+        if self.checkpoint.is_some() {
+            files.extend(m.system.file.map(|f| (crate::files::FileKind::System, f)));
+        }
+        for (t, _) in &self.tables {
+            if let Some(c) = m.tables.get(t) {
+                files.extend(c.files());
+            }
+        }
+        for (k, _) in &self.derived {
+            if let Some(e) = m.derived.get(k).and_then(DerivedState::persisted) {
+                files.push((k.file_kind(), e.file));
+            }
+        }
+        files
+    }
+
+    /// The derived entries the edit touched.
+    pub fn touched_derived(&self) -> impl Iterator<Item = RepKey> + '_ {
+        self.derived.iter().map(|(k, _)| *k)
+    }
+}
+
 fn apply_op(op: &EditOp, m: &mut ManifestV2) -> std::result::Result<(), String> {
     match op {
         EditOp::Checkpoint {

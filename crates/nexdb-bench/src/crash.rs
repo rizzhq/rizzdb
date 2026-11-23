@@ -1097,12 +1097,23 @@ fn durable_holds(
     // ignored, lets the checkpoint succeed while later operations fail).
     let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
     let (m, state, tables) = manifest_contents(&shared).map_err(|e| format!("{e:?}"))?;
-    let durable = std::iter::once(manifest_name(m.n))
-        .chain(m.files().map(|(kind, f)| file_name(f.id, kind)))
-        .all(|name| {
-            let current = shared.open(&name).and_then(|f| f.read_all()).ok();
-            current.is_some() && vfs.durable_content(&name) == current
-        });
+    // Phase 26: the manifest file may end in an unsynced edit frame (a halted append). A crash
+    // may drop it (a torn tail) or keep it (ADR 0036 decision 5: both states are consistent),
+    // so the file's durable bytes must decode on their own and be a prefix of what the crash
+    // kept.
+    let name = manifest_name(m.n);
+    let kept = shared.open(&name).and_then(|f| f.read_all()).ok();
+    let manifest_durable = vfs.durable_content(&name).is_some_and(|data| {
+        kept.as_ref().is_some_and(|k| k.starts_with(&data))
+            && nexdb_log::manifest::AnyManifest::decode(&name, &data).is_some()
+    });
+    let durable = manifest_durable
+        && m.files()
+            .map(|(kind, f)| file_name(f.id, kind))
+            .all(|name| {
+                let current = shared.open(&name).and_then(|f| f.read_all()).ok();
+                current.is_some() && vfs.durable_content(&name) == current
+            });
     if !durable {
         return Err(format!(
             "manifest {} or a file it names is not durable",
@@ -1144,7 +1155,8 @@ fn durable_holds(
     Ok((m.n, compared, lsm))
 }
 
-/// Checks the durable content if a new manifest was installed since `checked`.
+/// Checks the durable content if a manifest change was installed since `checked` (Phase 26:
+/// counted by installs, since an appended edit keeps the manifest's number).
 fn check_installs(
     engine: &Engine,
     vfs: &SimVfs,
@@ -1152,14 +1164,14 @@ fn check_installs(
     checked: &mut u64,
     stats: &mut CrashStats,
 ) {
-    let n = engine.current_manifest().n;
+    let n = engine.checkpoint_stats().installs;
     if n == *checked {
         return;
     }
     validator.drain();
-    let (durable_n, compared, lsm) = durable_holds(vfs, validator, None)
+    let (_, compared, lsm) = durable_holds(vfs, validator, None)
         .unwrap_or_else(|e| panic!("install content check: {e}"));
-    *checked = n.max(durable_n);
+    *checked = n;
     if compared > 0 {
         stats.installs_checked += 1;
     } else {
@@ -1401,7 +1413,7 @@ pub fn crash_loop_durability(
                     }
                 }
                 check_derived(&vfs, &validator, None, &mut file_states, &mut stats);
-                checked = engine.current_manifest().n;
+                checked = engine.checkpoint_stats().installs;
                 stats.installs_checked += 1;
                 stats.checkpoints += 1;
             }
@@ -1730,7 +1742,7 @@ pub fn crash_loop_durability(
             &mut stats,
         );
         drop(previous);
-        checked = engine.current_manifest().n;
+        checked = engine.checkpoint_stats().installs;
         if engine.recovery_report().lost_after_tear > 0 {
             stats.torn_groups += 1;
         }

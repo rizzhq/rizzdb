@@ -53,8 +53,10 @@ use nexdb_model::seed;
 /// 737–896 miss the `A + 1` path; 897 (the first of a `release-checked` search from 737,
 /// 2026-11-21) reaches it with every other path. The review of items B1–B2 (the second
 /// `items` index, the driver's stall clock) kept it: 897 still covers every path, a recovery
-/// loading both `items` indexes included.
-const SEED_LSM: u64 = 897;
+/// loading both `items` indexes included. Phase 26 item 26a/3 (the manifest edit log changes
+/// the operation counts) moved them again: seeds 897–949 miss a path; 950 (the first of a
+/// `release-checked` search from 897, 2026-11-23) covers every one, the `A + 1` path included.
+const SEED_LSM: u64 = 950;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -219,8 +221,10 @@ struct Pinned {
 /// side-table updates and deletes, had pinned 22, item 6, the side table's `w` and
 /// two-position `side_v`, 34, Phase 23 item 11 19, the code review of items 8c and 8d 32,
 /// Phase 22 item 8d 3, item 2 24, Phase 21 item 4c 25).
+// Phase 26 item 26a/3 (the manifest edit log changes the operation counts): 4, the first of
+// a `release-checked` search from 0.
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 20,
+    seed: 4,
     torn: true,
 };
 /// Reference storage, preallocated: seed 3 tears (inside the zeros' sectors), loses,
@@ -228,24 +232,27 @@ const PIN_REFERENCE: Pinned = Pinned {
 /// B2 had pinned 17; the code review of Phase
 /// 24b items 5 and 6 had pinned 9, item 6 13, Phase 23 item 11 5, the code review of items 8c
 /// and 8d 11, item 8d 6, item 2 1, before it 18, and 0 before Phase 21 item 4c).
+// Phase 26 item 26a/3: 21, the first of a `release-checked` search from 0.
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 3,
+    seed: 21,
     torn: true,
 };
 /// LSM storage: seed 132 tears a group, loses an `Async` suffix, checkpoints and loads
 /// `side_v` (Phase 25b item B2: the first of 0–132; the code review of Phase 24b items 5 and 6
 /// had pinned 62, item 6 75, Phase 23 item 11 81, item 6b 72, the code review of items 8c and
 /// 8d 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear before it).
+// Phase 26 item 26a/3: 24, the first of a `release-checked` search from 0.
 const PIN_LSM: Pinned = Pinned {
-    seed: 132,
+    seed: 24,
     torn: true,
 };
 /// LSM storage, preallocated: seed 32 tears, loses, checkpoints, loads `side_v` (the review of
 /// Phase 25b items B1–B2: the first of 0–32; item B2 had pinned 22; the code review of Phase 24b items 5 and 6 had pinned 32, item
 /// 6 and Phase 23 item 11 26, the code review of items 8c and 8d 21, item 8d 8, item 2 18,
 /// before it 33, and 16 before Phase 21 item 4c).
+// Phase 26 item 26a/3: 76, the first of a `release-checked` search from 0.
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 32,
+    seed: 76,
     torn: true,
 };
 

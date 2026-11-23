@@ -6,7 +6,7 @@ use nexdb_core::{Error, Result, TableId, Timestamp};
 use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
 use nexdb_log::components::write_system_file;
 use nexdb_log::files::corrupted;
-use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey, SystemEntry, TableComponent};
+use nexdb_log::manifest::{DerivedState, EditOp, ManifestEdit, ManifestV2, RepKey, TableComponent};
 use nexdb_log::{Checkpointer, DurableMeta, Vfs};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
@@ -306,6 +306,13 @@ impl EngineInner {
         lock_manifest(&self.manifest).0.current().clone()
     }
 
+    /// **Test only:** closes the manifest's edit log, so the next install rolls to a new
+    /// manifest file (Phase 26; the fault tests of the roll path).
+    #[doc(hidden)]
+    pub fn close_manifest_log(&self) {
+        lock_manifest(&self.manifest).0.close_log();
+    }
+
     /// Under the commit section (O(catalog), no rows): the durable meta state as a checkpoint
     /// header, a maintenance pin at its `visible_ts`, and with `subscribe` a commit-stream
     /// subscription of unbounded capacity whose first record is `visible_ts + 1`.
@@ -441,7 +448,7 @@ fn install_capture(
     // has no pin: no commit or GC runs before the engine starts.
     let pin_ts = capture.pin_ts();
     debug_assert_eq!(pin_ts, c, "the pin is at the checkpoint timestamp");
-    let id = files.allocate()?;
+    let id = files.allocate(nexdb_log::files::FileKind::System)?;
     let system = write_system_file(
         files.vfs(),
         id,
@@ -463,7 +470,7 @@ fn install_capture(
     let mut written = std::collections::BTreeMap::new();
     for r in &capture.reps {
         if let RepCapture::Write(root) = &r.decision {
-            let id = files.allocate()?;
+            let id = files.allocate(r.key.file_kind())?;
             files.before_read();
             let (file, buffered) =
                 persist::write_rep_file(files.vfs(), id, r.key, &capture.header, root)?;
@@ -475,64 +482,92 @@ fn install_capture(
 
     let (mut manifest, _rank) = lock_manifest(manifest_mutex);
     manifest.note_buffered(files.max_buffered());
-    let previous = manifest.current().clone();
-    let name = manifest_name(previous.n + 1);
-    let created: std::collections::BTreeSet<_> = files.created().iter().copied().collect();
-    let mut next = ManifestV2 {
-        n: 0,
-        checkpoint_ts: c,
-        next_file_id: previous.next_file_id,
-        system: SystemEntry {
-            replay_from: c,
-            file: Some(system),
-        },
-        tables: std::collections::BTreeMap::new(),
-        derived: std::collections::BTreeMap::new(),
+    // Phase 26 (ADR 0036 decision 2): the checkpoint is one edit computed against the current
+    // manifest, O(tables + representations + the dirty entries), without a clone of it.
+    let created: std::collections::BTreeSet<_> =
+        files.created().iter().map(|(id, _)| *id).collect();
+    let edit = {
+        let previous = manifest.current();
+        let name = manifest_name(previous.n);
+        let mut ops = vec![EditOp::Checkpoint {
+            checkpoint_ts: c,
+            system,
+        }];
+        // The derived map from the decisions, applied to the entries current at install time
+        // (only checkpoints write derived entries, and they are serialized); an entry of no
+        // captured representation is removed, as a full replacement did.
+        let mut fallbacks = 0;
+        for r in &capture.reps {
+            let state = match derived_entry(r, c, previous, &written) {
+                Ok(state) => state,
+                Err(reason) => {
+                    // An engine bug (only serialized checkpoints write derived entries and
+                    // `RepPersist`). Failing the checkpoint would make every later one fail
+                    // the same way and the WAL grow without bound (code review of item 5a,
+                    // L4), so release builds install kind 4 instead: it names no file and
+                    // holds no WAL, and `RepPersist` is cleared below, so the next attached
+                    // capture writes.
+                    fallbacks += 1; // counted (code review of item 5b, L2)
+                    debug_assert!(false, "{:?}: {reason}", r.key);
+                    DerivedState::RebuildRequired
+                }
+            };
+            check_derived_file(&name, r.key, state, previous, &created)?;
+            if previous.derived.get(&r.key) != Some(&state) {
+                ops.push(EditOp::Derived {
+                    key: r.key,
+                    state: Some(state),
+                });
+            }
+        }
+        for key in previous.derived.keys() {
+            if !capture.reps.iter().any(|r| r.key == *key) {
+                ops.push(EditOp::Derived {
+                    key: *key,
+                    state: None,
+                });
+            }
+        }
+        for t in &capture.tables {
+            // Carried forward: for a full-state table no mutation was committed in
+            // `(replay_from, C]` and `next_sequence` moves only with committed mutations, so
+            // its file is its state; for an LSM table every commit `≤ C` is in its runs. A
+            // ticket that keeps the WAL (an LSM table whose active memtable was not frozen at
+            // `C`, Phase 13b work item 9) is carried forward unchanged: the WAL after its
+            // `replay_from` still holds that memtable.
+            let edit = edits.remove(&t.id).unwrap_or(if t.ticket.keeps_wal {
+                ComponentEdit::RaiseReplayFrom {
+                    ts: Timestamp::ZERO,
+                    next_sequence: 0,
+                }
+            } else {
+                ComponentEdit::RaiseReplayFrom {
+                    ts: c,
+                    next_sequence: t.ticket.next_sequence,
+                }
+            });
+            let entry = edit
+                .apply(t.id, previous.tables.get(&t.id))
+                .map_err(|reason| corrupted(&name, format!("table {}: {reason}", t.id)))?;
+            check_full_state_file(&name, t.id, &entry, previous, &created)?;
+            if previous.tables.get(&t.id) != Some(&entry) {
+                ops.push(EditOp::Table { table: t.id, edit });
+            }
+        }
+        // A table missing from the capture (dropped) loses its entry, as a full replacement
+        // did.
+        for table in previous.tables.keys() {
+            if !capture.tables.iter().any(|t| t.id == *table) {
+                ops.push(EditOp::RemoveTable { table: *table });
+            }
+        }
+        (ManifestEdit::new(ops), fallbacks)
     };
-    // The derived map from the decisions, applied to the entries current at install time
-    // (only checkpoints write derived entries, and they are serialized).
-    for r in &capture.reps {
-        let state = match derived_entry(r, c, &previous, &written) {
-            Ok(state) => state,
-            Err(reason) => {
-                // An engine bug (only serialized checkpoints write derived entries and
-                // `RepPersist`). Failing the checkpoint would make every later one fail the
-                // same way and the WAL grow without bound (code review of item 5a, L4), so
-                // release builds install kind 4 instead: it names no file and holds no WAL,
-                // and `RepPersist` is cleared below, so the next attached capture writes.
-                manifest.note_derived_mismatch(); // counted (code review of item 5b, L2)
-                debug_assert!(false, "{:?}: {reason}", r.key);
-                DerivedState::RebuildRequired
-            }
-        };
-        check_derived_file(&name, r.key, state, &previous, &created)?;
-        next.derived.insert(r.key, state);
+    let (edit, fallbacks) = edit;
+    for _ in 0..fallbacks {
+        manifest.note_derived_mismatch();
     }
-    for t in &capture.tables {
-        // Carried forward: for a full-state table no mutation was committed in
-        // `(replay_from, C]` and `next_sequence` moves only with committed mutations, so its
-        // file is its state; for an LSM table every commit `≤ C` is in its runs. A ticket that
-        // keeps the WAL (an LSM table whose active memtable was not frozen at `C`,
-        // Phase 13b work item 9) is carried forward unchanged: the WAL after its
-        // `replay_from` still holds that memtable.
-        let edit = edits.remove(&t.id).unwrap_or(if t.ticket.keeps_wal {
-            ComponentEdit::RaiseReplayFrom {
-                ts: Timestamp::ZERO,
-                next_sequence: 0,
-            }
-        } else {
-            ComponentEdit::RaiseReplayFrom {
-                ts: c,
-                next_sequence: t.ticket.next_sequence,
-            }
-        });
-        let entry = edit
-            .apply(t.id, previous.tables.get(&t.id))
-            .map_err(|reason| corrupted(&name, format!("table {}: {reason}", t.id)))?;
-        check_full_state_file(&name, t.id, &entry, &previous, &created)?;
-        next.tables.insert(t.id, entry);
-    }
-    manifest.install(next)?;
+    let outcome = manifest.install_edit(&edit)?;
     *installed = true;
     for t in &capture.tables {
         t.table.durable.installed(&manifest.current().tables[&t.id]);
@@ -569,7 +604,9 @@ fn install_capture(
             _ => handle.clear(),
         }
     }
-    manifest.retire_replaced(&previous);
+    // Phase 26: the replaced system, table and index files, from the install's outcome (none
+    // of them is used in memory once replaced).
+    manifest.retire_queue().retire_all(outcome.unreferenced);
     manifest.cleanup();
     Ok(())
 }
@@ -632,7 +669,14 @@ pub(crate) fn check_derived_file(
         return Ok(());
     };
     let kind = key.file_kind();
-    if created.contains(&e.file.id) || current.files().any(|(k, f)| k == kind && f == e.file) {
+    // Phase 26: O(1), the representation's own current entry (a file is referenced once, so
+    // no other entry can name it).
+    let same = current
+        .derived
+        .get(&key)
+        .and_then(DerivedState::persisted)
+        .is_some_and(|c| c.file == e.file);
+    if created.contains(&e.file.id) || same {
         Ok(())
     } else {
         Err(corrupted(
@@ -750,7 +794,16 @@ pub(crate) fn check_full_state_file(
             manifest,
             format!("table {table}: full-state entry without a file"),
         )),
-        Some(f) if created.contains(&f.id) || current.files().any(|(_, g)| g == f) => Ok(()),
+        // Phase 26: O(1), the table's own current entry (a file is referenced once).
+        Some(f)
+            if created.contains(&f.id)
+                || current
+                    .tables
+                    .get(&table)
+                    .is_some_and(|c| c.files().any(|(_, g)| g == f)) =>
+        {
+            Ok(())
+        }
         Some(f) => Err(corrupted(
             manifest,
             format!(

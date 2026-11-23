@@ -216,6 +216,55 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
     Ok(segments)
 }
 
+/// The WAL segments of a database in memory (Phase 26, ADR 0036 decision 6), sorted by
+/// `first_commit_ts`: seeded by the writer's listing at create or recovery, appended at each
+/// rollover, and pruned by [`crate::Checkpointer::cleanup`], which deletes covered segments
+/// from it instead of listing the directory. A leaf lock: every hold is O(segments) at most,
+/// and nothing is locked under it.
+#[derive(Clone, Debug, Default)]
+pub struct SegmentList(Arc<Mutex<Vec<(Timestamp, String)>>>);
+
+impl SegmentList {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Timestamp, String)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A list holding `segments` (sorted here).
+    pub fn new(mut segments: Vec<(Timestamp, String)>) -> Self {
+        segments.sort();
+        Self(Arc::new(Mutex::new(segments)))
+    }
+
+    /// The segments, in order.
+    pub fn segments(&self) -> Vec<(Timestamp, String)> {
+        self.lock().clone()
+    }
+
+    fn push(&self, first_commit_ts: Timestamp) {
+        let mut list = self.lock();
+        let name = segment_name(first_commit_ts);
+        if !list.iter().any(|(_, n)| *n == name) {
+            list.push((first_commit_ts, name));
+            list.sort();
+        }
+    }
+
+    /// The segments whose successor starts at or below `replayed_after`: every record they
+    /// hold is at or below it (ADR 0018).
+    pub fn covered(&self, replayed_after: Timestamp) -> Vec<String> {
+        self.lock()
+            .windows(2)
+            .filter(|w| w[1].0 <= replayed_after)
+            .map(|w| w[0].1.clone())
+            .collect()
+    }
+
+    /// Forgets `names` (deleted).
+    pub fn remove(&self, names: &[String]) {
+        self.lock().retain(|(_, n)| !names.contains(n));
+    }
+}
+
 /// A CRC-valid frame's payload, total length and `synced_through` (zero before format 3).
 fn checked_frame<'d>(
     data: &'d [u8],
@@ -913,6 +962,8 @@ struct WalShared {
     spare_seq: AtomicU64,
     /// Rollovers that used a spare.
     spares_used: AtomicU64,
+    /// Phase 26: the database's segments, for cleanup without listing.
+    segments: SegmentList,
     /// Consecutive failed spare creations.
     spare_failures: AtomicU64,
     /// Calls of `SpareMaker::make` to skip before the next attempt (backoff).
@@ -1091,7 +1142,10 @@ impl WalWriter {
         let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous, preallocate)?;
         let handle: Arc<dyn SyncHandle> = file.sync_handle()?.into();
         let before = Timestamp::new(first_commit_ts.get().saturating_sub(1));
-        let shared = Arc::new(WalShared::default());
+        let shared = Arc::new(WalShared {
+            segments: SegmentList::new(list_segments(vfs.as_ref())?),
+            ..WalShared::default()
+        });
         shared.durable.store(before.get(), Ordering::Release);
         Ok(Self {
             vfs,
@@ -1108,6 +1162,13 @@ impl WalWriter {
             appended: Arc::default(),
             last: LastWrite::default(),
         })
+    }
+
+    /// The database's segments in memory (Phase 26): seeded by this writer's listing at
+    /// create, appended at each rollover; [`crate::Checkpointer::set_segments`] hands it to
+    /// cleanup.
+    pub fn segment_list(&self) -> SegmentList {
+        self.shared.segments.clone()
     }
 
     /// Encoded frame bytes appended so far (headers of new segments not counted).
@@ -1289,6 +1350,7 @@ impl WalWriter {
         self.header = header;
         self.len = HEADER_LEN as u64;
         self.frames = 0;
+        self.shared.segments.push(first_commit_ts);
         Ok(())
     }
 
