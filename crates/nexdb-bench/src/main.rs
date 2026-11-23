@@ -95,6 +95,8 @@ fn crash() {
         async_ratio,
         // Phase 20 exit 6: `--preallocate` preallocates the WAL segments.
         flag("--preallocate"),
+        // Phase 26 (item 26b/5): the backup stream runs unless `--no-backups`.
+        !flag("--no-backups"),
     );
     println!(
         "crash loop ({rows} rows, {storage:?}) in {:?}: {stats:#?}",
@@ -479,7 +481,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--copy]"
+                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--copy] [--no-backups]"
             );
             std::process::exit(2);
         }

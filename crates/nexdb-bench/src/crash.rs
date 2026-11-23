@@ -146,6 +146,17 @@ pub struct CrashStats {
     pub ordered_checked: usize,
     /// Phase 23: entries of those indexes checked.
     pub ordered_entries_checked: usize,
+    /// Phase 26 (item 26b/5): backups the driver started (the backup stream).
+    pub backups: usize,
+    /// Backups whose destination, crashed, opened as a complete backup and recovered to `T`
+    /// with the model's state at `T` (rows, indexes, side and `lines` tables).
+    pub backups_restored: usize,
+    /// Backups whose crashed destination `open` refused (`ManifestMissing` or `NotADatabase`:
+    /// an interrupted backup).
+    pub backups_refused: usize,
+    /// Halts that hit a backup: on the source (the driver's halt) and on the destination (the
+    /// stream's own halt).
+    pub backup_halts: [usize; 2],
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -215,6 +226,70 @@ fn assert_no_content_fallback(engine: &Engine) {
 }
 
 type Contents = HashMap<i64, (Arc<str>, Option<i64>)>;
+
+/// What a backup's restore must hold (Phase 26, item 26b/5): the model at `T`.
+struct BackupModel<'a> {
+    ts: Timestamp,
+    contents: Contents,
+    side: BTreeMap<i64, (i64, i64)>,
+    lines: &'a BTreeMap<i64, LineWrite>,
+}
+
+/// The crash loop's tables a restore is checked on.
+#[derive(Clone, Copy)]
+struct LoopTables<'a> {
+    rows: i64,
+    items_id: nexdb_core::IndexId,
+    side: SideTables,
+    lines: nexdb_core::TableId,
+    ddl: &'a [nexdb_core::TableId],
+    ordered: &'a [nexdb_core::IndexId],
+}
+
+/// Phase 26 (item 26b/5, exit 8's crash safety): crashes `dest` and opens it. It is refused as
+/// an interrupted backup (`ManifestMissing` or `NotADatabase`; only if the backup failed), or
+/// it is a complete backup: recovered to exactly `T`, with the model's rows, representations,
+/// side and `lines` tables, and ready ordered indexes equal to fresh builds.
+fn check_backup_restore(
+    dest: &SimVfs,
+    crash_seed: u64,
+    config: impl Fn(&SimVfs) -> EngineConfig,
+    succeeded: bool,
+    model: &BackupModel<'_>,
+    t: LoopTables<'_>,
+    stats: &mut CrashStats,
+) {
+    let crashed = dest.crash(crash_seed);
+    let restored = match Engine::open(Arc::new(crashed.clone()), config(&crashed)) {
+        Ok(engine) => engine,
+        Err(Error::ManifestMissing | Error::NotADatabase) if !succeeded => {
+            stats.backups_refused += 1;
+            return;
+        }
+        Err(e) => panic!("open of a backup (succeeded: {succeeded}): {e:?}"),
+    };
+    assert_eq!(restored.visible_ts(), model.ts, "the restore recovers T");
+    assert_no_content_fallback(&restored);
+    assert_eq!(
+        engine_contents(&restored),
+        model.contents,
+        "restore at {}",
+        model.ts
+    );
+    check_representations(&restored, &model.contents);
+    check_items_id_index(&restored, t.items_id, t.rows, &model.contents);
+    check_side_tables(&restored, t.side, &model.side);
+    check_lines(&restored, t.lines, model.lines);
+    let (n, _) = check_ordered_indexes(&restored, t.ddl);
+    assert!(
+        n >= t.ordered.len()
+            && t.ordered
+                .iter()
+                .all(|i| restored.begin_read_only().index_readable(*i)),
+        "the setup's ordered indexes are ready in the restore"
+    );
+    stats.backups_restored += 1;
+}
 
 fn apply(contents: &mut Contents, changes: &[Change]) {
     for (key, change) in changes {
@@ -1216,7 +1291,7 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
 ///
 /// On any recovery or content divergence.
 pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStorage) -> CrashStats {
-    crash_loop_durability(rows, iterations, seed, storage, 0.0, false)
+    crash_loop_durability(rows, iterations, seed, storage, 0.0, false, false)
 }
 
 /// Acknowledged commits not yet known durable (Phase 20): folded into the contents once
@@ -1239,7 +1314,10 @@ impl Unsynced {
 /// order between the last commit known durable (every acknowledged `Sync` commit included) and
 /// the last acknowledged one (or the in-flight one), and the contents equal that prefix's.
 /// Unsynced `Async` frames make torn groups (several unsynced frames in the last segment).
-/// With `preallocate`, WAL segments are preallocated zero-filled (Phase 20 exit 6).
+/// With `preallocate`, WAL segments are preallocated zero-filled (Phase 20 exit 6). With
+/// `backups` (Phase 26 item 26b/5), the backup stream runs: backups into a second file system
+/// at random points, halted on either side, each crashed destination refused or recovered to
+/// the model at `T`.
 ///
 /// # Panics
 ///
@@ -1252,6 +1330,7 @@ pub fn crash_loop_durability(
     storage: RowStorage,
     async_ratio: f64,
     preallocate: bool,
+    backups: bool,
 ) -> CrashStats {
     let lsm = storage.is_lsm();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
@@ -1283,6 +1362,8 @@ pub fn crash_loop_durability(
     // Phase 21: which driver commits also write the side table; a separate stream, so the
     // driver's own choices stay as they were.
     let mut side_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5151_dead_beef);
+    // Phase 26 (item 26b/5): the backup stream's own random stream.
+    let mut backup_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x26_bac0_0b5e);
     // The side table's writes by commit timestamp, acknowledged or in flight; after a
     // recovery, those at or below its `visible_ts` (review of items 5–6: inserts, updates of
     // `v` and `w`, deletes).
@@ -1437,6 +1518,62 @@ pub fn crash_loop_durability(
                 checked = engine.checkpoint_stats().installs;
                 stats.installs_checked += 1;
                 stats.checkpoints += 1;
+            }
+            // Phase 26 (item 26b/5): the backup stream, on its own random stream. A backup into
+            // a second file system, halted on either side: the driver's halt may land in it,
+            // and half of the backups also halt their destination. The crashed destination is
+            // refused or recovers to the model at `T` (`check_backup_restore`).
+            if backups && backup_rng.random_bool(0.01) && !engine.poisoned() && !vfs.halted() {
+                stats.backups += 1;
+                let dest = SimVfs::new(backup_rng.random());
+                if backup_rng.random_bool(0.5) {
+                    dest.halt_after(backup_rng.random_range(0..200));
+                }
+                let result =
+                    engine.backup(Arc::new(dest.clone()), nexdb_txn::BackupOptions::default());
+                if vfs.halted() {
+                    stats.backup_halts[0] += 1;
+                }
+                if dest.halted() {
+                    stats.backup_halts[1] += 1;
+                }
+                match &result {
+                    Ok(report) => assert_eq!(report.backup_ts, acknowledged, "T"),
+                    Err(_) if vfs.halted() || dest.halted() => {}
+                    Err(e) => panic!("backup: {e:?}"),
+                }
+                // The seal synced the WAL through `T`.
+                unsynced.fold(&mut contents, engine.durable_ts());
+                let mut at_t = contents.clone();
+                for c in &unsynced.0 {
+                    apply(&mut at_t, &c.changes);
+                }
+                let model = BackupModel {
+                    ts: acknowledged,
+                    contents: at_t,
+                    side: side_state(&side_writes),
+                    lines: &line_writes,
+                };
+                let tables = LoopTables {
+                    rows,
+                    items_id,
+                    side: side_tables,
+                    lines,
+                    ddl: &ddl_tables,
+                    ordered: &ordered,
+                };
+                check_backup_restore(
+                    &dest,
+                    backup_rng.random(),
+                    |v| crash_config(storage, preallocate, v),
+                    result.is_ok(),
+                    &model,
+                    tables,
+                    &mut stats,
+                );
+                if vfs.halted() || engine.poisoned() {
+                    break 'run;
+                }
             }
             let mut tx = engine.begin();
             let mut changes = Vec::new();
@@ -2274,6 +2411,180 @@ pub fn build_crash_points(
                 );
             }
             Err(e) => panic!("build after recovery at k = {k}: {e:?}"),
+        }
+    }
+    stats
+}
+
+/// Outcomes of [`backup_crash_points`].
+#[derive(Debug, Default)]
+pub struct BackupCrashStats {
+    /// Crash points run, by the side halted: the source, the destination.
+    pub crashes: [usize; 2],
+    /// Crashed destinations that opened as complete backups at `T` (the halt came after the
+    /// manifest's synced entry, or the sweep's last run).
+    pub complete: usize,
+    /// Crashed destinations `open` refused as interrupted backups.
+    pub refused: usize,
+    /// Operations of one uninterrupted backup on each side (the sweeps' ranges).
+    pub backup_ops: [u64; 2],
+    /// Source recoveries that kept the commit the hook had in flight at the halt.
+    pub in_flight_kept: usize,
+    /// Commits the hook made between exports, acknowledged.
+    pub hook_commits: usize,
+}
+
+/// Phase 26 (item 26b/5, exit 8's crash safety; as [`build_crash_points`]): from one fixture
+/// (`rows` loaded `items` and a small table `bk`, checkpointed with flushes, then four `bk`
+/// commits after each open, so the backup has runs and a WAL tail), each run halts the
+/// **source** after `k` operations of one backup (first sweep), or the **destination** (second
+/// sweep), while a backup hook commits a `bk` row before every export (above `T`). Then:
+/// - the crashed destination is refused at open (`ManifestMissing` or `NotADatabase`; only if
+///   the backup failed) or recovers to exactly `T` with the rows of both tables at `T`;
+/// - the crashed source recovers every acknowledged commit (all `Sync`), and at most the one
+///   in flight, with `items` unchanged.
+///
+/// `k` sweeps each side's operations of one uninterrupted backup in steps of `stride`.
+///
+/// # Panics
+///
+/// On any recovery or content divergence.
+pub fn backup_crash_points(
+    rows: i64,
+    storage: RowStorage,
+    stride: u64,
+    seed: u64,
+) -> BackupCrashStats {
+    type HookState = Arc<std::sync::Mutex<(i64, bool)>>;
+    const HOOK_KEYS: i64 = 100;
+    let config = |vfs: &SimVfs| crash_config(storage, false, vfs);
+    let fixture = SimVfs::new(seed);
+    let bk = {
+        let engine = Engine::create(Arc::new(fixture.clone()), config(&fixture)).expect("create");
+        engine
+            .create_table(crate::data::items_table())
+            .expect("table");
+        let (bk, _) = engine.create_table(small_table("bk")).expect("bk");
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        crate::data::load(&engine, &mut rng, &Zipf::default(), rows, 100).expect("load");
+        engine.checkpoint_flushing().expect("checkpoint");
+        bk
+    };
+    let fixture = fixture.crash(0);
+    let bk_row = |k: i64| nexdb_core::Row::new(vec![Value::Int64(k), Value::Int64(k)]);
+    let keys = |engine: &Engine| -> Vec<i64> {
+        engine
+            .begin_read_only()
+            .scan(bk)
+            .expect("scan bk")
+            .into_iter()
+            .map(|(_, r)| match r.values()[0] {
+                Value::Int64(k) => k,
+                ref v => panic!("bk key {v:?}"),
+            })
+            .collect()
+    };
+    let mut stats = BackupCrashStats::default();
+    for side in 0..2 {
+        let mut k = 0;
+        loop {
+            let vfs = fixture.crash(0);
+            let engine = Engine::open(Arc::new(vfs.clone()), config(&vfs)).expect("open fixture");
+            for key in 0..4 {
+                let mut tx = engine.begin();
+                tx.insert(bk, bk_row(key)).expect("insert");
+                tx.commit().expect("commit");
+            }
+            let t = engine.visible_ts();
+            let items = engine.begin_read_only().scan(ITEMS).expect("scan");
+            let before = keys(&engine);
+            let state: HookState = Arc::new(std::sync::Mutex::new((0, false)));
+            let hook_state = state.clone();
+            engine.set_backup_hook(Some(Arc::new(move |e, point| {
+                if !matches!(point, nexdb_txn::BackupPoint::Export(_)) {
+                    return;
+                }
+                let mut s = hook_state.lock().expect("hook state");
+                if s.1 || e.poisoned() {
+                    return;
+                }
+                let mut tx = e.begin();
+                if tx.insert(bk, bk_row(HOOK_KEYS + s.0)).is_err() {
+                    return;
+                }
+                match tx.commit() {
+                    Ok(_) => s.0 += 1,
+                    Err(Error::CommitOutcomeUnknown) => s.1 = true,
+                    Err(_) => {}
+                }
+            })));
+            let dest = SimVfs::new(seed ^ k);
+            let start = [vfs.ops(), dest.ops()];
+            if side == 0 {
+                vfs.halt_after(k);
+            } else {
+                dest.halt_after(k);
+            }
+            let result = engine.backup(Arc::new(dest.clone()), nexdb_txn::BackupOptions::default());
+            engine.set_backup_hook(None);
+            let used = [vfs.ops() - start[0], dest.ops() - start[1]];
+            let halted = if side == 0 {
+                vfs.halted()
+            } else {
+                dest.halted()
+            };
+            if let Err(e) = &result {
+                assert!(halted, "a backup fails only at the halt (k = {k}): {e:?}");
+            }
+            // The destination: refused, or complete at `T`.
+            let crashed = dest.crash(seed ^ k);
+            match Engine::open(Arc::new(crashed.clone()), config(&crashed)) {
+                Ok(restored) => {
+                    assert_eq!(restored.visible_ts(), t, "the restore recovers T (k = {k})");
+                    assert_eq!(
+                        restored.begin_read_only().scan(ITEMS).expect("scan"),
+                        items,
+                        "items at T (k = {k})"
+                    );
+                    assert_eq!(keys(&restored), before, "bk at T (k = {k})");
+                    stats.complete += 1;
+                }
+                Err(Error::ManifestMissing | Error::NotADatabase) if result.is_err() => {
+                    stats.refused += 1;
+                }
+                Err(e) => panic!("open of the backup (side {side}, k = {k}): {e:?}"),
+            }
+            // The source: every acknowledged commit, and at most the one in flight.
+            let (acked, in_flight) = *state.lock().expect("hook state");
+            stats.hook_commits += usize::try_from(acked).expect("count");
+            drop(engine);
+            let recovered = vfs.crash(seed ^ k ^ 1);
+            let source = Engine::open(Arc::new(recovered.clone()), config(&recovered))
+                .unwrap_or_else(|e| panic!("source recovery (side {side}, k = {k}): {e:?}"));
+            let got = source.visible_ts().get() - t.get();
+            let acked_u = u64::try_from(acked).expect("count");
+            assert!(
+                got == acked_u || (in_flight && got == acked_u + 1),
+                "source recovered {got} hook commits, {acked} acknowledged (k = {k})"
+            );
+            if got > acked_u {
+                stats.in_flight_kept += 1;
+            }
+            let mut want = before.clone();
+            want.extend(HOOK_KEYS..HOOK_KEYS + i64::try_from(got).expect("count"));
+            assert_eq!(keys(&source), want, "source bk (k = {k})");
+            assert_eq!(
+                source.begin_read_only().scan(ITEMS).expect("scan"),
+                items,
+                "source items (k = {k})"
+            );
+            if !halted {
+                assert!(result.is_ok(), "an uninterrupted backup succeeds");
+                stats.backup_ops[side] = used[side];
+                break;
+            }
+            stats.crashes[side] += 1;
+            k += stride;
         }
     }
     stats

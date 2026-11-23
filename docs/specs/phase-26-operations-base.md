@@ -1225,7 +1225,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Reviewed (notes 45–50) | `775033f`, the review fix of 26b/1–2 |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Implemented (notes 51–55) | |
 | 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Implemented (notes 56–59; `backup-pd` cut, note 26) | |
-| 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Pending | |
+| 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Implemented (notes 60–64) | |
 | 26b/6 | Measurement: `p26-post-1..3` (plus the control if needed); `docs/experiments/phase-26-results.md` | Exits 4, 8 (GCP part) and 9 met, or each miss recorded | 26b/5 | Pending | |
 
 **Size.** Non-mechanical estimates per item (code and the main tests), mechanical lines separate:
@@ -2119,6 +2119,79 @@ Clarifications made during implementation (added by implementation commits).
     180 non-mechanical lines (≈ 470 inserted at the middle ratio 2.6): 350 in the command's
     module (about a third doc comments and the report's lines), 40 in the test, 40 in `main`,
     the anatomy and the seal.
+60. **Item 26b/5, the backup stream** (`crates/nexdb-bench/src/crash.rs`,
+    `crash_loop_durability`'s `backups`). On its own random stream (so the driver's other choices
+    stay as they were), each round of the driver starts a backup with probability 0.01, if the
+    engine is not poisoned and the source has not halted. The destination is a new `SimVfs`;
+    half of the backups also halt it after 0–199 of its operations. The driver's own halt may
+    land in the backup (its seal, listing and exports are source operations).
+    - **`T`:** the driver is single-threaded, so nothing is in flight: a backup that succeeds
+      must report `T` = the last acknowledged commit (asserted). A failure is allowed only if a
+      side halted.
+    - **The model at `T`:** the contents folded at `durable_ts` (the seal synced the WAL) plus
+      every unsynced acknowledged commit, the side table's state and the `lines` writes.
+    - **The restore** (`check_backup_restore`): the destination is crashed (pending directory
+      entries applied at random) and opened. A refusal with `ManifestMissing` or `NotADatabase`
+      is accepted only for a backup that failed (`backups_refused`). Otherwise it must recover
+      to exactly `T` with no content fallback, and with the model's `items` rows, both `items`
+      indexes, side table, `lines` table and ready ordered indexes equal to fresh builds, the
+      setup's two among them (`backups_restored`). The checks are the ones every recovery of the
+      loop runs.
+    - A halt of the source in the backup ends the round like any other halt; the source then
+      recovers through the loop's usual checks. `backup_halts` counts the halts on each side.
+61. **Item 26b/5, the stream is opt-in in the library and on in the campaigns** (decided by
+    agent judgment; the coordinator may reverse it). The stream's seals and exports change the
+    driver's operation counts and its WAL segments, so with the stream on every pinned seed of
+    `tests/crash_loop.rs` lost a path (`crash_loop_recovers_every_time` its `A + 1` recovery,
+    the three async loops their lost `Async` suffix or torn group). Re-pinning six seeds
+    would also take the stream's seals out of the async paths they pin. So
+    `crash_loop_durability` takes `backups: bool`: the existing tests and `crash_loop_with`
+    pass `false` and keep their seeds, `nexdb-experiment crash` runs the stream unless
+    `--no-backups` (so every campaign has it), and the new test
+    `crash_loop_with_backup_stream` (LSM, half `Async`, 1 000 rows, 4 iterations; 44 s in debug)
+    runs it on seed 10. That was the first of a `release-checked` search from 1 whose driver
+    halt lands in a backup: 10 restores, 2 refusals, one halt on each side. Of seeds 1–12 at
+    1 000 rows, only seed 10 had a source halt in a backup; of 1–30 at 300 rows, none had one.
+    The source side is covered deterministically by `backup_crash_points` (note 62).
+62. **Item 26b/5, `backup_crash_points`** (`crash.rs`; test `backup_crash_points` in
+    `tests/crash_loop.rs`, on all three storages, seed 26 or `NEXDB_SEED`). It works like
+    `build_crash_points`. The fixture is 400 loaded `items` rows and a small table `bk`,
+    checkpointed with flushes. Each run opens a crash of the fixture, commits four `bk` rows (a
+    WAL tail after the replay point) and records the rows of both tables and `T`. Then it runs
+    one backup whose hook commits a `bk` row before every export, above `T`. The first sweep
+    halts the **source** after `k` operations, the second the **destination**; `k` runs from 0
+    until a backup is not halted.
+    - Each crashed destination is refused (only if the backup failed) or recovers to exactly
+      `T`, with both tables' rows at `T`, ids included.
+    - Each crashed source recovers every acknowledged hook commit and at most the one in flight
+      (`CommitOutcomeUnknown`), with `items` unchanged.
+    - Observed (debug, seed 26): source and destination sweeps of 20 and 18 operations on the
+      reference storage, 38 and 36 on LSM and column-primary storage, a crash point before each
+      operation and one after the last. Reference: 5 complete, 37 refused, 94 hook commits;
+      LSM and column: 4 complete, 74 refused, 418 hook commits; 3 recoveries per storage kept
+      the hook's commit in flight. The test asserts the sweep lengths (`backup_ops + 1` crash
+      points per side), refusals, more than two complete restores, and hook commits.
+    - **Mutation:** without the destination's `sync_dir` after the manifest (step 6), the test
+      fails: a backup reported as succeeded opens as `ManifestMissing` after the crash.
+63. **Item 26b/5, the 300-run crash campaign, size and checks.** `release-checked`, seeds
+    1800–1849 × reference, LSM and column-primary storage × 0 % and 50 % `Async`, `--rows 300
+    --iterations 2`, backup stream on: **300 of 300 passed** in 437 s. The runs started 1 756
+    backups: 1 278 crashed destinations recovered to the model at `T`, 478 were refused as
+    interrupted backups, and halts landed in 51 backups on the source side and 438 on the
+    destination side.
+    **Size:** the item inserts 375 lines under `crates/` (4 deleted), against the estimate of
+    300 non-mechanical lines (≈ 780 inserted at 2.6): 310 in `crash.rs` (the stream, the
+    restore check, `backup_crash_points`), 60 in the tests.
+64. **Item 26b/5, checks, and a race in a 26b/1 test.** Definition of done before the commit:
+    fmt, clippy, check-disallowed, nextest (1 326 tests), doctests, loom, the docs and
+    `NEXDB_LSM_TINY=1` passed. The `NEXDB_STORAGE=column` run failed one test,
+    `owned_txns_cross_threads` (`tests/sessions.rs`): a writer saw 60 rows in "the snapshot of
+    its begin", not 10. **The test raced, not the engine:** each writer's transaction was begun
+    inside the `map` that also spawned the previous writer's thread, so writer `w` could begin
+    after writers below it had committed (60 = 10 + 2 × 25). It failed 1 in 300 runs alone on
+    both storages, and 1 in 600 with `nexdb-txn` at `89af2ce`, so it predates this item. The
+    fix begins all four transactions before the first thread starts (0 failures in 1 500
+    runs); then the column run was repeated and passed.
 70. **Item 26a/4 follow-up, the explicit idle mark** (coordinator's analysis after the review;
     `checkpoint_capture.rs`, `LsmAuthority::mark_explicit_idle`, `tree_activity`). Rule 4 and
     the known limit promise that a fully idle database reclaims at an explicit

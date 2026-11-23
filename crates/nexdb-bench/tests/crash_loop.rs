@@ -287,7 +287,7 @@ fn async_crash_loops(
         .and_then(|v| v.parse().ok())
         .unwrap_or(seeds);
     let run = |s| {
-        let stats = crash_loop_durability(300, 2, s, storage, 0.5, preallocate);
+        let stats = crash_loop_durability(300, 2, s, storage, 0.5, preallocate, false);
         assert_eq!(stats.iterations, 2);
         stats
     };
@@ -458,4 +458,62 @@ fn crashes_in_every_build_step() {
         orphans_deleted > 0,
         "recoveries deleted the crashed builds' spills"
     );
+}
+
+/// Phase 26 item 26b/5 (exit 8's crash safety): a halt at every operation of one backup, on
+/// the source and on the destination, on every storage. Each crashed destination is refused as
+/// an interrupted backup or recovers to exactly `T`; each crashed source recovers its
+/// acknowledged commits (the hook's, made between exports) and at most the one in flight.
+#[test]
+fn backup_crash_points() {
+    let seed = std::env::var("NEXDB_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(26);
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        let stats = nexdb_bench::crash::backup_crash_points(400, storage, 1, seed);
+        eprintln!("{storage:?}: {stats:?}");
+        assert!(
+            stats.crashes[0] > 0 && stats.crashes[1] > 0,
+            "both sides halted: {stats:?}"
+        );
+        // A halt before each operation of each side (stride 1), and one right after the
+        // last (`k` = the operations: the backup completes, the next operation would fail).
+        assert_eq!(
+            [stats.crashes[0] as u64, stats.crashes[1] as u64],
+            stats.backup_ops.map(|n| n + 1),
+            "{stats:?}"
+        );
+        assert!(stats.refused > 0 && stats.complete > 2, "{stats:?}");
+        assert!(stats.hook_commits > 0, "{stats:?}");
+    }
+}
+
+/// Phase 26 item 26b/5: the crash loop with its backup stream (LSM storage, half the commits
+/// `Async`): backups into a second file system at random points, the driver's halt landing in
+/// one and the stream's own halts in the destinations; each crashed destination was refused as
+/// an interrupted backup or recovered to the model at `T` (asserted inside the loop). Seed 10
+/// is the first of a `release-checked` search from 1 (2026-11-23) whose driver halt lands in a
+/// backup (10 restores, 2 refusals, one halt on each side); `backup_crash_points` covers every
+/// operation of both sides deterministically.
+#[test]
+fn crash_loop_with_backup_stream() {
+    let seed = seed::env_seed().unwrap_or(10);
+    let stats = crash_loop_durability(1_000, 4, seed, nexdb_txn::RowStorage::Lsm, 0.5, false, true);
+    eprintln!("{stats:#?}");
+    assert_eq!(stats.iterations, 4);
+    assert!(
+        stats.backups_restored > 0 && stats.backups_refused > 0,
+        "{stats:?}"
+    );
+    if seed::env_seed().is_none() {
+        assert!(
+            stats.backup_halts[0] > 0 && stats.backup_halts[1] > 0,
+            "halts on both sides of a backup: {stats:?}"
+        );
+    }
 }
