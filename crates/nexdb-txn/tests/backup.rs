@@ -171,7 +171,7 @@ fn equals_snapshot(executor: &Arc<ThreadExecutor>, seed: u64) {
                         let _ = e.lsm_freeze(t);
                         let _ = e.lsm_flush(t);
                     }
-                    let _ = e.checkpoint();
+                    e.checkpoint().expect("the hold's checkpoint");
                     return;
                 }
                 if !matches!(point, BackupPoint::Export(_)) {
