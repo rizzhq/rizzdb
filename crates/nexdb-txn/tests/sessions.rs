@@ -90,10 +90,12 @@ fn owned_txns_cross_threads() {
     seed_tx.commit().unwrap();
     let before = model.clone();
     let reader = s.begin_read_only().unwrap();
-    // Four writers, each with a transaction begun here and moved to its thread.
-    let writers: Vec<_> = (1..=4i64)
-        .map(|w| {
-            let tx = s.begin().unwrap();
+    // Four writers, each with a transaction begun here and moved to its thread. All four
+    // begin before the first thread starts, so none can see another's commit.
+    let txns: Vec<_> = (1..=4i64).map(|w| (w, s.begin().unwrap())).collect();
+    let writers: Vec<_> = txns
+        .into_iter()
+        .map(|(w, tx)| {
             std::thread::spawn(move || {
                 let mut tx = tx;
                 assert_eq!(contents(&tx, t).len(), 10, "the snapshot of its begin");
