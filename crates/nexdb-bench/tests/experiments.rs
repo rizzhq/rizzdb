@@ -530,7 +530,13 @@ fn latency_by_commits_reports_counts_and_sources() {
 /// state and names its runs.
 #[test]
 fn lsm_reads_unsettled_completes() {
-    let reports = experiments::lsm_reads_with(5_000, 200, 1, nexdb_txn::RowStorage::Lsm, true);
+    let reports = experiments::lsm_reads_with(
+        5_000,
+        200,
+        1,
+        nexdb_txn::RowStorage::Lsm,
+        experiments::Unsettled::Updates,
+    );
     assert_eq!(reports.len(), 2);
     assert!(
         reports[0].run.ends_with("cold unsettled"),
@@ -540,6 +546,27 @@ fn lsm_reads_unsettled_completes() {
     let by_key = &reports[0].reads["point by key"];
     assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON);
     // Unsettled: the reads see a non-empty level 0 (no settle, no flushing checkpoint).
+    assert!(reports[0].shape.0[0] > 0, "{:?}", reports[0].shape);
+}
+
+/// Spec note 71: `lsm-reads --unsettled-updates 3` reads several flushed rounds of updates in
+/// level 0 and names its runs.
+#[test]
+fn lsm_reads_unsettled_updates_completes() {
+    let reports = experiments::lsm_reads_with(
+        5_000,
+        200,
+        1,
+        nexdb_txn::RowStorage::Lsm,
+        experiments::Unsettled::FlushedUpdates(3),
+    );
+    assert!(
+        reports[0].run.ends_with("cold unsettled-updates 3"),
+        "{}",
+        reports[0].run
+    );
+    let by_key = &reports[0].reads["point by key"];
+    assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON);
     assert!(reports[0].shape.0[0] > 0, "{:?}", reports[0].shape);
 }
 

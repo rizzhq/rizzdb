@@ -3,7 +3,8 @@
 //! table reclaims its space once it is idle by volume, while a tree that keeps flushing, or is
 //! written once per 1.05 × `checkpoint_wal_bytes`, makes no idle push-down, and a 2.1 C trickle
 //! stays within the cost limit; a flush that writes no run into a tree leaves its idle mark;
-//! storage steps of a delete-heavy level 0 terminate within the work bound.
+//! storage steps of a delete-heavy level 0 terminate within the work bound. An explicit
+//! `checkpoint_flushing` marks quiet trees idle once (spec note 70).
 
 #![allow(clippy::unwrap_used)]
 
@@ -411,6 +412,101 @@ fn idle_mark_ignores_other_trees_flushes() {
     let s = e.lsm_status(t).unwrap();
     assert_eq!(s.row_runs[0], 0, "then the row tree: {s:?}");
     assert_eq!(e.lsm_stats().idle_push_downs, 2);
+    assert_eq!(live(&e, t), 180);
+}
+
+/// The tombstones in `t`'s row runs (every level).
+fn row_tombstones(e: &Engine, t: TableId) -> u64 {
+    e.lsm_row_runs(t)
+        .unwrap()
+        .iter()
+        .map(|r| r.props().tombstones)
+        .sum()
+}
+
+/// Spec note 70 (26a/4 follow-up, ADR 0037 rule 4): an explicit `checkpoint_flushing` marks a
+/// quiet tree idle although its own flushes just reset the volume mark, so the next storage
+/// steps push a delete-heavy level 0 down without other traffic and without the cost limit:
+/// level 0 is empty and no tombstone is left at the base level. Failed before the note: the
+/// checkpoint's flushes made both trees "just flushed", and the level-0 runs stayed.
+#[test]
+fn flushing_checkpoint_reclaims_a_quiet_tree() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(47);
+        let e = Engine::create(shared(&vfs), config(storage, small())).unwrap();
+        let t = filled(&e, "t", 300);
+        delete(&e, t, 0..240);
+        e.checkpoint_flushing().unwrap();
+        settle(&e);
+        let s = e.lsm_status(t).unwrap();
+        eprintln!("{storage:?}: {s:?}");
+        assert_eq!(
+            (s.row_runs[0], s.key_runs[0]),
+            (0, 0),
+            "{storage:?}: level 0 pushed down: {s:?}"
+        );
+        assert_eq!(e.lsm_stats().idle_push_downs, 2, "one per tree");
+        assert_eq!(
+            row_tombstones(&e, t),
+            0,
+            "{storage:?}: dropped at the base level"
+        );
+        assert_eq!(live(&e, t), 60);
+        // Consumed: a later delete's flush waits in level 0 again.
+        delete(&e, t, 240..250);
+        e.lsm_freeze(t).unwrap();
+        e.lsm_flush(t).unwrap();
+        settle(&e);
+        let s = e.lsm_status(t).unwrap();
+        assert_eq!((s.row_runs[0], s.key_runs[0]), (1, 1), "{storage:?}: {s:?}");
+        assert_eq!(e.lsm_stats().idle_push_downs, 2);
+    }
+}
+
+/// Spec note 70: a plain `checkpoint()` (the checkpoint task's kind) sets no idle mark, so the
+/// gated write-amplification paths are unchanged: a just-flushed delete-heavy level 0 waits.
+#[test]
+fn plain_checkpoint_does_not_mark_idle() {
+    let vfs = SimVfs::new(48);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, small())).unwrap();
+    let t = filled(&e, "t", 300);
+    delete(&e, t, 0..240);
+    e.lsm_freeze(t).unwrap();
+    e.lsm_flush(t).unwrap();
+    e.checkpoint().unwrap();
+    settle(&e);
+    let s = e.lsm_status(t).unwrap();
+    assert_eq!((s.row_runs[0], s.key_runs[0]), (1, 1), "{s:?}");
+    assert_eq!(e.lsm_stats().idle_push_downs, 0);
+    assert!(row_tombstones(&e, t) >= 240);
+}
+
+/// Spec note 70: the explicit mark expires per tree at the tree's next write (its traffic
+/// flag) or flush. After the checkpoint an update writes the row tree only: the key tree (no
+/// traffic) is pushed down, the row tree is not, and the update's flush leaves the row tree's
+/// level 0 waiting.
+#[test]
+fn explicit_idle_mark_expires_at_the_next_write_or_flush() {
+    let vfs = SimVfs::new(49);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, small())).unwrap();
+    let t = filled(&e, "t", 300);
+    delete(&e, t, 0..120);
+    e.checkpoint_flushing().unwrap();
+    update(&e, t, 200, 1);
+    settle(&e);
+    let s = e.lsm_status(t).unwrap();
+    assert_eq!(
+        (s.row_runs[0], s.key_runs[0]),
+        (1, 0),
+        "the written row tree waits, the key tree is pushed down: {s:?}"
+    );
+    assert_eq!(e.lsm_stats().idle_push_downs, 1);
+    e.lsm_freeze(t).unwrap();
+    e.lsm_flush(t).unwrap();
+    settle(&e);
+    let s = e.lsm_status(t).unwrap();
+    assert_eq!(s.row_runs[0], 2, "the row tree's mark expired: {s:?}");
+    assert_eq!(e.lsm_stats().idle_push_downs, 1);
     assert_eq!(live(&e, t), 180);
 }
 

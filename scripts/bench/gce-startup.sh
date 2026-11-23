@@ -166,6 +166,9 @@ suite_ops() {
   run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
     --representations index
   run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  # Spec note 71 (reported, not gated): six flushed rounds of updates left in level 0.
+  run_cmd lsm-reads-unsettled-updates "$BIN/nexdb-experiment" lsm-reads --rows 1000000 \
+    --ops 20000 --unsettled-updates 6
   run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
 }
 

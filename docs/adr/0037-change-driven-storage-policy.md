@@ -143,3 +143,15 @@ the default `l0_overlap_ratio` is **2**. Its maximum is at most 8, so the gate p
 adversarial streams cost 6.2–9.4 rewrites per byte at ratio 2 (6.2–10.5 over the three ratios;
 reported, not gated). Decisions 1 to 3 are recorded in ADR 0014 (decisions 4 and 9) and ADR
 0017 (the flushing bullet) as amendment notes there.
+
+## Implementation note (Phase 26 item 26a/4 follow-up, 2026-11-23)
+
+The consequence "a fully idle database reclaims at … an explicit flushing checkpoint" did not
+hold: `checkpoint_flushing`'s own flushes reset the trees' idle marks, so rule 4's idle
+push-down never followed it. An explicit `checkpoint_flushing` now marks every tree without
+traffic **explicitly idle**: idle without the volume interval and the cost limit, until the
+tree's next run-writing flush, its next write, or its next idle push-down from level 0, which
+consumes the mark (one cost-limit-free push-down per call and quiet tree). The checkpoint task's
+plain checkpoints do not mark, so the gated write-cost paths are unchanged; the index build's
+internal flushing checkpoint counts (rare, at most one push-down per quiet tree). Spec
+implementation note 70.

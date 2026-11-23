@@ -907,6 +907,19 @@ struct CompactionState {
     retry_at: MonoTime,
 }
 
+/// The idle marks of a table's trees (ADR 0037 rule 4; behind `LsmAuthority::flush_marks`).
+#[derive(Debug, Default)]
+struct IdleMarks {
+    /// Per tree, the WAL append counter at its last run-writing flush install (absent: 0).
+    flushed: std::collections::HashMap<Tree, u64>,
+    /// Phase 26 (26a/4 follow-up, spec note 70): the trees an explicit
+    /// `Engine::checkpoint_flushing` marked idle. Such a tree counts as idle without the
+    /// volume interval and the cost limit until its next run-writing flush, its next write
+    /// (the traffic flag, seen by its next pick) or its next idle push-down from level 0,
+    /// which consumes the mark: one bypass per explicit checkpoint.
+    explicit: HashSet<Tree>,
+}
+
 /// `backoff × 2^(failures − 1)` after `now`.
 pub(crate) fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
     let factor = 1u32 << failures.saturating_sub(1).min(16);
@@ -1121,7 +1134,7 @@ pub(crate) struct LsmAuthority {
     /// write into a memtable needs no mark of its own: while its entry is in a memtable the
     /// traffic flag is set, and the flush that takes it out sets a later mark. In memory, so
     /// it resets at open. A leaf mutex.
-    flush_marks: std::sync::Mutex<std::collections::HashMap<Tree, u64>>,
+    flush_marks: std::sync::Mutex<IdleMarks>,
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
     task_dead: AtomicBool,
@@ -2529,9 +2542,20 @@ impl LsmAuthority {
     /// by volume once neither traffic nor a run-writing flush of the tree came for
     /// `checkpoint_wal_bytes` of global WAL, with the WAL since `idle_push_at` (the tree's
     /// previous idle push-down) for the cost limit.
+    ///
+    /// A tree an explicit flushing checkpoint marked ([`Self::mark_explicit_idle`]) is idle
+    /// without a cost limit while it has no traffic; traffic clears the mark (spec note 70).
     fn tree_activity(&self, tree: Tree, traffic: bool, idle_push_at: u64) -> TreeActivity {
         let now = self.env.wal_position();
-        let mark = std_lock(&self.flush_marks).get(&tree).copied().unwrap_or(0);
+        let mark = {
+            let mut marks = std_lock(&self.flush_marks);
+            if traffic {
+                marks.explicit.remove(&tree);
+            } else if marks.explicit.contains(&tree) {
+                return TreeActivity::IDLE;
+            }
+            marks.flushed.get(&tree).copied().unwrap_or(0)
+        };
         let idle = !traffic && now.saturating_sub(mark) >= self.config.checkpoint_wal_bytes;
         TreeActivity {
             traffic,
@@ -2544,8 +2568,25 @@ impl LsmAuthority {
         let now = self.env.wal_position();
         let mut marks = std_lock(&self.flush_marks);
         for (tree, _) in runs {
-            marks.insert(*tree, now);
+            marks.flushed.insert(*tree, now);
+            marks.explicit.remove(tree);
         }
+    }
+
+    /// Spec note 70 (26a/4 follow-up): an explicit flushing checkpoint marks every tree of the
+    /// table without traffic idle until its next run-writing flush, write or idle push-down
+    /// from level 0, so the next storage step may push its tombstone-heavy level 0 down
+    /// without waiting `checkpoint_wal_bytes` of WAL and the cost limit (the checkpoint's own
+    /// flushes just reset the volume mark). Called after the checkpoint, holding no lock.
+    pub(crate) fn mark_explicit_idle(&self) {
+        let root = self.load();
+        let quiet: Vec<Tree> = self
+            .trees()
+            .into_iter()
+            .filter(|t| !Self::tree_traffic(&root, *t))
+            .collect();
+        drop(root);
+        std_lock(&self.flush_marks).explicit.extend(quiet);
     }
 
     /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a
@@ -2650,6 +2691,8 @@ impl LsmAuthority {
             Ok(installed) => {
                 if installed && idle_push {
                     state.idle_push_at = self.env.wal_position();
+                    // Spec note 70: the push-down consumes an explicit checkpoint's mark.
+                    std_lock(&self.flush_marks).explicit.remove(&tree);
                     let counters = &self.env.counters;
                     counters.idle_push_downs.fetch_add(1, Ordering::Relaxed);
                     counters
@@ -4016,6 +4059,9 @@ impl crate::table::TableStorage for LsmAuthority {
     }
     fn mark_task_dead(&self) {
         LsmAuthority::mark_task_dead(self);
+    }
+    fn mark_explicit_idle(&self) {
+        LsmAuthority::mark_explicit_idle(self);
     }
     fn freeze(&self, at: Timestamp) -> bool {
         LsmAuthority::freeze_at(self, at)

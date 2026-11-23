@@ -779,6 +779,8 @@ level-1 runs overlapping its key hull.
    per-flush push-down (round 2 L4). It is never re-merged within level 0 for its tombstones,
    which would keep them and loop. A fully idle database (no WAL at all) reclaims at its next
    writes, or at an explicit `checkpoint_flushing` or `lsm_compact_all`; that is a known limit.
+   An explicit `checkpoint_flushing` marks every tree without traffic idle, without the volume
+   interval and the cost limit, until its next flush, write or idle push-down (note 70).
    Push-downs below level 1 and GC rewrites in place (`droppable ≥ entries / 4`) are unchanged.
 5. **Priority in the picker** (round 2 L8). Level 0's score is:
    - `B0 × l0_overlap_ratio / O`, when rule 1 applies (≥ 1; `O = 0` counts as ∞);
@@ -1318,7 +1320,7 @@ model, the backup's hold, and the crash campaigns.
   it never makes idle push-downs.
 - With a full disk every manifest roll may fail, and deletions stay suspended. A fully idle database (no WAL at all) does not
   push tombstones out of level 0 until its next writes or an explicit `checkpoint_flushing` or
-  `lsm_compact_all`.
+  `lsm_compact_all` (the flushing checkpoint's idle mark, note 70).
 - An interrupted backup leaves a directory that the operator deletes (`ManifestMissing` at open).
 
 ## Review rounds
@@ -2061,6 +2063,63 @@ Clarifications made during implementation (added by implementation commits).
     1250–1299 × reference, LSM and column-primary storage × 0 % and 50 % `Async`,
     `--rows 300 --iterations 2`) passed 300 of 300; the crash loop has no backup stream yet
     (item 26b/5).
+70. **Item 26a/4 follow-up, the explicit idle mark** (coordinator's analysis after the review;
+    `checkpoint_capture.rs`, `LsmAuthority::mark_explicit_idle`, `tree_activity`). Rule 4 and
+    the known limit promise that a fully idle database reclaims at an explicit
+    `checkpoint_flushing`, but that call only froze and flushed: its flushes set the trees'
+    volume marks (`mark_flushed`), so `tree_activity` never allowed the idle push-down, and a
+    quiet tree kept its tombstone-heavy level-0 runs (on GCP, `lsm-reads --unsettled` read two
+    such runs per tree after the settle: reads 1.2–1.7 × slower, an absent key 3.7 ×).
+    - After its checkpoint, `checkpoint_flushing` marks every tree of every LSM table whose part
+      of the memtables is empty (no traffic at the mark) **explicitly idle**. The mark lives
+      beside the volume marks (`IdleMarks::explicit`, the same leaf mutex). While it is set and
+      the tree has no traffic, `tree_activity` returns `TreeActivity::IDLE`: idle without the
+      volume interval and without the cost limit.
+    - **Once:** the mark is cleared by the tree's next run-writing flush install
+      (`mark_flushed`), by its next write (the traffic flag, seen by the tree's next pick) and by
+      the install of its next idle push-down from level 0, which consumes it. A pick that finds
+      nothing to push, or a failed or stale install, leaves it. So one explicit call allows at
+      most one cost-limit-free push-down from level 0 per quiet tree (every level-0 run plus the
+      overlapping level 1); deeper push-downs and GC rewrites follow their usual rules.
+    - **The plain checkpoint does not mark.** The checkpoint task, `try_checkpoint` and
+      `checkpoint()` are unchanged, so every gated write-amplification path (exit 3's
+      `push_downs_are_not_per_flush` and `trickle_table_is_not_idle`, exit 4's runs, which never
+      call `checkpoint_flushing` in their window) is unaffected.
+    - **The index build's call counts** (`build.rs`, `Advance::NeedsCheckpoint`; decided by agent
+      judgment, the coordinator's default). That checkpoint runs only when a backfill install
+      waits for the table's manifest entry or for `replay_from` to pass `T0`, at most a few times
+      per build, and costs at most one push-down per quiet tree per call; a separate,
+      non-marking entry point was not worth a second public flavour.
+    - A flush that races the mark (a commit after the freeze, flushed by the storage task before
+      the mark) can leave a just-written tree marked; it costs at most that one push-down.
+    - Tests (`storage_policy.rs`): `flushing_checkpoint_reclaims_a_quiet_tree` (row and
+      column-primary: a 300-row table with 240 rows deleted, `checkpoint_flushing` and storage
+      steps; level 0 empty, two idle push-downs, no tombstone left in the row runs; a later
+      delete's flush waits in level 0 again), `plain_checkpoint_does_not_mark_idle`,
+      `explicit_idle_mark_expires_at_the_next_write_or_flush` (an update after the checkpoint
+      writes only the row tree: the key tree is pushed down, the row tree waits, and stays
+      waiting after the update's flush). The first and third **fail before** (the mark disabled:
+      level 0 stays `(1, 1)`). `storage_bytes_ignore_the_clock` still holds.
+71. **Item 26a/4 follow-up, `lsm-reads --unsettled-updates N`** (reported, not gated;
+    `experiments::Unsettled`). After the settled load, `N` rounds of `rows / 10` updates of
+    random present keys (1 000 per commit, the same stream as `--unsettled` continued), each
+    round's memtable frozen and flushed, then the kinds read with no settle: several flushes'
+    worth of updates in level 0, as the storage task's tiered intra-L0 merges and the byte rule
+    left them (run names end in ` unsettled-updates N`). The `ops` suite runs it with `N` = 6
+    (`lsm-reads-unsettled-updates`), so level 0 reaches a tiered group. Test
+    `lsm_reads_unsettled_updates_completes`.
+72. **Item 26a/4 follow-up, local figures** (release, `SimVfs`, this machine, 1 M rows,
+    20 000 ops; not a gate). `lsm-reads --unsettled` before (the parent `137e626`'s engine) and
+    after note 70, LSM cold: level 0 holds `(3, 2)` row and key runs at the reads before and
+    `(1, 0)` after (the one row run is the updates' memtable); per `point by key` 5.24 → 2.98
+    Bloom probes and 3.22 → 0.97 negatives, 2.03 → 2.01 blocks, 1.02 → 0.94 reads; per
+    `point by absent key` 1.00 → 0.09 blocks, p50 1.52 → 0.34 µs (warm 1.44 → 0.28 µs); per
+    `key range of 100` 8.39 → 5.51 blocks, 270 → 170 Bloom probes. The local p50s of the
+    present-key kinds move within this machine's noise (cold `point by key` 11.5 → 12.3 µs,
+    warm 9.3 → 6.3 µs); the counters are the comparison, and exit 4's runs are on GCP.
+    `--unsettled-updates 6` (after) leaves `(2, 0)` level-0 runs over a deeper level 1–2: per
+    `point by key` 4.09 Bloom probes and 2.08 negatives, `key range of 100` 7.66 blocks; cold
+    `point by key` p50 13.1 µs (warm 14.6 µs).
 
 ## Review log
 
@@ -2120,6 +2179,7 @@ Clarifications made during implementation (added by implementation commits).
 | 26b/1–2 | deep review of 26b/1–2 (N1, note) | `EngineInner::close`'s doc said "wake, then barrier"; the code passes the barrier first | Doc corrected (barrier, then wake; the waits hold no gate) |
 | 26b/1–2 | deep review of 26b/1–2 (N2, note) | A forced index capture after the close returns `Closed`, also where it would have been `NotCovered` | Accepted by the coordinator as recorded in note 41; no change |
 | 26b/1–2 | deep review of 26b/1–2 (N3, note) | `CheckedVfs::export` checked only the source name: an export of a `wal-` name inside the commit section passed, and the check moved the rollover state | Every export inside the section is flagged, whatever its file, without touching the rollover state; `dest`'s operations happen only inside that flagged export; test `an_export_in_the_commit_section_is_an_engine_bug`; item 26b/3 exports outside the section; note 50 |
+| 26a/4 | coordinator analysis after the review (follow-up; GCP `lsm-reads --unsettled`) | An explicit `checkpoint_flushing` did not reclaim a quiet tree's tombstone-heavy level 0 as rule 4 and the known limit promise: it only froze and flushed (`checkpoint_capture.rs:92-100`), and its flushes reset the idle mark (`mark_flushed`), so `tree_activity` (`lsm.rs:2532-2540`) never allowed the push-down; two such runs per tree stayed after the settle (reads 1.2–1.7 ×, absent key 3.7 ×) | The explicit idle mark (note 70): set after the checkpoint on trees without traffic, cleared by the next flush, write or idle push-down; plain checkpoints do not mark. Tests `flushing_checkpoint_reclaims_a_quiet_tree` (fails before), `plain_checkpoint_does_not_mark_idle`, `explicit_idle_mark_expires_at_the_next_write_or_flush`; `lsm-reads --unsettled-updates N` reported (note 71) |
 
 ## Retro
 
