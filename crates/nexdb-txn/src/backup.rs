@@ -19,7 +19,11 @@
 //!    then `dest.sync_dir()`. Until then `dest` has no valid manifest (`open`:
 //!    `ManifestMissing`).
 //! 7. The hold drops. On an error the hold drops and the files this backup created in `dest`
-//!    are removed (best effort).
+//!    are removed (best effort): the manifest first, synced, then the data files.
+//!
+//! The backup syncs `dest`'s own entries, not `dest`'s entry in its parent directory: a caller
+//! that creates `dest` for the backup syncs the parent itself before it relies on the backup
+//! surviving a power loss (as with `Engine::create`).
 //!
 //! [`FileHold`]: nexdb_log::checkpoint::FileHold
 
@@ -115,8 +119,15 @@ impl EngineInner {
         let mut created = Vec::new();
         let result = self.backup_into(&*dest, options, &mut created);
         if result.is_err() {
-            // Best effort (a halted or crashed `dest` keeps them: an interrupted backup).
-            for name in created.iter().rev() {
+            // Best effort (a halted or crashed `dest` keeps them: an interrupted backup). The
+            // manifest goes first and its removal is synced before any data file goes, so a
+            // crash during this cleanup never leaves a manifest without its files.
+            let mut names = created.iter().rev();
+            if let Some(last) = names.next() {
+                let _ = dest.remove(last);
+                let _ = dest.sync_dir();
+            }
+            for name in names {
                 let _ = dest.remove(name);
             }
             let _ = dest.sync_dir();
