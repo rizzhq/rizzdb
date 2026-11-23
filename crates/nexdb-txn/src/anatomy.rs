@@ -26,16 +26,20 @@ pub enum SectionKind {
     /// Anything else (captures of representation builds, statistics reads, tests).
     #[default]
     Other,
+    /// Phase 26 (ADR 0040): a backup's WAL seal (`EngineInner::backup`, step 3), so a run can
+    /// read the seal's hold of the section apart from the installs.
+    Seal,
 }
 
 impl SectionKind {
     /// Every kind, in index order.
-    pub const ALL: [SectionKind; 5] = [
+    pub const ALL: [SectionKind; 6] = [
         SectionKind::Commit,
         SectionKind::Ddl,
         SectionKind::Maintenance,
         SectionKind::Checkpoint,
         SectionKind::Other,
+        SectionKind::Seal,
     ];
 }
 
@@ -123,7 +127,7 @@ pub struct AnatomyWindow {
     /// Per [`CommitPhase`], the longest that phase took in any hold of the window.
     pub phase_max: [Duration; PHASES],
     /// Per [`SectionKind`] (index order of [`SectionKind::ALL`]), the longest hold of the kind.
-    pub kind_max: [Duration; 5],
+    pub kind_max: [Duration; 6],
     /// Holds recorded in the window.
     pub holds: u64,
 }
@@ -138,7 +142,7 @@ pub(crate) struct AnatomyStats {
     /// The current window's longest hold in ns: a hold below it takes no mutex.
     longest_ns: AtomicU64,
     phase_max_ns: [AtomicU64; PHASES],
-    kind_max_ns: [AtomicU64; 5],
+    kind_max_ns: [AtomicU64; 6],
     holds: AtomicU64,
     longest: Mutex<Option<SectionAnatomy>>,
 }

@@ -221,6 +221,8 @@ impl EngineInner {
         let Some(mut section) = self.maintenance_section() else {
             return Err(Error::Poisoned);
         };
+        // Measurement: the anatomy reads the seal's hold apart from the installs (exit 8).
+        section.set_kind(crate::anatomy::SectionKind::Seal);
         let sealed = section.durable.seal_wal_through();
         if let Ok(t) = sealed {
             debug_assert_eq!(

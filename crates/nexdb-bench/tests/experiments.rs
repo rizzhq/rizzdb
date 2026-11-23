@@ -58,6 +58,49 @@ fn commit_disk_completes_at_small_scale() {
     assert_eq!(report.valid, report.gate_reason.is_none());
 }
 
+/// Phase 26 (item 26b/4): the `backup` measurement runs end to end on `StdVfs` (three backups
+/// under paced commits, a window without, the restore checked against the source at `T`
+/// inside the run); only the last backup is kept.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // the harness owns its temporary directory
+fn backup_bench_restores_at_small_scale() {
+    let dir = std::env::temp_dir().join(format!("nexdb-backup-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = nexdb_bench::backup::BackupBenchOpts {
+        rows: 2_000,
+        commit_rate: 200.0,
+        backups: 3,
+        mode: nexdb_log::ExportMode::Copy,
+        seed: 1,
+    };
+    let report = nexdb_bench::backup::backup_bench(&dir.join("db"), &dir.join("dest"), &opts);
+    let kept: Vec<_> = std::fs::read_dir(dir.join("dest"))
+        .expect("dest")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(kept, vec![std::ffi::OsString::from("backup-2")]);
+    assert_eq!(report.backups.len(), 3);
+    let ts: Vec<_> = report.backups.iter().map(|b| b.report.backup_ts).collect();
+    assert!(ts.windows(2).all(|w| w[0] <= w[1]), "{ts:?}");
+    assert!(report.backups.iter().all(|b| b.report.files > 0
+        && b.report.linked_bytes == 0
+        && b.report.copied_bytes > 0
+        && b.seal_hold > Duration::ZERO));
+    assert!(report.restore_rows >= 1_800, "{report:?}");
+    assert!(
+        report.with.commits > 0 && report.without.commits > 0,
+        "{report:?}"
+    );
+    assert_eq!(report.with.length, report.without.length);
+    let text = report.render();
+    assert!(
+        text.contains("window without backups") && text.contains("gate:"),
+        "{text}"
+    );
+}
+
 /// The latency runs (Phase 11: standard, heavy maintenance, control) complete at a tiny scale;
 /// the forced paths are never refused once attached (exit criterion 1).
 #[test]
