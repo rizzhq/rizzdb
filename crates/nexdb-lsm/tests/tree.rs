@@ -1928,3 +1928,38 @@ proptest! {
         h.check();
     }
 }
+
+/// Review of 26a/4 (regression): with `l0_trigger` 1 a level-0 run below the byte rule over a
+/// large level 1 is no one-run "group" (which rewrote the run into an equal copy forever):
+/// picking ends, and the run stays in level 0 until the byte rule or an idle push-down.
+#[test]
+fn l0_trigger_one_terminates() {
+    let config = CompactionConfig {
+        l0_trigger: 1,
+        level_base_bytes: 1 << 30,
+        ..tiny_config()
+    };
+    let mut h = Harness::with_space(config, KEYS, 400);
+    let wide: Vec<Entry> = (100..400).map(|n| (k(n), 1, owner(n))).collect();
+    put_run(&mut h, Tree::Keys, 1, &wide);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(150), 2, owner(2)), (k(160), 3, owner(3))],
+    );
+    assert!(
+        Picker::new()
+            .pick_with(
+                h.version.keys(),
+                Timestamp::ZERO,
+                &config,
+                TreeActivity::TRAFFIC
+            )
+            .is_none(),
+        "no one-run intra-L0 merge"
+    );
+    h.settle();
+    assert_eq!(h.kinds.get("IntraL0"), None);
+    h.check();
+}

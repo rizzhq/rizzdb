@@ -474,3 +474,42 @@ fn delete_heavy_l0_terminates() {
         }
     }
 }
+
+/// Review of 26a/4 (regression): with `l0_trigger` 1, a small level-0 run over a large level 1
+/// is not rewritten forever by one-run intra-L0 merges: `lsm_compact` runs out of work, and no
+/// intra-L0 merge ran.
+#[test]
+fn l0_trigger_one_compaction_ends() {
+    let lsm = LsmConfig {
+        l0_trigger: 1,
+        memtable_bytes: Some(1 << 20),
+        ..LsmConfig::standard()
+    };
+    let vfs = SimVfs::new(46);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, lsm)).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    for start in (0..2_000).step_by(100) {
+        insert(&e, t, start..start + 100, 0);
+    }
+    e.lsm_freeze(t).unwrap();
+    e.lsm_flush(t).unwrap();
+    while e.lsm_compact(t).unwrap() {}
+    // Two updates whose row-tree keys span level 1's (its whole level 1 overlaps them).
+    update(&e, t, 10, 1);
+    update(&e, t, 1_990, 1);
+    e.lsm_freeze(t).unwrap();
+    e.lsm_flush(t).unwrap();
+    let mut n = 0;
+    while e.lsm_compact(t).unwrap() {
+        n += 1;
+        assert!(n < 20, "compaction does not end: {:?}", e.lsm_stats());
+    }
+    assert_eq!(e.lsm_stats().compactions_by_kind[4], 0, "no intra-L0 merge");
+    assert_eq!(live(&e, t), 2_000);
+    assert_eq!(
+        e.lsm_status(t).unwrap().row_runs[0],
+        1,
+        "the run waits in level 0"
+    );
+}

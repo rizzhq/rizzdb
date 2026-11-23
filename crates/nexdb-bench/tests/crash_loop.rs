@@ -171,6 +171,8 @@ fn crash_loop_recovers_every_time_with_lsm() {
     assert!(stats.with_in_flight >= 1, "the A + 1 path ran: {stats:?}");
     assert!(stats.checkpoints >= 1, "{stats:?}");
     assert!(stats.flushes > 0 && stats.compactions > 0, "{stats:?}");
+    // Phase 26 (review of 26a/4): intra-L0 merges ran, so crashes hit their installs too.
+    assert!(stats.intra_l0_merges > 0, "{stats:?}");
     assert!(
         stats.lsm_components_checked >= 10,
         "installed LSM components were checked: {stats:?}"
@@ -192,6 +194,7 @@ fn crash_loop_recovers_every_time_with_column_tables() {
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 4);
     assert!(stats.flushes > 0, "{stats:?}");
+    assert!(stats.intra_l0_merges > 0, "{stats:?}");
     assert!(stats.lsm_components_checked >= 4, "{stats:?}");
     // Phase 24b (code review of items 5 and 6): `side_v` loaded from its file (4 of 4 on seed
     // 1, observed 2026-11-19).
