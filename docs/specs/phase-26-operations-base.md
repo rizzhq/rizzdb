@@ -1219,8 +1219,8 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Reviewed (notes 10–15) | `2bd687a` |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Reviewed (notes 16–25) | `18aa2d3`, the review fix of 26a/2–3 |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Reviewed (notes 27–37) | `8a3d703`, the review fix of 26a/4 |
-| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Implemented (notes 38–44) | `4b3cc9b` |
-| 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Implemented (notes 45–49) | |
+| 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Reviewed (notes 38–44, 50) | `4b3cc9b`, the review fix of 26b/1–2 |
+| 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Reviewed (notes 45–50) | `775033f`, the review fix of 26b/1–2 |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Pending | |
 | 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Pending | |
 | 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Pending | |
@@ -1969,6 +1969,25 @@ Clarifications made during implementation (added by implementation commits).
     forwarding, and about 220 tests. The definition of done passed in full (1 309 tests, also
     with `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column`; loom). No engine path changed, so no
     crash campaign ran.
+50. **The review fixes of 26b/1–2** (Review log).
+    - **The gate is per engine** (L1): the thread-local is a short list of
+      `(CloseState address, depth)` pairs, so "nested" means nested in the same engine. A step of
+      engine A that reaches an entry point of engine B (a test hook, or later a tool driving two
+      engines on one thread) takes B's gate, so B's close waits for it. The rank checker allows
+      rank 0 under rank 0 for that (two engines' gates; one engine's gate is never re-acquired,
+      by the list), and still refuses it under any engine lock. `CloseState::close`'s assertion
+      checks the closing engine only. Two engines' steps nested on one thread both block their
+      closes; neither close holds the other engine's gate, so no cycle forms.
+    - **`CheckedVfs::export`** (N3) flags any export inside the commit section, even of a WAL
+      segment, and leaves the rollover state alone; `dest`'s operations happen only inside that
+      export, so they are covered by the one check (a `dest` that is itself a `CheckedVfs`
+      checks its own).
+    - Checks: the definition of done passed (1 311 tests; loom; `NEXDB_STORAGE=column`). Under
+      `NEXDB_LSM_TINY=1` one timing test failed once,
+      `eshop_paced_analytics_skips_above_its_capacity` (analytics latency p50 4.1 ms against a
+      service p50 of 2.4 ms). It passed three times alone. Under synthetic load (every core
+      busy) it failed both here and on `775033f`, so it is a timing assertion of the bench under
+      load, not this change (row 37's process note).
 
 ## Review log
 
@@ -2024,6 +2043,10 @@ Clarifications made during implementation (added by implementation commits).
 | 26a/4 | deep review of 26a/4 (`8a3d703`; M, reproduced) | With `l0_trigger` 1 compaction never stops: a one-run window is always similar, so below the byte rule `Group(i..i+1)` rewrites one level-0 run into an equal copy forever (`compact.rs`, `level0_rule`, rule 2); `maintain_storage()` never returns | An intra-L0 group needs `max(l0_trigger, 2)` runs; the termination claim states that every intra-L0 merge lowers the run count; regression tests `l0_trigger_one_terminates` and `l0_trigger_one_compaction_ends` (fails before), `intra_l0_merges_need_two_runs_and_the_cap_ignores_the_trigger` (note 37) |
 | 26a/4 | deep review of 26a/4 (L) | The cap scored `n / l0_trigger`, so with `l0_trigger > l0_stop − 2` the pair merge did not fire at `l0_stop − 2` as documented | The cap scores `n / min(l0_trigger, n)` (at least 1); module documentation and note 37 |
 | 26a/4 | deep review of 26a/4 (coverage) | No test crashed an intra-L0 install; the crash loop was not shown to reach one | `an_intra_l0_merge_crashed_at_every_operation` (20 crash points); `CrashStats::intra_l0_merges`, asserted in the LSM and column-primary crash loops; a 300-run campaign after the fix. Item 26a/4 is Reviewed |
+| 26b/1–2 | deep review of 26b/1–2 (`137e626..775033f`; no high or medium; L1 reproduced) | L1: the gate's depth counter was per thread, not per engine (`close.rs`, `enter`): a thread inside engine A's step reaching engine B's entry point skipped B's gate, so B's barrier passed while the thread worked inside B (storage work after B's seal); and `CloseState::close`'s debug assertion fired when an engine was dropped on a thread inside another engine's step | The thread-local holds a depth per `CloseState` (keyed by its address); an entry point of another engine takes that engine's gate (rank 0 may be taken while another gate is held); the assertion checks only the closing engine; test `the_gate_is_per_engine` (the reviewer's repro); note 50 |
+| 26b/1–2 | deep review of 26b/1–2 (N1, note) | `EngineInner::close`'s doc said "wake, then barrier"; the code passes the barrier first | Doc corrected (barrier, then wake; the waits hold no gate) |
+| 26b/1–2 | deep review of 26b/1–2 (N2, note) | A forced index capture after the close returns `Closed`, also where it would have been `NotCovered` | Accepted by the coordinator as recorded in note 41; no change |
+| 26b/1–2 | deep review of 26b/1–2 (N3, note) | `CheckedVfs::export` checked only the source name: an export of a `wal-` name inside the commit section passed, and the check moved the rollover state | Every export inside the section is flagged, whatever its file, without touching the rollover state; `dest`'s operations happen only inside that flagged export; test `an_export_in_the_commit_section_is_an_engine_bug`; item 26b/3 exports outside the section; note 50 |
 
 ## Retro
 
