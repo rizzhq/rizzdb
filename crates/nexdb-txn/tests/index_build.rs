@@ -400,7 +400,7 @@ fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
     assert_eq!(entry.indexes.len(), 1, "the flush named the tree");
     entry.indexes.clear();
     m.n += 1;
-    let bytes = m.encode().unwrap();
+    let bytes = m.encode(vfs.random_u64()).unwrap();
     let mut f = vfs.create(&manifest_name(m.n)).unwrap();
     f.append(&bytes).unwrap();
     f.sync().unwrap();
@@ -717,7 +717,7 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
         extra.tree = nexdb_log::manifest::LsmTree::default();
         entry.indexes.push(extra);
         m.n += 1;
-        let bytes = m.encode().unwrap();
+        let bytes = m.encode(vfs.random_u64()).unwrap();
         let mut f = vfs.create(&manifest_name(m.n)).unwrap();
         f.append(&bytes).unwrap();
         f.sync().unwrap();
