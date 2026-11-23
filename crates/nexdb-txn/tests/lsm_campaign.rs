@@ -372,6 +372,11 @@ fn a_gc_compaction_crashed_at_every_operation() {
         let (t, _) = e.create_table(table("t")).unwrap();
         e.checkpoint().unwrap();
         insert(&e, t, 0..20, "v0");
+        // Phase 26 (ADR 0037 rule 1): a level 1 under the level-0 run, so level 0 is not
+        // merged into level 1 (`O = 0`) but rewritten in place.
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+        assert!(e.lsm_compact(t).unwrap());
         {
             let pin = e.begin_read_only();
             for round in 1..4 {
@@ -383,7 +388,7 @@ fn a_gc_compaction_crashed_at_every_operation() {
         }
         e.gc();
         let s = e.lsm_status(t).unwrap();
-        assert_eq!((s.row_runs[0], s.row_runs[1]), (1, 0), "{s:?}");
+        assert_eq!((s.row_runs[0], s.row_runs[1]), (1, 1), "{s:?}");
         let expected = vec![(t, rows_of(&e, t))];
         (vfs, e, expected)
     };

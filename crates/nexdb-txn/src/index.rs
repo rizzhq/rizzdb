@@ -4978,8 +4978,8 @@ mod tests {
         // The task schedules the rebuild after the backoff (10 ms), then rebuilds.
         assert_eq!(e.maintain(), crate::Step::Progress);
         assert_eq!(s.rep.lifecycle(), Lifecycle::Registered);
-        // `maintain()` also steps LSM storage (Phase 13b), whose age rule may fire after the
-        // clock advances above: settle it first.
+        // `maintain()` also steps LSM storage (Phase 13b), which may have work of its own:
+        // settle it first.
         e.maintain_storage();
         assert_eq!(e.maintain(), crate::Step::Idle, "backing off");
         clock.advance(std::time::Duration::from_millis(10));

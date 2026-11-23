@@ -37,7 +37,7 @@ fn row(k: i64) -> Row {
     Row::new(vec![Value::Int64(k), Value::text(&format!("value-{k}"))])
 }
 
-/// Standard-sized memtables (nothing freezes on its own), a `SimClock` (no age freezes) and
+/// Standard-sized memtables (nothing freezes on its own below the WAL bound), a `SimClock` and
 /// the given WAL bound.
 fn config(checkpoint_wal_bytes: u64, storage: RowStorage) -> EngineConfig {
     EngineConfig {

@@ -22,7 +22,8 @@ pub mod version;
 pub use bloom::{BloomFilter, key_hash};
 pub use cache::{BlockCache, CacheStats};
 pub use compact::{
-    Compaction, CompactionConfig, CompactionKind, CompactionOutput, CompactionPlan, Picker,
+    Compaction, CompactionConfig, CompactionKind, CompactionOutput, CompactionPlan, Level0Rule,
+    Picker, TreeActivity,
 };
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
 pub use iter::{

@@ -47,9 +47,9 @@ use nexdb_log::{Checkpointer, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::key::row_key;
 use nexdb_lsm::{
-    BlockCache, Compaction, CompactionConfig, FlushJob, FlushOutput, KeyLogRoot, KeyLogWriter,
-    LEVELS, Levels, Mem, MergeCursor, Origin, Picker, RunHandle, RunOptions, RunValue, Tree,
-    Version, multi_point_read_projected, point_read, versions,
+    BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, FlushOutput, KeyLogRoot,
+    KeyLogWriter, LEVELS, Levels, Mem, MergeCursor, Origin, Picker, RunHandle, RunOptions,
+    RunValue, Tree, TreeActivity, Version, multi_point_read_projected, point_read, versions,
 };
 
 use crate::authority::{
@@ -137,9 +137,15 @@ pub struct LsmConfig {
     pub l0_stop: usize,
     /// Frozen memtables that stall writes (2; a soft limit, review 13b-8).
     pub max_frozen: usize,
-    /// Age after which an active memtable is frozen (60 s; item 6).
-    pub max_memtable_age: std::time::Duration,
-    /// WAL bytes after which the checkpoint task checkpoints (64 MiB; item 6).
+    /// Phase 26 (ADR 0037 decision 2): level 0 is merged into level 1 once `bytes(L0) ×
+    /// l0_overlap_ratio` reaches the overlapping level-1 bytes; below that, tiered intra-L0
+    /// merges, and a pair merge at `l0_stop − 2` runs. The default, 2, was set by exit 3's
+    /// pre-registered selection (`nexdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`).
+    pub l0_overlap_ratio: u64,
+    /// WAL bytes after which the checkpoint task checkpoints (64 MiB; item 6). Phase 26 (ADR
+    /// 0037 decision 1): also the **WAL-retention rule**, which freezes an active memtable once
+    /// this much WAL was appended since its first entry, and the volume of a tree's idle
+    /// interval before an idle push-down from level 0.
     pub checkpoint_wal_bytes: u64,
     /// The longest a stalled commit waits (60 s; item 6).
     pub stall_timeout: std::time::Duration,
@@ -208,7 +214,7 @@ impl LsmConfig {
             l0_trigger: 4,
             l0_stop: 12,
             max_frozen: 2,
-            max_memtable_age: std::time::Duration::from_secs(60),
+            l0_overlap_ratio: nexdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO,
             checkpoint_wal_bytes: 64 << 20,
             stall_timeout: std::time::Duration::from_secs(60),
             memtable_bytes: None,
@@ -298,6 +304,9 @@ impl LsmConfig {
     fn compaction(&self) -> CompactionConfig {
         CompactionConfig {
             l0_trigger: self.l0_trigger.max(1),
+            l0_stop: self.l0_stop.max(1),
+            l0_overlap_ratio: self.l0_overlap_ratio.max(1),
+            idle_wal_bytes: self.checkpoint_wal_bytes,
             level_base_bytes: self.level_base_bytes.max(1),
             level_ratio: self.level_ratio.max(1),
             run_target_bytes: self.run_target_bytes.max(1),
@@ -719,8 +728,9 @@ struct MemWriter {
     rows: DeltaWriter,
     logs: Vec<(Tree, KeyLogWriter)>,
     first_ts: Option<Timestamp>,
-    /// When the oldest entry was applied (the clock seam; the age rule).
-    first_at: Option<MonoTime>,
+    /// The WAL append counter when the oldest entry was applied (the WAL-retention rule; ADR
+    /// 0037 decision 1).
+    first_wal: Option<u64>,
 }
 
 impl MemWriter {
@@ -752,8 +762,8 @@ pub(crate) struct MemRoot {
     bytes: usize,
     /// The oldest entry's timestamp.
     first_ts: Option<Timestamp>,
-    /// When the oldest entry was applied (the age rule).
-    first_at: Option<MonoTime>,
+    /// The WAL append counter when the oldest entry was applied (the WAL-retention rule).
+    first_wal: Option<u64>,
 }
 
 impl MemRoot {
@@ -889,6 +899,9 @@ struct FlushState {
 struct CompactionState {
     picker: Picker,
     job: Option<Compaction>,
+    /// Phase 26 (ADR 0037 rule 4): the WAL append counter at this tree's last idle push-down
+    /// from level 0 (0, the open's start, before the first): the cost limit's mark. In memory.
+    idle_push_at: u64,
     /// Consecutive failed attempts (not `StorageCorrupted`, which stops the tree).
     failures: u32,
     retry_at: MonoTime,
@@ -932,8 +945,9 @@ pub(crate) struct StorageView {
     pub active_bytes: usize,
     /// Heap bytes of the active and frozen memtables.
     pub memtable_bytes: usize,
-    /// When the active memtable's oldest entry was applied.
-    pub active_since: Option<MonoTime>,
+    /// The WAL append counter when the active memtable's oldest entry was applied (the
+    /// WAL-retention rule; ADR 0037 decision 1; `Durable::appended_counter`).
+    pub active_wal_from: Option<u64>,
     /// The first tree in list order whose level 0 holds at least `l0_stop` runs.
     pub l0_full: Option<Tree>,
     /// Whether compactions can run (an entry and no uninstalled runs).
@@ -968,7 +982,7 @@ pub struct LsmStatus {
     pub key_runs: [usize; LEVELS],
     /// Whether the table has a manifest entry.
     pub has_entry: bool,
-    /// The timestamp of the active memtable's oldest entry (item 6's age rule).
+    /// The timestamp of the active memtable's oldest entry.
     pub active_since: Option<Timestamp>,
     /// Flushes completed (in memory or durable).
     pub flushes: u64,
@@ -1102,6 +1116,12 @@ pub(crate) struct LsmAuthority {
     /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
     complete: std::sync::Mutex<std::collections::BTreeSet<nexdb_core::IndexId>>,
     any_corrupt: AtomicBool,
+    /// Phase 26 (ADR 0037 rule 4): per tree, the WAL append counter at its last run-writing
+    /// flush install (absent: 0, the open's start); with the traffic flag, the idle mark. A
+    /// write into a memtable needs no mark of its own: while its entry is in a memtable the
+    /// traffic flag is set, and the flush that takes it out sets a later mark. In memory, so
+    /// it resets at open. A leaf mutex.
+    flush_marks: std::sync::Mutex<std::collections::HashMap<Tree, u64>>,
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
     task_dead: AtomicBool,
@@ -1182,7 +1202,7 @@ impl LsmAuthority {
                 .map(|t| (t, KeyLogWriter::new(chunk_entries, chunk_entries)))
                 .collect(),
             first_ts: None,
-            first_at: None,
+            first_wal: None,
         };
         let mem = MemRoot {
             bytes: 0,
@@ -1232,6 +1252,7 @@ impl LsmAuthority {
             index_states: std::sync::Mutex::new(index_states),
             complete: std::sync::Mutex::default(),
             any_corrupt: AtomicBool::new(false),
+            flush_marks: std::sync::Mutex::default(),
             task_dead: AtomicBool::new(false),
         }
     }
@@ -1417,7 +1438,7 @@ impl LsmAuthority {
                 })
                 .collect(),
             first_ts: None,
-            first_at: None,
+            first_wal: None,
         }
     }
 
@@ -1430,7 +1451,7 @@ impl LsmAuthority {
             logs,
             bytes,
             first_ts: w.first_ts,
-            first_at: w.first_at,
+            first_wal: w.first_wal,
         }
     }
 
@@ -1813,7 +1834,7 @@ impl LsmAuthority {
             frozen: root.frozen.len(),
             active_bytes: root.mem.bytes,
             memtable_bytes: Self::memtables_of(&root),
-            active_since: root.mem.first_at,
+            active_wal_from: root.mem.first_wal,
             l0_full: root
                 .version
                 .trees()
@@ -2135,6 +2156,9 @@ impl LsmAuthority {
             .filter(|f| gone.iter().all(|(_, r)| r.file.id != *f))
             .collect();
         let files = &files[..];
+        // ADR 0037 rule 4: the trees this flush writes a run into are not idle from here on
+        // (marked before the install: a failed install is retried as a new flush).
+        self.mark_flushed(&out.runs);
         let mut handles = Vec::new();
         for (tree, run) in &out.runs {
             match self.env.open_run(run, *tree, id, &self.schema().format) {
@@ -2501,6 +2525,29 @@ impl LsmAuthority {
         })
     }
 
+    /// What GC picking may do with `tree`'s level 0 (ADR 0037 rule 4): the traffic flag; idle
+    /// by volume once neither traffic nor a run-writing flush of the tree came for
+    /// `checkpoint_wal_bytes` of global WAL, with the WAL since `idle_push_at` (the tree's
+    /// previous idle push-down) for the cost limit.
+    fn tree_activity(&self, tree: Tree, traffic: bool, idle_push_at: u64) -> TreeActivity {
+        let now = self.env.wal_position();
+        let mark = std_lock(&self.flush_marks).get(&tree).copied().unwrap_or(0);
+        let idle = !traffic && now.saturating_sub(mark) >= self.config.checkpoint_wal_bytes;
+        TreeActivity {
+            traffic,
+            idle_wal: idle.then(|| now.saturating_sub(idle_push_at)),
+        }
+    }
+
+    /// The idle marks of the trees `runs` wrote into (a flush install; ADR 0037 rule 4).
+    fn mark_flushed(&self, runs: &[(Tree, RunRef)]) {
+        let now = self.env.wal_position();
+        let mut marks = std_lock(&self.flush_marks);
+        for (tree, _) in runs {
+            marks.insert(*tree, now);
+        }
+    }
+
     /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a
     /// frozen memtable holds an entry, so a flush into its level 0 is coming.
     fn tree_traffic(root: &LsmRoot, tree: Tree) -> bool {
@@ -2557,12 +2604,13 @@ impl LsmAuthority {
             // flush, so its level-0 tombstones must still be pushed down).
             let traffic = Self::tree_traffic(&root, tree);
             drop(root);
+            let activity = self.tree_activity(tree, traffic, state.idle_push_at);
             // Phase 23 (ADR 0030 decision 3): a building index tree reserves its last level and
             // keeps its tombstones.
             let building = self.index_building(tree);
             let Some(plan) = state
                 .picker
-                .pick_rules(&levels, h, &config, traffic, building)
+                .pick_rules(&levels, h, &config, activity, building)
             else {
                 return Ok(CompactStep::Nothing);
             };
@@ -2594,8 +2642,20 @@ impl LsmAuthority {
             }
         }
         let job = state.job.take().expect("done");
+        // ADR 0037 rule 4: a push-down from level 0 that rewrites is an idle one (the picker
+        // allows no other); its install moves the cost limit's mark.
+        let idle_push = job.plan().level == 0 && job.plan().kind == CompactionKind::PushDown;
+        let written = job.bytes_written();
         match self.install_compaction(tree, manifest, job) {
             Ok(installed) => {
+                if installed && idle_push {
+                    state.idle_push_at = self.env.wal_position();
+                    let counters = &self.env.counters;
+                    counters.idle_push_downs.fetch_add(1, Ordering::Relaxed);
+                    counters
+                        .idle_push_down_bytes
+                        .fetch_add(written, Ordering::Relaxed);
+                }
                 state.failures = 0;
                 Ok(CompactStep::Finished(installed))
             }
@@ -3447,9 +3507,10 @@ impl ApplySink for LsmAuthority {
         }
         drop(retained);
         w.first_ts.get_or_insert(commit_ts);
-        if w.first_at.is_none() {
-            // Once per memtable: the age rule's clock reading (clock seam).
-            w.first_at = Some(self.env.clock.now());
+        if w.first_wal.is_none() {
+            // Once per memtable: the WAL-retention rule's position (this commit's record is
+            // appended already).
+            w.first_wal = Some(self.env.wal_position());
         }
         let mem = Self::mem_root(&w);
         if mem.bytes >= self.config.memtable_bytes() {

@@ -1218,7 +1218,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Reviewed (notes 6–8) | |
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Reviewed (notes 10–15) | `2bd687a` |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Reviewed (notes 16–25) | `18aa2d3`, the review fix of 26a/2–3 |
-| 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Pending | |
+| 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Implemented (notes 27–36) | the 26a/4 commit (`git log --grep phase-26a/4`) |
 | 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Pending | |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Pending | |
 | 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Pending | |
@@ -1657,6 +1657,136 @@ Clarifications made during implementation (added by implementation commits).
     test (the injected-`EXDEV` test stays), no `Session::read_at` / `Session::sync`. Item 4 is
     not cut (the `manifest-install` command already exists). Projected ≈ 15 070; no further
     cuts.
+
+27. **Item 26a/4, the pre-registered selection** (`crates/nexdb-lsm/tests/l0_policy.rs`,
+    `l0_cost_per_flushed_byte`; exit 3's protocol as written: 9 flush sizes × uniform and varying
+    streams × 10 seeds × `O` of 32, 40 and 48 MiB, each case to `50 × O` flushed bytes, ratios 1, 2
+    and 4). "MB" in the flush sizes is read as MiB. The uniform streams are deterministic, so their
+    10 seeds give one value.
+    - **Maxima over every gated case and seed:** ratio 1 **7.754** (64 KiB varying, `O` 48 MiB),
+      ratio 2 **7.369** (64 KiB uniform, `O` 40 MiB), ratio 4 **8.698** (64 KiB uniform, `O`
+      48 MiB). The lowest is ratio 2's; ratio 1 is 5.2 % above it, outside the 5 % tie, so the
+      default is **2** (`nexdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`, `LsmConfig::l0_overlap_ratio`).
+      Its maximum is at most 8: the gate passes.
+    - Medians and maxima per case, ratio 2: 64 KiB 6.2–7.4, 256 KiB 4.6–5.9, 1 MiB 3.5–4.4,
+      4 MiB 2.2–3.3, 16 MiB 1.3–1.7. The test prints the whole table.
+    - Steps per flush 0.41 / 0.37 / 0.34 (ratios 1 / 2 / 4); at most 3 steps after one flush; at
+      most **9** level-0 runs after a flush's steps (the cap is 10). The fewest L0 → L1 merges in a
+      case is 14 (16 MiB varying flushes, where level 0 overshoots `O`), not "about 50"; the test
+      asserts at least 10.
+    - **Adversarial streams** (reported, not gated), ratio 1 / 2 / 4 at `O` = 32, 40, 48 MiB:
+      64 KiB alternating with 4.01 × 64 KiB 6.4–9.3 / 6.2–6.5 / 7.1–7.9; the cycle [65, 64, 257]
+      KiB 6.6–10.2 / 6.4–7.0 / 7.4–8.2; the hill-climbed stream (8 sizes [33, 64, 64, 45, 16,
+      300, 75, 64] KiB, found by the ignored `hill_climb_adversarial_stream` against ratio 2 at 32
+      MiB) 7.3–8.7 / 7.8–9.4 / 8.0–10.5.
+    - **Cost model** (the risks' "recomputed in a note"): ratio 2 changes only small flushes. At
+      memtable-sized flushes (16 MiB with the 256 MiB budget) every ratio costs 1.50–1.73
+      (uniform), so the equal-work estimate of [Measurement](#measurement) (≈ 6.6–8.7 × WAL-only
+      with debt) stands.
+28. **Item 26a/4, "the real picker".** The level-0 rules are pure functions of the run sizes
+    (newest first) and `O`: `level0_rule` (rules 1–3) and `level0_score` (rule 5), with
+    `level0_shape` reading both from a tree and `level0_cap` (`max(2, l0_stop − 2)`).
+    `Picker::pick_rules` calls exactly these, and the simulation calls them on synthetic sizes
+    (asserting a score of at least 1 for every step it takes). Levels ≥ 1 and GC are not
+    modelled, as the protocol says (`O` fixed, no tombstones).
+29. **Item 26a/4, the level-0 rules' details.**
+    - The group search checks only the first `l0_trigger` runs from each start: a window that
+      breaks the factor stays broken when it grows, so the first qualifying start is the newest
+      one, and the group then extends while the factor holds.
+    - The cap's tie (equal pair sums) goes to the newest pair.
+    - Rule 1 with `O = 0` takes any `n ≥ 1`. A level-0 run with garbage over an empty level-1
+      hull is then **merged** into level 1 (today's L0 merge rule: a trivial move needs runs
+      without shadowed entries or tombstones), not moved. A level-0 push-down without level-1
+      overlap is therefore always preceded by rule 1: work item 9's trivial-move exception is kept
+      in the GC loop but no longer reachable from level 0.
+    - An intra-L0 output takes the place of the merged runs (the edit's existing level-0 rule:
+      the first removed run's index), and flushes that land during the merge stay in front.
+30. **Item 26a/4, the idle mark and the cost limit** (`LsmAuthority::tree_activity`).
+    - The mark is per tree, in a leaf mutex (`flush_marks`): the WAL counter at the tree's last
+      flush install that wrote a run into it, set in `install_flush` before its durable or
+      in-memory install. A write into a memtable needs no mark of its own: while its entry is in
+      a memtable the traffic flag is set, and the flush that takes it out sets a later mark.
+    - The cost limit's mark (`idle_push_at`) is in the tree's compaction state, set when an idle
+      push-down installs. Both marks are 0 at open, the counter's start, so the first idle
+      push-down after open needs `max(C, 4 × (B0 + O))` of WAL since the open.
+    - The picker gets `TreeActivity { traffic, idle_wal }`: `idle_wal` is the WAL since
+      `idle_push_at` when the tree is idle. Any installed push-down from level 0 that is not a
+      trivial move is an idle one, since the picker allows no other.
+    - New counters: `LsmStats::idle_push_downs` and `idle_push_down_bytes`.
+31. **Item 26a/4, the WAL-retention rule.** `MemWriter`/`MemRoot::first_wal` (replacing
+    `first_at`) is `LsmEnv::wal_position()` at the memtable's first apply, so it includes that
+    commit's record. `StorageView::active_wal_from` replaces `active_since`. The storage step
+    compares it with `EngineInner::wal_appended`, the same counter. `LsmStats::age_freezes` is
+    renamed `wal_retention_freezes`. `LsmStatus::active_since` (a timestamp, not a clock reading)
+    stays.
+32. **Item 26a/4, interfaces.**
+    - `CompactionConfig` gains `l0_stop`, `l0_overlap_ratio` and `idle_wal_bytes`
+      (`checkpoint_wal_bytes`).
+    - `CompactionKind::IntraL0` is a fifth kind, so `LsmStats::compactions_by_kind` and
+      `compaction_bytes_by_kind` have five entries, and so do the bench's `merge_by_kind` and
+      `compactions_by_kind` lines. `CompactionKind::ALL` and `index` give the order.
+    - `Picker::pick_with` takes a `TreeActivity` instead of the traffic flag. `Picker::pick` is
+      idle without a cost limit (`TreeActivity::IDLE`: tests and tools without WAL).
+      `Picker::intra_l0` builds an intra-L0 plan for a given range (the picker's, and tests').
+33. **Item 26a/4, tests.**
+    - In `nexdb-lsm`'s `tests/l0_policy.rs`: `l0_cost_per_flushed_byte`, `tiered_group_selection`,
+      `l0_cap_merges_cheapest_pair`.
+    - In `tests/tree.rs`: `l0_score_zero_without_group`, `intra_l0_output_is_one_run`,
+      `intra_l0_merge_keeps_versions` (a property: a random contiguous group of random level-0
+      runs over older level-0 runs and level-1 runs holding the same keys, at a random horizon;
+      the output equals the drop rule over the merged inputs, and reads at every `T ≥ H` equal the
+      model), `tombstone_push_down_waits_for_the_byte_rule` and
+      `level_zero_without_overlap_goes_down_under_traffic`. The model differential's
+      compaction check now treats a level-0 output's older runs as the level-0 runs after its last
+      input, and checks an intra-L0 output's place. `every_kind_occurs_in_random_histories` also
+      requires `IntraL0` (every fourth history has many keys under a large level 1 at ratio 1).
+      `deep_trees_read_equal_the_model_and_settle` runs 250–460 operations instead of 150–360:
+      under the new rules level 0 holds more back, and the old length reached depth 3 in only
+      12–24 of 32 cases (its gate is 16); the longer histories give 19–29 (24 runs).
+    - In `nexdb-txn`'s `tests/storage_policy.rs` (row and column-primary tables where the spec
+      names both): `storage_bytes_ignore_the_clock`, `deleted_table_reclaims_when_idle`,
+      `push_downs_are_not_per_flush`, `trickle_table_is_not_idle` (1.05 C and 2.1 C),
+      `idle_mark_ignores_other_trees_flushes`, `delete_heavy_l0_terminates`; in
+      `tests/lsm_storage.rs`, `wal_retention_freezes_quiet_memtable`.
+    - **Fails before:** `storage_bytes_ignore_the_clock` (alone, on the parent commit `dd8f72f`):
+      on LSM storage, 26 flushes and 6.05 MB of runs at 1 ms per commit, but 333 flushes and
+      35.4 MB at 1 s per commit. The other new tests use the new interfaces, so they do not
+      compile there.
+    - `deleted_table_reclaims_when_idle` leaves no run at all (the spec allows one empty run
+      per tree). The row tree's push-down there also waits for its cost limit,
+      `4 × (B0 + O)` ≈ 119 KB of WAL since the open, above `C` = 64 KiB.
+    - **Deleted or rewired:** `the_age_rule_freezes_and_flushes_an_old_memtable` is now
+      `wal_retention_freezes_quiet_memtable`; `under_traffic_level_zero_tombstones_wait_for_the_score`
+      is now `tombstone_push_down_waits_for_the_byte_rule`;
+      `under_traffic_a_trivial_level_zero_push_down_still_runs` is now
+      `level_zero_without_overlap_goes_down_under_traffic` (note 29);
+      `a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs` and
+      `a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collected` gain a
+      level-1 run under level 0's hull; `nexdb-txn`'s
+      `no_level_zero_push_down_while_the_tree_has_traffic` drives the WAL counter and expects
+      the byte rule's merge, then an idle push-down; `a_gc_compaction_crashed_at_every_operation`
+      first moves the table's rows into level 1, so its level-0 run is rewritten in place.
+    - The crash loop's pinned seeds were searched again (`release-checked`): `PIN_LSM` **195**
+      (no seed of 0–194 tears a group), `PIN_LSM_PREALLOCATED` **63** and `SEED_LSM` **981**
+      (searched from 950); the reference pins are unchanged.
+
+34. **Item 26a/4, a local equal-work check** (release, `SimVfs`, this machine; **not a gate** and
+    not exit 4's protocol): `latency --storage lsm --commits 60000 --checkpoint-commits 600
+    --gc-commits 100`, at `--commit-rate 100` and at the default rate. `with_debt_over_wal` is
+    **13.67** at 100 commits/s and **14.00** at the default rate, a ratio of **0.98**. Both runs
+    did 100 checkpoints and 600 `gc()` rounds. About 6.0 MB of WAL stays below a 16 MiB
+    memtable, so neither window flushes or compacts, level 0 stays empty, and no write stalls.
+    Every run byte is the debt: the forced flush (5.4 and 6.6 MB) and the level-0 drain's merge
+    into level 1 (66 and 67 MB). The ratio is near 1 because no flush follows the clock any
+    more; the level, ≈ 14 ×, is the drain's cost on a short run, which exit 4's 600 000-commit
+    runs amortize.
+35. **Item 26a/4, the 300-run crash campaign** (`release-checked`, seeds 1100–1149 × reference,
+    LSM and column-primary storage × 0 % and 50 % `Async`, `--rows 300 --iterations 2`; fresh
+    seeds after note 25's 1000–1099): 300 passed, 0 failed.
+36. **Item 26a/4, size.** Item 26a/4 inserts 1 767 lines under `crates/` (207 deleted), against
+    the estimate of 680 non-mechanical lines, ≈ 1 770 inserted at the middle ratio 2.6. About 1 300
+    of them are tests, and about 450 are engine code. The cut checkpoint (note 26) is not
+    recomputed.
 
 ## Review log
 

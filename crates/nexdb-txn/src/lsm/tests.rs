@@ -1187,7 +1187,8 @@ fn checkpoints_keep_small_memtables_in_the_wal() {
     );
     assert_eq!(f.reopen().get(ts(1), row_id(s1)).unwrap(), Some(row(1, 1)));
 
-    // A frozen memtable (the age rule) is flushed with its own install; the active one stays.
+    // A frozen memtable (the WAL-retention or budget rule) is flushed with its own install;
+    // the active one stays.
     assert!(f.lsm.freeze());
     let s3 = put_at(3, 3);
     let ticket = f.lsm.begin_checkpoint(ts(3), 3);
@@ -1297,14 +1298,19 @@ fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
     assert!(f.lsm.begin_checkpoint(ts(3), 3).keeps_wal);
 }
 
-/// Work item 9, rule B through the authority, per tree (code review of item 9, M1): a
-/// tombstone-heavy flushed key-tree run over an L1 is not pushed down while the key tree has
-/// write traffic (an insert in the active memtable, so a key-tree flush is coming), and is once
-/// that is flushed; an update-only memtable is row-tree traffic only and does not hold the key
-/// tree's push-down back (it gets no flush of its own).
+/// Work item 9, rule B through the authority, per tree (code review of item 9, M1), with
+/// Phase 26's rules (ADR 0037): a tombstone-heavy flushed key-tree run over an L1 is not pushed
+/// down while the key tree has write traffic (an insert in the active memtable, so a key-tree
+/// flush is coming), and leaves with that flush's run by the byte rule; an update-only memtable
+/// is row-tree traffic only and does not hold the key tree's idle push-down back (it gets no
+/// flush of its own, so `checkpoint_wal_bytes` of WAL later the key tree is idle).
 #[test]
 fn no_level_zero_push_down_while_the_tree_has_traffic() {
     let f = Fixture::new(roomy());
+    // The WAL append counter, driven by the test.
+    let wal = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    assert!(f.env.wal.set(wal.clone()).is_ok());
+    let quiet = || wal.fetch_add(1 << 30, std::sync::atomic::Ordering::Relaxed);
     let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
     f.checkpoint(0);
     let mut seqs = Vec::new();
@@ -1363,9 +1369,11 @@ fn no_level_zero_push_down_while_the_tree_has_traffic() {
         2,
         "the insert flushed a key run"
     );
+    // Two level-0 runs (`l0_trigger` under tiny settings) over a small level 1: the byte
+    // rule's L0 → L1 merge takes the tombstones down with the insert's run.
     assert!(
         f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
-        "pushed down once the key tree is quiet"
+        "merged into level 1 by the byte rule"
     );
     assert_eq!(f.lsm.status().key_runs[0], 0);
     // Row-tree traffic only: an update in the active memtable.
@@ -1373,6 +1381,7 @@ fn no_level_zero_push_down_while_the_tree_has_traffic() {
     let now = commit_one(put(seqs[5], row(5, 2)));
     while f.lsm.prune(ts(now), 8).more {}
     assert_eq!(f.lsm.status().key_runs[0], 1);
+    quiet();
     // Other compactions of the key tree (its deeper levels) may come first.
     for _ in 0..8 {
         if f.lsm.status().key_runs[0] == 0 || !f.lsm.compact(Tree::Keys, &f.manifest).unwrap() {

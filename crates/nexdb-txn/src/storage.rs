@@ -7,9 +7,10 @@
 //!   after recovery's re-persist (`TableStorage::start_storage`, asserted per step).
 //! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
 //!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
-//!   section); the age rule (freeze an active memtable older than `max_memtable_age`, clock
-//!   seam) and the budget rule (freeze the largest active memtable while all memtables exceed
-//!   half the write buffer); one step of a compaction. A table without a manifest entry and
+//!   section); the WAL-retention rule (Phase 26, ADR 0037 decision 1: freeze an active
+//!   memtable once `checkpoint_wal_bytes` of WAL was appended since its first entry; no storage
+//!   decision reads the clock) and the budget rule (freeze the largest active memtable while all
+//!   memtables exceed half the write buffer); one step of a compaction. A table without a manifest entry and
 //!   `l0_trigger` uninstalled runs requests a checkpoint, which the checkpoint task runs
 //!   holding no LSM lock.
 //! - **Write stall** before the commit mutex: a commit that writes an LSM table waits while
@@ -104,15 +105,20 @@ pub(crate) struct StorageCounters {
     pub compaction_bytes: StdAtomicU64,
     /// Of `flush_bytes + compaction_bytes`, the bytes of row-tree runs.
     pub row_tree_bytes: StdAtomicU64,
-    /// Installed compactions per kind (`Merge`, `TrivialMove`, `Gc`, `PushDown`).
-    pub compactions_by_kind: [StdAtomicU64; 4],
+    /// Installed compactions per kind (`CompactionKind::ALL`: `Merge`, `TrivialMove`, `Gc`,
+    /// `PushDown`, `IntraL0`).
+    pub compactions_by_kind: [StdAtomicU64; 5],
     /// Bytes installed compactions wrote, per input level.
     pub compaction_bytes_by_level: [StdAtomicU64; 7],
     /// Bytes installed compactions wrote, per kind (Phase 26 item 26a/0).
-    pub compaction_bytes_by_kind: [StdAtomicU64; 4],
+    pub compaction_bytes_by_kind: [StdAtomicU64; 5],
+    /// Phase 26 (ADR 0037 rule 4): installed push-downs from level 0 of idle trees.
+    pub idle_push_downs: StdAtomicU64,
+    /// Phase 26: run bytes those push-downs wrote.
+    pub idle_push_down_bytes: StdAtomicU64,
     pub run_merges: StdAtomicU64,
     pub corrupt_trees: StdAtomicU64,
-    pub age_freezes: StdAtomicU64,
+    pub wal_retention_freezes: StdAtomicU64,
     pub budget_freezes: StdAtomicU64,
     /// Freezes by a checkpoint for the WAL bound alone (work item 9, rule A).
     pub wal_bound_freezes: StdAtomicU64,
@@ -178,13 +184,7 @@ impl StorageCounters {
         level: usize,
         bytes: u64,
     ) {
-        use nexdb_lsm::compact::CompactionKind;
-        let k = match kind {
-            CompactionKind::Merge => 0,
-            CompactionKind::TrivialMove => 1,
-            CompactionKind::Gc => 2,
-            CompactionKind::PushDown => 3,
-        };
+        let k = kind.index();
         self.compactions_by_kind[k].fetch_add(1, RELAXED);
         self.compaction_bytes_by_level[level.min(6)].fetch_add(bytes, RELAXED);
         self.compaction_bytes_by_kind[k].fetch_add(bytes, RELAXED);
@@ -219,19 +219,27 @@ pub struct LsmStats {
     /// Of `flush_bytes + compaction_bytes`, the bytes of row-tree runs (the rest are the key
     /// tree's; Phase 15 criterion 7 reports the split).
     pub row_tree_bytes: u64,
-    /// Installed compactions per kind: merge, trivial move, GC rewrite, push-down.
-    pub compactions_by_kind: [u64; 4],
+    /// Installed compactions per kind: merge, trivial move, GC rewrite, push-down, intra-L0
+    /// merge (`CompactionKind::ALL`).
+    pub compactions_by_kind: [u64; 5],
     /// Bytes installed compactions wrote, per input level (L0 → L1 at index 0).
     pub compaction_bytes_by_level: [u64; 7],
     /// Phase 26 (item 26a/0): bytes installed compactions wrote, per kind (as
     /// `compactions_by_kind`).
-    pub compaction_bytes_by_kind: [u64; 4],
+    pub compaction_bytes_by_kind: [u64; 5],
+    /// Phase 26 (ADR 0037 rule 4): installed push-downs from level 0 of idle trees (each
+    /// also counts as a push-down in `compactions_by_kind`).
+    pub idle_push_downs: u64,
+    /// Phase 26: run bytes those push-downs wrote (the cost limit keeps them at most a quarter
+    /// of the WAL appended, per tree).
+    pub idle_push_down_bytes: u64,
     /// Memtable run merges installed.
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
     pub corrupt_trees: u64,
-    /// Freezes by the age rule.
-    pub age_freezes: u64,
+    /// Phase 26 (ADR 0037 decision 1): freezes by the WAL-retention rule (the age rule's
+    /// place).
+    pub wal_retention_freezes: u64,
     /// Freezes by the budget rule.
     pub budget_freezes: u64,
     /// Active memtables a checkpoint froze because the table held back at least
@@ -309,9 +317,11 @@ impl StorageCounters {
             compaction_bytes_by_kind: std::array::from_fn(|i| {
                 self.compaction_bytes_by_kind[i].load(RELAXED)
             }),
+            idle_push_downs: self.idle_push_downs.load(RELAXED),
+            idle_push_down_bytes: self.idle_push_down_bytes.load(RELAXED),
             run_merges: self.run_merges.load(RELAXED),
             corrupt_trees: self.corrupt_trees.load(RELAXED),
-            age_freezes: self.age_freezes.load(RELAXED),
+            wal_retention_freezes: self.wal_retention_freezes.load(RELAXED),
             budget_freezes: self.budget_freezes.load(RELAXED),
             wal_bound_freezes: self.wal_bound_freezes.load(RELAXED),
             checkpoint_requests: self.checkpoint_requests.load(RELAXED),
@@ -439,15 +449,19 @@ impl EngineInner {
                 return Ok(true);
             }
         }
-        // (3) The age rule, then the budget rule (commit-section freezes).
+        // (3) The WAL-retention rule (ADR 0037 decision 1: it bounds replay and WAL retention
+        // by volume, reading no clock), then the budget rule (commit-section freezes).
         let view = lsm.storage_view();
-        let now = self.config.clock.now();
+        let appended = self.wal_appended.load(RELAXED);
         if view
-            .active_since
-            .is_some_and(|t| now.saturating_since(t) >= config.max_memtable_age)
+            .active_wal_from
+            .is_some_and(|from| appended.saturating_sub(from) >= config.checkpoint_wal_bytes)
             && self.freeze_step(lsm)
         {
-            self.lsm_env.counters.age_freezes.fetch_add(1, RELAXED);
+            self.lsm_env
+                .counters
+                .wal_retention_freezes
+                .fetch_add(1, RELAXED);
             return Ok(true);
         }
         // The budget rule compares the **active** memtables with half the write buffer

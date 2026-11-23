@@ -132,3 +132,14 @@ ADR 0014 decision 9 met it with the age rule.
   "plus at most `max_memtable_age` of commits" term (`checkpoint_capture.rs:40-50`).
 - Revisit with the fd bound (P2 decision log row 33(d), P3): coalescing small runs on trivial
   moves is the same kind of rule for deeper levels.
+
+## Implementation note (Phase 26 item 26a/4, 2026-11-23)
+
+The pre-registered selection ran on the picker's own level-0 rules
+(`crates/nexdb-lsm/tests/l0_policy.rs`, `l0_cost_per_flushed_byte`; spec implementation note
+27). The maximum bytes rewritten per flushed byte over every gated case and seed is 7.754 at
+ratio 1, **7.369 at ratio 2** and 8.698 at ratio 4. Ratio 1 is more than 5 % above ratio 2, so
+the default `l0_overlap_ratio` is **2**. Its maximum is at most 8, so the gate passes. The three
+adversarial streams cost 6.2–9.4 rewrites per byte at ratio 2 (6.2–10.5 over the three ratios;
+reported, not gated). Decisions 1 to 3 are recorded in ADR 0014 (decisions 4 and 9) and ADR
+0017 (the flushing bullet) as amendment notes there.

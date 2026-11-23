@@ -90,3 +90,13 @@ Accepted in full with these clarifications ([Phase 10 spec](../specs/phase-10-lo
    all test and bench harnesses, and recovery **fails hard**, naming the record, if a replayed
    record violates them. An operator option to stop replay before such a record and report the
    lost suffix is a follow-up for Phase 13 (recovery v2).
+
+## Amendment note (Phase 26 item 26a/4, 2026-11-23; ADR 0037)
+
+The **flushing** bullet ("in-memory parts retained only by read-only snapshots or maintenance
+pins older than 60 seconds are flushed") is replaced by [ADR
+0037](0037-change-driven-storage-policy.md) decision 3: memory retained by pins is bounded by
+the write buffer and its budget rule, not by pin age. A quiet table's memtable under a long pin
+is frozen by the WAL-retention rule (`checkpoint_wal_bytes` of WAL since its first entry) or the
+budget rule. Pin ages still read the clock for the horizons and revocation, which this note does
+not change.

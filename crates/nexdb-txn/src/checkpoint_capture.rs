@@ -43,8 +43,9 @@ impl EngineInner {
     /// item 9: their entry is unchanged, so a reopen replays their memtable — at most about
     /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
     /// segment, the frames appended during a checkpoint and those in flight when the WAL
-    /// position is read, and at most `max_memtable_age` of commits; [`Self::checkpoint_flushing`]
-    /// flushes every memtable). Every bitmap index of the catalog at `C` gets its
+    /// position is read; Phase 26's WAL-retention rule freezes a memtable whose first entry is
+    /// `checkpoint_wal_bytes` of WAL old, ADR 0037; [`Self::checkpoint_flushing`] flushes every
+    /// memtable). Every bitmap index of the catalog at `C` gets its
     /// derived entry by the Phase 14 decision table ("Checkpoint decisions"): an attached one
     /// is written at `C` from its root, raised to `C` (its table unchanged since the entry) or
     /// kept (changed, holding back less than `max(checkpoint_wal_bytes / 2, F)` of WAL); one
@@ -82,8 +83,8 @@ impl EngineInner {
     /// under concurrent commits it bounds the replay as a plain checkpoint does, from the
     /// freeze on. A plain checkpoint keeps small memtables in the WAL
     /// (Phase 13b work item 9; a reopen then replays at most about `1.5 ×
-    /// LsmConfig::checkpoint_wal_bytes` of WAL for them, plus at most `max_memtable_age` of
-    /// commits).
+    /// LsmConfig::checkpoint_wal_bytes` of WAL for them, which the WAL-retention rule bounds
+    /// by volume; ADR 0037).
     ///
     /// # Errors
     ///
