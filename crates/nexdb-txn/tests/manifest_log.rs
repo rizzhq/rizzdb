@@ -84,19 +84,31 @@ fn delete(e: &Engine, t: TableId, keys: std::ops::Range<i64>) {
 /// rewrites), an ordered index's backfill install, checkpoints, `gc()` rounds, lease
 /// extensions and their cleanups.
 fn work(e: &Engine, t: TableId, u: TableId, from: i64) {
+    work_checked(e, t, u, from, &|_| {});
+}
+
+/// [`work`], calling `check` after each step with its name.
+fn work_checked(e: &Engine, t: TableId, u: TableId, from: i64, check: &dyn Fn(&str)) {
     for round in 0..6 {
         let base = from + round * 200;
         insert(e, t, base..base + 150);
+        check("insert t");
         insert(e, u, base..base + 40);
         delete(e, t, base..base + 60);
         e.gc();
-        while e.maintain_storage() {}
+        check("gc");
+        while e.maintain_storage() {
+            check("maintain_storage");
+        }
         if round % 2 == 0 {
             e.checkpoint().unwrap();
         } else {
             e.checkpoint_flushing().unwrap();
         }
-        while e.lsm_compact(t).unwrap() {}
+        check("checkpoint");
+        while e.lsm_compact(t).unwrap() {
+            check("compact t");
+        }
     }
     // Disjoint key ranges: trivial moves.
     for round in 0..4 {
@@ -104,14 +116,22 @@ fn work(e: &Engine, t: TableId, u: TableId, from: i64) {
         insert(e, u, base..base + 30);
         e.lsm_freeze(u).unwrap();
         e.lsm_flush(u).unwrap();
-        while e.lsm_compact(u).unwrap() {}
+        check("flush u");
+        while e.lsm_compact(u).unwrap() {
+            check("compact u");
+        }
     }
     assert!(e.use_up_file_id_lease().unwrap() > 0);
     insert(e, t, from + 50_000..from + 50_100);
+    check("after the lease");
     e.checkpoint_flushing().unwrap();
+    check("checkpoint_flushing");
     e.gc();
-    while e.maintain_storage() {}
+    while e.maintain_storage() {
+        check("maintain_storage");
+    }
     e.checkpoint().unwrap();
+    check("last checkpoint");
 }
 
 /// `installs_and_cleanups_list_nothing` (exit 1; fails before item 26a/3): after `create` and
@@ -144,19 +164,59 @@ fn installs_and_cleanups_list_nothing() {
         assert!(c.lease_extensions > 0 && c.rolls > 1, "{storage:?}: {c:?}");
         assert!(c.deleted > 0, "{storage:?}: cleanups deleted files");
         assert_eq!(stats.vfs_lists, lists, "{storage:?}: listings after create");
+        // Review of 26a/2–3: compaction inputs retired after the last cleanup. A reopen that
+        // replays nothing and writes no manifest defers them as orphans, and the first
+        // install's runtime orphan scan deletes them, without a listing.
+        retire_after_the_last_cleanup(&e, t);
+        assert_eq!(e.lsm_stats().vfs_lists, lists, "{storage:?}: listings");
+        drop(e);
+        // A quiet reopen defers the inputs as orphans; a crash before its first install, then
+        // the reopen of the crash image defers them again.
+        let e = Engine::open(shared(&vfs), tiny(storage)).unwrap();
+        assert!(!e.recovery_report().orphans_kept.is_empty());
+        let vfs = vfs.crash(3);
         drop(e);
 
         let e = Engine::open(shared(&vfs), tiny(storage)).unwrap();
+        let report = e.recovery_report().clone();
+        assert!(
+            !report.orphans_kept.is_empty() && report.replayed == 0,
+            "{storage:?}: deferred orphans after the crash: {report:?}"
+        );
         let lists = e.lsm_stats().vfs_lists;
         let deleted = e.checkpoint_stats().deleted;
         work(&e, t, u, 200_000);
-        assert!(e.checkpoint_stats().deleted > deleted);
+        let c = e.checkpoint_stats();
+        assert!(c.deleted > deleted);
+        assert_eq!(
+            c.runtime_orphans_deleted,
+            report.orphans_kept.len() as u64,
+            "{storage:?}: the runtime orphan scan deleted the deferred orphans"
+        );
         assert_eq!(
             e.lsm_stats().vfs_lists,
             lists,
             "{storage:?}: listings after open"
         );
     }
+}
+
+/// Three interleaved flushes of `t` (overlapping runs: no trivial move), a checkpoint, then
+/// compactions until one retired inputs that no cleanup has removed yet.
+fn retire_after_the_last_cleanup(e: &Engine, t: TableId) {
+    for round in 0..3 {
+        let mut tx = e.begin();
+        for k in 0..10 {
+            tx.insert(t, row(900_000 + k * 3 + round)).unwrap();
+        }
+        tx.commit().unwrap();
+        e.lsm_freeze(t).unwrap();
+        e.lsm_flush(t).unwrap();
+    }
+    e.checkpoint().unwrap();
+    let deleted = e.checkpoint_stats().deleted;
+    while e.lsm_compact(t).unwrap() {}
+    assert_eq!(e.checkpoint_stats().deleted, deleted, "no cleanup ran");
 }
 
 /// A database with `others` other LSM tables holding `flushes` one-row runs each (no
@@ -214,4 +274,65 @@ fn flush_edit_bytes_ignore_other_runs() {
     assert_eq!((few_runs, many_runs), (10, 2_000));
     assert_eq!(few, many, "{few} bytes with 10 runs, {many} with 2 000");
     assert!(few < 1_000, "{few} bytes: one edit frame");
+}
+
+/// The newest valid manifest of `vfs`.
+fn disk_manifest(vfs: &SimVfs) -> nexdb_log::manifest::ManifestV2 {
+    let names = vfs.list().unwrap();
+    match nexdb_log::manifest::newest_valid_manifest(vfs, &names).unwrap() {
+        Some(nexdb_log::manifest::AnyManifest::V2(m)) => m,
+        None => panic!("none"),
+    }
+}
+
+/// The engine's manifest is `vfs`'s newest valid one, and a crash image's, whose files exist.
+fn same(e: &Engine, vfs: &SimVfs, ctx: &str) {
+    let mem = e.current_manifest();
+    let disk = disk_manifest(vfs);
+    assert_eq!(mem, disk, "{ctx}: memory and disk manifests differ");
+    let crashed = vfs.crash(3);
+    assert_eq!(mem, disk_manifest(&crashed), "{ctx}: crash image differs");
+    for (k, f) in mem.files() {
+        assert!(
+            crashed
+                .exists(&nexdb_log::files::file_name(f.id, k))
+                .unwrap(),
+            "{ctx}: file {} missing after crash",
+            f.id.0
+        );
+    }
+}
+
+/// Review of 26a/2–3: after every step of `work` (flushes, compactions, trivial moves, GC
+/// rewrites, a backfill install, lease extensions, checkpoints), after an index drop and after
+/// a reopen, the engine's manifest is the newest valid one on disk and the one a crash keeps,
+/// with every file it names present after the crash.
+#[test]
+fn memory_equals_disk_after_every_step() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(13);
+        let e = Engine::create(shared(&vfs), tiny(storage)).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        let (u, _) = e.create_table(table("u")).unwrap();
+        e.checkpoint().unwrap();
+        same(&e, &vfs, "first");
+        work_checked(&e, t, u, 0, &|ctx| same(&e, &vfs, ctx));
+        let (i, _) = e
+            .create_ordered_index("t_g", t, vec![ColumnId::new(1)], false)
+            .unwrap();
+        while e.maintain() == nexdb_txn::Step::Progress {
+            same(&e, &vfs, "maintain");
+        }
+        e.wait_index_ready(i, std::time::Duration::from_secs(30))
+            .unwrap();
+        same(&e, &vfs, "index ready");
+        work_checked(&e, t, u, 100_000, &|ctx| same(&e, &vfs, ctx));
+        e.drop_index(i).unwrap();
+        e.checkpoint().unwrap();
+        same(&e, &vfs, "after drop index");
+        drop(e);
+        let e = Engine::open(shared(&vfs), tiny(storage)).unwrap();
+        same(&e, &vfs, "after open");
+        work_checked(&e, t, u, 200_000, &|ctx| same(&e, &vfs, ctx));
+    }
 }

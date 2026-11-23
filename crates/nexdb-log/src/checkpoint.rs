@@ -391,9 +391,14 @@ pub fn highest_file_id(names: &[String]) -> Option<FileId> {
 /// (finding L3): after a failed remove, [`Vfs::exists`] answers instead of a listing; a
 /// failing `exists` counts as present.
 fn remove_tolerant(vfs: &dyn Vfs, name: &str) -> Result<()> {
+    remove_counted(vfs, name).map(|_| ())
+}
+
+/// [`remove_tolerant`], telling whether the file was removed (`false`: it was not there).
+fn remove_counted(vfs: &dyn Vfs, name: &str) -> Result<bool> {
     match vfs.remove(name) {
-        Ok(()) => Ok(()),
-        Err(_) if vfs.exists(name).is_ok_and(|exists| !exists) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(_) if vfs.exists(name).is_ok_and(|exists| !exists) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -872,8 +877,8 @@ impl Checkpointer {
     /// attempt) is created with the current manifest's snapshot under a new salt, synced, and
     /// the directory synced; it is then the open log. Any failure closes the log. If the failed
     /// file cannot be removed (it may be chosen by a restart), `new` is stranded and deletions
-    /// are suspended; its name is known either way, so cleanup removes a surviving one after a
-    /// later roll succeeds.
+    /// are suspended, and its name stays known, so cleanup removes a surviving one after a
+    /// later roll succeeds; once removed and the directory synced, it is forgotten.
     fn roll(&mut self, new: &[FileId]) -> Result<()> {
         self.log = None;
         let n = self.next_number;
@@ -906,6 +911,8 @@ impl Checkpointer {
                 if removed.is_err() {
                     self.stranded.extend(new.iter().copied());
                     self.suspended = true;
+                } else {
+                    self.known.remove(&n);
                 }
                 return Err(e);
             }
@@ -1106,14 +1113,16 @@ impl Checkpointer {
             .filter(|&n| !self.kept_manifests.contains(&manifest_name(n)))
             .collect();
         if !superseded.is_empty() {
+            // Only actual removals count: a known name may already be gone.
+            let mut removed = 0;
             for &n in &superseded {
-                remove_tolerant(vfs, &manifest_name(n))?;
+                removed += u64::from(remove_counted(vfs, &manifest_name(n))?);
             }
             vfs.sync_dir()?;
             for n in &superseded {
                 self.known.remove(n);
             }
-            self.stats.deleted += superseded.len() as u64;
+            self.stats.deleted += removed;
         }
 
         let (held, held_replay) = {
