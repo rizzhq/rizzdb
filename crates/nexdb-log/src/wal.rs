@@ -3110,6 +3110,19 @@ mod tests {
         fn exists(&self, name: &str) -> Result<bool> {
             self.vfs.exists(name)
         }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn crate::vfs::Vfs,
+            to: &str,
+            mode: crate::vfs::ExportMode,
+        ) -> nexdb_core::Result<crate::vfs::Exported> {
+            self.vfs.export(name, len, dest, to, mode)
+        }
+        fn local_dir(&self) -> Option<&std::path::Path> {
+            self.vfs.local_dir()
+        }
     }
 
     fn salts(vfs: &SimVfs) -> Vec<u64> {
