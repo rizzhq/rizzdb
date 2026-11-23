@@ -75,6 +75,8 @@ pub struct CrashStats {
     pub flushes: u64,
     /// Compactions installed (LSM storage only).
     pub compactions: u64,
+    /// Phase 26 (review of 26a/4): of `compactions`, intra-L0 merges (ADR 0037 rules 2 and 3).
+    pub intra_l0_merges: u64,
     /// Crash/recover iterations.
     pub iterations: usize,
     /// Recoveries that landed on the last acknowledged commit.
@@ -1677,6 +1679,7 @@ pub fn crash_loop_durability(
             let s = engine.lsm_stats();
             stats.flushes += s.flushes;
             stats.compactions += s.compactions;
+            stats.intra_l0_merges += s.compactions_by_kind[4];
         }
         // Phase 14 (code review of item 5b, L2): no checkpoint fell back for a derived
         // entry it could not build (an engine bug the release fallback would hide).

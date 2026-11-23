@@ -410,6 +410,60 @@ fn a_gc_compaction_crashed_at_every_operation() {
     );
 }
 
+/// Phase 26 (review of 26a/4): an intra-L0 merge (ADR 0037 rule 2) crashed at every operation.
+/// Three similar level-0 runs (updates and deletes) over a large level 1, below the byte rule:
+/// `lsm_compact` merges them into one level-0 run; every crash recovers the table's rows.
+#[test]
+fn an_intra_l0_merge_crashed_at_every_operation() {
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lsm.l0_trigger = 3;
+    cfg.lsm.level_base_bytes = 1 << 30;
+    let fixture = || {
+        let vfs = SimVfs::new(34);
+        let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        e.checkpoint().unwrap();
+        insert(&e, t, 0..600, "v0");
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+        assert!(e.lsm_compact(t).unwrap(), "into level 1");
+        for round in 0..3i64 {
+            change(
+                &e,
+                t,
+                round * 10..round * 10 + 6,
+                Some(&format!("v{}", round + 1)),
+            );
+            change(&e, t, round * 10 + 6..round * 10 + 9, None);
+            assert!(e.lsm_freeze(t).unwrap());
+            assert!(e.lsm_flush(t).unwrap());
+        }
+        let s = e.lsm_status(t).unwrap();
+        assert_eq!(s.row_runs[0], 3, "{s:?}");
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    let total = crash_at_every_operation(
+        "intra-L0 merge",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.lsm_compact(TableId::ZERO);
+        },
+        &|e| {
+            assert_eq!(
+                e.lsm_stats().compactions_by_kind[4],
+                1,
+                "an intra-L0 merge: {:?}",
+                e.lsm_stats()
+            );
+            let s = e.lsm_status(TableId::ZERO).unwrap();
+            assert_eq!(s.row_runs[0], 1, "three runs merged into one: {s:?}");
+        },
+    );
+    assert!(total >= 4, "{total}");
+}
+
 /// A checkpoint with frozen memtables (flushed by its `write_checkpoint`, each with its own
 /// install) beside a clean table (carried forward) and an LSM table without changes.
 #[test]

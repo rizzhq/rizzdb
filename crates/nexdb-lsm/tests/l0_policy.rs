@@ -416,3 +416,33 @@ fn l0_cap_merges_cheapest_pair() {
     assert_eq!((num, den), (10, 4));
     assert_eq!(level0_score(None, &sizes[..9], 1 << 60, &c), (0, 1));
 }
+
+/// Review of 26a/4: an intra-L0 group has at least two runs whatever `l0_trigger` (1 made a
+/// one-run group that never ended), and the cap fires at `l0_stop − 2` runs with a score of at
+/// least 1 even when `l0_trigger` is above it.
+#[test]
+fn intra_l0_merges_need_two_runs_and_the_cap_ignores_the_trigger() {
+    let one = CompactionConfig {
+        l0_trigger: 1,
+        ..config(2)
+    };
+    assert_eq!(level0_rule(&[5], 1 << 40, &one), None, "no one-run group");
+    assert_eq!(
+        level0_rule(&[5, 6], 1 << 40, &one),
+        Some(Level0Rule::Group(0..2))
+    );
+    let high = CompactionConfig {
+        l0_trigger: 100,
+        ..config(2)
+    };
+    let sizes: Vec<u64> = (0..10).map(|i| 1 << (3 * i)).collect();
+    let rule = level0_rule(&sizes, 1 << 60, &high);
+    assert_eq!(rule, Some(Level0Rule::Pair(0)));
+    let (num, den) = level0_score(rule.as_ref(), &sizes, 1 << 60, &high);
+    assert!(num >= den, "the cap's score is at least 1: {num}/{den}");
+    assert_eq!(
+        level0_rule(&sizes[..9], 1 << 60, &high),
+        None,
+        "below the cap"
+    );
+}

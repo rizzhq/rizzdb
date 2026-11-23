@@ -32,23 +32,24 @@
 //! 1. **L0 → L1** (every L0 run with the overlapping L1, a merge or a trivial move) when `n ≥ 1`
 //!    and `O = 0`, or `n ≥ l0_trigger` and `B0 × l0_overlap_ratio ≥ O`. Only this rule merges
 //!    into level 1, so it costs at most `1 + l0_overlap_ratio` per level-0 byte.
-//! 2. Else, with `n ≥ l0_trigger`, a **tiered intra-L0 merge**: from the newest start whose
-//!    contiguous group of at least `l0_trigger` runs has its largest at most 4 × its smallest,
-//!    the maximal such group, merged into **one** level-0 run at its place (never split).
+//! 2. Else, with `n ≥ max(l0_trigger, 2)`, a **tiered intra-L0 merge**: from the newest start
+//!    whose contiguous group of at least `max(l0_trigger, 2)` runs has its largest at most 4 ×
+//!    its smallest, the maximal such group, merged into **one** level-0 run at its place (never
+//!    split). A group never has one run, so it always lowers the run count.
 //! 3. Else, with `n ≥ l0_stop − 2` (**the cap**), the adjacent pair with the smallest sum,
 //!    merged into one level-0 run at its place (never split).
 //!
 //! Intra-L0 merges ([`CompactionKind::IntraL0`]) keep a tombstone unless no older run (the
 //! older level-0 runs outside the merged ones, and every level ≥ 1) overlaps its key. Level 0's
 //! score is `B0 × l0_overlap_ratio / O` under rule 1 (`O = 0` counts as ∞), `n / l0_trigger`
-//! under rules 2 and 3, and 0 otherwise, so a level 0 without work blocks neither the deeper
-//! levels nor GC.
+//! under rule 2, `n / min(l0_trigger, n)` (at least 1) under rule 3, and 0 otherwise, so a level
+//! 0 without work blocks neither the deeper levels nor GC.
 //!
 //! **Termination without new writes** (ADR 0037): the measure `(Σ over entries of (LEVELS −
 //! level), number of level-0 runs)` decreases lexicographically at every step. Merges,
 //! push-downs and trivial moves move entries down and GC rewrites drop `droppable > 0` entries,
-//! so the first component decreases (drops never add entries); intra-L0 merges leave it
-//! unchanged or lower and lower the second by at least 1. A GC rewrite leaves `droppable = 0`
+//! so the first component decreases (drops never add entries); intra-L0 merges take at least two
+//! runs into one, so they leave it unchanged or lower and lower the second by at least 1. A GC rewrite leaves `droppable = 0`
 //! for its output at the same `H` (every shadowed entry kept is shadowed by an entry `> H`; a
 //! base-level run with `max_ts ≤ H` keeps no tombstone).
 //!
@@ -232,7 +233,10 @@ pub fn level0_rule(sizes: &[u64], overlap: u64, config: &CompactionConfig) -> Op
     {
         return Some(Level0Rule::IntoLevel1);
     }
-    if n >= trigger {
+    // An intra-L0 group has at least two runs, so every intra-L0 merge lowers the run count
+    // (review of 26a/4: with `l0_trigger` 1 a one-run "group" rewrote one run forever).
+    let group = trigger.max(2);
+    if n >= group {
         let similar = |runs: &[u64]| {
             let (lo, hi) = runs
                 .iter()
@@ -240,9 +244,9 @@ pub fn level0_rule(sizes: &[u64], overlap: u64, config: &CompactionConfig) -> Op
             hi <= lo.saturating_mul(L0_GROUP_FACTOR)
         };
         // A window that fails stays failed when it grows, so the newest start is the first
-        // whose `l0_trigger` runs qualify, and its group extends while the rule holds.
-        if let Some(i) = (0..=n - trigger).find(|&i| similar(&sizes[i..i + trigger])) {
-            let mut j = i + trigger;
+        // whose `max(l0_trigger, 2)` runs qualify, and its group extends while the rule holds.
+        if let Some(i) = (0..=n - group).find(|&i| similar(&sizes[i..i + group])) {
+            let mut j = i + group;
             while j < n && similar(&sizes[i..=j]) {
                 j += 1;
             }
@@ -265,7 +269,9 @@ pub fn level0_cap(config: &CompactionConfig) -> usize {
 }
 
 /// Level 0's score for `rule` (ADR 0037 decision 2, rule 5): `B0 × l0_overlap_ratio / O` under
-/// rule 1 (`O = 0`: 2^64), `n / l0_trigger` under rules 2 and 3, else 0.
+/// rule 1 (`O = 0`: 2^64), `n / l0_trigger` under rules 2 and 3, else 0. The cap's score is at
+/// least 1 even when `l0_trigger` exceeds the cap (`n / min(l0_trigger, n)`), so the cap fires
+/// at `l0_stop − 2` runs whatever the trigger (review of 26a/4).
 pub fn level0_score(
     rule: Option<&Level0Rule>,
     sizes: &[u64],
@@ -281,8 +287,10 @@ pub fn level0_score(
                 u128::from(overlap),
             )
         }
-        Some(Level0Rule::Group(_) | Level0Rule::Pair(_)) => {
-            (sizes.len() as u128, config.l0_trigger.max(1) as u128)
+        Some(Level0Rule::Group(_)) => (sizes.len() as u128, config.l0_trigger.max(1) as u128),
+        Some(Level0Rule::Pair(_)) => {
+            let n = sizes.len().max(1);
+            (n as u128, config.l0_trigger.clamp(1, n) as u128)
         }
         None => (0, 1),
     }
