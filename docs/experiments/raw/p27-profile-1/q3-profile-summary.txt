@@ -1,0 +1,4 @@
+eshop-analytics (standard build): Q1-Q3 warm median of 5 (ms): 60.014, 100.322, 101.070
+q3-perf-1 (profiling build): Q1-Q3 warm median of 5 (ms): 0.000, 0.000, 104.660
+q3-perf-2 (profiling build): Q1-Q3 warm median of 5 (ms): 0.000, 0.000, 104.417
+q3-perf-stat (profiling build): Q1-Q3 warm median of 5 (ms): 0.000, 0.000, 101.586

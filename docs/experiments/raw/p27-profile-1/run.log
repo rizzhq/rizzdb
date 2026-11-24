@@ -1,0 +1,47 @@
+run=p27-profile-1 commit=f161175b63319592da11b19d0e4839d2e598c4bc suite=q3-profile start=2026-11-24T09:54:16+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+warning: variant `Unaccounted` is never constructed
+    --> crates/nexdb-lsm/src/run.rs:1677:5
+     |
+1671 | enum ChunkMode {
+     |      --------- variant in this enum
+...
+1677 |     Unaccounted,
+     |     ^^^^^^^^^^^
+     |
+     = note: `ChunkMode` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `name`
+  --> crates/nexdb-txn/src/checked_vfs.rs:95:35
+   |
+95 |     fn violation(&self, op: &str, name: Option<&str>) {
+   |                                   ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `gi`
+   --> crates/nexdb-txn/src/lsm/colscan.rs:597:13
+    |
+597 |         let gi = g.g;
+    |             ^^ help: if this is intentional, prefix it with an underscore: `_gi`
+
+== eshop-analytics: /opt/nexdb/target/release/nexdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv (2026-11-24T09:55:50+00:00)
+== scan-costs: /opt/nexdb/target/release/nexdb-experiment scan-costs --dir /mnt/nvme/scan-costs --lines 2000000 (2026-11-24T09:57:05+00:00)
+== prof-build: env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p nexdb-bench (2026-11-24T09:57:26+00:00)
+== q3-perf-1: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-1.data -- /opt/nexdb/target/prof/release/nexdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3 (2026-11-24T09:58:38+00:00)
+== q3-perf-2: perf record -e cpu-clock -g -o /mnt/nvme/perf/q3-2.data -- /opt/nexdb/target/prof/release/nexdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3 (2026-11-24T09:58:47+00:00)
+== q3-perf-stat: perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults -- /opt/nexdb/target/prof/release/nexdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --reuse --only-query 3 (2026-11-24T09:58:56+00:00)
+finished: 2026-11-24T09:58:59+00:00 status=ok

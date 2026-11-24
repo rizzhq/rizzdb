@@ -1,0 +1,104 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, l0_overlap_ratio: 2, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, group_entries: [4096, 65536], group_bytes: [65536, 524288], max_group_entries: 1048576, backfill_buffer_bytes: 4194304, manifest_roll_min: 1048576 }
+scan-costs: 2000000 lines loaded in 9.347410856s, compacted in 2.651034479s; warm Q1-Q3 [12.041302ms, 20.626243ms, 20.801724ms]
+ScanCosts {
+    lines: 2000000,
+    reps: 7,
+    pull_per_row: [
+        0.4015105,
+        0.69464,
+    ],
+    stream_per_row: [
+        7.157565,
+        10.965367,
+    ],
+    work_batch_ms: [
+        22.091125,
+        27.15782,
+    ],
+    per_next_chunk: -2634.786791471659,
+    work_batch_spread_ms: [
+        [
+            21.607958,
+            22.167911,
+        ],
+        [
+            26.519045,
+            27.678522,
+        ],
+    ],
+    work_batch_64_ms: 38.538503,
+    per_next_chunk_64: 364.5434831352702,
+    executor_per_row: [
+        0.8171054332943242,
+        1.7305771126389702,
+    ],
+    executor_per_batch: [
+        256.15564657694557,
+        613.5705090696314,
+    ],
+    executor_ms: [
+        [
+            1.696969,
+            2.134739,
+        ],
+        [
+            3.611479,
+            4.660071,
+        ],
+    ],
+    q2_group_keys: 500,
+    q2_kernel_rows: 2000000,
+    extend_per_value: 0.8954419,
+    queries_ms: [
+        11.736163,
+        20.110291,
+        20.542133,
+    ],
+    q3: Q3Steps {
+        lines: 2000000,
+        groups: 52,
+        slices: 2005,
+        calls: 1954,
+        kept: 38669,
+        batches: 5,
+        passes_ms: [
+            3.590901,
+            5.939734,
+            11.139333,
+            17.935067,
+            19.221887,
+            19.785664,
+        ],
+        steps_ms: [
+            3.590901,
+            2.3488329999999995,
+            5.199599000000001,
+            6.7957339999999995,
+            1.2868199999999987,
+            0.5637770000000017,
+            0.784266,
+            0.493133,
+        ],
+        sum_ms: 21.063063,
+        q3_ms: 20.832133,
+        scan_ms: [
+            20.168768,
+            17.752809,
+        ],
+        per_call_measured: 1256.3489339573587,
+    },
+}
+Q3 steps (2000000 lines, 52 groups, 2005 slices, 1954 calls, 38669 kept rows, 5 batches)
+| Step | ms | ns/row | µs/group | share of Q3 |
+| --- | --- | --- | --- | --- |
+| chunks: read, CRC and structural check of the 3 slots; group load (per group) | 3.591 | 1.80 | 69.06 | 17.2 % |
+| slice setup: heads, meta clone, zone test, puts and positions (per slice) | 2.349 | 1.17 | 45.17 | 11.3 % |
+| filter decode: `day` decode_range with the fused check (per row) | 5.200 | 2.60 | 99.99 | 25.0 % |
+| filter test: validity count, raw-bound test into `kept` (per row) | 6.796 | 3.40 | 130.69 | 32.6 % |
+| gather: row ids, `day` picked, `category`/`amount` gathered (per kept row) | 1.287 | 0.64 | 24.75 | 6.2 % |
+| per call: next_chunk's output columns and chunk (per call) | 0.564 | 0.28 | 10.84 | 2.7 % |
+| stream: BatchStream over the chunks (bulk append into batches) | 0.784 | 0.39 | 15.08 | 3.8 % |
+| executor: plan and typed kernel over the stream's batches | 0.493 | 0.25 | 9.48 | 2.4 % |
+| **sum** | 21.063 | 10.53 | 405.06 | 101.1 % |
+Q3 measured (warm, median): 20.832 ms (10.42 ns/row); sum / measured = 1.011 (within 10 %)
+scan replica (passes + stream) 20.570 ms against the real scan and stream 20.169 ms (work_batch 1024; 65536: 17.753 ms); per call measured (1024 vs 65536): 1256 ns

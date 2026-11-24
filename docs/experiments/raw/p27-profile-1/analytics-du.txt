@@ -1,0 +1,1 @@
+575276136	/mnt/nvme/analytics

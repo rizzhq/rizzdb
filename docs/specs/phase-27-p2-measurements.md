@@ -427,7 +427,7 @@ The items run strictly in the order of the table.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 27a/1 | Q3 profile: `--only-query 3`, the `scan-costs` Q3 replicas, suite `q3-profile`, `p27-profile-1`, local breakdown, cost model note, lever chosen | Exit 1; note with per-step figures on both hosts (standard build; profiling build beside it) and each lever's predicted GCP ratio | spec Approved | Pending | |
+| 27a/1 | Q3 profile: `--only-query 3`, the `scan-costs` Q3 replicas, suite `q3-profile`, `p27-profile-1`, local breakdown, cost model note, lever chosen | Exit 1; note with per-step figures on both hosts (standard build; profiling build beside it) and each lever's predicted GCP ratio | spec Approved | Implemented (note 1) | `f161175` |
 | 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Pending | |
 | 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Pending | |
 | 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Pending | |
@@ -460,6 +460,53 @@ The items run strictly in the order of the table.
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+1. **27a/1: Q3's profile and cost model** (`p27-profile-1`, commit `f161175`, `c3-standard-4-lssd`;
+   local: the development container, `taskset -c 0`, median of 7).
+   - **Reference (standard build, GCP):** NexDB warm Q1–Q3 60.0 / 100.3 / **101.1 ms**; DuckDB
+     (one thread, the `== warm threads=1` block's median) Q3 **32 ms** (38, 32, 32): **3.16 ×**
+     (band 3.11–3.21 ×). Cross-check equal. The profiling build's Q3 was 104.7 / 104.4 / 101.6 ms
+     (two `perf record` runs and `perf stat`), within 4 % of the standard build's.
+   - **Step breakdown** (`scan-costs --lines 2000000`; 52 groups, 2 005 slices, 1 954 calls,
+     38 669 kept rows). GCP ms at 10 M are the 2 M shares applied to the 10 M Q3 (the 2 M run is
+     10.42 ns/row, the 10 M run 10.11 ns/row):
+
+     | Step | GCP 2 M ns/row | GCP 2 M µs/group | GCP share | GCP 10 M ms | local 2 M ns/row | local 10 M ns/row |
+     | --- | --- | --- | --- | --- | --- | --- |
+     | chunks: read, CRC, structural check, group load | 1.80 | 69.1 | 17.2 % | 17.4 | 1.29 | 1.58 |
+     | slice setup | 1.17 | 45.2 | 11.3 % | 11.4 | 1.04 | 1.09 |
+     | filter decode (`day` `decode_range`, fused check) | 2.60 | 100.0 | 25.0 % | 25.3 | 2.34 | 2.57 |
+     | filter test (validity count, bound test into `kept`) | 3.40 | 130.7 | 32.6 % | 32.9 | 3.15 | 3.06 |
+     | gather (row ids, `day` picked, `category`/`amount`) | 0.64 | 24.8 | 6.2 % | 6.3 | 0.63 | 0.65 |
+     | per call | 0.28 | 10.8 | 2.7 % | 2.7 | 0.33 | 0.41 |
+     | stream | 0.39 | 15.1 | 3.8 % | 3.8 | 0.50 | 0.40 |
+     | executor | 0.25 | 9.5 | 2.4 % | 2.4 | 0.30 | 0.16 |
+     | **sum** | 10.53 | 405.1 | 101.1 % | 102.2 | 9.57 | 9.92 |
+     | measured warm Q3 | 10.42 | | | 101.1 | 9.18 | 9.18 |
+
+     Sum ÷ measured: GCP 1.011, local 0.95–1.04 (2 M, three runs) and 1.080 (10 M): exit 1 met.
+     The per-call cost measured from the real scan at `work_batch` 1 024 against 65 536 is
+     1 256 ns on GCP (≈ 0.8 µs locally); it is reported, not summed (it also holds per-slice work).
+   - **The profile agrees** (flat, `--no-children`, 3 K `cpu-clock` samples per run):
+     `ValueChunk::decode_range` 23.4 %, `emit_puts` closure (the bound test) 12.8 %, the
+     `kept` vector's `extend` over the filter 10.7 %, `slice`'s positions vector 7.3 %, CRC32C
+     9.2 %, the kernel's copy to user 4.8 %, `push_value` 3.0 %, `emit_puts` 2.8 %, `next_chunk`
+     2.2 %. Decode and test of `day` are ≈ 47 % of samples by symbol, 58 % by the replica.
+   - **Levers by decision 5's rule** (ratio = predicted Q3 ÷ 32 ms; line 2.8 × = 89.6 ms, so a
+     lever must remove ≥ 11.5 ms):
+     - **L1 (code-domain filter)** changes filter decode and filter test (58.2 ms) and the `day`
+       pick in gather. Break-even is a 20 % cut of those two steps. The lever writes no decoded
+       `day` column, no validity vector and no second pass; the unpack, the V checks and the fold
+       stay. Estimated local cut 40–60 %: predicted 66–78 ms, **2.1–2.4 ×**; at a 25 % cut
+       86.5 ms, 2.70 ×. The local fraction is measured on the replica's two steps before the GCP
+       check (27a/2's acceptance).
+     - **L2 (fewer calls)**: the real per-call cost on GCP, 1 256 ns × 9 766 calls, is ≤ 12.3 ms,
+       and the replica's per-call step is 2.7 ms; at most ≈ 89 ms, 2.78 ×, only with the whole
+       cost removed. Not chosen.
+     - **L3 (per-slice scratch)**: ≈ 1–3 ms, 3.07–3.13 ×. Not chosen.
+     - **L4**: the profile names no step outside L1–L3 except the chunk read's CRC (integrity,
+       kept) and the kernel copy (page cache reads).
+   - **Chosen: L1** (predicted ≤ 2.8 × with margin; no escalation).
 
 ## Review log
 
