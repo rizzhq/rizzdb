@@ -1244,8 +1244,24 @@ impl LsmLine {
 /// Runs storage steps (beside the storage tasks) until no flush or compaction is due and the
 /// counters stay unchanged for half a second (at most ten minutes), so a measurement window
 /// starts without the load's compaction debt.
+///
+/// A storage task steps a long compaction while it holds the tree's compaction state, and
+/// `maintain_storage` then finds nothing to do, so a compaction longer than the quiet window
+/// was still running when the window closed (Phase 26 `lsm-reads`: an L1 → L2 push-down of
+/// about 0.7 s, then abandoned at the engine's drop and redone by the reopened engines). After
+/// each quiet window, every LSM table's due compactions run here to completion (a compaction a
+/// task is stepping is finished first), and the window starts again if one installed.
 pub fn settle_storage(engine: &Engine) {
     let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(600) {
+        settle_quiet(engine, started);
+        if !finish_compactions(engine) {
+            return;
+        }
+    }
+}
+
+fn settle_quiet(engine: &Engine, started: Instant) {
     let mut quiet_since = Instant::now();
     let mut last = (u64::MAX, u64::MAX);
     while started.elapsed() < Duration::from_secs(600) {
@@ -1259,6 +1275,25 @@ pub fn settle_storage(engine: &Engine) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Runs every LSM table's due compactions to completion (table ids are dense and tables are
+/// never dropped). Returns whether one installed.
+fn finish_compactions(engine: &Engine) -> bool {
+    let mut any = false;
+    for id in 0u32.. {
+        let table = nexdb_core::TableId::new(id);
+        if engine.begin_read_only().table_def(table).is_err() {
+            break;
+        }
+        if engine.lsm_status(table).is_none() {
+            continue;
+        }
+        while engine.lsm_compact(table).expect("settle compaction") {
+            any = true;
+        }
+    }
+    any
 }
 
 fn cache_counters(engine: &Engine) -> [u64; 5] {
