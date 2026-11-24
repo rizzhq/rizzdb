@@ -429,8 +429,8 @@ The items run strictly in the order of the table.
 | --- | --- | --- | --- | --- | --- |
 | 27a/1 | Q3 profile: `--only-query 3`, the `scan-costs` Q3 replicas, suite `q3-profile`, `p27-profile-1`, local breakdown, cost model note, lever chosen | Exit 1; note with per-step figures on both hosts (standard build; profiling build beside it) and each lever's predicted GCP ratio | spec Approved | Implemented (note 1) | `f161175` |
 | 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Implemented (note 2) | `0766432` |
-| 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Implemented (note 3) | this commit |
-| 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Pending | |
+| 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Implemented (note 3) | `556a9e3` |
+| 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Implemented (note 4) | this commit |
 | 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Pending | |
 | 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Pending | |
 | 27c/2 | P3 plan draft; phase close (README milestone, P2 plan status) | Exit 4 (P3 draft); exit 5 | 27c/1 | Pending | |
@@ -560,6 +560,20 @@ Clarifications made during implementation (added by implementation commits).
    - **Decision 17:** 27a/2's diff under `crates/` is in the read and scan path only
      (`encoding.rs` `select_i64`, `colscan.rs` `emit_puts`, their tests, `scan_costs.rs`), so
      criterion 6 reuses `p26-post-1..3` and `p2-wa` is not launched.
+
+4. **27b/1: `p27-p2-1..3`** at the measured commit `556a9e3` (suite `p2`; 52.4, 52.6 and 52.9 min;
+   status `ok`, no `failures.txt`, no preemption; kernel `6.1.0-56-cloud-amd64` throughout, so
+   no control run). `p27-p2-1` was read before `-2` and `-3` were launched; no bench fix followed.
+   Every GCP-measured gate is met (medians): commits/s 1 341; half-load checkout p99 4.514 ms
+   (achieved 51.0–51.1 % of the closed loop, so every run is valid); W16/W1 preallocated 4.47 ×
+   (NVMe) and 6.79 × (pd), max commit 38.6 ms; facet p99 14.643 ms, 0 `NotCovered`, dirty inserts
+   0 on the five gated positions; Q2 / Q3 ÷ DuckDB 2.77 × / 2.37 × at 10 M and 2.84 × / 2.43 × at
+   50 M, results equal; criterion 7's latency, recovery, correctness and `ltm` lines in every run.
+   Criterion 6 from `p26-post-1..3` (decision 17). Decision 13 confirmed on the medians: Q1
+   0.974 ×, Q2 0.994 × `p27-profile-1`'s standard build. Reported anomaly: checkout p99.9
+   38–87 ms and max 179–193 ms at half load (service time, not queueing). Phase 27's GCP spend
+   ≈ 3.1 machine-hours, ≈ $0.81 all-in. Results:
+   [phase-27-results.md](../experiments/phase-27-results.md).
 
 ## Review log
 

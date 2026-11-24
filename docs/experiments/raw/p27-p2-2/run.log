@@ -1,0 +1,56 @@
+run=p27-p2-2 commit=556a9e35f1931665af1d3dddad43a1c2baa2ac94 suite=p2 start=2026-11-24T13:47:43+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+warning: variant `Unaccounted` is never constructed
+    --> crates/nexdb-lsm/src/run.rs:1677:5
+     |
+1671 | enum ChunkMode {
+     |      --------- variant in this enum
+...
+1677 |     Unaccounted,
+     |     ^^^^^^^^^^^
+     |
+     = note: `ChunkMode` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `name`
+  --> crates/nexdb-txn/src/checked_vfs.rs:95:35
+   |
+95 |     fn violation(&self, op: &str, name: Option<&str>) {
+   |                                   ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `gi`
+   --> crates/nexdb-txn/src/lsm/colscan.rs:597:13
+    |
+597 |         let gi = g.g;
+    |             ^^ help: if this is intentional, prefix it with an underscore: `_gi`
+
+== commit-disk-nvme: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us 76 (2026-11-24T13:51:30+00:00)
+== commit-disk-prealloc-nvme: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us 69 (2026-11-24T13:54:22+00:00)
+== commit-disk-pd: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us 774 (2026-11-24T13:57:15+00:00)
+== commit-disk-prealloc-pd: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us 250 (2026-11-24T14:00:07+00:00)
+== eshop-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop (2026-11-24T14:03:00+00:00)
+== eshop-half-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop-half --rate 1800 (2026-11-24T14:05:36+00:00)
+== eshop-analytics: /opt/nexdb/target/release/nexdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 10000000 --csv /mnt/nvme/lines.csv (2026-11-24T14:08:12+00:00)
+== eshop-analytics-50m: /opt/nexdb/target/release/nexdb-experiment eshop-analytics --dir /mnt/nvme/analytics --lines 50000000 --csv /mnt/nvme/lines.csv (2026-11-24T14:09:27+00:00)
+== latency-reference: /opt/nexdb/target/release/nexdb-experiment latency --seconds 60 (2026-11-24T14:15:19+00:00)
+== latency-lsm: /opt/nexdb/target/release/nexdb-experiment latency --seconds 60 --storage lsm --representations index (2026-11-24T14:16:24+00:00)
+== recovery-lsm: /opt/nexdb/target/release/nexdb-experiment recovery --storage lsm --rows 1000000 (2026-11-24T14:17:34+00:00)
+== recovery-column: /opt/nexdb/target/release/nexdb-experiment recovery --storage column --rows 1000000 (2026-11-24T14:18:14+00:00)
+== correctness: /opt/nexdb/target/release/nexdb-experiment correctness --seconds 600 (2026-11-24T14:18:56+00:00)
+== ltm-lsm: /opt/nexdb/target/release/nexdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered (2026-11-24T14:29:09+00:00)
+== ltm-column: /opt/nexdb/target/release/nexdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --storage column --ordered (2026-11-24T14:34:43+00:00)
+finished: 2026-11-24T14:40:20+00:00 status=ok

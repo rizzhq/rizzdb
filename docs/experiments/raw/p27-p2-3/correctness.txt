@@ -1,0 +1,51 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, l0_overlap_ratio: 2, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, group_entries: [4096, 65536], group_bytes: [65536, 524288], max_group_entries: 1048576, backfill_buffer_bytes: 4194304, manifest_roll_min: 1048576 }
+setup: 1000000 rows loaded and representations built in 5.897445556s
+run: 600.964677275s
+Counters {
+    commits: 1165965,
+    rows_written: 5202593,
+    conflicts: 20,
+    observations: 940,
+    historical: 209,
+    too_old: 0,
+    columns_answered: 375,
+    columns_not_covered: 0,
+    index_answered: 267,
+    index_not_covered: 21,
+    auto_answered: 375,
+    auto_fallbacks: 0,
+    rebuilds_requested: 9,
+    checkpoints: 17,
+    oracle_rounds: 63,
+}
+t=183s rss=1770 MiB oracle-pending=24030
+t=240s rss=1812 MiB oracle-pending=18669
+t=360s rss=1831 MiB oracle-pending=20148
+shadow oracle: 940 observations checked, 0 divergences
+index stats: IndexStats {
+    builds: 10,
+    resets: 9,
+    disconnects: 0,
+    rebuilds: 9,
+    index_scans: 528,
+    candidates: 25490166,
+    false_positives: 882890,
+    bits_pruned: 1233981,
+    bits_kept_for_older: 0,
+    prune_rounds_kept_for_older: 0,
+    apply_commits: 1165954,
+    apply_nodes: 11134554,
+    apply_containers: 3850138,
+    prunes_skipped: 0,
+    prune_read_errors: 0,
+    prune_rows_skipped: 153,
+    prunes_busy: 396,
+    size_prunes: 0,
+    rows_cleaned: 1884310,
+    rechecked: 1786063,
+    store_fetches: 0,
+    estimate_captures: 261,
+    build_rows_read: 10979243,
+    facet_root_captures: 528,
+    ordered_entries_asked: 0,
+}
