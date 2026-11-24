@@ -430,8 +430,8 @@ The items run strictly in the order of the table.
 | 27a/1 | Q3 profile: `--only-query 3`, the `scan-costs` Q3 replicas, suite `q3-profile`, `p27-profile-1`, local breakdown, cost model note, lever chosen | Exit 1; note with per-step figures on both hosts (standard build; profiling build beside it) and each lever's predicted GCP ratio | spec Approved | Implemented (note 1) | `f161175` |
 | 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Implemented (note 2) | `0766432` |
 | 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Implemented (note 3) | `556a9e3` |
-| 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Implemented (note 4) | this commit |
-| 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Pending | |
+| 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Implemented (note 4) | `5b8c121` |
+| 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Implemented (note 5) | this commit |
 | 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Pending | |
 | 27c/2 | P3 plan draft; phase close (README milestone, P2 plan status) | Exit 4 (P3 draft); exit 5 | 27c/1 | Pending | |
 
@@ -574,6 +574,23 @@ Clarifications made during implementation (added by implementation commits).
    38–87 ms and max 179–193 ms at half load (service time, not queueing). Phase 27's GCP spend
    ≈ 3.1 machine-hours, ≈ $0.81 all-in. Results:
    [phase-27-results.md](../experiments/phase-27-results.md).
+
+5. **27b/2: criterion 5 and criterion 7's local parts** at the measured commit `556a9e3`, on the
+   developer VM.
+   - **Definition of done:** all nine AGENTS.md commands passed (1 330 tests in the nextest
+     run, the `NEXDB_LSM_TINY=1` run and the `NEXDB_STORAGE=column` run, the doc tests, loom,
+     rustdoc, clippy, fmt, `check-disallowed.sh`). They ran in 27b/0's verification at the same
+     code state: `556a9e3` changed only `scripts/bench/gce-startup.sh` after `0766432`, so the
+     tree under `crates/` is identical. The tests named under
+     [criterion 5](#criterion-5-and-the-local-part-of-criterion-7) are in those runs.
+   - **Crash campaign:** `release-checked` `nexdb-experiment crash --rows 300 --iterations 2`,
+     seeds 1900–1949 × `reference`, `lsm`, `column` × `--async-percent` 0 and 50, the backup
+     stream on (the default, row 42(a)): **300 passed, 0 failed**, no panic, 472 s.
+   - **Order:** the campaign ran while `p27-p2-2..3` were still on the gateway, before 27b/1
+     was recorded, not after it as the work-item table says. It is local and does not depend on
+     any GCP figure, and it ran at the measured commit, so its result stands; recorded in
+     decision log row 46.
+   - Criterion 5 and P1 criteria 1 and 3 (criterion 7's local parts) are met.
 
 ## Review log
 
