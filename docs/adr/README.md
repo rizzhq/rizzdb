@@ -48,7 +48,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Accepted (Phase 25b) |
 | [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Accepted (Phase 26a) |
 | [0037](0037-change-driven-storage-policy.md) | A storage policy driven by change volume | Accepted (Phase 26a) |
-| [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Proposed (Phase 26a/26b) |
+| [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Accepted (Phase 26a/26b) |
 | [0039](0039-owned-sessions-and-engine-close.md) | Owned sessions and the engine's close | Accepted (Phase 26b) |
 | [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Accepted (Phase 26b) |
 

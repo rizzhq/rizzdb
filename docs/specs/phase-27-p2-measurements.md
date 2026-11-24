@@ -699,7 +699,8 @@ and [p2-findings.md](../experiments/p2-findings.md).
 
 **What did not.**
 - **The definition of done, started as a background run, was killed by the default 30-minute
-  limit** of the tool before it finished; a run of that length needs an explicit timeout.
+  limit** of the tool before it finished; the remaining steps (`NEXDB_LSM_TINY=1` and the column
+  run) were rerun with a 2-hour timeout and passed. A run of that length needs an explicit timeout.
 - **The campaign order deviated** from the work-item table (row 46(c)). The result stands, but
   the deviation was recorded after the fact rather than decided before the run.
 - **`ltm-lsm`'s 15 s smoke exited 0 on `BOUND EXCEEDED`** (one heap sample at 165 MiB against
