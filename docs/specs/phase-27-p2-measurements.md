@@ -428,7 +428,7 @@ The items run strictly in the order of the table.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 27a/1 | Q3 profile: `--only-query 3`, the `scan-costs` Q3 replicas, suite `q3-profile`, `p27-profile-1`, local breakdown, cost model note, lever chosen | Exit 1; note with per-step figures on both hosts (standard build; profiling build beside it) and each lever's predicted GCP ratio | spec Approved | Implemented (note 1) | `f161175` |
-| 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Pending | |
+| 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Implemented (note 2) | `0766432` |
 | 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Pending | |
 | 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Pending | |
 | 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Pending | |
@@ -507,6 +507,34 @@ Clarifications made during implementation (added by implementation commits).
      - **L4**: the profile names no step outside L1–L3 except the chunk read's CRC (integrity,
        kept) and the kernel copy (page cache reads).
    - **Chosen: L1** (predicted ≤ 2.8 × with margin; no escalation).
+2. **27a/2: lever L1, the code-domain filter** (commit `0766432`; 389 changed lines under
+   `crates/`, bound ≈ 500).
+   - **Design.** `ValueChunk::select_i64` tests the filter bounds inside the FOR word-wise unpack
+     loop, now shared with `decode_range` (`unpack_for`): the bounds are biased and rebased once
+     against the chunk's base, and a delta passes iff `d − dlo ≤ dhi − dlo` (one unsigned
+     compare). Only the kept values are decoded out; every value is still checked (G7, G12) and
+     folded into the fused check as by `decode_range`. `emit_puts` uses it for a bulk slice
+     (`n = R`) of a FOR slot without NULLs, checked by `selects_i64` before the fold (an `Ok`
+     fallback inside `folded` would have advanced the cached cursor); the kept values go to the
+     output directly (`Decoded::Kept`). Scratch reuse (L3) not done.
+   - **Tests.** A proptest against decode-then-test over all of `i64` (every width, the bias,
+     half-open and unbounded bounds, the fused check finished against the zone); deterministic
+     bounds, empty, whole, Date, nullable and DICT eligibility, G7, G12 and a planted base; two
+     `late_materialization` cases (bulk whole, bulk one row) on the row oracle and exact
+     counters. Mutation-checked (`≤` → `<`, fold removed, `filter_evaluations` zeroed, one kept
+     value dropped): each fails a test.
+   - **Correctness and counters.** Local 10 M checks equal GCP's and DuckDB's; every Q1–Q3
+     counter line byte-identical before and after (Q3: 1.0384 values decoded per row,
+     `filter_evaluations` 10 000 000, `fused_abandoned` 518, 259/259 bulk groups).
+   - **Local (pinned, medians of 14 alternating rounds; the container varied ±20–50 %).**
+     `scan-costs` 2 M filter decode + test 5.63 → 3.27 ns/row (**−42 %**, the prediction input;
+     34 % on per-run sums); Q3 `--only-query 3` 10 M 92.9 → 72.4 ms (−20.5 ms, 87–91 % of the
+     predicted local saving; acceptance ≥ 80 %); Q1 60.9 → 60.8, Q2 97.5 → 96.3 ms.
+   - **Prediction (decision 5):** 101.1 − 0.42 × 58.2 = 76.7 ms, 2.40 ×.
+   - **`p27-q3check-1`** (GCP, suite `analytics`, `0766432`): NexDB warm Q1–Q3 59.9 / 101.0 /
+     **77.1 ms**, DuckDB Q3 32 ms (38, 32, 32): **2.41 ×** (band 2.37–2.45 ×), as predicted.
+     Cross-check equal. **Decision 13:** Q1 0.998 ×, Q2 1.007 × `p27-profile-1`'s standard build
+     (≤ 1.1 ×): no regression. Exit 2 met; criterion 4's 10 M Q3 line is read on `p27-p2-1..3`.
 
 ## Review log
 
