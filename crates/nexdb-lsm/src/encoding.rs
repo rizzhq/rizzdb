@@ -1157,46 +1157,13 @@ impl ValueChunk {
         if self.validity.is_none()
             && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut out.data)
         {
-            let b = self.body();
-            let t = self.spec.data_type;
-            let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
-            let packed = h.packed(b);
-            let w = usize::from(h.width);
-            let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-            // Values whose 8-byte window lies inside the packed bytes (the rest byte-wise).
-            let wide = if w == 0 || w > 56 || packed.len() < 8 {
-                0
-            } else {
-                (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
-            };
-            let mut f = if folding { fused.as_deref_mut() } else { None };
-            let mut result = Ok(());
-            let mut n = 0;
             v.reserve(r.len());
-            for i in r {
-                let d = if i < wide {
-                    let bit = i * w;
-                    let o = bit / 8;
-                    let word = u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
-                    (word >> (bit % 8)) & mask
-                } else {
-                    h.delta(b, i)
-                };
-                let Some(raw) = h.base.checked_add(d) else {
-                    result = Err("G7: FOR: base + delta overflows".to_owned());
-                    break;
-                };
-                let x = unbias(raw);
-                if x < lo || x > hi {
-                    result = Err(format!("G12: {x} is not a value of {t:?}"));
-                    break;
-                }
-                if let Some(f) = f.as_deref_mut() {
-                    f.fold_raw(d);
-                }
+            let mut n = 0;
+            let f = if folding { fused.as_deref_mut() } else { None };
+            let result = self.unpack_for(h, r, f, |_, _, x| {
                 v.push(x);
                 n += 1;
-            }
+            });
             out.validity.extend(std::iter::repeat_n(true, n));
             if folding && let Some(f) = fused {
                 f.folded(end, result.is_ok());
@@ -1225,6 +1192,124 @@ impl ValueChunk {
                 out.push(&Value::Null);
             }
         }
+        if folding && let Some(f) = fused {
+            f.folded(end, result.is_ok());
+        }
+        result
+    }
+
+    /// The word-wise unpack of FOR slots `r` without NULLs (item A10), shared by
+    /// [`ValueChunk::decode_range`] and [`ValueChunk::select_i64`]: per slot `i`, its delta `d`
+    /// is checked (G7 `base + d`, G12 the type's range), folded into `fused` if given, and
+    /// handed to `each(i, d, x)` with its value `x`. Stops at the first violation.
+    #[inline(always)]
+    fn unpack_for(
+        &self,
+        h: &ForHdr,
+        r: Range<usize>,
+        mut fused: Option<&mut FusedCheck>,
+        mut each: impl FnMut(usize, u64, i64),
+    ) -> Result<(), String> {
+        let b = self.body();
+        let t = self.spec.data_type;
+        let (lo, hi) = t.i64_range().expect("a FOR slot is of an I64 type");
+        let packed = h.packed(b);
+        let w = usize::from(h.width);
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        // Values whose 8-byte window lies inside the packed bytes (the rest byte-wise).
+        let wide = if w == 0 || w > 56 || packed.len() < 8 {
+            0
+        } else {
+            (packed.len().saturating_sub(8) * 8 / w + 1).min(self.puts)
+        };
+        for i in r {
+            let d = if i < wide {
+                let bit = i * w;
+                let o = bit / 8;
+                let word = u64::from_le_bytes(packed[o..o + 8].try_into().expect("8 bytes"));
+                (word >> (bit % 8)) & mask
+            } else {
+                h.delta(b, i)
+            };
+            let Some(raw) = h.base.checked_add(d) else {
+                return Err("G7: FOR: base + delta overflows".to_owned());
+            };
+            let x = unbias(raw);
+            if x < lo || x > hi {
+                return Err(format!("G12: {x} is not a value of {t:?}"));
+            }
+            if let Some(f) = fused.as_deref_mut() {
+                f.fold_raw(d);
+            }
+            each(i, d, x);
+        }
+        Ok(())
+    }
+
+    /// Whether [`ValueChunk::select_i64`] reads this chunk: a FOR slot without NULLs.
+    pub fn selects_i64(&self) -> bool {
+        self.validity.is_none() && matches!(self.data, Data::For(_))
+    }
+
+    /// Phase 27 item 27a/2 (lever L1, the code-domain filter): over slots `r` of a FOR slot
+    /// without NULLs ([`ValueChunk::selects_i64`]), appends to `kept` the offset `i − r.start`
+    /// of every slot whose value lies in `lo..=hi`, and the value to `out`, in one pass of the
+    /// word-wise unpack: no decoded column of the range. Every value is checked and folded
+    /// into `fused` exactly as by [`ValueChunk::decode_range`]. The bounds are compared in the
+    /// code domain: rebased once against the base, a delta `d` passes iff
+    /// `d − dlo ≤ dhi − dlo` (unsigned), since the bias keeps the order of `i64`.
+    ///
+    /// # Errors
+    ///
+    /// A V rule; a fold's F violation is reported by [`FusedCheck::finish`].
+    ///
+    /// # Panics
+    ///
+    /// If the chunk is not a FOR slot without NULLs, `out` is not an `Int64` column, or `r`
+    /// is not within `0..len()`.
+    pub fn select_i64(
+        &self,
+        r: Range<usize>,
+        (lo, hi): (i64, i64),
+        mut fused: Option<&mut FusedCheck>,
+        kept: &mut Vec<usize>,
+        out: &mut Column,
+    ) -> Result<(), String> {
+        assert!(
+            r.start <= r.end && r.end <= self.puts,
+            "slots {r:?} of {}",
+            self.puts
+        );
+        let (Some(Data::For(h)), ColumnVec::Int64(v)) =
+            (self.selects_i64().then_some(&self.data), &mut out.data)
+        else {
+            panic!("select_i64 of a FOR slot without NULLs into an Int64 column")
+        };
+        let folding = match fused.as_deref_mut() {
+            Some(f) => f.begin(&r),
+            None => false,
+        };
+        let (start, end) = (r.start, r.end);
+        let before = v.len();
+        let f = if folding { fused.as_deref_mut() } else { None };
+        // The bounds in the code domain: `blo ≤ base + d ≤ bhi` on the biased values.
+        let (blo, bhi) = (bias(lo), bias(hi));
+        let result = match bhi.checked_sub(h.base) {
+            Some(dhi) if lo <= hi && blo.saturating_sub(h.base) <= dhi => {
+                let dlo = blo.saturating_sub(h.base);
+                let span = dhi - dlo;
+                self.unpack_for(h, r, f, |i, d, x| {
+                    if d.wrapping_sub(dlo) <= span {
+                        kept.push(i - start);
+                        v.push(x);
+                    }
+                })
+            }
+            // No value of the chunk passes: still checked and folded.
+            _ => self.unpack_for(h, r, f, |_, _, _| {}),
+        };
+        out.validity
+            .extend(std::iter::repeat_n(true, v.len() - before));
         if folding && let Some(f) = fused {
             f.folded(end, result.is_ok());
         }

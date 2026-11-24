@@ -1012,3 +1012,162 @@ fn word_wise_unpacking_equals_byte_wise() {
 fn decoded_of(col: &Column) -> Vec<Value> {
     (0..col.len()).map(|j| col.get(j)).collect()
 }
+
+/// Slices of `step` slots of `c` read by `select_i64` with `bounds` and one fused check;
+/// returns the kept slots, their values and the check (or the first slice's error).
+fn select_slices(
+    c: &ValueChunk,
+    step: usize,
+    bounds: (i64, i64),
+) -> Result<(Vec<usize>, Vec<Value>, FusedCheck), String> {
+    let mut f = FusedCheck::new(c);
+    let mut col = Column::empty(c.spec.data_type);
+    let mut kept = Vec::new();
+    let mut at = 0;
+    while at < c.len() {
+        let to = (at + step).min(c.len());
+        let mut part = Vec::new();
+        c.select_i64(at..to, bounds, Some(&mut f), &mut part, &mut col)?;
+        kept.extend(part.iter().map(|x| x + at));
+        at = to;
+    }
+    assert_eq!(col.validity, vec![true; col.len()]);
+    Ok((kept, decoded_of(&col), f))
+}
+
+/// The oracle of [`select_slices`]: the decoded values tested against the bounds.
+fn select_oracle(c: &ValueChunk, (lo, hi): (i64, i64)) -> (Vec<usize>, Vec<Value>) {
+    let all = decoded(c);
+    let raw = |v: &Value| match v.physical() {
+        Physical::I64(x) => x,
+        other => panic!("{other:?}"),
+    };
+    let kept: Vec<usize> = (0..all.len())
+        .filter(|j| (lo..=hi).contains(&raw(&all[*j])))
+        .collect();
+    let values = kept.iter().map(|j| all[*j].clone()).collect();
+    (kept, values)
+}
+
+proptest! {
+    /// Item 27a/2 (lever L1): `select_i64` over slices equals decoding the slot and testing
+    /// the bounds, for values anywhere in `i64` (the bias), bounds at, next to and beyond the
+    /// values, and every width; its fused check completes and finishes as `decode_range`'s.
+    #[test]
+    fn select_i64_equals_decode_then_test(
+        raw in proptest::collection::vec(any::<i64>(), 1..200),
+        shift in 0u32..64,
+        offset in any::<i64>(),
+        picks in (any::<prop::sample::Index>(), any::<prop::sample::Index>()),
+        nudge in (-2i64..=2, -2i64..=2),
+        step in 1usize..80,
+    ) {
+        let values: Vec<i64> = raw.iter().map(|v| (v >> shift).wrapping_add(offset)).collect();
+        let s = spec(DataType::Int64, false);
+        let vals: Vec<Value> = values.iter().map(|v| i(*v)).collect();
+        let (e, bytes) = encode(s, &vals);
+        prop_assume!(e == Encoding::For);
+        let c = ValueChunk::structural(bytes, s, u32::try_from(vals.len()).unwrap()).unwrap();
+        prop_assert!(c.selects_i64());
+        let lo = values[picks.0.index(values.len())].saturating_add(nudge.0);
+        let hi = values[picks.1.index(values.len())].saturating_add(nudge.1);
+        let zone = zone_of(DataType::Int64, &vals);
+        for bounds in [(lo, hi), (lo, i64::MAX), (i64::MIN, hi), (i64::MIN, i64::MAX)] {
+            let (kept, got, f) = select_slices(&c, step, bounds).unwrap();
+            let (want_kept, want) = select_oracle(&c, bounds);
+            prop_assert_eq!(&kept, &want_kept, "{:?}", bounds);
+            prop_assert_eq!(&got, &want, "{:?}", bounds);
+            prop_assert!(f.complete(&c));
+            f.finish(&c, zone.as_ref()).unwrap();
+        }
+    }
+}
+
+/// Item 27a/2 (lever L1): `select_i64`'s bounds are inclusive at both ends, an empty result
+/// (bounds above, below or reversed) and every row kept work, over negative values and a
+/// Date slot; a slot with NULLs or DICT is not one it reads; G7 and G12 are reported at the
+/// value (the check abandoned), and an F violation by the completed fused check.
+#[test]
+fn select_i64_bounds_and_checks() {
+    let s = spec(DataType::Int64, false);
+    let vals: Vec<Value> = (-50..50).map(i).collect();
+    let (e, bytes) = encode(s, &vals);
+    assert_eq!(e, Encoding::For);
+    let c = ValueChunk::full(bytes.clone(), s, 100).unwrap();
+    let zone = zone_of(DataType::Int64, &vals);
+    let at = |x: i64| usize::try_from(x + 50).unwrap();
+    let cases: [((i64, i64), Vec<usize>); 9] = [
+        ((-10, 10), (at(-10)..=at(10)).collect()),
+        ((-50, 49), (0..100).collect()),
+        ((i64::MIN, i64::MAX), (0..100).collect()),
+        ((i64::MIN, -50), vec![0]),
+        ((49, i64::MAX), vec![99]),
+        ((7, 7), vec![at(7)]),
+        ((50, 100), vec![]),
+        ((-100, -51), vec![]),
+        ((1, 0), vec![]),
+    ];
+    for (bounds, want) in cases {
+        for step in [1, 7, 100] {
+            let (kept, got, f) = select_slices(&c, step, bounds).unwrap();
+            assert_eq!(kept, want, "{bounds:?} {step}");
+            let want_values: Vec<Value> = want.iter().map(|j| vals[*j].clone()).collect();
+            assert_eq!(got, want_values, "{bounds:?} {step}");
+            f.finish(&c, zone.as_ref()).unwrap();
+        }
+    }
+    // A Date slot (its own type range).
+    let ds = spec(DataType::Date, false);
+    let days: Vec<Value> = (19_990..20_000)
+        .map(|d| Value::date_days(d).unwrap())
+        .collect();
+    let (_, dbytes) = encode(ds, &days);
+    let dc = ValueChunk::full(dbytes.clone(), ds, 10).unwrap();
+    let (kept, _, f) = select_slices(&dc, 3, (19_994, i64::MAX)).unwrap();
+    assert_eq!(kept, (4..10).collect::<Vec<_>>());
+    f.finish(&dc, zone_of(DataType::Date, &days).as_ref())
+        .unwrap();
+    // Not read: a slot with NULLs, a DICT slot.
+    let ns = spec(DataType::Int64, true);
+    let (_, nb) = encode(ns, &[i(1), Value::Null, i(9)]);
+    assert!(!ValueChunk::full(nb, ns, 3).unwrap().selects_i64());
+    let (e, db) = encode(s, &[i(0), i(1_000_000_000), i(0), i(1_000_000_000)]);
+    assert_eq!(e, Encoding::Dict);
+    assert!(!ValueChunk::full(db, s, 4).unwrap().selects_i64());
+    // G7 at the value: base + delta overflows; the check is abandoned.
+    let (_, two) = encode(s, &[i(0), i(3)]);
+    let bad = resealed(&two, |b| b[2..10].copy_from_slice(&le(u64::MAX - 1)));
+    let c = ValueChunk::structural(bad, s, 2).unwrap();
+    let mut f = FusedCheck::new(&c);
+    let e = c
+        .select_i64(
+            0..2,
+            (i64::MIN, i64::MAX),
+            Some(&mut f),
+            &mut Vec::new(),
+            &mut Column::empty(DataType::Int64),
+        )
+        .unwrap_err();
+    assert!(e.starts_with("G7"), "{e}");
+    assert!(!f.alive() && !f.complete(&c));
+    // G12 at the value: a Date base past the type's range.
+    let (_, dhi) = DataType::Date.i64_range().unwrap();
+    let past = resealed(&dbytes, |b| b[2..10].copy_from_slice(&le(bias(dhi))));
+    let c = ValueChunk::structural(past, ds, 10).unwrap();
+    let e = select_slices(&c, 4, (i64::MIN, 0)).unwrap_err();
+    assert!(e.starts_with("G12"), "{e}");
+    // An F violation (a base below the minimum, the same values) passes every slice and fails
+    // the completed fused check with G7.
+    let low = resealed(&bytes, |b| {
+        let base = u64::from_le_bytes(b[2..10].try_into().unwrap()) - 1;
+        b[2..10].copy_from_slice(&le(base));
+        b.truncate(11);
+        pack(1..=100u64, 7, b);
+    });
+    let c = ValueChunk::structural(low, s, 100).unwrap();
+    for step in [1, 7, 100] {
+        let (kept, _, f) = select_slices(&c, step, (-10, 10)).unwrap();
+        assert_eq!(kept, (at(-10)..=at(10)).collect::<Vec<_>>());
+        assert!(f.finish(&c, zone.as_ref()).unwrap_err().starts_with("G7"));
+    }
+}

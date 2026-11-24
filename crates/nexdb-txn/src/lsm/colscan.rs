@@ -675,7 +675,9 @@ impl LsmColumnScan {
     /// range `R` (from the first candidate to the last) and `k` kept rows:
     /// 1. the filter slot: if `8n ≥ R`, its values are decoded over `R` (folded into its check)
     ///    and tested, then intersected with the candidates (`F = R`); otherwise the candidates'
-    ///    values are gathered and tested (`F = n`);
+    ///    values are gathered and tested (`F = n`). A bulk slice (`n = R`) of a FOR slot without
+    ///    NULLs is tested in its unpack loop instead, only the kept values decoded out
+    ///    (`ValueChunk::select_i64`; item 27a/2, lever L1);
     /// 2. each other output slot: if `8k ≥ R`, decoded over `R` (folded) and the kept rows taken
     ///    from it (`R` values); otherwise gathered at the kept rows (`k` values; the coordinator,
     ///    review of A7: `8k ≥ n` decoded `R ≫ n` values for a local slice of many versions);
@@ -716,7 +718,21 @@ impl LsmColumnScan {
                         (Some((lo, hi)), ColumnVec::Int64(v)) => lo <= v[j] && v[j] <= hi,
                         _ => range.matches(&col.get(j)),
                     };
-                    if 8 * n >= r.len() {
+                    if n == r.len()
+                        && let Some(lo_hi) = bounds
+                        && vc.selects_i64()
+                    {
+                        // A bulk slice of a FOR slot without NULLs (item 27a/2, lever L1): the
+                        // bounds tested in the unpack loop, only the kept values decoded out
+                        // (folded as `decode_over`; every value decoded and tested).
+                        let mut col = Column::empty(vc.spec().data_type);
+                        self.folded(i, fk, vc, r.clone(), |fused| {
+                            vc.select_i64(r.clone(), lo_hi, fused, kept, &mut col)
+                        })?;
+                        self.stats.values_decoded += r.len() as u64;
+                        self.stats.scan.filter_evaluations += r.len() as u64;
+                        filtered = Some((fk, Decoded::Kept(col)));
+                    } else if 8 * n >= r.len() {
                         let col = self.decode_over(i, fk, vc, &r)?;
                         // `select` over the range: every value decoded is tested.
                         let evaluated = col.validity.iter().filter(|v| **v).count();
@@ -795,6 +811,10 @@ impl LsmColumnScan {
                 && *fk == c
             {
                 let picked = match decoded {
+                    Decoded::Kept(col) => {
+                        out.columns[c].append(col, 0..col.len());
+                        continue;
+                    }
                     Decoded::Range(col) if whole => col.clone(),
                     Decoded::Range(col) => col.gather(&at_range),
                     Decoded::Candidates(col) => col.gather(&kept),
@@ -1467,6 +1487,8 @@ enum Decoded {
     Range(Column),
     /// At the candidates (index: the candidate's).
     Candidates(Column),
+    /// At the kept rows (index: the kept row's; item 27a/2).
+    Kept(Column),
 }
 
 /// What a scan slot reads in a group: its chunk, or a constant (Phase 16).

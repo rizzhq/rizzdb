@@ -1311,9 +1311,12 @@ fn versioned_group(rows: i64, versions: u64, value: impl Fn(i64, u64) -> u64) ->
 #[allow(clippy::too_many_lines)]
 fn late_materialization_decodes_the_kept_rows() {
     // (what, rows, versions, keep, n, R)
-    let cases: [(&str, i64, u64, i64, u64, u64); 10] = [
+    let cases: [(&str, i64, u64, i64, u64, u64); 12] = [
         ("bulk, 8k = R: decoded", 800, 1, 100, 800, 800),
         ("bulk, 8k < R: gathered", 800, 1, 99, 800, 800),
+        // Item 27a/2: the code-domain filter of a bulk slice, every row kept (whole) or one.
+        ("bulk, every row kept: whole", 800, 1, 800, 800, 800),
+        ("bulk, one row kept: gathered", 800, 1, 1, 800, 800),
         // Rule 1 at its edge: 8 rows of 9 versions, R = 7 × 9 + 1 = 64 = 8n; rule 2 at its
         // edge there too: 8k = R with every row kept, 8k = R − 8 with 7.
         ("local, 8n = R: selected, 8k = R: decoded", 8, 9, 8, 8, 64),

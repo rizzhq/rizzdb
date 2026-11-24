@@ -440,8 +440,8 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
 pub const Q3_STEPS: [&str; 8] = [
     "chunks: read, CRC and structural check of the 3 slots; group load (per group)",
     "slice setup: heads, meta clone, zone test, puts and positions (per slice)",
-    "filter decode: `day` decode_range with the fused check (per row)",
-    "filter test: validity count, raw-bound test into `kept` (per row)",
+    "filter decode and test: `day` select_i64, fused check, bounds into `kept` (per row)",
+    "filter test: none since 27a/2 (in the decode step's unpack loop; per row)",
     "gather: row ids, `day` picked, `category`/`amount` gathered (per kept row)",
     "per call: next_chunk's output columns and chunk (per call)",
     "stream: BatchStream over the chunks (bulk append into batches)",
@@ -628,10 +628,6 @@ impl Q3Replica {
         let dt = self.specs[self.slots[self.fk]].data_type;
         let bounds = self.range.i64_bounds(dt);
         let range = &self.range;
-        let passes = |col: &nexdb_core::Column, j: usize| match (bounds, &col.data) {
-            (Some((lo, hi)), nexdb_core::ColumnVec::Int64(v)) => lo <= v[j] && v[j] <= hi,
-            _ => range.matches(&col.get(j)),
-        };
         let mut counts = PassCounts::default();
         let mut chunks: Chunks = Vec::new();
         // Below `CALL` the gathered rows go into one output allocated once and emptied at each
@@ -717,9 +713,20 @@ impl Q3Replica {
                     if level >= DECODE {
                         let vc = read[self.fk].slot();
                         let r = p..q;
-                        let mut col = nexdb_core::Column::with_capacity(dt, r.len());
-                        vc.decode_range(r.clone(), &mut col, folds[self.fk].as_mut())
-                            .expect("decode");
+                        // Item 27a/2 (lever L1): decode and test in one pass, the kept rows'
+                        // values only (`emit_puts`'s bulk slice of a FOR slot without NULLs).
+                        let lo_hi = bounds.expect("Q3's filter has raw bounds");
+                        assert!(vc.selects_i64(), "`day` is FOR without NULLs");
+                        let mut col = nexdb_core::Column::empty(dt);
+                        let mut kept = Vec::new();
+                        vc.select_i64(
+                            r.clone(),
+                            lo_hi,
+                            folds[self.fk].as_mut(),
+                            &mut kept,
+                            &mut col,
+                        )
+                        .expect("decode");
                         finish_fold(
                             &mut folds[self.fk],
                             vc,
@@ -728,11 +735,6 @@ impl Q3Replica {
                             self.slots[self.fk],
                         );
                         if level >= TEST {
-                            let evaluated = col.validity.iter().filter(|v| **v).count();
-                            let kept: Vec<usize> = (0..r.len())
-                                .filter(|j| col.validity[*j] && passes(&col, *j))
-                                .collect();
-                            std::hint::black_box(evaluated);
                             if level >= GATHER {
                                 let out = call.as_mut().unwrap_or(&mut whole_out);
                                 self.gather(
@@ -780,7 +782,7 @@ impl Q3Replica {
     }
 
     /// Steps 2–4 of `emit_puts` for one bulk slice `r` (puts = positions = `r`) with the
-    /// filter's decoded `col` and `kept` (indices into the slice).
+    /// filter's kept values `col` and `kept` (indices into the slice; item 27a/2).
     #[allow(clippy::too_many_arguments)]
     fn gather(
         &self,
@@ -810,12 +812,8 @@ impl Q3Replica {
         };
         for c in 0..self.types.len() {
             if c == self.fk {
-                let picked = if whole {
-                    col.clone()
-                } else {
-                    col.gather(&at_range)
-                };
-                out.columns[c].append(&picked, 0..picked.len());
+                // The kept rows' values from the filter step (item 27a/2).
+                out.columns[c].append(col, 0..col.len());
                 continue;
             }
             let vc = read[c].slot();
