@@ -432,7 +432,7 @@ The items run strictly in the order of the table.
 | 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Implemented (note 3) | `556a9e3` |
 | 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Implemented (note 4) | `5b8c121` |
 | 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Implemented (note 5) | this commit |
-| 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Pending | |
+| 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Implemented (note 6) | this commit |
 | 27c/2 | P3 plan draft; phase close (README milestone, P2 plan status) | Exit 4 (P3 draft); exit 5 | 27c/1 | Pending | |
 
 ## Risks
@@ -591,6 +591,21 @@ Clarifications made during implementation (added by implementation commits).
      any GCP figure, and it ran at the measured commit, so its result stands; recorded in
      decision log row 46.
    - Criterion 5 and P1 criteria 1 and 3 (criterion 7's local parts) are met.
+
+6. **27c/1: findings and review brief.**
+   [`p2-findings.md`](../experiments/p2-findings.md) gives each P2 criterion's verdict and
+   evidence (criterion 4 at 10 M and 50 M separately, criterion 1's protocol by decision 7,
+   criterion 6's source by decision 17), the P1 criteria of criterion 7 in one table, the misses
+   of rows 14, 16, 18, 23, 27, 31(a), 34, 40 and 43 with their status, and the open findings.
+   [`p2-review-brief.md`](../p2-review-brief.md) gives what P2 delivered, the verdicts, the
+   narrowings and proxies to accept, the user's decisions (D1–D5, rows 33(a), 38) apart from
+   decision-log rows 1–46, risks, the open P3 items, the process notes, the spend estimate and the
+   list for the final review. Every figure is taken from a cited results file, spec note or
+   decision-log row. Judgment calls: criterion 6 is "Met, with a recorded narrowing", because
+   the gate reads two rates under the user's equal-work protocol (row 38) while P1's time-based
+   protocol still reads 15.47 × with debt; criterion 7 is "Met, with a proxy" (P1 2, decision 16)
+   "and a restatement" (P1 3, row 37(a)); criteria 1–5 are "Met". Row 25 is listed as the
+   coordinator's, with its billing figure credited to the user.
 
 ## Review log
 
