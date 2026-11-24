@@ -1,6 +1,12 @@
 # Phase 27 — P2 measurements, a bounded Q3 scan item, findings and review brief
 
-- **Status:** Approved (2026-11-24) by the coordinator after one agent review round (4 high,
+- **Status:** Implemented. Phase 27 is closed (2026-11-24) with no miss
+  ([results](../experiments/phase-27-results.md), [Outcome](#outcome)): every P2 exit criterion
+  is met on `p27-p2-1..3` at `556a9e3`, criteria 6 and 7 with recorded narrowings or proxies
+  ([findings](../experiments/p2-findings.md)); Q3 went from 3.16 × to 2.37 × DuckDB with one fix
+  item. P2 is complete and awaits the joint review ([brief](../p2-review-brief.md)); P3 is
+  drafted in [p3-plan.md](../p3-plan.md).
+- **Approval:** Approved (2026-11-24) by the coordinator after one agent review round (4 high,
   7 medium, 9 low, every finding resolved in the [Review log](#review-log); the fixes revise
   rules and the run plan, not the design, so no second round). The four open questions of the
   first draft were decided by the coordinator (decision log row 44; decisions 16–19). The user
@@ -431,9 +437,9 @@ The items run strictly in the order of the table.
 | 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Implemented (note 2) | `0766432` |
 | 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Implemented (note 3) | `556a9e3` |
 | 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Implemented (note 4) | `5b8c121` |
-| 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Implemented (note 5) | this commit |
-| 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Implemented (note 6) | this commit |
-| 27c/2 | P3 plan draft; phase close (README milestone, P2 plan status) | Exit 4 (P3 draft); exit 5 | 27c/1 | Pending | |
+| 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Implemented (note 5) | `234f495` |
+| 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Implemented (note 6) | `32b956d` |
+| 27c/2 | P3 plan draft; phase close (README milestone, P2 plan status) | Exit 4 (P3 draft); exit 5 | 27c/1 | Implemented (note 7) | this commit |
 
 ## Risks
 
@@ -607,6 +613,24 @@ Clarifications made during implementation (added by implementation commits).
    "and a restatement" (P1 3, row 37(a)); criteria 1–5 are "Met". Row 25 is listed as the
    coordinator's, with its billing figure credited to the user.
 
+7. **27c/2: P3 plan draft and phase close.**
+   - [`docs/p3-plan.md`](../p3-plan.md), Status Draft, modelled on the P2 plan: goal, exit
+     criteria as proposals, phases 28–37 (baseline; engine bounds and settle points; logical plan
+     and streaming operators; the read path; hash join; SQL; server and protocol; replication;
+     partitions; measurements and comparison), the open P2 items of the brief and row 30(a)
+     placed in phases, the P2 misses and limits P3 is expected to close (Q3 recorded as closed,
+     not open), the same host and gateway, the budget and twelve open questions. No target number
+     is fixed: those the user has not set are open questions.
+   - README: the milestone section had no record of P1's close (P1 is recorded in its plan), so
+     it gains a short "Plans" paragraph after the milestone list: P0 and P1 closed, P2 complete
+     and awaiting the joint review, P3 drafted. M6 stays unticked (cost-based planning open).
+   - P2 plan: the Status line says P2 is done pending the joint review; the phase table gains a
+     Status column (each phase's close date from its spec); Phase 27's section gains its close
+     line with the findings, the brief and the P3 draft, as Phase 17 did in the P1 plan.
+   - 27b/2's Commits cell, left as "this commit", is set to `234f495`, and 27c/1's to `32b956d`.
+   - No decision-log row: placing items in a draft plan for the joint review decides nothing;
+     the ADR index is unchanged (no ADR in Phase 27).
+
 ## Review log
 
 One row per finding. Round 1: an independent agent review of the first draft (20 findings: 4
@@ -636,6 +660,63 @@ decisions unless stated.
 | spec | agent review round 1 (19, low) | L2 cited "spec note 1" (it is the Phase 25 Q2 model's sensitivity line), and the 0.31 µs was measured at `work_batch` 64, not 1 024; L3 listed `pass`, which Q3's bulk slices do not allocate (`n == r.len()`) | L2's evidence corrected (per-call cost at 1 024 unmeasured; `scan-costs` measures it); L3's allocation list corrected (`pass` removed) |
 | spec | agent review round 1 (20, low) | Recovery gate qualitative; fields unnamed; the tool's ratio line not gated | Gated on `loaded.builds == 0`, `loaded.rebuilt == []` and the tool's ratio ≤ 0.5 (`main.rs` `recovery`; Phase 14's gate under P1 criterion 6) |
 
+## Outcome
+
+Measured on `p27-p2-1..3` at `556a9e3` (suite `p2`, kernel `6.1.0-56-cloud-amd64` throughout,
+no control run), after `p27-profile-1` at `f161175` and `p27-q3check-1` at `0766432`; criterion 6
+from `p26-post-1..3` at `5aa44c4` (decision 17); criterion 5 and criterion 7's local parts on the
+developer VM at the same `crates/` tree. See [phase-27-results.md](../experiments/phase-27-results.md)
+and [p2-findings.md](../experiments/p2-findings.md).
+
+| Exit | Outcome |
+| --- | --- |
+| 1 Profile | Met by 27a/1 (note 1): the step breakdown sums to 1.011 × the standard-build warm Q3 on GCP (101.1 ms) and 0.95–1.04 × (2 M) and 1.080 × (10 M) locally, within 10 %; the profiling build's Q3 (101.6–104.7 ms) reported beside it. |
+| 2 Fix | Met by 27a/2 (note 2): lever L1, the code-domain filter (`0766432`, 389 changed lines, bound ≈ 500), predicted 2.40 × and measured 2.41 × on `p27-q3check-1` (line 2.8 ×); results equal DuckDB's, counters unchanged, local saving 87–91 % of the prediction (≥ 80 %); decision 13 held (Q1 0.998 ×, Q2 1.007 ×; on the `p2` medians 0.974 ×, 0.994 ×). No escalation. |
+| 3 Measurements | Met (notes 4–5): every P2 criterion has a verdict by decision 3, no miss, so decision 4 did not fire. Criteria 1–4 and 7's GCP parts from `p27-p2-1..3` (commits/s 1 341; half-load checkout p99 4.514 ms; W16/W1 4.47 × / 6.79 ×; facet p99 14.643 ms; Q2 / Q3 2.77 × / 2.37 × at 10 M and 2.84 × / 2.43 × at 50 M); criterion 6 from `p26-post-1..3` (`r` 4.159, ratio 0.9995); criterion 5 and 7's local parts from the definition of done and the 300 / 300 campaign. |
+| 4 Records | Met: [p2-findings.md](../experiments/p2-findings.md) and [p2-review-brief.md](../p2-review-brief.md) (27c/1, note 6); [p3-plan.md](../p3-plan.md), Draft (27c/2, note 7). |
+| 5 Spend | Met as an estimate: ≈ 3.1 machine-hours, ≈ $0.81 all-in, against the run plan's $0.94 without `p2-wa` and the $4.0 cap; the largest launch ≈ 53 min, far below ≈ $5; P2 ≈ $6.7–10.8 all-in, under ≈ $20. Billing is not readable from the session; the user checks it at the joint review. |
+
+**What differed from the design.**
+- `p2-wa` was not launched: decision 17 applied (27a/2 stayed in the read and scan path), which
+  saved ≈ $1.6 all-in (row 46(b)). No contingency repeat was needed.
+- 27b/2's crash campaign ran while `p27-p2-2..3` were on the gateway, before 27b/1 was recorded,
+  against the table's strict order; accepted (row 46(c)). Its definition of done is 27b/0's run
+  at the same `crates/` tree.
+- The `scan-costs` Q3 replica works on directory copies, because Phase 26's directory lock
+  refuses three engines on one directory (row 45(c)).
+- L3 (per-slice scratch) was not done; L1 alone cleared the line.
+
 ## Retro
 
-Filled in at phase close.
+**What went well.**
+- **The GCP prediction rule held to 0.01 ×** (predicted 2.40 ×, measured 2.41 ×). Predicting on
+  the host where the gate is read, from that host's step times, replaced a local ratio that had
+  not transferred (2.34 × locally against 3.02 × on GCP in Phase 25a).
+- **Reading `p27-p2-1` before launching `-2` and `-3`** confirmed the new suite end to end at the
+  cost of one run; the other two ran without a bench fix, so the set did not restart.
+- **Decision 17 saved ≈ $1.6 all-in** and ≈ 6 h of gateway time by reusing `p26-post-1..3` for
+  criterion 6, with a rule fixed before the diff was known.
+
+**What did not.**
+- **The definition of done, started as a background run, was killed by the default 30-minute
+  limit** of the tool before it finished; a run of that length needs an explicit timeout.
+- **The campaign order deviated** from the work-item table (row 46(c)). The result stands, but
+  the deviation was recorded after the fact rather than decided before the run.
+- **`ltm-lsm`'s 15 s smoke exited 0 on `BOUND EXCEEDED`** (one heap sample at 165 MiB against
+  160 MiB, note 3): the binary's exit status does not carry its verdict, so the results read
+  the verdict line of every `ltm` run, not its exit status.
+- **The `scan-costs` directory-copy workaround** (row 45(c)): the directory lock, correct for the
+  engine, forced a bench to copy data directories to run three engines.
+
+**Process suggestions.**
+- Give every long local run an explicit timeout (or split it into its commands) and check that
+  it finished, rather than relying on the default limit.
+- Make verdict-carrying binaries (`nexdb-memory larger-than-memory`, `recovery`) exit non-zero
+  when their verdict fails, so a suite's `failures.txt` records it; until then a results doc
+  reads verdict lines.
+- When a work item could run out of the table's order, decide it before running and record it
+  in the same commit.
+- Keep the GCP prediction rule (a prediction on the gated host before code) for any bounded fix
+  item in P3; keep "read the first decision-grade run first".
+- A bench helper that opens one engine and serves several replicas would avoid copying data
+  directories under the directory lock.

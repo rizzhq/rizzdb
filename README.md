@@ -305,6 +305,16 @@ Once correctness holds, compare selected workloads against PostgreSQL, DuckDB, C
 - [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol.
 - [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads.
 
+**Plans.** P0 ([plan](docs/prototype-plan.md), [review brief](docs/p0-review.md)) and P1
+([plan](docs/p1-plan.md), [findings](docs/experiments/p1-findings.md), [review brief](docs/p1-review-brief.md))
+are closed. **P2 is complete** ([plan](docs/p2-plan.md)): measured in Phase 27 on the
+decision-grade host, all seven exit criteria are met, criteria 6 and 7 with recorded narrowings
+or proxies ([findings](docs/experiments/p2-findings.md)); it awaits the joint review
+([brief](docs/p2-review-brief.md)). P2 advanced M6 (typed vectorized scans and a
+selectivity-based choice between index and column scan; cost-based planning still open).
+**P3** (query engine, SQL, server, replication, partitions; M6–M7 and part of M8) is drafted
+for that review ([plan](docs/p3-plan.md), Draft).
+
 ### First end-to-end experiment
 
 Use a table with at least one million generated records, with `id`, `category`, `value`, and JSON payload columns. Maintain the table in row-primary and in column-primary storage, each with a category bitmap index (P0 ran it with a column projection of the row table; projections were retired in Phase 25b, ADR 0035). Concurrently perform randomized updates, historical snapshot reads, aggregates, faceted filters, and background compaction. Check every result against the reference model at the same snapshot; then test crash/recovery and measure overhead.

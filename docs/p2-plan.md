@@ -1,6 +1,10 @@
 # P2 plan — refactoring toward an HTAP e-shop engine
 
 - **Status:** Approved (2026-11-14, decisions D1–D5 by the user). Phase numbering continues P1's.
+  **P2 is done** (2026-11-24): Phases 18–27 are closed, and Phase 27 measured all seven exit
+  criteria as met, criteria 6 and 7 with recorded narrowings or proxies
+  ([findings](experiments/p2-findings.md)). Pending the joint review
+  ([review brief](p2-review-brief.md)); P3 is drafted in [p3-plan.md](p3-plan.md).
 - **Inputs:** [P1 findings](experiments/p1-findings.md), [P1 review brief](p1-review-brief.md),
   the independent [architecture review](p2-architecture-review.md) (problems P1–P12 below refer to
   it).
@@ -58,19 +62,19 @@ criterion 2 ≥ 4× on NVMe and pd, no `commit()` > 100 ms; criterion 3 filtered
 
 ## Phases
 
-| # | Phase | Size | Depends on | Problems |
-| --- | --- | --- | --- | --- |
-| 18 | Real-disk baseline and e-shop benchmark | M | — | measurement |
-| 19 | Engine decomposition and legacy removal | M | 18 (baseline) | P2, P12, part of P3 |
-| 20 | Commit pipeline: group commit, three watermarks | L | 19 | P1 |
-| 21 | Narrow `Authority`; streaming and batched reads | L | 19 | P3, P10 |
-| 22 | Keys and types | L | 21 | P7 |
-| 23 | Ordered secondary indexes | L | 22 | P6 (unique, range) |
-| 24 | Facets v2: dirty on change, filtered counts, bitmap selection | L | 20, 22 | P6 |
-| 24b | Facet indexes over several columns, numeric bands | above L (not split) | 24 | P6 |
-| 25 | Column format v2 and vectorized scan; projections retired | L | 21 | P4, P5 |
-| 26 | Operations base | M | 20 | P9, P11 |
-| 27 | P2 measurements and review | M | all | — |
+| # | Phase | Size | Depends on | Problems | Status |
+| --- | --- | --- | --- | --- | --- |
+| 18 | Real-disk baseline and e-shop benchmark | M | — | measurement | Done (2026-11-15) |
+| 19 | Engine decomposition and legacy removal | M | 18 (baseline) | P2, P12, part of P3 | Done (2026-11-15) |
+| 20 | Commit pipeline: group commit, three watermarks | L | 19 | P1 | Done (2026-11-15) |
+| 21 | Narrow `Authority`; streaming and batched reads | L | 19 | P3, P10 | Done (2026-11-16) |
+| 22 | Keys and types | L | 21 | P7 | Done (2026-11-17) |
+| 23 | Ordered secondary indexes | L | 22 | P6 (unique, range) | Done (2026-11-18) |
+| 24 | Facets v2: dirty on change, filtered counts, bitmap selection | L | 20, 22 | P6 | Done (2026-11-18) |
+| 24b | Facet indexes over several columns, numeric bands | above L (not split) | 24 | P6 | Done (2026-11-19) |
+| 25 | Column format v2 and vectorized scan; projections retired | L | 21 | P4, P5 | Done (2026-11-22) |
+| 26 | Operations base | M | 20 | P9, P11 | Done (2026-11-24) |
+| 27 | P2 measurements and review | M | all | — | Done (2026-11-24) |
 
 20 and 21 can run in either order once 19 is done; 23, 24 and 25 are independent of each
 other, and 24b follows 24. The order in the table is the default.
@@ -221,6 +225,12 @@ other, and 24b follows 24. The order in the table is the default.
 - **Measurements:** the e-shop benchmark and the P1 measurements on the decision-grade host,
   three runs each for the criteria.
 - **Records:** the findings and the review brief.
+- Done 2026-11-24 ([spec](specs/phase-27-p2-measurements.md),
+  [results](experiments/phase-27-results.md)): the bounded Q3 item brought Q3 from 3.16 × to
+  2.37 × DuckDB; every P2 criterion met on `p27-p2-1..3` at `556a9e3`, criteria 6 and 7 with
+  recorded narrowings or proxies; [findings](experiments/p2-findings.md),
+  [review brief](p2-review-brief.md), [P3 plan draft](p3-plan.md). **P2 is ready for the joint
+  review.**
 
 ### Later (P3)
 
