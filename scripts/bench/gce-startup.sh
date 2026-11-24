@@ -176,6 +176,12 @@ suite_ops() {
     --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20 --copy
 }
 
+# Phase 26 lsm-reads rerun (p26-reads-1..3): after the bench's settle fix (1422cae), only
+# exit 9's lsm-reads, with suite_ops' arguments, compared with p25b-post-1..3.
+suite_ops-reads() {
+  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
