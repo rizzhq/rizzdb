@@ -637,6 +637,95 @@ fn eshop_analytics_completes_at_small_scale() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Phase 27 item 27a/1: `eshop-analytics --reuse --only-query 3` runs Q3 alone, warm only (no
+/// cold pass, no other query), and its result and counters equal those of the full run's Q3
+/// on the same database; the other queries' fields stay zero.
+#[test]
+fn eshop_analytics_only_query_equals_the_full_run() {
+    let dir = std::env::temp_dir().join(format!("nexdb-eshop-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let lines = 20_000;
+    let full = eshop::analytics(&dir, lines, None, 9);
+    let reused = eshop::analytics_reuse(&dir, lines, None);
+    assert_eq!(reused.checks, full.checks, "--reuse equals the loading run");
+    let only = eshop::analytics_reuse(&dir, lines, Some(2));
+    assert_eq!(only.checks[2], full.checks[2], "Q3's result");
+    assert_eq!(only.checks[..2], [0, 0], "Q1 and Q2 did not run");
+    assert_eq!(only.scan[2], full.scan[2], "Q3's counters");
+    assert!(only.scan[2].rows_emitted > 0);
+    assert_eq!(
+        only.scan[..2],
+        [nexdb_txn::ScanStats::default(); 2],
+        "no Q1 or Q2 scan"
+    );
+    let zero = std::time::Duration::ZERO;
+    assert_eq!(only.cold, [zero; 3], "no cold pass");
+    assert!(!only.caches_dropped);
+    assert_eq!(only.warm_median[..2], [zero, zero]);
+    assert!(only.warm_median[2] > zero && only.warm[2] > zero);
+    // Only Q3's scans ran in the process's only-query phase: 1 + WARM_RUNS + 1 captured.
+    let (_, captured) =
+        nexdb_txn::capture_scan_stats(|| eshop::analytics_reuse(&dir, lines, Some(2)));
+    let passes = u64::try_from(eshop::WARM_RUNS + 2).unwrap();
+    assert_eq!(captured.rows_emitted, passes * full.scan[2].rows_emitted);
+    assert_eq!(captured.rows_examined, passes * full.scan[2].rows_examined);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 27 item 27a/1: `scan-costs`' Q3 step replicas at a small scale. The replica's chunks
+/// equal the real scan's rows (asserted inside), its counts are the table's (every line
+/// examined in slices of at most 1 024 sequences, the kept rows Q3's), and the steps are
+/// finite with a positive sum; the copies for the other work batches sit beside the table.
+#[test]
+fn scan_costs_q3_steps_at_small_scale() {
+    let dir = std::env::temp_dir().join(format!("nexdb-scan-costs-{}", std::process::id()));
+    let copies =
+        ["wb65536", "wb64"].map(|w| std::path::PathBuf::from(format!("{}.{w}", dir.display())));
+    let clean = || {
+        let _ = std::fs::remove_dir_all(&dir);
+        for c in &copies {
+            let _ = std::fs::remove_dir_all(c);
+        }
+    };
+    clean();
+    std::fs::create_dir_all(&dir).expect("dir");
+    let lines = 30_000_i64;
+    let costs = nexdb_bench::scan_costs::scan_costs(&dir, lines, 1, 5);
+    let q3 = &costs.q3;
+    let n = u64::try_from(lines).unwrap();
+    assert_eq!(q3.lines, n);
+    assert!(q3.groups >= 1 && q3.slices >= q3.groups);
+    assert!(
+        q3.calls >= n.div_ceil(1_024) && q3.slices >= q3.calls,
+        "calls {} slices {}",
+        q3.calls,
+        q3.slices
+    );
+    assert!(
+        q3.kept > 0 && q3.kept < n / 10,
+        "Q3 keeps about 7 of 365 days: {}",
+        q3.kept
+    );
+    assert!(q3.batches >= 1);
+    assert!(q3.steps_ms.iter().all(|s| s.is_finite()), "{q3:?}");
+    assert!(q3.sum_ms > 0.0 && q3.q3_ms > 0.0 && q3.scan_ms.iter().all(|s| *s > 0.0));
+    let total: f64 = q3.steps_ms.iter().sum();
+    assert!((total - q3.sum_ms).abs() < 1e-9);
+    // Cumulative passes: each step is the difference of two (the first is the first pass).
+    assert!((q3.steps_ms[0] - q3.passes_ms[0]).abs() < 1e-12);
+    let table = q3.table();
+    for name in nexdb_bench::scan_costs::Q3_STEPS {
+        assert!(table.contains(name), "{table}");
+    }
+    assert!(table.contains("sum / measured = "), "{table}");
+    assert!(
+        copies.iter().all(|c| c.is_dir()),
+        "the other work batches' copies"
+    );
+    clean();
+}
+
 /// The `Date` value of an e-shop day number (the analytics table's `day`).
 fn eshop_day(day: i64) -> Value {
     Value::date_days(i32::try_from(day).expect("day")).expect("date")
