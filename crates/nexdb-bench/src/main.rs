@@ -198,16 +198,25 @@ fn eshop(seed: u64) {
     );
 }
 
-/// `eshop-analytics --dir D --lines N [--csv F]` (Phase 18 spec, "Analytics comparison").
+/// `eshop-analytics --dir D --lines N [--csv F] [--reuse [--only-query Q]]` (Phase 18 spec,
+/// "Analytics comparison").
 fn eshop_analytics(seed: u64) {
     use nexdb_bench::eshop;
     let dir = str_arg("--dir").expect("--dir <empty directory>");
     let lines = i64::try_from(arg("--lines", 10_000_000)).expect("lines");
     let csv = str_arg("--csv");
-    // Phase 25a item A10 (local only): `--reuse` times the queries over an earlier run's
-    // database in `--dir`, without loading.
+    // Phase 27 item 27a/1: `--only-query Q` (1-3, with `--reuse`) runs query Q's warm passes
+    // alone (no cold pass), so a profile of the process samples Q alone.
+    let only = str_arg("--only-query").map(|q| {
+        let q: usize = q.parse().expect("--only-query 1|2|3");
+        assert!((1..=3).contains(&q), "--only-query 1|2|3, not {q}");
+        assert!(flag("--reuse"), "--only-query needs --reuse");
+        q - 1
+    });
+    // Phase 25a item A10: `--reuse` times the queries over an earlier run's database in
+    // `--dir`, without loading (Phase 27: also on the gateway, suite q3-profile).
     let report = if flag("--reuse") {
-        eshop::analytics_reuse(std::path::Path::new(&dir), lines)
+        eshop::analytics_reuse(std::path::Path::new(&dir), lines, only)
     } else {
         eshop::analytics(
             std::path::Path::new(&dir),
@@ -217,6 +226,12 @@ fn eshop_analytics(seed: u64) {
         )
     };
     println!("{report:#?}");
+    if let Some(q) = only {
+        println!(
+            "only query: Q{} (warm passes only; the other queries' fields are zero)",
+            q + 1
+        );
+    }
     print!("{}", report.counter_lines());
     if let Some(csv) = csv {
         // The runner feeds these to the DuckDB CLI (same literal, same order).
@@ -418,7 +433,8 @@ fn main() {
         Some("eshop") => eshop(seed),
         Some("eshop-analytics") => eshop_analytics(seed),
         Some("scan-costs") => {
-            // Phase 25 item A0 (local only): the analytics cost model's constants.
+            // Phase 25 item A0: the analytics cost model's constants; Phase 27 item 27a/1:
+            // Q3's per-step breakdown (local and suite q3-profile).
             let dir = str_arg("--dir").expect("--dir <empty directory>");
             let costs = nexdb_bench::scan_costs::scan_costs(
                 std::path::Path::new(&dir),
@@ -427,6 +443,7 @@ fn main() {
                 seed,
             );
             println!("{costs:#?}");
+            print!("{}", costs.q3.table());
         }
         Some("manifest-install") => {
             // Phase 26 (item 26a/0, exit 1; local, release build): one flush install's time
@@ -481,7 +498,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--copy] [--no-backups]"
+                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--copy] [--no-backups]"
             );
             std::process::exit(2);
         }

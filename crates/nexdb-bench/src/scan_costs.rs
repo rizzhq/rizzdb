@@ -1,5 +1,5 @@
 //! `nexdb-experiment scan-costs --dir D --lines N [--reps K]` (Phase 25 item A0, exit 3: "the
-//! model is provisional"; local only): the constants of the analytics cost model measured on
+//! model is provisional"; local until Phase 27): the constants of the analytics cost model measured on
 //! today's code, in a release build, on the `eshop-analytics` table (column-primary
 //! `order_lines`, compacted by `lsm_compact_all`, reopened):
 //!
@@ -12,9 +12,13 @@
 //!   1 024 and 65 536, the time difference over the difference in calls (spec finding R4-M3);
 //! - **an `extend_from_slice` replica**: an `i64` vector plus a `Vec<bool>` validity, chunks
 //!   of 1 024 values appended into 8 192-value batches (the bulk append's cost per value);
-//! - Q1–Q3 end to end, for reference.
+//! - Q1–Q3 end to end, for reference;
+//! - Phase 27 item 27a/1: **Q3's per-step cost** ([`q3_steps`], [`Q3Steps`]): bench-side
+//!   replicas of the column scan's steps for Q3 over the table's run files, the stream, the
+//!   executor, summed against Q3's measured warm time (exit 1: within 10 %).
 //!
-//! Every figure is the median of `reps` runs, the alternatives interleaved.
+//! Every figure is the median of `reps` runs, the alternatives interleaved. Since Phase 27 it
+//! also runs on the gateway (suite `q3-profile`, `--dir` on the VM's disk).
 
 #![allow(clippy::print_stdout)]
 
@@ -67,6 +71,8 @@ pub struct ScanCosts {
     pub extend_per_value: f64,
     /// Q1–Q3 end to end (warm), ms.
     pub queries_ms: [f64; 3],
+    /// Phase 27 item 27a/1: Q3's per-step cost ([`q3_steps`]).
+    pub q3: Q3Steps,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -84,6 +90,8 @@ fn ns(d: Duration) -> f64 {
 pub struct Recorded<'a> {
     tx: &'a Txn<'a>,
     batches: RefCell<Vec<Batch>>,
+    /// Phase 27 item 27a/1: the columns and pushdown of the last `table_columns` call.
+    seen: RefCell<Option<(Vec<ColumnId>, Option<ValueRange>)>>,
 }
 
 fn unsupported<T>() -> Result<T> {
@@ -133,9 +141,10 @@ impl Reader for Recorded<'_> {
     fn table_columns<'r>(
         &'r self,
         _t: TableId,
-        _columns: &'r [ColumnId],
-        _filter: Option<&'r ValueRange>,
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
     ) -> Result<Batches<'r>> {
+        *self.seen.borrow_mut() = Some((columns.to_vec(), filter.cloned()));
         let batches = std::mem::take(&mut *self.batches.borrow_mut());
         Ok(Box::new(batches.into_iter().map(Ok)))
     }
@@ -241,7 +250,20 @@ fn extend_replica(n: usize, chunk: usize, batch: usize) -> f64 {
     per
 }
 
-/// Phase 25 item A0's local measurement (module doc). `dir` must be empty: the table is
+/// `from`'s files (a closed database, its `LOCK` left out) copied into `to`, emptied first.
+fn copy_table(from: &std::path::Path, to: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).expect("copy directory");
+    for e in std::fs::read_dir(from).expect("table directory").flatten() {
+        if e.file_name() != std::ffi::OsStr::new(nexdb_log::LOCK_FILE)
+            && e.file_type().is_ok_and(|t| t.is_file())
+        {
+            std::fs::copy(e.path(), to.join(e.file_name())).expect("copy a table file");
+        }
+    }
+}
+
+/// Phase 25 item A0's measurement (module doc). `dir` must be empty: the table is
 /// built there by [`crate::eshop::analytics`] (`lines` lines, `seed`), then reopened.
 ///
 /// # Panics
@@ -264,8 +286,18 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
             built.load, built.compact, built.warm
         );
     }
+    // Phase 27 item 27a/1: since Phase 26's directory lock one directory holds one engine,
+    // so the engines at the other work batches open copies of the table (siblings of `dir`
+    // named `<dir>.wb<N>`, replaced on every run).
     let open = |work_batch: usize| {
-        let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
+        let at = if work_batch == nexdb_txn::locks::WORK_BOUND {
+            dir.to_path_buf()
+        } else {
+            let copy = std::path::PathBuf::from(format!("{}.wb{work_batch}", dir.display()));
+            copy_table(dir, &copy);
+            copy
+        };
+        let vfs = Arc::new(nexdb_log::StdVfs::new(&at).expect("directory"));
         let mut config = crate::eshop::config(nexdb_txn::EngineConfig::default());
         config.test.work_batch = work_batch;
         Engine::open(vfs, config).expect("reopen")
@@ -357,6 +389,7 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
                 let reader = Recorded {
                     tx: &tx,
                     batches: RefCell::new(set.clone()),
+                    seen: RefCell::new(None),
                 };
                 let keys0 = nexdb_query::group_key_values();
                 let kernel0 = nexdb_query::kernel_rows();
@@ -397,5 +430,585 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
                 .collect(),
         );
     }
+    out.q3 = q3_steps(&engine, &wide, reps);
+    out
+}
+
+// ---- Phase 27 item 27a/1: Q3's step replicas ------------------------------------------------
+
+/// Q3's steps as [`Q3Steps::steps_ms`] lists them.
+pub const Q3_STEPS: [&str; 8] = [
+    "chunks: read, CRC and structural check of the 3 slots; group load (per group)",
+    "slice setup: heads, meta clone, zone test, puts and positions (per slice)",
+    "filter decode: `day` decode_range with the fused check (per row)",
+    "filter test: validity count, raw-bound test into `kept` (per row)",
+    "gather: row ids, `day` picked, `category`/`amount` gathered (per kept row)",
+    "per call: next_chunk's output columns and chunk (per call)",
+    "stream: BatchStream over the chunks (bulk append into batches)",
+    "executor: plan and typed kernel over the stream's batches",
+];
+
+/// Phase 27 item 27a/1 (spec, "Item 27a/1"; exit 1): Q3's per-step cost, measured with
+/// bench-side replicas of its steps (no timer in the engine), so that the steps sum to Q3's
+/// measured warm time.
+///
+/// The scan's replicas run the steps of `LsmColumnScan::next_chunk` for Q3's bulk slices
+/// (`colscan.rs`: `slice`, `emit_puts`, `decode_over`, `folded`) over the table's real run
+/// files: each group's three slot chunks read with `RunHandle::chunk_for_scan_read` (the scan's
+/// own read, CRC and structural check), `ValueChunk::decode_range` with the slot's
+/// `FusedCheck`, the raw `i64` bounds of `ValueRange::i64_bounds`, `ValueChunk::gather` and
+/// `Column::gather`, in slices cut as the scan cuts them (at most `work_batch` sequences a
+/// call, a slice ending at its group's end). Each pass adds one step to the previous pass
+/// (medians, interleaved); a step's cost is the difference of two passes. The last pass's
+/// chunks must equal the real scan's output (checked). The stream replays them through
+/// `BatchStream::replay_through`; the executor runs Q3 over the real stream's recorded
+/// batches ([`Recorded`]).
+#[derive(Debug, Default)]
+pub struct Q3Steps {
+    /// Lines examined (the table).
+    pub lines: u64,
+    /// Groups, slices, `next_chunk` calls and kept rows of one scan.
+    pub groups: u64,
+    /// See [`Q3Steps::groups`].
+    pub slices: u64,
+    /// See [`Q3Steps::groups`].
+    pub calls: u64,
+    /// See [`Q3Steps::groups`].
+    pub kept: u64,
+    /// Batches the stream yields.
+    pub batches: u64,
+    /// The cumulative scan passes (steps 1–6 of [`Q3_STEPS`]), ms.
+    pub passes_ms: [f64; 6],
+    /// The steps of [`Q3_STEPS`], ms.
+    pub steps_ms: [f64; 8],
+    /// Their sum, ms.
+    pub sum_ms: f64,
+    /// Q3 end to end (`nexdb_query::execute`, warm), ms.
+    pub q3_ms: f64,
+    /// The real scan and stream of Q3 (`Txn::table_columns` with the pushdown, drained), at
+    /// `work_batch` 1 024 and 65 536, ms.
+    pub scan_ms: [f64; 2],
+    /// `(scan(1 024) − scan(65 536)) / (calls(1 024) − calls(65 536))`, ns (the per-call cost
+    /// at Q3's shape, lever L2's evidence; reported beside the replica's per-call step, not
+    /// summed: it also holds the per-slice work of the slices a wider call merges).
+    pub per_call_measured: f64,
+}
+
+impl Q3Steps {
+    /// The breakdown as a Markdown table: each step in ms, ns per examined row and µs per
+    /// group, then the sum against the measured Q3.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn table(&self) -> String {
+        let rows = self.lines.max(1) as f64;
+        let groups = self.groups.max(1) as f64;
+        let mut out = format!(
+            "Q3 steps ({} lines, {} groups, {} slices, {} calls, {} kept rows, {} batches)\n\
+             | Step | ms | ns/row | µs/group | share of Q3 |\n| --- | --- | --- | --- | --- |\n",
+            self.lines, self.groups, self.slices, self.calls, self.kept, self.batches
+        );
+        let q3 = self.q3_ms.max(f64::MIN_POSITIVE);
+        for (name, ms) in Q3_STEPS.iter().zip(self.steps_ms) {
+            out.push_str(&format!(
+                "| {name} | {ms:.3} | {:.2} | {:.2} | {:.1} % |\n",
+                ms * 1e6 / rows,
+                ms * 1e3 / groups,
+                100.0 * ms / q3
+            ));
+        }
+        out.push_str(&format!(
+            "| **sum** | {:.3} | {:.2} | {:.2} | {:.1} % |\n",
+            self.sum_ms,
+            self.sum_ms * 1e6 / rows,
+            self.sum_ms * 1e3 / groups,
+            100.0 * self.sum_ms / q3
+        ));
+        out.push_str(&format!(
+            "Q3 measured (warm, median): {:.3} ms ({:.2} ns/row); sum / measured = {:.3} ({})\n\
+             scan replica (passes + stream) {:.3} ms against the real scan and stream {:.3} ms \
+             (work_batch 1024; 65536: {:.3} ms); per call measured (1024 vs 65536): {:.0} ns\n",
+            self.q3_ms,
+            self.q3_ms * 1e6 / rows,
+            self.sum_ms / q3,
+            if (self.sum_ms / q3 - 1.0).abs() <= 0.10 {
+                "within 10 %"
+            } else {
+                "NOT within 10 %"
+            },
+            self.passes_ms[5] + self.steps_ms[6],
+            self.scan_ms[0],
+            self.scan_ms[1],
+            self.per_call_measured
+        ));
+        out
+    }
+}
+
+/// One `next_chunk`'s output (`colscan.rs` `Out`).
+struct Out {
+    row_ids: Vec<RowId>,
+    columns: Vec<nexdb_core::Column>,
+}
+
+impl Out {
+    fn new(types: &[nexdb_core::DataType], rows: usize) -> Self {
+        Self {
+            row_ids: Vec::with_capacity(rows),
+            columns: types
+                .iter()
+                .map(|t| nexdb_core::Column::with_capacity(*t, rows))
+                .collect(),
+        }
+    }
+}
+
+impl Out {
+    /// Emptied, its capacity kept.
+    fn clear(&mut self) {
+        use nexdb_core::ColumnVec;
+        self.row_ids.clear();
+        for c in &mut self.columns {
+            c.validity.clear();
+            match &mut c.data {
+                ColumnVec::Int64(v) => v.clear(),
+                ColumnVec::Float64(v) => v.clear(),
+                ColumnVec::Bool(v) => v.clear(),
+                _ => *c = nexdb_core::Column::with_capacity(c.data_type(), c.validity.capacity()),
+            }
+        }
+    }
+}
+
+/// The scan's chunks of one pass: `(batch, examined_through)` per `next_chunk` call.
+type Chunks = Vec<(Batch, Option<RowId>)>;
+
+/// The Q3 scan replica's inputs: the row tree's runs and the scan's slots
+/// (`LsmColumnScan::new`: the output columns, then the filter column if it is not one).
+struct Q3Replica {
+    runs: Vec<Arc<nexdb_lsm::RunHandle>>,
+    specs: Arc<[nexdb_lsm::colblock::ColumnSpec]>,
+    /// Table column positions: the outputs, then the filter's if it is not an output.
+    slots: Vec<usize>,
+    /// The output columns' types.
+    types: Vec<nexdb_core::DataType>,
+    /// The filter's index in `slots`.
+    fk: usize,
+    range: ValueRange,
+    /// `work_batch`.
+    max: usize,
+}
+
+/// The passes of [`Q3Replica::pass`]: each adds the step of [`Q3_STEPS`] with its number.
+const CHUNKS: u8 = 1;
+const SLICES: u8 = 2;
+const DECODE: u8 = 3;
+const TEST: u8 = 4;
+const GATHER: u8 = 5;
+const CALL: u8 = 6;
+
+/// What one pass counted.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct PassCounts {
+    groups: u64,
+    slices: u64,
+    calls: u64,
+    kept: u64,
+}
+
+impl Q3Replica {
+    /// The replica of Q3's scan up to step `level` (module constants); returns its time, the
+    /// chunks (step [`CALL`] only) and the counts.
+    #[allow(clippy::too_many_lines)]
+    ///
+    /// With `keep` false the chunks are dropped as they are made (as the stream frees each
+    /// chunk after appending it): kept, 2 000 calls' fresh output columns would cost a page
+    /// fault each, which the scan never pays.
+    fn pass(&self, level: u8, keep: bool) -> (Duration, Chunks, PassCounts) {
+        use nexdb_lsm::group::ChunkId;
+        let columns = self.types.len();
+        let dt = self.specs[self.slots[self.fk]].data_type;
+        let bounds = self.range.i64_bounds(dt);
+        let range = &self.range;
+        let passes = |col: &nexdb_core::Column, j: usize| match (bounds, &col.data) {
+            (Some((lo, hi)), nexdb_core::ColumnVec::Int64(v)) => lo <= v[j] && v[j] <= hi,
+            _ => range.matches(&col.get(j)),
+        };
+        let mut counts = PassCounts::default();
+        let mut chunks: Chunks = Vec::new();
+        // Below `CALL` the gathered rows go into one output allocated once and emptied at each
+        // call's end (no per-call allocation; a growing output would be cache-cold).
+        let mut whole_out = Out::new(&self.types, self.max.min(8_192));
+        let mut call: Option<Out> = None;
+        let mut examined = 0;
+        let mut through = None;
+        let t0 = Instant::now();
+        for h in &self.runs {
+            for (g, group) in h.groups().iter().enumerate() {
+                counts.groups += 1;
+                // Load (`try_skip`'s zone test, `load`'s meta clone) and the slot chunks
+                // (`slot`: read, CRC, structural check; a fused check per chunk).
+                let excluded = group
+                    .zone(&self.specs, self.slots[self.fk])
+                    .is_some_and(|z| !z.may_match(range));
+                let meta = group.clone();
+                assert!(
+                    meta.dense() && !excluded,
+                    "Q3's groups are dense, none skipped"
+                );
+                let read: Vec<Arc<nexdb_lsm::group::CheckedChunk>> = self
+                    .slots
+                    .iter()
+                    .map(|c| {
+                        let id = ChunkId::Slot(u16::try_from(*c).expect("slot"));
+                        h.chunk_for_scan_read(g, id).expect("chunk").0
+                    })
+                    .collect();
+                let mut folds: Vec<Option<nexdb_lsm::encoding::FusedCheck>> = read
+                    .iter()
+                    .map(|c| {
+                        (c.slot().checked() == nexdb_lsm::encoding::Checked::Structural)
+                            .then(|| nexdb_lsm::encoding::FusedCheck::new(c.slot()))
+                    })
+                    .collect();
+                if level < SLICES {
+                    std::hint::black_box((&read, &folds, &meta));
+                    continue;
+                }
+                let n = meta.entries as usize;
+                let mut p = 0;
+                while p < n {
+                    if examined == self.max {
+                        counts.calls += 1;
+                        if let Some(out) = call.take() {
+                            let chunk = (
+                                Batch {
+                                    row_ids: out.row_ids,
+                                    columns: out.columns,
+                                },
+                                through,
+                            );
+                            if keep {
+                                chunks.push(chunk);
+                            } else {
+                                drop(std::hint::black_box(chunk));
+                            }
+                        }
+                        std::hint::black_box(&whole_out);
+                        whole_out.clear();
+                        examined = 0;
+                    }
+                    if level >= CALL && call.is_none() {
+                        call = Some(Out::new(&self.types, self.max.min(8_192)));
+                    }
+                    counts.slices += 1;
+                    // `next_chunk`'s heads and holders, `slice`'s meta clone, `excludes`, the
+                    // bulk slice's puts and positions.
+                    let heads: Vec<Option<u64>> = vec![None, Some(meta.first_seq + p as u64)];
+                    let holders: Vec<usize> =
+                        (0..heads.len()).filter(|i| heads[*i] == heads[1]).collect();
+                    let sm = meta.clone();
+                    let skip = sm
+                        .zone(&self.specs, self.slots[self.fk])
+                        .is_some_and(|z| !z.may_match(range));
+                    let q = p + (self.max - examined).min(n - p);
+                    let puts: Vec<u32> =
+                        (p..q).map(|x| u32::try_from(x).expect("≤ 2^20")).collect();
+                    let positions: Vec<usize> = (p..q).collect();
+                    std::hint::black_box((&holders, skip));
+                    if level >= DECODE {
+                        let vc = read[self.fk].slot();
+                        let r = p..q;
+                        let mut col = nexdb_core::Column::with_capacity(dt, r.len());
+                        vc.decode_range(r.clone(), &mut col, folds[self.fk].as_mut())
+                            .expect("decode");
+                        finish_fold(
+                            &mut folds[self.fk],
+                            vc,
+                            &meta,
+                            &self.specs,
+                            self.slots[self.fk],
+                        );
+                        if level >= TEST {
+                            let evaluated = col.validity.iter().filter(|v| **v).count();
+                            let kept: Vec<usize> = (0..r.len())
+                                .filter(|j| col.validity[*j] && passes(&col, *j))
+                                .collect();
+                            std::hint::black_box(evaluated);
+                            if level >= GATHER {
+                                let out = call.as_mut().unwrap_or(&mut whole_out);
+                                self.gather(
+                                    &read,
+                                    &mut folds,
+                                    &meta,
+                                    &r,
+                                    &puts,
+                                    &positions,
+                                    &col,
+                                    kept,
+                                    out,
+                                    &mut counts,
+                                );
+                            } else {
+                                std::hint::black_box(&kept);
+                            }
+                        }
+                        std::hint::black_box(&col);
+                    }
+                    std::hint::black_box((&puts, &positions));
+                    examined += q - p;
+                    through = Some(RowId::new(meta.first_seq + q as u64 - 1));
+                    p = q;
+                }
+                std::hint::black_box(&folds);
+            }
+        }
+        if level >= SLICES {
+            counts.calls += 1;
+            if let Some(out) = call.take() {
+                chunks.push((
+                    Batch {
+                        row_ids: out.row_ids,
+                        columns: out.columns,
+                    },
+                    through,
+                ));
+            }
+        }
+        let d = t0.elapsed();
+        std::hint::black_box(&whole_out);
+        assert!(columns == whole_out.columns.len());
+        (d, chunks, counts)
+    }
+
+    /// Steps 2–4 of `emit_puts` for one bulk slice `r` (puts = positions = `r`) with the
+    /// filter's decoded `col` and `kept` (indices into the slice).
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        read: &[Arc<nexdb_lsm::group::CheckedChunk>],
+        folds: &mut [Option<nexdb_lsm::encoding::FusedCheck>],
+        meta: &nexdb_lsm::group::GroupMeta,
+        r: &std::ops::Range<usize>,
+        puts: &[u32],
+        positions: &[usize],
+        col: &nexdb_core::Column,
+        kept: Vec<usize>,
+        out: &mut Out,
+        counts: &mut PassCounts,
+    ) {
+        let first = meta.first_seq;
+        out.row_ids.extend(
+            kept.iter()
+                .map(|x| RowId::new(first + positions[*x] as u64)),
+        );
+        let k = kept.len();
+        counts.kept += k as u64;
+        let whole = k == r.len();
+        let at_range: Vec<usize> = if whole {
+            Vec::new()
+        } else {
+            kept.iter().map(|x| puts[*x] as usize - r.start).collect()
+        };
+        for c in 0..self.types.len() {
+            if c == self.fk {
+                let picked = if whole {
+                    col.clone()
+                } else {
+                    col.gather(&at_range)
+                };
+                out.columns[c].append(&picked, 0..picked.len());
+                continue;
+            }
+            let vc = read[c].slot();
+            if whole {
+                vc.decode_range(r.clone(), &mut out.columns[c], folds[c].as_mut())
+                    .expect("decode");
+                finish_fold(&mut folds[c], vc, meta, &self.specs, self.slots[c]);
+            } else if 8 * k >= r.len() {
+                let mut d = nexdb_core::Column::with_capacity(vc.spec().data_type, r.len());
+                vc.decode_range(r.clone(), &mut d, folds[c].as_mut())
+                    .expect("decode");
+                finish_fold(&mut folds[c], vc, meta, &self.specs, self.slots[c]);
+                let picked = d.gather(&at_range);
+                out.columns[c].append(&picked, 0..picked.len());
+            } else {
+                let kept_puts: Vec<u32> = kept.iter().map(|x| puts[*x]).collect();
+                vc.gather(&kept_puts, &mut out.columns[c]).expect("gather");
+            }
+        }
+    }
+}
+
+/// `folded`'s completion: a fused check that has folded its chunk's every slot is finished
+/// against the group's zone.
+fn finish_fold(
+    fold: &mut Option<nexdb_lsm::encoding::FusedCheck>,
+    vc: &nexdb_lsm::encoding::ValueChunk,
+    meta: &nexdb_lsm::group::GroupMeta,
+    specs: &[nexdb_lsm::colblock::ColumnSpec],
+    slot: usize,
+) {
+    if fold.as_ref().is_some_and(|f| f.complete(vc)) {
+        let f = fold.take().expect("a fold");
+        f.finish(vc, meta.zone(specs, slot)).expect("fused check");
+    }
+}
+
+/// `batches` concatenated into one.
+fn concat(batches: impl IntoIterator<Item = Batch>, types: &[nexdb_core::DataType]) -> Batch {
+    let mut out = Batch {
+        row_ids: Vec::new(),
+        columns: types
+            .iter()
+            .map(|t| nexdb_core::Column::empty(*t))
+            .collect(),
+    };
+    for b in batches {
+        out.row_ids.extend_from_slice(&b.row_ids);
+        for (dst, src) in out.columns.iter_mut().zip(&b.columns) {
+            dst.append(src, 0..src.len());
+        }
+    }
+    out
+}
+
+/// Phase 27 item 27a/1: Q3's step replicas ([`Q3Steps`]) on `engine` (its `work_batch`
+/// default) and `wide` (`work_batch` 65 536), `reps` repetitions interleaved.
+///
+/// # Panics
+///
+/// On engine errors, or if the replica's chunks differ from the real scan's output.
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+pub fn q3_steps(engine: &Engine, wide: &Engine, reps: usize) -> Q3Steps {
+    let tx = engine.begin_read_only();
+    let wtx = wide.begin_read_only();
+    let t = tx.table("order_lines").expect("order_lines");
+    let def = tx.table_def(t).expect("def");
+    let q3 = queries(crate::eshop::analytics_from_day())[2].clone();
+    // The plan's columns and pushdown, as the executor asks the reader for them.
+    let probe = Recorded {
+        tx: &tx,
+        batches: RefCell::new(Vec::new()),
+        seen: RefCell::new(None),
+    };
+    nexdb_query::execute(&probe, &q3).expect("Q3 over an empty replay");
+    let (cols, filter) = probe.seen.take().expect("Q3 reads table columns");
+    let range = filter.expect("Q3 pushes its filter down");
+    let types: Vec<nexdb_core::DataType> = cols
+        .iter()
+        .map(|c| def.columns[c.index()].data_type)
+        .collect();
+    let mut slots: Vec<usize> = cols.iter().map(|c| c.index()).collect();
+    let fk = slots
+        .iter()
+        .position(|s| *s == range.column.index())
+        .unwrap_or_else(|| {
+            slots.push(range.column.index());
+            slots.len() - 1
+        });
+    let mut runs = engine.lsm_row_runs(t).expect("row runs");
+    runs.sort_by_key(|h| h.groups().first().map_or(0, |g| g.first_seq));
+    for w in runs.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        assert!(
+            a.groups().last().map_or(0, |g| g.last_seq)
+                < b.groups().first().map_or(0, |g| g.first_seq),
+            "one level of non-overlapping runs (a compacted table)"
+        );
+    }
+    let specs = match runs.first().map(|h| h.format().clone()) {
+        Some(nexdb_lsm::colblock::BlockFormat::Columns(s)) => s,
+        other => panic!("a column-primary row tree, not {other:?}"),
+    };
+    let replica = Q3Replica {
+        runs,
+        specs,
+        slots,
+        types: types.clone(),
+        fk,
+        range: range.clone(),
+        max: nexdb_txn::locks::WORK_BOUND,
+    };
+    let drain_q3 = |tx: &Txn<'_>| {
+        let t0 = Instant::now();
+        let batches: Vec<Batch> = tx
+            .table_columns(t, &cols, Some(&range))
+            .expect("stream")
+            .map(|b| b.expect("batch"))
+            .collect();
+        (batches, t0.elapsed())
+    };
+    // Warm, then check the replica against the real scan.
+    let (real, _) = drain_q3(&tx);
+    drop(drain_q3(&wtx));
+    let (_, chunks, counts) = replica.pass(CALL, true);
+    let lines: u64 = replica
+        .runs
+        .iter()
+        .flat_map(|h| h.groups().iter().map(|g| u64::from(g.entries)))
+        .sum();
+    assert_eq!(
+        concat(chunks.iter().map(|(b, _)| b.clone()), &types),
+        concat(real.iter().cloned(), &types),
+        "the replica's chunks are the real scan's rows"
+    );
+    let mut out = Q3Steps {
+        lines,
+        groups: counts.groups,
+        slices: counts.slices,
+        calls: counts.calls,
+        kept: counts.kept,
+        batches: real.len() as u64,
+        ..Q3Steps::default()
+    };
+    let mut passes: [Vec<f64>; 6] = Default::default();
+    let (mut stream, mut exec, mut q3_t, mut scan_t, mut wide_t) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..reps {
+        for (k, level) in [CHUNKS, SLICES, DECODE, TEST, GATHER, CALL]
+            .into_iter()
+            .enumerate()
+        {
+            let (d, _, c) = replica.pass(level, false);
+            if level == CALL {
+                assert_eq!(c, counts, "every pass the same");
+            }
+            passes[k].push(ns(d));
+        }
+        let replay = chunks.clone();
+        let t0 = Instant::now();
+        let n: usize = nexdb_txn::BatchStream::replay_through(&tx, t, &cols, replay)
+            .expect("replay")
+            .map(|b| b.expect("batch").row_ids.len())
+            .sum();
+        stream.push(ns(t0.elapsed()));
+        assert_eq!(n as u64, out.kept, "the replay returns every kept row");
+        let reader = Recorded {
+            tx: &tx,
+            batches: RefCell::new(real.clone()),
+            seen: RefCell::new(None),
+        };
+        let t0 = Instant::now();
+        std::hint::black_box(nexdb_query::execute(&reader, &q3).expect("replayed Q3"));
+        exec.push(ns(t0.elapsed()));
+        scan_t.push(ns(drain_q3(&tx).1));
+        wide_t.push(ns(drain_q3(&wtx).1));
+        let t0 = Instant::now();
+        std::hint::black_box(nexdb_query::execute(&tx, &q3).expect("Q3"));
+        q3_t.push(ns(t0.elapsed()));
+    }
+    out.passes_ms = passes.map(|v| median(v) / 1e6);
+    out.steps_ms[0] = out.passes_ms[0];
+    for k in 1..6 {
+        out.steps_ms[k] = out.passes_ms[k] - out.passes_ms[k - 1];
+    }
+    out.steps_ms[6] = median(stream) / 1e6;
+    out.steps_ms[7] = median(exec) / 1e6;
+    out.sum_ms = out.steps_ms.iter().sum();
+    out.q3_ms = median(q3_t) / 1e6;
+    out.scan_ms = [median(scan_t) / 1e6, median(wide_t) / 1e6];
+    let rows = lines as f64;
+    let calls = |batch: f64| (rows / batch).ceil();
+    out.per_call_measured =
+        (out.scan_ms[0] - out.scan_ms[1]) * 1e6 / (calls(1_024.0) - calls(65_536.0));
     out
 }

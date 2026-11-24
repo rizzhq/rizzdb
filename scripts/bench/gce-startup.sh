@@ -182,6 +182,77 @@ suite_ops-reads() {
   run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
 }
 
+# Phase 27 item 27a/1 (exit 1; spec "Item 27a/1", decision 18, review rows 2, 18): Q3's
+# profile at the Phase 26 close, p27-profile-1. In this order:
+# 1. the standard release build (the VM's normal build): eshop-analytics 10 M with the DuckDB
+#    side, as suite_analytics: the profile's reference, the prediction's base (decision 5) and
+#    the no-regression base (decision 13);
+# 2. scan-costs at 2 M lines from the standard build: the GCP constants and Q3's step
+#    replicas (summing to Q3's warm time, exit 1);
+# 3. the profiling build in target/prof (frame pointers, line tables), linux-perf, and two
+#    eshop-analytics --reuse --only-query 3 runs of it on step 1's directory under
+#    perf record -e cpu-clock -g (the VM has no PMU), their perf report --no-children and
+#    perf annotate of the top symbols as text, and a perf stat run; the profiling build's Q3
+#    is reported beside step 1's (q3-profile-summary.txt).
+suite_q3-profile() {
+  local NEXDB_LINES=10000000
+  suite_analytics
+  run_cmd scan-costs "$BIN/nexdb-experiment" scan-costs --dir /mnt/nvme/scan-costs \
+    --lines 2000000
+  if [ -n "$DRY" ]; then echo "scan-costs-cleanup: rm -rf /mnt/nvme/scan-costs*";
+  else rm -rf /mnt/nvme/scan-costs*; fi
+  q3_perf
+}
+
+# q3_perf: step 3 of suite_q3-profile.
+q3_perf() {
+  local prof=/opt/nexdb/target/prof/release/nexdb-experiment data=/mnt/nvme/perf k
+  local q3=(eshop-analytics --dir /mnt/nvme/analytics --lines "$NEXDB_LINES" --reuse --only-query 3)
+  if [ -n "$DRY" ]; then
+    echo "perf-install: apt-get install -y linux-perf"
+  else
+    apt-get install -y -qq linux-perf > "$OUT/perf-install.txt" 2>&1 \
+      || echo "perf-install exit $?" >> "$OUT/failures.txt"
+    # Kernel symbols in the reports (root reads them anyway; recorded in perf-install.txt).
+    sysctl -w kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1 >> "$OUT/perf-install.txt" 2>&1
+    perf --version >> "$OUT/perf-install.txt" 2>&1
+    mkdir -p "$data"
+  fi
+  run_cmd prof-build env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes \
+    CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p nexdb-bench
+  if [ -z "$DRY" ] && [ ! -x "$prof" ]; then
+    echo "q3-perf skipped: no profiling build" >> "$OUT/failures.txt"; upload; return 0
+  fi
+  for k in 1 2; do
+    run_cmd "q3-perf-$k" perf record -e cpu-clock -g -o "$data/q3-$k.data" -- "$prof" "${q3[@]}"
+    perf_text "q3-perf-$k-report" report -i "$data/q3-$k.data" --no-children --stdio \
+      --percent-limit 0.5
+    perf_text "q3-perf-$k-report-flat" report -i "$data/q3-$k.data" --no-children --stdio \
+      -g none --sort dso,symbol
+    perf_text "q3-perf-$k-annotate" annotate -i "$data/q3-$k.data" --stdio --percent-limit 2
+  done
+  run_cmd q3-perf-stat perf stat -e cpu-clock,task-clock,context-switches,cpu-migrations,page-faults \
+    -- "$prof" "${q3[@]}"
+  if [ -n "$DRY" ]; then
+    echo "q3-profile-summary: Q1-Q3 warm median of eshop-analytics, q3-perf-1, q3-perf-2, q3-perf-stat"
+    return 0
+  fi
+  for f in eshop-analytics q3-perf-1 q3-perf-2 q3-perf-stat; do
+    echo "$f ($( [ "$f" = eshop-analytics ] && echo standard || echo profiling ) build): $(grep -h 'Q1-Q3 warm median' "$OUT/$f.txt")"
+  done > "$OUT/q3-profile-summary.txt" 2>&1
+  rm -rf "$data"
+  upload
+}
+
+# perf_text NAME ARGS...: `perf ARGS` to NAME.txt (a text output of a recorded profile); a
+# failure is written to failures.txt.
+perf_text() {
+  local name=$1; shift
+  if [ -n "$DRY" ]; then echo "$name: perf $*"; return 0; fi
+  perf "$@" > "$OUT/$name.txt" 2> "$OUT/$name.err" || echo "$name exit $?" >> "$OUT/failures.txt"
+  upload
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv

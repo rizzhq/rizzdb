@@ -2325,31 +2325,38 @@ pub fn analytics(
     // while the queries are timed.
     nexdb_txn::Executor::shutdown(&*executor);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
-    timed_queries(dir, &mut report);
+    timed_queries(dir, &mut report, None);
     report
 }
 
-/// Phase 25a item A10 (local only, A10's protocol): [`analytics`]'s query phase over the
-/// database an earlier `analytics` run left in `dir` (no load, no compaction; the load fields
-/// stay zero), so the protocol can be repeated on new code without reloading.
+/// Phase 25a item A10 (A10's protocol): [`analytics`]'s query phase over the database an
+/// earlier `analytics` run left in `dir` (no load, no compaction; the load fields stay zero),
+/// so the protocol can be repeated on new code without reloading.
+///
+/// Phase 27 item 27a/1 (`--only-query`): with `only = Some(q)` (0-based) only query `q` runs:
+/// one untimed pass (its result, the cross-check), its [`WARM_RUNS`] warm passes and its
+/// captured pass, and no cold pass and no page-cache drop, so a profile of the process samples
+/// that query's warm work alone. The other queries' fields stay zero.
 ///
 /// # Panics
 ///
-/// On engine errors.
-pub fn analytics_reuse(dir: &std::path::Path, lines: i64) -> AnalyticsReport {
+/// On engine errors, or if `only` is not a query index (0–2).
+pub fn analytics_reuse(dir: &std::path::Path, lines: i64, only: Option<usize>) -> AnalyticsReport {
+    assert!(only.is_none_or(|q| q < 3), "only Q1-Q3: {only:?}");
     let mut report = AnalyticsReport {
         lines,
         from_day: analytics_from_day(),
         ..AnalyticsReport::default()
     };
-    timed_queries(dir, &mut report);
+    timed_queries(dir, &mut report, only);
     report
 }
 
-/// Reopens `dir`, times Q1–Q3 cold and warm, captures their counters.
-fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport) {
+/// Reopens `dir`, times Q1–Q3 cold and warm, captures their counters; with `only`, query
+/// `only` alone and warm only ([`analytics_reuse`]).
+fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport, only: Option<usize>) {
     let cfg = || config(nexdb_txn::EngineConfig::default());
-    report.caches_dropped = drop_caches();
+    report.caches_dropped = only.is_none() && drop_caches();
     let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
     let engine = Engine::open(vfs, cfg()).expect("reopen");
     // Cold: one query per fresh state is not possible in one process without a reopen per
@@ -2360,13 +2367,20 @@ fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport) {
         let r = single_query(&engine, q, report.from_day);
         (t0.elapsed(), r)
     };
+    let selected = |q: usize| only.is_none_or(|o| o == q);
     let mut results: [Vec<(i64, i64)>; 3] = Default::default();
     for (q, result) in results.iter_mut().enumerate() {
+        if !selected(q) {
+            continue;
+        }
         let (d, r) = tx_time(q);
-        report.cold[q] = d;
+        // With `only`, this first pass is not reported as cold (no cache drop).
+        if only.is_none() {
+            report.cold[q] = d;
+        }
         *result = r;
     }
-    for q in 0..3 {
+    for q in (0..3).filter(|q| selected(*q)) {
         let mut runs: Vec<Duration> = (0..WARM_RUNS).map(|_| tx_time(q).0).collect();
         report.warm[q] = runs[..3].iter().copied().min().expect("runs");
         runs.sort_unstable();
