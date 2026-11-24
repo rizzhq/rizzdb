@@ -429,7 +429,7 @@ The items run strictly in the order of the table.
 | --- | --- | --- | --- | --- | --- |
 | 27a/1 | Q3 profile: `--only-query 3`, the `scan-costs` Q3 replicas, suite `q3-profile`, `p27-profile-1`, local breakdown, cost model note, lever chosen | Exit 1; note with per-step figures on both hosts (standard build; profiling build beside it) and each lever's predicted GCP ratio | spec Approved | Implemented (note 1) | `f161175` |
 | 27a/2 | Q3 fix (one lever, at most one further attempt, ≤ ≈ 500 changed lines), or the escalation recorded; `p27-q3check-1` | Exit 2; acceptance as in 27a/2; decision 13 read on `p27-q3check-1` | 27a/1 | Implemented (note 2) | `0766432` |
-| 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Pending | |
+| 27b/0 | Bench: suites `p2` and `p2-wa`, the suffix argument, cleanup, the half-rate run, the labelled DuckDB rounds | 27b/0's acceptance (dry run with distinct names, two-size smoke with equal crosschecks, `half_rate` refuses without a figure, local runs of every new command, `ltm` column timed); no engine change | 27a/2 | Implemented (note 3) | this commit |
 | 27b/1 | Runs `p27-p2-1..3` and, by decision 17, `p27-wa-1..3`; `phase-27-results.md` | Exit 3 for criteria 1–4, 6 and 7's GCP parts by decision 3; decision 13 confirmed; every miss recorded (decision 4); spend estimate reported | 27b/0 | Pending | |
 | 27b/2 | Local: the definition of done, the column run and the 300-run campaign at the measured commit | Exit 3 for criterion 5 and 7's local parts | 27b/1 | Pending | |
 | 27c/1 | P2 findings and review brief | Exit 4 (findings, brief); every decision-log row listed | 27b/2 | Pending | |
@@ -535,6 +535,31 @@ Clarifications made during implementation (added by implementation commits).
      **77.1 ms**, DuckDB Q3 32 ms (38, 32, 32): **2.41 ×** (band 2.37–2.45 ×), as predicted.
      Cross-check equal. **Decision 13:** Q1 0.998 ×, Q2 1.007 × `p27-profile-1`'s standard build
      (≤ 1.1 ×): no regression. Exit 2 met; criterion 4's 10 M Q3 line is read on `p27-p2-1..3`.
+3. **27b/0: suites `p2` and `p2-wa`** (script only, `scripts/bench/gce-startup.sh`).
+   - `commit_disks` (`suite_commit`'s fio and `commit-disk` runs) and `wa_runs` (`suite_ops-pre`'s
+     three runs, which produced `p26-post-*`) are shared, their commands unchanged; every older
+     suite's dry listing keeps its output names (`columns`, `analytics`, `analytics-50m`,
+     `q3-profile` gain only the `crosscheck:` line and the duckdb description).
+   - `half_rate` has no fallback: `eshop_half` skips the run and writes `failures.txt` when
+     `eshop-nvme.txt` has no `ops/s` figure ≥ 2; in `p2` the rate goes to `eshop-half-rate.txt`.
+     The 50 % ± 5 % validity check is read in the results, not by the script.
+   - `suite_analytics`/`duckdb_side` take a suffix for every file; the 50 M load is preceded by
+     the cleanup; `run_cmd` also removes `/mnt/nvme/ltm*`. `duckdb.txt` gains, after the gated
+     block, `== extra warm threads=1 (5 rounds, reported only)` and its means (decision 6), in
+     every suite using `duckdb_side`.
+   - `correctness` runs at its default `--rows 1000000`; `ltm-column` has no `--representations`
+     (as the table's command).
+   - **Local acceptance:** dry listings distinct; `suite_p2` and `suite_p2-wa` ran end to end at
+     small sizes (all exit 0, empty `failures.txt`); both crosschecks equal at 200 000 and
+     400 000 lines with the real DuckDB 1.1.3; `half_rate` refused with no figure, a missing
+     file and `1 ops/s`. At the suite's settings (`--budget-mib 64 --seconds 300`) `ltm-column`
+     took 5 min 39 s, `verdict: within bounds` (`heap_violations (0, 750)`), and `ltm-lsm`
+     5 min 39 s, within bounds. A 15 s smoke of `ltm-lsm` reported one heap sample above its
+     ceiling (165 MiB against 160 MiB, stage 4); the binary exits 0 on that verdict, so the
+     results read the verdict line, not the exit status. `p2` ≈ 55–57 min with setup.
+   - **Decision 17:** 27a/2's diff under `crates/` is in the read and scan path only
+     (`encoding.rs` `select_i64`, `colscan.rs` `emit_puts`, their tests, `scan_costs.rs`), so
+     criterion 6 reuses `p26-post-1..3` and `p2-wa` is not launched.
 
 ## Review log
 

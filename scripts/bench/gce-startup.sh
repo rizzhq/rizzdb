@@ -28,8 +28,7 @@ suite_baseline() {
   done
   run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
   run_cmd eshop-pd "$BIN/nexdb-experiment" eshop --dir /mnt/pd/eshop
-  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
-    --rate "$(half_rate eshop-nvme)"
+  eshop_half eshop-paced-nvme /mnt/nvme/eshop-paced eshop-nvme
   run_cmd latency-reference "$BIN/nexdb-experiment" latency --seconds 60
   run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
   run_cmd wa-lsm "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm
@@ -45,6 +44,14 @@ suite_baseline() {
 # no fallocate): a preallocated WAL segment is overwritten in place, so fio's default job
 # (unwritten extents converted on every write) is not comparable.
 suite_commit() {
+  commit_disks
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  eshop_half eshop-paced-nvme /mnt/nvme/eshop-paced eshop-nvme
+}
+
+# commit_disks: suite_commit's fio jobs and group-commit runs (Phase 20 item 4), also the
+# first part of suite_p2.
+commit_disks() {
   fio_disk nvme
   fio_disk pd
   fio_disk nvme overwrite
@@ -55,9 +62,6 @@ suite_commit() {
     run_cmd "commit-disk-prealloc-$d" "$BIN/nexdb-experiment" commit-disk \
       --dir "/mnt/$d/commit-disk" --preallocate $(fio_flag "$d" overwrite)
   done
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
-  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
-    --rate "$(half_rate eshop-nvme)"
 }
 
 # Phase 21 (exits 5 and 7): the LSM read path and the CPU baseline on SimVfs (decision log
@@ -141,12 +145,7 @@ suite_analytics-50m() {
 # 30 commits/s is reported beside them; lsm-reads --unsettled reads an unsettled level 0
 # (finding M4). All on SimVfs (row 4: a byte ratio).
 suite_ops-pre() {
-  run_cmd wa-eq-100 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
-    --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100
-  run_cmd wa-eq "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
-    --checkpoint-commits 6000 --gc-commits 100
-  run_cmd wa-lsm-100 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
-    --commit-rate 100
+  wa_runs
   run_cmd wa-lsm-30 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
     --commit-rate 30
   run_cmd lsm-reads-unsettled "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000 \
@@ -174,6 +173,17 @@ suite_ops() {
   run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
   run_cmd backup-nvme "$BIN/nexdb-experiment" backup --dir /mnt/nvme/backup \
     --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20 --copy
+}
+
+# wa_runs: criterion 6's equal-work runs and P1's 600-s run at 100 commits/s (suite_ops-pre's
+# first three commands, the runs behind p26-post-1..3; also suite p2-wa).
+wa_runs() {
+  run_cmd wa-eq-100 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+    --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100
+  run_cmd wa-eq "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+    --checkpoint-commits 6000 --gc-commits 100
+  run_cmd wa-lsm-100 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+    --commit-rate 100
 }
 
 # Phase 26 lsm-reads rerun (p26-reads-1..3): after the bench's settle fix (1422cae), only
@@ -253,13 +263,52 @@ perf_text() {
   upload
 }
 
+# Phase 27 item 27b/0 (spec "Suites"): P2's criteria 1-4 and 7 (P1 2, 4, 6, 8) on one host and
+# commit, in the order of the spec's table. The half-load run follows Phase 18's protocol
+# unchanged (decisions 7, 19): half of this run's closed-loop ops/s, no executor, no
+# preallocation, analytics unpaced. The 50 M analytics line writes its files with the suffix
+# -50m, in a fresh directory and DuckDB file.
+suite_p2() {
+  commit_disks
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  eshop_half eshop-half-nvme /mnt/nvme/eshop-half eshop-nvme eshop-half-rate
+  local NEXDB_LINES=10000000
+  suite_analytics
+  if [ -n "$DRY" ]; then
+    echo "analytics-50m-cleanup: rm -rf /mnt/nvme/analytics; rm -f /mnt/nvme/duck.db* /mnt/nvme/lines.csv"
+  else
+    rm -rf /mnt/nvme/analytics; rm -f /mnt/nvme/duck.db* /mnt/nvme/lines.csv
+  fi
+  NEXDB_LINES=50000000
+  suite_analytics -50m
+  run_cmd latency-reference "$BIN/nexdb-experiment" latency --seconds 60
+  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
+    --representations index
+  run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-column "$BIN/nexdb-experiment" recovery --storage column --rows 1000000
+  run_cmd correctness "$BIN/nexdb-experiment" correctness --seconds 600
+  # Decision 16: the big table with its bitmap and ordered indexes on the NVMe file system.
+  run_cmd ltm-lsm "$BIN/nexdb-memory" larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 \
+    --seconds 300 --representations --ordered
+  run_cmd ltm-column "$BIN/nexdb-memory" larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 \
+    --seconds 300 --storage column --ordered
+}
+
+# Phase 27 item 27b/0: criterion 6's runs (decision 17), as in p26-post-1..3.
+suite_p2-wa() {
+  wa_runs
+}
+
+# suite_analytics [SUFFIX]: the analytics comparison at NEXDB_LINES (default 10 M); every file
+# it and duckdb_side write carries SUFFIX (default none).
 suite_analytics() {
-  run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
+  local sfx=${1:-}
+  run_cmd "eshop-analytics$sfx" "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
   # Phase 25a (exit 3, bytes per row on disk): the database directory's bytes after the run.
-  if [ -n "$DRY" ]; then echo "analytics-du: du -sb /mnt/nvme/analytics";
-  else du -sb /mnt/nvme/analytics > "$OUT/analytics-du.txt" 2>&1; upload; fi
-  duckdb_side
+  if [ -n "$DRY" ]; then echo "analytics-du$sfx: du -sb /mnt/nvme/analytics";
+  else du -sb /mnt/nvme/analytics > "$OUT/analytics-du$sfx.txt" 2>&1; upload; fi
+  duckdb_side "$sfx"
 }
 
 # ---- helpers -----------------------------------------------------------------------------
@@ -281,7 +330,7 @@ run_cmd() {
   [ "$rc" -eq 0 ] || echo "$name exit $rc" >> "$OUT/failures.txt"
   # Free the disk for the next command (each command uses its own directory).
   rm -rf /mnt/nvme/commit-disk /mnt/pd/commit-disk /mnt/nvme/eshop* /mnt/pd/eshop* \
-    /mnt/nvme/backup*
+    /mnt/nvme/backup* /mnt/nvme/ltm*
   upload
   return 0
 }
@@ -319,24 +368,45 @@ fio_flag() {
   [ -n "$ns" ] && echo "--fio-p50-us $((ns / 1000))"
 }
 
-# half_rate NAME: 50 % of the closed-loop ops/s of an eshop run (Phase 18 spec).
+# half_rate NAME: 50 % of the closed-loop ops/s of an eshop run (Phase 18 spec). Phase 27: no
+# fallback rate; with no ops/s figure (or one below 2) it prints nothing and fails.
 half_rate() {
   [ -n "$DRY" ] && { echo "<50 % of $1 ops/s>"; return 0; }
   local ops
-  ops=$(grep -oP '[0-9.]+(?= ops/s)' "$OUT/$1.txt" | head -1)
-  awk -v o="${ops:-2000}" 'BEGIN { printf "%d", o / 2 }'
+  ops=$(grep -oP '[0-9.]+(?= ops/s)' "$OUT/$1.txt" 2>/dev/null | head -1)
+  [ -n "$ops" ] || return 1
+  awk -v o="$ops" 'BEGIN { r = int(o / 2); if (r < 1) exit 1; printf "%d", r }'
 }
 
+# eshop_half NAME DIR SRC [RATEFILE]: the e-shop paced at half_rate SRC in DIR (Phase 18's
+# protocol). Without a figure the run is skipped and written to failures.txt; with RATEFILE
+# the rate used is written to RATEFILE.txt.
+eshop_half() {
+  local name=$1 dir=$2 src=$3 ratefile=${4:-} rate
+  if ! rate=$(half_rate "$src"); then
+    echo "$name skipped: no ops/s figure of at least 2 in $src.txt" >> "$OUT/failures.txt"; upload; return 0
+  fi
+  if [ -n "$ratefile" ]; then
+    if [ -n "$DRY" ]; then echo "$ratefile: the rate used ($rate)";
+    else echo "rate: $rate ops/s (half of $src)" > "$OUT/$ratefile.txt"; fi
+  fi
+  run_cmd "$name" "$BIN/nexdb-experiment" eshop --dir "$dir" --rate "$rate"
+}
+
+# duckdb_side [SUFFIX]: DuckDB's load and queries over lines.csv, and the cross-check against
+# eshop-analytics.txt; every file carries SUFFIX (default none).
 duckdb_side() {
+  local sfx=${1:-}
   if [ -n "$DRY" ]; then
-    echo "duckdb: $DUCKDB_VERSION, load lines.csv, Q1-Q3 cold and warm at threads 4 and 1"
+    echo "duckdb$sfx: $DUCKDB_VERSION (duckdb-install$sfx), load lines.csv, Q1-Q3 cold and warm at threads 4 and 1, 5 extra warm rounds at threads 1"
+    echo "crosscheck$sfx: eshop-analytics$sfx against duckdb$sfx"
     return 0
   fi
   (
     cd /opt && curl -sSfL -o duckdb.zip \
       "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip" \
       && unzip -o -q duckdb.zip && sha256sum duckdb.zip duckdb
-  ) > "$OUT/duckdb-install.txt" 2>&1
+  ) > "$OUT/duckdb-install$sfx.txt" 2>&1
   local db=/mnt/nvme/duck.db sql=/mnt/nvme/analytics/duckdb-load.sql q=/mnt/nvme/analytics/duckdb-queries.sql
   {
     echo "== load"
@@ -348,13 +418,23 @@ duckdb_side() {
       echo "== warm threads=$threads (3 rounds)"
       { echo "SET threads = $threads;"; echo ".timer on"; cat "$q" "$q" "$q"; } | /opt/duckdb "$db" 2>&1
     done
-  } > "$OUT/duckdb.txt"
+    # Decision 6 (reported only, not the gated reading above): five more warm rounds at
+    # threads=1 and each query's mean real time over them.
+    echo "== extra warm threads=1 (5 rounds, reported only)"
+    { echo "SET threads = 1;"; echo ".timer on"; cat "$q" "$q" "$q" "$q" "$q"; } \
+      | /opt/duckdb "$db" 2>&1 | tee "$OUT/duckdb-extra$sfx.tmp"
+    echo "== extra warm threads=1 mean of 5 rounds (real s)"
+    grep -oP 'Run Time \(s\): real \K[0-9.]+' "$OUT/duckdb-extra$sfx.tmp" \
+      | awk '{ s[(NR - 1) % 3] += $1; n[(NR - 1) % 3]++ }
+             END { for (i = 0; i < 3; i++) if (n[i]) printf "q%d: %.4f (%d rounds)\n", i + 1, s[i] / n[i], n[i] }'
+    rm -f "$OUT/duckdb-extra$sfx.tmp"
+  } > "$OUT/duckdb$sfx.txt"
   # Cross-check: DuckDB's q1..q3 values against NexDB's report (checks: [q1, q2, q3]).
   {
-    echo "nexdb: $(grep -A4 'checks' "$OUT/eshop-analytics.txt" | tr -d ' \n')"
+    echo "nexdb: $(grep -A4 'checks' "$OUT/eshop-analytics$sfx.txt" | tr -d ' \n')"
     # The first three result cells of the load script's query pass (box-drawn tables).
-    echo "duckdb: $(grep -oE '│ +[0-9]{6,} +│' "$OUT/duckdb.txt" | grep -oE '[0-9]+' | head -3 | tr '\n' ' ')"
-  } > "$OUT/crosscheck.txt"
+    echo "duckdb: $(grep -oE '│ +[0-9]{6,} +│' "$OUT/duckdb$sfx.txt" | grep -oE '[0-9]+' | head -3 | tr '\n' ' ')"
+  } > "$OUT/crosscheck$sfx.txt"
   upload
 }
 
