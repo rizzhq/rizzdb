@@ -1,0 +1,42 @@
+run=p26-reads-1 commit=960f5cb24e56b029c4b3537795b27471d857873d suite=ops-reads start=2026-11-24T03:33:42+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+warning: variant `Unaccounted` is never constructed
+    --> crates/nexdb-lsm/src/run.rs:1677:5
+     |
+1671 | enum ChunkMode {
+     |      --------- variant in this enum
+...
+1677 |     Unaccounted,
+     |     ^^^^^^^^^^^
+     |
+     = note: `ChunkMode` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `name`
+  --> crates/nexdb-txn/src/checked_vfs.rs:95:35
+   |
+95 |     fn violation(&self, op: &str, name: Option<&str>) {
+   |                                   ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `gi`
+   --> crates/nexdb-txn/src/lsm/colscan.rs:597:13
+    |
+597 |         let gi = g.g;
+    |             ^^ help: if this is intentional, prefix it with an underscore: `_gi`
+
+== lsm-reads: /opt/nexdb/target/release/nexdb-experiment lsm-reads --rows 1000000 --ops 20000 (2026-11-24T03:35:20+00:00)
+finished: 2026-11-24T03:38:05+00:00 status=ok

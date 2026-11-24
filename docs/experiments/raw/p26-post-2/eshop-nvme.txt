@@ -1,0 +1,42 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, l0_overlap_ratio: 2, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, group_entries: [4096, 65536], group_bytes: [65536, 524288], max_group_entries: 1048576, backfill_buffer_bytes: 4194304, manifest_roll_min: 1048576 }
+eshop: load 24.5 s, 120.0 s measured, 3691 ops/s, 1347 commits/s, 3226 bytes written/commit
+facet dirty max (brand, category, color, size, material, price_band, stock_band): [0, 0, 0, 0, 0, 2997, 403]
+wal bytes/commit: 180
+facet dirty inserts (brand, category, color, size, material, price_band, stock_band): [0, 0, 0, 0, 0, 2620, 339]
+facet unchanged skips (brand, category, color, size, material, price_band, stock_band): [0, 0, 0, 0, 0, 871, 91102]
+facet change ratio per position (dirty inserts / (dirty inserts + unchanged skips); brand, category, color, size, material, price_band, stock_band): [0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.7505, 0.0037]
+facet prune installs per position (brand, category, color, size, material, price_band, stock_band): [0, 0, 0, 0, 0, 0, 0], rows cleaned: [0, 0, 0, 0, 0, 0, 0]
+facet positions json: {"change_ratio":[0.0,0.0,0.0,0.0,0.0,0.7505012890289315,0.0037073085377456504],"dirty_inserts":[0,0,0,0,0,2620,339],"positions":["brand","category","color","size","material","price","stock"],"price_changes":10542,"prune_installs":[0,0,0,0,0,0,0],"rows_cleaned":[0,0,0,0,0,0,0],"stock_commits":40820,"unchanged_skips":[0,0,0,0,0,871,91102]}
+facet dirty inserts per op: price_band 0.2485 per price change (2620 of 10542), stock_band 0.0083 per stock-changing commit (339 of 40820)
+facet roots captured/op: 1.000 (176548 captures in the window, one per facet_global op taken off, over 154484 facet ops)
+facet NotCovered fallbacks: 0 of 154484 (the facet asserts FacetPath::Bitmap; a fallback aborts the run)
+in-stock fraction (stock_band = 1 over products, after the run): 0.9013
+index apply/commit (applies, nodes, containers): 0.32, 0.41, 0.04
+representations: RepresentationBytes { indexes: 9967100 }
+analytics: unpaced, 2027 queries measured, analytics skipped 0
+analytics scan counters (sum over 2027): groups_total 304050, groups_skipped 0, rows_skipped 0, groups_loaded 304050, groups_bulk 304050, rows_bulk 1216200000, groups_local 0, rows_local 0, rows_merged 90209537, rows_examined 1306409537, rows_emitted 333619770, chunks_read 912150, values_decoded 3913236694, values_skipped 0, values_boxed 0, mem_values 270628506, filter_evaluations 1306409502, stream_rows_moved 0, stream_rows_bulk 333619770, stream_rows_per_row 0, values_checked_fused 3482548160, values_checked_cached 0, fused_abandoned 40540, chunks_checked_structural 912150, crc_bytes 4878204551
+analytics scan counters per query: groups_total 150.0, groups_skipped 0.0, rows_skipped 0.0, groups_loaded 150.0, groups_bulk 150.0, rows_bulk 600000.0, groups_local 0.0, rows_local 0.0, rows_merged 44504.0, rows_examined 644504.0, rows_emitted 164587.9, chunks_read 450.0, values_decoded 1930555.8, values_skipped 0.0, values_boxed 0.0, mem_values 133511.8, filter_evaluations 644503.9, stream_rows_moved 0.0, stream_rows_bulk 164587.9, stream_rows_per_row 0.0, values_checked_fused 1718080.0, values_checked_cached 0.0, fused_abandoned 20.0, chunks_checked_structural 450.0, crc_bytes 2406613.0
+analytics (rows_bulk + rows_skipped) / rows_examined: 0.9309, values decoded per row examined: 2.9954, rows emitted per row examined: 0.2554
+order_lines group-size histogram (entries 2^k..2^(k+1), k = 0..): [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 142, 0, 0, 0, 0, 0, 0, 0, 0]
+op                count        p50        p99      p99.9        max  retried  retries  aborted  skipped
+checkout          44151    1.185ms   12.880ms   18.528ms     2.698s     1152    16691     2865    11164
+cart             110337    2.404ms   12.381ms   16.985ms   81.804ms        0       60       12        0
+price_stock       22075    2.255ms   12.351ms   19.319ms     2.698s       78     4353      836        0
+facet            154484    1.298ms   14.704ms   23.549ms   49.748ms        0        0        0        0
+facet_global      22066   17.654µs   43.328µs    2.636ms    8.681ms        0        0        0        0
+history           87826  207.050µs    5.672ms   11.584ms   33.767ms        0        0        0        0
+analytics          2027   51.128ms  124.764ms  139.253ms  153.957ms        0        0        0        0
+history rows fetched/op: mean 9.5, max 20
+facet rows fetched/op: mean 48.1, max 575
+service time (from execution start; paced latency above counts from the scheduled start):
+op                count        p50        p99      p99.9        max
+checkout          44151    1.185ms   12.880ms   18.528ms     2.698s
+cart             110337    2.404ms   12.380ms   16.985ms   81.805ms
+price_stock       22075    2.255ms   12.351ms   19.319ms     2.698s
+facet            154484    1.298ms   14.704ms   23.549ms   49.748ms
+facet_global      22066   17.621µs   43.304µs    2.636ms    8.681ms
+history           87826  207.036µs    5.672ms   11.584ms   33.767ms
+analytics          2027   51.128ms  124.764ms  139.254ms  153.957ms
+emulations:
+  analytics: no expressions in aggregates: SUM over a stored amount = qty * price column
+lock holds p99.9: [(Commit, 8.192ms), (Catalog, 1µs), (Authority, 512µs), (Index, 1µs), (Registry, 8µs), (Subscription, 704ns), (Lsm, 1µs), (Durability, 4.096ms)]

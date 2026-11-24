@@ -1,0 +1,54 @@
+run=p26-post-2 commit=5aa44c43ba24083fc54938b2c453e8824d94831c suite=ops start=2026-11-23T20:00:13+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+warning: variant `Unaccounted` is never constructed
+    --> crates/nexdb-lsm/src/run.rs:1677:5
+     |
+1671 | enum ChunkMode {
+     |      --------- variant in this enum
+...
+1677 |     Unaccounted,
+     |     ^^^^^^^^^^^
+     |
+     = note: `ChunkMode` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `name`
+  --> crates/nexdb-txn/src/checked_vfs.rs:95:35
+   |
+95 |     fn violation(&self, op: &str, name: Option<&str>) {
+   |                                   ^^^^ help: if this is intentional, prefix it with an underscore: `_name`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `gi`
+   --> crates/nexdb-txn/src/lsm/colscan.rs:597:13
+    |
+597 |         let gi = g.g;
+    |             ^^ help: if this is intentional, prefix it with an underscore: `_gi`
+
+== wa-eq-100: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 (2026-11-23T20:02:17+00:00)
+== wa-eq: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 (2026-11-23T21:45:19+00:00)
+== wa-lsm-100: /opt/nexdb/target/release/nexdb-experiment latency --seconds 600 --storage lsm --commit-rate 100 (2026-11-23T21:55:46+00:00)
+== wa-lsm-30: /opt/nexdb/target/release/nexdb-experiment latency --seconds 600 --storage lsm --commit-rate 30 (2026-11-23T22:05:58+00:00)
+== lsm-reads-unsettled: /opt/nexdb/target/release/nexdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled (2026-11-23T22:16:11+00:00)
+== recovery-lsm-pre: /opt/nexdb/target/release/nexdb-experiment recovery --storage lsm --rows 1000000 (2026-11-23T22:18:10+00:00)
+== eshop-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop (2026-11-23T22:18:47+00:00)
+== eshop-paced-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 180 --seconds 120 --analytics-rate 5 (2026-11-23T22:21:23+00:00)
+== latency-lsm: /opt/nexdb/target/release/nexdb-experiment latency --seconds 60 --storage lsm --representations index (2026-11-23T22:23:59+00:00)
+== lsm-reads: /opt/nexdb/target/release/nexdb-experiment lsm-reads --rows 1000000 --ops 20000 (2026-11-23T22:25:09+00:00)
+== lsm-reads-unsettled-updates: /opt/nexdb/target/release/nexdb-experiment lsm-reads --rows 1000000 --ops 20000 --unsettled-updates 6 (2026-11-23T22:27:49+00:00)
+== recovery-lsm: /opt/nexdb/target/release/nexdb-experiment recovery --storage lsm --rows 1000000 (2026-11-23T22:30:39+00:00)
+== backup-nvme: /opt/nexdb/target/release/nexdb-experiment backup --dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20 --copy (2026-11-23T22:31:16+00:00)
+finished: 2026-11-23T22:31:43+00:00 status=ok

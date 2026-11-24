@@ -1,0 +1,24 @@
+	Command being timed: "/opt/nexdb/target/release/nexdb-experiment backup --dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20 --copy"
+	User time (seconds): 11.45
+	System time (seconds): 3.91
+	Percent of CPU this job got: 58%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:26.12
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 705368
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 162058
+	Voluntary context switches: 136716
+	Involuntary context switches: 2829
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 6523856
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+wall_seconds: 26

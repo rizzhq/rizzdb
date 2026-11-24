@@ -1,0 +1,27 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, l0_overlap_ratio: 2, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, group_entries: [4096, 65536], group_bytes: [65536, 524288], max_group_entries: 1048576, backfill_buffer_bytes: 4194304, manifest_roll_min: 1048576 }
+load: 7.1 s
+backup 0: 280.1 ms, seal hold 1.038 ms, T 1102, files 26, segments 1, copied 110739406 B, linked 0 B, held retired 0 B
+backup 1: 300.9 ms, seal hold 5.312 ms, T 1130, files 26, segments 2, copied 114933710 B, linked 0 B, held retired 0 B
+backup 2: 305.6 ms, seal hold 0.677 ms, T 1160, files 26, segments 3, copied 119128014 B, linked 0 B, held retired 0 B
+backup 3: 316.2 ms, seal hold 0.339 ms, T 1190, files 26, segments 4, copied 123322318 B, linked 0 B, held retired 0 B
+backup 4: 327.5 ms, seal hold 0.349 ms, T 1222, files 26, segments 5, copied 127516622 B, linked 0 B, held retired 0 B
+backup 5: 336.5 ms, seal hold 1.144 ms, T 1254, files 26, segments 6, copied 131710926 B, linked 0 B, held retired 0 B
+backup 6: 347.3 ms, seal hold 0.363 ms, T 1288, files 26, segments 7, copied 135905230 B, linked 0 B, held retired 0 B
+backup 7: 355.7 ms, seal hold 0.630 ms, T 1322, files 26, segments 8, copied 140099534 B, linked 0 B, held retired 0 B
+backup 8: 367.0 ms, seal hold 0.404 ms, T 1358, files 26, segments 9, copied 144293838 B, linked 0 B, held retired 0 B
+backup 9: 377.3 ms, seal hold 0.707 ms, T 1394, files 26, segments 10, copied 148488142 B, linked 0 B, held retired 0 B
+backup 10: 387.3 ms, seal hold 0.618 ms, T 1432, files 26, segments 11, copied 152682446 B, linked 0 B, held retired 0 B
+backup 11: 398.1 ms, seal hold 0.570 ms, T 1472, files 26, segments 12, copied 156876750 B, linked 0 B, held retired 0 B
+backup 12: 409.4 ms, seal hold 0.493 ms, T 1511, files 26, segments 13, copied 161071054 B, linked 0 B, held retired 0 B
+backup 13: 417.9 ms, seal hold 0.601 ms, T 1552, files 26, segments 14, copied 165265358 B, linked 0 B, held retired 0 B
+backup 14: 430.8 ms, seal hold 0.634 ms, T 1594, files 26, segments 15, copied 169459662 B, linked 0 B, held retired 0 B
+backup 15: 438.8 ms, seal hold 0.722 ms, T 1630, files 26, segments 16, copied 173653966 B, linked 0 B, held retired 0 B
+backup 16: 451.1 ms, seal hold 0.692 ms, T 1680, files 26, segments 17, copied 177848270 B, linked 0 B, held retired 0 B
+backup 17: 460.9 ms, seal hold 0.840 ms, T 1726, files 26, segments 18, copied 182042574 B, linked 0 B, held retired 0 B
+backup 18: 471.6 ms, seal hold 0.595 ms, T 1772, files 26, segments 19, copied 186236878 B, linked 0 B, held retired 0 B
+backup 19: 480.3 ms, seal hold 0.334 ms, T 1820, files 26, segments 20, copied 190431182 B, linked 0 B, held retired 0 B
+backups: 20 — time p50 387.3 ms, max 480.3 ms; seal hold p50 0.630 ms, max 5.312 ms; copied 3011705880 B, linked 0 B in all; held retired at most 0 B
+window with backups: 7.7 s, 768 commits (0 failed), commit() p50 1.505 ms, p99 42.110 ms, max 61.885 ms, 0 of 100 ms or more
+window without backups: 7.7 s, 766 commits (0 failed), commit() p50 0.638 ms, p99 0.813 ms, max 0.931 ms, 0 of 100 ms or more
+restore: open 267.1 ms, 1000080 rows equal to the source at T
+gate: no commit() of 100 ms or more during the backups: ok; linked bytes: cut (copy-only export)

@@ -1,7 +1,13 @@
 # Phase 26 — Operations base
 
-- **Status:** Approved (2026-11-22) by the coordinator after three agent review rounds (decision
-  log row 39); not started. Revised after agent review round 1 (1 high, 9 medium, 12 low;
+- **Status:** Implemented. Phase 26 is closed (2026-11-24), with each miss recorded (decision log
+  row 43; [results](../experiments/phase-26-results.md), [Outcome](#outcome)). P2 criterion 6 is
+  met: under equal work `wa-eq-100` writes 4.16 × against 40.7 × before, and the two rates are
+  within 0.05 %. Two gates are missed and accepted for P2: exit 4's `wa-eq-100` point read
+  (1.261 ×, confirmed by a second pre run) and exit 9's column-primary point by key warm in
+  `lsm-reads` (1.114 ×, after a bench settle fix).
+- **Approval:** Approved (2026-11-22) by the coordinator after three agent review rounds (decision
+  log row 39). Revised after agent review round 1 (1 high, 9 medium, 12 low;
   verdict "approvable after fixes, no redesign"), and after round 2 (0 high, 4 medium, 9 low;
   verdict "approvable after fixes"), and after the focused round 3 (1 high, 4 medium, 5 low;
   verdict "approvable after fixes"). Every finding is resolved in the [Review log](#review-log);
@@ -1216,17 +1222,17 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Reviewed (notes 1–5, 9; `p26-pre-1` pending) | `fedd290` |
+| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Reviewed (notes 1–5, 9) | `fedd290` |
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Reviewed (notes 6–8) | |
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Reviewed (notes 10–15) | `2bd687a` |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Reviewed (notes 16–25) | `18aa2d3`, the review fix of 26a/2–3 |
 | 26a/4 | **deep** Change-driven policy: WAL-retention freeze replacing the age rule; the picker simulation first, then the byte rule, tiered intra-L0 merges (one output run), the pair-merge cap, push-downs under the byte rule or when idle by volume (the traffic flag kept, the per-tree mark, the cost limit), level 0's score; the ratio set by the pre-registered selection; ADR 0037's amendments; **300-run crash campaign** | Exit 3's tests; differential and work-bound tests under tiny settings; campaign passes | 26a/3 | Reviewed (notes 27–37) | `8a3d703`, the review fix of 26a/4 |
 | 26b/1 | **deep** Owned sessions: `EngineRef`, `Session`, `OwnedTxn`; `closed` flag checked at commit entry, in the stall loop, in the section and in storage steps; the storage gate as a barrier at outermost entry points with a thread-local flag (round 2 M3, round 3 H1, M1); `sealed` for `Session::sync` (round 3 M2); waits return `Closed` (M5); `Session::sync` after close; the lock moved into `EngineInner`; loom model in `close_loom.rs` | Exit 6's tests; loom passes; DoD | 26a/4 | Reviewed (notes 38–44, 50) | `4b3cc9b`, the review fix of 26b/1–2 |
 | 26b/2 | `Vfs::export`, `local_dir` (required); `copy_export`; `StdVfs` link and copy fallback; `SimVfs` durable copy; forwarding in every wrapper (≈ 80 mechanical) | Exit 7's tests | 26b/1 | Reviewed (notes 45–50) | `775033f`, the review fix of 26b/1–2 |
-| 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Implemented (notes 51–55) | |
-| 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Implemented (notes 56–59; `backup-pd` cut, note 26) | |
-| 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Implemented (notes 60–64) | |
-| 26b/6 | Measurement: `p26-post-1..3` (plus the control if needed); `docs/experiments/phase-26-results.md` | Exits 4, 8 (GCP part) and 9 met, or each miss recorded | 26b/5 | Pending | |
+| 26b/3 | **deep** Online backup: `FileHold` in cleanup, spare prepared, hold-then-seal (`T` without frames), export, manifest last, error cleanup, `BackupReport` | Exit 8's local tests but the crash loop's | 26b/2 | Reviewed (notes 51–55) | `ba64e41`, `5aa44c4` |
+| 26b/4 | Bench: `backup` command (`--dir`, `--dest`, `--rows`, `--commit-rate`, `--copy`, `--backups 20` with an equal window without, L8), suite `ops` gains `backup-nvme` and `backup-pd` | A local run on `StdVfs` with a restore check; dry suite | 26b/3 | Reviewed (notes 56–59; `backup-pd` cut, note 26) | `b3158c0` |
+| 26b/5 | Crash loop: a backup stream (backups into a second `SimVfs` at random points, halted on either side; the restore checked against the model at `T`); `backup_crash_points`; **300-run crash campaign** | Campaign passes | 26b/4 | Reviewed (notes 60–64) | `7ab6d5a` |
+| 26b/6 | Measurement: `p26-post-1..3` (plus the control if needed); `docs/experiments/phase-26-results.md` | Exits 4, 8 (GCP part) and 9 met, or each miss recorded | 26b/5 | Implemented (notes 73–75) | `1422cae`, `960f5cb` (bench) |
 
 **Size.** Non-mechanical estimates per item (code and the main tests), mechanical lines separate:
 
@@ -2250,6 +2256,36 @@ Clarifications made during implementation (added by implementation commits).
     `point by key` 4.09 Bloom probes and 2.08 negatives, `key range of 100` 7.66 blocks; cold
     `point by key` p50 13.1 µs (warm 14.6 µs).
 
+73. **Item 26b/6, the post runs and what they found.** `p26-post-1..3` at `5aa44c4`, suite `ops`,
+    every status `ok`, every kernel `6.1.0-56-cloud-amd64` (no control run). The diagnostic
+    `p26a-check-1` at `137e626` (26a/4's policy, no 26b) was added to tell 26a's effects from 26b's.
+    Exits 4 (criterion 6, the facet count, `--unsettled`), 8 and 11 are met or reported; two read
+    figures missed: `wa-eq-100`'s point read (1.261 ×) and `lsm-reads`' LSM point by key warm
+    (1.682 ×, two of three runs). The results doc lists every figure.
+74. **Item 26b/6, the `lsm-reads` miss was the bench** (coordinator's analysis). In the two slow
+    runs the first kinds read one more run than in the fast one, and the run was gone by the end of
+    the command: `settle_quiet` returned while a storage task held a multi-step push-down
+    (`maintain_storage` returns `false` while a task holds the compaction). `1422cae` makes
+    `settle_storage` loop `settle_quiet` and then step `lsm_compact` on every LSM table until
+    nothing is installed (capped at 600 s); bench only, no engine change. `960f5cb` adds the
+    suite `ops-reads` (only `lsm-reads`). The rerun `p26-reads-1..3` at `960f5cb`: LSM point by
+    key warm 1.086 ×, the column-primary table back to `[0, 2]`, every kind 0.975–1.099 × but
+    column-primary point by key warm, 1.114 ×. Its baseline reads 5.01 or 6.92 blocks per op
+    across `p25b-post-1..3`, so it is recorded as a narrow miss (row 43). Two engine notes go to
+    P3: `maintain_storage` cannot tell "idle" from "busy" (a `CompactStep::Busy` would), and close
+    abandons a multi-step compaction.
+75. **Item 26b/6, the point-read miss and the commit p50** (coordinator's analysis). A local test
+    of a 10 MB against a 0.5 MB memtable explains about 3 % of the point read's rise. A second pre
+    run `p26-pre-2` at `07df571` (suite `ops-pre`) repeats `p26-pre-1`'s engine state (`r` 40.677,
+    102 flushes) and reads 13.29 µs against 12.39: every post run (15.35–16.17 µs) is above both,
+    so the rise (1.176–1.261 ×) is real and comes with 26a/4's larger memtables. Accepted for P2
+    against the write amplification it buys; a memtable bound for point reads goes to P3
+    (row 43). The paced commit p50's 1.53 × (not gated) did not reproduce locally (`137e626`
+    against `5aa44c4`, 12 alternating pairs at 100 commits/s, medians 93.4 and 97.5 µs,
+    Mann–Whitney p = 0.42), and `p26-pre-2` itself reads 73.8 µs, above every post run: VM spread.
+    Spend after the post runs: `p26-pre-2` ≈ $0.18–0.21, the rerun ≈ $0.03–0.05; the phase
+    ≈ $1.2–1.4 against the $2.0 cap.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -2314,7 +2350,51 @@ Clarifications made during implementation (added by implementation commits).
 | 26b/3–5 | agent review of 26b/3–5 (2, low) | `dest`'s own entry in its parent directory is never synced | Documented in `backup.rs`'s module doc (the caller syncs the parent, as with `Engine::create`); no change to the API |
 | 26b/3–5 | agent review of 26b/3–5 (3–4, test gaps) | No crash test runs storage work during a backup (the crash config has no executor; `backup_crash_points`' hook only commits); no backup racing close; no crashed destination with preallocated segments; `backup_equals_snapshot` ignored its `Held` checkpoint's result | The checkpoint's result is now asserted (30 seeds pass). The rest is accepted for P2: the hold's deferral is covered by `backup_equals_snapshot` and `backup_hold_defers_deletion`, a deleted chosen segment fails the export; listed for the P2 review |
 | 26b/4 | agent review of 26b/3–5 (6, note) | The bench's restore check covers only the last backup's `ITEMS` rows at `T`, uncrashed | Accepted: the crash properties are the crash loop's and `backup_crash_points`' job; the bench measures cost |
+| 26b/6 | coordinator analysis of the post runs (bench race) | `settle_storage` (`crates/nexdb-bench/src/experiments.rs`) returned while a storage task held a push-down, so `lsm-reads` read a tree still changing (LSM point by key warm 1.682 ×) | `1422cae`: the settle finishes compactions; rerun `p26-reads-1..3` (note 74; row 43) |
+| 26b/6 | coordinator analysis of the post runs (point read, commit p50) | `wa-eq-100`'s point read 1.261 × against a single pre run; paced commit p50 1.53 × | Second pre run `p26-pre-2`: the point read's rise is real, accepted for P2 with a P3 item; the commit p50 is VM spread (note 75; row 43) |
+
+## Outcome
+
+Measured on `p26-post-1..3` at `5aa44c4` against `p26-pre-1..2` at `07df571` (exit 4) and
+`p25b-post-1..3` (exit 9), with `p26a-check-1` at `137e626` as a diagnostic and the `lsm-reads`
+rerun `p26-reads-1..3` at `960f5cb` after the bench's settle fix. Every run used the same kernel,
+so no control run was made. See [phase-26-results.md](../experiments/phase-26-results.md).
+
+| Exit | Outcome |
+| --- | --- |
+| 1 Edit log | Met by items 26a/2–3 (notes 10–25), ADR 0036. |
+| 2 Generation C | Met by item 26a/2 (notes 10–15). |
+| 3 No clock, cost by bytes | Met by item 26a/4 and its follow-ups (notes 27–37, 70–72), ADR 0037. |
+| 4 Criterion 6 on GCP | Criterion 6 met: median `r` of `wa-eq-100` 4.159 (gate ≤ 10, pre 40.68), the two rates 0.9995 ×, equal work in every run; facet count 1.004 ×; `lsm-reads --unsettled` 0.915–1.142 ×. **Missed:** the point read p50, 1.261 × `p26-pre-1` (1.176 × `p26-pre-2`), accepted for P2 (row 43). |
+| 5 Directory lock | Met by item 26a/1 (notes 6–8), ADR 0038. |
+| 6 Owned sessions | Met by item 26b/1 (notes 38–44, 50), ADR 0039. |
+| 7 Export | Met by item 26b/2 (notes 45–50), copy only (row 41). |
+| 8 Online backup | Met: local tests (26b/3, notes 51–55) and 0 commits ≥ 100 ms during 20 backups in every post run (max 70 ms). The linked-bytes gate is cut (row 41). |
+| 9 No regression | Met but one kind: e-shop paced p50s 0.825–1.012 ×, closed loop 1.006 ×, `latency-lsm` 0.981 ×, `recovery-lsm` 0.993 ×, 0 stalls; `lsm-reads` (rerun) 0.975–1.099 ×. **Missed narrowly:** column-primary point by key warm 1.114 ×, accepted (row 43). |
+| 10 Correctness | Met: the definition of done at every item; crash campaigns of 600 (26a/3), 300 (26a/4) and 300 (26b/5, with the backup stream) runs, all passed. |
+| 11 Open items | Reported: open run handles per million rows, `wa-eq` 26.0 (pre 19.0), `recovery-lsm` 24.0. Rows 33(d) and 37(d) stay P3 items. |
+
+**What differed from the design.**
+- The cut rule fired after 26a/2–3; items 1–3 of the cut list apply (row 41).
+- The explicit idle mark (note 70) and `--unsettled-updates` (note 71) were added after 26a/4's
+  review.
+- The crash loop's backup stream is opt-in in the library (row 42(a)).
+- The bench's settle now drives compactions to the end (`1422cae`), and `lsm-reads` was rerun.
+- **Size:** `crates/` and `scripts/` gained 12 644 insertions (1 132 deleted) over the phase,
+  inside the estimate of ≈ 10 600–15 500.
+
 
 ## Retro
 
-Filled in at phase close.
+- **A single pre run cannot carry a 1.2 × gate on a paced latency.** Point-read p50s move by
+  ≈ 7 % between two runs of the same commit and by up to ≈ 20 % in `wa-lsm-100`. Gating against
+  one pre run made a real but modest rise look like it might be VM spread, and settling that
+  cost a second 2.3-hour run. Run the pre of a latency gate at least twice.
+- **A bench settle must wait for the engine, not for the queue.** `settle_quiet` saw an empty
+  queue while a task was mid-compaction. The fix is in the bench; the engine should say "busy"
+  (P3).
+- **A diagnostic run between the two halves pays for itself.** `p26a-check-1` placed the point
+  read's rise in 26a/4 at once, so no time went to 26b's code.
+- **The equal-work protocol worked.** With commit, checkpoint and `gc()` counts fixed, the
+  write-amplification gate read the same at both rates to within 0.05 %; Phase 25b's
+  rate-dependent figures are gone.
