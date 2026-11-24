@@ -1,0 +1,338 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, l0_overlap_ratio: 2, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, group_entries: [4096, 65536], group_bytes: [65536, 524288], max_group_entries: 1048576, backfill_buffer_bytes: 4194304, manifest_roll_min: 1048576 }
+A W=1: DiskRun { writers: 1, commits_per_s: 1127.5989137631313, commit: [855.698µs, 1.196536ms, 2.55119ms], section: [6.138µs, 32µs], sync: [835.584µs, 857.871µs, 1.14688ms], commit_max: 8.015596ms, slow_commits: 0, per_writer: [22644, 22644], commit_wait_mean: 7ns, section_max: 2.048ms, checkpoints: 2, group_size: 1.0, slow: SlowCommits { slowest: Some(CommitBreakdown { total: 8.012159ms, prepare: 3.638µs, section_wait: 522ns, sequence: 17.061µs, visible_wait: 7.991033ms, publish: 11.947µs, own_sync: 7.976519ms }), over_100ms: 0, dominated_by: [0, 0, 0, 0] }, stalls: 0, flushes: [0, 0] }
+A W=2: DiskRun { writers: 2, commits_per_s: 1181.6696454923874, commit: [1.673975ms, 2.2321ms, 3.742409ms], section: [7.024µs, 32µs], sync: [835.584µs, 838.1µs, 1.14688ms], commit_max: 8.557356ms, slow_commits: 0, per_writer: [11864, 11865], commit_wait_mean: 572ns, section_max: 2.048ms, checkpoints: 2, group_size: 1.0049976705772734, slow: SlowCommits { slowest: Some(CommitBreakdown { total: 8.553494ms, prepare: 1.944µs, section_wait: 400ns, sequence: 7.375µs, visible_wait: 8.543973ms, publish: 11.609µs, own_sync: 3.363437ms }), over_100ms: 0, dominated_by: [0, 0, 0, 0] }, stalls: 0, flushes: [0, 0] }
+A W=4: DiskRun { writers: 4, commits_per_s: 2251.6432289937434, commit: [1.749879ms, 2.234949ms, 4.268143ms], section: [8.009µs, 32µs], sync: [868.352µs, 873.459µs, 1.14688ms], commit_max: 8.141274ms, slow_commits: 0, per_writer: [11267, 11279], commit_wait_mean: 6.398µs, section_max: 2.048ms, checkpoints: 1, group_size: 2.0060061396093785, slow: SlowCommits { slowest: Some(CommitBreakdown { total: 8.13762ms, prepare: 2.585µs, section_wait: 482ns, sequence: 6.828µs, visible_wait: 8.127862ms, publish: 14.055µs, own_sync: 6.964348ms }), over_100ms: 0, dominated_by: [0, 0, 0, 0] }, stalls: 0, flushes: [0, 0] }
+A W=8: DiskRun { writers: 8, commits_per_s: 4670.794572903771, commit: [1.71795ms, 2.281299ms, 4.215697ms], section: [6.681µs, 32µs], sync: [835.584µs, 844.397µs, 1.14688ms], commit_max: 7.434234ms, slow_commits: 0, per_writer: [11670, 11720], commit_wait_mean: 26.525µs, section_max: 2.048ms, checkpoints: 2, group_size: 4.113079797757749, slow: SlowCommits { slowest: Some(CommitBreakdown { total: 7.432762ms, prepare: 2.62µs, section_wait: 18.122µs, sequence: 11.618µs, visible_wait: 7.400526ms, publish: 49.932µs, own_sync: 0ns }), over_100ms: 0, dominated_by: [0, 0, 0, 0] }, stalls: 0, flushes: [0, 0] }
+A W=16: DiskRun { writers: 16, commits_per_s: 8975.983984591483, commit: [1.766734ms, 2.500718ms, 4.363443ms], section: [6.628µs, 64µs], sync: [835.584µs, 851.533µs, 1.14688ms], commit_max: 10.729463ms, slow_commits: 0, per_writer: [11258, 11296], commit_wait_mean: 58.141µs, section_max: 4.096ms, checkpoints: 1, group_size: 8.129269171848247, slow: SlowCommits { slowest: Some(CommitBreakdown { total: 10.727485ms, prepare: 1.523µs, section_wait: 440ns, sequence: 8.583µs, visible_wait: 10.717084ms, publish: 325.786µs, own_sync: 0ns }), over_100ms: 0, dominated_by: [0, 0, 0, 0] }, stalls: 0, flushes: [2, 0] }
+B: DiskRun { writers: 8, commits_per_s: 999.8604341248463, commit: [877.176µs, 1.719194ms, 3.313307ms], section: [8.327µs, 64µs], sync: [835.584µs, 865.76µs, 1.14688ms], commit_max: 6.145125ms, slow_commits: 0, per_writer: [7501, 7502], commit_wait_mean: 429ns, section_max: 4.096ms, checkpoints: 5, group_size: 1.003461191184831, slow: SlowCommits { slowest: Some(CommitBreakdown { total: 6.141511ms, prepare: 3.329µs, section_wait: 498ns, sequence: 14.484µs, visible_wait: 6.12332ms, publish: 80.606µs, own_sync: 0ns }), over_100ms: 0, dominated_by: [0, 0, 0, 0] }, stalls: 0, flushes: [0, 0] }
+commit-disk: DiskReport {
+    environment: "4 CPUs (x86_64), /dev/nvme0n2 on /mnt/pd type ext4 (rw,noatime)",
+    gate_sync_p50: [
+        868.352µs,
+        933.888µs,
+    ],
+    valid: true,
+    gate_reason: None,
+    saturated: [
+        DiskRun {
+            writers: 1,
+            commits_per_s: 1127.5989137631313,
+            commit: [
+                855.698µs,
+                1.196536ms,
+                2.55119ms,
+            ],
+            section: [
+                6.138µs,
+                32µs,
+            ],
+            sync: [
+                835.584µs,
+                857.871µs,
+                1.14688ms,
+            ],
+            commit_max: 8.015596ms,
+            slow_commits: 0,
+            per_writer: [
+                22644,
+                22644,
+            ],
+            commit_wait_mean: 7ns,
+            section_max: 2.048ms,
+            checkpoints: 2,
+            group_size: 1.0,
+            slow: SlowCommits {
+                slowest: Some(
+                    CommitBreakdown {
+                        total: 8.012159ms,
+                        prepare: 3.638µs,
+                        section_wait: 522ns,
+                        sequence: 17.061µs,
+                        visible_wait: 7.991033ms,
+                        publish: 11.947µs,
+                        own_sync: 7.976519ms,
+                    },
+                ),
+                over_100ms: 0,
+                dominated_by: [
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+            stalls: 0,
+            flushes: [
+                0,
+                0,
+            ],
+        },
+        DiskRun {
+            writers: 2,
+            commits_per_s: 1181.6696454923874,
+            commit: [
+                1.673975ms,
+                2.2321ms,
+                3.742409ms,
+            ],
+            section: [
+                7.024µs,
+                32µs,
+            ],
+            sync: [
+                835.584µs,
+                838.1µs,
+                1.14688ms,
+            ],
+            commit_max: 8.557356ms,
+            slow_commits: 0,
+            per_writer: [
+                11864,
+                11865,
+            ],
+            commit_wait_mean: 572ns,
+            section_max: 2.048ms,
+            checkpoints: 2,
+            group_size: 1.0049976705772734,
+            slow: SlowCommits {
+                slowest: Some(
+                    CommitBreakdown {
+                        total: 8.553494ms,
+                        prepare: 1.944µs,
+                        section_wait: 400ns,
+                        sequence: 7.375µs,
+                        visible_wait: 8.543973ms,
+                        publish: 11.609µs,
+                        own_sync: 3.363437ms,
+                    },
+                ),
+                over_100ms: 0,
+                dominated_by: [
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+            stalls: 0,
+            flushes: [
+                0,
+                0,
+            ],
+        },
+        DiskRun {
+            writers: 4,
+            commits_per_s: 2251.6432289937434,
+            commit: [
+                1.749879ms,
+                2.234949ms,
+                4.268143ms,
+            ],
+            section: [
+                8.009µs,
+                32µs,
+            ],
+            sync: [
+                868.352µs,
+                873.459µs,
+                1.14688ms,
+            ],
+            commit_max: 8.141274ms,
+            slow_commits: 0,
+            per_writer: [
+                11267,
+                11279,
+            ],
+            commit_wait_mean: 6.398µs,
+            section_max: 2.048ms,
+            checkpoints: 1,
+            group_size: 2.0060061396093785,
+            slow: SlowCommits {
+                slowest: Some(
+                    CommitBreakdown {
+                        total: 8.13762ms,
+                        prepare: 2.585µs,
+                        section_wait: 482ns,
+                        sequence: 6.828µs,
+                        visible_wait: 8.127862ms,
+                        publish: 14.055µs,
+                        own_sync: 6.964348ms,
+                    },
+                ),
+                over_100ms: 0,
+                dominated_by: [
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+            stalls: 0,
+            flushes: [
+                0,
+                0,
+            ],
+        },
+        DiskRun {
+            writers: 8,
+            commits_per_s: 4670.794572903771,
+            commit: [
+                1.71795ms,
+                2.281299ms,
+                4.215697ms,
+            ],
+            section: [
+                6.681µs,
+                32µs,
+            ],
+            sync: [
+                835.584µs,
+                844.397µs,
+                1.14688ms,
+            ],
+            commit_max: 7.434234ms,
+            slow_commits: 0,
+            per_writer: [
+                11670,
+                11720,
+            ],
+            commit_wait_mean: 26.525µs,
+            section_max: 2.048ms,
+            checkpoints: 2,
+            group_size: 4.113079797757749,
+            slow: SlowCommits {
+                slowest: Some(
+                    CommitBreakdown {
+                        total: 7.432762ms,
+                        prepare: 2.62µs,
+                        section_wait: 18.122µs,
+                        sequence: 11.618µs,
+                        visible_wait: 7.400526ms,
+                        publish: 49.932µs,
+                        own_sync: 0ns,
+                    },
+                ),
+                over_100ms: 0,
+                dominated_by: [
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+            stalls: 0,
+            flushes: [
+                0,
+                0,
+            ],
+        },
+        DiskRun {
+            writers: 16,
+            commits_per_s: 8975.983984591483,
+            commit: [
+                1.766734ms,
+                2.500718ms,
+                4.363443ms,
+            ],
+            section: [
+                6.628µs,
+                64µs,
+            ],
+            sync: [
+                835.584µs,
+                851.533µs,
+                1.14688ms,
+            ],
+            commit_max: 10.729463ms,
+            slow_commits: 0,
+            per_writer: [
+                11258,
+                11296,
+            ],
+            commit_wait_mean: 58.141µs,
+            section_max: 4.096ms,
+            checkpoints: 1,
+            group_size: 8.129269171848247,
+            slow: SlowCommits {
+                slowest: Some(
+                    CommitBreakdown {
+                        total: 10.727485ms,
+                        prepare: 1.523µs,
+                        section_wait: 440ns,
+                        sequence: 8.583µs,
+                        visible_wait: 10.717084ms,
+                        publish: 325.786µs,
+                        own_sync: 0ns,
+                    },
+                ),
+                over_100ms: 0,
+                dominated_by: [
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            },
+            stalls: 0,
+            flushes: [
+                2,
+                0,
+            ],
+        },
+    ],
+    paced: DiskRun {
+        writers: 8,
+        commits_per_s: 999.8604341248463,
+        commit: [
+            877.176µs,
+            1.719194ms,
+            3.313307ms,
+        ],
+        section: [
+            8.327µs,
+            64µs,
+        ],
+        sync: [
+            835.584µs,
+            865.76µs,
+            1.14688ms,
+        ],
+        commit_max: 6.145125ms,
+        slow_commits: 0,
+        per_writer: [
+            7501,
+            7502,
+        ],
+        commit_wait_mean: 429ns,
+        section_max: 4.096ms,
+        checkpoints: 5,
+        group_size: 1.003461191184831,
+        slow: SlowCommits {
+            slowest: Some(
+                CommitBreakdown {
+                    total: 6.141511ms,
+                    prepare: 3.329µs,
+                    section_wait: 498ns,
+                    sequence: 14.484µs,
+                    visible_wait: 6.12332ms,
+                    publish: 80.606µs,
+                    own_sync: 0ns,
+                },
+            ),
+            over_100ms: 0,
+            dominated_by: [
+                0,
+                0,
+                0,
+                0,
+            ],
+        },
+        stalls: 0,
+        flushes: [
+            0,
+            0,
+        ],
+    },
+    outcome: "met: W = 16 / W = 1 = 7.96 (target >= 4); met: B p99 1.719194ms (target <= 2 ms; NVMe); met: 0 commits >= 100 ms (target 0)",
+    spares_used: 0,
+}

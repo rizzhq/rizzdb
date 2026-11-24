@@ -1,0 +1,159 @@
+load: (1186000, 268657925, 9.001393978s), on disk (283565660, 283565660, 12582912)
+build sample: heap 49814 KiB, representations 0 KiB
+build sample: heap 87928 KiB, representations 0 KiB
+build sample: heap 87189 KiB, representations 0 KiB
+build sample: heap 82009 KiB, representations 0 KiB
+build: 3.00072436s, block cache (0, 33011473) bytes before and after
+workload: (339213, [230431, 59492, 49290], [126232, 62959, 62731, 63070], 12162411), third reader [0, 0, 0], fourth reader (241, 23292, [255.91774ms, 420.662694ms, 464.857989ms, 464.857989ms], 2151141)
+reopen: (1.008542173s, 29360128)
+larger-than-memory LtmOptions { dir: "/mnt/nvme/ltm", budget: 67108864, data: 268435456, workload: 300s, commit_rate: 2000.0, seed: 1, representations: false, storage: Column, ordered: true }: LtmReport {
+    lsm: "LsmConfig { memory_budget: 67108864, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, l0_overlap_ratio: 2, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, group_entries: [4096, 65536], group_bytes: [65536, 524288], max_group_entries: 1048576, backfill_buffer_bytes: 4194304, manifest_roll_min: 1048576 }",
+    segment_size: 4194304,
+    load: (
+        1186000,
+        268657925,
+        9.001393978s,
+    ),
+    load_disk: (
+        283565660,
+        283565660,
+        12582912,
+    ),
+    end: (
+        270958415,
+        1264192,
+    ),
+    run_bytes: (
+        384092113,
+        1180808020,
+    ),
+    heap_max: [
+        53210353,
+        90038290,
+        67157719,
+        40732219,
+        47309213,
+    ],
+    ceiling: 167772160,
+    rep_bytes_max: [
+        0,
+        0,
+        0,
+        0,
+        0,
+    ],
+    build: 3.00072436s,
+    build_cache: (
+        0,
+        33011473,
+    ),
+    third_reader: [
+        0,
+        0,
+        0,
+    ],
+    fourth_reader: (
+        241,
+        23292,
+        [
+            255.91774ms,
+            420.662694ms,
+            464.857989ms,
+            464.857989ms,
+        ],
+        2151141,
+    ),
+    verified_columns: (
+        1196202,
+        2.176775466s,
+    ),
+    reopen_loaded: (
+        0,
+        0,
+        [],
+    ),
+    verified_reps: (
+        0,
+        0,
+        0,
+        0,
+        0ns,
+    ),
+    ordered: (
+        2.564031071s,
+        [
+            256385,
+            5160436,
+        ],
+        1196202,
+        7.392305066s,
+    ),
+    heap_violations: (
+        0,
+        432,
+    ),
+    metadata_max: (
+        16777216,
+        7726356,
+    ),
+    workload: (
+        339213,
+        [
+            230431,
+            59492,
+            49290,
+        ],
+        [
+            126232,
+            62959,
+            62731,
+            63070,
+        ],
+        12162411,
+    ),
+    commit_latency: [
+        159.656µs,
+        5.040897ms,
+        12.7801ms,
+        65.096179ms,
+    ],
+    stalls: (
+        0,
+        0,
+    ),
+    reopen: (
+        1.008542173s,
+        29360128,
+    ),
+    verified: (
+        1264192,
+        1196202,
+        1196202,
+        19.002621909s,
+    ),
+    shape: (
+        [
+            2,
+            4,
+            61,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            5,
+            88,
+            21,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ),
+    rates: (
+        0.5551090370584723,
+        0.008221943656396384,
+    ),
+}
+verdict: within bounds
