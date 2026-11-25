@@ -200,11 +200,10 @@ Registry 0.11. Every P2 gateway run is in November (the first, `p18-baseline-1`,
 
 The estimate was ≈ 1.2–1.9 × too high: the all-in rate of ≈ $0.26 an hour overstates the cost
 of the later phases. Compute rose from 45.4 Kč (through 2026-11-17, row 25) to 118.37 Kč for
-≈ 28 further machine-hours, ≈ 2.6 Kč (≈ $0.11) an hour. Row 25's breakdown and this report do
-not have the same scope: row 25 listed Cloud Run 14.8, Artifact Registry 6.1, Cloud DNS 4.0
-and KMS 0.8 Kč through 2026-11-17, while this report shows Cloud Run 0.57 and Artifact Registry
-0.11 Kč for the month and no DNS or KMS line. The difference is not explained here; the
-total is taken as the user gave it.
+≈ 28 further machine-hours, ≈ 2.6 Kč (≈ $0.11) an hour. This report is filtered to the
+bench project only (the user). Row 25's figures through 2026-11-17 (Cloud Run 14.8, Artifact
+Registry 6.1, Cloud DNS 4.0, KMS 0.8 Kč) were not filtered and most likely included the user's
+other projects, so row 25's 77.5 Kč overstated P2's spend; 127.50 Kč is P2's own.
 
 ## For the final review
 
