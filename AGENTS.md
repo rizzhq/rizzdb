@@ -5,6 +5,8 @@
 - How work is done (phase cycle, reviews, definition of done): [docs/development-process.md](docs/development-process.md)
 - Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`
 - Phase specs: `docs/specs/` — template in [docs/templates/phase-spec.md](docs/templates/phase-spec.md)
+- Independent reviews: `docs/reviews/` — do not read existing files there when writing your own
+  review unless explicitly asked.
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.sh`)
 - Mainline development: commit and push directly to `main`, also from cloud sessions (no
   feature or session branches). Docs are in English.
