@@ -236,8 +236,9 @@ the median of three runs at one commit, bound gates in every run, ratio gates wi
 
 ## Budget
 
-P2's spend is an estimate of ≈ $6.7–10.8 all-in, Phase 27 ≈ $0.81, under the user's ≈ $20 limit
-for P2 ([brief](p2-review-brief.md#spend)); billing is checked by the user at the joint review.
+P2's spend from billing is 127.50 Kč (≈ $5.6) for all of P2, under the user's ≈ $20 limit
+([brief](p2-review-brief.md#spend)); the estimate had been ≈ $6.7–10.8, so P3 estimates should
+use ≈ $0.11 per machine-hour of Compute plus the fixed services.
 P3 has more phases than P2 and a two-node measurement; a proposal is to keep P2's limits (≤ ≈ $5
 per launch, a total the user sets) with a cap per phase in each spec. The total is an
 [open question](#open-questions).

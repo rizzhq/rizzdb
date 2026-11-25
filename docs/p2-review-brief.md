@@ -149,7 +149,7 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 - **Liveness and resource bounds open for P3:** the LSM's open fds (needs a raised `ulimit -n`
   at 50 M lines), the index-attach catch-up under saturation, the exported WAL tail.
 - **Single-thread engine:** criterion 4 is against DuckDB on one thread (row 5).
-- **Spend is an estimate** after 2026-11-17 (below).
+- **Spend** is from billing: 127.50 Kč (≈ $5.6) for P2 (below).
 
 ## Open P3 items
 
@@ -186,14 +186,25 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 
 ## Spend
 
+**From billing** (the user, 2026-11-25; decision log row 47): the billing report for November
+2026 (2026-11-01 to 2026-11-30, read on 2026-11-25) shows **127.50 Kč** in all, with 0 savings
+and 0 tax: Compute Engine 118.37, Networking 7.42, Cloud Storage 1.03, Cloud Run 0.57, Artifact
+Registry 0.11. Every P2 gateway run is in November (the first, `p18-baseline-1`, on
+2026-11-14), so this is P2's GCP spend through Phase 27: **≈ $5.6** at row 25's rate
+(77.5 Kč ≈ $3.4), under the user's ≈ $20 limit.
+
 | Part | Basis | $ |
 | --- | --- | --- |
-| P2 before Phase 27 (Phases 18–26) | through 2026-11-17 from billing (the user, row 25: $3.4); after that `run.log` machine-hours at three rates ([Phase 27 spec](specs/phase-27-p2-measurements.md#measurement)) | ≈ 5.9–10.0 |
-| Phase 27 | ≈ 3.1 machine-hours at ≈ $0.26/h all-in ([results](experiments/phase-27-results.md#spend-exit-5)) | ≈ 0.81 |
-| **P2, all-in** | | **≈ 6.7–10.8** |
+| **P2, from billing** | November report, 127.50 Kč | **≈ 5.6** |
+| P2, the earlier estimate | Phases 18–26 ≈ 5.9–10.0, Phase 27 ≈ 0.81 all-in ([results](experiments/phase-27-results.md#spend-exit-5)) | ≈ 6.7–10.8 |
 
-This is an estimate, under the user's ≈ $20 limit; the billing console cannot be read from the
-session, so **the user checks billing at the final review**.
+The estimate was ≈ 1.2–1.9 × too high: the all-in rate of ≈ $0.26 an hour overstates the cost
+of the later phases. Compute rose from 45.4 Kč (through 2026-11-17, row 25) to 118.37 Kč for
+≈ 28 further machine-hours, ≈ 2.6 Kč (≈ $0.11) an hour. Row 25's breakdown and this report do
+not have the same scope: row 25 listed Cloud Run 14.8, Artifact Registry 6.1, Cloud DNS 4.0
+and KMS 0.8 Kč through 2026-11-17, while this report shows Cloud Run 0.57 and Artifact Registry
+0.11 Kč for the month and no DNS or KMS line. The difference is not explained here; the
+total is taken as the user gave it.
 
 ## For the final review
 

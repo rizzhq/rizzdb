@@ -179,5 +179,6 @@ No P2 criterion is missed at the end of P2; the misses above are gates of indivi
 - **Measurement notes:** DuckDB's 1 ms resolution (bands above); the gateway VMs and the
   developer VM have no PMU (rows 31(a), 44(e)); the image is not pinned, so the kernel is recorded
   per run (row 16).
-- **Spend** is an estimate (Phase 27 ≈ $0.81 all-in, P2 ≈ $6.7–10.8 all-in); billing is checked
-  by the user at the final review ([brief](../p2-review-brief.md#spend)).
+- **Spend** from billing (the user, 2026-11-25): 127.50 Kč (≈ $5.6) for November 2026, which
+  holds all of P2's GCP use, with 0 savings; the estimate had been ≈ $6.7–10.8
+  ([brief](../p2-review-brief.md#spend)).

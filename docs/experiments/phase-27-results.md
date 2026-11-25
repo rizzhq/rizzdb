@@ -163,5 +163,9 @@ With ≈ 3–5 min of boot and teardown per launch (5 launches), ≈ 3.1 machine
 ≈ $0.25–0.28 at the Spot rate, ≈ $0.40–0.47 at the billing-derived Compute rate and **≈ $0.81
 all-in** ($0.26/h), against the run plan's $0.94 without `p2-wa` and the phase cap of $4.0. No
 contingency repeat and no `p2-wa` run were made. P2's all-in estimate after Phase 27 is
-**≈ $6.7–10.8**, under the user's ≈ $20. This is an estimate; it has not been checked against
-billing (spec exit 5: the user checks billing at the final review).
+**≈ $6.7–10.8**, under the user's ≈ $20.
+
+**Billing** (the user, 2026-11-25; decision log row 47): the November 2026 report shows
+127.50 Kč in all (Compute Engine 118.37, Networking 7.42, Cloud Storage 1.03, Cloud Run 0.57,
+Artifact Registry 0.11; 0 savings), ≈ $5.6. It holds every P2 gateway run, so P2's GCP spend
+through Phase 27 is ≈ $5.6, below the estimate above ([brief](../p2-review-brief.md#spend)).
