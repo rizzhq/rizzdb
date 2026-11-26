@@ -23,6 +23,7 @@ suite_baseline() {
   fio_disk nvme
   fio_disk pd
   for d in nvme pd; do
+    # shellcheck disable=SC2046 # fio_flag prints zero or more flags that must split into words; Phase 30b reviews this
     run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
       $(fio_flag "$d")
   done
@@ -57,8 +58,10 @@ commit_disks() {
   fio_disk nvme overwrite
   fio_disk pd overwrite
   for d in nvme pd; do
+    # shellcheck disable=SC2046 # fio_flag prints zero or more flags that must split into words; Phase 30b reviews this
     run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
       $(fio_flag "$d")
+    # shellcheck disable=SC2046 # fio_flag prints zero or more flags that must split into words; Phase 30b reviews this
     run_cmd "commit-disk-prealloc-$d" "$BIN/nexdb-experiment" commit-disk \
       --dir "/mnt/$d/commit-disk" --preallocate $(fio_flag "$d" overwrite)
   done
@@ -348,6 +351,7 @@ fio_disk() {
   fio --name="fsync-$tag" --directory="/mnt/$d" --rw=write --bs=4k --size=256m --fdatasync=1 \
       --ioengine=sync --runtime=30 --time_based ${extra[@]+"${extra[@]}"} --output-format=json \
       > "$OUT/fio-$tag.json" || true
+  # shellcheck disable=SC2140 # the quoting is intended: two quoted parts, the glob outside quotes; Phase 30b reviews this
   rm -f "/mnt/$d"/fsync-"$tag"*
   local p50
   p50=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$tag.json" 2>/dev/null)
@@ -497,6 +501,7 @@ if [ ! -d /opt/nexdb/.git ]; then
 fi
 cd /opt/nexdb
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null
+# shellcheck disable=SC1091 # rustup writes this file on the VM at run time; Phase 30b reviews this
 . "$HOME/.cargo/env"
 rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null
 T0=$(date +%s); cargo build --release -q -p nexdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
