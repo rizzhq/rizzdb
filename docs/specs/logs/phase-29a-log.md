@@ -529,6 +529,145 @@ checks only** until GitHub Actions starts jobs again (row 81).
   - `count-lines.sh` at `625b9cf`: production 56 826, support 2 821, test 68 772 (`nexdb-core`
     production 3 365, `nexdb-lsm` 8 235; includes the commits of other items since `b3699c1`).
 
+- **2026-11-26, items 7–9 (the `testing` and `verify` features).** Commits `ed11e90` (item 7),
+  `5f13872` (item 8, code), `dd21a4d` (item 9), `4774706` (item 8, the checks; after item 9,
+  because the `cargo tree` rule cannot pass while the bench enables `testing` through a normal
+  dependency). Review fixes of items 4–6 folded in on the way: `b5ad759`, `e509c7e`, `7459ebe`
+  (review log).
+  - **Cargo.** A self dev-dependency (`nexdb-log = { path = ".", features = ["testing"] }`) is
+    accepted by cargo 1.99.1 with `resolver = "3"` for each of the four crates and the bench
+    (`Cargo.lock` lists the crate as its own dependency). Features: `nexdb-log/testing`,
+    `nexdb-lsm/testing` (empty; its tests use no `nexdb-log` test item), `nexdb-txn/testing`
+    (both), `nexdb-query/testing` (`nexdb-txn/testing`), `nexdb-bench/verify` (`nexdb-txn` and
+    `nexdb-query` `testing`). `loom` moved from `nexdb-txn`'s `cfg(loom)` dev-dependencies to
+    its `cfg(loom)` dependencies. Transitional states, each pushed and checked: after item 7
+    `nexdb-txn` enabled `nexdb-log/testing` through its normal dependency (its `mod testing`
+    and recovery's probe needed it); after item 8 code `nexdb-bench` enabled `nexdb-txn` and
+    `nexdb-query` `testing` the same way; item 9 removed both.
+  - **Gated, `nexdb-log`:** `mod testing` (both files), `mod state` (`DurableState`,
+    `TableState`), `recovery::FullStateTarget` (struct and both impls), `PhaseProbe` (struct
+    and impl), `DurableConfig.phase_probe`, the probe fields of `WalWriter` and `Checkpointer`
+    with `WalWriter::with_probe`, `Checkpointer::{set_probe, take_probe, probe, vfs}`; as a
+    consequence (no other caller) `probe::mark`, `CatalogLifecycle::len`. Call sites: cfg
+    blocks naming `PhaseProbe`, and `#[inline] WalWriter::mark` (empty without the feature).
+    **Signatures:** so that no public function differs by feature, the probe parameter is
+    removed in both builds from `WalWriter::create`, `WalWriter::create_with`,
+    `Checkpointer::recovered`, `RecoveryPlan::checkpointer` and `checkpoint::bootstrap` (every
+    caller but `Durable::create` and `recover_full_state` passed `None`); a probe is set with
+    the gated setters, and `Durable::create` marks `Phase::Create` itself before `bootstrap`
+    (the same order as before). 91 call sites lost a `None` argument.
+  - **Gated, `nexdb-lsm`:** `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/
+    `rows_materialized`; call sites through `#[inline] fetch_search()` (returns `Auto` without
+    the feature) and `count_row_materialized()` (a no-op).
+  - **Gated, `nexdb-txn`:** `TestHooks`, `EngineConfig.test` (and its `Debug` field), `mod
+    testing`, `mod columnar` and its branches in `open.rs` (cfg blocks) and `ddl.rs` (a private
+    `columnar_test_table`, `false` without the feature), `RefAuthority::with_apply_checks`
+    (open.rs calls it through a private `with_apply_checks`), the fields, initializers and
+    setters `checkpoint_hook`/`set_checkpoint_hook`, `build_hook`/`set_build_hook`,
+    `create_index_hook`/`set_create_index_hook`, `backup_hook`/`set_backup_hook`,
+    `capture_probe`/`set_capture_probe` (with `CaptureProbeCell`), `install_hook`/
+    `set_install_hook`/`set_lsm_install_hook`, `flush_hook`/`set_flush_hook`/
+    `set_lsm_flush_hook` (with `InstallHook`), `prune_hook`/`set_index_prune_hook` (with
+    `PruneHook`); `TableProbe::latest` (trait method and both impls), `TableProbe::sink_calls`,
+    `SinkCalls`, `Engine::sink_calls`, `latest_rows`; `check_bitmap_index_fresh`;
+    `create_ordered_index_empty`, the `empty` branches of `ordered_index_section` and
+    `ApplySink::sequence_allocated` (trait method and impls); the merge-all oracle (`mod
+    merge_all`, `MergeAllScan`, `MERGE_ALL`, `with_merge_all`, `merge_all_forced`,
+    `LsmColumnScan::merge_all`, `with_merge_all_scan` and its branch in `lsm.rs`); `INJECT`
+    (both thread-locals; `InjectGuard::set`, `injection_point` are empty without it); the
+    `ReadFaults::wrap` sites (a private `with_read_faults` in `open.rs`) and the
+    `FacetCaptureHook` site in `facets.rs` as cfg blocks. **Interpretations:** the reference
+    authority's `applies`/`schema_changes` counters are gated with `sink_calls` (their only
+    reader; probe state). Crate-private items whose only callers are gated are gated with them
+    (else `dead_code` under `-D warnings`): `EngineSource`, `capture_header`, `WriterImage`,
+    `IndexWriter::image_at`, `exact_root_codes`, `index_file::write_index_file`,
+    `colscan::zone_of`, `INJECTED_PANIC`. `swap_version`'s dead-code allowance became
+    `cfg_attr(not(all(test, loom)), …)`: the self dev-dependency builds the plain library under
+    `--cfg loom`, where no loom model calls it.
+  - **Accessors** (`pub`, on `EngineConfig`, the production default without the feature):
+    `test_work_batch` (`locks::WORK_BOUND`), `test_conflict_prune_batch`
+    (`conflict::PRUNE_BATCH`), `test_break_uniqueness` (`false`), `test_inject_rep_panic`
+    (`None`), `test_inject_authority_panic` (`None`), `test_max_index_codes` (`u32::MAX − 1`),
+    `test_load_representations` (`true`). `columnar_tables`, `read_faults` and `facet_capture`
+    have none: they name `testing` types or the gated authority, and their reads are cfg
+    blocks. `nexdb-memory` reads `test_work_batch()`.
+  - **Gated, `nexdb-query`:** `GROUP_KEY_VALUES`, `KERNEL_ROWS`, `group_key_values`,
+    `kernel_rows` (and their re-export); `count_group_keys`/`count_kernel_rows` are no-ops
+    without the feature.
+  - **Environment switches:** `NEXDB_STORAGE` and `NEXDB_LSM_TINY` are read on
+    `cfg!(feature = "testing")` instead of `cfg!(debug_assertions)`; docs, README and `ci.yml`
+    say so. `nexdb_txn::BUILT_WITH_TESTING = cfg!(feature = "testing")`.
+  - **Doc links** from production docs to gated items are plain code spans (`recovery.rs`,
+    `checkpoint.rs`, `meta.rs`, `lib.rs` of `nexdb-log`; `backup.rs`, `checkpoint_capture.rs`,
+    `colscan.rs` of `nexdb-txn`; `kernels.rs`; the bench's `DropColumnSide`); one link that
+    resolved only through a gated import names its path (`table.rs`, `WORK_BOUND`).
+  - **Item 9.** Without `verify`: `correctness`, `crash`, `scan-costs`, `drop-column` print
+    `<run>: needs the verify feature (cargo build --features verify)` and exit 2 (checked for
+    `correctness`); modules `crash` and `scan_costs` and the functions `drop_column`,
+    `rewrite_settled` are compiled out. The shadow validator of `latency` (`latency_with`),
+    `commit-disk`, `v2`, `v3` and the `workload` driver goes through `validation::Validator`,
+    a no-op without `verify`; those four subcommands and `nexdb-memory --workload` print
+    `validation: skipped (no verify feature)` (with `verify`: `validation: shadow validator
+    (verify feature)`). **Interpretation:** `nexdb-memory`'s mode without a subcommand (V4)
+    attaches no validator; the one that does is `--workload` (`workload::run`), so that mode
+    prints the line. `recovery.rs` holds `recovery_times` and `recovery_loaded_vs_rebuilt`
+    (moved unchanged from `crash.rs` but for the config of the rebuilt arm);
+    `LoadedRecovery.rebuilt` and `.ratio` exist only with `verify` (struct fields may differ),
+    and `main` prints the verdict line only then. Every run of both binaries prints
+    `testing: on|off`, `storage default: …` and `lsm default: …` first
+    (`nexdb_bench::build_header`). No left-column subcommand needed a `testing` item beyond the
+    validator and `recovery`'s rebuilt arm. `gce-startup.sh`: `VBIN` and a second build
+    (`CARGO_TARGET_DIR=target/verify … --features verify`); the seven `recovery` and
+    `correctness` lines of all suites use `$VBIN`; nothing else changed. `crash-campaign.sh`
+    builds with `--features verify` (header comment and failure line too).
+  - **Checks added:** `cargo clippy --workspace --lib --bins -- -D warnings` (AGENTS.md,
+    process document, `ci.yml` `fast` and `full`); `check-disallowed.sh` rules with fixtures
+    `tests/fixtures/testing/tree.txt` (3 lines) and `gates.rs` (6 lines); full tier: `cargo doc
+    … --all-features` and `scripts/check-bench-plain.sh` (11 commands: `commit-disk` plain and
+    `--preallocate`, `eshop`, `eshop --rate`, `eshop-analytics --csv`, `latency` reference and
+    lsm `--representations index`, `recovery` lsm and column, `nexdb-memory larger-than-memory`
+    lsm and column; about 2 minutes; its own target directory `target/bench-plain`, since a
+    test build writes `nexdb-experiment` with `verify` into `target/debug`). Tests first: the
+    fixtures were written before the rules; both rules were mutation-checked (the `cfg`
+    removed from `nexdb-txn`'s `pub mod testing`; `testing` enabled on the bench's
+    `nexdb-query` dependency): each fails as intended.
+  - **Test counts** (`cargo nextest list --workspace`): 1 334 before item 7 (on a tree with
+    another agent's uncommitted `Column` work), 1 335 after items 7, 8 and 9 (the one more is
+    `nexdb-column view::tests::heap_bytes_is_exact_for_small_shapes`, the other agent's); no
+    test disappeared (diffed by name). Loom (AGENTS.md command, `-D warnings`): 2 + 7 + 40
+    passed after item 7 and after item 8, no warning.
+  - **Verification (local checks only).** Before each push: fmt, `clippy --all-targets`,
+    `check-disallowed.sh`, `--profile ci --no-fail-fast` (1 278/1 279 in each of four runs; the
+    failure every time `eshop_paced_analytics_skips_above_its_capacity`, which passed alone each
+    time, host load 10–13), from item 8 the `--lib --bins` clippy, `check-scripts.sh` for
+    item 9 (ok, shellcheck on 10 scripts). After the items: release clippy clean; both
+    documentation builds clean; `cargo nextest run -p nexdb-bench -E 'not binary(crash_loop)'`
+    43/44 (the same load-sensitive test); `scripts/check-bench-plain.sh` ok;
+    `CRASH_CAMPAIGN_SEEDS=1 scripts/crash-campaign.sh 3000`: 6/6 passed (verify build).
+    `NEXDB_LSM_TINY=1`, `NEXDB_STORAGE=column` and doctests were not run (the batch's done gate).
+  - `count-lines.sh` at `4774706`: production 57 169 (+343 against 56 826 at `625b9cf`),
+    support 2 821, test 68 777; per crate production `nexdb-log` 8 087 (cfg lines offset the
+    removed parameters), `nexdb-lsm` 8 235, `nexdb-txn` 21 952, `nexdb-query` 2 592,
+    `nexdb-bench` 11 895. The support list still names the gated files (`testing.rs`,
+    `testing/full_state.rs`, `state.rs`, `nexdb-txn/src/testing.rs`, `columnar.rs`,
+    `lsm/colscan/merge_all.rs`); no classification changed. Items 7–9 together are within the
+    800-line cut rule.
+  - **For the coordinator: found test-only, in neither column, not gated** (each public, doc
+    or name says tests or "test only"; production callers not proven absent for all):
+    `nexdb-log` `Phase` (the probe's value type), `Checkpointer::{deferred_orphans, stranded,
+    known_manifests, lease_remaining}`; `nexdb-lsm` `FetchSearch` (the hook's argument type),
+    `recomputed_meta` (group.rs), `RunHandle::chunk_offset`;
+    `nexdb-column` `visible_at` (delta.rs); `nexdb-txn` the hook types `BackupPoint`,
+    `BackupHook`, `CaptureProbe`, `CheckpointHook` (the call sites build `None` of them without
+    the feature), `EngineInner::{current_manifest, close_manifest_log, checkpoint_capture_steps,
+    conflict_table_len, table_last_mutation, rep_applied, index_dirty_rows, index_build_state}`,
+    `SnapshotRegistry::pin_count`, the maintenance `task_count`, `SyncReps`' `inject` field
+    (fed `None` by the accessor), `RefAuthority.apply_checks` (always `true` without the
+    feature); `LsmConfig`'s `memtable_bytes` and `block_cache` (documented with tests).
+  - Interpretation of the commit trailer: the commits end with the session's attribution lines
+    as given by the environment (`Co-Authored-By: Claude Opus 5.5`), not the brief's
+    `Claude Fable 5.2`.
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer
@@ -628,10 +767,10 @@ of current behaviour deleted or weakened.** 4 minor, 5 nits.
 | 5 | review, `high`, 2 (minor) | An effect of `9867e73` nobody named: an empty generation reports 0 bytes, not 8, so the budget-freeze gate `active_bytes > 0` is false for an empty active memtable | Recorded: harmless (8 bytes could never be the largest memtable above half the write buffer); no under-count, no lost stall |
 | 6 | review, `high`, 3 (minor) | `Table.storage` hands engine code the whole `LsmAuthority`: hooks and inspection without the probe marker, and the unwrapped production traits | ADR 0024's amendment says so; closed by visibility in Phase 29b item 8 (contract change in the 29b spec) |
 | 4 | review, `high`, 4 (minor) | ADR 0011's audit amendment still lists `Vfs::local_dir` | Fixed: a dated entry in ADR 0011 |
-| 6 | review, `high`, 5 (nit) | `freeze_at` lost the sentence that explains the drained freeze point | To fix (the items 7–9 agent, in `lsm.rs`) |
+| 6 | review, `high`, 5 (nit) | `freeze_at` lost the sentence that explains the drained freeze point | Fixed in `b5ad759` (the old sentence on `LsmAuthority::freeze_at`) |
 | 5 | review, `high`, 6–7 (nit) | An over-long doc line; `RowSet::insert`'s return value is orphaned | To fix (the re-pin agent, in the column files) |
-| 5 | review, `high`, 8 (nit) | `Txn::try_index_scan` has no production caller | To fix: deleted, its one test adapted (the items 7–9 agent) |
-| 4 | review, `high`, 9 (nit) | `let BackupOptions {} = options` is noise | To fix (the items 7–9 agent) |
+| 5 | review, `high`, 8 (nit) | `Txn::try_index_scan` has no production caller | Fixed in `e509c7e`: deleted; its test `index::tests::panic_injection_disconnects_and_rebuilds_the_index` calls the crate-private `index_scan_unguarded(.., false)`, the body the method had (without the read guard), so it still asserts `NotCovered` without a wait |
+| 4 | review, `high`, 9 (nit) | `let BackupOptions {} = options` is noise | Fixed in `7459ebe`: `backup` takes `_options` (signature unchanged) |
 
 - **2026-11-26, three slow-tier tests failed after item 5.** `async_crash_loops_recover_a_prefix_on_lsm_storage`,
   `…_with_preallocated_segments` and `crash_loop_recovers_every_time_with_lsm` (not in the

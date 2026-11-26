@@ -339,9 +339,9 @@ lines are net (negative = removed).
 | 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Implemented | `1cbb8ea` |
 | 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Implemented | `9867e73`, `c3d01f8`, `0b35803` |
 | 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Implemented | `503c3b3` |
-| 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Pending | |
-| 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Pending | |
-| 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Pending | |
+| 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Implemented | `ed11e90` |
+| 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Implemented | `5f13872`, `4774706` |
+| 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Implemented | `dd21a4d` |
 | 10 | `Bands::from_decoded`; `Column` private fields (about 90 access sites) | Criterion 6 | +150 / +80 | — | Implemented | `b3699c1`, `49866aa`, `625b9cf` |
 
 Review batches: items 2–3 at `ultra` (an on-disk format trust boundary; run as `max`, row
