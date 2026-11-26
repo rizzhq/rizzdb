@@ -14,7 +14,13 @@ nexdb-core.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+[features]
+# Phase 29a (criterion 4): test-only inspection (`DeltaLog::visible_at`). Tests get it through
+# the dev-dependency on the crate itself; no production build enables it.
+testing = []
+
 [dev-dependencies]
+nexdb-column = { path = ".", features = ["testing"] }
 nexdb-model.workspace = true
 proptest.workspace = true
 

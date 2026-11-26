@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 /// A protocol step, recorded when the step starts and kept until the next step starts, so a test
 /// that checks for a halt after each call can tell which step the halt interrupted.
+#[cfg(feature = "testing")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
     /// No operation in progress.

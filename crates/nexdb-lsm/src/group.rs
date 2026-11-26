@@ -1328,6 +1328,7 @@ impl CheckedGroup {
     /// from the group's decoded chunks, independently of the writer. The continuation flags
     /// and the chunk lengths are taken from `meta` (they describe neighbours and the layout).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn recomputed_meta(&self, specs: &[ColumnSpec], meta: &GroupMeta) -> GroupMeta {
         let k = &self.keys;
         let n = k.sequences.len();

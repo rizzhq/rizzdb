@@ -283,13 +283,17 @@ pub(crate) struct SyncReps {
     /// Retired during the current section; taken by `CommitGuard::drop`.
     pub retired: Retired,
     /// `TestHooks::inject_rep_panic`.
+    #[cfg(feature = "testing")]
     inject: Option<(RepId, Timestamp)>,
 }
 
 impl SyncReps {
     /// No writers; `inject` is the panic-injection hook.
     pub fn new(inject: Option<(RepId, Timestamp)>) -> Self {
+        #[cfg(not(feature = "testing"))]
+        let _ = inject;
         Self {
+            #[cfg(feature = "testing")]
             inject,
             ..Self::default()
         }
@@ -314,7 +318,10 @@ impl SyncReps {
             if !writer.touches(record) {
                 continue;
             }
+            #[cfg(feature = "testing")]
             let inject = self.inject == Some((*rep, ts));
+            #[cfg(not(feature = "testing"))]
+            let inject = false;
             let retired = &mut self.retired;
             let started = timed.then(std::time::Instant::now);
             let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

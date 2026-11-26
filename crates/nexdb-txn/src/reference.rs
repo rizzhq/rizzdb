@@ -340,7 +340,8 @@ pub(crate) struct RefAuthority {
     /// `TestHooks::work_batch`).
     batch: usize,
     /// Debug-asserts the row-level record rules in `apply` (off only in the shadow validator
-    /// test, which commits a record breaking them on purpose).
+    /// test, which commits a record breaking them on purpose; always on without `testing`).
+    #[cfg(feature = "testing")]
     apply_checks: bool,
     /// `created_at` (the table file's header).
     created_at: Timestamp,
@@ -370,6 +371,7 @@ impl RefAuthority {
             locks,
             next_sequence: AtomicU64::new(next_sequence),
             batch: WORK_BOUND,
+            #[cfg(feature = "testing")]
             apply_checks: true,
             created_at,
             durable: FullStateDurability::default(),
@@ -817,7 +819,11 @@ impl ApplySink for RefAuthority {
             // the sequence was allocated here, so this changes nothing.
             self.next_sequence
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
-            if cfg!(debug_assertions) && self.apply_checks {
+            #[cfg(feature = "testing")]
+            let checks = self.apply_checks;
+            #[cfg(not(feature = "testing"))]
+            let checks = true;
+            if cfg!(debug_assertions) && checks {
                 v.check_record_rules(&self.def, applied);
             }
             if cfg!(debug_assertions) {

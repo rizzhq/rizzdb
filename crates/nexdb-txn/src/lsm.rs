@@ -154,7 +154,9 @@ pub struct LsmConfig {
     #[doc(hidden)]
     pub memtable_bytes: Option<usize>,
     /// **Test only:** `false` disables the block cache (every block read goes to the `Vfs`,
-    /// so `CheckedVfs` sees every read; agent code review of item 6).
+    /// so `CheckedVfs` sees every read; agent code review of item 6). Only with the `testing`
+    /// feature; read through [`LsmConfig::block_cache_enabled`].
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub block_cache: bool,
     /// Phase 25a (decision 3): a row group closes at this many entries at the next sequence
@@ -220,6 +222,7 @@ impl LsmConfig {
             checkpoint_wal_bytes: 64 << 20,
             stall_timeout: std::time::Duration::from_secs(60),
             memtable_bytes: None,
+            #[cfg(feature = "testing")]
             block_cache: true,
             group_entries: nexdb_lsm::run::DEFAULT_GROUP_ENTRIES,
             group_bytes: nexdb_lsm::run::DEFAULT_GROUP_BYTES,
@@ -295,9 +298,18 @@ impl LsmConfig {
         (1u64 << 20).max(self.memory_budget / 16)
     }
 
+    /// Whether the block cache is on: the test-only `block_cache` field with the `testing`
+    /// feature, always `true` without it (Phase 29a).
+    pub fn block_cache_enabled(&self) -> bool {
+        #[cfg(feature = "testing")]
+        return self.block_cache;
+        #[cfg(not(feature = "testing"))]
+        true
+    }
+
     /// The block cache capacity (half the budget).
     pub fn cache_bytes(&self) -> u64 {
-        if !self.block_cache {
+        if !self.block_cache_enabled() {
             return 0;
         }
         self.memory_budget / 2

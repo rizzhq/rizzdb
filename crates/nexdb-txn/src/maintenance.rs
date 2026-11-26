@@ -225,6 +225,7 @@ impl EngineInner {
 
     /// Number of running maintenance tasks (tests).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn task_count(&self) -> usize {
         let storage = self
             .storage_tasks
