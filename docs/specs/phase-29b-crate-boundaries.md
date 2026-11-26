@@ -231,7 +231,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
 | 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Implemented | `f09c316`, `0c2c729` (script fix `b650b14`) |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Implemented | `83f3d95`, `7d351ec` |
-| 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Pending | |
+| 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Implemented | `ee4f204` (`count-lines.sh` fixes `a205156`) |
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Pending | |
 | 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Pending | |
 | 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Pending | |
