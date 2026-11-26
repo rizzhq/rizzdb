@@ -38,7 +38,8 @@ Full checks, at a work item's done gate and at phase close (in CI: the hand-star
 ```bash
 cargo nextest run --workspace
 cargo test --doc --workspace
-RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom
+cargo clippy --workspace --all-targets --release -- -D warnings
+RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom_   # 43 loom tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 NEXDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
 NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)

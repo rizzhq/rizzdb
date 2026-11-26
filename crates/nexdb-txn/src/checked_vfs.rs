@@ -50,6 +50,7 @@ std::thread_local! {
 
 /// Forgets any rollover state (at commit-section entry and exit: a WAL operation of an
 /// earlier section never allows a directory sync of a later one).
+#[cfg(not(loom))]
 pub(crate) fn reset_rollover() {
     ROLLOVER.with(|c| c.set(Rollover::Idle));
 }
@@ -100,7 +101,7 @@ impl Check {
             name.unwrap_or("the directory, not right after a new WAL segment's header sync")
         );
         #[cfg(not(debug_assertions))]
-        let _ = op;
+        let _ = (op, name);
     }
 }
 

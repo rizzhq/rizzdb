@@ -171,8 +171,10 @@ Two tiers. The commands are in `AGENTS.md`.
 - **Per push:** format, clippy, the lint script and the fast test profile (`ci`), a few minutes.
   CI runs the same on every code push.
 - **Full, at a work item's done gate and at phase close:** the whole suite in the default,
-  tiny-LSM and column-primary configurations, doctests, loom and warning-free docs. In CI this
-  is the hand-started matrix.
+  tiny-LSM and column-primary configurations, doctests, loom (warning-free), clippy on the
+  release profile and warning-free docs. In CI this is the hand-started matrix.
+- **When `scripts/` changes:** the script lint (`scripts/check-scripts.sh`); in CI its own
+  workflow (P2 decision log row 79).
 
 And always:
 

@@ -594,6 +594,7 @@ impl LsmColumnScan {
             counted_local: false,
         });
         g.pos = 0;
+        #[cfg(debug_assertions)]
         let gi = g.g;
         self.stats.scan.groups_loaded += 1;
         self.stats.blocks_read += 1;

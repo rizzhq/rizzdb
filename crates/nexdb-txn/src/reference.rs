@@ -441,6 +441,7 @@ impl RefAuthority {
 #[cfg(test)]
 impl RefAuthority {
     /// **Tests:** the table's definition.
+    #[cfg(not(loom))]
     pub(crate) fn def(&self) -> &TableDef {
         &self.def
     }

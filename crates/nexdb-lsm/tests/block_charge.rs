@@ -286,6 +286,7 @@ fn group_run_of(n: u64, group_entries: usize) -> (SimVfs, nexdb_lsm::RunHandle) 
 /// variant (key arrays, kinds with their rank, slots with their validity rank), within the
 /// `Arc` headers' bytes the charge leaves out.
 #[test]
+#[cfg(debug_assertions)] // `read_chunk_unaccounted` exists in debug builds only
 fn chunk_charge_matches_its_allocation() {
     use nexdb_lsm::group::ChunkId;
     // A deep group of 65 536 entries (plus versions): its ranks (4 bytes per 512) are about

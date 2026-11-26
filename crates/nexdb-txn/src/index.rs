@@ -1429,7 +1429,7 @@ impl IndexWriter {
 
     /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
     /// [`IndexRoot::heap_bytes`] plus [`Self::tables_bytes`]. O(values + chunks).
-    #[cfg_attr(not(test), allow(dead_code))] // tests
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
     pub(crate) fn heap_bytes(&self) -> usize {
         self.root.heap_bytes() + self.tables_bytes()
     }
@@ -1451,7 +1451,7 @@ impl IndexWriter {
     }
 
     /// The root the writer would publish (the checkpoint's index file source).
-    #[cfg_attr(not(test), allow(dead_code))] // tests
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
     pub(crate) fn root(&self) -> &IndexRoot {
         &self.root
     }
@@ -1470,7 +1470,7 @@ pub(crate) struct LoadedIndexWriter {
     writer: IndexWriter,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // `apply_replay`, `heap_bytes`, `root`: tests
+#[cfg_attr(any(not(test), loom), allow(dead_code))] // `apply_replay`, `heap_bytes`, `root`: tests
 impl LoadedIndexWriter {
     /// A writer reconstructed from a decoded index file (Phase 14, "Index file", load): codes
     /// interned in value order, the bitmaps and D taken over, then the **inversion**: a row
@@ -1836,7 +1836,7 @@ impl IndexWriter {
 
 /// The root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the indexed value
 /// of every live row): exact bits, D empty (test fixtures and oracles).
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 pub(crate) fn exact_root<'a>(
     lower: Timestamp,
     rows: impl IntoIterator<Item = (u64, &'a Value)>,
@@ -1876,10 +1876,10 @@ pub(crate) enum SettlePath {
     /// Point reads up to `max(work_batch, rows / 64)` rows, else one ordered scan.
     Auto,
     /// Point reads (tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), loom), allow(dead_code))]
     Points,
     /// One ordered scan (tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), loom), allow(dead_code))]
     Scan,
 }
 
@@ -1983,7 +1983,7 @@ pub(crate) struct IndexBuild {
     limit: u32,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 impl IndexBuild {
     /// The handover build of index `i` of `e` (tests: a fresh build to compare with).
     pub(crate) fn for_tests(e: &EngineInner, i: IndexId) -> Self {

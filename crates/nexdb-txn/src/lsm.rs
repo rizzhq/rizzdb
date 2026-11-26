@@ -1738,7 +1738,7 @@ impl LsmAuthority {
     }
 
     /// **Tests:** [`LsmAuthority::freeze_at`] the last applied commit.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn freeze(&self) -> bool {
         self.freeze_at(Timestamp::new(self.applied.load(Ordering::Relaxed)))
     }
@@ -2908,7 +2908,7 @@ impl LsmAuthority {
 
     /// **Test oracle** (item A10c): `multi_get`'s answer by the per-key path
     /// (`multi_point_read_projected`, then `chunked::shape`), the path before the gather.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn multi_get_per_key(
         &self,
         ts: Timestamp,
