@@ -59,8 +59,9 @@ pub fn checkpoint_name(ts: Timestamp) -> String {
     format!("checkpoint-{:020}.ckpt", ts.get())
 }
 
-/// Sets the format byte (byte 7) of a format 8 manifest file to `format` (Phase 29a: a byte
-/// patcher; any format byte but 8 is refused on the magic alone, CRC or not).
+/// Sets the format byte (byte 7) of a format 8 manifest file to `format`, leaving every other
+/// byte (Phase 29a: a byte patcher; a format byte 1 to 7 or above 8 is refused on the magic
+/// alone, CRC or not; 0 only with a valid CRC over the whole file, [`seal_manifest_crc`]).
 ///
 /// # Panics
 ///
@@ -72,6 +73,19 @@ pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
         "this binary writes format 8"
     );
     data[7] = format;
+}
+
+/// Recomputes the CRC over the whole file but its last four bytes into those bytes: the
+/// trailer manifest formats 0 to 7 ended in (Phase 29a: a manifest whose byte 7 is 0 is
+/// `UnsupportedFormat` only with this CRC valid, else a torn file).
+///
+/// # Panics
+///
+/// If `data` is shorter than four bytes.
+pub fn seal_manifest_crc(data: &mut [u8]) {
+    let at = data.len() - 4;
+    let crc = crc32c::crc32c(&data[..at]);
+    data[at..].copy_from_slice(&crc.to_le_bytes());
 }
 
 /// Sets the format byte (byte 7) of a WAL segment's header to `format` and recomputes the

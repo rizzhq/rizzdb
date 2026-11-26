@@ -1050,10 +1050,11 @@ fn assert_refused_by_both(
 /// The manifest format bytes of the table test: every older one, and newer ones.
 const OTHER_MANIFEST_FORMATS: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 255];
 
-/// Phase 29a, table row 1 (log level): the newest manifest's format byte patched to any value
-/// but 8, alone or above an older valid manifest, is `UnsupportedFormat` at `open` on the magic
-/// alone (never a fallback to the older manifest, never a torn file); `create` says
-/// `DatabaseExists` for an older format and returns the error for a newer one; nothing changes.
+/// Phase 29a, table row 1 (log level): the newest manifest's format byte patched to 1–7, 9 or
+/// 255 (CRC left invalid), or to 0 with a valid CRC over the whole file, alone or above an
+/// older valid manifest, is `UnsupportedFormat` at `open` (never a fallback to the older
+/// manifest, never a torn file); `create` says `DatabaseExists` for an older format and returns
+/// the error for a newer one; nothing changes.
 #[test]
 fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
     // The fixture with its copy above opens: the refusals below are the format byte's.
@@ -1070,6 +1071,9 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
             }
             rewrite(&vfs, &name, |data| {
                 nexdb_log::testing::rewrite_manifest_format(data, found);
+                if found == 0 {
+                    nexdb_log::testing::seal_manifest_crc(data);
+                }
             });
             let refused = |e: &Error| {
                 matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 8 }
@@ -1089,6 +1093,90 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
                 true,
             );
         }
+    }
+}
+
+/// The torn manifests of the byte-7-0 row, from a real manifest's bytes: the magic's first five
+/// bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the 7-byte prefix matches
+/// with byte 7 = 0) at lengths 8, 512 and the real manifest's, and the real manifest with byte
+/// 7 = 0 and its CRC left invalid.
+fn torn_byte_7_0_manifests(real: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut cases = Vec::new();
+    for len in [8, 512, real.len()] {
+        let mut bytes = nexdb_log::manifest::MANIFEST_V8_MAGIC[..5].to_vec();
+        bytes.resize(len, 0);
+        cases.push((format!("magic's first five bytes, zeros to {len}"), bytes));
+    }
+    let mut bytes = real.to_vec();
+    nexdb_log::testing::rewrite_manifest_format(&mut bytes, 0);
+    cases.push(("byte 7 = 0, CRC invalid".to_owned(), bytes));
+    cases
+}
+
+/// Phase 29a, table row 2 (log level; the contract change of 2026-11-26): a manifest whose
+/// byte 7 is 0 keeps the CRC-first rule of formats 0–7, so a torn one is a torn file as before
+/// the phase. Above a valid manifest it is skipped: `open` recovers the state it recovers
+/// without it, twice, and `create` says `DatabaseExists`. Alone, the directory gets the
+/// pre-phase outcome: with the WAL's data, `ManifestMissing` at `open` and `DatabaseExists` at
+/// `create`, nothing changed; with no data (a header-only segment and `<1>.sys`),
+/// `NotADatabase` at `open`, nothing changed, and `create` removes the leftovers (the torn
+/// manifest among them) and bootstraps.
+#[test]
+fn a_torn_manifest_whose_format_byte_is_0_is_a_torn_file() {
+    let real = {
+        let vfs = current_fixture();
+        vfs.open(&manifest_name(1)).unwrap().read_all().unwrap()
+    };
+    let expected = model(&history().records, 18);
+    for (case, bytes) in torn_byte_7_0_manifests(&real) {
+        // Above the fixture's valid manifest 1.
+        let vfs = current_fixture();
+        put_file(&vfs, &manifest_name(2), &bytes);
+        for _ in 0..2 {
+            let db = open(&vfs).unwrap_or_else(|e| panic!("{case}: open: {e:?}"));
+            assert_eq!(db.state(), &expected, "{case}");
+        }
+        assert!(
+            matches!(
+                MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
+                Err(Error::DatabaseExists)
+            ),
+            "{case}"
+        );
+
+        // Alone, with the WAL's data.
+        let vfs = current_fixture();
+        vfs.remove(&manifest_name(1)).unwrap();
+        put_file(&vfs, &manifest_name(2), &bytes);
+        assert_refused_by_both(
+            &vfs,
+            &format!("{case}, alone"),
+            |e| matches!(e, Error::ManifestMissing),
+            |e| matches!(e, Error::DatabaseExists),
+            true,
+        );
+
+        // Alone, without data.
+        let vfs = empty_database();
+        vfs.remove(&manifest_name(1)).unwrap();
+        put_file(&vfs, &manifest_name(2), &bytes);
+        let files = snapshot(&vfs);
+        assert!(
+            matches!(open(&vfs), Err(Error::NotADatabase)),
+            "{case}, alone, no data"
+        );
+        assert_eq!(snapshot(&vfs), files, "{case}: open changed the directory");
+        drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
+        assert_eq!(
+            vfs.list().unwrap(),
+            vec![
+                file_name(FileId(1), FileKind::System),
+                manifest_name(1),
+                segment_name(Timestamp::new(1)),
+            ],
+            "{case}: the leftovers removed, a new database"
+        );
+        assert_eq!(open(&vfs).unwrap().state(), &DurableState::default());
     }
 }
 

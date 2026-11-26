@@ -1,8 +1,9 @@
 //! Manifest files: format 8 (format generation C; ADR 0036, Phase 26 spec, "Manifest v8"), a
 //! snapshot frame in format 2's layout (Phase 13a spec, "Manifest format 2"; ADR 0012, ADR 0018
 //! as amended) with a per-file salt, followed by edit frames ([`ManifestEdit`]). A file with the
-//! manifest magic and any other format byte, older or newer, is refused on the magic alone
-//! with `Error::UnsupportedFormat` (Phase 29a; ADR 0036 and 0018 as amended), never read.
+//! manifest magic and a format byte 1 to 7 or above 8, older or newer, is refused on the magic
+//! alone with `Error::UnsupportedFormat` (Phase 29a; ADR 0036 and 0018 as amended), never read;
+//! format byte 0 is refused so only with a valid CRC over the whole file, else it is torn.
 //! "Format 2" below names the layout of the snapshot's body, which format 8 keeps.
 //!
 //! A manifest is `MANIFEST-<n:020>`, and recovery uses the highest-numbered file whose snapshot
@@ -488,9 +489,10 @@ pub enum ManifestDecode {
     /// Phase 26 finding M9).
     Corrupted(String),
     /// A manifest this binary does not read, with the error recovery returns: the manifest
-    /// magic with a format byte other than 8, older or newer, is
-    /// [`Error::UnsupportedFormat`] on the magic alone, with no CRC check (Phase 29a; ADR 0036
-    /// and 0018 as amended: an older magic is never a fallback and never a leftover); a
+    /// magic with a format byte 1 to 7 or above 8, older or newer, is
+    /// [`Error::UnsupportedFormat`] on the magic alone, with no CRC check, and with format byte
+    /// 0 only when the CRC over the whole file is valid (Phase 29a; ADR 0036 and 0018 as
+    /// amended: an older magic 1–7 is never a fallback and never a leftover); a
     /// CRC-valid format 8 snapshot with an entry of an unknown kind or `kind_version`, or an
     /// edit with an unknown payload version or op, is a newer binary's (`Error::Unsupported`).
     /// Recovery must not fall back past either (an older manifest may name files the newer one
@@ -502,12 +504,24 @@ impl ManifestV2 {
     /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (Phase
     /// 26 spec, "Recovery of a manifest", steps 1–5; Phase 29a: one format check, on byte 7 of
     /// the magic).
+    ///
+    /// With the 7-byte magic prefix, a format byte 1 to 7 or above 8 is `UnsupportedFormat` on
+    /// the magic alone, CRC or not: an older format is never a fallback or a leftover. Format
+    /// byte 0 keeps the rule formats 0 to 7 had before Phase 29a, the CRC over the whole file
+    /// first: a mismatch is `Invalid` (torn), only a CRC-valid file is `UnsupportedFormat {
+    /// found: 0 }`. The magic's bytes 5 and 6 are zero, so a file whose first bytes were
+    /// written and whose rest reads as zeros has the prefix and byte 7 = 0; refusing it would
+    /// leave a database unopenable after a crash that tore its newest manifest (contract change
+    /// of 2026-11-26).
     pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
         if data.len() > MAX_MANIFEST_LEN {
             return ManifestDecode::Corrupted(format!("length {} above 64 MiB", data.len()));
         }
         if data.len() < 8 || data[..7] != MANIFEST_V8_MAGIC[..7] {
             return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
+        }
+        if data[7] == 0 && check_crc(data).is_none() {
+            return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
         }
         if data[7] != MANIFEST_V8_MAGIC[7] {
             return ManifestDecode::Unsupported(Error::UnsupportedFormat {
@@ -690,9 +704,10 @@ fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -> Option<St
 /// `CheckpointCorrupted` naming the file if the highest file with a CRC-valid snapshot is
 /// [`ManifestDecode::Corrupted`] (a broken snapshot, an invalid edit, a hole, a broken final
 /// manifest, a file above [`MAX_MANIFEST_LEN`]): never a fallback. `UnsupportedFormat` if a
-/// manifest numbered above every valid one has the manifest magic with a format byte other
-/// than 8, and `Unsupported` if a newer binary wrote one ([`ManifestDecode::Unsupported`],
-/// naming it); I/O errors.
+/// manifest numbered above every valid one has the manifest magic with a format byte 1 to 7 or
+/// above 8 (or 0 with a valid CRC over the whole file, [`ManifestV2::decode_outcome`]), and
+/// `Unsupported` if a newer binary wrote one ([`ManifestDecode::Unsupported`], naming it); I/O
+/// errors.
 pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<ManifestV2>> {
     let mut manifests: Vec<_> = names
         .iter()

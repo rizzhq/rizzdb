@@ -1240,8 +1240,8 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
     mark(probe.as_ref(), Phase::Create);
     let names = vfs.list()?;
     // A valid manifest first (cheap); a manifest of an older format (Phase 29a: on the magic
-    // alone) counts as a database too. Only a manifest-less directory reads the WAL segments
-    // (`holds_data`).
+    // alone, format byte 0 only CRC-valid) counts as a database too. Only a manifest-less
+    // directory reads the WAL segments (`holds_data`).
     match newest_valid_manifest(vfs.as_ref(), &names) {
         Ok(Some(_)) => return Err(Error::DatabaseExists),
         Ok(None) => {}
