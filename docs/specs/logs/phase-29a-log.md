@@ -285,6 +285,90 @@ checks only** until GitHub Actions starts jobs again (row 81).
   fixed here (`wal.rs` is under review); without `nexdb-log` the documentation builds
   warning-free. The other full-tier commands were not run (the batch's done gate).
 
+- **2026-11-26, item 10, part A (`Bands::from_decoded`).** Commit `b3699c1`.
+  `Bands::decoded` (unchecked) is replaced by `Bands::from_decoded(bounds) -> Result<Bands>`:
+  1 to 255 bounds, all of one `Value` variant (`std::mem::discriminant`, so no type-dispatch
+  name outside the dispatch point), strictly ascending in `Value` order. That is the comparison
+  `Bands::check` uses (`w[0] >= w[1]` on `Value`), and every bandable type admits one variant
+  (`Decimal` of one scale, which the derived order compares by units; floats are not
+  bandable), so every list `Bands::new` accepts is accepted: `band_of_equals_a_linear_search`
+  now asserts `from_decoded(bands.bounds()) == bands` for the four bandable types. No persisted
+  valid list is newly refused. The typed check stays in `IndexDef::validate`. Errors are
+  `InvalidSchema`; the WAL codec maps them to its decode error `band bounds of column C: …`
+  (the reader's `WalCorrupted`), the index-file reader to `X11: position P: band bounds: …`
+  (`CheckpointCorrupted`). The codec's round-trip strategy generates 1–3 ascending values of
+  one variant (a `BTreeSet` filtered to its first value's variant). `state.rs` (the only
+  `nexdb-log` file touched besides `codec.rs`): the replay-validation test's unsorted case
+  moved to the decoder test; it now uses well-formed `Date` bounds on the `Int64` column.
+  - Tests (written first; with a non-checking stub all three failed, then passed):
+    `bands::tests::from_decoded_checks_count_order_and_variant` (empty, 256, unsorted,
+    duplicate, mixed variants, `Null` with `Int64`; 255 accepted; type-free acceptance of a
+    text list and of mixed decimal scales, refused by `admits`),
+    `codec::tests::invalid_band_bounds_fail_at_decode` (unsorted, duplicate, mixed variants;
+    255 bounds decode), new cases in `index_file::tests::banded_positions_x5_x6_and_x11`
+    (unsorted, duplicate, mixed). Interpretation: an empty or a 256-entry list cannot be fed to
+    either decoder (the count is a `u8` and 0 means unbanded), so those two cases are tested on
+    `from_decoded` only.
+  - Checks before the push: fmt, clippy, `check-disallowed.sh`, `--profile ci` 1 268/1 268.
+    `count-lines.sh` at `b3699c1`: production 56 692, support 2 816, test 68 370 (`nexdb-core`
+    production 3 311).
+- **2026-11-26, item 10, part B (`Column` private fields): stopped by the performance guard,
+  not pushed.** The implementation is complete locally and kept as a patch for the
+  coordinator (not in the repository): `data` and `validity` private; `data()`, `validity()`,
+  `into_parts()` (`#[inline]`); `Column::typed` and `Column::new` check in every build, by an
+  unconditional panic (they return `Self` and every caller builds from engine data; the
+  message names the mismatch), that the variant stores the type and the lengths agree;
+  `Column::from_parts(t, data, validity) -> Result<Column>` (`InvalidValue`) for decoders,
+  with no caller yet (every decoder appends through `append_with`); `append_with` checks the
+  variant and both lengths once after `f`. One helper beyond the spec's list:
+  `ColumnVec::push_value(&mut self, &Value) -> bool` (the body of `Column::push`, which now
+  calls it), so a decoder inside `append_with` can push a text or NULL value. Access sites
+  changed (accessor, `append_with`, `push_value` uses): `nexdb-lsm` 25, `nexdb-query` 21,
+  `nexdb-txn` 7, `nexdb-bench` 4, `nexdb-column` 1, `tests/model` 1; `ValueChunk::get`,
+  `decode_range`, `select_i64` and `gather` each wrap their existing body in one
+  `append_with`. 16 files, +411/−191. Verified on the patch: fmt, clippy (debug and release),
+  `check-disallowed.sh`, `--profile ci` 1 274/1 274, the full-profile differentials
+  (`-E 'test(/differential|matches_the_model|matches_model|equals/)'`) 44/44; a mutation that
+  disables the length rule fails the four new length tests.
+  - **Timing.** Binaries: `cargo build --release -p nexdb-bench`, "before" at `b3699c1`, "after"
+    with the patch. Database loaded once by the before binary:
+    `nexdb-experiment eshop-analytics --dir D --lines 1000000` (no CSV, no DuckDB). Each run:
+    `nexdb-experiment eshop-analytics --dir D --lines 1000000 --reuse`, its "warm median of 5"
+    of Q2 and Q3 (ms). Runs interleaved (the first four sets before-then-after, the rest ABBA),
+    later sets under `nice -n -20`. The 4-vCPU host ran review jobs throughout (load 3.5–9.7).
+    Per set: min/median/max over the runs, the median difference, and the median of the paired
+    after/before ratios. "after" is a variant where named: `same` is the before binary again
+    (A/A control); `v0` is the patch without its `encoding.rs` change (fields made `pub` for the
+    build); `v2` puts only the FOR fast path in its own `append_with`; `v7` also hoists the FOR
+    base out of the unpack loop; `v8` moves `decode_range`'s body into a method the closure
+    calls.
+
+    | Set | Runs | Q2 before | Q2 after | Q2 Δ median, paired | Q3 before | Q3 after | Q3 Δ median, paired |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | patch, BA | 5 | 11.80/14.33/17.34 | 12.71/17.02/19.69 | +18.8 %, 1.135 | 8.26/11.12/13.00 | 9.32/12.69/15.00 | +14.1 %, 1.154 |
+    | patch, BA | 15 | 9.88/15.94/20.41 | 9.55/13.25/21.43 | −16.9 %, 0.892 | 7.83/13.06/15.70 | 8.38/9.97/17.28 | −23.6 %, 0.829 |
+    | patch, BA | 41 | 7.87/12.19/22.50 | 8.94/12.94/26.76 | +6.1 %, 1.055 | 6.61/10.65/17.86 | 6.68/10.24/22.04 | −3.9 %, 0.881 |
+    | patch, ABBA | 61 | 7.53/10.84/16.25 | 7.91/10.82/19.14 | −0.2 %, 1.022 | 6.97/8.69/14.32 | 6.10/8.71/14.63 | +0.3 %, 1.005 |
+    | patch, ABBA | 61 | 7.84/11.99/19.58 | 8.15/13.14/21.08 | +9.5 %, 1.045 | 6.16/10.28/16.58 | 6.26/10.14/16.57 | −1.3 %, 0.997 |
+    | patch, ABBA (protocol size) | 5 | 9.67/10.66/10.78 | 10.30/12.37/17.93 | +16.0 %, 1.160 | 8.15/8.47/9.68 | 8.32/8.77/12.36 | +3.6 %, 1.036 |
+    | patch, ABBA, nice | 101 | 7.28/9.77/20.71 | 8.15/10.03/17.43 | +2.6 %, 1.040 | 5.74/7.42/13.98 | 6.08/7.55/15.18 | +1.8 %, 1.028 |
+    | patch, ABBA, nice | 101 | 7.38/9.90/24.18 | 7.49/10.33/21.60 | +4.4 %, 1.035 | 6.26/7.82/19.86 | 6.18/7.72/15.47 | −1.2 %, 0.989 |
+    | same (A/A), nice | 101 | 7.30/10.01/24.82 | 7.24/10.09/22.23 | +0.8 %, 1.005 | 5.77/7.84/18.48 | 5.87/8.04/18.82 | +2.6 %, 1.014 |
+    | v0, nice | 101 | 7.27/9.99/25.59 | 7.14/9.66/25.19 | −3.3 %, 0.990 | 5.71/7.36/14.40 | 5.63/7.39/21.79 | +0.5 %, 1.007 |
+    | v0, nice | 101 | 7.48/10.17/19.38 | 7.31/9.76/20.57 | −4.1 %, 0.982 | 6.13/7.78/17.16 | 5.68/7.70/15.84 | −1.1 %, 0.986 |
+    | v2, nice | 101 | 7.45/10.00/23.39 | 8.13/10.43/28.83 | +4.2 %, 1.063 | 5.70/7.88/24.19 | 5.56/7.80/19.61 | −0.9 %, 0.987 |
+    | v7, nice (load 9.7) | 101 | 7.40/11.00/27.32 | 8.23/12.03/35.64 | +9.3 %, 1.105 | 5.93/8.38/21.45 | 5.96/8.76/23.48 | +4.6 %, 1.030 |
+    | v8, nice | 101 | 8.48/10.74/19.92 | 7.68/10.86/26.10 | +1.1 %, 1.014 | 5.86/8.55/17.87 | 5.81/8.56/18.83 | +0.1 %, 1.016 |
+    | v8, nice | 101 | 7.42/10.43/19.09 | 7.87/10.96/22.34 | +5.1 %, 1.046 | 5.62/8.22/15.84 | 5.97/8.34/16.98 | +1.5 %, 1.004 |
+
+    Reading: a 5-run median on this host moves by ±15–20 % between identical sets, so the
+    protocol's figure cannot resolve 3 %. Over the 101-run sets Q3 is level, and Q2 with the
+    `encoding.rs` change (patch, v2, v8) is 1–5 % slower by median and 1.4–6 % by paired ratio,
+    while `v0` (everything else of the patch) is level or faster and the A/A control is
+    within 1 %. The guard's stop applies (the protocol set and several large sets are above
+    3 % for Q2); part B is not pushed, and the coordinator decides (a quiet host, or accepting
+    the figure).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer

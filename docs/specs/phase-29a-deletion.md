@@ -327,7 +327,7 @@ lines are net (negative = removed).
 | 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Pending | |
 | 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Pending | |
 | 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Pending | |
-| 10 | `Bands::from_decoded`; `Column` private fields (about 90 access sites) | Criterion 6 | +150 / +80 | — | Pending | |
+| 10 | `Bands::from_decoded`; `Column` private fields (about 90 access sites) | Criterion 6 | +150 / +80 | — | Pending (`Bands` part done; `Column` part stopped by the timing guard, log) | `b3699c1` |
 
 Review batches: items 2–3 at `ultra` (an on-disk format trust boundary; run as `max`, row
 84); 4–6 at `high`; 7–9 at `high`; 10 with 1 at `high`. Each batch's done gate is one run of
