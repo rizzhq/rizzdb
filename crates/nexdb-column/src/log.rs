@@ -38,20 +38,6 @@ fn set_bit(words: &[AtomicU64], i: usize) {
     words[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
 }
 
-/// Number of set bits among the first `n`.
-fn count_bits(words: &[AtomicU64], n: usize) -> u64 {
-    let full = n / 64;
-    let mut count: u64 = words[..full]
-        .iter()
-        .map(|w| u64::from(w.load(Ordering::Relaxed).count_ones()))
-        .sum();
-    if !n.is_multiple_of(64) {
-        let mask = (1u64 << (n % 64)) - 1;
-        count += u64::from((words[full].load(Ordering::Relaxed) & mask).count_ones());
-    }
-    count
-}
-
 /// Words per [`RowSet`] page (64 rows each): 256 rows in production, 64 in this crate's tests
 /// and loom models, so test histories span several pages.
 const ROW_PAGE_WORDS: usize = if cfg!(any(test, loom)) { 1 } else { 4 };
@@ -239,8 +225,6 @@ pub(crate) struct Chunk {
     ts: Box<[AtomicU64]>,
     /// Bit per entry: 1 = row image, 0 = tombstone.
     put: Box<[AtomicU64]>,
-    /// Bit per entry: the row had an older entry in this generation.
-    shadows: Box<[AtomicU64]>,
     columns: Box<[ChunkColumn]>,
 }
 
@@ -251,7 +235,6 @@ impl Chunk {
             row: atomics(entries),
             ts: atomics(entries),
             put: atomics(words),
-            shadows: atomics(words),
             columns: (0..columns)
                 .map(|_| ChunkColumn {
                     values: atomics(entries),
@@ -271,11 +254,6 @@ impl Chunk {
 
     pub(crate) fn put(&self, i: usize) -> bool {
         bit(&self.put, i)
-    }
-
-    /// Shadowing entries among the first `n`.
-    pub(crate) fn shadows_below(&self, n: usize) -> u64 {
-        count_bits(&self.shadows, n)
     }
 
     /// The raw value of column `c` (`None`: NULL).
@@ -431,10 +409,6 @@ pub struct DeltaWriter {
     value_bytes: usize,
     /// Rows with an entry in this generation (published with the root).
     rows: RowSet,
-    /// Per full chunk, the cumulative number of shadowing entries (leading 0).
-    shadow_prefix: Arc<[u64]>,
-    /// Shadowing entries in the chunk being filled.
-    shadows_open: u64,
     last_ts: Timestamp,
     seals: SealStats,
     /// Raw values of the entry being appended.
@@ -471,8 +445,6 @@ impl DeltaWriter {
             json: ArenaWriter::new(chunk_entries),
             value_bytes: 0,
             rows: RowSet::default(),
-            shadow_prefix: Arc::new([0]),
-            shadows_open: 0,
             last_ts: Timestamp::ZERO,
             seals: SealStats::default(),
             scratch: Vec::new(),
@@ -564,17 +536,9 @@ impl DeltaWriter {
             }
         }
         // Before the root covering this entry is published (`RowSet` publication rule).
-        if !self.rows.insert(row) {
-            set_bit(&chunk.shadows, i);
-            self.shadows_open += 1;
-        }
+        self.rows.insert(row);
         self.len += 1;
         self.tail.push((row, ts.get(), index));
-        if self.len.is_multiple_of(ce) {
-            let total = self.shadow_prefix.last().copied().unwrap_or(0) + self.shadows_open;
-            self.shadow_prefix = self.shadow_prefix.iter().copied().chain([total]).collect();
-            self.shadows_open = 0;
-        }
         if self.tail.len() >= self.tail_bound {
             self.seal();
         }
@@ -604,7 +568,6 @@ impl DeltaWriter {
             text_len: self.text.len,
             json: self.json.arena.clone(),
             json_len: self.json.len,
-            shadow_prefix: self.shadow_prefix.clone(),
             rows: self.rows.clone(),
             value_bytes: self.value_bytes,
         }
