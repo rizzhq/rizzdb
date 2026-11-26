@@ -374,9 +374,12 @@ pub trait ApplySink: Send + Sync {
 
     /// Phase 23: whether a sequence was ever allocated (the test-only empty index create's
     /// O(1) emptiness check; an aborted insert counts, ADR 0019: no scan; only with the
-    /// `testing` feature).
+    /// `testing` feature). Default: `true` (a storage that cannot tell refuses the empty
+    /// create).
     #[cfg(feature = "testing")]
-    fn sequence_allocated(&self) -> bool;
+    fn sequence_allocated(&self) -> bool {
+        true
+    }
 
     /// Phase 23: whether this storage holds ordered indexes ([`ApplySink::index_added`]
     /// succeeds for an ordered definition). The DDL checks it before its append (review of
@@ -566,9 +569,14 @@ pub trait TableProbe: Send + Sync {
     ///
     /// # Errors
     ///
-    /// The first error of a chunk read.
+    /// The first error of a chunk read. Default: `Unsupported` (a table that cannot list its
+    /// rows).
     #[cfg(feature = "testing")]
-    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>>;
+    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        Err(Error::Unsupported {
+            message: "TableProbe::latest on this table".into(),
+        })
+    }
 
     /// P0's `changed_after`: whether row `id` has a version committed after `ts`; `None` if
     /// the table cannot answer it. Kept for the debug cross-check of the recent-change table
