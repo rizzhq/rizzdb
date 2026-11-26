@@ -61,8 +61,8 @@ impl RowNode {
 }
 
 /// Bytes of one inner node and one page (slots plus the `Arc` counts).
-pub(crate) const INNER_BYTES: usize = NODE_SLOTS * std::mem::size_of::<SetOnce<RowNode>>() + 16;
-pub(crate) const PAGE_BYTES: usize = ROW_PAGE_WORDS * 8 + 16;
+pub(super) const INNER_BYTES: usize = NODE_SLOTS * std::mem::size_of::<SetOnce<RowNode>>() + 16;
+pub(super) const PAGE_BYTES: usize = ROW_PAGE_WORDS * 8 + 16;
 
 /// The rows with an entry in one generation: a bit per row sequence, in a radix tree of
 /// set-once slots that are never reallocated: inner nodes of `NODE_SLOTS` child slots over
@@ -84,7 +84,7 @@ pub(crate) const PAGE_BYTES: usize = ROW_PAGE_WORDS * 8 + 16;
 /// tree it was cloned with; later roots are new nodes it does not see) means no entry below
 /// `len`.
 #[derive(Clone, Default)]
-pub(crate) struct RowSet {
+pub(super) struct RowSet {
     root: Option<RowNode>,
     /// Inner levels above the pages (0 while `root` is `None`).
     height: u32,
@@ -156,7 +156,7 @@ impl RowSet {
     }
 
     /// Whether `row` may have an entry (see the publication rule). O(height), in any order.
-    pub(crate) fn contains(&self, row: u64) -> bool {
+    pub(super) fn contains(&self, row: u64) -> bool {
         let Some(mut node) = self.root.clone() else {
             return false;
         };
@@ -180,25 +180,25 @@ impl RowSet {
 
     /// Heap bytes of the inner nodes and pages (an estimate: slot sizes and `Arc` counts, no
     /// allocator overhead).
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub(super) fn heap_bytes(&self) -> usize {
         self.inner * INNER_BYTES + self.pages * PAGE_BYTES
     }
 
     /// Number of pages allocated (tests).
     #[cfg(test)]
-    pub(crate) fn pages(&self) -> usize {
+    pub(super) fn pages(&self) -> usize {
         self.pages
     }
 
     /// Number of inner nodes allocated (tests).
     #[cfg(test)]
-    pub(crate) fn inner_nodes(&self) -> usize {
+    pub(super) fn inner_nodes(&self) -> usize {
         self.inner
     }
 
     /// Inner levels of the tree (tests).
     #[cfg(test)]
-    pub(crate) fn height(&self) -> u32 {
+    pub(super) fn height(&self) -> u32 {
         self.height
     }
 }
@@ -206,14 +206,14 @@ impl RowSet {
 /// One column of a chunk: typed values as `u64` (Int64 `as u64`, Float64 `to_bits`, Bool 0/1,
 /// Text an index into the generation's string arena, Json an index into its JSON arena) and a
 /// validity bit per entry.
-pub(crate) struct ChunkColumn {
+pub(super) struct ChunkColumn {
     values: Box<[AtomicU64]>,
     valid: Box<[AtomicU64]>,
 }
 
 /// A fixed-size block of log entries, never reallocated. Slots are written once by the single
 /// writer (Relaxed) before the root that covers them is published.
-pub(crate) struct Chunk {
+pub(super) struct Chunk {
     /// `RowId.sequence`.
     row: Box<[AtomicU64]>,
     /// Commit timestamp.
@@ -239,20 +239,20 @@ impl Chunk {
         }
     }
 
-    pub(crate) fn row(&self, i: usize) -> u64 {
+    pub(super) fn row(&self, i: usize) -> u64 {
         self.row[i].load(Ordering::Relaxed)
     }
 
-    pub(crate) fn ts(&self, i: usize) -> u64 {
+    pub(super) fn ts(&self, i: usize) -> u64 {
         self.ts[i].load(Ordering::Relaxed)
     }
 
-    pub(crate) fn put(&self, i: usize) -> bool {
+    pub(super) fn put(&self, i: usize) -> bool {
         bit(&self.put, i)
     }
 
     /// The raw value of column `c` (`None`: NULL).
-    pub(crate) fn value(&self, c: usize, i: usize) -> Option<u64> {
+    pub(super) fn value(&self, c: usize, i: usize) -> Option<u64> {
         let col = &self.columns[c];
         bit(&col.valid, i).then(|| col.values[i].load(Ordering::Relaxed))
     }
@@ -628,7 +628,7 @@ impl DeltaWriter {
 }
 
 /// The raw value of a `Float64` as a canonical float.
-pub(crate) fn float_of(raw: u64) -> F64 {
+pub(super) fn float_of(raw: u64) -> F64 {
     F64::new(f64::from_bits(raw))
 }
 

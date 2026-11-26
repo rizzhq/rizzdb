@@ -6,7 +6,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 /// One indexed log entry: `(row sequence, commit ts, entry index)`.
-pub(crate) type RunEntry = (u64, u64, u32);
+pub(super) type RunEntry = (u64, u64, u32);
 
 /// The entries of a contiguous slice of the log, sorted by `(row, ts, entry index)`.
 #[derive(Debug)]
@@ -17,12 +17,12 @@ pub struct SortedRun {
 }
 
 impl SortedRun {
-    pub(crate) fn new(entries: Box<[RunEntry]>, tier: u32) -> Self {
+    pub(super) fn new(entries: Box<[RunEntry]>, tier: u32) -> Self {
         debug_assert!(entries.windows(2).all(|w| w[0] < w[1]), "sorted, distinct");
         Self { entries, tier }
     }
 
-    pub(crate) fn entries(&self) -> &[RunEntry] {
+    pub(super) fn entries(&self) -> &[RunEntry] {
         &self.entries
     }
 
@@ -42,7 +42,7 @@ impl SortedRun {
     }
 
     /// The newest entry of `row` with `ts ≤ at`, if the run has one.
-    pub(crate) fn newest(&self, row: u64, at: u64) -> Option<RunEntry> {
+    pub(super) fn newest(&self, row: u64, at: u64) -> Option<RunEntry> {
         let p = self
             .entries
             .partition_point(|(r, ts, _)| (*r, *ts) <= (row, at));
@@ -69,9 +69,9 @@ impl Default for RunMergePolicy {
 /// A run merged outside every lock, to install with [`crate::memtable::DeltaWriter::install_merged_run`].
 #[derive(Debug)]
 pub struct MergedRun {
-    pub(crate) generation: u64,
-    pub(crate) inputs: Vec<Arc<SortedRun>>,
-    pub(crate) run: Arc<SortedRun>,
+    pub(super) generation: u64,
+    pub(super) inputs: Vec<Arc<SortedRun>>,
+    pub(super) run: Arc<SortedRun>,
 }
 
 impl MergedRun {
@@ -98,7 +98,7 @@ impl MergedRun {
 
 /// Visits the entries of sorted `sources` that pass `keep`, in `(row, ts, index)` order
 /// (k-way merge).
-pub(crate) fn merge_sorted(
+pub(super) fn merge_sorted(
     sources: &[&[RunEntry]],
     keep: impl Fn(&RunEntry) -> bool,
     mut visit: impl FnMut(RunEntry),
@@ -122,7 +122,7 @@ pub(crate) fn merge_sorted(
 }
 
 /// The first window of `fan_in` adjacent runs of one tier, merged (`None` if there is none).
-pub(crate) fn next_merge(
+pub(super) fn next_merge(
     runs: &[Arc<SortedRun>],
     generation: u64,
     policy: RunMergePolicy,

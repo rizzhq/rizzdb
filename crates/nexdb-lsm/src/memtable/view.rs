@@ -19,23 +19,23 @@ pub struct DeltaRoot {
     pub generation: u64,
     /// The column types of the entries.
     pub schema: Arc<MemSchema>,
-    pub(crate) chunk_entries: usize,
-    pub(crate) chunks: Arc<[Arc<Chunk>]>,
+    pub(super) chunk_entries: usize,
+    pub(super) chunks: Arc<[Arc<Chunk>]>,
     /// Entries published.
-    pub(crate) len: usize,
+    pub(super) len: usize,
     /// Index over the entries `[0, sealed)`, in log order.
-    pub(crate) runs: Arc<[Arc<SortedRun>]>,
-    pub(crate) sealed: usize,
+    pub(super) runs: Arc<[Arc<SortedRun>]>,
+    pub(super) sealed: usize,
     /// The strings of `Text` values, by code.
-    pub(crate) text: Arena<Arc<str>>,
-    pub(crate) text_len: usize,
-    pub(crate) json: Arena<Json>,
-    pub(crate) json_len: usize,
+    pub(super) text: Arena<Arc<str>>,
+    pub(super) text_len: usize,
+    pub(super) json: Arena<Json>,
+    pub(super) json_len: usize,
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
-    pub(crate) rows: RowSet,
+    pub(super) rows: RowSet,
     /// Bytes of the strings and JSON texts below the arenas' lengths.
-    pub(crate) value_bytes: usize,
+    pub(super) value_bytes: usize,
 }
 
 impl std::fmt::Debug for DeltaRoot {
@@ -56,32 +56,32 @@ impl DeltaRoot {
     }
 
     /// `(row sequence, ts)` of entry `i`.
-    pub(crate) fn entry(&self, i: usize) -> (u64, u64) {
+    pub(super) fn entry(&self, i: usize) -> (u64, u64) {
         let (chunk, j) = self.chunk(i);
         (chunk.row(j), chunk.ts(j))
     }
 
     /// Whether entry `i` is a row image (not a tombstone).
-    pub(crate) fn put(&self, i: usize) -> bool {
+    pub(super) fn put(&self, i: usize) -> bool {
         let (chunk, j) = self.chunk(i);
         chunk.put(j)
     }
 
     /// The raw value of column `c` of entry `i` (`None`: NULL).
-    pub(crate) fn raw(&self, c: usize, i: usize) -> Option<u64> {
+    pub(super) fn raw(&self, c: usize, i: usize) -> Option<u64> {
         let (chunk, j) = self.chunk(i);
         chunk.value(c, j)
     }
 
     /// The string of `Text` code `code`.
-    pub(crate) fn text(&self, code: u64) -> Arc<str> {
+    pub(super) fn text(&self, code: u64) -> Arc<str> {
         let i = usize::try_from(code).expect("string codes fit in usize");
         debug_assert!(i < self.text_len, "string {code} published");
         self.text.get(i)
     }
 
     /// The JSON value of arena index `raw`.
-    pub(crate) fn json_value(&self, raw: u64) -> Json {
+    pub(super) fn json_value(&self, raw: u64) -> Json {
         debug_assert!((raw as usize) < self.json_len, "JSON {raw} published");
         self.json.get(raw as usize)
     }
@@ -345,7 +345,7 @@ impl std::fmt::Debug for DeltaCursor {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
 
     use nexdb_core::{DataType, RowId};
@@ -355,7 +355,7 @@ pub(crate) mod tests {
     use crate::memtable::log::DeltaWriter;
     use crate::memtable::oracle::DeltaStore;
 
-    pub(crate) const TYPES: [DataType; 5] = [
+    pub(super) const TYPES: [DataType; 5] = [
         DataType::Int64,
         DataType::Text,
         DataType::Float64,
@@ -363,16 +363,16 @@ pub(crate) mod tests {
         DataType::Json,
     ];
 
-    pub(crate) fn id(n: u64) -> RowId {
+    pub(super) fn id(n: u64) -> RowId {
         RowId::new(n)
     }
 
-    pub(crate) fn ts(n: u64) -> Timestamp {
+    pub(super) fn ts(n: u64) -> Timestamp {
         Timestamp::new(n)
     }
 
     /// The schema of the five types.
-    pub(crate) fn schema() -> Arc<MemSchema> {
+    pub(super) fn schema() -> Arc<MemSchema> {
         Arc::new(MemSchema::new(&TYPES))
     }
 
@@ -396,16 +396,16 @@ pub(crate) mod tests {
     }
 
     /// A row of the five types; `text` as in `value_of`.
-    pub(crate) fn row(text: &'static str) -> impl Strategy<Value = Vec<Value>> {
+    pub(super) fn row(text: &'static str) -> impl Strategy<Value = Vec<Value>> {
         TYPES.iter().map(|t| value_of(*t, text)).collect::<Vec<_>>()
     }
 
-    pub(crate) fn version() -> impl Strategy<Value = Option<Vec<Value>>> {
+    pub(super) fn version() -> impl Strategy<Value = Option<Vec<Value>>> {
         prop_oneof![1 => Just(None), 3 => row("[a-f]{0,2}").prop_map(Some)]
     }
 
     /// One commit per element, at ts 6, 7, ...: distinct rows, each a version.
-    pub(crate) fn commits() -> impl Strategy<Value = Vec<BTreeMap<u64, Option<Vec<Value>>>>> {
+    pub(super) fn commits() -> impl Strategy<Value = Vec<BTreeMap<u64, Option<Vec<Value>>>>> {
         prop::collection::vec(
             prop::collection::btree_map(0u64..40, version(), 0..5),
             0..30,
@@ -414,7 +414,7 @@ pub(crate) mod tests {
 
     /// The rows of `root` visible at `t` (each row's newest entry at or below `t`, unless a
     /// tombstone), in row order, read through a cursor.
-    pub(crate) fn visible_at(root: &DeltaRoot, t: Timestamp) -> Vec<(u64, Vec<Value>)> {
+    pub(super) fn visible_at(root: &DeltaRoot, t: Timestamp) -> Vec<(u64, Vec<Value>)> {
         let mut out = Vec::new();
         let mut decided = None;
         for (row, vts, entry) in root.cursor(None) {
@@ -494,7 +494,7 @@ pub(crate) mod tests {
 
     /// Applies every merge the policy offers; checks the tiered bound: at most `F − 1` runs
     /// per tier, tiers non-increasing in log order.
-    pub(crate) fn drain_merges(
+    pub(super) fn drain_merges(
         w: &mut DeltaWriter,
         policy: RunMergePolicy,
     ) -> Result<(), TestCaseError> {
@@ -783,7 +783,7 @@ pub(crate) mod tests {
         assert_eq!(shuffled, ascending);
     }
 
-    pub(crate) fn image(n: u64) -> Vec<Value> {
+    pub(super) fn image(n: u64) -> Vec<Value> {
         vec![
             Value::Int64(n as i64),
             Value::text(&format!("s{}", n % 5)),
