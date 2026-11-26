@@ -158,6 +158,7 @@ impl EngineInner {
 
     /// **Test only:** a hook run inside `table`'s `installed` between the `Version` build and
     /// the root swap (manifest mutex held).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_lsm_install_hook(
         &self,
@@ -169,6 +170,7 @@ impl EngineInner {
 
     /// **Test only:** a hook run by every flush of `table` after its job finished (its runs
     /// written), before its install takes the manifest mutex.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_lsm_flush_hook(
         &self,

@@ -317,7 +317,7 @@ impl<'a> EngineReplay<'a> {
         for t in self.tables.values_mut() {
             t.attach_pending(None)?;
         }
-        let batch = self.config.test.work_batch.max(1);
+        let batch = self.config.test_work_batch().max(1);
         for t in self.tables.values() {
             t.table.durable.end_replay(visible_ts);
             while t.table.gc.prune(visible_ts, batch).more {}
@@ -596,7 +596,7 @@ impl ReplayTarget for EngineReplay<'_> {
             &mut self.loaded,
             record,
             &rows.images,
-            self.config.test.inject_rep_panic,
+            self.config.test_inject_rep_panic(),
             &mut self.derived,
         );
         Ok(())
@@ -607,11 +607,16 @@ impl ReplayTarget for EngineReplay<'_> {
 pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<EngineInner> {
     let counters = Arc::<crate::storage::StorageCounters>::default();
     let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.vfs_counters());
+    #[cfg(feature = "testing")]
     let probe = config.durable.phase_probe.clone();
-    let mark = |phase| {
+    // The phase probe exists only with the `testing` feature (Phase 29a).
+    let mark = |phase: Phase| {
+        #[cfg(feature = "testing")]
         if let Some(p) = &probe {
             p.set(phase);
         }
+        #[cfg(not(feature = "testing"))]
+        let _ = phase;
     };
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
@@ -762,6 +767,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let mut checkpointer = manifest
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(feature = "testing")]
     checkpointer.set_probe(probe.clone());
     let (wal, report) = recovery::finish(
         &vfs,
@@ -773,7 +779,9 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         leased || needed,
     )?;
     config.durable.segment_size = segment_size;
-    let durable = Durable::from_recovered(replayed.meta, wal.with_probe(probe), report);
+    #[cfg(feature = "testing")]
+    let wal = wal.with_probe(probe);
+    let durable = Durable::from_recovered(replayed.meta, wal, report);
     Ok(EngineInner::from_parts(
         durable,
         checkpointer,

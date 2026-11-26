@@ -9,8 +9,10 @@ publish.workspace = true
 [dependencies]
 nexdb-core.workspace = true
 nexdb-log.workspace = true
-nexdb-txn.workspace = true
-nexdb-query.workspace = true
+# Phase 29a item 8: `testing` stays on here (and on `nexdb-query`) until item 9 splits the
+# bench (`verify`).
+nexdb-txn = { workspace = true, features = ["testing"] }
+nexdb-query = { workspace = true, features = ["testing"] }
 nexdb-model.workspace = true
 nexdb-lsm.workspace = true
 stats_alloc = "0.1"

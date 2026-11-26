@@ -160,6 +160,7 @@ fn put_bitmap(out: &mut Vec<u8>, bitmap: &PBitmap) {
 /// # Errors
 ///
 /// I/O errors (the caller retires the file).
+#[cfg(feature = "testing")]
 pub(crate) fn write_index_file(
     vfs: &dyn Vfs,
     id: FileId,

@@ -533,8 +533,10 @@ impl Txn<'_> {
     /// builds `F` and the selections' sets.
     fn facet_sets<'p>(&self, plan: &'p Plan, r: &FacetRequest, wait: bool) -> Result<Sets<'p>> {
         let mut roots = BTreeMap::new();
+        #[cfg(feature = "testing")]
         let hook = self.engine.config.test.facet_capture.as_ref();
         for (i, def) in &plan.indexes {
+            #[cfg(feature = "testing")]
             if let Some(hook) = hook {
                 hook.run(*i, crate::testing::FacetCapture::Before);
             }
@@ -543,6 +545,7 @@ impl Txn<'_> {
                 .index_stats
                 .facet_root_captures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "testing")]
             if let Some(hook) = hook {
                 hook.run(*i, crate::testing::FacetCapture::After);
             }

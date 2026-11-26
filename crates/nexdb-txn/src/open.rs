@@ -11,10 +11,11 @@ use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, Lifec
 use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
 use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
+#[cfg(feature = "testing")]
+use crate::{CaptureProbeCell, testing};
 use crate::{
-    CaptureProbeCell, CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters,
-    RowStorage, SnapshotRegistry, Table, anatomy, columnar, conflict, index, loaded, locks, lsm,
-    persist, synchronous, testing,
+    CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters, RowStorage,
+    SnapshotRegistry, Table, anatomy, conflict, index, loaded, locks, lsm, persist, synchronous,
 };
 
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
@@ -173,7 +174,7 @@ impl EngineInner {
                 (def.id, shared)
             })
             .collect();
-        let inject_rep_panic = config.test.inject_rep_panic;
+        let inject_rep_panic = config.test_inject_rep_panic();
         // Phase 14 recovery step 7 (P4, ADR 0016 note): every loaded writer is attached before
         // anything can commit, in the Phase 11 attach order (root → `Attached` → `applied =
         // visible_ts`), with its `RepPersist` describing its entry in the current manifest
@@ -221,6 +222,7 @@ impl EngineInner {
             checkpoint_run: std::sync::Mutex::new(()),
             manifest: std::sync::Mutex::new(checkpointer),
             vfs,
+            #[cfg(feature = "testing")]
             checkpoint_hook: std::sync::Mutex::new(None),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
@@ -242,12 +244,16 @@ impl EngineInner {
             storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
             builds: std::sync::Mutex::default(),
             build_failures: std::sync::Mutex::default(),
+            #[cfg(feature = "testing")]
             build_hook: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
             create_index_hook: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
             backup_hook: std::sync::Mutex::new(None),
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
             capture_steps: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             capture_probe: CaptureProbeCell::default(),
             _clock_wake: clock_wake,
             close: crate::close::CloseState::default(),
@@ -258,7 +264,8 @@ impl EngineInner {
     /// Constructs the authority of a table (the only place that names an authority type),
     /// by the storage kind its definition records: an LSM authority for
     /// [`TableStorage::Lsm`](nexdb_core::TableStorage), else the columnar test authority if
-    /// `config.test.columnar_tables` names the table, else the reference authority. `component` is
+    /// `config.test.columnar_tables` names the table (only with the `testing` feature), else
+    /// the reference authority. `component` is
     /// a full-state authority's installed manifest entry (`None` for a table without one; an
     /// LSM table is created without one).
     ///
@@ -290,42 +297,41 @@ impl EngineInner {
                     env.clone(),
                     locks,
                 )
-                .with_batch(config.test.work_batch),
+                .with_batch(config.test_work_batch()),
             );
             let storage = a.clone();
-            return Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
-                config.test.read_faults.as_ref(),
+            return Ok(std::sync::Arc::new(with_read_faults(
+                config,
                 &name,
                 Table::new(id, a, Some(storage)),
             )));
         }
-        let table = if config.test.columnar_tables.contains(&def.name) {
-            Table::new(
+        #[cfg(feature = "testing")]
+        if config.test.columnar_tables.contains(&def.name) {
+            let table = Table::new(
                 id,
                 std::sync::Arc::new(
-                    columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
-                        .with_batch(config.test.work_batch)
+                    crate::columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
+                        .with_batch(config.test_work_batch())
                         .with_component(component),
                 ),
                 None,
-            )
-        } else {
-            Table::new(
-                id,
-                std::sync::Arc::new(
+            );
+            return Ok(std::sync::Arc::new(with_read_faults(config, &name, table)));
+        }
+        let table = Table::new(
+            id,
+            std::sync::Arc::new(
+                with_apply_checks(
+                    config,
                     RefAuthority::new(def, created_at, next_sequence, locks)
-                        .with_batch(config.test.work_batch)
-                        .with_apply_checks(!config.test.break_uniqueness)
-                        .with_component(component),
-                ),
-                None,
-            )
-        };
-        Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
-            config.test.read_faults.as_ref(),
-            &name,
-            table,
-        )))
+                        .with_batch(config.test_work_batch()),
+                )
+                .with_component(component),
+            ),
+            None,
+        );
+        Ok(std::sync::Arc::new(with_read_faults(config, &name, table)))
     }
 
     /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
@@ -370,11 +376,11 @@ impl EngineInner {
                         env.clone(),
                         locks.clone(),
                     )?
-                    .with_batch(config.test.work_batch),
+                    .with_batch(config.test_work_batch()),
                 );
                 let storage = a.clone();
-                return Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
-                    config.test.read_faults.as_ref(),
+                return Ok(std::sync::Arc::new(with_read_faults(
+                    config,
                     &def.name,
                     Table::new(def.id, a, Some(storage)),
                 )));
@@ -392,27 +398,56 @@ impl EngineInner {
         let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
             load_component_rows(&entry, def, created_at, vfs, names, load_row)
         };
-        let table = if config.test.columnar_tables.contains(&def.name) {
-            let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
-                .with_batch(config.test.work_batch)
+        #[cfg(feature = "testing")]
+        if config.test.columnar_tables.contains(&def.name) {
+            let a = crate::columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
+                .with_batch(config.test_work_batch())
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            Table::new(def.id, std::sync::Arc::new(a), None)
-        } else {
-            let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
-                .with_batch(config.test.work_batch)
-                .with_apply_checks(!config.test.break_uniqueness)
-                .with_component(Some(component.clone()))
-                .opened_at(at);
-            load(&|id, ts, row| a.load_row(id, ts, row))?;
-            Table::new(def.id, std::sync::Arc::new(a), None)
-        };
-        Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
-            config.test.read_faults.as_ref(),
-            &def.name,
-            table,
+            let table = Table::new(def.id, std::sync::Arc::new(a), None);
+            return Ok(std::sync::Arc::new(with_read_faults(
+                config, &def.name, table,
+            )));
+        }
+        let a = with_apply_checks(
+            config,
+            RefAuthority::new(d, created_at, entry.next_sequence, l)
+                .with_batch(config.test_work_batch()),
+        )
+        .with_component(Some(component.clone()))
+        .opened_at(at);
+        load(&|id, ts, row| a.load_row(id, ts, row))?;
+        let table = Table::new(def.id, std::sync::Arc::new(a), None);
+        Ok(std::sync::Arc::new(with_read_faults(
+            config, &def.name, table,
         )))
+    }
+}
+
+/// `table`, wrapped in the read-fault injector of `TestHooks::read_faults` if that names it
+/// (only with the `testing` feature; Phase 29a).
+#[inline]
+fn with_read_faults(config: &EngineConfig, name: &str, table: Table) -> Table {
+    #[cfg(feature = "testing")]
+    return testing::ReadFaults::wrap(config.test.read_faults.as_ref(), name, table);
+    #[cfg(not(feature = "testing"))]
+    {
+        let _ = (config, name);
+        table
+    }
+}
+
+/// The reference authority with its apply checks off under `TestHooks::break_uniqueness`
+/// (only with the `testing` feature; Phase 29a).
+#[inline]
+fn with_apply_checks(config: &EngineConfig, a: RefAuthority) -> RefAuthority {
+    #[cfg(feature = "testing")]
+    return a.with_apply_checks(!config.test_break_uniqueness());
+    #[cfg(not(feature = "testing"))]
+    {
+        let _ = config;
+        a
     }
 }
 

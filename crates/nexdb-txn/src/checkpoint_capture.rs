@@ -3,19 +3,22 @@
 //! test probes of the capture and the chunk reads.
 
 use nexdb_core::{Error, Result, TableId, Timestamp};
+#[cfg(feature = "testing")]
+use nexdb_log::DurableMeta;
 use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
 use nexdb_log::components::write_system_file;
 use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{DerivedState, EditOp, ManifestEdit, ManifestV2, RepKey, TableComponent};
-use nexdb_log::{Checkpointer, DurableMeta, Vfs};
+use nexdb_log::{Checkpointer, Vfs};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
 use crate::persist::{CapturedRep, RepCapture};
 use crate::sync::Ordering;
 use crate::{
-    EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotPin, SnapshotRegistry, Subscription,
-    anatomy, locks, persist,
+    EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotRegistry, anatomy, locks, persist,
 };
+#[cfg(feature = "testing")]
+use crate::{SnapshotPin, Subscription};
 
 /// Which checkpoint a capture belongs to (Phase 14 decision table, code review of item 5b,
 /// M1).
@@ -158,11 +161,14 @@ impl EngineInner {
                 return manifest.install_for_deferred();
             }
         }
+        #[cfg(feature = "testing")]
         let hook = self
             .checkpoint_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        #[cfg(not(feature = "testing"))]
+        let hook: Option<CheckpointHook> = None;
         let before_read = hook.map(|hook| move || hook(self));
         let before_read: Option<&dyn Fn()> = before_read.as_ref().map(|f| f as &dyn Fn());
         let result = write_and_install(&self.manifest, &self.vfs, &capture, before_read);
@@ -177,7 +183,10 @@ impl EngineInner {
     /// root clone, one epoch load and the `RepPersist` and last-mutation loads).
     fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
         let flushing = kind == CheckpointKind::Flushing;
+        #[cfg(feature = "testing")]
         let probe = self.capture_probe.get(); // its mutex is never taken under the section
+        #[cfg(not(feature = "testing"))]
+        let probe: Option<CaptureProbe> = None;
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
@@ -306,6 +315,7 @@ impl EngineInner {
     /// it entered the commit section and with `false` right before it leaves it (Phase 14
     /// exit criterion 8: `tests/capture_bound.rs` counts the capture's allocations with it).
     /// The probe runs under the commit section: it must not take engine locks.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_capture_probe(&self, probe: Option<CaptureProbe>) {
         self.capture_probe.set(probe);
@@ -334,6 +344,7 @@ impl EngineInner {
     /// Under the commit section (O(catalog), no rows): the durable meta state as a checkpoint
     /// header, a maintenance pin at its `visible_ts`, and with `subscribe` a commit-stream
     /// subscription of unbounded capacity whose first record is `visible_ts + 1`.
+    #[cfg(feature = "testing")]
     pub(crate) fn capture_header(
         &self,
         purpose: MaintenancePurpose,
@@ -368,6 +379,7 @@ impl EngineInner {
     /// **Test only:** sets a hook that runs before every checkpoint chunk read, with the
     /// checkpoint mutex held and no other engine lock (Phase 10 spec, checkpoint interleaving
     /// tests: the hook may commit).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_checkpoint_hook(&self, hook: Option<CheckpointHook>) {
         *self
@@ -377,13 +389,15 @@ impl EngineInner {
     }
 }
 
-/// A test probe of the checkpoint capture ([`EngineInner::set_capture_probe`]).
+/// A test probe of the checkpoint capture (`EngineInner::set_capture_probe`, with `testing`).
 pub type CaptureProbe = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
 /// The capture probe's cell: a leaf mutex read once per capture, before the commit section.
+#[cfg(feature = "testing")]
 #[derive(Default)]
 pub(crate) struct CaptureProbeCell(std::sync::Mutex<Option<CaptureProbe>>);
 
+#[cfg(feature = "testing")]
 impl CaptureProbeCell {
     fn get(&self) -> Option<CaptureProbe> {
         self.0
@@ -400,7 +414,8 @@ impl CaptureProbeCell {
     }
 }
 
-/// A test hook run before every checkpoint chunk read ([`EngineInner::set_checkpoint_hook`]).
+/// A test hook run before every checkpoint chunk read (`EngineInner::set_checkpoint_hook`,
+/// with `testing`).
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
 /// Checkpoint steps 4–6 (the runtime checkpoint and recovery's re-persist): write the system

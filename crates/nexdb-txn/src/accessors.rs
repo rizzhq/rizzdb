@@ -3,14 +3,17 @@
 //! bytes and the engine as a checkpoint source.
 
 use nexdb_core::{Error, IndexId, Result, TableId, Timestamp, TxnId};
+#[cfg(feature = "testing")]
 use nexdb_log::CheckpointSource;
 
+#[cfg(feature = "testing")]
+use crate::CheckpointHook;
 use crate::authority::lock_manifest;
 use crate::sync::Ordering;
 use crate::txn::{EngineRef, OwnedTxn};
 use crate::{
-    CheckpointHook, EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges,
-    PinKind, ReadTxn, SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
+    EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges, PinKind, ReadTxn,
+    SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
 };
 
 impl EngineInner {
@@ -289,12 +292,14 @@ impl RepresentationBytes {
 
 /// A checkpoint's rows: each table's authority read at the checkpoint pin, one chunk of at most
 /// `work_batch` row chains per authority hold (ADR 0019).
+#[cfg(feature = "testing")]
 pub(crate) struct EngineSource<'a> {
     pub engine: &'a EngineInner,
     pub ts: Timestamp,
     pub hook: Option<CheckpointHook>,
 }
 
+#[cfg(feature = "testing")]
 impl CheckpointSource for EngineSource<'_> {
     fn next_chunk(
         &mut self,

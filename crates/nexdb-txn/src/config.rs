@@ -1,10 +1,13 @@
 //! Engine configuration (Phase 19 split of `lib.rs`): [`EngineConfig`], the pin policy, the
-//! retention budget and the test hooks ([`TestHooks`]).
+//! retention budget and the test hooks (`TestHooks`, only with the `testing` feature; the
+//! engine reads them through `EngineConfig`'s `test_*` accessors, Phase 29a).
 
 use nexdb_core::Timestamp;
 use nexdb_log::DurableConfig;
 
-use crate::{Clock, Executor, LsmConfig, RepId, RowStorage, SystemClock, conflict, locks, testing};
+#[cfg(feature = "testing")]
+use crate::testing;
+use crate::{Clock, Executor, LsmConfig, RepId, RowStorage, SystemClock, conflict, locks};
 
 /// How long snapshots may live (ADR 0017, "Pin policy").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +68,81 @@ pub enum WalPreallocation {
     Off,
 }
 
+/// Phase 29a (criterion 4): the engine's reads of the test hooks. Each returns the hook's value
+/// with the `testing` feature and the production default without it.
 impl EngineConfig {
+    /// The batch size of every bounded operation (ADR 0019's work bound,
+    /// [`locks::WORK_BOUND`]; tests lower it through `TestHooks::work_batch`).
+    #[inline]
+    pub fn test_work_batch(&self) -> usize {
+        #[cfg(feature = "testing")]
+        return self.test.work_batch;
+        #[cfg(not(feature = "testing"))]
+        locks::WORK_BOUND
+    }
+
+    /// The recent-change table's minimum prune budget per commit (ADR 0019; tests lower it
+    /// through `TestHooks::conflict_prune_batch`).
+    #[inline]
+    pub fn test_conflict_prune_batch(&self) -> usize {
+        #[cfg(feature = "testing")]
+        return self.test.conflict_prune_batch;
+        #[cfg(not(feature = "testing"))]
+        conflict::PRUNE_BATCH
+    }
+
+    /// Whether the insert-time uniqueness check and the reference authority's apply checks
+    /// are skipped (`TestHooks::break_uniqueness`; `false` in production).
+    #[inline]
+    pub fn test_break_uniqueness(&self) -> bool {
+        #[cfg(feature = "testing")]
+        return self.test.break_uniqueness;
+        #[cfg(not(feature = "testing"))]
+        false
+    }
+
+    /// The representation panic to inject (`TestHooks::inject_rep_panic`; `None` in
+    /// production).
+    #[inline]
+    pub fn test_inject_rep_panic(&self) -> Option<(RepId, Timestamp)> {
+        #[cfg(feature = "testing")]
+        return self.test.inject_rep_panic;
+        #[cfg(not(feature = "testing"))]
+        None
+    }
+
+    /// The authority panic to inject (`TestHooks::inject_authority_panic`; `None` in
+    /// production).
+    #[inline]
+    pub fn test_inject_authority_panic(&self) -> Option<Timestamp> {
+        #[cfg(feature = "testing")]
+        return self.test.inject_authority_panic;
+        #[cfg(not(feature = "testing"))]
+        None
+    }
+
+    /// Distinct values one index may intern over its lifetime (`TestHooks::max_index_codes`;
+    /// `u32::MAX − 1` in production).
+    #[inline]
+    pub fn test_max_index_codes(&self) -> u32 {
+        #[cfg(feature = "testing")]
+        return self.test.max_index_codes;
+        #[cfg(not(feature = "testing"))]
+        {
+            u32::MAX - 1
+        }
+    }
+
+    /// Whether recovery loads persisted indexes (`TestHooks::load_representations`; `true`
+    /// in production).
+    #[inline]
+    pub fn test_load_representations(&self) -> bool {
+        #[cfg(feature = "testing")]
+        return self.test.load_representations;
+        #[cfg(not(feature = "testing"))]
+        true
+    }
+
     /// Sets `durable.preallocate` from [`EngineConfig::wal_preallocation`] for `vfs`.
     pub(crate) fn resolve_preallocation(&mut self, vfs: &dyn nexdb_log::Vfs) {
         self.durable.preallocate = match self.wal_preallocation {
@@ -129,7 +206,9 @@ pub struct EngineConfig {
     /// Phase 21 spec, "Streaming"; default 8 192).
     pub stream_batch_rows: usize,
     /// **Test only:** test hooks and fault injection, separate from tuning (Phase 19 spec,
-    /// exit 4).
+    /// exit 4). Only with the `testing` feature (Phase 29a): build an `EngineConfig` with
+    /// `..Default::default()`; the engine reads it through the `test_*` accessors.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub test: TestHooks,
 }
@@ -137,6 +216,7 @@ pub struct EngineConfig {
 /// **Test only:** the test-only and fault-injection settings of [`EngineConfig`] (Phase 19
 /// spec, exit 4); `nexdb-bench` sets `work_batch` and `load_representations` for measurements.
 /// The default is the production behavior.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct TestHooks {
@@ -188,6 +268,7 @@ pub struct TestHooks {
     pub facet_capture: Option<std::sync::Arc<testing::FacetCaptureHook>>,
 }
 
+#[cfg(feature = "testing")]
 impl Default for TestHooks {
     fn default() -> Self {
         Self {
@@ -205,6 +286,7 @@ impl Default for TestHooks {
     }
 }
 
+#[cfg(feature = "testing")]
 impl std::fmt::Debug for TestHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TestHooks")
@@ -241,6 +323,7 @@ impl Default for EngineConfig {
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
             stream_batch_rows: 8_192,
+            #[cfg(feature = "testing")]
             test: TestHooks::default(),
         }
     }
@@ -248,8 +331,8 @@ impl Default for EngineConfig {
 
 impl std::fmt::Debug for EngineConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EngineConfig")
-            .field("durable", &self.durable)
+        let mut d = f.debug_struct("EngineConfig");
+        d.field("durable", &self.durable)
             .field("stream_capacity", &self.stream_capacity)
             .field("executor", &self.executor.is_some())
             .field("column_primary_tables", &self.column_primary_tables)
@@ -263,8 +346,9 @@ impl std::fmt::Debug for EngineConfig {
             .field("run_merge_policy", &self.run_merge_policy)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
-            .field("stream_batch_rows", &self.stream_batch_rows)
-            .field("test", &self.test)
-            .finish()
+            .field("stream_batch_rows", &self.stream_batch_rows);
+        #[cfg(feature = "testing")]
+        d.field("test", &self.test);
+        d.finish()
     }
 }

@@ -118,7 +118,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
     /// `remove` taken out of the current frozen list and `uninstalled` flushes in memory only;
     /// the active memtable is the current one. Returns the swapped-out root.
     #[must_use]
-    #[cfg_attr(not(loom), allow(dead_code))] // the loom models' install
+    #[cfg_attr(not(all(test, loom)), allow(dead_code))] // the loom models' install
     pub fn swap_version(
         &self,
         locks: &LockStats,

@@ -35,6 +35,7 @@ use crate::authority::{
 };
 
 use crate::catalog::PruneStep;
+#[cfg(feature = "testing")]
 use crate::locks::WORK_BOUND;
 use crate::lsm::LsmAuthority;
 
@@ -372,7 +373,9 @@ pub trait ApplySink: Send + Sync {
     }
 
     /// Phase 23: whether a sequence was ever allocated (the test-only empty index create's
-    /// O(1) emptiness check; an aborted insert counts, ADR 0019: no scan).
+    /// O(1) emptiness check; an aborted insert counts, ADR 0019: no scan; only with the
+    /// `testing` feature).
+    #[cfg(feature = "testing")]
     fn sequence_allocated(&self) -> bool;
 
     /// Phase 23: whether this storage holds ordered indexes ([`ApplySink::index_added`]
@@ -563,6 +566,7 @@ pub trait TableProbe: Send + Sync {
     /// # Errors
     ///
     /// The first error of a chunk read.
+    #[cfg(feature = "testing")]
     fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>>;
 
     /// P0's `changed_after`: whether row `id` has a version committed after `ts`; `None` if
@@ -588,12 +592,14 @@ pub trait TableProbe: Send + Sync {
 
     /// How often the engine called the table's `ApplySink::apply` and `schema_changed`
     /// (Phase 21 exit 3, touched-only apply); `None` if the table does not count them.
+    #[cfg(feature = "testing")]
     fn sink_calls(&self) -> Option<SinkCalls> {
         None
     }
 }
 
 /// [`TableProbe::sink_calls`]: calls of the write side since the table was built.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SinkCalls {
@@ -612,6 +618,7 @@ pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64
 /// # Errors
 ///
 /// The first error of a chunk read.
+#[cfg(feature = "testing")]
 pub(crate) fn latest_rows(
     reader: &dyn TableReader,
     applied_through: Timestamp,

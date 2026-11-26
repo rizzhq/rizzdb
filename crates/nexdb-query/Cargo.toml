@@ -10,7 +10,13 @@ publish.workspace = true
 nexdb-core.workspace = true
 nexdb-txn.workspace = true
 
+# Phase 29a (criterion 4): the kernel counters (`GROUP_KEY_VALUES`, `KERNEL_ROWS`) are compiled
+# only with this feature; this crate's tests get it through the dev-dependency on itself.
+[features]
+testing = ["nexdb-txn/testing"]
+
 [dev-dependencies]
+nexdb-query = { path = ".", features = ["testing"] }
 nexdb-log.workspace = true
 nexdb-model.workspace = true
 proptest.workspace = true

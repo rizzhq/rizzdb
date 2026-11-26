@@ -312,39 +312,53 @@ fn group_hashed<K: Eq + Hash>(
     group_by(col, rows, key, |k, next| *map.entry(k).or_insert(next))
 }
 
+#[cfg(feature = "testing")]
 thread_local! {
     /// Phase 25 (item A0; spec "Executor", finding M12): the `Vec<Value>` group keys this
-    /// thread's aggregations built (test-only reading, [`group_key_values`]). Today a batch
+    /// thread's aggregations built (test-only reading, `group_key_values`). Today a batch
     /// builds one per local group (one per row for several key columns), and the aggregator
     /// one more per new global group.
     static GROUP_KEY_VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "testing")]
 thread_local! {
     /// Phase 25a item A9: the rows this thread's aggregations folded by the typed kernel
-    /// (test and measurement reading, [`kernel_rows`]).
+    /// (test and measurement reading, `kernel_rows`).
     static KERNEL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts `n` rows folded by the kernel ([`KERNEL_ROWS`]).
+/// Counts `n` rows folded by the kernel (`KERNEL_ROWS`; a no-op without the `testing`
+/// feature, Phase 29a).
+#[inline]
 pub(crate) fn count_kernel_rows(n: usize) {
+    #[cfg(feature = "testing")]
     KERNEL_ROWS.with(|c| c.set(c.get() + n as u64));
+    #[cfg(not(feature = "testing"))]
+    let _ = n;
 }
 
 /// **Test and measurement only:** the rows the calling thread's aggregations folded by the
 /// typed kernel so far (Phase 25a item A9).
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn kernel_rows() -> u64 {
     KERNEL_ROWS.with(std::cell::Cell::get)
 }
 
-/// Counts `n` group keys built ([`GROUP_KEY_VALUES`]).
+/// Counts `n` group keys built (`GROUP_KEY_VALUES`; a no-op without the `testing` feature,
+/// Phase 29a).
+#[inline]
 pub(crate) fn count_group_keys(n: usize) {
+    #[cfg(feature = "testing")]
     GROUP_KEY_VALUES.with(|c| c.set(c.get() + n as u64));
+    #[cfg(not(feature = "testing"))]
+    let _ = n;
 }
 
 /// **Test and measurement only:** the `Vec<Value>` group keys the calling thread's
 /// aggregations have built so far (Phase 25 spec, "Executor": `GROUP_KEY_VALUES`).
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn group_key_values() -> u64 {
     GROUP_KEY_VALUES.with(std::cell::Cell::get)

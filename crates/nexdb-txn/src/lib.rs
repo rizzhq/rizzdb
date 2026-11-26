@@ -21,6 +21,7 @@ mod checkpoint_capture;
 mod chunked;
 pub mod clock;
 mod close;
+#[cfg(feature = "testing")]
 mod columnar;
 mod config;
 mod conflict;
@@ -56,21 +57,25 @@ mod stream;
 mod sync;
 mod synchronous;
 mod table;
+#[cfg(feature = "testing")]
 pub mod testing;
 mod txn;
 
+#[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
 pub use backup::{BackupHook, BackupOptions, BackupPoint, BackupReport};
 pub use batch_stream::BatchStream;
 pub use build::IndexBuildState;
 pub use catalog::{GcStats, PruneStep};
+#[cfg(feature = "testing")]
+pub(crate) use checkpoint_capture::CaptureProbeCell;
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
-pub(crate) use checkpoint_capture::{
-    CaptureProbeCell, CapturedTable, CheckpointCapture, write_and_install,
-};
+pub(crate) use checkpoint_capture::{CapturedTable, CheckpointCapture, write_and_install};
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
-pub use config::{EngineConfig, PinPolicy, RetentionBudget, TestHooks, WalPreallocation};
+#[cfg(feature = "testing")]
+pub use config::TestHooks;
+pub use config::{EngineConfig, PinPolicy, RetentionBudget, WalPreallocation};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use facets::{BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
 pub use index::IndexStats;
@@ -93,16 +98,23 @@ pub use scan_stats::{ScanStats, capture_scan_stats};
 pub use storage::LsmStats;
 pub use stream::{Published, Subscription};
 pub use synchronous::{SyncStats, WaitHistogram};
+#[cfg(feature = "testing")]
+pub use table::SinkCalls;
 pub(crate) use table::Table;
 pub use table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
-    SinkCalls, TableProbe, TableReader,
+    TableProbe, TableReader,
 };
 pub use txn::{CommitTrace, OwnedTxn, ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{Result, TableId, Timestamp};
 use nexdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
 pub use nexdb_log::{InvalidRecordPolicy, Truncation};
+
+/// Whether this build has the `testing` feature (Phase 29a, criterion 4): test hooks, probes,
+/// oracles and the columnar test authority are compiled in, and the environment switches
+/// [`STORAGE_VAR`] and [`LSM_TINY_VAR`] are read. A measurement reports it (`testing: on|off`).
+pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 
 use crate::catalog::CatalogSnapshot;
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering};
@@ -445,6 +457,7 @@ pub struct EngineInner {
     /// The database directory (component files are written in place).
     vfs: std::sync::Arc<dyn Vfs>,
     /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
+    #[cfg(feature = "testing")]
     checkpoint_hook: std::sync::Mutex<Option<CheckpointHook>>,
     pub(crate) poisoned: AtomicBool,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
@@ -500,11 +513,14 @@ pub struct EngineInner {
     build_failures:
         std::sync::Mutex<std::collections::BTreeMap<nexdb_core::IndexId, nexdb_core::Error>>,
     /// Phase 23, **test only:** run before every backfill scan chunk.
+    #[cfg(feature = "testing")]
     build_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Phase 23, **test only:** run in an ordered create's drained section just before its
     /// `CreateIndex` append (review of items 10–11, M-1).
+    #[cfg(feature = "testing")]
     create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Phase 26, **test only:** run at each point of a backup (`crate::backup`).
+    #[cfg(feature = "testing")]
     backup_hook: std::sync::Mutex<Option<BackupHook>>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -513,7 +529,8 @@ pub struct EngineInner {
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
     capture_steps: std::sync::atomic::AtomicU64,
     /// **Test only:** called with `true` right after a checkpoint capture entered the commit
-    /// section and with `false` right before it leaves it ([`EngineInner::set_capture_probe`]).
+    /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).
+    #[cfg(feature = "testing")]
     capture_probe: CaptureProbeCell,
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
@@ -693,7 +710,7 @@ impl EngineInner {
             commit_ts,
             || {
                 assert!(
-                    self.config.test.inject_authority_panic != Some(commit_ts),
+                    self.config.test_inject_authority_panic() != Some(commit_ts),
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {
@@ -1012,7 +1029,7 @@ impl EngineInner {
 
     /// The batch size of bounded operations (`TestHooks::work_batch`).
     pub(crate) fn work_batch(&self) -> usize {
-        self.config.test.work_batch.max(1)
+        self.config.test_work_batch().max(1)
     }
 
     /// The most rows of a stream batch (`EngineConfig::stream_batch_rows`).

@@ -88,27 +88,34 @@ impl Retired {
 }
 
 /// The message of an injected representation panic (`TestHooks::inject_rep_panic`).
+#[cfg(feature = "testing")]
 pub(crate) const INJECTED_PANIC: &str = "injected representation panic";
 
-#[cfg(not(loom))]
+#[cfg(all(feature = "testing", not(loom)))]
 std::thread_local! {
     static INJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-#[cfg(loom)]
+#[cfg(all(feature = "testing", loom))]
 loom::thread_local! {
     static INJECT: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
-/// Clears the injection flag when the apply ends (or unwinds).
+/// Clears the injection flag when the apply ends (or unwinds). Without the `testing` feature
+/// there is no flag (Phase 29a) and the guard does nothing.
 struct InjectGuard;
 
 impl InjectGuard {
+    #[inline]
     fn set(inject: bool) -> Self {
+        #[cfg(feature = "testing")]
         INJECT.with(|i| i.set(inject));
+        #[cfg(not(feature = "testing"))]
+        let _ = inject;
         Self
     }
 }
 
+#[cfg(feature = "testing")]
 impl Drop for InjectGuard {
     fn drop(&mut self) {
         INJECT.with(|i| i.set(false));
@@ -126,7 +133,9 @@ pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
 /// Test hook (`TestHooks::inject_rep_panic`): a writer calls this in the middle of its
 /// synchronous apply (after half of a record's mutations were appended, or for an index
 /// after the first path copy); it panics when the hook names this representation and commit.
+#[inline]
 pub(crate) fn injection_point() {
+    #[cfg(feature = "testing")]
     if INJECT.with(|i| i.replace(false)) {
         panic!("{INJECTED_PANIC}");
     }
