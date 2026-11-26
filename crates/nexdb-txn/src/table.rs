@@ -409,30 +409,49 @@ pub trait ApplySink: Send + Sync {
         let _ = (index, ts);
     }
 
-    /// Phase 23 (ADR 0030 decision 3): ordered index `index`'s entries are complete (created
-    /// so, its backfill done, or recovered `Ready`). Default: nothing (a storage whose indexes
-    /// are complete when added).
+    /// Phase 23 (ADR 0030 decision 3): ordered index `index`'s **tree** holds every row's
+    /// entry: its state becomes `Backfilled`, persisted in the table's manifest entry by the
+    /// next install or checkpoint. This is the first of two states the online build sets, at
+    /// different points; the other is the commit section's completion flag
+    /// ([`ApplySink::set_index_complete`]). The LSM table sets this state itself when
+    /// `install_backfill` installs the backfill (build step 4); this method sets it at open for
+    /// a `Ready` index (`start_index_builds`) and on the test-only empty create. Default:
+    /// nothing (a storage whose indexes are complete when added).
     fn index_backfilled(&self, index: IndexId) {
         let _ = index;
     }
 
-    /// Phase 23 (ADR 0030 decision 3): whether ordered index `index`'s tree holds every row's
-    /// entry (its backfill is installed). Default: `true` (a storage whose indexes are complete
-    /// when added).
+    /// Phase 23 (ADR 0030 decision 3): whether ordered index `index`'s tree is `Backfilled`
+    /// ([`ApplySink::index_backfilled`]; read from the manifest entry at open). Read by the
+    /// build (`build_advance`): a backfilled tree skips the scan and the install and goes on at
+    /// the completion flag (unique) or `IndexReady`, which is how a build that a crash
+    /// interrupted after its install resumes. Default: `true` (a storage whose indexes are
+    /// complete when added).
     fn index_is_backfilled(&self, index: IndexId) -> bool {
         let _ = index;
         true
     }
 
-    /// Phase 23 (ADR 0030 decision 4): sets ordered index `index`'s completion flag (in the
-    /// commit section; recovery for a `Ready` index; the empty create). Default: nothing (a
-    /// storage whose flag is always set).
+    /// Phase 23 (ADR 0030 decision 4): sets ordered index `index`'s **completion flag**, an
+    /// in-memory set never persisted. The build sets it in an O(1) hold of the commit section
+    /// after the tree is `Backfilled` (its `Flag` step, unique indexes only), so every commit
+    /// validated after the hold sees it and every one before is in the snapshot the
+    /// validation reads; at open it is set for a `Ready` index (`start_index_builds`), and on
+    /// the test-only empty create. It exists beside the tree state because the tree becomes
+    /// `Backfilled` in a manifest edit outside the commit section, while commits are
+    /// validated inside it: the flag flipped there is the point every commit's uniqueness
+    /// probe is ordered against, and `F` bounds what the validation must see. Nothing sets it
+    /// for an index the table no longer holds. Default: nothing (a storage whose flag is
+    /// always set).
     fn set_index_complete(&self, index: IndexId) {
         let _ = index;
     }
 
-    /// Phase 23 (ADR 0030 decision 4): whether ordered index `index` holds every row's entry
-    /// (its backfill is installed). Default: `true` (an index created complete).
+    /// Phase 23 (ADR 0030 decision 4): whether ordered index `index`'s completion flag is set
+    /// ([`ApplySink::set_index_complete`]). Read by `Txn`'s write path before a unique index's
+    /// probe (a probe taken before the flag never counts as complete) and by `commit`, which
+    /// refuses a tuple taken by such a probe once the flag is set (`SchemaChanged`). Default:
+    /// `true` (an index created complete).
     fn index_complete(&self, index: IndexId) -> bool {
         let _ = index;
         true
