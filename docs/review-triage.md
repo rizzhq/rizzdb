@@ -1,7 +1,7 @@
 # Triage of the post-P2 review findings
 
-- **Status:** Proposal (2026-11-26), for the user. Until accepted, only the rows already in the
-  [P3 plan](p3-plan.md) are scheduled.
+- **Status:** Accepted by the user (2026-11-26, P2 decision log row 77). A finding moves to
+  another place only by a decision-log row.
 - **Purpose:** every finding of the five reviews in `docs/reviews/` (2026-11-25) gets one place:
   a phase of [P3](p3-plan.md) or [P4](p4-plan.md), P5, done, or not planned with a reason. A
   finding that is not here was merged into a row that covers it.
@@ -10,30 +10,30 @@
 - **Rule used:** P3 takes what protects data, what lets the engine run unattended, and deletions.
   Performance and anything in code that P4 rewrites (planner, executor) goes to P4.
 
-Counts (108 rows, by first place named): P3 Phase 28: 10, Phase 29: 14, Phase 30: 32;
-P4: 35; P5: 2; done: 9; not planned: 6.
+Counts (108 rows, by first place named): P3 Phase 28: 10, Phase 29: 14, Phase 30a: 18,
+Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 
 ## Defects that can lose data, return a wrong result or panic
 
 | Finding | Source | Place |
 | --- | --- | --- |
-| `Engine::create` deletes every file in a non-empty directory that is not a database | F | P3 / 30 |
-| A retained `Plan` reads the wrong column after a column is dropped and re-added (reproduced) | As | P3 / 30 |
-| Failed backup cleanup can leave a manifest that refers to deleted files | As | P3 / 30 |
-| Index attach: one large commit bypasses the `4 × N` work bound inside the commit section | As | P3 / 30 |
-| Conflict-table prune budget ignores unique-index tuples; the table grows without bound | F, Ag | P3 / 30 |
-| `SpareMaker::make` underflow disables WAL preallocation for good | Ag | P3 / 30 |
-| `checkpoint_step` can move `checkpoint_wal_mark` backwards | Ag | P3 / 30 |
-| `DataType::Decimal` with precision above 18 panics; public fields bypass the constructor | Ag | P3 / 30 |
-| `IndexDef::bitmap_positions` panics on an ordered index | Ag | P3 / 30 |
-| No parent-directory fsync after creating the database directory | F | P3 / 30 |
-| Torn-tail safety rests on a caller convention; assert it | F | P3 / 30 |
-| The model's `insert_as` skips the unique check, so the oracle is weaker than the engine | Ag | P3 / 30 |
-| The no-merge scan's cross-checks are debug-only; run the differentials once in `release` | F | P3 / 30 |
-| Ordered-index reads never recheck the tuple; add a debug-mode recheck | F | P3 / 30 |
-| The required `ultra` review of `0766432` (FOR code-domain filter, a format trust boundary) never ran | Ag, Ag2 | P3 / 30, first item |
-| The planner's comment on float equality and signed zero disagrees with `Value`; add cross-layer cases | As | P3 / 30 |
-| Two-sided range pushdown on column scans drops the second bound (slow, not wrong) | C | P3 / 30 |
+| `Engine::create` deletes every file in a non-empty directory that is not a database | F | P3 / 30a |
+| A retained `Plan` reads the wrong column after a column is dropped and re-added (reproduced) | As | P3 / 30a |
+| Failed backup cleanup can leave a manifest that refers to deleted files | As | P3 / 30a |
+| Index attach: one large commit bypasses the `4 × N` work bound inside the commit section | As | P3 / 30a |
+| Conflict-table prune budget ignores unique-index tuples; the table grows without bound | F, Ag | P3 / 30a |
+| `SpareMaker::make` underflow disables WAL preallocation for good | Ag | P3 / 30a |
+| `checkpoint_step` can move `checkpoint_wal_mark` backwards | Ag | P3 / 30a |
+| `DataType::Decimal` with precision above 18 panics; public fields bypass the constructor | Ag | P3 / 30a |
+| `IndexDef::bitmap_positions` panics on an ordered index | Ag | P3 / 30a |
+| No parent-directory fsync after creating the database directory | F | P3 / 30a |
+| Torn-tail safety rests on a caller convention; assert it | F | P3 / 30a |
+| The model's `insert_as` skips the unique check, so the oracle is weaker than the engine | Ag | P3 / 30a |
+| The no-merge scan's cross-checks are debug-only; run the differentials once in `release` | F | P3 / 30a |
+| Ordered-index reads never recheck the tuple; add a debug-mode recheck | F | P3 / 30a |
+| The required `ultra` review of `0766432` (FOR code-domain filter, a format trust boundary) never ran | Ag, Ag2 | P3 / 30a, first item |
+| The planner's comment on float equality and signed zero disagrees with `Value`; add cross-layer cases | As | P3 / 30a |
+| Two-sided range pushdown on column scans drops the second bound (slow, not wrong) | C | P3 / 30a |
 | 64 MiB manifest cap: once the snapshot passes it, every roll fails | F | P4 / 32 |
 | A failed ordered-index build is not durable; a reopen restarts the same build | F | P4 / 32 |
 | Bitmap value codes are never freed; the only cap is a test hook and reaching it panics in commit apply | F | P4 / 32 |
@@ -44,13 +44,13 @@ P4: 35; P5: 2; done: 9; not planned: 6.
 
 | Finding | Source | Place |
 | --- | --- | --- |
-| Nothing in the engine calls `gc()` | F | P3 / 30 |
-| `EngineConfig::default()` has no executor: no flush, compaction, checkpoint or preallocation | C, Ag | P3 / 30 |
-| The storage task maps every error to idle; there is no logging | F | P3 / 30 |
-| One OS thread per task polling every millisecond; stopped tasks are never pruned | F, Ag, As | P3 / 30 |
-| No fallible `Engine::close`; `Drop` discards the seal error and abandons a multi-step compaction | Ag, C, As | P3 / 30 |
-| `maintain_storage` cannot tell idle from busy | As, C | P3 / 30 |
-| `wait_until_covered` spins on `yield_now` | Ag2 | P3 / 30 |
+| Nothing in the engine calls `gc()` | F | P3 / 30b |
+| `EngineConfig::default()` has no executor: no flush, compaction, checkpoint or preallocation | C, Ag | P3 / 30b |
+| The storage task maps every error to idle; there is no logging | F | P3 / 30b |
+| One OS thread per task polling every millisecond; stopped tasks are never pruned | F, Ag, As | P3 / 30b |
+| No fallible `Engine::close`; `Drop` discards the seal error and abandons a multi-step compaction | Ag, C, As | P3 / 30b |
+| `maintain_storage` cannot tell idle from busy | As, C | P3 / 30b |
+| `wait_until_covered` spins on `yield_now` | Ag2 | P3 / 30b |
 | One open fd per run, no cap | all | P4 / 32 |
 | Index-attach catch-up is bounded in rounds, not work or time | C | P4 / 32 |
 | Stalls return `WriteStalled` after 60 s; no slowdown stage, no priority for the stalled tree | F | P4 / 32 |
@@ -60,7 +60,7 @@ P4: 35; P5: 2; done: 9; not planned: 6.
 | A long snapshot holds the single GC watermark, and the bitmap dirty set grows under it | F | P4 / 31 (measured), then a design question |
 | A parked `OwnedTxn` holds both horizons; a leaked `Session` keeps the directory lock with no diagnostic | F | P4 / 37 |
 | `Session::read_at` and `Session::sync` | C, Ag | P4 / 37 |
-| Metrics and a single observability surface | Ag | P4 / 37 (logging is P3 / 30) |
+| Metrics and a single observability surface | Ag | P4 / 37 (logging is P3 / 30b) |
 | Hard-link export | C | P5 (P2 row 63) |
 
 ## Structure and deletion
@@ -96,7 +96,7 @@ P4: 35; P5: 2; done: 9; not planned: 6.
 
 | Finding | Source | Place |
 | --- | --- | --- |
-| The benchmark behind criteria 1 and 3 ran without executor, GC or checkpoints; the checkout tail is inline flushes | F, C, Ag | P3 / 30 (harness and close measurement) |
+| The benchmark behind criteria 1 and 3 ran without executor, GC or checkpoints; the checkout tail is inline flushes | F, C, Ag | P3 / 30b (harness and close measurement) |
 | The planner's rule cascade, tuned constants, unstripped residuals, kernel fallback cliff, double sort, no top-K, one result batch | F, C, As | P4 / 33 |
 | `Vec<bool>` validity and `Vec<Option<bool>>` intermediates | C, F | P4 / 33 |
 | Descending ordered scan reads the whole prefix to serve a limit | As | P4 / 34 |
@@ -117,12 +117,12 @@ P4: 35; P5: 2; done: 9; not planned: 6.
 | A compiled Python cache file is committed | F | P3 / 28 |
 | The 300-run crash campaign is manual and its output is not archived | F, Ag | P3 / 28 (a hand-started job that archives) |
 | No CI for the gateway and startup scripts | Ag | P3 / 28 (lint only) |
-| `workload_matches_the_shadow_oracle` depends on wall-clock time and failed on a reviewer's host | C | P3 / 30 |
-| Gateway: a session shared across threads, no HTTP timeouts, token in `git clone` arguments, unpinned image | Ag | P3 / 30 |
-| Startup script: failures of the DuckDB side, `fio` and upload are swallowed; DuckDB download unverified | Ag | P3 / 30 |
-| The analytics cross-check compares three scalars by eye; "cold" Q2 and Q3 share Q1's cache | As, F, Ag2 | P3 / 30 |
-| The three runs share one seed; gate p99.9; report Q1, DuckDB at default threads and a current DuckDB | F | P3 / 30 (close measurement) |
-| Criterion 6's equal-work run is too short for a checkpoint to fire | C | P3 / 30 (close measurement) |
+| `workload_matches_the_shadow_oracle` depends on wall-clock time and failed on a reviewer's host | C | P3 / 30a |
+| Gateway: a session shared across threads, no HTTP timeouts, token in `git clone` arguments, unpinned image | Ag | P3 / 30b |
+| Startup script: failures of the DuckDB side, `fio` and upload are swallowed; DuckDB download unverified | Ag | P3 / 30b |
+| The analytics cross-check compares three scalars by eye; "cold" Q2 and Q3 share Q1's cache | As, F, Ag2 | P3 / 30b |
+| The three runs share one seed; gate p99.9; report Q1, DuckDB at default threads and a current DuckDB | F | P3 / 30b (close measurement) |
+| Criterion 6's equal-work run is too short for a checkpoint to fire | C | P3 / 30b (close measurement) |
 | Pinned crash-loop seeds need re-pinning after engine changes | F | P4 / 32 |
 | No multi-writer crash loop; no black-box checker over concurrent histories | F | P4 / 32 |
 | No fuzzing of the WAL, manifest and run decoders; no Miri or sanitizer job | F | P4 / 32 |

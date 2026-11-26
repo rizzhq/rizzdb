@@ -90,5 +90,5 @@ The body above is unchanged. What it says that is no longer true:
 
 - **Cut:** `Session` offers only `begin`, `begin_read_only` and `is_closed`; `read_at` and `sync` (decision 2) do not exist (P2 decision log rows 41, 60; they return with the server in P4 Phase 37).
 - **Cut:** `CloseState` has `closed` and `gate` only; there is no `sealed` flag (decision 3).
-- Close runs only in `Drop` and discards a seal error; a fallible `Engine::close` is a P3 Phase 30 item.
+- Close runs only in `Drop` and discards a seal error; a fallible `Engine::close` is a P3 Phase 30b item.
 - Still holds: `EngineRef`, `OwnedTxn`, the storage-gate close barrier.

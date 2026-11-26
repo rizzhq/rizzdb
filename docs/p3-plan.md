@@ -40,7 +40,7 @@ against, something that can be operated.
 4. **The engine runs itself:** an engine opened with the default configuration flushes, compacts,
    checkpoints and garbage-collects without the embedder calling anything, and a background
    failure reaches the caller as a typed error.
-5. **Review defects closed:** each defect listed in Phase 30 has a test that fails without the fix.
+5. **Review defects closed:** each defect listed in Phase 30a has a test that fails without the fix.
 6. **No regression:** the differentials, crash loops and loom tests pass; P2's criteria are
    re-measured once at the close on the P2 host, with maintenance on, and reported beside the P2
    figures (the new figures become P4's baseline input).
@@ -51,7 +51,8 @@ against, something that can be operated.
 | --- | --- | --- | --- |
 | 28 | Process and tooling | S | — |
 | 29 | Deletion and crate boundaries | M | 28 |
-| 30 | Self-driving engine and review defects | M | 29 |
+| 30a | Review defects | M | 29 |
+| 30b | Self-driving engine, benchmark harness and close measurement | M | 30a |
 
 ### Phase 28 — process and tooling
 
@@ -102,30 +103,49 @@ Remaining:
 - **Facade:** the embedding crate (`nexdb`) that hides the internals is built with P4's server,
   not here (row 71).
 
-### Phase 30 — self-driving engine and review defects
+Phase 30 is split in two (row 77): the defects are small, independent fixes that each come with
+a failing test; the maintenance driver is one design with an ADR. Separating them keeps both
+specs short and lets the defects close first.
+
+### Phase 30a — review defects
+
+Each item is a failing test first, then the fix. The full list is in the
+[triage](review-triage.md) (rows placed in 30a).
+
+- **First:** the `ultra` review of `0766432` (the FOR code-domain filter, a format trust
+  boundary) that P2 required and never ran.
+- **Data safety:** `Engine::create` deletes foreign files in a non-empty directory that is not a
+  database; backup cleanup can leave a manifest that refers to deleted files; no parent-directory
+  fsync after creating the database directory; the torn-tail rule rests on an unasserted caller
+  convention.
+- **Wrong results:** a retained `Plan` reads the wrong column after drop and re-add of a column.
+- **Bounds and races:** the index-attach work bound is bypassed by one large commit; the
+  conflict-table prune budget ignores unique-index tuples; `SpareMaker` underflow; the
+  `checkpoint_wal_mark` race.
+- **Panics:** `DataType::Decimal` with a precision above 18; `IndexDef::bitmap_positions` on an
+  ordered index.
+- **Oracles and checks:** the model's `insert_as` skips the unique check; the differentials run
+  once in `release`; a debug-mode recheck on ordered-index reads; cross-layer cases for float
+  equality; the wall-clock-coupled `workload_matches_the_shadow_oracle`.
+- **Planner:** two-sided range pushdown on column scans drops the second bound.
+
+### Phase 30b — self-driving engine, benchmark harness and close measurement
 
 - **Maintenance driver:** the engine owns GC, flush, compaction and checkpoint scheduling; the
   default configuration has an executor; one shared worker pool woken by work replaces one thread
-  per task polling every millisecond.
+  per task polling every millisecond. ADR 0011's seeded deterministic executor is built here or
+  that decision is superseded ([suggestions](suggestions.md)).
 - **Errors and logging:** background errors are surfaced, not mapped to idle; structured logging.
 - **Settle points and close** (moved from the former engine-bounds phase, row 69; P2 row 43(e)):
   `maintain_storage` tells idle from busy (`CompactStep::Busy`), close does not abandon a
   multi-step compaction, the bench's settle fix (`1422cae`) moves into the engine, and
-  `Engine::close` is fallible.
-- **Defects from the reviews:**
-  - `Engine::create` deletes foreign files in a non-empty directory that is not a database;
-  - a retained `Plan` reads the wrong column after drop and re-add of a column;
-  - backup cleanup can leave a manifest that refers to deleted files;
-  - the index-attach work bound is bypassed by one large commit;
-  - the conflict-table prune budget ignores unique-index tuples;
-  - `SpareMaker` underflow and the `checkpoint_wal_mark` race;
-  - `DataType::Decimal` with a precision above 18 panics;
-  - no parent-directory fsync after creating the database directory;
-  - two-sided range pushdown on column scans drops the second bound.
+  `Engine::close` is fallible. `wait_until_covered` waits instead of spinning.
 - **Benchmark harness:** the e-shop runs with the executor, WAL preallocation and GC on, for long
   enough to reach a steady state, with seeds varied across runs and the analytics cross-check
-  comparing full results automatically.
-- **Close measurement** (criterion 6).
+  comparing full results automatically; the gateway's and the startup script's defects (shared
+  session, timeouts, token in arguments, swallowed failures, unpinned image).
+- **Close measurement** (criterion 6), reporting p99.9, Q1, DuckDB at its default thread count
+  and a current DuckDB beside the P2 figures.
 
 ## Verification tooling
 
@@ -138,7 +158,7 @@ the protocol is new and distributed.
 ## Review findings
 
 Every finding of the five post-P2 reviews is placed in [review-triage.md](review-triage.md)
-(a proposal until the user accepts it). Its rows for Phases 28–30 extend the lists above.
+(accepted, row 77). Its rows for Phases 28–30b extend the lists above.
 
 ## Budget
 

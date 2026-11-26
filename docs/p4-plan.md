@@ -101,7 +101,7 @@ database:
 
 Three of the four engine items the P2 review brief lists as liveness and resource bounds. They
 come before the server, which runs one engine for a long time and takes many backups. The fourth,
-settle points and a close that settles, moved to [P3 Phase 30](p3-plan.md) (P2 row 69).
+settle points and a close that settles, moved to [P3 Phase 30b](p3-plan.md) (P2 row 69).
 
 - **LSM open-fd bound** (row 33(d)): one fd per run, ≈ 24 per million lines; the 50 M load needs
   a raised `ulimit -n`. An fd cache or coalescing small runs during trivial moves; needs an ADR.
@@ -166,7 +166,7 @@ settle points and a close that settles, moved to [P3 Phase 30](p3-plan.md) (P2 r
 - **Facade crate:** an embedding crate (`nexdb`) that hides the engine's internals, built here
   with the server's session API (P2 row 71).
 - **Server mode:** a standalone process serving one engine, sessions per connection, clean close
-  (P3 Phase 30's settle points), backup through the server (Phase 26). `Session::read_at` and
+  (P3 Phase 30b's settle points), backup through the server (Phase 26). `Session::read_at` and
   `Session::sync`, cut in P2 (row 41; P2 row 60), come back here, where the session API is
   needed.
 - **Protocol:** possibly the PostgreSQL wire protocol (P2 plan); the subset and the
@@ -189,7 +189,7 @@ settle points and a close that settles, moved to [P3 Phase 30](p3-plan.md) (P2 r
 | LSM open-fd bound (needs an ADR) | row 33(d) | 32 |
 | Index-attach catch-up bound | row 37(d) | 32 |
 | WAL tail trim of exported backups | row 42(b) | 32 |
-| Settle points: `CompactStep::Busy`, close abandoning a multi-step compaction | row 43(e) | P3 Phase 30 |
+| Settle points: `CompactStep::Busy`, close abandoning a multi-step compaction | row 43(e) | P3 Phase 30b |
 | Point-read memtable bound | row 43(c) | 34 |
 | Row build of keyed and range reads; point by key | rows 14(a), 16, 28(f) | 34 |
 | Query layer's fixed cost (paced history p50 2.15 ×) | rows 18, 23 | 33 |
