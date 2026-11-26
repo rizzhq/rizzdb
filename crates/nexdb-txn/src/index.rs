@@ -4976,8 +4976,10 @@ mod tests {
             tx.try_index_lookup(I, &Value::Int64(2)),
             Err(Error::NotCovered { coverage: None, .. })
         ));
+        // The scan's no-wait path (the deleted `Txn::try_index_scan` had no production caller;
+        // review of items 4-6).
         assert!(matches!(
-            tx.try_index_scan(I, &Value::Int64(2), &[ColumnId::ZERO]),
+            tx.index_scan_unguarded(I, &Value::Int64(2), &[ColumnId::ZERO], false),
             Err(Error::NotCovered { coverage: None, .. })
         ));
         assert_eq!(tx.lookup_by_scan(I, &Value::Int64(2)).unwrap().len(), 2);
