@@ -20,7 +20,7 @@ pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
 /// Segment format this binary writes and reads (ADR 0018; frames carry `synced_through`, ADR
 /// 0023 decision 5; ADR 0033). A segment of any other format is refused with
-/// `Error::UnsupportedFormat`, never read (Phase 29a: one classifier, [`segment_format_error`]).
+/// `Error::UnsupportedFormat`, never read (Phase 29a: one classifier, `segment_format_error`).
 pub const SEGMENT_FORMAT: u8 = 6;
 /// Header length: magic, format byte, `first_commit_ts`, `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
@@ -61,7 +61,8 @@ impl SegmentHeader {
     }
 
     /// Parses the header at the start of a segment's bytes: `Some` only for a header of this
-    /// binary's format with a valid `header_crc` (the current class of [`classify`]).
+    /// binary's format with a valid `header_crc` (the current class of the segment classifier,
+    /// `classify`).
     pub fn parse(data: &[u8]) -> Option<Self> {
         match classify(data) {
             SegmentClass::Current(h) => Some(h),
@@ -274,10 +275,11 @@ pub(crate) fn segment_holds_data(data: &[u8]) -> bool {
     }
 }
 
-/// Cheap pre-filter before the CRC: whether a frame starting at `pos` could hold a record after `last_ts`. Byte 1 of the payload is a known kind, byte 2 a
-/// known `kind_version`, `commit_ts` at 3 (minimum payload 11 bytes). Byte 0, the payload
-/// format, is not filtered (Phase 29a): a CRC-valid frame of any payload format holds data, and
-/// the reader refuses one of another format.
+/// Cheap pre-filter before the CRC: whether a frame starting at `pos` could hold a record after
+/// `last_ts`. Byte 1 of the payload is a known kind, byte 2 a known `kind_version`, `commit_ts`
+/// at 3 (minimum payload 11 bytes). Byte 0, the payload format, is not filtered (Phase 29a): a
+/// CRC-valid frame of any payload format holds data, and the reader refuses one of another
+/// format.
 fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp) -> bool {
     const MIN_PAYLOAD: usize = 11;
     let Some(h) = data.get(pos..pos + FRAME_HEADER + MIN_PAYLOAD) else {
@@ -1080,7 +1082,7 @@ impl WalWriter {
 
     /// Appends a record without syncing it (ADR 0023 decision 2.2). A rollover first syncs the
     /// old segment (raising the synced-through timestamp to its last frame), then creates the
-    /// new segment. The frame carries the synced-through timestamp (from segment format 3 on).
+    /// new segment. The frame carries the synced-through timestamp (ADR 0023 decision 5).
     ///
     /// # Errors
     ///
@@ -2518,7 +2520,7 @@ mod tests {
     }
 
     #[test]
-    fn format_2_header_layout() {
+    fn segment_header_layout() {
         let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
         let bytes = h.encode();
         let mut expected = b"NXWAL\0\0\x06".to_vec();
@@ -2608,7 +2610,7 @@ mod tests {
     }
 
     #[test]
-    fn torn_format_2_headers() {
+    fn torn_segment_headers() {
         // A header cut anywhere, or zeroed, followed only by zeros: a torn empty segment.
         let header = SegmentHeader::new(Timestamp::new(2), 5).encode();
         for (cut, zeros) in [(0, 0), (5, 0), (20, 0), (27, 0), (20, 700), (0, 28)] {
@@ -3219,7 +3221,7 @@ mod review_b4_tests {
     /// `ManifestMissing` (Phase 29a; it said `NotADatabase` before Phase 25b, then
     /// `Unsupported`).
     #[test]
-    fn a_manifestless_phase_25a_wal_is_refused_and_kept() {
+    fn a_manifestless_wal_of_an_older_payload_is_refused_and_kept() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);
         let vfs = manifestless(Some(&seg_as(&h, 1, 3, 5)));
         assert_refused(&vfs, |e| matches!(e, Error::ManifestMissing));

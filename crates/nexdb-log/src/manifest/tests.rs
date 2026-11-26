@@ -757,7 +757,7 @@ fn structural_rules_are_named() {
 }
 
 #[test]
-fn newest_valid_manifest_spans_both_formats() {
+fn newest_valid_manifest_skips_only_torn_files() {
     let vfs = SimVfs::new(0);
     let write = |n: u64, bytes: &[u8]| {
         let mut f = vfs.create(&manifest_name(n)).unwrap();

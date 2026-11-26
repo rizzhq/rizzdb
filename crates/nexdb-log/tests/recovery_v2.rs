@@ -240,11 +240,11 @@ fn crash_every_operation(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Both formats
+// Create
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn create_writes_a_format_2_manifest_and_an_empty_system_file() {
+fn create_writes_a_manifest_and_an_empty_system_file() {
     let vfs = SimVfs::new(1);
     drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
     assert_eq!(
@@ -1287,10 +1287,11 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
         if f == file && *k == kind && *n == u32::from(found))
 }
 
-/// Phase 29a, the WAL rows under a current manifest (log level): the only (frameless) segment
-/// or a later one whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a
-/// segment whose byte 7 is 1 (header-only, or with frames), are `UnsupportedFormat` at `open`
-/// before anything is written, `DatabaseExists` at `create`, nothing changed; the last,
+/// Phase 29a, the WAL rows under a current manifest (log level): the only (frameless) segment,
+/// header-only or with a zero tail to the segment size (a preallocated one), or a later one
+/// whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a segment whose byte 7
+/// is 1 (header-only, with a zero tail, or with frames), are `UnsupportedFormat` at `plan` and
+/// `open` before anything is written, `DatabaseExists` at `create`, nothing changed; the last,
 /// frameless segment with byte 7 = 0 (invalid, zeros after the header) is a torn tail.
 #[test]
 fn a_segment_of_another_format_is_refused_under_a_manifest() {
@@ -1304,6 +1305,18 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
         });
         cases.push((
             format!("the only segment, format {found}"),
+            vfs,
+            first.clone(),
+            found,
+        ));
+        // The same with a zero tail to the segment size (a preallocated segment).
+        let vfs = empty_database();
+        rewrite(&vfs, &first, |data| {
+            data.resize(512, 0);
+            nexdb_log::testing::patch_segment_format(data, found);
+        });
+        cases.push((
+            format!("the only segment, zero tail, format {found}"),
             vfs,
             first.clone(),
             found,
@@ -1322,6 +1335,17 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
     let vfs = empty_database();
     rewrite(&vfs, &first, |data| data[7] = 1);
     cases.push(("a header-only P0 segment".to_owned(), vfs, first.clone(), 1));
+    let vfs = empty_database();
+    rewrite(&vfs, &first, |data| {
+        data.resize(512, 0);
+        data[7] = 1;
+    });
+    cases.push((
+        "a header-only P0 segment, zero tail".to_owned(),
+        vfs,
+        first.clone(),
+        1,
+    ));
     for name in [&first, &later] {
         let vfs = current_fixture();
         rewrite(&vfs, name, |data| data[7] = 1);
@@ -1333,6 +1357,16 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
         ));
     }
     for (case, vfs, file, found) in &cases {
+        // `plan` classifies every segment the replay will read, before anything is written.
+        let files = snapshot(vfs);
+        match recovery::plan(&shared(vfs)) {
+            Err(e) => assert!(
+                unsupported(&e, file, FormatKind::WalSegment, *found),
+                "{case}: plan: {e:?}"
+            ),
+            Ok(_) => panic!("{case}: plan succeeded"),
+        }
+        assert_eq!(snapshot(vfs), files, "{case}: plan changed the directory");
         assert_refused_by_both(
             vfs,
             case,
@@ -1353,6 +1387,77 @@ fn a_segment_of_another_format_is_refused_under_a_manifest() {
         MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
         Err(Error::DatabaseExists)
     ));
+}
+
+/// The format bytes of the covered-segment tests: older (2–5) and newer (7), CRC recomputed,
+/// and P0 (1).
+const COVERED_FORMATS: [u8; 6] = [2, 3, 4, 5, 7, 1];
+
+/// Sets a segment's format byte to `found` (for 2 to 255 with the header CRC recomputed).
+fn patch_format(data: &mut [u8], found: u8) {
+    if found == 1 {
+        data[7] = 1;
+    } else {
+        nexdb_log::testing::patch_segment_format(data, found);
+    }
+}
+
+/// Phase 29a ("`replay_bytes` runs the classifier on every segment it will read"; review
+/// finding 6): a segment wholly below the manifest's replay start is not read, so a header of
+/// another format there (older 2–5, newer 7, P0 1) does not prevent `plan` or `open`. The
+/// fixture's components are at 16 and its WAL holds every record from 1 in segments 1, 5, 9,
+/// 13 and 17; the first four are covered (13's successor starts at 17, the first record
+/// replayed). The patched segment is the first, a middle and the last covered one.
+#[test]
+fn a_covered_segment_of_another_format_is_not_read() {
+    let builder = FixtureBuilder::new(history().records)
+        .system_at(16)
+        .wal_from(1);
+    let starts = |vfs: &SimVfs| -> Vec<u64> {
+        list_segments(vfs)
+            .unwrap()
+            .into_iter()
+            .map(|(ts, _)| ts.get())
+            .collect()
+    };
+    let vfs = fixture(&builder, 1);
+    assert_eq!(starts(&vfs), [1, 5, 9, 13, 17]);
+    assert_eq!(
+        recovery::plan(&shared(&vfs))
+            .unwrap()
+            .report
+            .min_replay_from,
+        Timestamp::new(16)
+    );
+    let expected = model(&history().records, 18);
+    assert_eq!(open(&vfs).unwrap().state(), &expected);
+    for covered in [1u64, 9, 13] {
+        for found in COVERED_FORMATS {
+            let case = format!("segment {covered}, format {found}");
+            let vfs = fixture(&builder, 1);
+            rewrite(&vfs, &segment_name(Timestamp::new(covered)), |data| {
+                patch_format(data, found);
+            });
+            let p = recovery::plan(&shared(&vfs)).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(p.report.min_replay_from, Timestamp::new(16), "{case}");
+            let db = open(&vfs).unwrap_or_else(|e| panic!("{case}: open: {e:?}"));
+            assert_eq!(db.state(), &expected, "{case}");
+            assert_eq!(db.recovery_report().replayed, 2, "{case}");
+        }
+    }
+    // The first segment read (17) of another format is refused: the skip is the coverage's.
+    for found in COVERED_FORMATS {
+        let vfs = fixture(&builder, 1);
+        let name = segment_name(Timestamp::new(17));
+        rewrite(&vfs, &name, |data| patch_format(data, found));
+        match recovery::plan(&shared(&vfs)) {
+            Err(e) => assert!(
+                unsupported(&e, &name, FormatKind::WalSegment, found),
+                "format {found}: {e:?}"
+            ),
+            Ok(_) => panic!("format {found}: plan succeeded"),
+        }
+    }
 }
 
 /// Phase 29a, the payload row under a current manifest (log level): one frame's payload format

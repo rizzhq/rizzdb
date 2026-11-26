@@ -379,9 +379,12 @@ impl Engine {
     /// - `Unsupported` naming the bound for an invalid `config.lsm` group bound
     ///   ([`LsmConfig::validate`]), before recovery reads a file;
     /// - the errors of `nexdb_log::recovery::{plan, replay, finish}`: among them
-    ///   `ManifestMissing` and `NotADatabase`, `UnsupportedFormat` for a manifest of another
-    ///   format (Phase 29a), `Unsupported` for a newer binary's manifest, and for a truncated
-    ///   recovery whose current manifest is not durable at the recovered state;
+    ///   `ManifestMissing` and `NotADatabase`; `UnsupportedFormat` naming the file for a
+    ///   manifest, a WAL segment the replay must read or a record payload of another format,
+    ///   older or newer (Phase 29a; a manifest's and a segment's before recovery writes
+    ///   anything, a payload's met during replay, after the pre-replay lease extension);
+    ///   `Unsupported` for a newer binary's manifest entries, and for a truncated recovery
+    ///   whose current manifest is not durable at the recovered state;
     /// - `CheckpointCorrupted` for a component file that is not what its manifest recorded,
     ///   or for a table whose component kind (full-state or LSM) does not match its storage;
     /// - `StorageCorrupted` naming the run for an LSM component whose run fails its checks;

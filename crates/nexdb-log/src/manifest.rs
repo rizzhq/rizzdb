@@ -30,7 +30,8 @@ use crate::vfs::Vfs;
 pub const MANIFEST_V8_MAGIC: [u8; 8] = *b"NXMAN\0\0\x08";
 /// The payload version of every edit frame this binary writes and reads: it names the encoding
 /// **and** the apply rules of every [`EditOp`] (ADR 0036 decision 1). Changing either is a new
-/// version, and this one is then refused like any old format (decision D2).
+/// version; an edit of another payload version is refused as a newer binary's
+/// (`Error::Unsupported`, [`ManifestEdit::decode`]).
 pub const EDIT_PAYLOAD_VERSION: u8 = 1;
 /// An edit frame's header: `salt: u64 | seq: u64 | len: u32 | crc32c: u32`.
 pub const EDIT_HEADER_LEN: usize = 8 + 8 + 4 + 4;

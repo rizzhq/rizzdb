@@ -34,11 +34,14 @@ pub trait CheckpointSource {
 
 /// Whether a directory without a valid manifest still holds data the protocol could have
 /// acknowledged: a WAL segment with a valid frame or with an invalid header that is not a torn
-/// empty segment (conservative, as in `read_wal`), a P0 checkpoint above timestamp 0, or an
-/// id-named file with an id above 1 (only a completed bootstrap followed by a checkpoint writes
-/// either; the format 2 bootstrap writes `<1>.sys` only, Phase 13a spec), a leftover `.seg`
-/// file among them (an older database's projection file, no longer an id-named file since
-/// Phase 25b; review of B4, M1). The lock file [`crate::LOCK_FILE`] is not data (Phase 26).
+/// empty segment (conservative, as in `read_wal`); an older (format byte 2 to 5) or newer
+/// (above 6) segment, whatever follows its header, a header-only one too, and a P0 segment
+/// (byte 1) with a non-zero byte after its 16-byte header (Phase 29a, by the segment's class);
+/// a P0 checkpoint above timestamp 0, or an id-named file with an id above 1 (only a completed
+/// bootstrap followed by a checkpoint writes either; the format 2 bootstrap writes `<1>.sys`
+/// only, Phase 13a spec), a leftover `.seg` file among them (an older database's projection
+/// file, no longer an id-named file since Phase 25b; review of B4, M1). The lock file
+/// [`crate::LOCK_FILE`] is not data (Phase 26).
 pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
     if names.iter().any(|n| {
         parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO)

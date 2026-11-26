@@ -517,18 +517,21 @@ impl RecoveryPlan {
 /// or 5 (and no other derived entry exists), a kind 5 entry with `replay_from` at or above
 /// the representation's creation (Phase 14). Pending loss reports are read.
 ///
-/// A manifest of another format, older or newer, is refused in the newest valid one's place on
-/// its magic alone, and nothing is read past it (Phase 29a). Without a valid manifest, a
-/// directory that holds data ([`holds_data`]) is `ManifestMissing`, without replaying. A WAL
-/// segment of another format is refused by [`replay`] if it must be read; covered ones are
-/// skipped unread.
+/// A manifest of another format, older or newer, is refused in the newest valid one's place
+/// (on its magic alone; format byte 0 only with a valid CRC, else it is torn:
+/// [`ManifestV2::decode_outcome`]), and nothing is read past it (Phase 29a). Without a valid
+/// manifest, a directory that holds data ([`holds_data`]) is `ManifestMissing`, without
+/// replaying. Every WAL segment the replay will read is classified here, before recovery writes
+/// anything (`replay_bytes`): one of another format is refused; covered ones are skipped
+/// unread.
 ///
 /// # Errors
 ///
 /// `ManifestMissing` / `NotADatabase` (ADR 0012, with the extended `holds_data`);
-/// `UnsupportedFormat` for a manifest of another format and `Unsupported` for a newer binary's
-/// manifest, naming the file; `CheckpointCorrupted` naming the file or the manifest and the
-/// failed check; I/O errors.
+/// `UnsupportedFormat` naming the file for a manifest of another format, and for the first WAL
+/// segment the replay will read whose header is of another format (older, newer or P0);
+/// `Unsupported` for a newer binary's manifest, naming the file; `CheckpointCorrupted` naming
+/// the file or the manifest and the failed check; I/O errors.
 pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
     let fs = vfs.as_ref();
     let names = fs.list()?;
