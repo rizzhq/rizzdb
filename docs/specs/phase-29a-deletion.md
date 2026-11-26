@@ -270,7 +270,11 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
   with the type-free rules: 1 to 255 bounds, strictly ascending, one value variant. The typed
   check (`Bands::check(ty)` through `IndexDef::validate`) stays where the column type is
   known. The WAL codec and the index-file reader map the error to their corruption errors, so
-  an invalid record now fails at decode, not at catalog validation. The codec's round-trip
+  an invalid record now fails at decode, not at catalog validation. One consequence, named by
+  the code review: a CRC-valid `CreateIndex` record with invalid bounds is `WalCorrupted`
+  under either `InvalidRecordPolicy`, where `StopBefore` could stop before it when catalog
+  validation found it. The engine never wrote such bounds (every DDL path validates before
+  the append), so only an engine bug or a corruption that keeps the CRC reaches it. The codec's round-trip
   proptest generates valid bounds; a test feeds each decoder an invalid list.
 - **`Column`.** `data` and `validity` become private. Reads: `data()`, `validity()`,
   `into_parts()`. Construction: `Column::new` and `Column::typed` check, always, that both

@@ -122,11 +122,12 @@ with its pin named below.
   crate table; ADR 0035's dated amendment.
 - Commit 2: the moved files' `pub(crate)` items (53) become `pub(super)`, so the fold does not
   widen them to all of `nexdb-lsm`.
-- Commit 3: `delta.rs` (`mod delta` and its `pub mod oracle`, the P0 delta store, a test
-  oracle; users: `view.rs`'s tests and `nexdb-txn`'s `loom_read_guard`) goes behind
-  `nexdb-lsm/testing` (29a's criterion 4 missed it). The loom command is run after this
-  commit: the loom models reach the oracle only through the feature. In `count-lines.sh` the file **stays in the production class**, so the gate
-  buys no line-count reduction.
+- The oracle (`delta.rs`: the P0 delta store, a test oracle) is already behind the `testing`
+  feature: 29a's review of items 7–10 found it and it was gated there, in `nexdb-column`'s
+  own feature. The move carries the gate over to `nexdb-lsm/testing`, and `nexdb-column`'s
+  feature goes with the crate; the loom command is run after the move, since the loom models
+  reach the oracle only through the feature. In `count-lines.sh` the file stays in the
+  production class.
 - The loom command loses `-p nexdb-column` (`AGENTS.md`, `ci.yml`); the count stays 43.
   `log.rs` sizes its pages with `cfg!(any(test, loom))`, now also true in `nexdb-lsm`'s
   unit-test build; no such test builds a `DeltaWriter` today (recorded).
@@ -210,7 +211,7 @@ the lint enforces the marker).
 | --- | --- |
 | 1–4 | `check-move.py` on every move and split commit (block maps in the log); `nexdb_column` and `nexdb_core::query` are gone from `crates/` and `tests/`; the suite passes with no test deleted |
 | 2 | The differentials named in the cuts, in the default, tiny and column configurations |
-| 3 | The loom command builds and runs 43 tests (also after M1's third commit and after Q3); the new lint fixture; the four single-crate checks |
+| 3 | The loom command builds and runs 43 tests (also after M1 and after Q3); the new lint fixture; the four single-crate checks |
 | 5 | `check-disallowed.sh` has no probe rule |
 | 6 | Full checks and the crash campaign at each batch's gate; `count-lines.sh` after each item |
 
@@ -227,7 +228,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
-| 2 | M1: the fold; visibility; `oracle` gated; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Pending | |
+| 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Pending | |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Pending | |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Pending | |
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Pending | |
