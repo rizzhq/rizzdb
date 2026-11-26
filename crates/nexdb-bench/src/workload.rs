@@ -7,11 +7,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::validation::Validator;
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{Error, IndexId, Timestamp, Value};
 use nexdb_query::{Reader, execute, execute_traced};
 use nexdb_txn::Engine;
-use nexdb_txn::testing::ShadowValidator;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -457,7 +457,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
             let _stop = StopOnPanic(&done);
             // Every committed record is checked against the row-level rules (Phase 10 spec,
             // "Shadow validator").
-            let mut validator = ShadowValidator::attach(engine).expect("shadow validator");
+            let mut validator = Validator::attach(engine);
             let mut history = engine.read_at(engine.visible_ts()).expect("pin");
             let (mut last_pin, mut last_rebuild, mut last_ckpt) =
                 (Instant::now(), Instant::now(), Instant::now());

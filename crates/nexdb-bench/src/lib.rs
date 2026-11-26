@@ -7,6 +7,7 @@
 #![allow(clippy::disallowed_methods)]
 
 pub mod backup;
+#[cfg(feature = "verify")]
 pub mod crash;
 pub mod data;
 pub mod disk;
@@ -15,9 +16,30 @@ pub mod experiments;
 pub mod ltm;
 pub mod manifest_install;
 pub mod peak;
+pub mod recovery;
+#[cfg(feature = "verify")]
 pub mod scan_costs;
 pub mod shadow;
+pub mod validation;
 pub mod workload;
+
+/// The header line of every run (Phase 29a, criterion 5): whether the engine was built with
+/// its `testing` feature (`nexdb_txn::BUILT_WITH_TESTING`; a workspace test build turns it on
+/// whatever `verify` says), and the effective default storage and LSM settings.
+pub fn build_header() -> String {
+    format!(
+        "testing: {}
+storage default: {:?}
+lsm default: {:?}",
+        if nexdb_txn::BUILT_WITH_TESTING {
+            "on"
+        } else {
+            "off"
+        },
+        nexdb_txn::RowStorage::default(),
+        nexdb_txn::LsmConfig::default(),
+    )
+}
 
 /// The value of a `--storage lsm|reference|column` flag, `default` when absent.
 ///

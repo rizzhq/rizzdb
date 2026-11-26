@@ -2,7 +2,8 @@
 # Phase 28 (spec, "Crash campaign"): the 300-run crash campaign of Phase 26 note 63, as one
 # script. 50 seeds from FIRST_SEED × storage {reference, lsm, column} × {0 %, 50 %} `Async`
 # commits, each `nexdb-experiment crash --rows 300 --iterations 2` with the backup stream on (the
-# binary's default), built with `--profile release-checked` (debug assertions on). Runs are
+# binary's default), built with `--profile release-checked` (debug assertions on) and
+# `--features verify` (Phase 29a: `crash` needs the test machinery). Runs are
 # sequential, each under `timeout` (a run still going after the limit is stopped and counts as
 # failed, "timed out"). Writes one output file per run and `summary.txt` (passed and failed
 # counts, each failing run's command line) into OUT_DIR, and exits non-zero if any run failed.
@@ -80,14 +81,14 @@ summary() {
 
 echo "crash-campaign: building nexdb-experiment (release-checked) into ${target#"$root"/}"
 cargo build --quiet --profile release-checked --target-dir "$target" -p nexdb-bench \
-  --bin nexdb-experiment
+  --bin nexdb-experiment --features verify
 build=$?
 if [ "$build" -ne 0 ] || [ ! -x "$bin" ]; then
   why="exit $build"
   if [ "$build" -eq 0 ]; then
     why="exit 0, but no binary at $bin"
   fi
-  failures+=("BUILD FAILED: cargo build --profile release-checked --target-dir $target -p nexdb-bench --bin nexdb-experiment ($why)")
+  failures+=("BUILD FAILED: cargo build --profile release-checked --target-dir $target -p nexdb-bench --bin nexdb-experiment --features verify ($why)")
   summary "build failed, no run started"
   echo "crash-campaign: build failed" >&2
   cat "$out/summary.txt"
