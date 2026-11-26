@@ -16,6 +16,55 @@ rests on **local checks only** until GitHub Actions starts jobs again (item 7).
 - **2026-11-26, shellcheck.** Not installed; installing it (`pip install shellcheck-py`) was
   refused by the session's permission classifier, for the reviewer and for the coordinator.
   Not worked around: the script lint runs without it locally and says so (spec, Lints).
+- **2026-11-26, item 1 (local checks only).** Commits `411992c`, `910bbdc`, `2da8684`.
+  - *Loom.* The loom build had 15 distinct warnings (14 in `nexdb-txn`, 1 in `nexdb-lsm`,
+    reported twice: lib and lib test; the "16" above counted that duplicate). Fixes, each by
+    the narrowest `cfg`: test helpers used only by non-loom tests from `cfg(test)` to
+    `cfg(all(test, not(loom)))` (`Session::inner`, `collect_key_range`,
+    `CloseState::{outermost_entries, held_here}`, `exact_root`, `IndexBuild::for_tests`,
+    `LsmAuthority::{freeze, multi_get_per_key}`, `Candidates::contains`); `RefAuthority::def`
+    `cfg(not(loom))` inside its `cfg(test)` impl (the impl's `apply_rows` is used by loom
+    tests); the five existing `cfg_attr(not(test), allow(dead_code))` in `index.rs` widened to
+    `any(not(test), loom)` (no new `allow`); `reset_rollover` `cfg(not(loom))` (its two callers
+    are); `ChunkMode::Unaccounted` and its match arm `cfg(debug_assertions)` (the only
+    constructor is); `gi` in `colscan.rs` `cfg(debug_assertions)`; `violation`'s `name` joins
+    the existing `let _ = op` of release builds. `lsm::publish::loom` renamed `loom_tests`.
+    The command of the spec passes with `-D warnings`: **43 passed** (2 + 1 + 40 in the three
+    crates' lib test binaries), 8.5 s; the loom build lists 99 lib tests, of which `loom_`
+    selects 43, none `bloom`. Selected, by module (count): `build::loom_flag` 2,
+    `catalog::loom_tests` 5, `close::loom_tests` 2, `handover::loom_tests` 2,
+    `index::loom_tests` 4, `keylog::loom_tests` 1, `loom_read_guard` 1,
+    `loom_read_guard::index` 1, `lsm::publish::loom_tests` 12, `pipeline::loom_tests` 3,
+    `registry::loom_tests` 2, `storage::loom_tests` 2, `synchronous::loom_tests` 2,
+    `txn::loom_tests` 2, `view::loom_tests` 2.
+  - *Loom-name rule.* `check-disallowed.sh` gains it (`loom_names`, fixture
+    `tests/fixtures/loom/names.rs`): fixture 4/4 flagged, 142 files of `crates/*/src` clean.
+  - *Release clippy.* `cargo clippy --workspace --all-targets --release -- -D warnings`
+    passes after three fixes: the `Unaccounted` variant above; `block_charge.rs`'s
+    `chunk_charge_matches_its_allocation` calls the debug-only `read_chunk_unaccounted`, so the
+    test is `cfg(debug_assertions)` (it never compiled in release); `row_groups.rs` imports
+    `Close` and `GroupBounds` for a debug-only test, moved into that test. No later crate had
+    a finding.
+  - *Doctest.* `nexdb-query`'s crate example runs on `SimVfs` (create, table, three rows in
+    one commit, a filtered `SUM` grouped by category, drop, `Engine::open` on the same
+    `SimVfs`, the same answer). `nexdb-log` was already a dev-dependency. `cargo test --doc
+    --workspace`: 1 passed (the only doctest). `RUSTDOCFLAGS="-D warnings" cargo doc
+    --workspace --no-deps` passes.
+  - *`Engine::open`.* The doc now lists what the function and the recovery it calls refuse;
+    the old sentence was stale, not the code: an LSM component is opened under
+    `RowStorage::Lsm` and refused (`Unsupported`) only under `RowStorage::Reference`
+    (`open_authority`); the full-state-only refusal of `FullStateTarget::open` in `nexdb-log`
+    is not on `Engine::open`'s path. No code defect, no decision-log row.
+  - *Python cache* removed, `__pycache__/` ignored. `AGENTS.md`, `development-process.md`
+    (full tier names release clippy and loom warning-free; script lint when `scripts/`
+    changes) and `ci.yml` (`full`: release clippy step; loom `loom_` and `-D warnings`)
+    changed; `ci.yml` parses as YAML (PyYAML). Per-push checks: fmt, clippy, lint script,
+    `ci` profile 1 274 passed, 57 skipped.
+  - *Commit note.* `411992c` carries the file move of `publish/loom.rs` without the `mod`
+    rename (staged earlier by `git mv`), so the loom build of that one commit does not
+    compile; `2da8684` completes it. History not rewritten.
+  - Lines: `crates/` production code 22 changed lines (attributes and one binding), doc
+    comment +15/−5; tests: doctest +50/−5, test files +3/−2; shell 39, fixture 19.
 
 ## Review log
 

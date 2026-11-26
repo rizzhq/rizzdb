@@ -242,7 +242,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Est. prod / test lines | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Check commands: loom filter and warnings, release clippy, doctest, `Engine::open` doc, Python cache, `AGENTS.md`, `ci.yml` | Criterion 1's checks | 60 / 40 | — | Pending | |
+| 1 | Check commands: loom filter and warnings, release clippy, doctest, `Engine::open` doc, Python cache, `AGENTS.md`, `ci.yml` | Criterion 1's checks | 60 / 40 | — | Implemented | `411992c`, `910bbdc`, `2da8684` |
 | 2 | Slot fixture; `check-scripts.sh` and its CI job | Criterion 2's checks | 120 (shell) / 30 | — | Pending | |
 | 3 | Crash campaign script and workflow; one run | Criterion 3's check | 90 (shell, YAML) / 0 | — | Pending | |
 | 4 | Raw output out of git: fetch and manifest scripts, verification, deletion, `docs/experiments/README.md` | Criterion 4's checks | 100 (shell) / 0 | 2 | Pending | |
