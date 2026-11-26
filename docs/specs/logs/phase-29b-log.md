@@ -656,3 +656,12 @@ dependency on the model, the review levels and the ADR amendments.
   script's rule allows (each gate narrows; without them the no-warning builds fail); the
   batch's review checks each. (c) `scripts/count-lines.sh` gets the robustness fixes from its
   review at the 29a close before the next split adds files (item 4's first commit).
+
+- **2026-11-26, coordinator's answers on item 4.** Accepted: (1) the glob of a child is the
+  narrowest that keeps today's paths working (`pub use` where the child has `pub` items,
+  `pub(crate) use` where its widest items are `pub(crate)`, a private `use` otherwise, none
+  for a child that holds only `impl` blocks): the spec's rule is "nothing widens and existing
+  paths resolve", which this satisfies; (2) the parent keeps `type Handle` and `std_lock`
+  (shared by most children, owning no state); (3) the placements beyond the table
+  (constructors and `install_flush` in `durable.rs`, the storage-task flags in `flush.rs`,
+  `impl Gc` in `retained.rs`, `impl Debug` in `probe.rs`). The batch's review checks them.
