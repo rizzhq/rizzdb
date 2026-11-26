@@ -31,7 +31,9 @@ current database does. 29b then moves what is left.
 5. **Benchmarks measure a build without test machinery:** every measurement subcommand that
    P2's criteria or the comparison table use builds and runs without `testing`.
 6. **Validated constructors:** `Bands` and `Column` cannot be built or mutated into an invalid
-   state from outside their module.
+   state from outside their module, **with one confined exception** (contract change of
+   2026-11-26, row 95): the four column decoders of `nexdb-lsm` append through a raw accessor
+   that a lint confines to them, and check the result in debug builds only.
 7. **The production line count goes down, like for like:** measured by a committed script
    whose classification of files is fixed at the phase's first commit.
 
@@ -282,9 +284,15 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
   host (the same binary against itself swings by 15–20 % between sets), so the figure is the
   median paired after/before ratio of 101 interleaved runs, in two sets with a control set of
   the old binary against itself; the item passes if the ratio is at most 1.03 for both
-  queries in both sets. The first shape (a closure, `append_with`) measured 1–6 % slower on
-  Q2 and was not pushed; the in-place appends go through a guard, `Column::parts_mut()`,
-  whose `Drop` makes the same unconditional check, so the decoders' loops stay as they were.
+  queries in both sets. Three shapes with an unconditional check in the decoders failed it and
+  were not pushed: a closure (`append_with`; Q2 1.035–1.04), a guard whose `Drop` checks (Q2
+  1.11–1.16) and a raw accessor with an explicit check on return (Q3 1.036 in one set, inside
+  its control's spread but above the rule). **What is implemented:** private fields;
+  `new` and `typed` check in every build; readers use `data()`, `validity()`, `into_parts()`;
+  the four decoders of `nexdb-lsm/src/encoding.rs` take `raw_parts_mut()` (two plain `&mut`)
+  and call `debug_assert_parts()` on every return path, so their release code is what it was
+  and every debug build, hence every test, checks each decoded column; a lint with a fixture
+  allows `raw_parts_mut` only in `batch.rs` and `encoding.rs` (1.013–1.025 in both sets).
   `Column::from_parts` is not added: no decoder builds a column from finished parts.
 
 ### Line count (criterion 7)
