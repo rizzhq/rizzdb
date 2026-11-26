@@ -944,20 +944,13 @@ impl Vfs for SimVfs {
     /// link model): one operation here, then `dest`'s `create`, appends and `sync`, so the
     /// copy's bytes are durable in `dest` and its directory entry stays pending until
     /// `dest.sync_dir()`. The durable pages are shared under the mutex (no whole-file copy,
-    /// rule 9) and copied out after it is released. Always [`crate::vfs::Exported::Copied`].
+    /// rule 9) and copied out after it is released. Returns `len`.
     ///
     /// # Errors
     ///
     /// `Io` if `name` is missing or has fewer than `len` durable bytes (exporting unsynced
     /// bytes is a caller bug), and `dest`'s errors.
-    fn export(
-        &self,
-        name: &str,
-        len: u64,
-        dest: &dyn Vfs,
-        to: &str,
-        _mode: crate::vfs::ExportMode,
-    ) -> Result<crate::vfs::Exported> {
+    fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
         let durable = {
             let mut inner = self.state();
             Self::begin(&mut inner, "export", name)?;
@@ -984,11 +977,7 @@ impl Vfs for SimVfs {
             at = end;
         }
         out.sync()?;
-        Ok(crate::vfs::Exported::Copied { bytes: len })
-    }
-
-    fn local_dir(&self) -> Option<&std::path::Path> {
-        None
+        Ok(len)
     }
 }
 

@@ -3,6 +3,8 @@
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–2, 2026-11-22)
 - **Audit (2026-11-26):** Amended: the export always copies (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended:** 2026-11-26, Phase 29a: `BackupOptions.mode` and `BackupReport.linked_bytes`
+  are removed ([Amendments (Phase 29a)](#amendments-phase-29a-2026-11-26)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
@@ -85,3 +87,13 @@ The body above is unchanged. What it says that is no longer true:
 
 - The export is always a copy, never a link (decision 3 and the consequences); `BackupReport.linked_bytes` is always 0 (P2 decision log rows 41, 60).
 - Known cost: each backup exports one full preallocated 4 MiB WAL segment (rows 42(b), 55); the trim is P4 Phase 32.
+
+## Amendments (Phase 29a, 2026-11-26)
+
+### 2026-11-26, Phase 29a: export mode and linked bytes removed
+
+With ADR 0038's amendment of the same date ([Phase 29a spec](../specs/phase-29a-deletion.md),
+"Vestiges"; work item 4): `BackupOptions` has no field (`mode` is gone; the struct stays, so
+`Engine::backup(dest, options)` keeps its signature), and `BackupReport.linked_bytes` is gone:
+`copied_bytes` counts every byte the backup wrote. The bench's `backup` subcommand loses its
+`--copy` flag and its "linked" figures (`gce-startup.sh` drops the flag in the same commit).

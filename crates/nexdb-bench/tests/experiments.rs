@@ -71,7 +71,6 @@ fn backup_bench_restores_at_small_scale() {
         rows: 2_000,
         commit_rate: 200.0,
         backups: 3,
-        mode: nexdb_log::ExportMode::Copy,
         seed: 1,
     };
     let report = nexdb_bench::backup::backup_bench(&dir.join("db"), &dir.join("dest"), &opts);
@@ -84,10 +83,11 @@ fn backup_bench_restores_at_small_scale() {
     assert_eq!(report.backups.len(), 3);
     let ts: Vec<_> = report.backups.iter().map(|b| b.report.backup_ts).collect();
     assert!(ts.windows(2).all(|w| w[0] <= w[1]), "{ts:?}");
-    assert!(report.backups.iter().all(|b| b.report.files > 0
-        && b.report.linked_bytes == 0
-        && b.report.copied_bytes > 0
-        && b.seal_hold > Duration::ZERO));
+    assert!(
+        report.backups.iter().all(|b| b.report.files > 0
+            && b.report.copied_bytes > 0
+            && b.seal_hold > Duration::ZERO)
+    );
     assert!(report.restore_rows >= 1_800, "{report:?}");
     assert!(
         report.with.commits > 0 && report.without.commits > 0,

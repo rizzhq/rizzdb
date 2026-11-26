@@ -97,12 +97,8 @@ impl Vfs for TestVfs {
         len: u64,
         dest: &dyn crate::vfs::Vfs,
         to: &str,
-        mode: crate::vfs::ExportMode,
-    ) -> nexdb_core::Result<crate::vfs::Exported> {
-        self.sim.export(name, len, dest, to, mode)
-    }
-    fn local_dir(&self) -> Option<&std::path::Path> {
-        self.sim.local_dir()
+    ) -> nexdb_core::Result<u64> {
+        self.sim.export(name, len, dest, to)
     }
 }
 
