@@ -583,8 +583,9 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
     })
 }
 
-/// The positions of a bitmap `CreateIndex` (structure only: 1 to 16 positions, value tags; the
-/// catalog checks columns, types and bounds, Phase 24b).
+/// The positions of a bitmap `CreateIndex` (structure only: 1 to 16 positions, value tags, and
+/// bounds by [`nexdb_core::Bands::from_decoded`]'s type-free rules, Phase 29a; the catalog
+/// checks columns, types and the bounds' type, Phase 24b).
 fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<nexdb_core::BitmapColumn>> {
     let n = r.u8()?;
     if n == 0 || usize::from(n) > nexdb_core::MAX_BITMAP_COLUMNS {
@@ -600,7 +601,11 @@ fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<nexdb_core::Bitmap
                 let bounds = (0..band_count)
                     .map(|_| get_value(r))
                     .collect::<DecodeResult<Vec<_>>>()?;
-                Some(nexdb_core::Bands::decoded(bounds))
+                // Type-free rules here; the catalog checks the column type (Phase 29a).
+                Some(
+                    nexdb_core::Bands::from_decoded(bounds)
+                        .map_err(|e| format!("band bounds of column {}: {e}", column.get()))?,
+                )
             };
             Ok(nexdb_core::BitmapColumn { column, bands })
         })
@@ -997,12 +1002,19 @@ pub(crate) mod strategies {
     /// structure only).
     pub fn index_kind() -> impl Strategy<Value = IndexKind> {
         prop_oneof![
-            // Phase 24b: 1–16 positions, each unbanded or with 1–3 tagged bounds (the codec
-            // checks structure only).
+            // Phase 24b: 1–16 positions, each unbanded or with 1–3 tagged bounds. Phase 29a:
+            // the bounds are strictly ascending values of one variant (`from_decoded`'s
+            // type-free rules; the catalog checks the column type).
             prop::collection::vec(
                 (
                     any::<u16>(),
-                    prop::option::of(prop::collection::vec(value(), 1..=3))
+                    prop::option::of(prop::collection::btree_set(value(), 1..=3).prop_map(|set| {
+                        // A `BTreeSet` iterates ascending; keep the first value's variant.
+                        let first = set.first().map(std::mem::discriminant);
+                        set.into_iter()
+                            .filter(|v| Some(std::mem::discriminant(v)) == first)
+                            .collect::<Vec<_>>()
+                    }))
                 ),
                 1..=16
             )
@@ -1011,7 +1023,7 @@ pub(crate) mod strategies {
                     .into_iter()
                     .map(|(c, bounds)| nexdb_core::BitmapColumn {
                         column: ColumnId::new(c),
-                        bands: bounds.map(nexdb_core::Bands::decoded),
+                        bands: bounds.map(|b| nexdb_core::Bands::from_decoded(b).unwrap()),
                     })
                     .collect(),
             }),
@@ -1526,7 +1538,7 @@ mod tests {
             .collect();
         seven.push(BitmapColumn {
             column: ColumnId::new(8),
-            bands: Some(Bands::decoded(vec![Value::Int64(1)])),
+            bands: Some(Bands::from_decoded(vec![Value::Int64(1)]).unwrap()),
         });
         let mut expected = head();
         expected.push(7);
@@ -1541,15 +1553,17 @@ mod tests {
         let banded = rec(vec![
             BitmapColumn {
                 column: ColumnId::new(6),
-                bands: Some(Bands::decoded(vec![money(1_000), money(2_000)])),
+                bands: Some(Bands::from_decoded(vec![money(1_000), money(2_000)]).unwrap()),
             },
             BitmapColumn {
                 column: ColumnId::new(9),
-                bands: Some(Bands::decoded(vec![Value::date_days(3).unwrap()])),
+                bands: Some(Bands::from_decoded(vec![Value::date_days(3).unwrap()]).unwrap()),
             },
             BitmapColumn {
                 column: ColumnId::new(10),
-                bands: Some(Bands::decoded(vec![Value::timestamp_micros(-1).unwrap()])),
+                bands: Some(
+                    Bands::from_decoded(vec![Value::timestamp_micros(-1).unwrap()]).unwrap(),
+                ),
             },
         ]);
         let mut expected = head();
@@ -1581,6 +1595,49 @@ mod tests {
             decode_record(&bad).unwrap_err().contains("99"),
             "an unknown bound tag"
         );
+    }
+
+    /// Phase 29a (criterion 6): a bitmap position's bounds that are not strictly ascending
+    /// values of one variant fail at decode (the WAL reader's `WalCorrupted`), not at the
+    /// catalog's check. A count of 0 is an unbanded position and a count is a `u8`, so an empty
+    /// or a 256-entry list cannot be encoded (`Bands::from_decoded`'s own tests cover both).
+    #[test]
+    fn invalid_band_bounds_fail_at_decode() {
+        let bytes = |bounds: &[Value]| {
+            let mut w = Writer::new();
+            w.u8(6); // format
+            w.u8(2); // catalog
+            w.u8(1); // kind version
+            w.u64(2);
+            w.u64(3);
+            w.u8(2); // CreateIndex
+            w.u32(1);
+            w.str("i");
+            w.u32(4);
+            w.u8(1); // kind: bitmap
+            w.u8(1); // one position
+            w.u16(0);
+            w.u8(u8::try_from(bounds.len()).unwrap());
+            for b in bounds {
+                put_value(&mut w, b);
+            }
+            w.into_bytes()
+        };
+        let ints = |b: &[i64]| b.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>();
+        let all: Vec<i64> = (0..255).collect();
+        assert!(decode_record(&bytes(&ints(&[1, 2]))).is_ok());
+        assert!(decode_record(&bytes(&ints(&all))).is_ok());
+        for bad in [
+            ints(&[3, 1]),
+            ints(&[1, 1]),
+            ints(&[1, 5, 5]),
+            vec![Value::Int64(1), Value::text("a")],
+            vec![Value::Null, Value::Int64(1)],
+            vec![Value::Int64(1), Value::date_days(2).unwrap()],
+        ] {
+            let err = decode_record(&bytes(&bad)).unwrap_err();
+            assert!(err.contains("band bounds of column 0"), "{bad:?}: {err}");
+        }
     }
 
     /// Phase 23: golden bytes of the index kinds and of the three lifecycle changes (tags 6–8,

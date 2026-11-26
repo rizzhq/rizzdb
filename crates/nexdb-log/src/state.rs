@@ -679,7 +679,9 @@ mod tests {
         assert!(err(index(0, "i", 7)).contains("out of range"));
         // Phase 24b (review round 1 M6): a logged bitmap `CreateIndex` whose bands its column's
         // type does not admit (decoded structurally from the log) is invalid at replay, the
-        // log's corruption, as an invalid ordered index is; valid bands pass.
+        // log's corruption, as an invalid ordered index is; valid bands pass. Phase 29a:
+        // unordered bounds fail at decode (`codec`'s `invalid_band_bounds_fail_at_decode`), so
+        // the cases here are well-formed bounds of a type the `Int64` column does not admit.
         let banded = |bounds: Vec<Value>| {
             let mut r = index(0, "b", 0);
             let Record::Catalog(CatalogRecord {
@@ -692,7 +694,7 @@ mod tests {
             def.kind = nexdb_core::IndexKind::Bitmap {
                 columns: vec![nexdb_core::BitmapColumn {
                     column: ColumnId::ZERO,
-                    bands: Some(nexdb_core::Bands::decoded(bounds)),
+                    bands: Some(nexdb_core::Bands::from_decoded(bounds).unwrap()),
                 }],
             };
             let bytes = crate::codec::encode_record(&r);
@@ -700,7 +702,7 @@ mod tests {
         };
         for bad in [
             vec![Value::text("a")],
-            vec![Value::Int64(3), Value::Int64(1)],
+            vec![Value::date_days(1).unwrap(), Value::date_days(3).unwrap()],
         ] {
             assert!(err(banded(bad.clone())).contains("banded"), "{bad:?}");
         }
