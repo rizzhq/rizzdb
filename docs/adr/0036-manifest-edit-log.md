@@ -166,3 +166,7 @@ What no longer holds:
   `Manifest` struct, the magics of formats 1–7 and their reason strings are gone.
 - A CRC-valid format 8 snapshot with an entry, edit payload version or op of a newer binary is
   still `Error::Unsupported` ("written by a newer binary"), unchanged.
+
+### 2026-11-26, Phase 29b
+
+- `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/nexdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
