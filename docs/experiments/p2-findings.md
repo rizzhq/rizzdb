@@ -163,7 +163,8 @@ No P2 criterion is missed at the end of P2; the misses above are gates of indivi
   2.86 ×) and wider at Q3 (2.37–2.43 ×). Single-thread scans only (row 5).
 - **Larger than memory is a proxy** (decision 16): the `big` table with a bitmap and an ordered
   index, not an orders-shaped table. An orders-shaped variant was estimated at ≈ 150–250 bench
-  lines for the same mechanism (row 44(c)).
+  lines for the same mechanism (row 44(c)). **Accepted by the user at the joint review (row 49);**
+  the orders-shaped run is planned for P3's Phase 28.
 - **P1's time-based write-amplification protocol** still reads 15.47 × with debt at 100
   commits/s over 600 s (reported, row 38); the gate is the equal-work protocol.
 - **Open P3 items** (engine):
