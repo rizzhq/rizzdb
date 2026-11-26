@@ -52,7 +52,7 @@ against, something that can be operated.
 | # | Phase | Size | Depends on |
 | --- | --- | --- | --- |
 | 28 | Process and tooling | S | — |
-| 29 | Deletion (29a) and crate boundaries (29b), split by row 82 | M | 28 |
+| 29 | Deletion (29a), moves and splits (29b), the foundation and index crates (29c); rows 82, 87, 90 | L | 28 |
 | 30a | Review defects | M | 29 |
 | 30b | Self-driving engine, benchmark harness and close measurement | M | 30a |
 
