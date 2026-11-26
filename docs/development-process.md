@@ -168,11 +168,14 @@ All work is committed and pushed **directly to `main`**. There are no feature br
 
 Two tiers. The commands are in `AGENTS.md`.
 
-- **Per push:** format, clippy, the lint script and the fast test profile (`ci`), a few minutes.
-  CI runs the same on every code push.
+- **Per push:** format, clippy (all targets, and the libraries and binaries alone, which build
+  no dev-dependency and so no `testing` feature), the lint script and the fast test profile
+  (`ci`), a few minutes. CI runs the same on every code push.
 - **Full, at a work item's done gate and at phase close:** the whole suite in the default,
   tiny-LSM and column-primary configurations, doctests, loom (warning-free), clippy on the
-  release profile and warning-free docs. In CI this is the hand-started matrix.
+  release profile, warning-free docs without features and with all features, and the
+  measurement build of the bench (`scripts/check-bench-plain.sh`). In CI this is the
+  hand-started matrix.
 - **When `scripts/` changes:** the script lint (`scripts/check-scripts.sh`); in CI its own
   workflow (P2 decision log row 79).
 

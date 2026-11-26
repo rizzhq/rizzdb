@@ -30,6 +30,7 @@ Before every push (a few minutes; CI runs the same on code pushes):
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
 scripts/check-disallowed.sh
 cargo nextest run --workspace --profile ci   # leaves out tests of 10 s or more (.config/nextest.toml)
 ```
@@ -43,6 +44,8 @@ cargo test --doc --workspace
 cargo clippy --workspace --all-targets --release -- -D warnings
 RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom_   # 43 loom tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+scripts/check-bench-plain.sh                         # the measurement build (no `verify`) runs
 NEXDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
 NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
 ```

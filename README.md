@@ -194,7 +194,8 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
   campaigns in `nexdb-bench`.
 - **Loom** models of the commit pipeline and concurrent structures.
 - The whole suite also runs with tiny LSM settings (`NEXDB_LSM_TINY=1`) and with new tables
-  column-primary (`NEXDB_STORAGE=column`); both switches are read by debug builds only.
+  column-primary (`NEXDB_STORAGE=column`); both switches are read only by builds with the
+  `testing` feature (tests, the bench's `verify` build), never by a production build.
 
 ## Not built: direction
 
