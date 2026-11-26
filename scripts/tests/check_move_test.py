@@ -250,6 +250,54 @@ const CONTINUED: &str = "one \\
                          two";
 """
 
+# A two-crate workspace (Phase 29b item 2): `zeta`'s root re-exports a child's items, and
+# `alpha` has an integration test and a binary that import from `zeta`.
+WS = '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n'
+ZETA_LIB = "//! Zeta.\n\nmod child;\n\npub use child::Item;\n"
+ZETA_CHILD = "//! Child.\n\npub struct Item;\n\npub struct Other;\n\npub struct Arc;\n"
+ALPHA_LIB = "//! Alpha.\n\npub fn n() {}\n"
+USER = """//! {doc}.
+
+{uses}
+
+{attr}fn {name}() {{
+    let _: Option<&dyn Debug> = None;
+    let _ = Arc;
+}}
+"""
+
+
+def user(doc, uses, attr="#[test]\n", name="t"):
+    return USER.format(doc=doc, uses="\n".join(uses), attr=attr, name=name)
+
+
+OLD_USES = ("use std::fmt::Debug;", "use zeta::Arc;")
+NEW_USES = ("use alpha::parent::Arc;", "use std::fmt::Debug;")
+WS_BASE = {
+    "Cargo.toml": WS,
+    "crates/zeta/Cargo.toml": CARGO.replace('"demo"', '"zeta"'),
+    "crates/zeta/src/lib.rs": ZETA_LIB,
+    "crates/zeta/src/child.rs": ZETA_CHILD,
+    "crates/alpha/Cargo.toml": CARGO.replace('"demo"', '"alpha"'),
+    "crates/alpha/src/lib.rs": ALPHA_LIB,
+    "crates/alpha/tests/t.rs": user("T", OLD_USES),
+    "crates/alpha/src/bin/tool.rs": user("Tool", OLD_USES, attr="", name="main"),
+}
+
+
+def fold(lib=ZETA_LIB):
+    """`zeta` folded into `alpha` as `alpha::parent` (its root becomes `parent/mod.rs`)."""
+    return {"crates/zeta/Cargo.toml": None, "crates/zeta/src/lib.rs": None,
+            "crates/zeta/src/child.rs": None, "crates/alpha/src/parent/mod.rs": lib,
+            "crates/alpha/src/parent/child.rs": ZETA_CHILD,
+            "crates/alpha/src/lib.rs": ALPHA_LIB.replace("\n\npub fn", "\n\npub mod parent;\n\npub fn")}
+
+
+FOLD = "zeta::=alpha::parent::@crates/zeta/src/*"
+TEST_RW = "zeta::=alpha::parent::@crates/alpha/tests/*"
+BIN_RW = "zeta::=alpha::parent::@crates/alpha/src/bin/*"
+INNER = "//! Inner.\n\npub(crate) fn r() -> u32 {\n    crate::old::value()\n}\n"
+
 BASE = {"Cargo.toml": CARGO, "src/lib.rs": LIB, "src/sync.rs": SYNC, "src/a.rs": A,
         "src/b.rs": B, "src/c.rs": C, "src/store.rs": STORE}
 
@@ -383,6 +431,28 @@ CASES = [
      {"src/c.rs": C_PARENT, "src/c/tests.rs": C_TESTS.replace('"one \\', '"one, \\')},
      "removed const CONTINUED", None, ()),
     ("equal_items_in_two_modules", 0, None, "== visibility (0)", None, ()),
+    # --- added in Phase 29b item 2 (the fold of a crate into a module of another) ---
+    ("reexport_kept_in_fold", 0, fold(), "`pub use child::Item`  (not a split path)", FOLD, ()),
+    ("reexport_widened_in_fold", 1, fold(),
+     "`pub use child::Item` re-exports beyond the ceiling", FOLD, ()),
+    ("reexport_added_in_fold", 1,
+     fold(ZETA_LIB.replace("pub use child::Item;", "pub use child::{Item, Other};")),
+     "imports `Other`", FOLD, ()),
+    ("integration_test_import_reordered", 0,
+     {"crates/alpha/tests/t.rs": user("T", NEW_USES)}, "check-move: MOVE", TEST_RW, ()),
+    ("integration_test_import_changed", 1,
+     {"crates/alpha/tests/t.rs": user("T", ("use std::fmt::Debug;", "use std::sync::Arc;"))},
+     ("imports `Arc` from `std::sync::Arc`; the scope its items came from had "
+      "`alpha::parent::Arc`"), TEST_RW, ()),
+    ("bin_import_reordered", 0,
+     {"crates/alpha/src/bin/tool.rs": user("Tool", NEW_USES, attr="", name="main")},
+     "check-move: MOVE", BIN_RW, ()),
+    ("glob_star_does_not_cross_slash", 1,
+     {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::")},
+     "src/c/inner.rs", "crate::old::=crate::new::@src/*", ()),
+    ("glob_double_star_crosses_slash", 0,
+     {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::")},
+     "check-move: MOVE", "crate::old::=crate::new::@src/**", ()),
     ("edited_in_place", 1, {"src/b.rs": B.replace("fn h() {}", "fn h() {\n    g(1);\n}")},
      "added fn h at src/b.rs:3-5: not moved from anywhere", None, ()),
 ]
@@ -426,6 +496,14 @@ def _prepare(name, files):
                "src/b/tests.rs": "const T: u32 = 0;\n",
                "src/b/loom_tests.rs": "pub(crate) const T: u32 = 0;\n"}
         return base, new
+    if name.startswith(("reexport_", "integration_test_", "bin_import_")):
+        base = dict(WS_BASE)
+        if name == "reexport_widened_in_fold":
+            base["crates/zeta/src/lib.rs"] = ZETA_LIB.replace("pub use", "pub(crate) use")
+        return base, files
+    if name.startswith("glob_"):
+        base = dict(BASE, **{"src/c.rs": "mod inner;\n\n" + C, "src/c/inner.rs": INNER})
+        return base, files
     return BASE, files
 
 
