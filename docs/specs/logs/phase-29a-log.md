@@ -880,3 +880,45 @@ of current behaviour deleted or weakened.** 4 minor, 5 nits.
     joins row 88's and row 94's tests in Phase 30a (row 96).
   - The slow tier (the 56 tests the `ci` profile leaves out) passed 56 of 56 on the re-pinned
     tree, so no other slow test moved between `1cbb8ea` and `main`.
+
+Code review of items 7–10 (fresh agent, 2026-11-26; `/code-review` at `high` plus the
+reviewer's own comparison and builds in a worktree at `fac1fac`): no blocking finding; the
+feature-off defaults equal the old defaults, no lock, ordering or `debug_assert` was removed,
+no test was removed; 2 major, 5 minor, 3 nits.
+
+| Item | Source | Finding | Resolution with commit |
+| --- | --- | --- | --- |
+| 9 | review, `high`, 1 (major) | `gce-startup.sh` `suite_q3-profile` runs the verify-only `scan-costs` from the plain binary (it exits 2 there since `dd21a4d`) | Fixed in `35732fb`: `$VBIN`, the suite comment corrected; every invocation checked against the spec's table (note below); `check-scripts.sh` ok |
+| 8 | review, `high`, 2 (major) | `cargo tree -e features,no-dev --workspace` resolves the host target only: a `testing`/`verify` feature enabled in a `[target.'cfg(…)'.dependencies]` table passes | Fixed in `e38f93c`: `--target all`. Proved on a scratch copy of the workspace (`git archive`) whose `nexdb-bench` manifest gained `[target.'cfg(target_os = "macos")'.dependencies] nexdb-txn = { workspace = true, features = ["testing"] }`: the script of `HEAD` passed, the new one failed naming `nexdb-txn feature "testing"` and the three features it enables. The rule's fixture covers the grep, not the cargo invocation, so no fixture case |
+| 8 | review, `high`, 3 (minor) | The `pub mod testing` / `pub struct TestHooks` rule accepts any attribute line containing `cfg(feature = "testing")` (a `cfg_attr(docsrs, doc(cfg(…)))` passes) and ignores `pub(crate)`; nothing forbids `cfg(any(test, feature = "testing"))` elsewhere | Fixed in `e38f93c`: the gate is a line that is exactly `#[cfg(feature = "testing")]` among the attribute lines above the item; `pub(crate)` items are checked, and a `pub(crate)` one may instead have a line that is exactly `#[cfg(test)]` (**interpretation:** the tree's three `#[cfg(test)] pub(crate) mod testing` unit-test helpers in `nexdb-core/src/batch.rs`, `nexdb-txn/src/handover.rs`, `synchronous.rs` are not feature-gated test machinery; gating them by the feature would not be behaviour-neutral). New tree-wide rule with fixture `tests/fixtures/testing/cfgs.rs` (8 lines): no `cfg(…)`, `cfg!(…)`, `cfg_attr(…)` names both `test` and `feature = "testing"`, except `cfg(all(feature = "testing", not(loom)))`. Fixture `gates.rs` 6 → 14 lines; no real site tripped either rule |
+| 8 | review, `high`, 4 (minor) | Test-only items still public in a production build: `nexdb_column::oracle`, `Checkpointer::close_log`, `BatchStream::replay`/`replay_through`, `LsmConfig.memtable_bytes` | Fixed in `fc80211`: `mod delta` and `oracle` behind `nexdb-column/testing` (`delta.rs` stays in the production class of `count-lines.sh`; loom 2 + 7 + 40, the 43 models, warning-free); `close_log`, `replay`, `replay_through` and the `Replay` cursor gated. `memtable_bytes`: **deviation** — a private field breaks every `LsmConfig { .., ..Default::default() }` literal outside the `lsm` module (E0451, checked with rustc), against the spec's construction rule; the field stays `pub` with the opaque type `MemtableOverride`, whose value only `LsmConfig::tiny()` and the gated `LsmConfig::with_memtable_bytes` set; read through `LsmConfig::memtable_bytes()`. 19 literal and 4 assignment sites in tests and `crash.rs` (verify-only) converted. No plain-bench path set it but through `tiny()` |
+| 8 | review, `high`, 5 (minor) | `ApplySink::sequence_allocated` and `TableProbe::latest` are required methods that exist only with the feature | Fixed in `509890c`: default bodies under the same gate, `true` (the empty create is refused) and `Unsupported` (the idiom of `index_added`); overrides kept. Proved by removing both overrides of `AppendOnlyColumnar` in the working tree: `cargo check -p nexdb-txn --features testing` compiles (restored) |
+| 4 | review, `high`, 6 (minor) | `backup`'s `_options` lost the guard that a new field of `BackupOptions` cannot go unread | Fixed in `42e4349`: `let BackupOptions {} = options;` restored with a comment saying it fails to compile once a field is added; reverses `7459ebe` |
+| 10 | review, `high`, 7 (nit) | The `Column` doc (`batch.rs`) and the `raw_parts_mut` rule's comment say the decoders call `assert_parts`; they call `debug_assert_parts` (empty in release) | Fixed in `0cf3658` |
+| 10 | review, `high` | A CRC-valid `CreateIndex` record with invalid band bounds now fails at decode, so `InvalidRecordPolicy::StopBefore` can no longer stop before it (reachable only through an engine bug or corruption that keeps the CRC) | Recorded in the spec by the coordinator |
+| 5 | review, `high` (nit) | `index_scan_unguarded(.., wait)` keeps a `false` branch used only by a test | Accepted, no change |
+| 9 | review, `high` (nit) | The header is printed before a verify-only subcommand's one-line message | Accepted, no change |
+| 9 | review, `high` (nit) | `gce-startup.sh` builds the `verify` binary for every suite | Accepted, no change |
+| 10 | review, `high` (nit) | `ValueChunk::push_value` no longer runs `Column::push`'s debug-only admission assertion in the decoders | Accepted, no change |
+
+- **2026-11-26, review fixes of items 7–10 (notes).**
+  - **`gce-startup.sh`, subcommand → binary** (dry runs of every suite, `NEXDB_SUITE_DRY=1`,
+    after `35732fb`), against the spec's table of criterion 5:
+
+    | Subcommand | Binary | Spec column |
+    | --- | --- | --- |
+    | `commit-disk` (12 runs), `eshop` (18), `eshop-analytics` (8), `latency` (24), `lsm-reads` (11), `facet-sel` (4), `backup` (1), `nexdb-memory larger-than-memory` (2) | `$BIN` (plain) | without `verify` |
+    | `recovery` (7) | `$VBIN` | `recovery`'s ratio (rebuilt arm) |
+    | `correctness` (1), `scan-costs` (1) | `$VBIN` | only with `verify` |
+    | `perf record`/`perf stat` of `eshop-analytics` (3) | `target/prof` (plain profiling build) | without `verify` |
+
+    The header comment of the script (lines 10–11: the `verify` build "for `correctness` and
+    `recovery`'s ratio; every timed step runs the measurement build") was left as it is (the
+    brief allowed no other edit); it does not name `scan-costs`. For the coordinator.
+  - **Checks** before the push (tree of `fc80211`): fmt; clippy `--all-targets`, `--lib
+    --bins` and `--release --all-targets` clean; `check-disallowed.sh` ok; `--profile ci
+    --no-fail-fast` 1 279/1 279 (load 7–12); `check-scripts.sh` ok; both documentation builds
+    clean; loom 2 + 7 + 40 passed with `-D warnings`; `check-bench-plain.sh` ok (11 commands);
+    `cargo nextest list --workspace` 1 335 before and after, identical by name.
+    `count-lines.sh`: production 57 242 (+17 against 57 225 at `3b39528`), support 2 821, test
+    68 776; `nexdb-column` production 1 040.
