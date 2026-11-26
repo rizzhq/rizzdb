@@ -61,7 +61,7 @@ seeded deterministic executor).
 | [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Accepted (Phase 26a/26b); superseded in part: the hard-link export was cut; amended in Phase 29a (export vestiges removed) |
 | [0039](0039-owned-sessions-and-engine-close.md) | Owned sessions and the engine's close | Accepted (Phase 26b); superseded in part: `Session::read_at`, `Session::sync` and `sealed` were cut |
 | [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Accepted (Phase 26b); amended: the export always copies; amended in Phase 29a (`BackupOptions.mode`, `linked_bytes` removed) |
-| [0041](0041-foundation-crate-and-index-crate.md) | A foundation crate below the engine, and indexes in their own crate | Proposed (Phase 29c) |
+| [0041](0041-foundation-crate-and-index-crate.md) | A foundation crate below the engine, and indexes in their own crate | Accepted (Phase 29c; implementation pending) |
 
 ## Reviews
 

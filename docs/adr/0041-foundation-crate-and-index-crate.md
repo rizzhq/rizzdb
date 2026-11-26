@@ -1,6 +1,6 @@
 # 0041. A foundation crate below the engine, and indexes in their own crate
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-26, by the coordinator under delegation, P2 decision log row 91; two review rounds, [log](../specs/logs/phase-29c-log.md))
 - **Date:** 2026-11-26
 - **Phase / spec:** [phase-29c-index-crate](../specs/phase-29c-index-crate.md)
 - **Related:** ADR 0016 (synchronous maintenance, non-blocking reads), ADR 0019 (lock-hold
@@ -8,14 +8,15 @@
   and 0030 (ordered indexes and their build), ADR 0035 (bitmap indexes are the only
   synchronous representation); README invariants 1, 2, 5 and 7; P2 decision log rows 82, 87
   and 90
-- **Amends on acceptance** (a dated entry in each, in the commit that moves the code): 0016
-  and 0035 (where the synchronous framework lives; the framework trait gains a crate-private
-  accessor to the index writer), 0019 (the commit-section flag, `LockClass`, `rank` and
+- **Amends** (a dated entry in each, in the commit that makes the change: the cut where a cut
+  changes what the ADR describes, else the move): 0016 and 0035 (where the synchronous
+  framework lives; the framework trait names the one concrete writer through a provided
+  method `index_writer`), 0019 (the commit-section flag, `LockClass`, `rank` and
   `WORK_BOUND` live in the foundation; the flag's functions are public there), 0022 (the
   rewrite rule, load, replay and settle live in the index crate), 0024 (a second, narrower
   read contract `RowSource`; `Gc::retained_values` and `Applied` name two plain data types of
   the index crate), 0029 and 0030 (the ordered core and `IndexDelta` live in the index crate),
-  0031 (a line-number citation becomes a symbol)
+  0031 and 0032 (line-number citations become symbols; 0032's facet algebra changes crate)
 
 ## Context
 
@@ -69,7 +70,10 @@ index code reads rows through a generic parameter.
    taking the maintenance section); the handover state machine (`handover_step`,
    `handover_attempt`, its retries and restarts, `SyncBuild`); a transaction's bitmap, facet
    and ordered read methods (catalog validation, the coverage wait, the write-set overlay,
-   fetch and merge); the online ordered-index build (`build.rs`); DDL and recovery's calls.
+   fetch and merge); the online ordered-index build (`build.rs`); `request_rebuild`, the
+   index state accessors and `IndexBuild`; and **call sites that contain no index logic:**
+   DDL, recovery, the checkpoint capture, the commit path's ordered-index writes, statistics
+   and coverage accessors, the `RowSource` adapter and gated test support.
    These take the commit and maintenance sections, subscribe to the commit stream and hold
    the engine's guards; moving them needs host traits that restructure how those guards are
    held, a redesign with its own loom models, not part of this decision. **What needs none of
@@ -92,8 +96,12 @@ index code reads rows through a generic parameter.
    sets the section flag (ADR 0019) and the publication protocol's entry points
    (`SyncReps`' mutators, `RootCell::swap`, `RepShared`'s attach, disconnect and reset, the
    prune install) were `pub(crate)` in one crate; they are now `pub` between three. Decision
-   2's lint keeps every caller inside `nexdb-index` and `nexdb-txn`, which is the same set of
-   code as before.
+   2's lint (direct normal, dev and build edges from `cargo metadata`, a crate's dev edge to
+   itself excepted) keeps every caller that names these crates inside `nexdb-index` and
+   `nexdb-txn`. **A residual remains:** types that `nexdb-txn` re-exports (`Subscription`,
+   `Published`, `LockStats`, `SyncStats`, `Lifecycle`) carry their now-public methods to the
+   crates above. Those methods are `#[doc(hidden)]`, and a second lint rule forbids
+   `nexdb-query` and `nexdb-bench` to call them.
 8. **`nexdb-txn`'s public API does not change.** It re-exports the index and foundation types
    that `nexdb-query` and `nexdb-bench` name through it; its `locks` module re-exports an
    explicit list, so the commit-section functions that become `pub` in the foundation are not
@@ -138,7 +146,7 @@ index code reads rows through a generic parameter.
   (other index kinds) without the engine; its unit tests and four loom models build without
   it.
 - About 5 200 production lines move (about 770 to the foundation, about 4 450 to the index
-  crate) and about 500–700 are added (the `RowSource` adapter, facet glue, the install step's
+  crate) and about 700 are added (the `RowSource` adapter, facet glue, the install step's
   signature, re-exports, the two crates' roots). **P3's criterion "the production line count
   goes down" is at risk from this decision:** the phase spec states the expected total, and
   the milestone close reports the measured one against the P3 baseline whichever way it
@@ -156,7 +164,7 @@ index code reads rows through a generic parameter.
 - The engine's two-crate loom switch (`nexdb-base` and the LSM's own) select the same `loom`
   types; unifying them is left for later.
 - Revisit decision 4 when a second index kind or P4's server needs the prune or handover
-  loops outside the engine, and decision 7's `#[doc(hidden)]` with the facade crate.
+  loops outside the engine, and decision 8's `#[doc(hidden)]` with the facade crate.
 
 ## Amendments
 
