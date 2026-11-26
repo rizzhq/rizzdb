@@ -2,9 +2,9 @@
 //! (Phase 11 spec, "Delta log").
 
 #[cfg(loom)]
-pub(crate) use loom::sync::atomic::{AtomicU64, Ordering};
+pub(super) use loom::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(loom))]
-pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+pub(super) use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A slot written at most once by the single writer, before the root that covers it is
 /// published: `std::sync::OnceLock` normally, a mutex under loom. Public since Phase 13b (the
