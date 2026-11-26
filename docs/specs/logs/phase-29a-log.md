@@ -369,6 +369,86 @@ checks only** until GitHub Actions starts jobs again (row 81).
     3 % for Q2); part B is not pushed, and the coordinator decides (a quiet host, or accepting
     the figure).
 
+- **2026-11-26, fixes of the `ultra` review of items 2–3.** Commits `1dc305d` (F2, the byte-0
+  rule), `22c7fe2` (F1, F3, F5, F6, F8; tests and doc comments only, no behaviour change),
+  `678b77f` (F4, the six ADR amendments and index notes).
+  - **F2, the old behaviour reproduced.** Before Phase 29a (`63c28dd`), `decode_outcome` for
+    the magic prefix with byte 7 in 0–7 checked the whole-file CRC first: a mismatch was
+    `Invalid` (torn), a CRC-valid byte 0 `Unsupported("manifest format 0")`. `1dc305d` does
+    the same for byte 0 only (`check_crc` before the format byte); 1–7 and above 8 stay
+    `UnsupportedFormat` on the magic alone. The pre-phase outcome of the new row's
+    directories was established by running a scratch test (not committed) on a worktree of
+    `63c28dd`, for each of the four torn files (the magic's first five bytes then zeros at
+    8, 512 and a real manifest's length; a real manifest with byte 7 = 0 and its CRC invalid)
+    written as `MANIFEST-2`: above the fixture's valid `MANIFEST-1` (`history()`'s WAL),
+    `open` recovers the state at 18 (twice) and `create` says `DatabaseExists`; **alone with
+    the WAL's data** (`MANIFEST-1` removed), `open` is `ManifestMissing`, `create`
+    `DatabaseExists`, nothing changed (`newest_valid_manifest` finds none, `legacy_database`
+    none, `holds_data` true from the WAL's frames); **alone without data** (an empty
+    database: `<1>.sys`, a header-only segment), `open` is `NotADatabase`, nothing changed,
+    and `create` removes the leftovers (the torn manifest among them) and bootstraps
+    (`<1>.sys`, `MANIFEST-1`, `wal-1`). The new tests assert exactly this:
+    `a_torn_manifest_whose_format_byte_is_0_is_a_torn_file` (log) and
+    `…_through_the_engine`; `unknown_versions_are_unsupported_not_invalid` and
+    `byte_level_rules_are_named` gain the torn byte-0 cases (lengths 8, 9, 12, 512, full);
+    the table-row-1 tests seal the whole-file CRC for byte 0 (`testing::seal_manifest_crc`),
+    so "0 with a valid CRC is `UnsupportedFormat { found: 0 }`" stays tested. Tests first:
+    before the fix the three tests failed (`UnsupportedFormat { found: 0 }` at `open`).
+  - **F6, sensitivity.** `a_covered_segment_of_another_format_is_not_read` (log: `plan` and
+    `open`) and `…_through_the_engine` (every storage): components at 16, segments 1, 5, 9,
+    13, 17; segments 1, 9 and 13 (13's successor starts at 17, the first record replayed)
+    patched to 2–5, 7 and 1 open with the state at 18 and 2 records replayed; segment 17
+    patched is refused. With `replay_bytes`' coverage skip removed (`if false && …`), both
+    tests fail (`UnsupportedFormat` for segment 1); with the skip made strict (`<` for `<=`),
+    both fail on segment 13. The code was restored after each run.
+  - **F5.** The zero-tail cases resize the only segment to the test's segment size (512) and
+    then patch its header; `SimVfs` does not prefer preallocation, so no fixture segment is
+    preallocated (the engine helper's comment said it was).
+  - **F8 renames.** `wal::tests::{format_2_header_layout → segment_header_layout,
+    torn_format_2_headers → torn_segment_headers, a_manifestless_phase_25a_wal_is_refused_and_kept
+    → a_manifestless_wal_of_an_older_payload_is_refused_and_kept}`,
+    `manifest::tests::newest_valid_manifest_spans_both_formats →
+    newest_valid_manifest_skips_only_torn_files`, log `recovery_v2`
+    `create_writes_a_format_2_manifest_and_an_empty_system_file →
+    create_writes_a_manifest_and_an_empty_system_file`, engine `recovery_v2`
+    `a_payload_5_record_or_a_projection_change_under_a_v7_manifest_is_corruption →
+    a_planted_projection_change_is_corruption_and_an_older_payload_unsupported`. None is
+    named in `.config/nextest.toml` or `scripts/count-lines.sh`.
+  - **ADRs.** Besides 0036's amendment (the rule stated precisely: 1–7 never a fallback,
+    byte 0 CRC-first and why), 0018's Phase 29a manifest bullet said "any format byte but 8"
+    on the magic alone and was corrected the same way. ADR 0029 has no sentence saying older
+    databases are refused with `Unsupported` (its only `Unsupported` is the columnar test
+    authority's for ordered indexes); its entry states the format refusal and that this one is
+    unchanged. The entries are `###` headings at the end of each ADR, inside its last
+    `Amendments` section (the ADR audit's), as asked.
+  - **Verification** on a clean worktree of `678b77f` (the main checkout holds another
+    agent's uncommitted `Column` work, which did not build at the time): `cargo fmt --all
+    --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+    `scripts/check-disallowed.sh`: clean; `cargo nextest run --workspace --profile ci
+    --no-fail-fast`: 1 271/1 272, the failure `facets
+    filtered_counts_over_an_index_built_online::lsm` (3.7 s under load; it passed 9 runs of 9
+    alone). `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: clean; release
+    clippy: clean; loom: 2 + 7 + 40 passed. `cargo nextest run --workspace --no-fail-fast -E
+    'package(nexdb-log) | binary(recovery_v2) | binary(crash_loop)'`: 319/322; the three
+    failures are `crash_loop`'s `async_crash_loops_recover_a_prefix_on_lsm_storage`,
+    `async_crash_loops_recover_a_prefix_with_preallocated_segments` and
+    `crash_loop_recovers_every_time_with_lsm`, **not caused by these fixes**: the first
+    ("pinned seed 195 lost an Async suffix", `async_lost: 0`) fails as well with F2's line
+    disabled, passes at `39e297d` and `1cbb8ea` and fails from `9867e73` (item 5, `Chunk.shadows`
+    removed) on (bisected on `39e297d`, `1cbb8ea`, `9867e73`, `503c3b3`, `b3699c1`). All three
+    are path-coverage asserts of pinned seeds, not state mismatches: the other two say
+    "pinned seed 63 lost an Async suffix" and "the A + 1 path ran". For the coordinator. `scripts/crash-campaign.sh 2950`, `summary.txt`:
+
+    ```text
+    crash campaign: seeds 2950-2999 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
+    binary: nexdb-experiment, profile release-checked, commit 678b77fe44e437eeedd6d803e17e5ec0fcc388e0
+    status: complete
+    runs: 300, passed: 300, failed: 0, elapsed: 889 s
+    ```
+
+    `count-lines.sh` at `678b77f`: production 56 695, support 2 821, test 68 699;
+    `nexdb-log` production 8 051, support 1 147, test 12 725 (F2 adds three production lines).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer
@@ -447,12 +527,12 @@ the basis of the resolutions below.
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
-| 3 | review, `ultra`, 1 (major) | The documentation build fails on `nexdb-log`: two public items link to private ones (`SEGMENT_FORMAT` → `segment_format_error`, `SegmentHeader::parse` → `classify`) | To fix (review-fix commit) |
-| 2 | review, `ultra`, 2 (minor) | The stricter manifest rule made a database unopenable for a file that is the magic's first bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the prefix matches with byte 7 = 0); the spec's "a tear cannot produce it" did not cover this | **Contract change:** byte 7 = 0 keeps the CRC-first rule (torn unless CRC-valid). Spec and ADR 0036's amendment changed; a test row added. The reviewer rated it minor because `SimVfs` tears by sector; the coordinator treats it as a liveness defect of the new rule and fixes it |
-| 2, 3 | review, `ultra`, 3 (minor) | Doc comments of `plan`, `Engine::open` and `holds_data` describe the old places and omit the new error | To fix |
-| 2, 3 | review, `ultra`, 4 (minor) | ADRs 0002, 0012, 0025, 0029, 0033, 0035 still say older databases are refused with `Unsupported` | To fix: a dated one-line amendment in each |
-| 3 | review, `ultra`, 5 (minor) | The row "the only (preallocated, frameless) segment" is tested with a bare 28-byte header, not a zero tail, and never through `plan` | To fix: a zero-tail case through `plan` and the engine |
-| 3 | review, `ultra`, 6 (minor) | No test covers "a covered segment of another format is skipped unread" at `plan` level (removing the skip passes the format tests) | To fix: a covered, patched segment below the replay start must open |
+| 3 | review, `ultra`, 1 (major) | The documentation build fails on `nexdb-log`: two public items link to private ones (`SEGMENT_FORMAT` → `segment_format_error`, `SegmentHeader::parse` → `classify`) | Fixed in `22c7fe2`: both names in plain backticks; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes |
+| 2 | review, `ultra`, 2 (minor) | The stricter manifest rule made a database unopenable for a file that is the magic's first bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the prefix matches with byte 7 = 0); the spec's "a tear cannot produce it" did not cover this | **Contract change:** byte 7 = 0 keeps the CRC-first rule (torn unless CRC-valid). Spec and ADR 0036's amendment changed; a test row added. The reviewer rated it minor because `SimVfs` tears by sector; the coordinator treats it as a liveness defect of the new rule and fixes it. Fixed in `1dc305d` (`decode_outcome` checks the whole-file CRC first for byte 7 = 0; tests first, see the implementation note) |
+| 2, 3 | review, `ultra`, 3 (minor) | Doc comments of `plan`, `Engine::open` and `holds_data` describe the old places and omit the new error | Fixed in `22c7fe2`: `plan` (classifies every segment it will read through `replay_bytes`; `UnsupportedFormat` for WAL segments under `# Errors`), `Engine::open` (`UnsupportedFormat` for a manifest, a WAL segment or a record payload), `holds_data` (an older or newer segment holds data even header-only) |
+| 2, 3 | review, `ultra`, 4 (minor) | ADRs 0002, 0012, 0025, 0029, 0033, 0035 still say older databases are refused with `Unsupported` | Fixed in `678b77f`: a dated `### 2026-11-26, Phase 29a` entry, an `Amended:` line and an index note in each |
+| 3 | review, `ultra`, 5 (minor) | The row "the only (preallocated, frameless) segment" is tested with a bare 28-byte header, not a zero tail, and never through `plan` | Fixed in `22c7fe2`: the only segment with a zero tail to the segment size, formats 2–5, 7, 255 and byte 1, at `plan` and `open` (log layer) and through the engine; the engine helper's "(preallocated)" corrected (`SimVfs` does not prefer preallocation) |
+| 3 | review, `ultra`, 6 (minor) | No test covers "a covered segment of another format is skipped unread" at `plan` level (removing the skip passes the format tests) | Fixed in `22c7fe2`: `a_covered_segment_of_another_format_is_not_read` (log, `plan` and `open`) and `…_through_the_engine` (every storage); both fail with the skip removed or made strict (implementation note) |
 | 3 | review, `ultra`, 7 (nit) | The `create` column of the "under a current manifest" rows cannot fail (the manifest check answers first) | Recorded: only the manifest-less rows exercise `segment_holds_data`, and they are complete and mutation-sensitive |
-| 2, 3 | review, `ultra`, 8 (nit) | Leftover names and comments (test names with `format_2`, `v7`; a section header; "from segment format 3 on"; `SegmentHeader.format` always 6) | To fix: renamed; the field stays (a header's parsed value) |
+| 2, 3 | review, `ultra`, 8 (nit) | Leftover names and comments (test names with `format_2`, `v7`; a section header; "from segment format 3 on"; `SegmentHeader.format` always 6) | Fixed in `22c7fe2`: six tests renamed (none is listed in `.config/nextest.toml` or `scripts/count-lines.sh`), two section headers and three comments corrected, `plausible_frame`'s first doc line split; the field stays (a header's parsed value) |
 | 3 | review, `ultra`, 9 (nit) | A header-only current segment whose format byte rotted to 1 holds data only if a byte after 16 is non-zero (needs a zero salt and a zero CRC, about 2^-96) | Recorded; no change |
