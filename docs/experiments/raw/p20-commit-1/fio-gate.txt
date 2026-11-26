@@ -1,2 +1,0 @@
-nvme fio fdatasync p50 ns: 74240
-pd fio fdatasync p50 ns: 880640

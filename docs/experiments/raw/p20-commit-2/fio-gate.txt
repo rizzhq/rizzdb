@@ -1,4 +1,0 @@
-nvme fio fdatasync p50 ns: 84480
-pd fio fdatasync p50 ns: 880640
-nvme-overwrite fio fdatasync p50 ns: 83456
-pd-overwrite fio fdatasync p50 ns: 276480
