@@ -7,6 +7,95 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
 
 - **2026-11-26, inputs.** The spec was written from a read-only design study of the code at
   `910bbdc` (moves M1–M6, their order, the cuts each needs).
+- **2026-11-26, item 1 (`b3624c2`): `scripts/check-move.py`.** 1 769 lines (1 560 without
+  blank and comment lines; estimate 650), standard library only; the self-test
+  `scripts/tests/check_move_test.py` 501 lines (estimate 300), 34 cases in scratch
+  repositories, about 10 s with 8 workers; `check-scripts.sh` lints `scripts/*.py` and
+  `scripts/tests/*.py` (ruff, `py_compile`) and runs it (it now needs `git` and `rustfmt`). Usage
+  is in the script's header, with the rules and the limits. The size is the name resolution:
+  the import rule resolves names through `use` trees, globs and module declarations of both
+  trees (loaded from git as needed), which the 650-line estimate did not cost.
+- **Fixtures** (case → expected → actual; all as expected). The spec's thirteen: pure move →
+  pass → pass; split with a divided `impl` (two `impl Store` blocks, one under `#[cfg(test)]`,
+  each repeated in the child; two `pub(super)`; `pub use write::*`) → pass → pass, headers,
+  visibility and intra-split imports printed; inline test module → file → pass → pass;
+  rustfmt-reflowed line (a call wrapped with a trailing comma at depth 8, one line at depth 4) →
+  pass → pass without the fallback; block-bodied match arm flattened on de-indentation → pass →
+  pass through the rustfmt fallback (printed); changed literal, swapped match arms, attribute
+  moved to a neighbour, widened `pub` (`pub(crate)` → `pub` in a move), swapped `use`
+  (`crate::sync::Arc` → `std::sync::Arc`), `cfg` dropped from a `mod` line, statement moved
+  between bodies, method moved between two `impl Store` blocks with different `cfg` → fail →
+  fail, each naming file and line. Added: reordered struct field → fail; changed comment →
+  fail; raw string with braces, `'{'`, `b"}"` and lifetimes → pass; two items swapped in a
+  destination → fail; two items swapped within one file → fail; rewrite in the trailer → pass;
+  the same rewrite only on the command line → fail; malformed rewrite (`crate::old=crate::new`)
+  → exit 2; a trailer rewrite that does not cover the change → fail; widened `pub` with
+  `--allow-pub g` → pass; `super::a::g` moved one module deeper → fail; `macro_rules!` in a
+  split source → fail; `#[path]` on the new `mod` line → fail; `mod b;` removed while `b.rs`
+  stays → fail; file rename with its `mod` line → pass; a `#[cfg(test)] use` re-imported
+  without the `cfg` → fail; `use super::StdArc as Arc` that reaches `std`'s `Arc` where the
+  items had `crate::sync::Arc` → fail; an edited file that moves nothing → fail; a `\`-continued
+  string de-indented → pass; the same string with a changed word → fail; equal `const T` in two
+  test modules (one `pub(crate)`) both moved to files → pass with no visibility change.
+- **Real history** (a full clone in the scratchpad; `/home/user/nexdb` is shallow). Moves:
+  Phase 19's `8d32dc5` (stats.rs), `fb752b1` (ddl.rs), `717bc6c` (lsm_control.rs), `b71aca2`
+  (retention.rs), `1076b03`, `e3f6a2a`, `dc9ab43`, `2f1d6e0` → MOVE, 0.3–1.0 s each.
+  `d51fd42` ("move lib.rs's tests into lib_tests.rs") → NOT A MOVE: its new `mod tests;` and
+  `mod derived_tests;` carry `#[path = …]` (the module rule; correct by the spec). `4e6601b`
+  (`EngineConfig` into config.rs) → NOT A MOVE: one doc link became
+  ``[`SimClock`](crate::SimClock)`` (not a prefix rewrite; correct by the comment rule).
+  Non-moves: `c1b803d` (an `impl<'e> Txn<'e>` header rewritten as `impl Txn<'_>`, a new method;
+  49 differences), `79a93c4` (fields into `TestHooks`; 292, 37 s, nearly all rustfmt
+  fallback on same-named pairs), `503c3b3` (87), `9867e73` (23) → NOT A MOVE. A sweep of the
+  200 newest commits: no crash; the 121 without `.rs` files pass (diff printed), the 79 with
+  code fail (all deletions or features).
+- **Rehearsal** (a scratch worktree at `77f871e`, own target dir; nothing pushed). (1)
+  `manifest.rs`'s entry types (`SystemEntry` … `DerivedState`, 343 lines) and `check_tree`,
+  `check_component` into `manifest/entries.rs`, the parent keeping `mod entries; pub use
+  entries::*;`; split rule: the second form (each type moves with its `impl` blocks); what the
+  parent and `edit.rs` call gets `pub(super)` (`RepKey::encode`, `RepKey::decode`,
+  `check_component`). `cargo check -p nexdb-log --all-targets` and clippy `-D warnings` clean
+  after `cargo fmt`; the script: MOVE, 2 blocks (106–448, 929–990), 7 moved `impl` headers, 3
+  visibility changes and the `pub use` printed, 3 intra-split imports, 0.1 s. Injected, each
+  NOT A MOVE: two arms of `DerivedState::persisted` swapped; `check_component` as `pub(crate)`
+  ("beyond `nexdb_log::manifest`"); `FileRef` imported from `crate::vfs`. While making it
+  compile: `REP_RETIRED_PROJECTION =>` without its import is a binding, so the match silently
+  changes; rustc warns (unreachable pattern, unused variable) and clippy `-D warnings` stops
+  it; the script cannot see it (a limit, in the header). (2) `index.rs`'s inline `mod tests`
+  and `mod loom_tests` into `index/tests.rs` and `index/loom_tests.rs` (2 914 lines, `cargo
+  check -p nexdb-txn --all-targets` and the loom lib-test check clean). The first run failed
+  wrongly twice, both fixed: the de-indented `\`-continued assert messages (the whitespace after
+  a line-continuing `\` is now dropped before comparing, as Rust does) and `const T` present in
+  both modules, matched across them (equal items now prefer the same module, then the same
+  visibility). Then MOVE in 0.9 s, one item through the fallback. Injected, each NOT A MOVE:
+  `#[cfg(all(test, not(loom)))]` dropped from `mod tests;` (the line, and 12 imports whose
+  effective `cfg` widened); `crate::sync::AtomicU64` in `loom_tests.rs` replaced by `std`'s.
+  (3) Timing: one synthetic commit moving both test modules and twelve `IndexWriter` /
+  `LoadedIndexWriter` blocks with five free functions into `index/writer.rs` (4 150 lines; not
+  compiled): MOVE in 0.9 s, 2 rustfmt runs. The script is linear in the moved lines; the cost
+  is rustfmt runs on differing same-named pairs (about 0.15 s each).
+- **Refinements of the rules** (none weakens one): a string's whitespace after a
+  line-continuing `\` is not compared (Rust skips it); equal items prefer the same module;
+  plain comments separated by a blank line are items of their own, and comments attached to a
+  `use`, a `mod` line or a container header are split off as their own items (so they must move
+  too); a `use` carries its `cfg` and its modules' `cfg`, which may only narrow; paths starting
+  with `self::` or `super::` (and `crate::` across crates) in moved code must name the same
+  item unless rewritten; a removed `mod` line whose file stays fails; a `--rewrite` not in the
+  trailer is analysed but fails the run; a move out of a crate root counts as a split of the
+  root (ceiling `pub(crate)`, the same as a move's), so its imports from the root print as
+  intra-split. `rustfmt` gets `--config-path <repo>` only when the repository has a
+  `rustfmt.toml` (it refuses a directory without one; this repository has none, so the
+  defaults `cargo fmt` uses apply); it runs in the repository root, so `rust-toolchain.toml`
+  pins it.
+- **Limits** (the script's header lists them; the reviewer reads these by eye): names through
+  a glob are not checked one by one; name resolution follows the workspace's modules only, not
+  re-exports outside the split; macro-generated items, `include!` and `#[path]` outside the
+  changed `mod` lines are invisible; a pattern constant turned binding (above); a rewrite's
+  glob matches the source path or a detected rename's new path, not the destination of an item
+  leaving a file that stays; the name a visibility change is listed under is the identifier
+  after the keyword (the type for a tuple-struct field); module paths come from the layout and
+  `Cargo.toml`. What the reviewer reads: the visibility list, the intra-split imports, the
+  module declarations and docs, the non-`.rs` diff, the cuts.
 
 ## Review log
 

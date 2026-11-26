@@ -220,7 +220,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Pending | |
+| 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
 | 2 | M1: the fold; visibility; `oracle` gated; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Pending | |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Pending | |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Pending | |
