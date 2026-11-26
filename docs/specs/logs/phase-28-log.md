@@ -308,3 +308,19 @@ Code review of items 1–4 (fresh agent, `/code-review` at `high`, 2026-11-26, r
 | 4 | code review, high, 13 (nit) | The gateway scripts discard curl's error text; a proxy refusal and a gateway 401/403 read alike | Fixed in `2c465a3`: curl's text kept; CONNECT 403/407, the gateway's `unauthorized` 401 and other 401/403 told apart |
 | 2 | code review, high, 14 (nit) | Gateway UTC change (`datetime.now(timezone.utc)`) | Neutral, takes effect on redeploy; no change |
 | 1 | code review, high, 15 (nit) | The `full` job's 90-minute timeout is unmeasured on hosted runners | To be re-measured at the first hosted run (item 7); no change now |
+
+## Close (2026-11-26)
+
+- **Full checks at `701dfc3`** (separate worktree, host shared with other builds): fmt, clippy,
+  `check-disallowed.sh`, nextest default profile 1 331 tests in 1 511 s, doctest, release
+  clippy, loom (43 tests, 245 s), docs, `NEXDB_STORAGE=column` 1 568 s, script lint: passed.
+  `NEXDB_LSM_TINY=1`: first run stopped by fail-fast after 28 tests; second run with
+  `--no-fail-fast` 1 330 run, 1 329 passed, 1 failed
+  (`eshop_paced_analytics_skips_above_its_capacity`: "latency p50 5.77 ms against service p50
+  2.32 ms" in the first run), 1 916 s. The same test alone: 12 of 12 in each of the tiny and
+  default configurations. Row 88.
+- **Correction to the shellcheck note above:** `docs/suggestions.md` records that the Phase
+  29a implementation agent installed it (`pip install shellcheck-py`, as `AGENTS.md`'s setup
+  line says), not a step of the review.
+- **Actions:** runs `45840343208` (CI, push) and `45832718182` (Scripts, push) failed with no
+  step started. Item 7 stays open.

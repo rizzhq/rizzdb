@@ -85,6 +85,13 @@ Remaining:
   ([suggestions](suggestions.md)).
 - **First hosted CI run** after 2026-12-01, with the fast job's duration recorded.
 
+**Closed on 2026-11-26** (row 89; [spec](specs/phase-28-process-and-tooling.md),
+[log](specs/logs/phase-28-log.md)) with everything above done except the first hosted runs,
+which stay open until Actions starts jobs (row 81). Local checks only. Added beyond the list:
+a script lint with its workflow, a slot-rule and a loom-name fixture, and a lint check that a
+missing fixture fails. One load-sensitive harness test failed under load in the tiny-LSM run
+and is placed in Phase 30a (row 88).
+
 ### Phase 29 — deletion and crate boundaries
 
 - **Format archaeology:** one fixed header check (`UnsupportedFormat { found, expected }`)
@@ -128,7 +135,8 @@ Each item is a failing test first, then the fix. The full list is in the
   ordered index.
 - **Oracles and checks:** the model's `insert_as` skips the unique check; the differentials run
   once in `release`; a debug-mode recheck on ordered-index reads; cross-layer cases for float
-  equality; the wall-clock-coupled `workload_matches_the_shadow_oracle`.
+  equality; the wall-clock-coupled `workload_matches_the_shadow_oracle` and the load-sensitive
+  `eshop_paced_analytics_skips_above_its_capacity` (row 88).
 - **Planner:** two-sided range pushdown on column scans drops the second bound.
 
 ### Phase 30b — self-driving engine, benchmark harness and close measurement

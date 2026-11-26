@@ -1,6 +1,6 @@
 # Phase 28 — Process and tooling (remaining items)
 
-- **Status:** Approved (2026-11-26, by the coordinator under delegation, decision-log row 78; one review round, log)
+- **Status:** Implemented, item 7 open (2026-11-26; approved by the coordinator under delegation, decision-log row 78; closed by row 89)
 - **Log:** `docs/specs/logs/phase-28-log.md`
 - **Plan section:** [P3 plan, Phase 28](../p3-plan.md#phase-28--process-and-tooling)
 - **ADRs:** none (no architectural decision; tooling and documents only)
@@ -242,12 +242,12 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Est. prod / test lines | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Check commands: loom filter and warnings, release clippy, doctest, `Engine::open` doc, Python cache, `AGENTS.md`, `ci.yml` | Criterion 1's checks | 60 / 40 | — | Implemented | `411992c`, `910bbdc`, `2da8684` |
-| 2 | Slot fixture; `check-scripts.sh` and its CI job | Criterion 2's checks | 120 (shell) / 30 | — | Implemented | `cdd0fc2`, `2cd4d15` |
-| 3 | Crash campaign script and workflow; one run | Criterion 3's check | 90 (shell, YAML) / 0 | — | Implemented | `5e4834c` |
-| 4 | Raw output out of git: fetch and manifest scripts, verification, deletion, `docs/experiments/README.md` | Criterion 4's checks | 100 (shell) / 0 | 2 | Implemented | `86e25a3`, `56b9166`, `e6cafb5`, `e6efc06`, `10b4e19` |
-| 5 | README rewrite; RFC 0001 banner | Criterion 5's review | docs | — | Pending | |
-| 6 | `docs/experiments/comparison-table.md` | Criterion 6 | docs | — | Pending | |
+| 1 | Check commands: loom filter and warnings, release clippy, doctest, `Engine::open` doc, Python cache, `AGENTS.md`, `ci.yml` | Criterion 1's checks | 60 / 40 | — | Reviewed | `411992c`, `910bbdc`, `2da8684` |
+| 2 | Slot fixture; `check-scripts.sh` and its CI job | Criterion 2's checks | 120 (shell) / 30 | — | Reviewed | `cdd0fc2`, `2cd4d15` |
+| 3 | Crash campaign script and workflow; one run | Criterion 3's check | 90 (shell, YAML) / 0 | — | Reviewed | `5e4834c` |
+| 4 | Raw output out of git: fetch and manifest scripts, verification, deletion, `docs/experiments/README.md` | Criterion 4's checks | 100 (shell) / 0 | 2 | Reviewed | `86e25a3`, `56b9166`, `e6cafb5`, `e6efc06`, `10b4e19` |
+| 5 | README rewrite; RFC 0001 banner | Criterion 5's review | docs | — | Reviewed | `3ea4548`, `05ef4d4` |
+| 6 | `docs/experiments/comparison-table.md` | Criterion 6 | docs | — | Reviewed | `a3408af`, `05ef4d4` |
 | 7 | First hosted runs (`ci.yml` by hand and on a push, `scripts.yml` with shellcheck, `crash-campaign.yml`) | Criterion 7 | — | Actions billing | Pending | |
 
 Review: items 1–4 as one batch at `high` (shell, YAML and the small `crates/` diff); items 5–6
@@ -264,4 +264,57 @@ item; it changes no exit criterion.
 
 ## Outcome and retro
 
-Filled in at phase close.
+Closed on 2026-11-26 (decision-log row 89). **Every claim rests on local checks only.**
+
+**Criteria.** 1–6 are met and reviewed; 7 is open (Actions still refuses every job for billing:
+runs `45840343208` and `45832718182` of this day failed with no step started).
+
+| Criterion | Verified by |
+| --- | --- |
+| 1 Checks are exact | Loom command: 43 tests, none outside a loom module, `-D warnings`; release clippy clean; one running doctest (create, write, query, reopen on `SimVfs`). Local full checks on `701dfc3` |
+| 2 Lints have fixtures and cover the scripts | Slot and loom-name fixtures (a deleted marker fails the script); `check-scripts.sh` passes **with** shellcheck 0.11.0 since `0fc709f`; `scripts.yml` committed, never run |
+| 3 Crash campaign is a job | Seeds 2800–2849: 300 of 300; seeds 2850–2899 after the review fixes: 300 of 300; `crash-campaign.yml` committed, never run |
+| 4 No raw output in git that the bucket holds | 1 126 files deleted after `verify-raw.sh` found them byte-equal; one 129-byte file the bucket lacks kept under `docs/experiments/local/`; `runs.tsv` has 1 196 lines; the reviewer recomputed every deleted blob's size and SHA-256 against the manifest |
+| 5 Top-level documents state the present | Document review: 3 major, 9 minor findings, all fixed |
+| 6 Comparison table defined | Document review: 2 blocking (open parameters), 9 major, all fixed before any data |
+| 7 First hosted runs | **Open**, carried by row 81 |
+
+**Full checks** (one run for the phase's batch, in a separate worktree at `701dfc3`; later
+commits of the phase touch scripts and documents only and were checked by the script lints):
+format, clippy, lint script, the whole suite (default profile), doctest, release clippy, loom,
+docs and the column-primary run passed. **The tiny-LSM run had one failure in 1 330:**
+`eshop_paced_analytics_skips_above_its_capacity` (`nexdb-bench`), a wall-clock assertion with
+1 ms of slack, twice in two full runs while the host's load average was 9–11 on 4 vCPUs, and
+0 of 24 alone. It is a load-sensitive test of the harness, not of the engine; it is placed in
+Phase 30a beside the other wall-clock-coupled test (row 88) and not hidden.
+
+**What differed from the design.**
+
+- `shellcheck` became available mid-phase: an implementation agent of Phase 29a installed
+  `shellcheck-py` with `pip`, following `AGENTS.md`'s setup line, after the same install had
+  been refused to the coordinator and to a reviewer. The coordinator did not ask for it and
+  reported it to the user. From `0fc709f` on the script lint runs in full; it found eight
+  findings in older scripts, fixed or (in `gce-startup.sh`, five lines) disabled with a reason
+  for Phase 30b.
+- The code review (`high`) found four major defects in the new scripts (an error body left
+  under a result file's name; the campaign running a hard-coded binary path; no per-run time
+  limit; a lint that failed on its own tree once shellcheck ran) and eight minor ones. All
+  fixed with a reproduction each (log).
+- One commit (`411992c`) does not build under loom on its own: a staged rename rode along in
+  an unrelated commit of a shared working tree; fixed by the next commit, history not
+  rewritten.
+
+**Retro.**
+
+- **Did CI run?** No. Not one job in this phase.
+- **Did any required review not happen?** No: one spec review round, one code review at
+  `high` of items 1–4, one document review of items 5–6. No `ultra` review was required (no
+  WAL, recovery, visibility or format code changed).
+- **Estimates against actuals.** Scripts, workflows and fixtures: estimated about 400 lines,
+  actual 958 inserted (2.4 ×; the review fixes are about a third). `crates/`: estimated 60
+  production lines, actual about 80 changed (`cfg` narrowings, the doctest, doc comments).
+- **Suggestion box:** 15 open entries (below, in the phase-close report). The ones this phase
+  produced: the environment lacks `shellcheck`; the stop hook pushes drafts; the full tier per
+  item against per batch; the review-level names; a shared index between agents.
+- **Process changes to consider:** the gate must run with `--no-fail-fast` (the first tiny run
+  stopped after 28 tests); agents that share a checkout need their own index or worktree.

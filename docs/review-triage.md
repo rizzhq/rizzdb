@@ -118,6 +118,7 @@ Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 | The 300-run crash campaign is manual and its output is not archived | F, Ag | P3 / 28 (a hand-started job that archives) |
 | No CI for the gateway and startup scripts | Ag | P3 / 28 (lint only) |
 | `workload_matches_the_shadow_oracle` depends on wall-clock time and failed on a reviewer's host | C | P3 / 30a |
+| `eshop_paced_analytics_skips_above_its_capacity` is load-sensitive: it failed in Phase 28's tiny-LSM full run under load (added 2026-11-26, row 88) | Phase 28 close | P3 / 30a |
 | Gateway: a session shared across threads, no HTTP timeouts, token in `git clone` arguments, unpinned image | Ag | P3 / 30b |
 | Startup script: failures of the DuckDB side, `fio` and upload are swallowed; DuckDB download unverified | Ag | P3 / 30b |
 | The analytics cross-check compares three scalars by eye; "cold" Q2 and Q3 share Q1's cache | As, F, Ag2 | P3 / 30b |
