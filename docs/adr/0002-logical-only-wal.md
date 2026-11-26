@@ -3,6 +3,9 @@
 - **Status:** Accepted (2026-10-31, with the Phase 1 spec)
 - **Audit (2026-11-26):** Amended by ADR 0018, 0022, 0023, 0027, 0036. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended:** 2026-11-26, Phase 29a: WAL segments and record payloads of another format are refused
+  with `Error::UnsupportedFormat { file, kind, found, expected }`
+  ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
 - **Related:** ADR 0001, ADR 0003, ADR 0004, ADR 0011, ADR 0012, README invariants 2 and 3, README open question 2
@@ -123,3 +126,11 @@ The body above is unchanged. What it says that is no longer true:
 - One full checkpoint with replay from `checkpoint_ts + 1` is replaced by per-component `replay_from` in the manifest (ADR 0018, 0022, 0036).
 - A commit is not always acknowledged only after fsync: `Durability::Async` exists (ADR 0023 decision 4).
 - Still holds: the WAL is logical only, one record per commit or DDL, a 16 MiB record limit, a torn tail is never truncated in place.
+
+### 2026-11-26, Phase 29a
+
+The Amendment note (Phase 19)'s "refused with `Unsupported` naming the file and its format"
+no longer holds: a WAL segment or record payload of another format, older or newer, is refused
+with `Error::UnsupportedFormat { file, kind, found, expected }`, and a manifest-less directory
+that holds data with `ManifestMissing` ([Phase 29a spec](../specs/phase-29a-deletion.md),
+"Format check"; see ADR 0036 and 0018).

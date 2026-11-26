@@ -3,6 +3,8 @@
 - **Status:** Accepted (Phase 24b, 2026-11-18, after two review rounds of the spec)
 - **Audit (2026-11-26):** Amended by ADR 0035, 0036. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended:** 2026-11-26, Phase 29a: older databases are refused with `Error::UnsupportedFormat {
+  file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24b-multi-column-facets-and-bands
 - **Related:** amends ADR 0031 and ADR 0032 (below); ADR 0008 (superset with recheck), ADR 0020
@@ -110,3 +112,10 @@ The body above is unchanged. What it says that is no longer true:
 
 - The format generation moved on: the manifest is v8 and the record payload format is 6; v5–v7 are refused (ADR 0035 decision 5, ADR 0036 decision 7).
 - Decision 5's interim rule (refused or `rebuild-required` until the index-file format lands) has expired: index file version 2 exists.
+
+### 2026-11-26, Phase 29a
+
+Decision 5's "Older databases are refused with `Unsupported`" no longer holds: a manifest, WAL
+segment or record payload of another format is refused with `Error::UnsupportedFormat { file,
+kind, found, expected }` ([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see
+ADR 0036 and 0018).

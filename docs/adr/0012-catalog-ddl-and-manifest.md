@@ -3,6 +3,8 @@
 - **Status:** Accepted (2026-10-31, with the Phase 1 spec)
 - **Audit (2026-11-26):** Superseded in part by ADR 0036; amended by ADR 0018, 0020, 0022, 0029, 0030, 0035, 0038. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended:** 2026-11-26, Phase 29a: manifests of another format are refused with
+  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
 - **Related:** ADR 0002, ADR 0003, ADR 0004, ADR 0007, ADR 0008, ADR 0011, README invariants 3 and 7
@@ -114,3 +116,10 @@ The body above is unchanged. What it says that is no longer true:
 - Representations are not all memory-only: bitmap indexes are persisted and loaded (ADR 0022) and ordered indexes are table trees (ADR 0029).
 - Bootstrap and cleanup skip the `LOCK` file (ADR 0038); runtime cleanup does not list the directory (ADR 0036 decision 6).
 - Still holds: DDL as an auto-commit catalog record through the commit section; a single manifest writer.
+
+### 2026-11-26, Phase 29a
+
+The Amendment note (Phase 19)'s "`open` fails with `Unsupported`" no longer holds: a manifest
+of another format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`
+(format byte 0 only when CRC-valid), and `create` says `DatabaseExists` for an older one
+([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018).
