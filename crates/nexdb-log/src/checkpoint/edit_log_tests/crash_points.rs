@@ -204,7 +204,7 @@ fn run_from(
 /// The newest valid manifest of `vfs` is one of `possible`, and its files exist.
 fn check(vfs: &SimVfs, possible: &[ManifestV2], ctx: &str) {
     let m = match newest_valid_manifest(vfs, &vfs.list().unwrap()) {
-        Ok(Some(AnyManifest::V2(m))) => m,
+        Ok(Some(m)) => m,
         other => panic!("{ctx}: no valid manifest: {other:?}"),
     };
     assert!(
@@ -260,7 +260,7 @@ fn recover(sim: SimVfs) -> (TestVfs, Checkpointer) {
     };
     let names = vfs.sim.list().unwrap();
     let m = match newest_valid_manifest(&vfs.sim, &names).unwrap() {
-        Some(AnyManifest::V2(m)) => m,
+        Some(m) => m,
         None => panic!("no manifest"),
     };
     let kept: Vec<String> = names

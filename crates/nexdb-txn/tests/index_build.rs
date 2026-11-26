@@ -379,7 +379,7 @@ fn a_building_index_keeps_its_columns() {
 fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
     use nexdb_log::Vfs;
     use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
-    use nexdb_log::manifest::{AnyManifest, TableComponent};
+    use nexdb_log::manifest::TableComponent;
     let vfs = SimVfs::new(8);
     let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap();
     let (t, _) = e.create_table(table()).unwrap();
@@ -393,7 +393,7 @@ fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
     drop(e);
     // A manifest whose entry lost the index tree.
     let names = vfs.list().unwrap();
-    let AnyManifest::V2(mut m) = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
+    let mut m = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
     let Some(TableComponent::Lsm(entry)) = m.tables.get_mut(&t) else {
         panic!("an LSM entry")
     };
@@ -682,7 +682,7 @@ fn an_undone_create_racing_a_flush_reopens_cleanly() {
 fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
     use nexdb_log::Vfs;
     use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
-    use nexdb_log::manifest::{AnyManifest, TableComponent};
+    use nexdb_log::manifest::TableComponent;
     for (fake, want) in [
         (
             99,
@@ -708,7 +708,7 @@ fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
         e.checkpoint_flushing().unwrap();
         drop(e);
         let names = vfs.list().unwrap();
-        let AnyManifest::V2(mut m) = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
+        let mut m = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
         let Some(TableComponent::Lsm(entry)) = m.tables.get_mut(&t) else {
             panic!("an LSM entry")
         };

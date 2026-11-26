@@ -268,13 +268,13 @@ proptest! {
     #![proptest_config(nexdb_model::seed::proptest_config())]
 
     /// Every kind (system, full-state, LSM trees with 1–7 levels and empty and large keys,
-    /// derived kinds 4 and 5 mixed) round-trips; `AnyManifest` dispatches on the magic;
+    /// derived kinds 4 and 5 mixed) round-trips; `decode_outcome` dispatches on the magic;
     /// `min_replay_from` and `files()` include persisted derived entries (kind 5) only.
     #[test]
     fn manifest_v2_round_trips(m in manifest(true, 6, 4)) {
         let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
         prop_assert_eq!(ManifestV2::decode_checked(&name(&m), &bytes), Ok(m.clone()));
-        prop_assert_eq!(AnyManifest::decode(&name(&m), &bytes), Some(AnyManifest::V2(m.clone())));
+        prop_assert_eq!(ManifestV2::decode(&name(&m), &bytes), Some(m.clone()));
         prop_assert_eq!(ManifestV2::decode(&manifest_name(m.n + 1), &bytes), None);
         let files: Vec<_> = m.files().map(|(_, f)| f).collect();
         prop_assert_eq!(files.len(), file_refs_mut(&mut m.clone()).len());
@@ -316,12 +316,12 @@ proptest! {
         let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
         let name = name(&m);
         for cut in 0..bytes.len() {
-            prop_assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {}", cut);
+            prop_assert_eq!(ManifestV2::decode(&name, &bytes[..cut]), None, "cut {}", cut);
         }
         for bit in 0..bytes.len() * 8 {
             let mut flipped = bytes.clone();
             flipped[bit / 8] ^= 1 << (bit % 8);
-            prop_assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {}", bit);
+            prop_assert_eq!(ManifestV2::decode(&name, &flipped), None, "bit {}", bit);
         }
     }
 }
@@ -335,12 +335,12 @@ proptest! {
         let bytes = m.encode(SALT).map_err(TestCaseError::fail)?;
         let name = name(&m);
         for cut in 0..bytes.len() {
-            prop_assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {}", cut);
+            prop_assert_eq!(ManifestV2::decode(&name, &bytes[..cut]), None, "cut {}", cut);
         }
         for bit in 0..bytes.len() * 8 {
             let mut flipped = bytes.clone();
             flipped[bit / 8] ^= 1 << (bit % 8);
-            prop_assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {}", bit);
+            prop_assert_eq!(ManifestV2::decode(&name, &flipped), None, "bit {}", bit);
         }
     }
 }
@@ -464,7 +464,6 @@ fn rejects(bytes: &[u8], rule: &str) {
         Err(e) => assert!(e.contains(rule), "rule {e:?}, expected {rule:?}"),
     }
     assert_eq!(ManifestV2::decode(&name, bytes), None);
-    assert_eq!(AnyManifest::decode(&name, bytes), None);
 }
 
 /// Serializes a manifest that breaks an in-memory rule, bypassing `encode`'s check.
@@ -524,17 +523,13 @@ fn byte_level_rules_are_named() {
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
     rejects(&bad, "CRC mismatch");
-    // Phase 26: an older format's byte is read by that format's rule, a CRC over the whole
-    // file: valid, it is that format's refusal (`unknown_versions_are_unsupported_not_invalid`);
-    // otherwise torn.
-    for format in [2, 3, 4, 5, 6, 7] {
+    // Phase 29a: any other format byte is refused on the magic alone, its CRC valid or not
+    // (`unknown_versions_are_unsupported_not_invalid`).
+    for format in [0, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
         let mut bad = good.clone();
         bad[7] = format;
-        rejects(&bad, "torn or CRC mismatch");
-        rejects(
-            &resealed(bad),
-            OLD_MANIFEST_REASONS[usize::from(format) - 1],
-        );
+        rejects(&bad, &format!("manifest format {format}, "));
+        rejects(&resealed(bad), &format!("manifest format {format}, "));
     }
     assert_eq!(
         ManifestV2::decode_checked(&manifest_name(6), &good).unwrap_err(),
@@ -634,7 +629,7 @@ fn byte_level_rules_are_named() {
         "entry 3: derived entry: rep 1 (a column projection, before Phase 25b)",
     );
     assert!(matches!(
-        AnyManifest::decode_outcome(&manifest_name(5), &join(&p)),
+        ManifestV2::decode_outcome(&manifest_name(5), &join(&p)),
         ManifestDecode::Corrupted(_)
     ));
     let mut p = split(&m);
@@ -658,14 +653,6 @@ fn byte_level_rules_are_named() {
         &join(&p),
         "LSM table 4 rows tree: level_count 8 outside 1..=7",
     );
-}
-
-/// A format 8 snapshot-only file rewritten to an older format (`magic`): format 2's layout
-/// without the salt, sealed by a CRC over the whole file.
-pub(super) fn old_format(v8: &[u8], magic: [u8; 8]) -> Vec<u8> {
-    let mut bytes = magic.to_vec();
-    bytes.extend_from_slice(&v8[16..v8.len() - 4]);
-    seal_raw(bytes)
 }
 
 fn seal_raw(bytes: Vec<u8>) -> Vec<u8> {
@@ -771,14 +758,12 @@ fn newest_valid_manifest_spans_both_formats() {
         let mut f = vfs.create(&manifest_name(n)).unwrap();
         f.append(bytes).unwrap();
     };
-    let v1 = Manifest {
-        n: 1,
-        checkpoint: checkpoint_name(Timestamp::new(3)),
-        checkpoint_ts: Timestamp::new(3),
-        checkpoint_len: 10,
-        checkpoint_crc: 4,
-    };
-    write(1, &v1.encode());
+    // 1: an older format (Phase 29a: the format byte patched, refused on the magic alone).
+    let mut v1 = base();
+    v1.n = 1;
+    let mut v1 = v1.encode(SALT).unwrap();
+    v1[7] = 1;
+    write(1, &v1);
     let mut v2 = base();
     v2.n = 2;
     write(2, &v2.encode(SALT).unwrap());
@@ -804,18 +789,18 @@ fn newest_valid_manifest_spans_both_formats() {
     vfs.remove(&manifest_name(3)).unwrap();
     // The torn 4 falls back to 2.
     let m = found(&vfs).unwrap();
-    assert_eq!(m, AnyManifest::V2(v2.clone()));
-    assert_eq!((m.n(), m.checkpoint_ts()), (2, Timestamp::new(10)));
+    assert_eq!(m, v2.clone());
+    assert_eq!((m.n, m.checkpoint_ts), (2, Timestamp::new(10)));
     vfs.remove(&manifest_name(2)).unwrap();
-    // Phase 19 (decision D2): a format 1 manifest is refused, never chosen or skipped.
+    // Phase 29a: an older format is refused, never chosen or skipped.
     match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
-        Err(Error::Unsupported { message }) => {
-            assert!(
-                message.contains(&manifest_name(1)) && message.contains("manifest v1"),
-                "{message}"
-            );
-        }
-        other => panic!("expected Unsupported, got {other:?}"),
+        Err(Error::UnsupportedFormat {
+            file,
+            kind: FormatKind::Manifest,
+            found: 1,
+            expected: 8,
+        }) => assert_eq!(file, manifest_name(1)),
+        other => panic!("expected UnsupportedFormat, got {other:?}"),
     }
     vfs.remove(&manifest_name(1)).unwrap();
     assert_eq!(found(&vfs), None);
@@ -831,14 +816,14 @@ fn large_key_manifest_rejects_truncations_and_bit_flips() {
     let bytes = m.encode(SALT).unwrap();
     assert!(bytes.len() > 2_500);
     let name = manifest_name(5);
-    assert_eq!(AnyManifest::decode(&name, &bytes), Some(AnyManifest::V2(m)));
+    assert_eq!(ManifestV2::decode(&name, &bytes), Some(m));
     for cut in 0..bytes.len() {
-        assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {cut}");
+        assert_eq!(ManifestV2::decode(&name, &bytes[..cut]), None, "cut {cut}");
     }
     for bit in 0..bytes.len() * 8 {
         let mut flipped = bytes.clone();
         flipped[bit / 8] ^= 1 << (bit % 8);
-        assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {bit}");
+        assert_eq!(ManifestV2::decode(&name, &flipped), None, "bit {bit}");
     }
 }
 
@@ -864,99 +849,71 @@ fn oversized_manifest_is_corruption_unread() {
             if file == manifest_name(6) && reason.contains("above 64 MiB")
     ));
     assert!(matches!(
-        AnyManifest::decode_outcome(&manifest_name(6), &bytes),
+        ManifestV2::decode_outcome(&manifest_name(6), &bytes),
         ManifestDecode::Corrupted(r) if r.contains("above 64 MiB")
     ));
     vfs.remove(&manifest_name(6)).unwrap();
     assert_eq!(
         newest_valid_manifest(&vfs, &vfs.list().unwrap()).unwrap(),
-        Some(AnyManifest::V2(m))
+        Some(m)
     );
 }
 
-/// A CRC-valid manifest of a newer binary (unknown format byte, entry kind or `kind_version`)
-/// is unsupported, not invalid: `newest_valid_manifest` fails instead of falling back.
+/// Phase 29a: the manifest magic with any format byte but 8 is `UnsupportedFormat` on the magic
+/// alone, its CRC valid or not (older formats included: never a fallback); a CRC-valid format 8
+/// snapshot with an unknown entry kind or `kind_version` (a newer binary's) is `Unsupported`.
+/// Both are unsupported, not invalid: `newest_valid_manifest` fails instead of falling back.
 #[test]
 fn unknown_versions_are_unsupported_not_invalid() {
     let m = base();
     let good = m.encode(SALT).unwrap();
     let name = manifest_name(5);
     assert_eq!(good[..8], MANIFEST_V8_MAGIC);
-    // Phase 26: a format byte above 8 is a newer binary's on the magic alone (its layout, and
-    // so its CRC, is unknown).
-    let mut format9 = good.clone();
-    format9[7] = 9;
-    let mut format200 = good.clone();
-    format200[7] = 200;
-    // Phase 26 (decision 8): a format 7 manifest (before Phase 26) is refused, never read.
-    let format7 = old_format(&good, MANIFEST_V7_MAGIC);
-    // Phase 25b (decision 13): a format 6 manifest (before Phase 25b) is refused, never read.
-    let format6 = old_format(&good, MANIFEST_V6_MAGIC);
-    // Phase 25a (decision 13): a format 5 manifest (before Phase 25a) is refused, never read.
-    let format5 = old_format(&good, MANIFEST_V5_MAGIC);
-    // Phase 24b (decision D2): a format 4 manifest (before Phase 24b) is refused, never read.
-    let format4 = old_format(&good, MANIFEST_V4_MAGIC);
-    // Phase 23 (decision D2): a format 3 manifest (before Phase 23) is refused, never read.
-    let format3 = old_format(&good, MANIFEST_V3_MAGIC);
-    // Phase 22 (decision D2): a format 2 manifest (before Phase 22) is refused, never read.
-    let format2 = old_format(&good, MANIFEST_V2_MAGIC);
+    let mut cases: Vec<(Vec<u8>, Error)> = Vec::new();
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 200, 255] {
+        let format = |f: u8| Error::UnsupportedFormat {
+            file: name.clone(),
+            kind: FormatKind::Manifest,
+            found: u32::from(f),
+            expected: 8,
+        };
+        let mut patched = good.clone();
+        patched[7] = found;
+        cases.push((patched.clone(), format(found)));
+        cases.push((resealed(patched), format(found)));
+    }
+    let newer = |reason: &str| Error::Unsupported {
+        message: format!("{name} was written by a newer binary: {reason}"),
+    };
     let mut p = split(&m);
     p.entries[2].1 = 2;
-    let kind_version = join(&p);
+    cases.push((join(&p), newer("entry 2: unknown kind_version 2 of kind 3")));
     let mut p = split(&m);
     p.entries[4].0 = 9;
-    let kind = join(&p);
+    cases.push((join(&p), newer("entry 4: unknown kind 9")));
     // Phase 14: kind 5 is known; the next kind is a newer binary's.
     let mut p = split(&m);
     p.entries[4].0 = 6;
-    let kind6 = join(&p);
+    cases.push((join(&p), newer("entry 4: unknown kind 6")));
     // A derived entry with an unknown `rep` (kind 4 or 5) or an unknown kind 4 `state` is a
     // newer binary's too (review of Phase 14 item 3, L2).
     let mut p = split(&m);
     p.entries[3].2[0] = 3;
-    let rep4 = join(&p);
+    cases.push((join(&p), newer("entry 3: derived entry: unknown rep 3")));
     let mut p = split(&m);
     p.entries[3].2[5] = 2;
-    let state = join(&p);
+    cases.push((join(&p), newer("entry 3: derived entry: unknown state 2")));
     let mp = with_persisted();
     let mut p = split(&mp);
     assert_eq!(p.entries[3].0, 5, "a kind 5 entry");
     p.entries[3].2[0] = 0;
-    let rep5 = join(&p);
-    let mut v1 = Manifest {
-        n: 5,
-        checkpoint: checkpoint_name(Timestamp::new(3)),
-        checkpoint_ts: Timestamp::new(3),
-        checkpoint_len: 1,
-        checkpoint_crc: 1,
-    }
-    .encode();
-    let genuine_v1 = v1.clone();
-    v1[7] = 0;
-    let v1 = resealed(v1);
-    for (bytes, reason) in [
-        (&genuine_v1, MANIFEST_V1_UNSUPPORTED),
-        (&format2, MANIFEST_V2_UNSUPPORTED),
-        (&format3, MANIFEST_V3_UNSUPPORTED),
-        (&format4, MANIFEST_V4_UNSUPPORTED),
-        (&format5, MANIFEST_V5_UNSUPPORTED),
-        (&format6, MANIFEST_V6_UNSUPPORTED),
-        (&format7, MANIFEST_V7_UNSUPPORTED),
-        (&format9, "manifest format 9"),
-        (&format200, "manifest format 200"),
-        (&kind_version, "entry 2: unknown kind_version 2 of kind 3"),
-        (&kind, "entry 4: unknown kind 9"),
-        (&kind6, "entry 4: unknown kind 6"),
-        (&rep4, "entry 3: derived entry: unknown rep 3"),
-        (&state, "entry 3: derived entry: unknown state 2"),
-        (&rep5, "entry 3: derived entry: unknown rep 0"),
-        (&v1, "manifest format 0"),
-    ] {
+    cases.push((join(&p), newer("entry 3: derived entry: unknown rep 0")));
+    for (bytes, error) in &cases {
         assert_eq!(
-            AnyManifest::decode_outcome(&name, bytes),
-            ManifestDecode::Unsupported(reason.to_owned())
+            ManifestV2::decode_outcome(&name, bytes),
+            ManifestDecode::Unsupported(error.clone())
         );
-        assert_eq!(AnyManifest::decode(&name, bytes), None);
+        assert_eq!(ManifestV2::decode(&name, bytes), None);
         let vfs = SimVfs::new(0);
         let mut older = base();
         older.n = 4;
@@ -967,21 +924,21 @@ fn unknown_versions_are_unsupported_not_invalid() {
         // A torn newer file does not hide it.
         let mut f = vfs.create(&manifest_name(6)).unwrap();
         f.append(&good[..20]).unwrap();
-        match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
-            Err(Error::Unsupported { message }) => assert!(message.contains(reason), "{message}"),
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
+        assert_eq!(
+            newest_valid_manifest(&vfs, &vfs.list().unwrap()).as_ref(),
+            Err(error)
+        );
     }
     // A CRC failure or broken rule is still invalid (fallback).
     let mut bad = good.clone();
     bad[40] ^= 1;
     assert!(matches!(
-        AnyManifest::decode_outcome(&name, &bad),
+        ManifestV2::decode_outcome(&name, &bad),
         ManifestDecode::Invalid(_)
     ));
     assert_eq!(
-        AnyManifest::decode_outcome(&name, &good),
-        ManifestDecode::Valid(AnyManifest::V2(m))
+        ManifestV2::decode_outcome(&name, &good),
+        ManifestDecode::Valid(m)
     );
 }
 
@@ -1157,12 +1114,12 @@ fn persisted_rules_are_named() {
     let bytes = m.encode(SALT).unwrap();
     let name = manifest_name(5);
     for cut in 0..bytes.len() {
-        assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {cut}");
+        assert_eq!(ManifestV2::decode(&name, &bytes[..cut]), None, "cut {cut}");
     }
     for bit in 0..bytes.len() * 8 {
         let mut flipped = bytes.clone();
         flipped[bit / 8] ^= 1 << (bit % 8);
-        assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {bit}");
+        assert_eq!(ManifestV2::decode(&name, &flipped), None, "bit {bit}");
     }
 }
 

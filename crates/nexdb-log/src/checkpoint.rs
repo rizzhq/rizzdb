@@ -1,6 +1,7 @@
 //! The checkpointer and bootstrap (ADR 0002, 0012, 0018; Phase 13a spec, "Checkpointer v2"),
-//! the checkpoint source trait, and the detection of P0 databases, which are refused (Phase 19,
-//! decision D2). The full-state writer path is test support ([`crate::testing`]).
+//! the checkpoint source trait, and [`holds_data`], which tells a directory without a valid
+//! manifest that holds a database's data. The full-state writer path is test support
+//! ([`crate::testing`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,24 +14,15 @@ use crate::files::{
     parse_file_name,
 };
 use crate::manifest::{
-    AnyManifest, DerivedState, EditOp, EditUndo, FullStateEntry, MANIFEST_V1_UNSUPPORTED,
-    MAX_MANIFEST_LEN, ManifestDecode, ManifestEdit, ManifestV2, SystemEntry, TableComponent,
-    edit_frame, is_old_manifest_reason,
+    DerivedState, EditOp, EditUndo, FullStateEntry, MAX_MANIFEST_LEN, ManifestEdit, ManifestV2,
+    SystemEntry, TableComponent, edit_frame,
 };
 pub use crate::manifest::{
-    MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
-    parse_checkpoint_name, parse_manifest_name,
+    manifest_name, newest_valid_manifest, parse_checkpoint_name, parse_manifest_name,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::vfs::{Vfs, VfsFile};
-use crate::wal::{
-    FORMAT_2, FORMAT_3, FORMAT_4, FORMAT_5, SegmentHeader, SegmentList, format_6_unsupported,
-    is_format_1_segment, list_segments, old_format_unsupported, segment_holds_data,
-};
-
-/// P0 checkpoint file magic (last byte = format version). P0 checkpoints are no longer read
-/// (Phase 19, decision D2); the test fixtures write them for the refusal tests.
-pub const CHECKPOINT_MAGIC: [u8; 8] = *b"NXCKP\0\0\x01";
+use crate::wal::{SegmentList, list_segments, segment_holds_data};
 
 /// Rows for a checkpoint, read in bounded chunks (Phase 10 spec, "Checkpoints from a pinned
 /// snapshot"): the engine reads them from a maintenance pin, recovery and tests from a
@@ -83,58 +75,6 @@ pub fn legacy_unsupported(name: &str, format: &str) -> Error {
              decision D2)"
         ),
     }
-}
-
-/// The first file of a P0 database in `names` (Phase 19 spec, exit 1), as the
-/// [`legacy_unsupported`] error naming it and its format, checked in this order: a CRC-valid
-/// format 1 manifest; a P0 checkpoint above timestamp 0; a WAL segment with a genuine format 1
-/// header that holds data (a format 2 header whose format byte was corrupted to 1 is not one:
-/// it stays `WalCorrupted`); since Phase 22, a format 2 or 3 segment that holds data (with
-/// the WAL reader's error for it); since Phase 25b (review of B4, M1), a format 6 segment whose
-/// first CRC-valid frame is of payload format 5 (a database written before Phase 25b) or of a
-/// newer payload format (a newer binary's). Nothing is read beyond what recognizing them needs. `open`
-/// refuses such a directory with this error when no valid manifest exists, `create` as a
-/// directory holding data; no file is removed.
-///
-/// # Errors
-///
-/// I/O errors.
-pub fn legacy_database(vfs: &dyn Vfs, names: &[String]) -> Result<Option<Error>> {
-    for name in names.iter().filter(|n| parse_manifest_name(n).is_some()) {
-        let file = vfs.open(name)?;
-        if file.len()? > MAX_MANIFEST_LEN as u64 {
-            continue;
-        }
-        if AnyManifest::decode_outcome(name, &file.read_all()?)
-            == ManifestDecode::Unsupported(MANIFEST_V1_UNSUPPORTED.to_owned())
-        {
-            return Ok(Some(legacy_unsupported(name, "manifest v1")));
-        }
-    }
-    if let Some(name) = names
-        .iter()
-        .find(|n| parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO))
-    {
-        return Ok(Some(legacy_unsupported(name, "a P0 checkpoint")));
-    }
-    for (_, segment) in list_segments(vfs)? {
-        let data = vfs.open(&segment)?.read_all()?;
-        if is_format_1_segment(&data) && segment_holds_data(&data) {
-            return Ok(Some(legacy_unsupported(&segment, "WAL format 1")));
-        }
-        // Phases 22, 23 and 24b: a format 2 to 5 segment holding data is an older database's
-        // too.
-        if let Some(h) = SegmentHeader::parse(&data)
-            && matches!(h.format, FORMAT_2 | FORMAT_3 | FORMAT_4 | FORMAT_5)
-            && segment_holds_data(&data)
-        {
-            return Ok(old_format_unsupported(&segment, h.format));
-        }
-        if let Some(e) = format_6_unsupported(&segment, &data) {
-            return Ok(Some(e));
-        }
-    }
-    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1297,38 +1237,35 @@ fn empty_system_body() -> Vec<u8> {
 }
 
 /// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database
-/// ([`legacy_database`], a valid manifest or [`holds_data`]), removes leftovers of an interrupted
-/// bootstrap (never [`crate::LOCK_FILE`], Phase 26), and
+/// (a valid manifest, a manifest of another format, a corrupted one, or [`holds_data`]),
+/// removes leftovers of an interrupted bootstrap (never [`crate::LOCK_FILE`], Phase 26), and
 /// durably writes `<1>.sys` (empty history, `replay_from = 0`, `next_txn_id = 0`) and
 /// `MANIFEST-1` with `next_file_id = 1 + FILE_ID_LEASE`.
 ///
 /// # Errors
 ///
-/// `DatabaseExists`; `Unsupported` for a newer binary's manifest; I/O errors (the leftovers are
-/// removed by the next attempt).
+/// `DatabaseExists` (an older manifest format among the reasons); `UnsupportedFormat` for a
+/// newer manifest format and `Unsupported` for a newer binary's manifest; I/O errors (the
+/// leftovers are removed by the next attempt).
 pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
     mark(probe.as_ref(), Phase::Create);
     let names = vfs.list()?;
-    // A valid manifest first (cheap); an older database's v1 to v7 manifest is `Unsupported`
-    // there and counts as a database too. Only a manifest-less directory pays for the legacy
-    // scan, which reads the WAL segments (Phase 19 review).
+    // A valid manifest first (cheap); a manifest of an older format (Phase 29a: on the magic
+    // alone) counts as a database too. Only a manifest-less directory reads the WAL segments
+    // (`holds_data`).
     match newest_valid_manifest(vfs.as_ref(), &names) {
         Ok(Some(_)) => return Err(Error::DatabaseExists),
         Ok(None) => {}
-        Err(Error::Unsupported { message })
-            if message
-                .split_once(": ")
-                .is_some_and(|(_, reason)| is_old_manifest_reason(reason)) =>
-        {
-            return Err(Error::DatabaseExists);
-        }
+        Err(Error::UnsupportedFormat {
+            kind: nexdb_core::FormatKind::Manifest,
+            found,
+            expected,
+            ..
+        }) if found < expected => return Err(Error::DatabaseExists),
         // Phase 26 (ADR 0036 decision 4): a CRC-valid snapshot whose file is corrupted is a
         // database too (`open` reports the corruption).
         Err(Error::CheckpointCorrupted { .. }) => return Err(Error::DatabaseExists),
         Err(e) => return Err(e),
-    }
-    if legacy_database(vfs.as_ref(), &names)?.is_some() {
-        return Err(Error::DatabaseExists);
     }
     if holds_data(vfs.as_ref(), &names)? {
         return Err(Error::DatabaseExists);

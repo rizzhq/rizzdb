@@ -151,7 +151,7 @@ fn lease(c: &Checkpointer, by: u64) -> ManifestEdit {
 
 fn chosen(vfs: &dyn Vfs) -> ManifestV2 {
     match newest_valid_manifest(vfs, &vfs.list().unwrap()).unwrap() {
-        Some(AnyManifest::V2(m)) => m,
+        Some(m) => m,
         None => panic!("no manifest"),
     }
 }
@@ -480,7 +480,7 @@ fn cleanup_removes_manifests_first() {
                     continue;
                 };
                 let data = crashed.open(&name).unwrap().read_all().unwrap();
-                if let Some(AnyManifest::V2(m)) = AnyManifest::decode(&name, &data) {
+                if let Some(m) = ManifestV2::decode(&name, &data) {
                     assert!(
                         files_present(&crashed, &m),
                         "op {k} seed {seed}: MANIFEST-{n} lost a file"

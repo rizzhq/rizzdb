@@ -1,7 +1,7 @@
 //! Durability for NexDB (ADR 0002, 0011, 0012, 0018): the `Vfs` I/O seam, a simulated file
 //! system, the logical WAL, component files, manifests (format 2), the checkpointer and recovery
-//! v2. A P0 database (format 1 manifest, P0 checkpoint, WAL format 1) is refused, never read
-//! (Phase 19, decision D2).
+//! v2. A manifest, WAL segment or record payload of another format is refused, never read
+//! (Phase 29a: `Error::UnsupportedFormat`, one check per kind).
 
 pub mod checkpoint;
 pub mod codec;

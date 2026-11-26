@@ -3,6 +3,8 @@
 - **Status:** Accepted (WAL format 2 and storage I/O parts with the Phase 9 spec; manifest part with the Phase 13a spec, 2026-11-03, amendments below)
 - **Audit (2026-11-26):** Superseded in part by ADR 0023, 0036; amended by ADR 0029, 0035, 0038. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended:** 2026-11-26, Phase 29a: manifests of another format and manifest-less
+  directories (the Phase 19 note no longer holds; [Amendments (Phase 29a)](#amendments-phase-29a-2026-11-26)).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6, questions 6 and 10)
 - **Related:** amends ADR 0002, 0011, 0012
@@ -215,3 +217,21 @@ The body above is unchanged. What it says that is no longer true:
 - Runtime cleanup removes manifests first and does not list the directory (ADR 0036 decisions 2 and 6).
 - The `Vfs` also has the lock, `exists`, export and preallocation (ADR 0038).
 - Still holds: components with `replay_from`, the `next_file_id` lease, the recovery steps, no `mmap`, the decoded-block cache.
+
+## Amendments (Phase 29a, 2026-11-26)
+
+### 2026-11-26, Phase 29a: manifests
+
+One typed error replaces per-version recognition ([Phase 29a
+spec](../specs/phase-29a-deletion.md), "Format check"; ADR 0036's amendment of the same date).
+The "Amendment note (Phase 19, 2026-11-14)" no longer holds for manifests and manifest-less
+directories:
+
+- A manifest of format 1 (or any format byte but 8) is refused with
+  `Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on its magic
+  alone, with no CRC check. **An older manifest magic is never a fallback and never a
+  leftover**: `create` refuses the directory (`DatabaseExists`) and deletes nothing.
+- Without a valid manifest, `open` refuses a directory that holds data (`holds_data`: a P0
+  checkpoint name above timestamp 0, a `.seg` leftover, a WAL segment that holds data) with
+  `ManifestMissing`; the P0-specific `Unsupported` texts (`legacy_database`) are gone. `create`
+  refuses it with `DatabaseExists`, as before.

@@ -280,7 +280,7 @@ fn flush_edit_bytes_ignore_other_runs() {
 fn disk_manifest(vfs: &SimVfs) -> nexdb_log::manifest::ManifestV2 {
     let names = vfs.list().unwrap();
     match nexdb_log::manifest::newest_valid_manifest(vfs, &names).unwrap() {
-        Some(nexdb_log::manifest::AnyManifest::V2(m)) => m,
+        Some(m) => m,
         None => panic!("none"),
     }
 }

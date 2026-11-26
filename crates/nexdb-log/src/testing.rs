@@ -1,8 +1,8 @@
 //! Test support (Phase 13a spec, test plan and review 13a-9): the [`FixtureBuilder`] that
-//! writes format 2 databases with chosen components at chosen replay points, the test-only
-//! format 1 (P0) writers for the refusal fixtures (Phase 19), WAL segment writers of either
-//! format, the model state of a record list, the decoded state of a manifest (content
-//! equality), and the full-state writer path with `MirroredDurable` (Phase 19 spec, exit 2).
+//! writes format 2 databases with chosen components at chosen replay points, WAL segment
+//! writers, the byte patchers of the format check's tests (Phase 29a), the model state of a
+//! record list, the decoded state of a manifest (content equality), and the full-state writer
+//! path with `MirroredDurable` (Phase 19 spec, exit 2).
 //! Not used by the database itself.
 
 use std::collections::BTreeMap;
@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, Result, RowChunk, TableId, Timestamp};
 
-use crate::checkpoint::CHECKPOINT_MAGIC;
 use crate::codec::{FORMAT_1, Writer, encode_record_as};
 use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
 use crate::files::{
@@ -19,8 +18,8 @@ use crate::files::{
 };
 use crate::history::CatalogHistory;
 use crate::manifest::{
-    DerivedEntry, DerivedState, FullStateEntry, Manifest, ManifestV2, RepKey, SystemEntry,
-    TableComponent, checkpoint_name, manifest_name,
+    DerivedEntry, DerivedState, FullStateEntry, ManifestV2, RepKey, SystemEntry, TableComponent,
+    manifest_name,
 };
 use crate::record::Record;
 use crate::recovery::{FullStateTarget, plan};
@@ -53,78 +52,70 @@ pub fn model_at(records: &[Record], ts: Timestamp) -> Result<DurableState> {
     Ok(state)
 }
 
-/// Writes the P0 checkpoint file of `state` (`checkpoint-<visible_ts>.ckpt`: magic, then
-/// [`DurableState::encode`], synced) and returns the format 1 manifest naming it, numbered
-/// `n` (not written; see [`write_manifest_v1`]).
-///
-/// # Errors
-///
-/// I/O errors.
-pub fn write_p0_checkpoint(vfs: &dyn Vfs, n: u64, state: &DurableState) -> Result<Manifest> {
-    let mut w = Writer::new();
-    for b in CHECKPOINT_MAGIC {
-        w.u8(b);
-    }
-    state.encode(&mut w);
-    let bytes = w.into_bytes();
-    let name = checkpoint_name(state.visible_ts);
-    let mut file = vfs.create(&name)?;
-    file.append(&bytes)?;
-    file.sync()?;
-    vfs.sync_dir()?;
-    Ok(Manifest {
-        n,
-        checkpoint: name,
-        checkpoint_ts: state.visible_ts,
-        checkpoint_len: bytes.len() as u64,
-        checkpoint_crc: crc32c::crc32c(&bytes),
-    })
+/// File name of the P0 checkpoint at `ts` (`checkpoint-<ts:020>.ckpt`): such a name above
+/// timestamp 0 holds data for [`crate::checkpoint::holds_data`] (Phase 29a moved it here; the
+/// database never writes one).
+pub fn checkpoint_name(ts: Timestamp) -> String {
+    format!("checkpoint-{:020}.ckpt", ts.get())
 }
 
-/// Writes `MANIFEST-<n>` in format 1 (synced, directory synced).
-///
-/// # Errors
-///
-/// I/O errors.
-pub fn write_manifest_v1(vfs: &dyn Vfs, m: &Manifest) -> Result<()> {
-    let mut file = vfs.create(&manifest_name(m.n))?;
-    file.append(&m.encode())?;
-    file.sync()?;
-    vfs.sync_dir()
-}
-
-/// Rewrites a format 8 manifest file that holds only its snapshot frame (what this binary's
-/// writers produce until item 26a/3) to manifest format `format` (Phase 26 fixtures): for an
-/// older format (1 to 7) format 2's layout without the salt, sealed by a CRC over the whole
-/// file, as those formats were; for a newer one (9 and above) only the format byte, which is
-/// refused on the magic alone.
+/// Sets the format byte (byte 7) of a format 8 manifest file to `format` (Phase 29a: a byte
+/// patcher; any format byte but 8 is refused on the magic alone, CRC or not).
 ///
 /// # Panics
 ///
-/// If `data` is not a format 8 snapshot-only file, or `format` is 0 or 8.
-pub fn rewrite_manifest_format(data: &mut Vec<u8>, format: u8) {
+/// If `data` is not a format 8 manifest.
+pub fn rewrite_manifest_format(data: &mut [u8], format: u8) {
     assert_eq!(
         data[..8],
         crate::manifest::MANIFEST_V8_MAGIC,
         "this binary writes format 8"
     );
-    assert!(format != 0 && format != 8, "format {format}");
-    if format >= 9 {
-        data[7] = format;
-        return;
+    data[7] = format;
+}
+
+/// Sets the format byte (byte 7) of a WAL segment's header to `format` and recomputes the
+/// 28-byte header's CRC (Phase 29a: a byte patcher for the format check's tests).
+///
+/// # Panics
+///
+/// If `data` is shorter than a header.
+pub fn patch_segment_format(data: &mut [u8], format: u8) {
+    data[7] = format;
+    let crc = crc32c::crc32c(&data[..24]);
+    data[24..crate::wal::HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Sets the payload format byte (the payload's first byte) of frame `frame` of a current WAL
+/// segment, or of every frame with `None`, to `format` and recomputes the frame CRCs (Phase
+/// 29a). Frames are walked from the header to the first zero length or the end.
+///
+/// # Panics
+///
+/// If `data` has no valid current header, or `frame` is not one of its frames.
+pub fn patch_payload_format(data: &mut [u8], frame: Option<usize>, format: u8) {
+    let header = SegmentHeader::parse(data).expect("a valid header");
+    assert_eq!(header.format, SEGMENT_FORMAT, "a current segment");
+    let mut pos = crate::wal::HEADER_LEN;
+    let mut i = 0;
+    let mut patched = false;
+    while let Some(len) = data.get(pos..pos + 4) {
+        let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
+        let end = pos + 16 + len;
+        if len == 0 || end > data.len() {
+            break;
+        }
+        if frame.is_none_or(|f| f == i) {
+            let synced = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().expect("8 bytes"));
+            let mut payload = data[pos + 16..end].to_vec();
+            payload[0] = format;
+            data[pos..end].copy_from_slice(&header.frame(&payload, Timestamp::new(synced)));
+            patched = true;
+        }
+        pos = end;
+        i += 1;
     }
-    let crc = crc32c::crc32c(&data[..data.len() - 4]);
-    assert_eq!(
-        data[data.len() - 4..],
-        crc.to_le_bytes(),
-        "a snapshot-only file"
-    );
-    let mut old = data[..8].to_vec();
-    old[7] = format;
-    old.extend_from_slice(&data[16..data.len() - 4]);
-    let crc = crc32c::crc32c(&old);
-    old.extend_from_slice(&crc.to_le_bytes());
-    *data = old;
+    assert!(patched, "frame {frame:?} of {i}");
 }
 
 /// Appends `edit` as frame `seq` to the format 8 manifest `name` (its salt read from the
@@ -229,8 +220,7 @@ pub fn write_wal(
 /// The newest valid manifest of `vfs` and the state its components hold (Phase 13a spec,
 /// "Content equality replaces byte equality"): the catalog and counters at `checkpoint_ts`,
 /// every table's rows read from its file (a carried table's file holds its state at its raised
-/// `replay_from`). A format 1 manifest yields its synthesized format 2 manifest and the P0
-/// checkpoint's state.
+/// `replay_from`).
 ///
 /// # Errors
 ///

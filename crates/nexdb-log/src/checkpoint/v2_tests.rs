@@ -9,7 +9,7 @@ use crate::meta::DurableMeta;
 use crate::sim::SimVfs;
 use crate::state::DurableState;
 use crate::state::TableState;
-use crate::testing::{FullStateFiles, STATE_CHUNK_ROWS};
+use crate::testing::{FullStateFiles, STATE_CHUNK_ROWS, checkpoint_name};
 use crate::vfs::VfsFile;
 use crate::wal::WalWriter;
 use nexdb_core::{ColumnDef, ColumnId, DataType, IndexDef, IndexId, Row, TableDef, Value};
@@ -46,7 +46,7 @@ fn read_tag(vfs: &dyn Vfs, names: &[String], kind: FileKind, f: &FileRef) -> u64
 
 fn v2(vfs: &dyn Vfs) -> ManifestV2 {
     match newest_valid_manifest(vfs, &vfs.list().unwrap()).unwrap() {
-        Some(AnyManifest::V2(m)) => m,
+        Some(m) => m,
         other => panic!("expected a format 2 manifest, got {other:?}"),
     }
 }

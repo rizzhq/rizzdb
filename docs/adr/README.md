@@ -38,7 +38,7 @@ seeded deterministic executor).
 | [0015](0015-column-primary-tables.md) | Column-primary tables | Accepted (Phase 15; rewritten before acceptance); amended by 0024, 0034 |
 | [0016](0016-synchronous-maintenance-and-non-blocking-reads.md) | Synchronous maintenance of cheap representations and non-blocking reads | Accepted (Phase 11); amended by 0023, 0024, 0029, 0030, 0035 |
 | [0017](0017-conflict-table-and-two-horizons.md) | Recent-change table for conflicts, and two horizons | Accepted (table part, Phase 8; horizons and pin policy, Phase 10); amended by 0023, 0025, 0029, 0037 |
-| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted; superseded in part by 0023, 0036; amended by 0029, 0035, 0038 |
+| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted; superseded in part by 0023, 0036; amended by 0029, 0035, 0038; amended in Phase 29a (one format check) |
 | [0019](0019-lock-hold-invariant.md) | Lock-hold invariant | Accepted (Phase 10); amended by 0034, 0035 |
 | [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Accepted (identity part Phase 8, DDL part Phase 16); amended by 0025, 0027, 0030, 0035 |
 | [0021](0021-columnar-query-results.md) | Columnar query results | Accepted |
@@ -56,7 +56,7 @@ seeded deterministic executor).
 | [0033](0033-multi-column-bitmap-indexes-and-bands.md) | Bitmap indexes over several columns, and numeric bands | Accepted (Phase 24b); amended by 0035, 0036 |
 | [0034](0034-column-run-format-v2-and-no-merge-scan.md) | Column run format 2: row groups, typed encodings and a scan that merges only overlaps | Accepted (Phase 25a); amended: RLE and the DICT filter cut, a FOR filter added |
 | [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Accepted (Phase 25b) |
-| [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Accepted (Phase 26a) |
+| [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Accepted (Phase 26a); amended in Phase 29a (a manifest of another format is `UnsupportedFormat`, never a fallback) |
 | [0037](0037-change-driven-storage-policy.md) | A storage policy driven by change volume | Accepted (Phase 26a); amended by its implementation notes |
 | [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Accepted (Phase 26a/26b); superseded in part: the hard-link export was cut |
 | [0039](0039-owned-sessions-and-engine-close.md) | Owned sessions and the engine's close | Accepted (Phase 26b); superseded in part: `Session::read_at`, `Session::sync` and `sealed` were cut |

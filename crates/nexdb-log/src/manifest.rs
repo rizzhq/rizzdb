@@ -1,12 +1,9 @@
 //! Manifest files: format 8 (format generation C; ADR 0036, Phase 26 spec, "Manifest v8"), a
 //! snapshot frame in format 2's layout (Phase 13a spec, "Manifest format 2"; ADR 0012, ADR 0018
-//! as amended) with a per-file salt, followed by edit frames ([`ManifestEdit`]). Formats 3
-//! (Phase 22) to 7 (Phase 25b) had format 2's layout under a new magic and no salt or edits.
-//! Format 1 (P0, one checkpoint), format 2 (before Phase 22), format 3 (before Phase 23), format
-//! 4 (before Phase 24b), format 5 (before Phase 25a), format 6 (before Phase 25b) and format 7
-//! (before Phase 26) are recognized and refused, never read (Phases 19, 22, 23, 24b, 25a, 25b
-//! and 26, decision D2); the format 1 encoder is kept for the test fixtures. "Format 2" below
-//! names the layout of the snapshot's body, which format 8 keeps.
+//! as amended) with a per-file salt, followed by edit frames ([`ManifestEdit`]). A file with the
+//! manifest magic and any other format byte, older or newer, is refused on the magic alone
+//! with `Error::UnsupportedFormat` (Phase 29a; ADR 0036 and 0018 as amended), never read.
+//! "Format 2" below names the layout of the snapshot's body, which format 8 keeps.
 //!
 //! A manifest is `MANIFEST-<n:020>`, and recovery uses the highest-numbered file whose snapshot
 //! frame is complete and CRC-valid (ADR 0012, ADR 0036 decision 4); a torn snapshot falls back
@@ -15,36 +12,17 @@
 //! breaks a structural rule of [`ManifestV2::decode_checked`], a CRC-valid edit frame that does
 //! not decode or apply, a CRC-valid frame after a torn one (a hole) and a final manifest that
 //! breaks a rule are `CheckpointCorrupted` ([`ManifestDecode::Corrupted`]). The first short or
-//! CRC-invalid edit frame ends the log (a torn tail). A CRC-valid manifest of an older format or
-//! of a newer binary is unsupported, so recovery never falls back past it either.
+//! CRC-invalid edit frame ends the log (a torn tail). A manifest of another format, and a
+//! CRC-valid one of a newer binary, is unsupported, so recovery never falls back past it either.
 
 use std::collections::BTreeMap;
 
-use nexdb_core::{Error, IndexId, Result, TableId, Timestamp};
+use nexdb_core::{Error, FormatKind, IndexId, Result, TableId, Timestamp};
 
 use crate::codec::{Reader, Writer};
 use crate::files::{FileId, FileKind, FileRef};
 use crate::vfs::Vfs;
 
-/// Format 1 manifest magic (last byte = format version).
-pub const MANIFEST_MAGIC: [u8; 8] = *b"NXMAN\0\0\x01";
-/// Format 2 manifest magic (before Phase 22): recognized and refused.
-pub const MANIFEST_V2_MAGIC: [u8; 8] = *b"NXMAN\0\0\x02";
-/// Format 3 manifest magic (Phase 22): recognized and refused (a database written before
-/// Phase 23).
-pub const MANIFEST_V3_MAGIC: [u8; 8] = *b"NXMAN\0\0\x03";
-/// Format 4 manifest magic (Phase 23): recognized and refused (a database written before Phase
-/// 24b).
-pub const MANIFEST_V4_MAGIC: [u8; 8] = *b"NXMAN\0\0\x04";
-/// Format 5 manifest magic (Phase 24b): recognized and refused (a database written before Phase
-/// 25a: its column runs are Phase 15's format 1).
-pub const MANIFEST_V5_MAGIC: [u8; 8] = *b"NXMAN\0\0\x05";
-/// Format 6 manifest magic (Phase 25a, format generation A): recognized and refused (a database
-/// written before Phase 25b: payload format 5, which may hold column projections).
-pub const MANIFEST_V6_MAGIC: [u8; 8] = *b"NXMAN\0\0\x06";
-/// Format 7 manifest magic (Phase 25b, format generation B): recognized and refused (a database
-/// written before Phase 26: a whole manifest per file, no salt, no edits).
-pub const MANIFEST_V7_MAGIC: [u8; 8] = *b"NXMAN\0\0\x07";
 /// Format 8 manifest magic (Phase 26a, format generation C; ADR 0036): the format this binary
 /// writes and reads, a snapshot frame (format 2's layout plus a salt) and edit frames. Run
 /// files, index file version 2, WAL segment format 6 and payload format 6 are unchanged.
@@ -96,11 +74,6 @@ pub fn parse_manifest_name(name: &str) -> Option<u64> {
     parse_number(name.strip_prefix("MANIFEST-")?)
 }
 
-/// File name of the P0 checkpoint at `ts`.
-pub fn checkpoint_name(ts: Timestamp) -> String {
-    format!("checkpoint-{:020}.ckpt", ts.get())
-}
-
 /// The timestamp in a P0 checkpoint file name.
 pub fn parse_checkpoint_name(name: &str) -> Option<Timestamp> {
     parse_number(name.strip_prefix("checkpoint-")?.strip_suffix(".ckpt")?).map(Timestamp::new)
@@ -110,40 +83,6 @@ fn parse_number(digits: &str) -> Option<u64> {
     (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
         .then(|| digits.parse().ok())
         .flatten()
-}
-
-// ---------------------------------------------------------------------------------------------
-// Format 1
-// ---------------------------------------------------------------------------------------------
-
-/// A format 1 manifest (P0 and Phases 9–12): one checkpoint file. Only encoded, by the test
-/// fixtures of the refusal tests (`crate::testing::write_manifest_v1`); never decoded.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Manifest {
-    /// Manifest number.
-    pub n: u64,
-    /// Checkpoint file name.
-    pub checkpoint: String,
-    /// Checkpoint timestamp.
-    pub checkpoint_ts: Timestamp,
-    /// Checkpoint file length.
-    pub checkpoint_len: u64,
-    /// CRC32C of the checkpoint file.
-    pub checkpoint_crc: u32,
-}
-
-impl Manifest {
-    /// The format 1 encoding (written only by P0 binaries and test fixtures from Phase 13a on).
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.raw(&MANIFEST_MAGIC);
-        w.u64(self.n);
-        w.str(&self.checkpoint);
-        w.u64(self.checkpoint_ts.get());
-        w.u64(self.checkpoint_len);
-        w.u32(self.checkpoint_crc);
-        seal(w)
-    }
 }
 
 /// Appends the CRC of everything written.
@@ -532,74 +471,12 @@ pub struct ManifestV2 {
     pub derived: BTreeMap<RepKey, DerivedState>,
 }
 
-/// A decoded manifest. Only format 8 decodes: its snapshot (format 2's layout) with its edits
-/// applied (Phases 19, 22, 23, 24b, 25a, 25b and 26: formats 1 to 7 are unsupported).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AnyManifest {
-    /// Format 8: the snapshot with every edit of the log applied.
-    V2(ManifestV2),
-}
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 1 manifest (a P0
-/// database, Phase 19 decision D2).
-pub const MANIFEST_V1_UNSUPPORTED: &str =
-    "manifest v1 (a P0 database), which this binary no longer reads (Phase 19, decision D2)";
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 2 manifest (a database
-/// written before Phase 22, decision D2).
-pub const MANIFEST_V2_UNSUPPORTED: &str = "manifest v2, a database written before Phase 22, which \
-     this binary no longer reads (decision D2)";
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 3 manifest (a database
-/// written before Phase 23, decision D2).
-pub const MANIFEST_V3_UNSUPPORTED: &str = "manifest v3, a database written before Phase 23, which \
-     this binary no longer reads (decision D2)";
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 4 manifest (a database
-/// written before Phase 24b, decision D2).
-pub const MANIFEST_V4_UNSUPPORTED: &str = "manifest v4, a database written before Phase 24b, \
-     which this binary no longer reads (decision D2)";
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 5 manifest (a database
-/// written before Phase 25a, decision D2; Phase 25 decision 13).
-pub const MANIFEST_V5_UNSUPPORTED: &str = "manifest v5, a database written before Phase 25a, \
-     which this binary no longer reads (decision D2)";
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 6 manifest (a database
-/// written before Phase 25b, decision D2; Phase 25 decision 13: its catalog or derived entries
-/// may hold column projections, which are retired, ADR 0035).
-pub const MANIFEST_V6_UNSUPPORTED: &str = "manifest v6, a database written before Phase 25b, \
-     which this binary no longer reads (decision D2)";
-
-/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 7 manifest (a database
-/// written before Phase 26, decision D2; Phase 26 decision 8: format generation C changes only
-/// the manifest, ADR 0036 decision 7).
-pub const MANIFEST_V7_UNSUPPORTED: &str = "manifest v7, a database written before Phase 26, \
-     which this binary no longer reads (decision D2)";
-
-/// The reasons of the older formats 1 to 7, by format byte.
-const OLD_MANIFEST_REASONS: [&str; 7] = [
-    MANIFEST_V1_UNSUPPORTED,
-    MANIFEST_V2_UNSUPPORTED,
-    MANIFEST_V3_UNSUPPORTED,
-    MANIFEST_V4_UNSUPPORTED,
-    MANIFEST_V5_UNSUPPORTED,
-    MANIFEST_V6_UNSUPPORTED,
-    MANIFEST_V7_UNSUPPORTED,
-];
-
-/// Whether an [`ManifestDecode::Unsupported`] reason is one of an older binary's manifest
-/// ([`MANIFEST_V1_UNSUPPORTED`] to [`MANIFEST_V7_UNSUPPORTED`]), not a newer one's.
-pub fn is_old_manifest_reason(reason: &str) -> bool {
-    OLD_MANIFEST_REASONS.contains(&reason)
-}
-
 /// What decoding a manifest file found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestDecode {
     /// A valid manifest: the snapshot with the edits of its log applied (a torn last edit
     /// dropped).
-    Valid(AnyManifest),
+    Valid(ManifestV2),
     /// Torn: no complete, CRC-valid snapshot frame (shorter than its framing, a CRC mismatch,
     /// or no manifest magic). Recovery falls back to an older manifest (ADR 0036 decision 4).
     Invalid(String),
@@ -610,64 +487,37 @@ pub enum ManifestDecode {
     /// may already have deleted the files an older manifest references (ADR 0036 decision 4,
     /// Phase 26 finding M9).
     Corrupted(String),
-    /// CRC-valid, but written by a newer binary (an unknown format byte, an entry with an
-    /// unknown kind or `kind_version`, an edit with an unknown payload version or op), a
-    /// format 1 manifest ([`MANIFEST_V1_UNSUPPORTED`]) or a format 2 to 7 manifest
-    /// ([`MANIFEST_V2_UNSUPPORTED`] to [`MANIFEST_V7_UNSUPPORTED`]). Recovery must not fall back
-    /// past it (an older manifest may name files the newer one already retired), so it fails.
-    /// A format byte above 8 is refused on the magic alone: its layout is unknown, so no CRC
-    /// can be checked.
-    Unsupported(String),
+    /// A manifest this binary does not read, with the error recovery returns: the manifest
+    /// magic with a format byte other than 8, older or newer, is
+    /// [`Error::UnsupportedFormat`] on the magic alone, with no CRC check (Phase 29a; ADR 0036
+    /// and 0018 as amended: an older magic is never a fallback and never a leftover); a
+    /// CRC-valid format 8 snapshot with an entry of an unknown kind or `kind_version`, or an
+    /// edit with an unknown payload version or op, is a newer binary's (`Error::Unsupported`).
+    /// Recovery must not fall back past either (an older manifest may name files the newer one
+    /// already retired), so it fails.
+    Unsupported(Error),
 }
 
-impl AnyManifest {
-    /// Decodes a manifest file by its magic; `None` unless valid.
-    pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
-        match Self::decode_outcome(name, data) {
-            ManifestDecode::Valid(m) => Some(m),
-            ManifestDecode::Invalid(_)
-            | ManifestDecode::Corrupted(_)
-            | ManifestDecode::Unsupported(_) => None,
-        }
-    }
-
+impl ManifestV2 {
     /// Decodes a manifest file, telling torn files from corrupted and unsupported ones (Phase
-    /// 26 spec, "Recovery of a manifest", steps 1–5).
+    /// 26 spec, "Recovery of a manifest", steps 1–5; Phase 29a: one format check, on byte 7 of
+    /// the magic).
     pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
         if data.len() > MAX_MANIFEST_LEN {
             return ManifestDecode::Corrupted(format!("length {} above 64 MiB", data.len()));
         }
-        if data.len() < 8 || data[..7] != MANIFEST_MAGIC[..7] {
+        if data.len() < 8 || data[..7] != MANIFEST_V8_MAGIC[..7] {
             return ManifestDecode::Invalid("torn: no manifest magic".to_owned());
         }
-        match data[7] {
-            8 => decode_v8(name, data),
-            // Formats 0 to 7 ended in a CRC over the whole file.
-            v @ 0..=7 => {
-                if check_crc(data).is_none() {
-                    ManifestDecode::Invalid("torn or CRC mismatch".to_owned())
-                } else if v == 0 {
-                    ManifestDecode::Unsupported("manifest format 0".to_owned())
-                } else {
-                    ManifestDecode::Unsupported(OLD_MANIFEST_REASONS[usize::from(v) - 1].to_owned())
-                }
-            }
-            v => ManifestDecode::Unsupported(format!("manifest format {v}")),
+        if data[7] != MANIFEST_V8_MAGIC[7] {
+            return ManifestDecode::Unsupported(Error::UnsupportedFormat {
+                file: name.to_owned(),
+                kind: FormatKind::Manifest,
+                found: u32::from(data[7]),
+                expected: u32::from(MANIFEST_V8_MAGIC[7]),
+            });
         }
-    }
-
-    /// The manifest number.
-    pub fn n(&self) -> u64 {
-        match self {
-            AnyManifest::V2(m) => m.n,
-        }
-    }
-
-    /// The checkpoint timestamp (format 2: the system component's `replay_from`).
-    pub fn checkpoint_ts(&self) -> Timestamp {
-        match self {
-            AnyManifest::V2(m) => m.checkpoint_ts,
-        }
+        decode_v8(name, data)
     }
 }
 
@@ -705,7 +555,7 @@ fn decode_v8(name: &str, data: &[u8]) -> ManifestDecode {
         return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
     };
     if let Some(reason) = unsupported_entry(body) {
-        return ManifestDecode::Unsupported(reason);
+        return newer_binary(name, &reason);
     }
     let mut m = match ManifestV2::decode_body(name, body) {
         Ok(m) => m,
@@ -724,7 +574,7 @@ fn decode_v8(name: &str, data: &[u8]) -> ManifestDecode {
         let edit = match ManifestEdit::decode(payload) {
             Ok(edit) => edit,
             Err(EditDecodeError::Unsupported(reason)) => {
-                return ManifestDecode::Unsupported(format!("edit {frame_seq}: {reason}"));
+                return newer_binary(name, &format!("edit {frame_seq}: {reason}"));
             }
             Err(EditDecodeError::Invalid(reason)) => {
                 return ManifestDecode::Corrupted(format!("edit {frame_seq}: {reason}"));
@@ -755,7 +605,15 @@ fn decode_v8(name: &str, data: &[u8]) -> ManifestDecode {
     if let Err(rule) = m.check() {
         return ManifestDecode::Corrupted(format!("after {seq} edits: {rule}"));
     }
-    ManifestDecode::Valid(AnyManifest::V2(m))
+    ManifestDecode::Valid(m)
+}
+
+/// The [`ManifestDecode::Unsupported`] of a CRC-valid format 8 manifest `name` that a newer
+/// binary wrote (`reason`: an unknown entry kind, `kind_version`, edit payload version or op).
+fn newer_binary(name: &str, reason: &str) -> ManifestDecode {
+    ManifestDecode::Unsupported(Error::Unsupported {
+        message: format!("{name} was written by a newer binary: {reason}"),
+    })
 }
 
 /// The complete, CRC-valid edit frame of this file (`salt`) at `at`, as its `seq` and payload;
@@ -831,10 +689,11 @@ fn unsupported_entry_kind(kind: u8, kind_version: u8, entry: &[u8]) -> Option<St
 ///
 /// `CheckpointCorrupted` naming the file if the highest file with a CRC-valid snapshot is
 /// [`ManifestDecode::Corrupted`] (a broken snapshot, an invalid edit, a hole, a broken final
-/// manifest, a file above [`MAX_MANIFEST_LEN`]): never a fallback. `Unsupported` if a
-/// CRC-valid manifest numbered above every valid one was written by a newer binary or is of an
-/// older format ([`ManifestDecode::Unsupported`], naming it); I/O errors.
-pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<AnyManifest>> {
+/// manifest, a file above [`MAX_MANIFEST_LEN`]): never a fallback. `UnsupportedFormat` if a
+/// manifest numbered above every valid one has the manifest magic with a format byte other
+/// than 8, and `Unsupported` if a newer binary wrote one ([`ManifestDecode::Unsupported`],
+/// naming it); I/O errors.
+pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<ManifestV2>> {
     let mut manifests: Vec<_> = names
         .iter()
         .filter_map(|n| parse_manifest_name(n).map(|k| (k, n)))
@@ -847,22 +706,13 @@ pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<A
             // Not read: a writer never makes a file this long.
             ManifestDecode::Corrupted(format!("length {len} above 64 MiB"))
         } else {
-            AnyManifest::decode_outcome(name, &file.read_all()?)
+            ManifestV2::decode_outcome(name, &file.read_all()?)
         };
         match outcome {
             ManifestDecode::Valid(m) => return Ok(Some(m)),
             ManifestDecode::Invalid(_) => {}
             ManifestDecode::Corrupted(reason) => return Err(crate::files::corrupted(name, reason)),
-            ManifestDecode::Unsupported(reason) if is_old_manifest_reason(&reason) => {
-                return Err(Error::Unsupported {
-                    message: format!("{name}: {reason}"),
-                });
-            }
-            ManifestDecode::Unsupported(reason) => {
-                return Err(Error::Unsupported {
-                    message: format!("{name} was written by a newer binary: {reason}"),
-                });
-            }
+            ManifestDecode::Unsupported(e) => return Err(e),
         }
     }
     Ok(None)
@@ -1193,7 +1043,7 @@ impl ManifestV2 {
     }
 
     /// [`ManifestV2::decode`], naming the reason: a torn file, a broken rule, an invalid edit
-    /// or an unsupported format ([`AnyManifest::decode_outcome`]). The snapshot's rules (Phase
+    /// or an unsupported format ([`ManifestV2::decode_outcome`]). The snapshot's rules (Phase
     /// 13a spec, "Manifest decode rules"): length ≤ 64 MiB; magic and CRC; `n` equals the name;
     /// known kind and `kind_version`; entries consumed exactly; exactly one system entry,
     /// first, with `replay_from == checkpoint_ts`; table entries (kinds 2 and 3) before derived
@@ -1206,11 +1056,10 @@ impl ManifestV2 {
     /// checkpoint_ts` (Phase 14 spec, "Manifest entry kind 5"). The manifest after the last
     /// edit satisfies the same in-memory rules ([`ManifestV2::check`]).
     pub fn decode_checked(name: &str, data: &[u8]) -> std::result::Result<Self, String> {
-        match AnyManifest::decode_outcome(name, data) {
-            ManifestDecode::Valid(AnyManifest::V2(m)) => Ok(m),
-            ManifestDecode::Invalid(reason)
-            | ManifestDecode::Corrupted(reason)
-            | ManifestDecode::Unsupported(reason) => Err(reason),
+        match Self::decode_outcome(name, data) {
+            ManifestDecode::Valid(m) => Ok(m),
+            ManifestDecode::Invalid(reason) | ManifestDecode::Corrupted(reason) => Err(reason),
+            ManifestDecode::Unsupported(e) => Err(e.to_string()),
         }
     }
 
