@@ -415,3 +415,11 @@ dependency on the model, the review levels and the ADR amendments.
   `TableStorage` retired, the field exposes `LsmAuthority`'s hooks and inspection methods
   without the probe marker, and the unwrapped production traits. No call site uses that
   today; visibility is where this phase closes such gaps.
+
+- **2026-11-26, coordinator's answers on item 3.** (a) A private `use child::*` where the
+  child has no `pub` item (`manifest/wire.rs`): accepted, and the spec's split rule now says
+  so. (b) Imports that became `cfg`-gated (`cfg(doc)` for names used only by doc links,
+  `cfg(debug_assertions)` and `cfg(test)` for names used only there): accepted as the
+  script's rule allows (each gate narrows; without them the no-warning builds fail); the
+  batch's review checks each. (c) `scripts/count-lines.sh` gets the robustness fixes from its
+  review at the 29a close before the next split adds files (item 4's first commit).

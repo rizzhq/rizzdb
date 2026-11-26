@@ -99,7 +99,8 @@ the log lists the choice:
   split's root module (the script lists them).
 
 The parent keeps `pub use child::*` globs (a glob re-exports each item at the lower of its
-own visibility and the glob's, so nothing widens), so paths from outside
+own visibility and the glob's, so nothing widens; where a child has no `pub` item the glob is
+a private `use child::*`, since rustc warns that a `pub use` of it re-exports nothing), so paths from outside
 (`crate::index::IndexShared`, `nexdb_log::manifest::RepKey`, the crate roots' `pub use`),
 tests with `use super::*` and existing sibling imports (`manifest/edit.rs` imports 18 private
 items of `manifest.rs`) still resolve.
