@@ -7,8 +7,8 @@
 set -uo pipefail
 export HOME=/root
 BIN=/opt/nexdb/target/release
-# Phase 29a (criterion 5): the `verify` build (shadow validator, test hooks) for `correctness`
-# and `recovery`'s ratio; every timed step runs the measurement build in $BIN.
+# Phase 29a (criterion 5): the `verify` build (shadow validator, test hooks) for `correctness`,
+# `recovery`'s ratio and `scan-costs`; every timed step runs the measurement build in $BIN.
 VBIN=/opt/nexdb/target/verify/release
 DUCKDB_VERSION=v1.1.3
 

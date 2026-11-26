@@ -922,3 +922,15 @@ no test was removed; 2 major, 5 minor, 3 nits.
     `cargo nextest list --workspace` 1 335 before and after, identical by name.
     `count-lines.sh`: production 57 242 (+17 against 57 225 at `3b39528`), support 2 821, test
     68 776; `nexdb-column` production 1 040.
+
+- **2026-11-26, coordinator's answers on the review fixes of items 7–10.**
+  - `LsmConfig.memtable_bytes` stays a `pub` field whose type (`MemtableOverride`) has a
+    private value: a private field would break every `LsmConfig { .., ..Default::default() }`
+    literal outside the module (E0451), the form the spec asks for. **Accepted:** without the
+    feature only `LsmConfig::tiny()` can set it.
+  - The gate lint accepts `#[cfg(test)]` on a `pub(crate) mod testing`: three unit-test helper
+    modules use it, and `nexdb-core` has no `testing` feature. **Accepted:** the spec's rule is
+    about what a production build exports; a `cfg(test)` module is in no build but the crate's
+    own unit tests.
+  - `gce-startup.sh`'s header comment now names `scan-costs` among the `verify` steps
+    (comment only).
