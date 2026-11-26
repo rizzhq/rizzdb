@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, Key, Result, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value};
 
-use crate::checkpoint::{Checkpointer, holds_data, legacy_unsupported};
-use crate::codec::FORMAT_1;
+use crate::checkpoint::{Checkpointer, holds_data};
 use crate::codec::{Reader, Writer};
 use crate::components::{TableFileReader, read_system_file};
 use crate::files::{FILE_ID_LEASE, corrupted, parse_file_name};
@@ -36,8 +35,8 @@ use crate::record::{CatalogChange, CommitRecord, Record};
 use crate::state::{DurableState, TableState};
 use crate::vfs::Vfs;
 use crate::wal::{
-    HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, WalReader, WalWriter, is_format_1_segment,
-    list_segments, old_format_unsupported, parse_segment_name, segment_name,
+    HEADER_LEN, WalReader, WalWriter, list_segments, parse_segment_name, segment_format_error,
+    segment_name,
 };
 
 /// What recovery found and did.
@@ -642,37 +641,25 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
 ///
 /// # Errors
 ///
-/// `Unsupported` naming the first of them with a genuine format 1 header, or a format 2 or 3
-/// header, before any segment of this binary's format (Phase 19 and Phase 22: refused here,
-/// before recovery writes anything, such as the pre-replay lease's manifest; [`WalReader`]
-/// refuses them too, and keeps reporting one after a current segment as corruption); I/O
+/// `UnsupportedFormat` naming the first of them whose header is of another format, older,
+/// newer or P0 (Phase 29a: the classifier of [`WalReader`], run on every segment the replay
+/// will read, before recovery writes anything, such as the pre-replay lease's manifest); I/O
 /// errors.
 fn replay_bytes(vfs: &dyn Vfs, from: Timestamp) -> Result<u64> {
     let segments = list_segments(vfs)?;
     let mut bytes = 0u64;
-    let mut current_seen = false;
     for (i, (_, name)) in segments.iter().enumerate() {
         if segments.get(i + 1).is_some_and(|s| s.0 <= from.next()) {
             continue;
         }
         let file = vfs.open(name)?;
         let len = file.len()?;
-        if !current_seen {
-            let head = file.read_at(
-                0,
-                usize::try_from(len).map_or(HEADER_LEN, |l| l.min(HEADER_LEN)),
-            )?;
-            if is_format_1_segment(&head) {
-                return Err(legacy_unsupported(name, "WAL format 1"));
-            }
-            let format = SegmentHeader::parse(&head).map(|h| h.format);
-            if let Some(e) = format
-                .filter(|f| *f != FORMAT_1)
-                .and_then(|f| old_format_unsupported(name, f))
-            {
-                return Err(e);
-            }
-            current_seen = format == Some(SEGMENT_FORMAT);
+        let head = file.read_at(
+            0,
+            usize::try_from(len).map_or(HEADER_LEN, |l| l.min(HEADER_LEN)),
+        )?;
+        if let Some(e) = segment_format_error(name, &head) {
+            return Err(e);
         }
         bytes = bytes.saturating_add(len.saturating_sub(HEADER_LEN as u64));
     }

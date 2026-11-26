@@ -16,7 +16,6 @@ use nexdb_core::{
     RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
-use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{FILE_ID_LEASE, FileId, FileKind, SmallFileWriter, file_name};
 use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey};
 use nexdb_log::recovery::{
@@ -24,7 +23,7 @@ use nexdb_log::recovery::{
 };
 use nexdb_log::testing::MirroredDurable;
 use nexdb_log::testing::{FixtureBuilder, manifest_state, model_at, write_wal};
-use nexdb_log::wal::{SEGMENT_FORMAT, list_segments, segment_name};
+use nexdb_log::wal::{list_segments, segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, InvalidRecordPolicy,
     MutationOp, Record, RowMutation, SimVfs, Truncation, Vfs,
@@ -487,7 +486,7 @@ fn replay_rejects_gaps_short_wals_and_history_mismatches() {
     {
         d.name = "renamed".to_owned();
     }
-    write_wal(&vfs, &changed, 4, SEGMENT_FORMAT, 0).unwrap();
+    write_wal(&vfs, &changed, 4, 0).unwrap();
     let reason = wal_corrupted(open(&vfs));
     assert!(
         reason.contains("catalog record at commit_ts 7")
@@ -500,7 +499,7 @@ fn replay_rejects_gaps_short_wals_and_history_mismatches() {
     if let Record::Commit(c) = &mut changed[1] {
         c.catalog_version = CatalogVersion::new(9);
     }
-    write_wal(&vfs, &changed, 4, SEGMENT_FORMAT, 0).unwrap();
+    write_wal(&vfs, &changed, 4, 0).unwrap();
     let reason = wal_corrupted(open(&vfs));
     assert!(
         reason.contains("commit record at commit_ts 12") && reason.contains("catalog version 9"),
@@ -566,7 +565,7 @@ fn row_level_violations_fail_naming_the_mutation() {
                 .wal_through(18),
             1,
         );
-        write_wal(&vfs, &records[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+        write_wal(&vfs, &records[18..], 4, 0).unwrap();
         let db = open(&vfs).unwrap();
         assert_eq!(db.state(), &model(&valid, 19), "{expected}: skipped");
     }
@@ -602,7 +601,7 @@ fn commit_context_with_a_skipped_table() {
             .wal_through(18),
         1,
     );
-    write_wal(&vfs, &records[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    write_wal(&vfs, &records[18..], 4, 0).unwrap();
     let db = open(&vfs).unwrap();
     assert_eq!(db.state(), &model(&records, 19));
 
@@ -619,7 +618,7 @@ fn commit_context_with_a_skipped_table() {
             .wal_through(18),
         1,
     );
-    write_wal(&vfs, &bad[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    write_wal(&vfs, &bad[18..], 4, 0).unwrap();
     let reason = wal_corrupted(open(&vfs));
     assert!(
         reason.contains("RowId(61)") && reason.contains("duplicate primary key"),
@@ -740,7 +739,7 @@ fn stop_before_cannot_drop_a_record_a_component_holds() {
         1,
     );
     let bad = with_record_19(vec![del(0, 99)]);
-    write_wal(&vfs, &bad[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    write_wal(&vfs, &bad[18..], 4, 0).unwrap();
     assert!(wal_corrupted(open_stop(&vfs)).contains("delete of a missing row"));
 }
 
@@ -1185,24 +1184,6 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             true,
         );
     }
-}
-
-/// A format 2 database whose first segment is a P0 one (not covered by its components) is
-/// refused at `open` as WAL format 1; `create` says `DatabaseExists`; nothing changes.
-#[test]
-fn a_format_1_segment_under_a_current_manifest_is_refused() {
-    let records = history().records;
-    let vfs = SimVfs::new(1);
-    drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
-    vfs.remove(&segment_name(Timestamp::new(1))).unwrap();
-    write_wal(&vfs, &records[..3], 3, FORMAT_1, 0).unwrap();
-    assert_refused_by_both(
-        &vfs,
-        "a P0 segment",
-        |e| matches!(e, Error::Unsupported { message } if message.contains("WAL format 1")),
-        |e| matches!(e, Error::DatabaseExists),
-        true,
-    );
 }
 
 // ---------------------------------------------------------------------------------------------

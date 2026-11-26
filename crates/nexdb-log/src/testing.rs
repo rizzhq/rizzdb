@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, Result, RowChunk, TableId, Timestamp};
 
-use crate::codec::{FORMAT_1, Writer, encode_record_as};
+use crate::codec::{Writer, encode_record};
 use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
 use crate::files::{
     FILE_ID_LEASE, FileId, FileRef, HEADER_LEN, SMALL_FOOTER_LEN, SmallFooter, corrupted,
@@ -142,9 +142,9 @@ pub fn append_manifest_edit(
     file.sync()
 }
 
-/// Writes one WAL segment named after its first record holding `records` (dense), in
-/// `format` 1 to 4 (from format 3 on, frames with `synced_through = commit_ts − 1`), synced; with `cut > 0` the last `cut` bytes are left out (a torn tail).
-/// `previous_salt` is avoided for format 2. Returns the name and the salt.
+/// Writes one WAL segment named after its first record holding `records` (dense), frames with
+/// `synced_through = commit_ts − 1`, synced; with `cut > 0` the last `cut` bytes are left out
+/// (a torn tail). `previous_salt` is avoided. Returns the name and the salt.
 ///
 /// # Errors
 ///
@@ -152,7 +152,6 @@ pub fn append_manifest_edit(
 pub fn write_segment(
     vfs: &dyn Vfs,
     records: &[Record],
-    format: u8,
     cut: usize,
     previous_salt: Option<u64>,
 ) -> Result<(String, u64)> {
@@ -160,28 +159,16 @@ pub fn write_segment(
         reason: "a segment needs a record".to_owned(),
     })?;
     let first_ts = first.commit_ts();
-    let header = if format == FORMAT_1 {
-        SegmentHeader {
-            format: FORMAT_1,
-            first_commit_ts: first_ts,
-            salt: 0,
-        }
-    } else {
-        let mut salt = vfs.random_u64();
-        while Some(salt) == previous_salt {
-            salt = vfs.random_u64();
-        }
-        SegmentHeader {
-            format,
-            ..SegmentHeader::new(first_ts, salt)
-        }
-    };
+    let mut salt = vfs.random_u64();
+    while Some(salt) == previous_salt {
+        salt = vfs.random_u64();
+    }
+    let header = SegmentHeader::new(first_ts, salt);
     let mut bytes = header.encode();
     for r in records {
-        // As a writer that synced every frame (`synced_through` from format 3 on).
+        // As a writer that synced every frame.
         let synced = Timestamp::new(r.commit_ts().get() - 1);
-        bytes
-            .extend_from_slice(&header.frame(&encode_record_as(r, header.record_format()), synced));
+        bytes.extend_from_slice(&header.frame(&encode_record(r), synced));
     }
     bytes.truncate(bytes.len().saturating_sub(cut));
     let name = segment_name(first_ts);
@@ -192,7 +179,7 @@ pub fn write_segment(
     Ok((name, header.salt))
 }
 
-/// Writes `records` as segments of at most `per_segment` records each (any format of `write_segment`), the
+/// Writes `records` as segments of at most `per_segment` records each ([`write_segment`]), the
 /// last one cut by `cut` bytes. Returns the segment names.
 ///
 /// # Errors
@@ -202,7 +189,6 @@ pub fn write_wal(
     vfs: &dyn Vfs,
     records: &[Record],
     per_segment: usize,
-    format: u8,
     cut: usize,
 ) -> Result<Vec<String>> {
     let chunks: Vec<&[Record]> = records.chunks(per_segment.max(1)).collect();
@@ -210,7 +196,7 @@ pub fn write_wal(
     let mut salt = None;
     for (i, chunk) in chunks.iter().enumerate() {
         let cut = if i + 1 == chunks.len() { cut } else { 0 };
-        let (name, s) = write_segment(vfs, chunk, format, cut, salt)?;
+        let (name, s) = write_segment(vfs, chunk, cut, salt)?;
         salt = Some(s);
         names.push(name);
     }
@@ -331,7 +317,6 @@ pub struct FixtureBuilder {
     wal_through: Option<u64>,
     per_segment: usize,
     cut: usize,
-    wal_format: u8,
     manifest_n: u64,
 }
 
@@ -348,7 +333,6 @@ impl FixtureBuilder {
             wal_through: None,
             per_segment: 4,
             cut: 0,
-            wal_format: SEGMENT_FORMAT,
             manifest_n: 1,
         }
     }
@@ -424,13 +408,6 @@ impl FixtureBuilder {
     #[must_use]
     pub fn torn_tail(mut self, bytes: usize) -> Self {
         self.cut = bytes;
-        self
-    }
-
-    /// The WAL segment format (1 or 2, default 2).
-    #[must_use]
-    pub fn wal_format(mut self, format: u8) -> Self {
-        self.wal_format = format;
         self
     }
 
@@ -614,7 +591,7 @@ impl FixtureBuilder {
             .filter(|r| (from..=through).contains(&r.commit_ts().get()))
             .cloned()
             .collect();
-        write_wal(vfs, &wal, self.per_segment, self.wal_format, self.cut)?;
+        write_wal(vfs, &wal, self.per_segment, self.cut)?;
         Ok(manifest)
     }
 }

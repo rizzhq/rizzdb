@@ -66,17 +66,6 @@ fn leftover_seg_id(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The `Unsupported` error of a P0 database file (Phase 19, decision D2): `name` is a `format`
-/// this binary no longer reads.
-pub fn legacy_unsupported(name: &str, format: &str) -> Error {
-    Error::Unsupported {
-        message: format!(
-            "{name}: {format} (a P0 database), which this binary no longer reads (Phase 19, \
-             decision D2)"
-        ),
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The checkpointer (Phase 13a spec, "Checkpointer v2"; Phase 26 spec, "Install", ADR 0036)
 // ---------------------------------------------------------------------------------------------

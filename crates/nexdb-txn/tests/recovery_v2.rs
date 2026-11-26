@@ -28,9 +28,7 @@ use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
 use nexdb_log::files::{file_name, parse_file_name};
 use nexdb_log::recovery::{lost_segment_name, report_name};
 use nexdb_log::testing::{FixtureBuilder, manifest_state, model_at, write_wal};
-use nexdb_log::wal::{
-    FORMAT_3, FORMAT_4, FORMAT_5, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name,
-};
+use nexdb_log::wal::{HEADER_LEN, SegmentHeader, segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -600,7 +598,7 @@ fn engine_replay_validates_against_the_authorities() {
                 .wal_through(18),
             1,
         );
-        write_wal(&vfs, &records[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+        write_wal(&vfs, &records[18..], 4, 0).unwrap();
         let e = open(&vfs).unwrap();
         assert_eq!(state(&e), model(&valid, 19), "{expected}: skipped");
     }
@@ -741,7 +739,7 @@ fn engine_replay_uses_the_records_context() {
             .wal_through(18),
         1,
     );
-    write_wal(&vfs, &records[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    write_wal(&vfs, &records[18..], 4, 0).unwrap();
     assert_eq!(state(&open(&vfs).unwrap()), model(&records, 19));
 }
 
@@ -1107,15 +1105,20 @@ fn plant_frame(vfs: &SimVfs, ts: Timestamp, payload: &[u8]) -> String {
     name
 }
 
-/// Phase 25b exit 11: a payload format 5 record cannot be reached through a v6 manifest (which
-/// is refused first), so one planted in a WAL segment above the checkpoint of a v7 database is
-/// the WAL's corruption (a CRC-valid frame that does not decode), whatever the record holds: a
-/// commit, or a column projection's creation (change tag 1) or drop (tag 7) in payload format
-/// 6. Nothing is deleted or rewritten.
+/// `e` is `UnsupportedFormat` of `kind` naming `file`, with format byte `found`.
+fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
+    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected: 6 }
+        if f == file && *k == kind && *n == u32::from(found))
+}
+
+/// Phase 25b exit 11: a column projection's creation (change tag 1) or drop (tag 7) in payload
+/// format 6, planted in a WAL segment above the checkpoint, is the WAL's corruption (a
+/// CRC-valid frame that does not decode); a payload format 5 record there is
+/// `UnsupportedFormat` (Phase 29a). Nothing is deleted or rewritten.
 #[test]
 fn a_payload_5_record_or_a_projection_change_under_a_v7_manifest_is_corruption() {
     for (what, format, tag) in [
-        ("payload 5", nexdb_log::codec::PAYLOAD_FORMAT_5, None),
+        ("payload 5", 5, None),
         ("tag 1", nexdb_log::codec::FORMAT_VERSION, Some(1u8)),
         ("tag 7", nexdb_log::codec::FORMAT_VERSION, Some(7u8)),
     ] {
@@ -1153,12 +1156,14 @@ fn a_payload_5_record_or_a_projection_change_under_a_v7_manifest_is_corruption()
         let segment = plant_frame(&vfs, ts, &w.into_bytes());
         let files = snapshot(&vfs);
         match open(&vfs) {
+            // Phase 29a: a payload of another format is `UnsupportedFormat`.
+            Err(e) if tag.is_none() => assert!(
+                unsupported(&e, &segment, FormatKind::RecordPayload, 5),
+                "{what}: {e:?}"
+            ),
             Err(Error::WalCorrupted { file, reason, .. }) => {
                 assert_eq!(file, segment, "{what}");
-                let expected = match tag {
-                    None => "payload format 5 (before Phase 25b) is no longer read".to_owned(),
-                    Some(t) => format!("invalid catalog change tag {t}"),
-                };
+                let expected = format!("invalid catalog change tag {}", tag.unwrap());
                 assert!(reason.contains(&expected), "{what}: {reason}");
             }
             Err(e) => panic!("{what}: expected WalCorrupted, got {e:?}"),
@@ -1555,63 +1560,6 @@ fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
             true,
         );
     }
-}
-
-/// A database of this binary whose first segment is rewritten to segment format
-/// `segment_format` is refused with `Unsupported` naming the segment and `phase`; a
-/// manifest-less directory of a genuine `segment_format` segment holds data (`ManifestMissing`;
-/// before Phase 29a it was named `Unsupported` too); nothing changes in either.
-fn refuses_an_older_segment(segment_format: u8, phase: &str) {
-    // The unmodified fixture opens: the refusals below are the old formats', nothing else.
-    assert!(open(&current_database(7)).is_ok());
-    let segments = current_database(7);
-    let first = nexdb_log::wal::list_segments(&segments).unwrap()[0]
-        .1
-        .clone();
-    rewrite(&segments, &first, |data| {
-        let header = SegmentHeader::parse(data).unwrap();
-        assert_eq!(header.format, SEGMENT_FORMAT);
-        let old = SegmentHeader {
-            format: segment_format,
-            ..header
-        };
-        data[..HEADER_LEN].copy_from_slice(&old.encode());
-    });
-    assert_refused_through_the_engine(
-        &segments,
-        &first,
-        |e| matches!(e, Error::Unsupported { message } if message.contains(&first) && message.contains(phase)),
-        |e| matches!(e, Error::DatabaseExists),
-        true,
-    );
-    let manifestless = SimVfs::new(7);
-    write_wal(&manifestless, &history()[..4], 4, segment_format, 0).unwrap();
-    assert_refused_through_the_engine(
-        &manifestless,
-        "manifest-less",
-        |e| matches!(e, Error::ManifestMissing),
-        |e| matches!(e, Error::DatabaseExists),
-        true,
-    );
-}
-
-/// Phase 22 exit criterion 7 (format gate): a WAL holding a format 3 segment that must be
-/// replayed is refused with `Unsupported` naming it and "a database written before Phase 22".
-#[test]
-fn databases_before_phase_22_are_refused() {
-    refuses_an_older_segment(FORMAT_3, "a database written before Phase 22");
-}
-
-/// Phase 23 exit criterion 9 (format gate): the same for a format 4 segment.
-#[test]
-fn databases_before_phase_23_are_refused() {
-    refuses_an_older_segment(FORMAT_4, "a database written before Phase 23");
-}
-
-/// Phase 24b exit 4 (format gate): the same for a format 5 segment.
-#[test]
-fn databases_before_phase_24b_are_refused() {
-    refuses_an_older_segment(FORMAT_5, "a database written before Phase 24b");
 }
 
 // ---------------------------------------------------------------------------------------------

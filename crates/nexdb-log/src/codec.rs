@@ -17,25 +17,10 @@ use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Reco
 /// Phase 22, ADR 0025; format 4: Phase 23, ADR 0029/0030; format 5: Phase 24b, ADR 0033, a
 /// bitmap `CreateIndex` with positions and bands; format 6: Phase 25b, ADR 0035, catalog change
 /// tags 1 and 7, a column projection's create and drop, invalid). It is the payload format of
-/// WAL segment format 6.
+/// WAL segment format 6; the WAL reader refuses a frame of any other payload format with
+/// `Error::UnsupportedFormat` before decoding it (Phase 29a).
 pub const FORMAT_VERSION: u8 = 6;
-/// The payload format of Phases 24b and 25a (WAL segment format 6): written only by the test
-/// fixtures, never read ([`decode_record`] refuses it, decision D2; a database of these phases
-/// is refused at its manifest first).
-pub const PAYLOAD_FORMAT_5: u8 = 5;
-/// The payload format of Phase 23 (WAL segment format 5): written only by the test fixtures,
-/// never read ([`decode_record`] refuses it, decision D2).
-pub const PAYLOAD_FORMAT_4: u8 = 4;
-/// The payload format of Phase 22 (WAL segment format 4): written only by the test fixtures,
-/// never read ([`decode_record`] refuses it, decision D2).
-pub const PAYLOAD_FORMAT_3: u8 = 3;
-/// The payload format before Phase 22 (WAL segment formats 2 and 3): written only by the test
-/// fixtures, never read ([`decode_record`] refuses it, decision D2).
-pub const PAYLOAD_FORMAT_2: u8 = 2;
-/// The P0 payload format: no `kind_version` byte. Written only by the test fixtures, never
-/// read (Phase 19, decision D2: [`decode_record`] refuses it).
-pub const FORMAT_1: u8 = 1;
-/// Version of the record kinds' field layout, after the kind byte from format 2 on.
+/// Version of the record kinds' field layout, after the kind byte.
 pub const KIND_VERSION: u8 = 1;
 /// Version 2 of the catalog record kind (Phase 13b, "Storage kind in the catalog"): a
 /// `CreateTable` is followed by its storage kind (`1` reference, `2` LSM). Written only for a
@@ -624,26 +609,12 @@ fn get_bitmap_columns(r: &mut Reader<'_>) -> DecodeResult<Vec<nexdb_core::Bitmap
 
 /// Encodes a record payload (without framing) in [`FORMAT_VERSION`].
 pub fn encode_record(record: &Record) -> Vec<u8> {
-    encode_record_as(record, FORMAT_VERSION)
-}
-
-/// Encodes a record payload in `format`. Format 1 is written only by tests (the P0 writer
-/// kept for compatibility tests). The older formats 2 to 4 are written only by the format-gate
-/// fixtures, with this binary's layout of every record kind (a bitmap `CreateIndex` in payload
-/// format 5's positions layout, for instance): those payloads are never decoded, only refused
-/// by their format byte (decision D2), so their layouts are not kept (review of items 2–3).
-pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u8(format);
-    let kind_version = |w: &mut Writer, version: u8| {
-        if format != FORMAT_1 {
-            w.u8(version);
-        }
-    };
+    w.u8(FORMAT_VERSION);
     match record {
         Record::Commit(c) => {
             w.u8(KIND_COMMIT);
-            kind_version(&mut w, KIND_VERSION);
+            w.u8(KIND_VERSION);
             w.u64(c.commit_ts.get());
             w.u64(c.txn_id.get());
             w.u64(c.catalog_version.get());
@@ -671,16 +642,12 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
-            let lsm = format != FORMAT_1
-                && matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
-            kind_version(
-                &mut w,
-                if lsm {
-                    CATALOG_KIND_VERSION_2
-                } else {
-                    KIND_VERSION
-                },
-            );
+            let lsm = matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
+            w.u8(if lsm {
+                CATALOG_KIND_VERSION_2
+            } else {
+                KIND_VERSION
+            });
             w.u64(c.commit_ts.get());
             w.u64(c.catalog_version.get());
             match &c.change {
@@ -730,37 +697,15 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// Decodes a record payload of a segment in `expected_format`; the whole input must be
-/// consumed. A payload of the other format, or an unknown `kind_version`, is an error, and so
-/// is any format 1 (P0), format 2 (before Phase 22), format 3 (before Phase 23), format 4
-/// (before Phase 24b) or format 5 (before Phase 25b) payload: they are no longer read (Phases
-/// 19, 22, 23, 24b and 25b, decision D2). Catalog change tags 1 and 7 (a column projection's
-/// create and drop, before Phase 25b) are invalid (ADR 0035 decision 5).
-pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
+/// Decodes a record payload of format [`FORMAT_VERSION`]; the whole input must be consumed. A
+/// payload of another format byte is an error (the WAL reader refuses one first, Phase 29a), and
+/// so is an unknown `kind_version`. Catalog change tags 1 and 7 (a column projection's create
+/// and drop, before Phase 25b) are invalid (ADR 0035 decision 5).
+pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
-    if version == FORMAT_1 || expected_format == FORMAT_1 {
-        return Err("payload format 1 (P0) is no longer read".to_owned());
-    }
-    if version == PAYLOAD_FORMAT_2 || expected_format == PAYLOAD_FORMAT_2 {
-        return Err("payload format 2 (before Phase 22) is no longer read".to_owned());
-    }
-    if version == PAYLOAD_FORMAT_3 || expected_format == PAYLOAD_FORMAT_3 {
-        return Err("payload format 3 (before Phase 23) is no longer read".to_owned());
-    }
-    if version == PAYLOAD_FORMAT_4 || expected_format == PAYLOAD_FORMAT_4 {
-        return Err("payload format 4 (before Phase 24b) is no longer read".to_owned());
-    }
-    if version == PAYLOAD_FORMAT_5 || expected_format == PAYLOAD_FORMAT_5 {
-        return Err("payload format 5 (before Phase 25b) is no longer read".to_owned());
-    }
     if version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
-    }
-    if version != expected_format {
-        return Err(format!(
-            "payload format {version} in a format {expected_format} segment"
-        ));
     }
     let kind = r.u8()?;
     let kind_version = r.u8()?;
@@ -1141,36 +1086,32 @@ mod tests {
         fn record_round_trip_and_determinism(rec in record()) {
             let bytes = encode_record(&rec);
             prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
-            prop_assert_eq!(decode_record(&bytes, FORMAT_VERSION).unwrap(), rec.clone());
-            let v1 = encode_record_as(&rec, FORMAT_1);
-            prop_assert_eq!((v1[0], v1[1]), (FORMAT_1, bytes[1]));
-            prop_assert_eq!(&v1[2..], &bytes[3..], "format 2 adds only the kind_version byte");
-            // Phase 19: a format 1 payload is no longer read.
-            prop_assert!(decode_record(&v1, FORMAT_1).is_err());
-            // A payload of the other format is rejected in both directions.
-            prop_assert!(decode_record(&bytes, FORMAT_1).is_err());
-            prop_assert!(decode_record(&v1, FORMAT_VERSION).is_err());
+            prop_assert_eq!(decode_record(&bytes).unwrap(), rec.clone());
+            // Phase 29a: any other payload format byte is rejected.
+            for other in [0u8, 1, 5, 7, 255] {
+                let mut bytes = bytes.clone();
+                bytes[0] = other;
+                prop_assert!(decode_record(&bytes).is_err());
+            }
         }
 
         #[test]
         fn decoding_arbitrary_bytes_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
-            let _ = decode_record(&bytes, FORMAT_1);
-            let _ = decode_record(&bytes, FORMAT_VERSION);
+            let _ = decode_record(&bytes);
             let _ = get_table_def(&mut Reader::new(&bytes));
         }
 
         #[test]
         fn decoding_mutated_records_never_panics(
-            rec in record(), v1 in any::<bool>(), pos in any::<usize>(), byte in any::<u8>()
+            rec in record(), pos in any::<usize>(), byte in any::<u8>()
         ) {
-            let format = if v1 { FORMAT_1 } else { FORMAT_VERSION };
-            let mut bytes = encode_record_as(&rec, format);
+            let mut bytes = encode_record(&rec);
             if !bytes.is_empty() {
                 let i = pos % bytes.len();
                 bytes[i] = byte;
-                let _ = decode_record(&bytes, format);
+                let _ = decode_record(&bytes);
                 bytes.truncate(i);
-                let _ = decode_record(&bytes, format);
+                let _ = decode_record(&bytes);
             }
         }
     }
@@ -1201,7 +1142,7 @@ mod tests {
         w.u64(1);
         w.u32(u32::MAX);
         assert!(
-            decode_record(&w.into_bytes(), FORMAT_VERSION)
+            decode_record(&w.into_bytes())
                 .unwrap_err()
                 .contains("exceeds")
         );
@@ -1223,11 +1164,7 @@ mod tests {
         });
         let mut bytes = encode_record(&rec);
         bytes.push(0);
-        assert!(
-            decode_record(&bytes, FORMAT_VERSION)
-                .unwrap_err()
-                .contains("trailing")
-        );
+        assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
     }
 
     /// Phase 22 item 3 (ADR 0026 decision 7): value tags 6 (`Decimal`: scale, units), 7
@@ -1408,14 +1345,14 @@ mod tests {
         ];
         expected.extend_from_slice(&table);
         assert_eq!(encode_record(&catalog), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(catalog));
+        assert_eq!(decode_record(&expected), Ok(catalog));
         let key_at = expected.len() - 7;
         for bad in [0u8, 17] {
             let mut bytes = expected[..key_at].to_vec();
             bytes.push(bad);
             bytes.extend(std::iter::repeat_n(0u8, 2 * usize::from(bad)));
             assert!(
-                decode_record(&bytes, FORMAT_VERSION)
+                decode_record(&bytes)
                     .unwrap_err()
                     .contains(&format!("primary key of {bad} columns")),
                 "{bad}"
@@ -1459,7 +1396,7 @@ mod tests {
         assert_eq!(mutation.len(), 36, "exit 5: the stock decrement's mutation");
         let expected = [head.clone(), mutation].concat();
         assert_eq!(encode_record(&record), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(record));
+        assert_eq!(decode_record(&expected), Ok(record));
         // Non-canonical: no slots, base_ts 0 or not below commit_ts, unsorted or repeated slots.
         let bad = |base_ts: u64, slots: &[(u16, i64)]| {
             let mut b = head.clone();
@@ -1473,7 +1410,7 @@ mod tests {
                 b.push(2);
                 b.extend_from_slice(&v.to_le_bytes());
             }
-            decode_record(&b, FORMAT_VERSION).unwrap_err()
+            decode_record(&b).unwrap_err()
         };
         assert!(bad(5, &[]).contains("without slots"));
         assert!(bad(0, &[(1, 1)]).contains("base_ts"));
@@ -1519,7 +1456,7 @@ mod tests {
         expected.extend_from_slice(&[1, 0, 0, 0, b'c', 0, 0, 2]);
         expected.extend_from_slice(&5i64.to_le_bytes());
         assert_eq!(encode_record(&add), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(add));
+        assert_eq!(decode_record(&expected), Ok(add));
         let rename = rec(SchemaChange::RenameColumn {
             column: ColumnId::new(2),
             name: "d".to_owned(),
@@ -1527,18 +1464,18 @@ mod tests {
         let mut expected = head(4);
         expected.extend_from_slice(&[2, 0, 1, 0, 0, 0, b'd']);
         assert_eq!(encode_record(&rename), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(rename));
+        assert_eq!(decode_record(&expected), Ok(rename));
         let drop = rec(SchemaChange::DropColumn {
             column: ColumnId::new(2),
         });
         let mut expected = head(5);
         expected.extend_from_slice(&[2, 0]);
         assert_eq!(encode_record(&drop), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(drop));
+        assert_eq!(decode_record(&expected), Ok(drop));
         let mut unknown = head(9);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
-            decode_record(&unknown, FORMAT_VERSION)
+            decode_record(&unknown)
                 .unwrap_err()
                 .contains("invalid catalog change tag 9")
         );
@@ -1576,7 +1513,7 @@ mod tests {
         };
         let round_trip = |record: &Record, expected: &[u8]| {
             assert_eq!(encode_record(record), expected);
-            assert_eq!(decode_record(expected, FORMAT_VERSION).as_ref(), Ok(record));
+            assert_eq!(decode_record(expected).as_ref(), Ok(record));
         };
         // One position: count 1, column 0x0102, band_count 0.
         let one = rec(vec![BitmapColumn::plain(ColumnId::new(0x0102))]);
@@ -1632,7 +1569,7 @@ mod tests {
             bad.push(n);
             bad.extend(std::iter::repeat_n([1u8, 0, 0], usize::from(n)).flatten());
             assert!(
-                decode_record(&bad, FORMAT_VERSION)
+                decode_record(&bad)
                     .unwrap_err()
                     .contains(&format!("a bitmap index of {n} columns")),
                 "{n}"
@@ -1641,9 +1578,7 @@ mod tests {
         let mut bad = head();
         bad.extend_from_slice(&[1, 1, 0, 1, 99]);
         assert!(
-            decode_record(&bad, FORMAT_VERSION)
-                .unwrap_err()
-                .contains("99"),
+            decode_record(&bad).unwrap_err().contains("99"),
             "an unknown bound tag"
         );
     }
@@ -1686,7 +1621,7 @@ mod tests {
         let mut expected = def_head();
         expected.extend_from_slice(&[1, 1, 5, 0, 0]);
         assert_eq!(encode_record(&bitmap), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(bitmap));
+        assert_eq!(decode_record(&expected), Ok(bitmap));
         let ordered = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
             columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
             unique: true,
@@ -1694,11 +1629,11 @@ mod tests {
         let mut expected = def_head();
         expected.extend_from_slice(&[2, 1, 2, 2, 0, 3, 1]);
         assert_eq!(encode_record(&ordered), expected);
-        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(ordered));
+        assert_eq!(decode_record(&expected), Ok(ordered));
         let mut bad_kind = def_head();
         bad_kind.extend_from_slice(&[3, 0]);
         assert!(
-            decode_record(&bad_kind, FORMAT_VERSION)
+            decode_record(&bad_kind)
                 .unwrap_err()
                 .contains("invalid index kind 3")
         );
@@ -1720,7 +1655,7 @@ mod tests {
             let mut expected = head(tag);
             expected.extend_from_slice(&0x0102u32.to_le_bytes());
             assert_eq!(encode_record(&record), expected);
-            assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(record));
+            assert_eq!(decode_record(&expected), Ok(record));
         }
         // Phase 25b (exit 11): tags 1 and 7, a column projection's create and drop in payload
         // format 5, are invalid in payload format 6 (the WAL's corruption error).
@@ -1728,7 +1663,7 @@ mod tests {
             let mut bytes = head(tag);
             bytes.extend_from_slice(&0x0102u32.to_le_bytes());
             assert_eq!(
-                decode_record(&bytes, FORMAT_VERSION),
+                decode_record(&bytes),
                 Err(format!(
                     "invalid catalog change tag {tag} (a column projection, before Phase 25b)"
                 ))
@@ -1736,74 +1671,32 @@ mod tests {
         }
     }
 
+    /// Phase 29a: the payload's format byte is checked first (any value but 6 is an error the
+    /// WAL reader never lets through), then the record kind's `kind_version`.
     #[test]
-    fn format_1_golden_bytes_and_kind_version() {
+    fn format_byte_and_kind_version() {
         let commit = Record::Commit(CommitRecord {
             commit_ts: Timestamp::new(7),
             txn_id: TxnId::new(8),
             catalog_version: CatalogVersion::new(1),
             mutations: vec![],
         });
-        let mut v1 = vec![1, 1];
-        for n in [7u64, 8, 1] {
-            v1.extend_from_slice(&n.to_le_bytes());
-        }
-        v1.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(encode_record_as(&commit, FORMAT_1), v1);
-        // Phase 19 (decision D2): written by the fixtures only, never read.
-        assert_eq!(
-            decode_record(&v1, FORMAT_1),
-            Err("payload format 1 (P0) is no longer read".to_owned())
-        );
         let mut v2 = encode_record(&commit);
         assert_eq!(v2[..3], [FORMAT_VERSION, KIND_COMMIT, KIND_VERSION]);
+        for other in [0u8, 1, 2, 3, 4, 5, 7, 255] {
+            let mut bytes = v2.clone();
+            bytes[0] = other;
+            assert_eq!(
+                decode_record(&bytes),
+                Err(format!("unknown format version {other}"))
+            );
+        }
         v2[2] = KIND_VERSION + 1;
         assert!(
-            decode_record(&v2, FORMAT_VERSION)
+            decode_record(&v2)
                 .unwrap_err()
                 .contains("unknown version 2 of record kind 1")
         );
-        assert!(
-            decode_record(&[7, 1, 1], 7)
-                .unwrap_err()
-                .contains("unknown format version 7")
-        );
-        // Phase 22 (decision D2): payload format 2 is written by the fixtures only, never read.
-        let v2 = encode_record_as(&commit, PAYLOAD_FORMAT_2);
-        assert_eq!(v2[..3], [PAYLOAD_FORMAT_2, KIND_COMMIT, KIND_VERSION]);
-        for expected_format in [PAYLOAD_FORMAT_2, FORMAT_VERSION] {
-            assert_eq!(
-                decode_record(&v2, expected_format),
-                Err("payload format 2 (before Phase 22) is no longer read".to_owned())
-            );
-        }
-        // Phase 24b (decision D2): payload format 4 likewise.
-        let v4 = encode_record_as(&commit, PAYLOAD_FORMAT_4);
-        assert_eq!(v4[..3], [PAYLOAD_FORMAT_4, KIND_COMMIT, KIND_VERSION]);
-        for expected_format in [PAYLOAD_FORMAT_4, FORMAT_VERSION] {
-            assert_eq!(
-                decode_record(&v4, expected_format),
-                Err("payload format 4 (before Phase 24b) is no longer read".to_owned())
-            );
-        }
-        // Phase 25b (decision D2): payload format 5 likewise.
-        let v5 = encode_record_as(&commit, PAYLOAD_FORMAT_5);
-        assert_eq!(v5[..3], [PAYLOAD_FORMAT_5, KIND_COMMIT, KIND_VERSION]);
-        for expected_format in [PAYLOAD_FORMAT_5, FORMAT_VERSION] {
-            assert_eq!(
-                decode_record(&v5, expected_format),
-                Err("payload format 5 (before Phase 25b) is no longer read".to_owned())
-            );
-        }
-        // Phase 23 (decision D2): payload format 3 likewise.
-        let v3 = encode_record_as(&commit, PAYLOAD_FORMAT_3);
-        assert_eq!(v3[..3], [PAYLOAD_FORMAT_3, KIND_COMMIT, KIND_VERSION]);
-        for expected_format in [PAYLOAD_FORMAT_3, FORMAT_VERSION] {
-            assert_eq!(
-                decode_record(&v3, expected_format),
-                Err("payload format 3 (before Phase 23) is no longer read".to_owned())
-            );
-        }
     }
 
     /// Phase 13b, "Storage kind in the catalog": an LSM table's `CreateTable` is written with
@@ -1840,37 +1733,25 @@ mod tests {
         assert_eq!(lsm.len(), reference.len() + 1);
         assert_eq!(*lsm.last().unwrap(), 2);
         assert_eq!(&lsm[3..lsm.len() - 1], &reference[3..]);
-        assert_eq!(
-            decode_record(&lsm, FORMAT_VERSION),
-            Ok(rec(TableStorage::Lsm))
-        );
-        assert_eq!(
-            decode_record(&reference, FORMAT_VERSION),
-            Ok(rec(TableStorage::Reference))
-        );
+        assert_eq!(decode_record(&lsm), Ok(rec(TableStorage::Lsm)));
+        assert_eq!(decode_record(&reference), Ok(rec(TableStorage::Reference)));
         let mut explicit = lsm.clone();
         *explicit.last_mut().unwrap() = 1;
-        assert_eq!(
-            decode_record(&explicit, FORMAT_VERSION),
-            Ok(rec(TableStorage::Reference))
-        );
+        assert_eq!(decode_record(&explicit), Ok(rec(TableStorage::Reference)));
         // Phase 15: tag 3 is a column-primary table and round-trips; 4 is unknown.
         let column = encode_record(&rec(TableStorage::Column));
         assert_eq!(column[2], CATALOG_KIND_VERSION_2);
         assert_eq!(*column.last().unwrap(), 3);
-        assert_eq!(
-            decode_record(&column, FORMAT_VERSION),
-            Ok(rec(TableStorage::Column))
-        );
+        assert_eq!(decode_record(&column), Ok(rec(TableStorage::Column)));
         *explicit.last_mut().unwrap() = 4;
         assert!(
-            decode_record(&explicit, FORMAT_VERSION)
+            decode_record(&explicit)
                 .unwrap_err()
                 .contains("invalid storage kind 4")
         );
         let mut truncated = lsm.clone();
         truncated.pop();
-        assert!(decode_record(&truncated, FORMAT_VERSION).is_err());
+        assert!(decode_record(&truncated).is_err());
         let mut commit = encode_record(&Record::Commit(CommitRecord {
             commit_ts: Timestamp::new(7),
             txn_id: TxnId::new(8),
@@ -1878,7 +1759,7 @@ mod tests {
             mutations: vec![],
         }));
         commit[2] = CATALOG_KIND_VERSION_2;
-        assert!(decode_record(&commit, FORMAT_VERSION).is_err());
+        assert!(decode_record(&commit).is_err());
     }
 
     #[test]
@@ -1901,10 +1782,7 @@ mod tests {
         ) {
             let mut bytes = vec![FORMAT_VERSION, kind, KIND_VERSION];
             bytes.extend_from_slice(&tail);
-            let _ = decode_record(&bytes, FORMAT_VERSION);
-            let mut bytes = vec![FORMAT_1, kind];
-            bytes.extend_from_slice(&tail);
-            let _ = decode_record(&bytes, FORMAT_1);
+            let _ = decode_record(&bytes);
         }
     }
 }

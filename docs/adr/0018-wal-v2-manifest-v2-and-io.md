@@ -3,8 +3,9 @@
 - **Status:** Accepted (WAL format 2 and storage I/O parts with the Phase 9 spec; manifest part with the Phase 13a spec, 2026-11-03, amendments below)
 - **Audit (2026-11-26):** Superseded in part by ADR 0023, 0036; amended by ADR 0029, 0035, 0038. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
-- **Amended:** 2026-11-26, Phase 29a: manifests of another format and manifest-less
-  directories (the Phase 19 note no longer holds; [Amendments (Phase 29a)](#amendments-phase-29a-2026-11-26)).
+- **Amended:** 2026-11-26, Phase 29a: manifests, WAL segments and record payloads of another
+  format, and manifest-less directories (the Phase 19 note no longer holds; [Amendments (Phase
+  29a)](#amendments-phase-29a-2026-11-26)).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6, questions 6 and 10)
 - **Related:** amends ADR 0002, 0011, 0012
@@ -235,3 +236,27 @@ directories:
   checkpoint name above timestamp 0, a `.seg` leftover, a WAL segment that holds data) with
   `ManifestMissing`; the P0-specific `Unsupported` texts (`legacy_database`) are gone. `create`
   refuses it with `DatabaseExists`, as before.
+
+### 2026-11-26, Phase 29a: WAL segments and record payloads
+
+One classifier of a segment's first bytes replaces per-version recognition ([Phase 29a
+spec](../specs/phase-29a-deletion.md), "Format check"; `wal::classify`,
+`wal::segment_format_error`). Every reader runs it before the name and contiguity checks:
+
+- Magic, format byte 6, a valid 28-byte header CRC: current, read as before.
+- Magic, format byte 2–5 or above 6 with a valid header CRC, or format byte 1 (a P0 header,
+  16 bytes, no CRC): `Error::UnsupportedFormat { kind: FormatKind::WalSegment, found,
+  expected: 6 }`, whatever follows the header (never a torn tail), and the segment holds data
+  for `holds_data` (a P0 one if any byte after byte 16 is non-zero). The Phase 19 note's "a
+  format 2 header whose format byte is corrupted to 1 stays `WalCorrupted`" no longer holds:
+  it is `UnsupportedFormat { found: 1 }`; refused either way.
+- Anything else (no magic, a bad header CRC, format byte 0): invalid, torn or `WalCorrupted`
+  as before.
+- `replay_bytes` runs the classifier on every segment the replay will read, before recovery
+  writes anything; the "older format after a newer one" corruption check is gone.
+- The WAL reader checks a CRC-valid frame's payload format byte at both decode sites (a frame
+  and the torn-group scan) and refuses any value but 6 with
+  `UnsupportedFormat { kind: FormatKind::RecordPayload, .. }` (before: `WalCorrupted` or
+  `Unsupported`). The frame pre-filter no longer filters on the payload format, so a CRC-valid
+  frame of any payload format holds data.
+- WAL formats 1–5 and payload formats 1–5 have no constant, encoder or reason string left.
