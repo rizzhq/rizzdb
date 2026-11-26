@@ -130,6 +130,8 @@ that settles.
 - **Encoded-data filters** (row 30(a)): RLE and the per-entry DICT `select`, cut from Phase 25,
   are candidates where a P3 query filters on such columns; included only if the baseline shows
   a query that needs them.
+- **Typed MIN/MAX kernel** (row 30(a); P2 row 58): cut from Phase 25's A9 with its Fx-map
+  fallback; it comes with the P3 aggregate operators, since MIN and MAX are common there.
 
 ### Phase 31 — read path: the row build and point reads
 
@@ -201,6 +203,7 @@ that settles.
 | Row build of keyed and range reads; point by key | rows 14(a), 16, 28(f) | 31 |
 | Query layer's fixed cost (paced history p50 2.15 ×) | rows 18, 23 | 30 |
 | RLE and the per-entry DICT `select` (cut from Phase 25) | row 30(a) | 30, if a query needs them |
+| Typed MIN/MAX kernel (cut from Phase 25) | rows 30(a), 58 | 30, with the aggregate operators |
 | Half-load checkout tail (reported, not a miss) | rows 46(d), 52, 53 | 28 (explained, with the production configuration) |
 | Orders-shaped larger-than-memory run (criterion 7's proxy) | decision 16, row 44(c) | 28 |
 
