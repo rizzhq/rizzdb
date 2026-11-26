@@ -145,6 +145,9 @@ that settles.
   batches.
 - **Point-read memtable bound** (row 43(c)): point read p50 1.261 × with Phase 26's ≈ 20 × larger
   memtables; a bound for point reads or a faster large-memtable lookup.
+- **Column-primary point by key** (row 43(b); P2 row 61): warm 1.114 × against ≤ 1.1 × in
+  Phase 26, on a baseline that read 5.01 or 6.92 blocks per op across runs; measured here with
+  a baseline whose blocks per op are stable.
 
 ### Phase 32 — hash join
 
