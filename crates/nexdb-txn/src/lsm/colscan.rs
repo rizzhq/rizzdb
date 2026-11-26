@@ -21,7 +21,7 @@
 //! minimum) makes the slice paths equal to the merge (the spec's "Equivalence argument"). Dense
 //! groups (clean, no gaps) read no sequences chunk: positions are `seq − first_seq`. Chunks are
 //! read through `RunHandle::chunk_for_scan` (the cache peeked, never filled). The Phase 15 scan
-//! is kept as [`MergeAllScan`], the oracle.
+//! is kept as `MergeAllScan` (with `testing`), the oracle.
 //!
 //! **Checks** (item A6b; the spec's "Checks on the scan's chunks"). A chunk read from the file is
 //! structurally checked (`chunks_checked_structural`, `crc_bytes`); every value handed out is
@@ -34,6 +34,7 @@
 //! (`FusedCheck` abandons itself), or the group ends with the check incomplete. Either way the
 //! check counts once in `fused_abandoned` when the source leaves the group or the scan drops.
 
+#[cfg(feature = "testing")]
 mod merge_all;
 
 use std::sync::Arc;
@@ -41,7 +42,9 @@ use std::sync::Arc;
 use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, ColumnVec, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
-use nexdb_lsm::colblock::{BlockFormat, ColumnSpec, Zone};
+#[cfg(feature = "testing")]
+use nexdb_lsm::colblock::Zone;
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::encoding::{Checked, FusedCheck, ValueChunk};
 use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
 
@@ -49,6 +52,7 @@ use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
 use super::{Handle, LsmRoot, row_id};
 
+#[cfg(feature = "testing")]
 pub(crate) use merge_all::MergeAllScan;
 
 /// Counters of one scan, handed to the sink when the scan drops (`LsmStats`).
@@ -63,6 +67,7 @@ pub(crate) struct ColumnScanStats {
     pub(crate) scan: crate::ScanStats,
 }
 
+#[cfg(feature = "testing")]
 thread_local! {
     /// Test hook: this thread's table-columns scans use the Phase 15 merge ([`MergeAllScan`]).
     static MERGE_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -70,6 +75,7 @@ thread_local! {
 
 /// **Test only:** runs `f` with this thread's table-columns scans on the Phase 15 merge (the
 /// oracle of exit 2).
+#[cfg(feature = "testing")]
 pub(crate) fn with_merge_all<R>(f: impl FnOnce() -> R) -> R {
     struct Reset(bool);
     impl Drop for Reset {
@@ -82,11 +88,13 @@ pub(crate) fn with_merge_all<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread's scans use the oracle.
+#[cfg(feature = "testing")]
 pub(crate) fn merge_all_forced() -> bool {
     MERGE_ALL.with(std::cell::Cell::get)
 }
 
 /// The zone of table column `c` among a block's zones (every slot but Json is zoned).
+#[cfg(feature = "testing")]
 pub(super) fn zone_of<'z>(
     specs: &[ColumnSpec],
     zones: Option<&'z [Zone]>,
@@ -402,6 +410,7 @@ impl LsmColumnScan {
     /// # Errors
     ///
     /// As [`MergeAllScan::new`].
+    #[cfg(feature = "testing")]
     pub(crate) fn merge_all(
         root: crate::sync::Arc<LsmRoot>,
         ts: Timestamp,

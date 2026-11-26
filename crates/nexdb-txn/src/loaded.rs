@@ -127,7 +127,7 @@ pub(crate) fn load(
                 report.rebuilt.push((key, "rebuild-required".to_owned()));
                 continue;
             }
-            DerivedState::Persisted(_) if !config.test.load_representations => {
+            DerivedState::Persisted(_) if !config.test_load_representations() => {
                 report.rebuilt.push((
                     key,
                     "rebuild-required (load_representations off)".to_owned(),
@@ -210,7 +210,7 @@ fn load_one(
                     .collect(),
                 column_slots: u32::try_from(table.columns.len()).unwrap_or(u32::MAX),
                 replay_from,
-                max_codes: config.test.max_index_codes,
+                max_codes: config.test_max_index_codes(),
             };
             let (writer, header) = LoadedIndexWriter::from_file(
                 states.indexes[&i].clone(),
@@ -324,7 +324,7 @@ pub(crate) fn end_replay(
                 let settled = (*w).settle(
                     &*authority(l.table),
                     visible_ts,
-                    config.test.work_batch.max(1),
+                    config.test_work_batch().max(1),
                     SettlePath::Auto,
                 );
                 report.settle_nanos += nanos(started);

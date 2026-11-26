@@ -12,6 +12,19 @@ use crate::sync::{Arc, Ordering, write};
 use crate::{EngineInner, RepId, RowStorage, anatomy, index, synchronous};
 
 impl EngineInner {
+    /// Whether `TestHooks::columnar_tables` names table `name` (the columnar test authority's
+    /// branches; `false` without the `testing` feature, Phase 29a).
+    #[inline]
+    fn columnar_test_table(&self, name: &str) -> bool {
+        #[cfg(feature = "testing")]
+        return self.config.test.columnar_tables.iter().any(|t| t == name);
+        #[cfg(not(feature = "testing"))]
+        {
+            let _ = name;
+            false
+        }
+    }
+
     /// Publishes a DDL commit in its drained section (Phase 21 spec, "Catalog snapshot"): the
     /// next snapshot is the section's with `change` applied (catalog vectors cloned, every
     /// `Arc<Table>` shared); the section's copy and the cell take it; `before_publish` runs
@@ -81,7 +94,7 @@ impl EngineInner {
             // Chosen at creation from the configuration (Phase 13b, review 13b-3.3); the
             // columnar test authority's tables stay full-state.
             // Phase 15: column-primary under `RowStorage::Column` or by name.
-            let storage = if self.config.test.columnar_tables.contains(&input.name) {
+            let storage = if self.columnar_test_table(&input.name) {
                 nexdb_core::TableStorage::Reference
             } else if self.config.row_storage == RowStorage::Column
                 || self.config.column_primary_tables.contains(&input.name)
@@ -231,7 +244,7 @@ impl EngineInner {
             let latest = store.catalog.latest_catalog_version();
             let current = store.catalog.table_def(latest, table)?;
             if matches!(&change, nexdb_core::SchemaChange::AddColumn { .. })
-                && self.config.test.columnar_tables.contains(&current.name)
+                && self.columnar_test_table(&current.name)
             {
                 return Err(Error::Unsupported {
                     message: format!(
@@ -434,6 +447,7 @@ impl EngineInner {
     /// `InvalidSchema` (the index rules, a table that is not empty), `TableExists` for a taken
     /// name, `UnknownTable`, `Unsupported` for a storage without ordered indexes, `Poisoned`,
     /// `CommitOutcomeUnknown`.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn create_ordered_index_empty(
         &self,
@@ -448,8 +462,9 @@ impl EngineInner {
     }
 
     /// The drained section of an ordered `CreateIndex` (`empty`: the test-only create, which
-    /// requires a table that never allocated a row sequence and attaches the index complete).
-    /// Returns the index, the table's definition at `T0` and `T0`.
+    /// requires a table that never allocated a row sequence and attaches the index complete;
+    /// only with the `testing` feature, else always `false`). Returns the index, the table's
+    /// definition at `T0` and `T0`.
     fn ordered_index_section(
         &self,
         name: &str,
@@ -465,6 +480,8 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
+        #[cfg(not(feature = "testing"))]
+        let _ = empty; // only the test-only empty create passes `true`
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version, handle, table_def) =
             {
@@ -490,6 +507,7 @@ impl EngineInner {
                     return Err(Error::TableExists { name: def.name });
                 }
                 let handle = store.table(table).clone();
+                #[cfg(feature = "testing")]
                 if empty && handle.sink.sequence_allocated() {
                     return Err(Error::InvalidSchema {
                         message: format!(
@@ -515,13 +533,16 @@ impl EngineInner {
         // `CreateIndex` is appended (the section is drained: no commit lands in between), so
         // no flush can install a tree of a create whose append failed (a refused or unknown
         // append leaves no trace of the id outside the log; ids stay dense, the meta rules).
-        let hook = self
-            .create_index_hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook();
+        #[cfg(feature = "testing")]
+        {
+            let hook = self
+                .create_index_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         self.ddl_append(&mut section, &create, "create_ordered_index")?;
         section.push_history(&create);
@@ -535,6 +556,7 @@ impl EngineInner {
         // Review of 8, 7b, 9 (L1): the empty create's index is complete only once its
         // `CreateIndex` is durable. Before, a flush could persist `(id, Backfilled)` for an
         // undone create, and the next create, which gets the same id, would inherit it.
+        #[cfg(feature = "testing")]
         if empty {
             handle.sink.index_backfilled(def.id);
             handle.sink.set_index_complete(def.id);

@@ -25,9 +25,11 @@ use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::sync::{AtomicU64, Ordering, RwLock};
+#[cfg(feature = "testing")]
+use crate::table::latest_rows;
 use crate::table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
-    TableReader, latest_rows,
+    TableReader,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,8 +347,10 @@ pub(crate) struct RefAuthority {
     /// The installed component and dirty tracking (Phase 13a).
     durable: FullStateDurability,
     versions: RwLock<Versions>,
-    /// `apply` and `schema_changed` calls ([`TableProbe::sink_calls`]).
+    /// `apply` and `schema_changed` calls (`TableProbe::sink_calls`, with `testing`).
+    #[cfg(feature = "testing")]
     applies: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testing")]
     schema_changes: std::sync::atomic::AtomicU64,
 }
 
@@ -380,7 +384,9 @@ impl RefAuthority {
                 live_bytes: 0,
                 indexes: BTreeMap::new(),
             }),
+            #[cfg(feature = "testing")]
             applies: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             schema_changes: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -432,6 +438,7 @@ impl RefAuthority {
     }
 
     /// Turns the debug checks of the row-level record rules in `apply` on or off.
+    #[cfg(feature = "testing")]
     pub(crate) fn with_apply_checks(mut self, on: bool) -> Self {
         self.apply_checks = on;
         self
@@ -734,6 +741,7 @@ impl ChunkSource for RefAuthority {
 }
 
 impl ApplySink for RefAuthority {
+    #[cfg(feature = "testing")]
     fn sequence_allocated(&self) -> bool {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }
@@ -785,6 +793,7 @@ impl ApplySink for RefAuthority {
 
     /// Rows of any slot count are stored as they are: only counted.
     fn schema_changed(&self, _def: &TableDef, _ts: Timestamp) {
+        #[cfg(feature = "testing")]
         self.schema_changes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -794,6 +803,7 @@ impl ApplySink for RefAuthority {
             !mutations.is_empty(),
             "an apply carries the table's mutations"
         );
+        #[cfg(feature = "testing")]
         self.applies
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
@@ -1007,6 +1017,7 @@ impl Gc for RefAuthority {
 }
 
 impl TableProbe for RefAuthority {
+    #[cfg(feature = "testing")]
     fn sink_calls(&self) -> Option<crate::table::SinkCalls> {
         Some(crate::table::SinkCalls {
             applies: self.applies.load(std::sync::atomic::Ordering::Relaxed),
@@ -1029,6 +1040,7 @@ impl TableProbe for RefAuthority {
             .len()
     }
 
+    #[cfg(feature = "testing")]
     fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
         latest_rows(self, self.applied_through())
     }

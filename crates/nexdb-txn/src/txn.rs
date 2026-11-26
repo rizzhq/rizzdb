@@ -1062,7 +1062,7 @@ impl<'e> Txn<'e> {
             .reader
             .key_owner(self.snapshot.read_ts, &key)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
-            .filter(|_| !self.engine.config.test.break_uniqueness);
+            .filter(|_| !self.engine.config.test_break_uniqueness());
         // An own row with the key (key bytes compare as the key slots' values do: a key
         // encoding is canonical, one NaN and no -0.0).
         let own = self
@@ -1737,7 +1737,7 @@ impl<'e> Txn<'e> {
             &mut section.conflicts,
             &engine.conflict_horizon,
             crate::conflict::prune_budget(
-                engine.config.test.conflict_prune_batch,
+                engine.config.test_conflict_prune_batch(),
                 self.writes.len(),
             ),
             || self.enter(),

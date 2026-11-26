@@ -148,6 +148,7 @@ pub(crate) fn position_mut(
 }
 
 /// Per-index hook run by the prune between the batch selection and the keep-set capture.
+#[cfg(feature = "testing")]
 pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
 
 /// What readers, the index task, GC and the writer share for one index.
@@ -164,6 +165,7 @@ pub(crate) struct IndexShared {
     /// Root cell, `applied`, lifecycle, epoch.
     pub rep: RepShared<IndexRoot>,
     /// **Test only:** runs between a prune batch's selection and its keep-set capture.
+    #[cfg(feature = "testing")]
     prune_hook: std::sync::Mutex<Option<PruneHook>>,
     /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
@@ -208,6 +210,7 @@ impl IndexShared {
             defaults,
             default_codes,
             rep: RepShared::new(LockClass::Index),
+            #[cfg(feature = "testing")]
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
             dirty_inserts: counters(),
@@ -1693,6 +1696,7 @@ impl LoadedIndexWriter {
 /// A writer's state by value, comparable across writers whose codes differ (tests, and the
 /// crash loop's loaded-equals-fresh-build check, Phase 24b item 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(feature = "testing")]
 pub(crate) struct WriterImage {
     /// Value → row sequences with its bit.
     pub bitmaps: BTreeMap<Value, Vec<u64>>,
@@ -1720,6 +1724,7 @@ impl IndexWriter {
 
 impl IndexWriter {
     /// The writer's state by value at position `p` (Phase 24b), for rows below `upto`.
+    #[cfg(feature = "testing")]
     pub(crate) fn image_at(&self, p: usize, upto: u64) -> WriterImage {
         WriterImage {
             bitmaps: self
@@ -1850,6 +1855,7 @@ pub(crate) fn exact_root<'a>(
 
 /// [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live row's code at
 /// every position (test fixtures and oracles).
+#[cfg(feature = "testing")]
 pub(crate) fn exact_root_codes(
     lower: Timestamp,
     positions: usize,
@@ -2056,6 +2062,7 @@ impl EngineInner {
     /// # Errors
     ///
     /// What differs, the build's errors, or an index that is not attached.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn check_bitmap_index_fresh(&self, i: IndexId) -> std::result::Result<(), String> {
         let shared = self.index_state(i).ok_or("no such index")?;
@@ -2063,7 +2070,7 @@ impl EngineInner {
         let mut fresh = IndexBuild {
             shared,
             stats: std::sync::Arc::default(),
-            limit: self.config.test.max_index_codes,
+            limit: self.config.test_max_index_codes(),
         }
         .build(self, ts)
         .map_err(|e| format!("fresh build: {e}"))?;
@@ -2128,7 +2135,7 @@ impl EngineInner {
         let build = IndexBuild {
             shared: shared.clone(),
             stats: self.index_stats.clone(),
-            limit: self.config.test.max_index_codes,
+            limit: self.config.test_max_index_codes(),
         };
         if self.handover_step(&build) == crate::Step::Progress {
             return true;
@@ -2240,6 +2247,7 @@ impl EngineInner {
                 return pruned;
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
+            #[cfg(feature = "testing")]
             if let Some(hook) = shared
                 .prune_hook
                 .lock()
@@ -2342,6 +2350,7 @@ impl EngineInner {
     /// the batch selection and the keep-set capture, with the batch's row sequences, holding
     /// the index's maintenance mutex (and, from GC, the GC mutex) but not the commit mutex:
     /// the hook may commit (deterministic interleavings of the RFC 8.4 per-row rule).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_index_prune_hook(&self, i: IndexId, hook: Option<PruneHook>) {
         if let Some(shared) = self.index_state(i) {

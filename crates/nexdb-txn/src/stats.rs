@@ -121,6 +121,7 @@ impl EngineInner {
 
     /// **Test only:** how often the engine called the table's `apply` and `schema_changed`
     /// (`None`: not counted by its storage; the reference table counts them).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sink_calls(&self, table: TableId) -> Option<crate::SinkCalls> {
         self.table(table)?.probe.sink_calls() // probe: tests of the touched-only apply

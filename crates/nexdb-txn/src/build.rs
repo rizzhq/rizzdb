@@ -191,6 +191,7 @@ impl EngineInner {
     }
 
     /// **Test only:** a hook run before every scan chunk of a build (a held backfill).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_build_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self
@@ -201,6 +202,7 @@ impl EngineInner {
 
     /// **Test only:** a hook run in an ordered create's drained section just before its
     /// `CreateIndex` append (a flush racing the create).
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_create_index_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self
@@ -383,13 +385,16 @@ impl EngineInner {
                 let lsm = storage.ok_or_else(|| Error::Unsupported {
                     message: "a backfill of a storage without index trees".to_owned(),
                 })?;
-                let hook = self
-                    .build_hook
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(hook) = hook {
-                    hook();
+                #[cfg(feature = "testing")]
+                {
+                    let hook = self
+                        .build_hook
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                 }
                 let reader = self.catalog_snapshot().table(job.table).reader.clone();
                 let chunk = crate::table::scan_chunk(&*reader, pin.ts(), after, self.work_batch())?;

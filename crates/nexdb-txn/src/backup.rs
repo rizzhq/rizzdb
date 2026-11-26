@@ -59,7 +59,8 @@ pub struct BackupReport {
     pub held_retired_bytes: u64,
 }
 
-/// **Test only:** where a backup is when its hook runs ([`EngineInner::set_backup_hook`]).
+/// **Test only:** where a backup is when its hook runs (`EngineInner::set_backup_hook`, with
+/// `testing`).
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackupPoint {
@@ -133,11 +134,14 @@ impl EngineInner {
     /// Steps 2–7 of [`EngineInner::backup`]; `created` collects the names this backup created
     /// (or may have created) in `dest`.
     fn backup_into(&self, dest: &dyn Vfs, created: &mut Vec<String>) -> Result<BackupReport> {
+        #[cfg(feature = "testing")]
         let hook = self
             .backup_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        #[cfg(not(feature = "testing"))]
+        let hook: Option<BackupHook> = None;
         let at = |point: BackupPoint| {
             if let Some(hook) = &hook {
                 hook(self, &point);
@@ -237,6 +241,7 @@ impl EngineInner {
     }
 
     /// **Test only:** sets a hook run at each [`BackupPoint`] of a backup.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_backup_hook(&self, hook: Option<BackupHook>) {
         *self

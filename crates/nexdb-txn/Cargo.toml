@@ -8,23 +8,30 @@ publish.workspace = true
 
 [dependencies]
 nexdb-core.workspace = true
-# Phase 29a item 7: `testing` stays on here until item 8 gates this crate's own test machinery
-# (`mod testing` uses `DurableState`; recovery passes the phase probe).
-nexdb-log = { workspace = true, features = ["testing"] }
+nexdb-log.workspace = true
 nexdb-column.workspace = true
 nexdb-lsm.workspace = true
 roaring.workspace = true
 crc32c.workspace = true
 
+# Phase 29a (criterion 4): the loom models drive the library's own `crate::sync`, and the
+# dev-dependency on itself below builds the plain library under `--cfg loom` too.
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+# Phase 29a (criterion 4): test hooks, probes, oracles and test authorities (`mod testing`,
+# `TestHooks`, `AppendOnlyColumnar`, ...) are compiled only with this feature. This crate's
+# tests get it through the dev-dependency on itself, other crates' tests through theirs.
+[features]
+testing = ["nexdb-log/testing", "nexdb-lsm/testing"]
+
 [dev-dependencies]
+nexdb-txn = { path = ".", features = ["testing"] }
 nexdb-model.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 stats_alloc = "0.1"
-
-[target.'cfg(loom)'.dev-dependencies]
-loom.workspace = true
 
 [lints]
 workspace = true

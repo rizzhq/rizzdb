@@ -69,6 +69,7 @@ use crate::table::{
 mod colscan;
 
 /// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
+#[cfg(feature = "testing")]
 pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     colscan::with_merge_all(f)
 }
@@ -88,17 +89,17 @@ pub enum RowStorage {
     Column,
 }
 
-/// The environment variable that makes `RowStorage::Column` the default in debug builds
-/// (Phase 15: the CI job `storage-column` runs the workspace suite with
-/// `NEXDB_STORAGE=column`).
+/// The environment variable that makes `RowStorage::Column` the default in builds with the
+/// `testing` feature (Phase 15: the CI job `storage-column` runs the workspace suite with
+/// `NEXDB_STORAGE=column`; Phase 29a: read only with the feature, in release builds too).
 pub const STORAGE_VAR: &str = "NEXDB_STORAGE";
 
 impl Default for RowStorage {
-    /// `Lsm`; `Column` with `NEXDB_STORAGE=column` in a debug build (release builds ignore it,
-    /// like `NEXDB_LSM_TINY`).
+    /// `Lsm`; `Column` with `NEXDB_STORAGE=column` in a build with the `testing` feature (a
+    /// build without it ignores the variable, like `NEXDB_LSM_TINY`).
     fn default() -> Self {
         static COLUMN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let column = cfg!(debug_assertions)
+        let column = cfg!(feature = "testing")
             && *COLUMN.get_or_init(|| std::env::var(STORAGE_VAR).is_ok_and(|v| v == "column"));
         if column {
             RowStorage::Column
@@ -174,23 +175,24 @@ pub struct LsmConfig {
     pub manifest_roll_min: u64,
 }
 
-/// The environment variable that makes every [`LsmConfig::default`] tiny in debug builds
-/// (Phase 13b, exit criterion 10: the CI job running the whole workspace's tests with
-/// `NEXDB_LSM_TINY=1`).
+/// The environment variable that makes every [`LsmConfig::default`] tiny in builds with the
+/// `testing` feature (Phase 13b, exit criterion 10: the CI job running the whole workspace's
+/// tests with `NEXDB_LSM_TINY=1`).
 pub const LSM_TINY_VAR: &str = "NEXDB_LSM_TINY";
 
-/// Whether [`LSM_TINY_VAR`] is set to `1` (read once per process) in a debug build. Release
-/// builds ignore it, so no measurement runs with tiny settings by accident (agent code review
-/// of item 7; decided by agent judgment (delegated 2026-11-02)).
+/// Whether [`LSM_TINY_VAR`] is set to `1` (read once per process) in a build with the
+/// `testing` feature. A build without it ignores the variable, so no measurement build runs
+/// with tiny settings by accident (agent code review of item 7, delegated 2026-11-02; Phase
+/// 29a: the feature, not `debug_assertions`, decides).
 pub fn lsm_tiny() -> bool {
     static TINY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(debug_assertions)
+    cfg!(feature = "testing")
         && *TINY.get_or_init(|| std::env::var(LSM_TINY_VAR).is_ok_and(|v| v == "1"))
 }
 
 impl Default for LsmConfig {
-    /// The defaults of the spec's "Configuration"; with `NEXDB_LSM_TINY=1` in a debug build
-    /// the tiny settings ([`LsmConfig::tiny`]).
+    /// The defaults of the spec's "Configuration"; with `NEXDB_LSM_TINY=1` in a build with
+    /// the `testing` feature the tiny settings ([`LsmConfig::tiny`]).
     fn default() -> Self {
         if lsm_tiny() {
             Self::tiny()
@@ -1031,6 +1033,7 @@ pub struct LsmStatus {
 }
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
+#[cfg(feature = "testing")]
 pub(crate) type InstallHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Phase 16: one definition of an LSM table with what its storage derives from it.
@@ -1119,9 +1122,12 @@ pub struct LsmAuthority {
     flushes: AtomicU64,
     compactions: AtomicU64,
     spills_skipped: AtomicU64,
+    /// Test hook run inside `installed` between the `Version` build and the swap.
+    #[cfg(feature = "testing")]
     install_hook: std::sync::Mutex<Option<InstallHook>>,
     /// Test hook run by a flush after its job finished, before its install takes the
     /// manifest mutex.
+    #[cfg(feature = "testing")]
     flush_hook: std::sync::Mutex<Option<InstallHook>>,
     /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
     /// compaction stops and commits to the table fail fast in `admit_write`.
@@ -1263,7 +1269,9 @@ impl LsmAuthority {
             flushes: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
             spills_skipped: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             install_hook: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
             flush_hook: std::sync::Mutex::new(None),
             corrupt: std::sync::Mutex::default(),
             index_states: std::sync::Mutex::new(index_states),
@@ -1360,11 +1368,13 @@ impl LsmAuthority {
     }
 
     /// **Test only:** a hook run inside `installed` between the `Version` build and the swap.
+    #[cfg(feature = "testing")]
     pub(crate) fn set_install_hook(&self, hook: Option<InstallHook>) {
         *std_lock(&self.install_hook) = hook;
     }
 
     /// **Test only:** a hook run by a flush between its job's end and its install.
+    #[cfg(feature = "testing")]
     pub(crate) fn set_flush_hook(&self, hook: Option<InstallHook>) {
         *std_lock(&self.flush_hook) = hook;
     }
@@ -2102,9 +2112,12 @@ impl LsmAuthority {
         let (_, job) = state.job.take().expect("done");
         let files = job.files().to_vec();
         let out = job.finish();
-        let hook = std_lock(&self.flush_hook).clone();
-        if let Some(hook) = hook {
-            hook();
+        #[cfg(feature = "testing")]
+        {
+            let hook = std_lock(&self.flush_hook).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         let written = out.stats.bytes_written;
         let row_bytes = out.run(Tree::Rows).map_or(0, |r| r.file.len);
@@ -2393,9 +2406,12 @@ impl LsmAuthority {
         kinds[nexdb_lsm::version::PRIMARY_TREES..].sort();
         let version = Version::from_trees(kinds.into_iter().map(build).collect());
         drop(cur);
-        let hook = std_lock(&self.install_hook).clone();
-        if let Some(hook) = hook {
-            hook();
+        #[cfg(feature = "testing")]
+        {
+            let hook = std_lock(&self.install_hook).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         {
             let mut d = std_lock(&self.durability);
@@ -3136,6 +3152,7 @@ impl TableReader for LsmAuthority {
             counters.scan.add(&s.scan);
         });
         let filter = filter.map(|f| (f.column.index(), f.clone()));
+        #[cfg(feature = "testing")]
         if colscan::merge_all_forced() {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
             return Ok(Box::new(colscan::LsmColumnScan::merge_all(
@@ -3383,6 +3400,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
 }
 
 impl ApplySink for LsmAuthority {
+    #[cfg(feature = "testing")]
     fn sequence_allocated(&self) -> bool {
         self.next_sequence.load(Ordering::Relaxed) != 0
     }
@@ -3951,6 +3969,7 @@ impl TableProbe for LsmAuthority {
         mem + usize::try_from(root.version.keys().entries()).unwrap_or(usize::MAX)
     }
 
+    #[cfg(feature = "testing")]
     fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
         crate::table::latest_rows(self, self.applied_through())
     }
