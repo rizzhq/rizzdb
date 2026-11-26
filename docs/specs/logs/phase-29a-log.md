@@ -169,6 +169,122 @@ checks only** until GitHub Actions starts jobs again (row 81).
   The full tier (tiny-LSM, column-primary, doctests, docs) was not run for items 2–3; it is
   the batch's done gate after the review.
 
+- **2026-11-26, item 4 (export vestiges).** Commit `1cbb8ea` (code, tests, ADR 0038 and 0040
+  amendments, the index notes). `count-lines.sh` at `1cbb8ea`: production 56 987 (−71 against
+  item 3), support 2 816 (0), test 68 325 (−55); `nexdb-log` production 8 094 → 8 045.
+  - Removed: `ExportMode`, `Exported` and `Vfs::local_dir` from the trait, `StdVfs`, `SimVfs`,
+    `CheckedVfs` and the ten test wrappers (`checkpoint/edit_log_tests.rs`,
+    `checkpoint/v2_tests.rs`, `wal.rs`'s test module, `tests/vfs_contract.rs`, and
+    `carry_forward.rs`, `checkpoint.rs`, `lsm.rs`, `lsm_storage.rs`, `persisted_recovery.rs` of
+    `nexdb-txn/tests`); `Vfs::export(name, len, dest, to) -> Result<u64>` and `copy_export`
+    return the bytes copied. `BackupOptions.mode`, `BackupReport.linked_bytes`; the bench's
+    `BackupBenchOpts.mode`, the `--copy` flag (binary, usage line, `gce-startup.sh`) and the
+    "linked … B" figures of the `backup` report (its gate line, "linked bytes: cut", stays).
+  - Changed tests (no test deleted): `vfs_contract::export_contract` (two exports by name
+    instead of one per mode; asserts the returned `len`), `sim_vfs_meets_the_contract` and
+    `std_vfs_export_copies` (their `local_dir` asserts dropped: they tested `local_dir`),
+    `sim_export_requires_durable_bytes`; `checked_vfs::tests::lock_and_exists_are_forwarded`
+    (the `local_dir` forwarding assert dropped), `an_export_in_the_commit_section_is_an_engine_bug`;
+    `tests/backup.rs::equals_snapshot` (the `linked_bytes == 0` assert dropped: it tested the
+    deleted field); `experiments::backup_bench_restores_at_small_scale` (`mode` and the
+    `linked_bytes` assert dropped).
+  - Interpretation: `BackupOptions` stays as a struct without fields (`#[derive(Default)]`,
+    `BackupOptions {}`), so `backup(dest, options)` keeps its signature and every
+    `BackupOptions::default()` caller is unchanged; the spec removes only the field. The test
+    wrapper in `wal.rs` (its test module) is the only change to the files under review.
+- **2026-11-26, item 5 (`Chunk.shadows`, `Representation`, `Reader`, `ApplySink`).** Commits
+  `9867e73` (column), `c3d01f8` (`Representation`, `Reader`), `0b35803` (`ApplySink` docs).
+  `count-lines.sh` at `0b35803`: production 56 867 (−120 against item 4), support 2 816 (0),
+  test 68 285 (−40); `nexdb-column` production 1 092 → 1 048, `nexdb-query` 2 630 → 2 579.
+  - Removed: `Chunk.shadows`, `Chunk::shadows_below`, `count_bits` (its only caller),
+    `DeltaWriter.shadow_prefix`, `shadows_open`, `DeltaRoot.shadow_prefix`,
+    `DeltaRoot::reclaimable_at` (no caller outside `view.rs`'s tests); `self.rows.insert(row)`
+    stays (its result is now unused). `nexdb_txn::Representation` and its re-export (no
+    implementor). `Reader::{index_lookup, index_range, index_scan, try_index_scan,
+    scan_table_columns}`, from the trait, `Txn`'s impl and the three test or bench readers
+    (`scan_costs::Recorded`, `streaming::Synthetic`, `differential::Collected`). `Txn` keeps
+    all five inherent methods: each has callers of its own (`nexdb-bench` `crash.rs`,
+    `ltm.rs`, `experiments.rs`; `nexdb-txn`'s tests).
+  - Heap-bytes accounting: `DeltaRoot::heap_bytes` drops the `8 * shadow_prefix.len()` term
+    (8 bytes per full chunk plus 8). No test pins the figure (`heap_bytes_is_proportional`
+    checks bounds, `delta_log_equals_the_oracle` monotonicity; both pass unchanged), so no
+    pinned figure changed. **Left for the coordinator:** the chunk term
+    `16 * ce + 16 * words` still counts two bit arrays per chunk (`put` and the removed
+    `shadows`); the spec names only the prefix, so the term is unchanged and now over-counts
+    8 bytes per 64 entries of each chunk. Correcting it to `8 * words` changes the write-buffer
+    figure that flushes are triggered on, which the spec does not name.
+  - Interpretation: `Reader::table_columns` had a default that returned the collected
+    `scan_table_columns` batch; with that method gone the default has nothing to call, so
+    `table_columns` is now required. `Txn`, `Recorded` and `Synthetic` already implemented it;
+    `differential::Collected` (Phase 21's streamed-vs-collected property, which used the
+    default) implements it as the default did, one batch of `Txn::scan_table_columns`. No
+    production behaviour changes; an outside implementor that relied on the default must now
+    implement `table_columns` (it had to implement `scan_table_columns` before).
+  - Changed tests (none deleted): `view::tests::reclaimable_entries_follow_the_horizon` →
+    `entries_at_or_below_follow_the_timestamps` (its `reclaimable_at` half dropped: it tested
+    the deleted method); the proptest helper `check` (used by `delta_log_equals_the_oracle`)
+    loses its `reclaimable_at` comparison against the oracle's prune.
+  - `ApplySink` (row 85): doc comments only, from `table.rs`, `lsm.rs` (`index_backfilled`,
+    `install_backfill`, `index_is_backfilled`, `set_index_complete`, `index_complete`),
+    `build.rs` (`build_advance`'s `Flag` step, `start_index_builds`), `ddl.rs` (the empty
+    create), `txn.rs` (the write path's probe, the commit check): `index_backfilled` /
+    `index_is_backfilled` are the tree's persisted `Backfilled` state (set by
+    `install_backfill`'s manifest edit, at open for a `Ready` index and on the empty create;
+    read by `build_advance` to resume after the install); `set_index_complete` /
+    `index_complete` are the in-memory completion flag (set in the build's O(1) commit-section
+    hold for unique indexes, at open for `Ready` ones and on the empty create; read by the
+    unique probe and by `commit`). Both exist because the tree state changes outside the commit
+    section and commits are ordered against the flag (ADR 0030 decisions 3–4). No code change.
+- **2026-11-26, item 6 (`TableStorage`, `LsmProbe`).** Commit `503c3b3` (code, ADR 0024
+  amendment, the index note). `count-lines.sh` at `503c3b3`: production 56 656 (−211 against
+  item 5; −717 against the baseline), support 2 816 (0), test 68 285 (0); `nexdb-txn`
+  production 21 940 → 21 729.
+  - Removed: `trait LsmProbe` and `trait TableStorage` (`table.rs`) and their impls for
+    `LsmAuthority` (`lsm.rs`). Every trait method but three delegated to an inherent method of
+    the same name, which remains as the one method: `table`, `config`, `start_storage`,
+    `storage_started`, `storage_view`, `trees`, `level0_runs`, `backfill_write`,
+    `backfill_merge`, `install_backfill`, `retire_files`, `corruption`, `task_dead`,
+    `mark_task_dead`, `mark_explicit_idle`, `flush_step`, `flush_oldest`, `flush_retry_at`,
+    `compact_step`, `compaction_retry_at`, `compact_all`, `memtable_merge`,
+    `install_memtable_merge`, `spill`, `compact`, `compact_level0`, `status`,
+    `group_histogram`, `run_ids`, `set_install_hook`, `set_flush_hook`. The three:
+    `TableStorage::freeze(at)` delegated to `freeze_at` (an inherent `freeze()` exists, test
+    only), so its three callers (`storage.rs`, `checkpoint_capture.rs`, `lsm_control.rs`) call
+    `freeze_at`; `row_runs` and `index_upper_bytes` had bodies, now inherent `pub(crate)`
+    methods with those bodies. `Table.storage: Option<Arc<LsmAuthority>>`,
+    `TableProbe::lsm() -> Option<&LsmAuthority>`; `storage_tables`, `storage_of`,
+    `storage_step`, `freeze_step`, `stall_of`, `lsm_storage`, `with_lsm_probe` take or return
+    the type. No test changed.
+  - Interpretation: `TableProbe` is a `pub` trait, so `lsm()` returning the `pub(crate)`
+    `LsmAuthority` fails `private_interfaces` under `-D warnings`. `LsmAuthority` is now
+    `#[doc(hidden)] pub` in its private module (not nameable outside the crate), as `LsmProbe`
+    was `#[doc(hidden)] pub` for the same reason; its fields and methods keep their
+    visibility. ADR 0024 decision 2's "outside its own module and `open.rs` the engine never
+    names `LsmAuthority`" no longer holds (`table.rs`, `storage.rs`, `lsm_control.rs` name
+    it); the amendment says so.
+  - Kept single-implementor traits, with the spec's reasons: `SyncWriter`, `SyncBuild`,
+    `HasLower`, `Queued`, `Tokened` (each has a test or loom double the unit and loom tests are
+    written against); `Reader`, `Executor` (the extension point Phase 30b builds on).
+    `SyncWriter::as_any_mut` is Phase 29b's.
+- **2026-11-26, items 4–6 grep proof** at `503c3b3`: `grep -rnE '\bExportMode\b|\bExported\b|local_dir|linked_bytes|shadow_prefix|reclaimable_at|shadows_below|shadows_open|trait Representation|LsmProbe' crates`
+  finds nothing; `\bshadows\b` finds only a doc comment in `nexdb-lsm/src/run.rs` (an entry
+  that "shadows one"); every remaining `TableStorage` under `crates/` is `nexdb_core::TableStorage`,
+  the table's storage-kind enum, which stays (`grep -rnE 'trait TableStorage|dyn TableStorage|table::TableStorage' crates`
+  finds nothing); `nexdb-query` defines none of the five removed `Reader` methods.
+- **2026-11-26, items 4–6 verification (local checks only).** Before each push: `cargo fmt
+  --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `scripts/check-disallowed.sh`, `cargo nextest run --workspace --profile ci --no-fail-fast`:
+  1 266/1 266 at items 4 and 5; at item 6 1 265/1 266, the failure the load-sensitive
+  `eshop_paced_analytics_skips_above_its_capacity`, which passed when rerun alone.
+  `scripts/check-scripts.sh` (item 4 touched `gce-startup.sh`): ok. After item 6: loom
+  (`nexdb-txn`, `nexdb-column`, `nexdb-lsm`, release) 2 + 7 + 40 passed, no warning;
+  `cargo clippy --workspace --all-targets --release -- -D warnings`: clean.
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` fails in `nexdb-log` on two
+  intra-doc links from public items to private ones in `wal.rs` (`SEGMENT_FORMAT` →
+  `segment_format_error`, `SegmentHeader::parse` → `classify`), from item 3's `b58991f`, not
+  fixed here (`wal.rs` is under review); without `nexdb-log` the documentation builds
+  warning-free. The other full-tier commands were not run (the batch's done gate).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer

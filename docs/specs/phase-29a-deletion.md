@@ -311,9 +311,9 @@ lines are net (negative = removed).
 | 1 | `count-lines.sh`; baseline in the log | Criterion 7's script | 80 (shell) / 0 | — | Implemented | `63c28dd` |
 | 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR 0036, 0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Implemented | `c8cecc5`, `5475b61`, `89b89e2`, `cda40ce` |
 | 3 | WAL formats 1–5, payload formats 1–5, test encoders, table tests | Criterion 1 | −400 / −1 200 | 2 | Implemented | `b58991f`, `6c7b4d3`, `39e297d` |
-| 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Pending | |
-| 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Pending | |
-| 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Pending | |
+| 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Implemented | `1cbb8ea` |
+| 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Implemented | `9867e73`, `c3d01f8`, `0b35803` |
+| 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Implemented | `503c3b3` |
 | 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Pending | |
 | 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Pending | |
 | 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Pending | |
