@@ -31,9 +31,6 @@ pub struct DeltaRoot {
     pub(crate) text_len: usize,
     pub(crate) json: Arena<Json>,
     pub(crate) json_len: usize,
-    /// Per full chunk, the cumulative number of entries that shadow an older entry of their
-    /// row (bit `shadows` in `Chunk`); see [`DeltaRoot::reclaimable_at`].
-    pub(crate) shadow_prefix: Arc<[u64]>,
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
     pub(crate) rows: RowSet,
@@ -134,19 +131,6 @@ impl DeltaRoot {
         lo
     }
 
-    /// Entries a rewrite at `h` would drop: entries whose shadowing successor has `ts ≤ h`,
-    /// i.e. the `shadows` entries with `ts ≤ h` (each drops exactly its predecessor).
-    /// O(log len + `CHUNK_ENTRIES` / 64): binary search, chunk prefix, popcount.
-    pub fn reclaimable_at(&self, h: Timestamp) -> usize {
-        let e = self.entries_at_or_below(h);
-        let (full, rest) = (e / self.chunk_entries, e % self.chunk_entries);
-        let mut n = self.shadow_prefix[full];
-        if rest > 0 {
-            n += self.chunks[full].shadows_below(rest);
-        }
-        usize::try_from(n).expect("entry counts fit in usize")
-    }
-
     /// The next merge of the tiered policy, if any: the first `fan_in` adjacent runs of one
     /// tier, merged (outside every lock, O(entries merged)).
     ///
@@ -243,8 +227,7 @@ impl DeltaRoot {
     }
 
     /// Heap bytes of this root's structures (Phase 13b: counted against the write buffer): the
-    /// chunks, the arenas and their values, the runs, the tail, the row set and the shadow
-    /// prefix. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
+    /// chunks, the arenas and their values, the runs, the tail and the row set. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
     /// interning map is counted as one 32-byte slot per string.
     pub fn heap_bytes(&self) -> usize {
         let ce = self.chunk_entries;
@@ -257,11 +240,7 @@ impl DeltaRoot {
             + self.value_bytes
             + 32 * self.text_len;
         let entry = std::mem::size_of::<RunEntry>();
-        self.chunks.len() * chunk
-            + arenas
-            + self.len * entry
-            + self.rows.heap_bytes()
-            + 8 * self.shadow_prefix.len()
+        self.chunks.len() * chunk + arenas + self.len * entry + self.rows.heap_bytes()
     }
 
     /// Number of entries (= versions held).
@@ -494,8 +473,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// [`check_lsm_reads`] plus the counts: `version_count`, `entries_at_or_below` and
-    /// `reclaimable_at` (the entries the oracle's prune drops).
+    /// [`check_lsm_reads`] plus the counts: `version_count` and `entries_at_or_below`.
     fn check(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
         prop_assert_eq!(root.version_count(), d.version_count());
         check_lsm_reads(root, d, last)?;
@@ -506,14 +484,6 @@ pub(crate) mod tests {
                 .filter(|(vts, _)| vts.get() <= t)
                 .count();
             prop_assert_eq!(root.entries_at_or_below(ts(t)), at_or_below);
-            let mut pruned = d.clone();
-            pruned.prune(ts(t));
-            prop_assert_eq!(
-                root.reclaimable_at(ts(t)),
-                d.version_count() - pruned.version_count(),
-                "reclaimable at {}",
-                t
-            );
         }
         Ok(())
     }
@@ -838,23 +808,22 @@ pub(crate) mod tests {
         assert_eq!(w.root().run_tiers(), vec![1, 0, 0]);
     }
 
-    /// `reclaimable_at` counts exactly the entries a prune at the horizon drops, across chunk
-    /// boundaries, and `entries_at_or_below` follows the timestamps.
+    /// `entries_at_or_below` follows the timestamps, across chunk boundaries.
     #[test]
-    fn reclaimable_entries_follow_the_horizon() {
+    fn entries_at_or_below_follow_the_timestamps() {
         let mut w = DeltaWriter::new(schema(), 0, 3, 8);
         // Row 1 at 6, 7, 9; row 2 at 7, 8; row 3 at 9.
         for (r, t) in [(1, 6), (1, 7), (2, 7), (2, 8), (1, 9), (3, 9)] {
             w.append(id(r), ts(t), None);
         }
         let root = w.root();
-        let at = |t| (root.entries_at_or_below(ts(t)), root.reclaimable_at(ts(t)));
-        assert_eq!(at(5), (0, 0));
-        assert_eq!(at(6), (1, 0));
-        assert_eq!(at(7), (3, 1));
-        assert_eq!(at(8), (4, 2));
-        assert_eq!(at(9), (6, 3));
-        assert_eq!(at(100), (6, 3));
+        let at = |t| root.entries_at_or_below(ts(t));
+        assert_eq!(at(5), 0);
+        assert_eq!(at(6), 1);
+        assert_eq!(at(7), 3);
+        assert_eq!(at(8), 4);
+        assert_eq!(at(9), 6);
+        assert_eq!(at(100), 6);
     }
 
     /// Strings are stored once per generation.
