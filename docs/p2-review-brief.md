@@ -88,6 +88,9 @@ or deleting anything in GCP (decision log preamble). None was reached in P2.
 
 ## Decisions taken by agent judgment
 
+**Joint review (2026-11-26):** the user decided rows 14(c), 30, 33(c)/34(b)/40(c), 41, 43(b)–(c) and
+44(b) one by one (decision log rows 57–62) and accepted every other row below as recorded (row 62(b)).
+
 Every row of the [decision log](p2-decision-log.md), taken by the coordinator except the parts
 named above as the user's. "Spec" means that phase's spec; "results" its results file.
 
