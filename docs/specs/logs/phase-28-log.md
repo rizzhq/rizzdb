@@ -65,6 +65,37 @@ rests on **local checks only** until GitHub Actions starts jobs again (item 7).
     compile; `2da8684` completes it. History not rewritten.
   - Lines: `crates/` production code 22 changed lines (attributes and one binding), doc
     comment +15/−5; tests: doctest +50/−5, test files +3/−2; shell 39, fixture 19.
+- **2026-11-26, item 2 (local checks only; shellcheck not run).** Commits `cdd0fc2`,
+  `2cd4d15`.
+  - *Slot fixture.* `tests/fixtures/slot/reads.rs`: 4 `// VIOLATION:` lines (no marker; the
+    line two after a marker; the line after a marker that sat on a read; a chain split by
+    rustfmt) and the allowed forms (marker on the line, on the line before, `Row::slot`, a
+    `#[cfg(test)]` module and the rest of the file after it). The slot check is the function
+    `slot_reads`; `check-disallowed.sh` reports `slot reads ok (59 files; fixture: 4/4
+    flagged)`. Hit counts of every fixture now: disallowed 27/27, slot 4/4, probe 8/8,
+    dispatch 18/18, removed identifiers 18/18, loom names 4/4.
+  - *Scratch-copy proof.* In a copy of the tracked `scripts/`, `crates/`, `tests/` and the
+    root manifests (scratch directory, not the repository), the line `// slot: the marker on
+    the line before allows the read` was deleted from the fixture: `check-disallowed.sh`
+    exited 1 with "the slot check reported 5 fixture lines (4 marked), expected the 4" and
+    named the unmarked read.
+  - *`check-scripts.sh`.* `bash -n` on 4 scripts (then 5 with the campaign script, 7 after
+    item 4), `ruff check --no-cache` and `py_compile` (`PYTHONPYCACHEPREFIX` in a temporary
+    directory; nothing is written beside `main.py`) on 1 Python file. Missing `shellcheck`
+    without the skip variable: exit 1, "'shellcheck' is not installed (install: pip install
+    ruff shellcheck-py)". With `CHECK_SCRIPTS_SKIP_SHELLCHECK=1`: passes, last line
+    `shellcheck: SKIPPED`. Failure paths checked in a scratch copy: a `bash -n` syntax error
+    and a ruff `F841` each make it exit 1 (still ending `shellcheck: SKIPPED`).
+  - *ruff findings* (ruff 0.16.9, its default rule set, no configuration file): 2 in the
+    gateway, `DTZ011` (`datetime.date.today()`) and `DTZ003` (`datetime.utcnow()`); neither is
+    a Phase 30b defect, both fixed (`datetime.now(timezone.utc)`; the stored launch line is
+    byte-for-byte the same format; the launch day was the service's local day, and nothing in
+    the service or its build sets `TZ`, so it was UTC already). No `# noqa` and no disable
+    line added. `bash -n` found nothing. The gateway change is not deployed by this item.
+  - *Workflow.* `.github/workflows/scripts.yml` (push to `main` on `scripts/**` and itself,
+    `workflow_dispatch`; `pip install ruff`, then the script) parses as YAML (PyYAML).
+  - Lines: shell 81 (`check-scripts.sh`) + 34/−15 (`check-disallowed.sh`), YAML 25, Python
+    3/−3; fixture 31.
 
 ## Review log
 
