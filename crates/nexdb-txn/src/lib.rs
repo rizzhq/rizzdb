@@ -372,11 +372,21 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// `DatabaseLocked` while another engine holds the directory (the lock is taken before
-    /// any other file operation; Phase 26, ADR 0038); the errors of
-    /// `nexdb_log::recovery::{plan, replay, finish}`, `CheckpointCorrupted` for a
-    /// component file that is not what its manifest recorded, `Unsupported` for an LSM
-    /// component (Phase 13b), and the re-persist checkpoint's errors.
+    /// - `DatabaseLocked` while another engine holds the directory (the lock is taken before
+    ///   any other file operation; Phase 26, ADR 0038);
+    /// - `Unsupported` naming the bound for an invalid `config.lsm` group bound
+    ///   ([`LsmConfig::validate`]), before recovery reads a file;
+    /// - the errors of `nexdb_log::recovery::{plan, replay, finish}`: among them
+    ///   `ManifestMissing` and `NotADatabase`, `Unsupported` for a P0 database, a newer
+    ///   binary's manifest or an older format generation's manifest (formats 1 to 7), and for
+    ///   a truncated recovery whose current manifest is not durable at the recovered state;
+    /// - `CheckpointCorrupted` for a component file that is not what its manifest recorded,
+    ///   or for a table whose component kind (full-state or LSM) does not match its storage;
+    /// - `StorageCorrupted` naming the run for an LSM component whose run fails its checks;
+    /// - `Unsupported` for a table stored as an LSM tree (its component, or its definition)
+    ///   when `config.row_storage` is [`RowStorage::Reference`]; under `RowStorage::Lsm` an
+    ///   LSM component is opened;
+    /// - the re-persist checkpoint's errors.
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
         let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
