@@ -1,12 +1,13 @@
 # Phase 29c — The foundation crate and the index crate
 
-- **Status:** Draft (round 2)
+- **Status:** Approved (2026-11-26, by the coordinator under delegation, decision-log row 92; two review rounds, log)
 - **Log:** `docs/specs/logs/phase-29c-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (rows 82, 87 and 90)
 - **ADRs:** [0041](../adr/0041-foundation-crate-and-index-crate.md) (new; **accepted before
   item 1 starts**); dated amendments, each in the commit that moves the code it describes, to
-  0016, 0019, 0022, 0024, 0029, 0030, 0031 and 0035 (ADR 0041's header says what each says)
+  0016, 0019, 0022, 0024, 0029, 0030, 0031, 0032 and 0035 (ADR 0041's header says what each
+  says; a cut that changes what an ADR describes amends it in the cut's commit)
 - **References:** none studied. The phase relocates NexDB's own index code; the one new
   interface (`RowSource`) narrows an existing internal trait.
 - **Depends on:** Phase 29b closed (`index.rs` split into `index/` with each moving type in
@@ -24,8 +25,10 @@ themselves stay mechanical.
    re-exports of it.
 2. **`nexdb-index` exists** and holds what ADR 0041 decision 3 lists. It names no engine type
    and does not depend on `nexdb-lsm`; the dependency lint of ADR 0041 decision 2 passes.
-3. **The residue in `nexdb-txn` is the closed list of ADR 0041 decision 4,** at most 1 500
-   production lines outside `build.rs`; the log gives the measured figure per block.
+3. **The residue in `nexdb-txn` is the closed list of ADR 0041 decision 4:** the five files
+   of "What stays" within their caps (1 550 production lines in all, outside `build.rs`), and
+   no other production file of `nexdb-txn` calls `install_prune`, `apply_mutation`,
+   `settle*`, `keeps_of` or `select_batch` (a `grep`, recorded in the log).
 4. **No behaviour change beyond the named cuts:** the differentials (debug and release;
    default, tiny and column configurations), the loom models (43 tests, warning-free), the
    crash campaign and the index tests pass; every move commit passes `check-move.py`.
@@ -63,8 +66,8 @@ pin calls a function the cut renames, the cut edits the pin and the log lists it
 | B5 | Keep sets from a batch | `row_keeps_bounded(&dyn Gc, …)` becomes `keeps_of(retained: RetainedBatch, position: &BitmapColumn) -> Keeps`. `prune_position` calls `gc.retained_values(…)` itself at the same point (after the hook, before the section) with the same arguments and error path, then `keeps_of` | Yes | Through the engine's path: `per_row_prune_matches_p0_dirty_set`, `a_read_error_ends_an_index_prune_pass`, the hook tests of `tests/index.rs` (`change_in_first_prune_step` and its neighbours). The three unit tests that call `row_keeps_bounded` directly are edited to call `keeps_of` (listed) |
 | B6 | `RowSource` | The trait below; settle and build become generic over `R: RowSource + ?Sized`; `nexdb-txn` implements it for `dyn TableReader` by one call of the same reader method each. `RowChunk` drops `examined_through` on purpose (settle and build do not use it); the adapter keeps `.into_batch().expect("a projected read")` | Yes: a type parameter with an associated cursor type; no added dispatch or allocation; the same reads at the same points under the same locks | `two_positions_replay_and_settle_equal_a_fresh_build`, `multi_column_and_banded_index_files_load_at_open`, the settle tests of `index_file_tests.rs`, `tests/persisted_recovery.rs`, `tests/read_errors.rs` |
 | B7 | The build's row loop | `IndexWriter::build_from<R: RowSource + ?Sized>(shared, stats, limit, tb, rows: &R, work_batch) -> Result<IndexWriter>`; `SyncBuild`, `IndexBuild` and the test `LogBuild` stay in the engine | Yes, except that `debug_assert_readable(tb)` runs just before the call instead of just after the writer is created (debug builds; nothing runs between) | `panic_injection_disconnects_and_rebuilds_the_index`, `two_positions_replay_and_settle_equal_a_fresh_build`, `tests/index_differential.rs`, `handover_builds_stream_within_two_chunks`; **new:** a test that builds through `IndexBuild` and compares the writer's image with a replayed one |
-| B8 | The prune install step | `prune::install_step(sync: &mut SyncReps, rep, epoch, shared, position, horizon, rows, keeps, cursor, max, locks, stats) -> InstallOutcome`: the epoch check, `install_prune`, the publication, the `catch_unwind` with its disconnect, retire and counter, exactly as `prune_position` does them inside the maintenance section today. `prune_position` keeps the pass (root load, batch selection, the hook, the retained-values read, taking the section) and calls it; the four index loom models call it in place of their hand-written copy. `SyncWriter::as_any_mut` goes: the step reaches the writer through `SyncWriter::index_writer(&mut self) -> Option<&mut IndexWriter>`, a method that is `#[doc(hidden)]` and used by the index crate only | **Order kept, not re-typing:** the same statements move into one function. What could differ: the placement of `catch_unwind` relative to the section guard, and what is dropped inside or after the section. The cut keeps both as they are and the review checks them against "Unchanged orders" below | `a_panic_in_a_prune_install_disconnects_the_index`, `per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`, `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`, `banded_reads_and_prunes_take_the_band`, and the four index loom models, which now run the real step |
-| B9 | The prune hook | The hook stays in `IndexShared` (testing-gated) but stops naming the engine: `Mutex<Option<Box<dyn FnMut(&[u64]) + Send>>>`. `set_index_prune_hook` keeps its signature and wraps the caller's `FnMut(&EngineInner, &[u64])` in a closure that upgrades the engine's weak reference. Storage, lock scope and lifetime are today's | Yes | The hook tests of `tests/index.rs` |
+| B8 | The prune install step | See "B8" below. `SyncWriter::as_any_mut` goes: a provided method `SyncWriter::index_writer(&mut self) -> Option<&mut IndexWriter>` (`#[doc(hidden)]`, default `None`, overridden by `IndexWriter` only; the test double `LogWriter` keeps the default) is used by the step and by the engine's gated test support (`check_bitmap_index_fresh`, the tests' `with_writer`). The module doc of `synchronous.rs` that says the framework never names the index types is rewritten in this commit, with the amendments to ADR 0016 and 0035 | **Order kept, not re-typing:** the same statements move into one function, and five loom models are rewired to call it. What could differ: where `catch_unwind` sits relative to the section guard, and what is freed inside the section. "B8" and "Unchanged orders" fix both | `a_panic_in_a_prune_install_disconnects_the_index`, `per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`, `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`, `banded_reads_and_prunes_take_the_band`; the four models of `index::loom_tests` and the prune model of `loom_read_guard`, which now run the real step (loom run time before and after in the log; `preemption_bound` stays 3) |
+| B9 | The prune hook | The hook stays in `IndexShared` (testing-gated) but stops naming the engine: `Mutex<Option<Box<dyn FnMut(&[u64]) + Send>>>`. `set_index_prune_hook` keeps its signature and wraps the caller's `FnMut(&EngineInner, &[u64])` in a closure that upgrades the engine's weak reference with `expect("the engine is alive during its own prune")` (every caller of the pass holds the engine; a silent skip could make a hook test vacuous). The `PruneHook` alias, which names `EngineInner`, moves to `index/maintain.rs`. Storage, lock scope and lifetime are today's | Yes | The hook tests of `tests/index.rs` |
 | B10 | Injection | `injection_point`, `INJECT`, `with_injection`, `INJECTED_PANIC` are not reshaped; the `#[cfg(test)]` `install_panic` field becomes a `testing`-gated field with a setter | Yes | `panic_injection_disconnects_and_rebuilds_the_index`, `a_panic_in_apply_disconnects_only_that_writer`, `exhausted_value_codes_disconnect_the_index` |
 | B11 | Options for loading | `LoadOptions { load, max_codes, work_batch }`, built by `recovery.rs` from 29a's `EngineConfig` accessors; `end_replay<R: RowSource + ?Sized>(…, authority: &dyn Fn(TableId) -> std::sync::Arc<R>, opts: &LoadOptions, …)` (`std`'s `Arc`, as today, not the loom switch's) | Yes | `tests/persisted_recovery.rs`, `tests/persisted_crash.rs` |
 | B13 | Facet algebra out of the transaction (two commits: plan and sets; then counts, scan and candidates) | See "B13" below | **Mostly;** the differences are listed there. About 450 lines change home inside the crate: **the cut most likely to hide a behaviour change** | `facet_histories_match_the_model_on_every_storage`, `facet_sel_multi_completes_and_equals_single_column_indexes`, `tests/facets.rs`, `tests/facet_cross_check.rs`, `tests/facet_positions.rs`, `tests/read_errors.rs`, the facet tests of `nexdb-query`; all in debug **and** release, in the default, tiny and column configurations |
@@ -94,10 +97,46 @@ Errors are `nexdb_core::Result` throughout. The implementation for `dyn TableRea
 with `Chunks<'a>` wrapping the reader's boxed cursor, is allowed by the orphan rule and works
 with `R: ?Sized`.
 
+**B8.** In the index crate, beside the prune code:
+
+```rust
+pub fn install_step(
+    sync: &mut SyncReps, rep: RepId, epoch: u64, shared: &IndexShared, position: usize,
+    horizon: Timestamp, rows: &[u64], keeps: &Keeps, cursor: PruneCursor, max: usize,
+    locks: &LockStats, sync_stats: &SyncStats,
+) -> InstallOutcome;
+pub enum InstallOutcome { Installed { next: PruneCursor, done: Installed }, Skipped, Disconnected }
+```
+
+The step is everything `prune_position` does today between taking the maintenance section
+and leaving it, in today's order: take the retired list out of the set → `catch_unwind` over
+{the epoch equals the captured one → `get_mut` → `index_writer` → `install_prune` → publish
+if the install changed the root} → on success put the retired list back and record the
+install; when no writer or another epoch is found put it back and return `Skipped`; on a
+panic disconnect, put the list back, retire the representation and count the disconnect.
+Invariants the cut keeps and the review checks:
+
+- The step never drops a `Retired`, a `Keeps` or the section guard: `keeps`, the batch and the
+  row ids are borrowed, so they are freed by the pass after the section as today; retired
+  roots go back into the set, so the commit guard frees them after the mutex (ADR 0016
+  decision 6).
+- The `catch_unwind` is strictly inside the guard and nothing outside it can panic, so an
+  install panic never poisons the commit mutex; there is no `PoisonOnUnwind` on this path.
+- The pass keeps: root load → `select_batch` → the hook (hook mutex held, no section) →
+  `retained_values` → `keeps_of` → the episode's start on the first install →
+  `maintenance_section` → the step → its own counters (`prunes_skipped` on `Skipped`, the
+  per-position install and row counters on `Installed`) → the guard dropped → the cursor
+  advanced. The episode outlives the guard.
+- **The loom models.** `Model.section` becomes a mutex over a `SyncReps` holding the writer;
+  model commits go through `SyncReps::apply`; after unlocking, the model drops what
+  `take_retired` returns, as the commit guard does, so the schedule still covers
+  drop-after-unlock; the model keeps its own index statistics handle. `IndexWriter::for_tests`
+  and `load` are gated on `feature = "testing"` **without** `not(loom)` for this.
+
 **B13.** The index crate gets `FacetPlan::new(table, request, index_def: &dyn Fn(IndexId) ->
 Result<IndexDef>)`; `FacetSets::new(plan, request, roots)`; `OwnRow { id, row: Option<&Row> }`;
-`facet_counts<R: RowSource + ?Sized>(plan, sets, request, table, read_ts, own, rows) ->
-Result<FacetCounts>` and likewise the bitmap scan, the candidates and the two estimates.
+`facet_counts<R: RowSource + ?Sized>(plan, sets, request, table, read_ts, own, rows: &dyn Fn()
+-> Result<std::sync::Arc<R>>) -> Result<FacetCounts>` and likewise the bitmap scan, the candidates and the two estimates.
 `Txn` keeps the read guard, the catalog lookups, the root capture loop with its hook and its
 counter, the write-set walk, the fetch from the store and the merge. Fixed points:
 
@@ -120,11 +159,10 @@ What the reviewers of items 1, 2 and 6 check against the code before and after:
   of the publish step it has today.
 - **Attach:** `try_attach` takes its locks and compares the subscription position in today's
   order.
-- **Prune:** root load → batch selection → hook → `retained_values` → `maintenance_section` →
-  the install step (epoch check → install → publish, under `catch_unwind`) → retire or
-  disconnect → counters.
-- **Commit guard drop:** retired roots taken → the hold counter → the mutex released → the
-  section flag restored (with the rollover reset) → the retired roots dropped.
+- **Prune:** as listed under "B8".
+- **Commit guard drop:** retired roots taken → the hold counter → the anatomy recorder
+  finished → the mutex released → the section flag restored (with the rollover reset) → the
+  anatomy recorded → the retired roots dropped.
 
 ### The foundation move
 
@@ -142,8 +180,12 @@ Two move commits after the cuts: `nexdb-base` is created with `sync` and `clock`
   model (29b, Q3).
 - A foundation unit test pins B1 after the move: `set_rollover(Armed)` in a section, drop the
   guard, `rollover() == Idle`; the same on entry.
-- `check-disallowed.sh` gains ADR 0041's dependency rule (only `nexdb-txn` depends on
-  `nexdb-index`; only those two on `nexdb-base`), with a fixture.
+- `check-disallowed.sh` gains ADR 0041's two rules, each with a fixture: direct normal, dev
+  and build edges from `cargo metadata` (a crate's dev edge to itself excepted) show that only
+  `nexdb-txn` depends on `nexdb-index` and only those two on `nexdb-base`; and `nexdb-query`
+  and `nexdb-bench` do not call the `#[doc(hidden)]` methods of the re-exported foundation
+  and framework types (`Subscription::{push, cancel, with_locks, new}`,
+  `Published::without_patches`, `LockStats`'s lock functions).
 
 ### The index moves
 
@@ -152,15 +194,14 @@ Four move commits, each checked by `check-move.py`:
 | Commit | Modules of `nexdb-index` | From |
 | --- | --- | --- |
 | I1 | `pmap`, `pbitmap` (with their tests; `pmap::tests::grows_and_drains` in `.config/nextest.toml` stays valid) | `pmap.rs`, `pbitmap.rs` |
-| I2 | `rep` (`RepId`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`, `RepControl`, `RepShared`); `persist`; `sync_rep` (`SyncWriter`, `Retired`, `SyncReps`, `SyncStats`, `Episode`, the injection items, with the non-engine unit tests of `synchronous.rs`); `attach` (`catch_up`, `try_attach`, `Attach`); the four framework loom models; the `LogWriter` test double into `testing` | `root.rs`, `repr.rs`, `persist.rs`, `synchronous.rs`, the non-engine half of `handover.rs` |
-| I3 | `root`, `codes`, `shared`, `writer`, `writer::prune` (with B8's install step), `keep`, `source`, `loaded`, `file` with the decode tests of B18, `recovery` (from `loaded.rs`) | `index/{root,codes,shared,writer,writer/prune,keep}.rs`, `index_file.rs`, `loaded.rs` |
+| I2 | Data that names no writer: `rep` (`RepId`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`, `RepControl`, `RepShared`); `root`, `codes`, `shared` (without the engine's `Indexes` map, which goes to `index/maintain.rs` first); `file` with the decode tests of B18; `persist` | `root.rs`, `repr.rs`, `index/{root,codes,shared}.rs`, `index_file.rs`, `persist.rs` |
+| I3 | The writers and the framework, which name each other (`SyncWriter::persist_root` and `index_writer`): `sync_rep` (`SyncWriter`, `Retired`, `SyncReps`, `SyncStats`, `Episode`, the injection items, with the non-engine unit tests of `synchronous.rs`); `attach` (`catch_up`, `try_attach`, `Attach`); `writer`, `writer::prune` (with B8's step), `keep`, `source`, `loaded`, `recovery` (from `loaded.rs`), `check` (the gated images and rule checks); the four framework loom models; the `LogWriter` test double into `testing`. **`AGENTS.md` and `ci.yml` gain `-p nexdb-index` in the loom command in this commit,** so the moved models never stop running | `synchronous.rs`, the non-engine half of `handover.rs`, `index/{writer,writer/prune,keep,check}.rs`, `loaded.rs` |
 | I4 | `facets` (the request types and B13's algebra); `ordered`: `OrderedIx`, `OldEntry`, `IndexWrite`, `Taken`, `TxnIndexes`, `WriteIndexes`, `IndexDelta`, `old_entries`, `replay_deltas`, `IndexKeep` | `facets.rs`, `ordered.rs` |
 
 The engine tests of `synchronous.rs` and `handover.rs` that need an `Engine` stay in
 `nexdb-txn`, in a `sync_tests.rs` beside `handover.rs`. A last commit removes the temporary
 re-exports that nothing uses, and updates: the README's crate table and the invariant text
-that cites `repr.rs`; `AGENTS.md` and `ci.yml` (the loom command gains `-p nexdb-index`; 43
-tests); `check-disallowed.sh` (the slot rule also scans `crates/nexdb-index/src`; 29a's
+that cites `repr.rs`; `check-disallowed.sh` (the slot rule also scans `crates/nexdb-index/src`; 29a's
 `pub mod testing` rule covers the new crate); `count-lines.sh` (the new crates, their test
 files, `crates/nexdb-index/src/testing.rs` in the support class); the ADR index and
 amendments; intra-doc links from `nexdb-txn` to moved items, in both feature configurations.
@@ -177,9 +218,12 @@ enables it. Behind it, `pub`:
   `exact_root`; `exact_root_codes`; `compare_with_fresh`.
 - **Loaded writer:** `LoadedIndexWriter::{from_loaded, apply_replay, image, check_rules,
   writer_image_at, set_code_limit, heap_bytes, root}`.
-- **Shared and roots:** `IndexShared::{new, row_code}`; `PositionRoot`'s fields through
-  accessors; `LiveRoot::arc`.
-- **File:** the fields of `LoadedIndex` and `LoadedPosition` through accessors.
+- **Shared and roots:** a gated `pub` wrapper of `IndexShared::row_code` (`IndexShared::new`
+  is production: DDL calls it); `PositionRoot`'s fields through accessors; `LiveRoot::arc`;
+  `ROW_CHECK_VALUES`; the writer's statistics handle; the bit mutator (`insert_bit` with
+  `position_mut`).
+- **File:** the fields of `LoadedIndex` and `LoadedPosition` through accessors;
+  `LoadedIndexWriter::from_file`.
 - **Framework:** the `LogWriter` family (`Log`, `Entry`, `LogShared`, `LogWriter`, `shared`,
   `quiet_injected_panics`).
 
@@ -188,7 +232,9 @@ Production `pub` because the engine's glue calls them: `select_batch`, `PruneCur
 `PRUNE_INSTALL_CONTAINERS`, `PRUNE_TRIGGER_MIN`, `IndexRoot`, `PositionRoot`, `position_mut`,
 the index file's header, expectation and loaded types with `read_index_file`,
 `write_index_file`, `write_index_file_buffered`, `FIXED_LEN` and `READ_SLICE`, `SettlePath`,
-`Settled`. The implementer may find more test sites than listed (the reviewer counted about
+`Settled`. The fields that 29b's split made `pub(super)` for the tests return to private in
+B16, when the accessors land (once `writer` is a root module of the new crate, `pub(super)`
+would mean the whole crate). The implementer may find more test sites than listed (the reviewer counted about
 60 private-field touches in the two test files); each added accessor is listed in the log,
 and none is added outside the gate.
 
@@ -203,15 +249,17 @@ models and `loom_read_guard`. After I2 and after I3 the loom command must be war
 
 | Block | Holds | Cap (prod. lines) |
 | --- | --- | --- |
-| `index/maintain.rs` | `maintain_index`, `prune_indexes`, `prune_index`, `prune_position`'s pass, `request_rebuild`, `index_states`; `IndexBuild` | 250 |
-| `index/read.rs` | The transaction's bitmap reads: validation, the coverage wait, the dirty recheck against the store, the write-set overlay, `merge_*` | 420 |
+| `index/maintain.rs` | `maintain_index`, `prune_indexes`, `prune_index`, `prune_position`'s pass, `request_rebuild`, `index_states`; `IndexBuild`; the `Indexes` map; the engine half of `check_bitmap_index_fresh` and `set_index_prune_hook` (gated) | 320 |
+| `index/read.rs` | The transaction's bitmap reads: validation, the coverage wait, the dirty recheck against the store, the write-set overlay, `merge_*` | 450 |
 | `facets.rs` | The transaction's facet and bitmap-scan entry points around the algebra | 230 |
-| `ordered.rs` | The transaction's ordered-index reads over the LSM index trees | 280 |
-| `handover.rs` | `SyncBuild`, the handover state machine | 250 |
+| `ordered.rs` | The transaction's ordered-index reads over the LSM index trees; `OrderedIx::of_table` | 290 |
+| `handover.rs` | `SyncBuild`, the handover state machine | 260 |
 | `build.rs` | The online ordered-index build | not capped (580 today) |
 
-The caps sum to 1 430; criterion 3's bound is 1 500. A block over its cap is reported, with
-the reason, before the phase closes.
+The caps sum to 1 550. Call sites elsewhere (DDL, recovery, the checkpoint capture, the
+commit path's ordered-index writes, accessors, the `RowSource` adapter) contain no index
+logic, which criterion 3's `grep` checks. A file over its cap is reported, with the reason,
+before the phase closes.
 
 ### `EngineInner` grouping (criterion 7)
 
@@ -233,8 +281,11 @@ after 29a (48 before it).
 **Drop order.** `dir_lock` stays the last field of `EngineInner` (the directory lock is
 released after everything else, ADR 0038 and 0039). Top-level fields keep their relative
 positions; each group is inserted at the position of its first field today; fields inside a
-group keep their relative order. That moves some fields earlier in the drop sequence
-(`storage_tasks`, `_clock_wake`, `wal_appended`, the hooks): the implementer reads every
+group keep the relative order they have in the struct today (the table's order within a row
+is not normative). That moves fields earlier in the drop sequence, including but not limited
+to `storage_tasks`, `_clock_wake`, `wal_appended`, the hooks, `wal_spare` and `leader` (which
+share the WAL's state with `commit` and today drop after `manifest` and `vfs`) and `registry`,
+`gc` and `retention` (today after `catalog` and `locks`): the implementer reads every
 `Drop` impl of the types involved and `Engine`'s explicit drop sequence, the log records for
 each moved field why its position does not matter, and a field whose position does matter
 stays at the top level. Where code destructures or borrows several fields at once, the borrow
@@ -259,7 +310,7 @@ performance gate); a median difference above the runs' own spread is investigate
 | 4 | Each cut's pins before its push; `check-move.py` on B2 and every move; at each batch gate the full checks, the differentials also in `--release`, the loom command (43, warning-free), the crash campaign |
 | 5 | The diff of `crates/nexdb-query` and `crates/nexdb-bench` over the phase is empty or listed in the log with the reason |
 | 6 | `cargo test -p nexdb-index` runs the decode-rule tests (count in the log) |
-| 7 | The suite; `EngineInner` has 9 top-level fields and 7 groups, `dir_lock` last |
+| 7 | The suite; `EngineInner` has 9 top-level fields and 7 groups (6 without `testing`), `dir_lock` last |
 | 8 | `as_any_mut` is not in `crates/` |
 | 9 | The two sets of figures in the log |
 
@@ -279,16 +330,17 @@ counts production lines that change file or crate; "prod" is net production line
 | 3 | B10, B13 (two commits), B14, B15 | Criterion 4 | 450 (in crate) / +120 / +40 | 2 | Pending | |
 | 4 | B16, B17, B18 | The no-feature builds; the loom command | 0 / +150 / 400 changed | 3 | Pending | |
 | 5 | `nexdb-base`: two move commits; the dependency lint | Criterion 1 | 770 / +40 / 0 | 4 | Pending | |
-| 6 | `nexdb-index`: I1, I2 | Criterion 2 in part | 1 900 / +40 / 900 moved | 5 | Pending | |
-| 7 | `nexdb-index`: I3, I4; the closing commit; ADR amendments; the latency report | Criteria 2, 3, 5, 6, 9 | 2 550 / +60 / 900 moved | 6 | Pending | |
+| 6 | `nexdb-index`: I1, I2 | Criterion 2 in part; criterion 6 | 2 300 / +40 / 1 000 moved | 5 | Pending | |
+| 7 | `nexdb-index`: I3 (with the loom command), I4; the closing commit; ADR amendments; the latency report | Criteria 2, 3, 5, 9 | 2 150 / +60 / 800 moved | 6 | Pending | |
 | 8 | `EngineInner` grouping, seven commits | Criterion 7 | 0 / +60 / 0 | 7 | Pending | |
 
 **Totals, reconciled with ADR 0041:** about 5 200 production lines change crate (770 to the
 foundation, 4 450 to the index crate); about +700 production lines are added by this phase.
 With 29b's about +800 and 29a's measured reduction, the log states the expected total against
 the P3 baseline (57 373) before item 1 starts; **if the expectation is above the baseline,
-the coordinator tells the user then**, because P3's criterion "the production line count goes
-down" would be missed by the extraction the user chose, and only the user can accept that.
+the coordinator stops before item 1 and asks the user**, because P3's criterion "the
+production line count goes down" would be missed by the extraction the user chose, and only
+the user can accept that.
 
 Review batches: item 1 at `ultra` (commit-section state, the synchronous apply path); item 2
 at `ultra` (keep sets decide which old versions stay visible; the prune install; recovery's
@@ -297,8 +349,10 @@ with the write-set overlay) with the differentials in debug and release; item 5 
 (the commit-section flag changes crate) with `check-move.py`; item 6 at `ultra` (the
 publication protocol changes crate) with `check-move.py` and loom; item 7 at `ultra` (the
 index file reader is a format trust boundary and loading is recovery, moved unchanged; the
-reviewer confirms with the script); item 8 at `high`. Each batch's done gate is one run of the
-full checks with `--no-fail-fast`.
+reviewer confirms with the script); item 8 at `high`. Five of these are single-item batches,
+where the process asks for two to four related items: each is a distinct trust boundary
+whose review should not be diluted, and the items are already groups of several cuts or
+moves. Each batch's done gate is one run of the full checks with `--no-fail-fast`.
 
 ## Cut rules
 

@@ -35,3 +35,22 @@ and B13 as described, the GAT shape of `RowSource`, the four movable loom models
 | ADR | round 1, 13–14 (minor) | Dependencies understated; the foundation still carries engine concepts; missing alternatives (a generic `Subscription<T>`; the wrapper guard's real weakness) | Fixed: stated; both alternatives added with their reasons |
 | spec | round 1, 15–18 (minor) | B1's "mirror" undefined; B13's lazy reader, counter order and return value; `RowChunk`; what "the ordered core" is | Fixed: each specified |
 | spec | round 1, 19–22 (minor) | The `#[inline]` list; the latency comparison on a loaded host; closing chores; an "unchanged orders" list | Fixed: list extended; both binaries run back to back at the close; chores listed; the section added |
+
+Review of ADR 0041 and the spec, round 2 (a second fresh agent, 2026-11-26): both
+"acceptable with listed fixes"; no blocking design gap; 8 major, 9 minor. All applied; no
+third round. The reviewer re-checked against the code and found closed: B1, B5, B6, B7, B9,
+B15, B18, the re-export list, the field count and the moved-line totals.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| spec | round 2, 1 (major) | I2 could not compile alone: `persist` names `IndexRoot` and the index file, and the framework trait names `RepRoot` and (after B8) `IndexWriter`, all of which moved in I3 | Fixed: I2 moves the data that names no writer (`rep`, `root`, `codes`, `shared`, `file`, `persist`); I3 moves the framework and the writers together |
+| spec | round 2, 2 (major) | B8's signature and order under-specified: two statistics objects; `keeps` by value would free retained values under the commit mutex; the retired list must go back into the set on every path; the error path's exact order | Fixed: the signature borrows `keeps` and takes the framework's statistics; the pass keeps its own counters; a "B8" section states the order and the invariants |
+| spec | round 2, 3 (major) | The loom models hold a writer, not a `SyncReps`, and could not call the step; a fifth model in `loom_read_guard` | Fixed: the models' rewiring is specified (a set with the writer, commits through `SyncReps::apply`, retired roots dropped after unlock); `for_tests` and `load` compile under loom; the fifth model is a pin |
+| ADR, spec | round 2, 4 (major) | `index_writer` is a method of a public trait, used by the engine's gated test support too; a module doc says the framework never names index types | Fixed: a `#[doc(hidden)]` provided method; the doc is rewritten and ADR 0016 and 0035 amended in B8's commit |
+| spec | round 2, 5 (major) | `index/check.rs`, the engine's `Indexes` map and the `PruneHook` alias were on no list | Fixed: `check` moves in I3; `Indexes` and the alias go to `index/maintain.rs`; 29b's `pub(super)` fields return to private in B16 |
+| ADR, spec | round 2, 6 (major) | The "closed list" omitted call sites (checkpoint capture, the commit path's ordered writes, accessors, the adapter, test support); per-file caps left other files uncounted; two caps were tight | Fixed: the ADR lists the call-site class; criterion 3 adds a `grep` over the index crate's logic entry points; caps raised to 1 550 in all |
+| ADR | round 2, 7 (major) | Re-exported types carry their now-public methods to the crates above; the lint was unspecified | Fixed: `#[doc(hidden)]`, a second lint rule, the residual stated in decision 7; the lint defined on `cargo metadata` edges |
+| spec | round 2, 8 (major) | Four loom models would stop running between their move and the closing commit | Fixed: the loom command changes in the commit that moves them |
+| spec | round 2, 9–11 (minor) | Drop order: more fields move earlier than listed; misplaced and missing testing items; the hook's failed upgrade | Fixed: "including but not limited to" with the WAL and registry fields named; the list corrected; `expect` |
+| ADR, spec | round 2, 12–14 (minor) | ADR 0032 cites line numbers and its algebra moves; amendments belong to the cut where the cut is the change; the commit guard's drop order omitted the anatomy recorder; a wrong decision number; two figures for added lines | Fixed |
+| spec | round 2, 15–17 (minor) | "Tells the user" is weaker than the stop rule; B13's lazy reader parameter; single-item batches | Fixed: "stops and asks"; the parameter type; the deviation and its reason stated |
