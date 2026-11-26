@@ -82,7 +82,7 @@ name and contiguity checks, and every reader uses it:
 | Magic, byte 7 in 2–5, 28-byte header CRC valid | older | `UnsupportedFormat`, **whatever follows** (a header-only or preallocated segment too) | **true**, whatever follows |
 | Magic, byte 7 above 6, 28-byte header CRC valid (today's `newer_segment_format`) | newer | `UnsupportedFormat` | **true**, as today |
 | Magic, byte 7 = 1 (a P0 header has 16 bytes and no CRC) | P0 | `UnsupportedFormat { found: 1 }`, **never torn** (today: refused as a P0 segment even when header-only) | true if any byte after byte 16 is non-zero, as today |
-| Anything else (no magic, a bad header CRC, byte 7 = 0) | invalid | torn if every byte after the 28-byte header area is zero, else `WalCorrupted`, as today | not torn ⇒ true, as today |
+| Anything else (no magic, a bad header CRC, byte 7 = 0) | invalid | torn if every byte after the header area is zero, else `WalCorrupted`, as today. The area is today's `torn_header` rule unchanged: 16 bytes when byte 7 is 1 (reachable here only without the magic), else 28 | not torn ⇒ true, as today |
 
 - `replay_bytes` runs the classifier on **every** segment it will read, before recovery writes
   anything, and returns `UnsupportedFormat` for older, newer and P0 alike (today it checks

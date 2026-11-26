@@ -216,3 +216,10 @@ allows two), and no finding left a design question open.
 | spec | round 2, 10–11 (minor) | Classifier against name checks; "before any WAL read" | Fixed: the classifier runs first; "without replaying" |
 | spec | round 2, 12–13 (minor) | `gce-startup.sh` needs more than one edit; criterion 5 tested by one smoke run | Fixed: the edits are listed; `scripts/check-bench-plain.sh` |
 | spec | round 2, 14–15 (minor) | Environment switches in the `verify` release binary; the inline-test detection rule | Fixed: stated; the rule is pinned |
+
+- **2026-11-26, contract clarification (coordinator).** The classification table's "invalid"
+  row said "the 28-byte header area"; round 1's resolution keeps today's `torn_header` area
+  (16 bytes when byte 7 is 1, else 28). The implementer kept today's rule, which is the only
+  reading under which no refusal weakens (a magic-less segment with byte 7 = 1 and non-zero
+  bytes only in 16..28 stays refused). Confirmed; the spec's row now says so. No behaviour
+  differs from what was implemented.
