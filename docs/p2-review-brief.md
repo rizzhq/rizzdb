@@ -63,6 +63,7 @@ the misses of individual phases and the open findings are in the
    **Accepted by the user (row 49): Met, with a proxy; the orders-shaped run goes to P3 Phase 28.**
 3. **Criterion 7, P1 3 — restated** (row 37(a)): with projections retired, the forced column
    query is `TableColumns`; bitmap indexes keep Phase 11's narrowing.
+   **Accepted by the user (row 50): Met, restated.**
 4. **Criterion 6 read from Phase 26's runs** (decision 17, row 46(b)): 27a/2 changed only the
    read and scan path.
 5. **Criterion 1 ran without an executor and without preallocation** (decision 7, row 44(f)),
