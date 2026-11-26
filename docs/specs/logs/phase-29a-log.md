@@ -668,6 +668,41 @@ checks only** until GitHub Actions starts jobs again (row 81).
     as given by the environment (`Co-Authored-By: Claude Opus 5.5`), not the brief's
     `Claude Fable 5.2`.
 
+- **2026-11-26, item 8 follow-up: the test-only items in neither column (coordinator's
+  classification).** Commit `3b39528`. Rule: gated if no caller in production code and none
+  in the plain build of `nexdb-bench`; checked by grep and by `cargo clippy --workspace --lib
+  --bins -- -D warnings` after gating.
+
+  | Item | Result | Caller that keeps it / note |
+  | --- | --- | --- |
+  | `BackupPoint`, `BackupHook` (txn) | Gated | `backup`'s hook closure and its three call points are cfg statements |
+  | `CaptureProbe`, `CheckpointHook` (txn) | Gated | probe calls and the hook closure are cfg statements; `before_read` is `None` without the feature |
+  | `EngineInner::close_manifest_log` | Gated | |
+  | `SyncReps` `inject` | Gated | `SyncReps::new` keeps its parameter (crate-private), unused without the feature |
+  | `RefAuthority.apply_checks` | Gated | the debug record-rule check is always on without the feature |
+  | `LsmConfig.block_cache` | Gated | read through the new `LsmConfig::block_cache_enabled` (`true` without the feature); `cache_bytes` uses it |
+  | `LsmConfig.memtable_bytes` | **Stays** | `LsmConfig::tiny()` sets it, and the plain bench's `--lsm tiny` (`main.rs`, `set_bench_lsm`) uses `tiny()`; `LsmConfig::memtable_bytes()` reads it in production (`lsm.rs`, `storage.rs`, `recovery.rs`) |
+  | `Phase` (log) | Gated | with it `WalWriter::mark` (its two call sites are cfg statements) and `nexdb-txn` recovery's `mark` closure |
+  | `FetchSearch` (lsm) | **Stays** | the production fetch path matches on it (`run.rs`, `fetch_search()` returns `Auto` without the feature); only `set_fetch_search` is gated (item 7) |
+  | `current_manifest`, `checkpoint_capture_steps`, `conflict_table_len`, `table_last_mutation`, `rep_applied`, `index_dirty_rows` | Gated | |
+  | `index_build_state` | **Stays** | `nexdb-bench/src/ltm.rs` (`larger-than-memory --ordered`, a `suite_p2` command of the plain build, in `check-bench-plain.sh`) |
+  | `pin_count` (`EngineInner` and `SnapshotRegistry`), `task_count` | Gated | |
+  | `Checkpointer::{deferred_orphans, stranded, known_manifests, lease_remaining}` | Gated | |
+  | `recomputed_meta`, `RunHandle::chunk_offset` (lsm) | Gated | |
+  | `DeltaStore::visible_at` (column) | Gated | `nexdb-column` gets a `testing` feature (self dev-dependency); `nexdb-txn/testing` enables it (the loom read-guard model calls it) |
+  | Cascade (`dead_code` or a gated callee) | Gated | `ConflictTable::len`, the `capture_steps` field and its store, `use_up_file_id_lease` (calls `lease_remaining`), imports of `lock_manifest` (accessors) and `Phase` (txn recovery) |
+
+  Checks on the tree of `3b39528` (with another agent's uncommitted `crash_loop.rs`): fmt;
+  clippy all targets, `--lib --bins` and `--release` all targets clean; both documentation
+  builds clean; `check-disallowed.sh` ok; loom 2 + 7 + 40 passed (the 43 loom models by name:
+  2 `build::loom_flag`, 5 catalog, 2 close, 2 handover, 4 index, 1 keylog, 2 `loom_read_guard`,
+  12 `lsm::publish`, 3 pipeline, 2 registry, 2 storage, 2 synchronous, 2 txn, 2 view; the other
+  6 are `nexdb-lsm` `bloom::` tests the `loom` name filter also selects, which explains the
+  earlier "49"); `cargo nextest list` 1 335, no name lost; `--profile ci` 1 278/1 279 (again
+  `eshop_paced_analytics_skips_above_its_capacity`, passed alone); `check-bench-plain.sh` ok
+  (11 commands). `count-lines.sh`: production 57 225 (+56), support 2 821, test 68 777
+  (`nexdb-txn` 22 003, `nexdb-log` 8 089, `nexdb-lsm` 8 237, `nexdb-column` 1 044).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer
