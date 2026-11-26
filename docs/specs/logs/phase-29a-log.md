@@ -351,3 +351,24 @@ allows two), and no finding left a design question open.
   - The documentation build fails in `nexdb-log/src/wal.rs` since `b58991f` (two public items
     link to private ones). **To be fixed with the review fixes of items 2–3;** the batch's
     done gate includes the documentation build.
+
+`ultra` review of items 2–3 (fresh agent, 2026-11-26, range `63c28dd..39e297d`). **How it ran:**
+the `/code-review` skill was invoked at `max`, but its forked run made a single pass without
+reviewer subagents; the reviewer therefore compared old and new code function by function by
+hand (`wal`, `manifest`, `checkpoint`, `recovery`, `codec`) and ran 17 mutations in a worktree
+of its own, each of which a table or unit test caught. Verdict: **no blocking finding; no
+input that the old code refused or kept is accepted, treated as torn or deleted by `create`.**
+1 major, 5 minor, 3 nits. Its table of every behaviour difference (input, old, new, class) is
+the basis of the resolutions below.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 3 | review, `ultra`, 1 (major) | The documentation build fails on `nexdb-log`: two public items link to private ones (`SEGMENT_FORMAT` → `segment_format_error`, `SegmentHeader::parse` → `classify`) | To fix (review-fix commit) |
+| 2 | review, `ultra`, 2 (minor) | The stricter manifest rule made a database unopenable for a file that is the magic's first bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the prefix matches with byte 7 = 0); the spec's "a tear cannot produce it" did not cover this | **Contract change:** byte 7 = 0 keeps the CRC-first rule (torn unless CRC-valid). Spec and ADR 0036's amendment changed; a test row added. The reviewer rated it minor because `SimVfs` tears by sector; the coordinator treats it as a liveness defect of the new rule and fixes it |
+| 2, 3 | review, `ultra`, 3 (minor) | Doc comments of `plan`, `Engine::open` and `holds_data` describe the old places and omit the new error | To fix |
+| 2, 3 | review, `ultra`, 4 (minor) | ADRs 0002, 0012, 0025, 0029, 0033, 0035 still say older databases are refused with `Unsupported` | To fix: a dated one-line amendment in each |
+| 3 | review, `ultra`, 5 (minor) | The row "the only (preallocated, frameless) segment" is tested with a bare 28-byte header, not a zero tail, and never through `plan` | To fix: a zero-tail case through `plan` and the engine |
+| 3 | review, `ultra`, 6 (minor) | No test covers "a covered segment of another format is skipped unread" at `plan` level (removing the skip passes the format tests) | To fix: a covered, patched segment below the replay start must open |
+| 3 | review, `ultra`, 7 (nit) | The `create` column of the "under a current manifest" rows cannot fail (the manifest check answers first) | Recorded: only the manifest-less rows exercise `segment_holds_data`, and they are complete and mutation-sensitive |
+| 2, 3 | review, `ultra`, 8 (nit) | Leftover names and comments (test names with `format_2`, `v7`; a section header; "from segment format 3 on"; `SegmentHeader.format` always 6) | To fix: renamed; the field stays (a header's parsed value) |
+| 3 | review, `ultra`, 9 (nit) | A header-only current segment whose format byte rotted to 1 holds data only if a byte after 16 is non-zero (needs a zero salt and a zero CRC, about 2^-96) | Recorded; no change |

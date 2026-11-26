@@ -69,8 +69,13 @@ unknown kinds, edit ops and versions), which `bootstrap` returns as today.
 `ManifestDecode::Unsupported` carries the `Error`. This is stricter than today for formats 0–7
 with a bad CRC (today `Invalid`, a silent fallback to an older manifest, or a leftover that
 `create` deletes): an older magic is never a fallback and never a leftover. A torn
-current-format write cannot produce it (a tear leaves absent bytes zero, so the prefix does
-not match). `bootstrap` maps `found < 8` to `DatabaseExists` and returns the error for
+current-format write cannot produce a non-zero wrong byte. **Byte 7 = 0 keeps today's rule**
+(the CRC first: a mismatch is `Invalid`, a torn file that recovery falls back past; only a
+CRC-valid file is `UnsupportedFormat { found: 0 }`): the magic's own bytes 5 and 6 are zero,
+so a file whose first bytes were written and whose rest reads as zeros matches the prefix
+with byte 7 = 0, and refusing it would make a database unopenable after a crash that tore
+the manifest inside its first sector (contract change of 2026-11-26, from the `ultra` review;
+before it the rule was "on the magic alone" for every value). `bootstrap` maps `found < 8` to `DatabaseExists` and returns the error for
 `found > 8`, as today; `is_old_manifest_reason` and the string match go.
 
 **WAL segment** (`expected = 6`). One classifier looks at a segment's first bytes, before the
@@ -127,7 +132,8 @@ both `recovery_v2.rs`) are replaced by table tests, at the log layer and through
 
 | Case | `open` | `create` | Unchanged |
 | --- | --- | --- | --- |
-| Newest manifest's byte 7 patched to each of 0–7, 9, 255; alone and above an older valid manifest | `UnsupportedFormat` | `DatabaseExists` (`found < 8`), the error (`found > 8`) | yes |
+| Newest manifest's byte 7 patched to each of 1–7, 9, 255 (CRC left invalid), and to 0 with a valid CRC; alone and above an older valid manifest | `UnsupportedFormat` | `DatabaseExists` (`found < 8`), the error (`found > 8`) | yes |
+| Above a valid manifest: a newer manifest file that is the magic's first five bytes followed by zeros (at lengths 8, 512 and the full length), and one with byte 7 = 0 and an invalid CRC | opens from the older manifest, as today | `DatabaseExists` | — |
 | Under a current manifest: the only (preallocated, frameless) segment's header patched to each of 2–5, 7, 255 (CRC recomputed) | `UnsupportedFormat` | `DatabaseExists` | yes |
 | The same for a later segment | `UnsupportedFormat` | `DatabaseExists` | yes |
 | Under a current manifest: a segment's byte 7 set to 1, header-only and with frames | `UnsupportedFormat { found: 1 }` | `DatabaseExists` | yes |
