@@ -308,9 +308,9 @@ lines are net (negative = removed).
 
 | # | Item | Acceptance criteria | Est. prod / test lines | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `count-lines.sh`; baseline in the log | Criterion 7's script | 80 (shell) / 0 | — | Pending | |
-| 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR 0036, 0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Pending | |
-| 3 | WAL formats 1–5, payload formats 1–5, test encoders, table tests | Criterion 1 | −400 / −1 200 | 2 | Pending | |
+| 1 | `count-lines.sh`; baseline in the log | Criterion 7's script | 80 (shell) / 0 | — | Implemented | `63c28dd` |
+| 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR 0036, 0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Implemented | `c8cecc5`, `5475b61`, `89b89e2`, `cda40ce` |
+| 3 | WAL formats 1–5, payload formats 1–5, test encoders, table tests | Criterion 1 | −400 / −1 200 | 2 | Implemented | `b58991f`, `6c7b4d3`, `39e297d` |
 | 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Pending | |
 | 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Pending | |
 | 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Pending | |
