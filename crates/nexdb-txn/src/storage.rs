@@ -147,7 +147,7 @@ pub(crate) struct StorageCounters {
     /// Phase 15: value slots a columnar scan skipped (zone maps excluded their block).
     pub column_values_skipped: StdAtomicU64,
     /// Phase 25 (item A0): the scan and stream counters behind [`LsmStats::scan`].
-    pub scan: crate::scan_stats::ScanCounters,
+    pub scan: nexdb_lsm::scan_stats::ScanCounters,
     /// A checkpoint was requested (an entry-less table with `l0_trigger` uninstalled runs).
     pub checkpoint_requested: StdAtomicBool,
     /// Heap bytes of every LSM table's memtables (active and frozen, corrupt tables
