@@ -137,7 +137,7 @@ Every gate missed in Phases 18–26 was recorded and not moved (row 6). Status a
 
 | Row | Phase | Miss | Status |
 | --- | --- | --- | --- |
-| 14 | 21 | (a) warm key range of 100 at 0.82 × pre (gate 0.5 ×); (b) `multi_get` of 100 random ids 0.90 × (gate 0.5 ×); (c) cart, price_stock, facet_global p50 above 1.1 × at 3.6 × the throughput, not checked at equal load | (a) **P3**: the row build went to Phase 25, then to P3 (row 28(f)); (b) **accepted** (random ids touch one block each); (c) **open for this review** |
+| 14 | 21 | (a) warm key range of 100 at 0.82 × pre (gate 0.5 ×); (b) `multi_get` of 100 random ids 0.90 × (gate 0.5 ×); (c) cart, price_stock, facet_global p50 above 1.1 × at 3.6 × the throughput, not checked at equal load | (a) **P3**: the row build went to Phase 25, then to P3 (row 28(f)); (b) **accepted** (random ids touch one block each); (c) **closed by the user at the joint review (row 57)**: superseded by the paced 180 ops/s runs gated at ≤ 1.1 × in every phase since 23 |
 | 16 | 22 | commit p50 1.106 ×, history p50 1.18 × (attributed to the image by a control run); point by key cold 1.09 × / warm 1.22 × | Image part **accepted**; point by key **P3**: Phase 23's inline keys did not recover it (row 18), carried with the row build (row 28(f)) |
 | 18 | 23 | paced history p50 2.15 × pre service time (gate 1.5 ×): the query layer's fixed cost | **P3** (the planner's fixed cost; rows 19, 23 kept it open through Phases 24–25; the P3 query engine) |
 | 23 | 24 | closed-loop price-band dirty inserts 4.28 × (gate 0.85 ×); the paced, equal-work gate met at 0.80 × | **Accepted** (more work done, not more per change); its lesson, per-operation gates, applied from Phase 24b (row 24) |

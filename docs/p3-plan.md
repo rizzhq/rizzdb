@@ -203,7 +203,6 @@ that settles.
 | RLE and the per-entry DICT `select` (cut from Phase 25) | row 30(a) | 30, if a query needs them |
 | Half-load checkout tail (reported, not a miss) | rows 46(d), 52, 53 | 28 (explained, with the production configuration) |
 | Orders-shaped larger-than-memory run (criterion 7's proxy) | decision 16, row 44(c) | 28 |
-| Cart, price_stock, facet_global p50 at higher load (open for the P2 review) | row 14(c) | 28, re-read at equal load |
 
 Known limits that are not placed (P2 findings, "Known limits, not gated"): adversarial
 flush-size streams (row 39(b)), group fragmentation after `ADD COLUMN` (row 29(d)) and the hard
@@ -273,4 +272,4 @@ For the joint review:
 10. **Two-node measurement:** two processes on one VM, or a gateway change for two VMs?
 11. **Hash join spill:** in P3, or a memory bound that refuses joins above it?
 12. **P2 leftovers:** gate P1's time-based write-amplification protocol in P3, or keep it
-    reported? Re-read row 14(c)'s p50s at equal load in Phase 28, or close them?
+    reported? (Row 14(c) was closed at the joint review, row 57.)
