@@ -24,21 +24,6 @@ pub trait Reader {
     fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
-    /// An index lookup.
-    fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
-    /// Phase 23 (ADR 0029): rows with their tuple of ordered index `i` in `range`, in index
-    /// order, at most `limit` (`Txn::index_range`). Default: `Unsupported`.
-    fn index_range(
-        &self,
-        i: IndexId,
-        range: &KeyRange,
-        limit: Option<usize>,
-    ) -> Result<Vec<(RowId, Row)>> {
-        let _ = (range, limit);
-        Err(nexdb_core::Error::Unsupported {
-            message: format!("this reader has no ordered index {i}"),
-        })
-    }
     /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
     /// order (`Txn::index_range_keep`). Default: `Unsupported`.
     fn index_range_keep(
@@ -57,20 +42,6 @@ pub trait Reader {
     fn index_readable(&self, i: IndexId) -> bool {
         let _ = i;
         false
-    }
-    /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
-    fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
-    /// Phase 15: the table-columns scan (`Txn::scan_table_columns`).
-    fn scan_table_columns(
-        &self,
-        t: TableId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch>;
-    /// [`Reader::index_scan`] for the automatic planner: `NotCovered` at once, without the
-    /// bounded wait a forced query makes for an index being rebuilt (Phase 11).
-    fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-        self.index_scan(i, value, columns)
     }
     /// Phase 24: [`nexdb_txn::Txn::bitmap_scan`]. Default: `Unsupported`.
     ///
@@ -145,22 +116,19 @@ pub trait Reader {
         let _ = r;
         None
     }
-    /// Phase 21: [`Reader::scan_table_columns`] as a stream of batches in `RowId` order
-    /// (`Txn::table_columns`). Default: the one collected batch.
+    /// Phase 21: the table-columns scan (Phase 15) as a stream of batches in `RowId` order
+    /// (`Txn::table_columns`). Required since Phase 29a removed `scan_table_columns`, the
+    /// collected scan its default returned.
     ///
     /// # Errors
     ///
-    /// As [`Reader::scan_table_columns`].
+    /// As `Txn::table_columns`.
     fn table_columns<'r>(
         &'r self,
         t: TableId,
         columns: &'r [ColumnId],
         filter: Option<&'r ValueRange>,
-    ) -> Result<Batches<'r>> {
-        Ok(Box::new(std::iter::once(
-            self.scan_table_columns(t, columns, filter),
-        )))
-    }
+    ) -> Result<Batches<'r>>;
     /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
     /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
     /// [`Reader::scan`] as one batch.
@@ -215,17 +183,6 @@ impl Reader for Txn<'_> {
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         Txn::scan_range(self, t, range)
     }
-    fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-        Txn::index_lookup(self, i, value)
-    }
-    fn index_range(
-        &self,
-        i: IndexId,
-        range: &KeyRange,
-        limit: Option<usize>,
-    ) -> Result<Vec<(RowId, Row)>> {
-        Txn::index_range(self, i, range, limit)
-    }
     fn index_range_keep(
         &self,
         i: IndexId,
@@ -236,20 +193,6 @@ impl Reader for Txn<'_> {
     }
     fn index_readable(&self, i: IndexId) -> bool {
         Txn::index_readable(self, i)
-    }
-    fn scan_table_columns(
-        &self,
-        t: TableId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        Txn::scan_table_columns(self, t, columns, filter)
-    }
-    fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-        Txn::index_scan(self, i, value, columns)
-    }
-    fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-        Txn::try_index_scan(self, i, value, columns)
     }
     fn table_columns<'r>(
         &'r self,

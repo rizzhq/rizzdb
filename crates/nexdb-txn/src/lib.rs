@@ -82,7 +82,7 @@ pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
     SnapshotRegistry,
 };
-pub use repr::{RepId, Representation};
+pub use repr::RepId;
 pub(crate) use retention::RetentionCounters;
 pub use retention::RetentionStats;
 pub use root::Lifecycle;

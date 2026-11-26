@@ -18,8 +18,7 @@ use std::time::Duration;
 
 use nexdb_core::query::{AccessPath, Query};
 use nexdb_core::{
-    Batch, ColumnId, Error, IndexDef, IndexId, KeyRange, Row, RowId, TableDef, TableId, Value,
-    ValueRange,
+    ColumnId, Error, IndexDef, IndexId, KeyRange, Row, RowId, TableDef, TableId, Value, ValueRange,
 };
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryConfig, Op, OpResult, execute, generate, result_matches};
@@ -76,8 +75,9 @@ fn scan_kind(scan: &nexdb_query::Scan) -> &'static str {
     }
 }
 
-/// A reader whose scans come as one collected batch: the `Reader` defaults of
-/// `table_columns` and `rows` (Phase 21's streamed-vs-collected property).
+/// A reader whose scans come as one collected batch: `Txn::scan_table_columns` as
+/// `table_columns` (the `Reader` default until Phase 29a) and the `Reader` default of `rows`
+/// (Phase 21's streamed-vs-collected property).
 struct Collected<'a, 'e>(&'a Txn<'e>);
 
 impl Reader for Collected<'_, '_> {
@@ -99,32 +99,15 @@ impl Reader for Collected<'_, '_> {
     fn scan_range(&self, t: TableId, range: &KeyRange) -> nexdb_core::Result<Vec<(RowId, Row)>> {
         Reader::scan_range(self.0, t, range)
     }
-    fn index_lookup(&self, i: IndexId, value: &Value) -> nexdb_core::Result<Vec<(RowId, Row)>> {
-        Reader::index_lookup(self.0, i, value)
-    }
-    fn index_scan(
-        &self,
-        i: IndexId,
-        value: &Value,
-        columns: &[ColumnId],
-    ) -> nexdb_core::Result<Batch> {
-        Reader::index_scan(self.0, i, value, columns)
-    }
-    fn try_index_scan(
-        &self,
-        i: IndexId,
-        value: &Value,
-        columns: &[ColumnId],
-    ) -> nexdb_core::Result<Batch> {
-        Reader::try_index_scan(self.0, i, value, columns)
-    }
-    fn scan_table_columns(
-        &self,
+    fn table_columns<'r>(
+        &'r self,
         t: TableId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> nexdb_core::Result<Batch> {
-        Reader::scan_table_columns(self.0, t, columns, filter)
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
+    ) -> nexdb_core::Result<nexdb_query::Batches<'r>> {
+        Ok(Box::new(std::iter::once(
+            self.0.scan_table_columns(t, columns, filter),
+        )))
     }
 }
 
