@@ -170,3 +170,4 @@ What no longer holds:
 ### 2026-11-26, Phase 29b
 
 - `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/nexdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `nexdb-txn`'s `lsm.rs` is split by ownership: the install that built `next` (the Context's `crates/nexdb-txn/src/lsm.rs:2208`) is `LsmAuthority::install_edit` in `crates/nexdb-txn/src/lsm/durable.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).

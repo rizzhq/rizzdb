@@ -169,3 +169,4 @@ is unchanged.
 ### 2026-11-26, Phase 29b
 
 - `run.rs` is split by ownership: `Tree` (the Context's `crates/nexdb-lsm/src/run.rs:63`) is in `crates/nexdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `nexdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/nexdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/nexdb-txn/src/lsm/read.rs`, both unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).

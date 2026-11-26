@@ -1,0 +1,223 @@
+//! The ordered-index trees: their states, the backfill and its install.
+
+use std::collections::HashSet;
+
+use nexdb_core::{Error, Result, Timestamp};
+use nexdb_log::Checkpointer;
+use nexdb_log::files::FileId;
+use nexdb_log::manifest::{IndexTreeState, RunRef};
+use nexdb_lsm::colblock::BlockFormat;
+use nexdb_lsm::{LEVELS, MergeCursor, Origin, RunValue, Tree};
+
+use crate::authority::{ComponentEdit, TableComponent, lock_manifest};
+
+use super::{LsmAuthority, std_lock};
+
+impl LsmAuthority {
+    /// Phase 23: the attached ordered indexes and their tree states, by id.
+    pub(super) fn index_list(&self) -> Vec<(nexdb_core::IndexId, IndexTreeState)> {
+        std_lock(&self.index_states)
+            .iter()
+            .map(|(i, s)| (*i, *s))
+            .collect()
+    }
+
+    /// Phase 23: whether `tree` is an index tree in `Building` (ADR 0030 decision 3).
+    pub(super) fn index_building(&self, tree: Tree) -> bool {
+        match tree {
+            Tree::Index(i) => {
+                std_lock(&self.index_states).get(&i) == Some(&IndexTreeState::Building)
+            }
+            Tree::Rows | Tree::Keys => false,
+        }
+    }
+
+    /// Phase 23 (ADR 0030 decision 3): writes `entries` (sorted, distinct keys, each with its
+    /// owner) of index `index` as runs of entries at `t0`: one temporary run (`split = false`,
+    /// a spill), or runs closed at `run_target_bytes` (the tree's last level). The files are
+    /// synced, and the directory too. Every file created is in `files` (retired by the caller
+    /// on an error, or once merged).
+    ///
+    /// # Errors
+    ///
+    /// `Io` from the writes or the id allocation.
+    pub(crate) fn backfill_write(
+        &self,
+        index: nexdb_core::IndexId,
+        t0: Timestamp,
+        entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
+        split: bool,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<Vec<RunRef>> {
+        let tree = Tree::Index(index);
+        let schema = self.schema();
+        let options = self.tuning_options(Origin::Backfill, &BlockFormat::Entries);
+        let target = self.config.compaction().run_target_bytes.max(1);
+        let mut out = Vec::new();
+        let mut writer: Option<nexdb_lsm::RunWriter> = None;
+        for e in entries {
+            let (key, owner) = e?;
+            if writer.is_none() {
+                let id = Self::allocate(manifest)?;
+                files.push(id);
+                writer = Some(nexdb_lsm::RunWriter::new(
+                    &*self.env.vfs,
+                    id,
+                    tree,
+                    self.def.id,
+                    schema.slot_count(),
+                    options.clone(),
+                )?);
+            }
+            let w = writer.as_mut().expect("created above");
+            w.push(&key, t0, Some(&owner.to_le_bytes()))?;
+            if split && w.bytes() >= target {
+                out.push(writer.take().expect("open").finish()?);
+            }
+        }
+        if let Some(w) = writer {
+            out.push(w.finish()?);
+        }
+        if !out.is_empty() {
+            self.env.vfs.sync_dir()?;
+        }
+        Ok(out)
+    }
+
+    /// Phase 23: the entries of temporary backfill runs `spills` of index `index`, merged in
+    /// key order (one block resident per run).
+    ///
+    /// # Errors
+    ///
+    /// A run's open or block read errors.
+    pub(crate) fn backfill_merge(
+        &self,
+        index: nexdb_core::IndexId,
+        spills: &[RunRef],
+    ) -> Result<crate::table::BackfillEntries> {
+        let tree = Tree::Index(index);
+        // Without the environment's retire hook: the builder retires the temporary runs once.
+        let handles = spills
+            .iter()
+            .map(|r| {
+                nexdb_lsm::RunHandle::open_format(
+                    &*self.env.vfs,
+                    r,
+                    tree,
+                    self.def.id,
+                    &BlockFormat::Entries,
+                )
+                .map(std::sync::Arc::new)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut cursor = MergeCursor::over_runs(&handles, &[])?;
+        Ok(Box::new(std::iter::from_fn(move || {
+            let e = cursor.entry()?;
+            let item = match e.value() {
+                Some(RunValue::Owner(o)) => Ok((Box::<[u8]>::from(e.key), *o)),
+                _ => Err(Error::StorageCorrupted {
+                    file: "backfill".to_owned(),
+                    offset: 0,
+                    reason: "a backfill entry without its owner".to_owned(),
+                }),
+            };
+            if let Err(err) = cursor.advance() {
+                return Some(Err(err));
+            }
+            Some(item)
+        })))
+    }
+
+    /// Phase 23 (ADR 0030 decision 3, build step 4): installs index `index`'s backfill `runs`
+    /// as its tree's last level and its state `Backfilled`, in one manifest edit. `Ok(false)`
+    /// (nothing changed) while the table has no entry, its `replay_from` is below `t0` (the
+    /// runs' timestamp; a flush or checkpoint raises it) or the tree is not in the entry yet.
+    ///
+    /// # Errors
+    ///
+    /// A run's open, or the install's errors.
+    pub(crate) fn install_backfill(
+        &self,
+        index: nexdb_core::IndexId,
+        t0: Timestamp,
+        runs: &[RunRef],
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        let tree = Tree::Index(index);
+        let ready = |m: &Checkpointer| {
+            matches!(
+                m.current().tables.get(&self.def.id),
+                Some(TableComponent::Lsm(e)) if e.replay_from >= t0 && e.index_state(index).is_some()
+            )
+        };
+        // Checked before the runs are opened: a dropped handle of an uninstalled run retires
+        // (deletes) its file. Once true it stays true (`replay_from` only rises, and the
+        // entry lists the tree from then on).
+        if !ready(&lock_manifest(manifest).0) {
+            return Ok(false);
+        }
+        // On an error every run is retired here, once: an opened one by its handle's drop, the
+        // others explicitly (as `install_flush`; review of 6b/7a, 5).
+        let mut handles = Vec::new();
+        for r in runs {
+            match self
+                .env
+                .open_run(r, tree, self.def.id, &BlockFormat::Entries)
+            {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                    self.retire(
+                        runs.iter()
+                            .map(|r| r.file.id)
+                            .filter(|f| !opened.contains(f)),
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        let (mut m, _rank) = lock_manifest(manifest);
+        debug_assert!(ready(&m), "an install's preconditions stay true");
+        // Review of 8, 7b, 9 (M1): an index dropped since the build began installs nothing;
+        // the runs' handles drop here and retire them. (A drop after this check leaves the
+        // tree in the entry until the next edit, whose exact list removes it; the version
+        // below keeps only attached trees.)
+        if !std_lock(&self.index_states).contains_key(&index) {
+            drop(m);
+            drop(handles);
+            return Err(Error::UnknownIndex { index });
+        }
+        let edit = ComponentEdit::InstallBackfill {
+            index,
+            runs: runs.to_vec(),
+        };
+        let entry = self.install_edit(&mut m, &edit)?;
+        if let Some(st) = std_lock(&self.index_states).get_mut(&index) {
+            *st = IndexTreeState::Backfilled;
+        }
+        self.installed_locked(&entry, &handles, None);
+        drop(m);
+        Ok(true)
+    }
+
+    /// Phase 23: retires backfill files (temporary runs, or outputs of a failed attempt).
+    pub(crate) fn retire_files(&self, ids: &[FileId]) {
+        self.retire(ids.iter().copied());
+    }
+
+    /// Phase 23: the attached ordered indexes' trees, by id.
+    pub(super) fn index_trees(&self) -> Vec<Tree> {
+        std_lock(&self.index_states)
+            .keys()
+            .map(|i| Tree::Index(*i))
+            .collect()
+    }
+
+    /// Phase 23: bytes of index `index`'s tree above its last level (`None`: no such tree).
+    pub(crate) fn index_upper_bytes(&self, index: nexdb_core::IndexId) -> Option<u64> {
+        let root = self.load();
+        let levels = root.version.get(Tree::Index(index))?;
+        Some((0..LEVELS - 1).map(|l| levels.level_bytes(l)).sum())
+    }
+}
