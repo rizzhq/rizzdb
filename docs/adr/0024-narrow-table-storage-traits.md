@@ -4,6 +4,8 @@
 - **Audit (2026-11-26):** Amended by ADR 0025, 0029, 0030, 0035. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   delegation, P2 decision log row 11)
+- **Amended:** 2026-11-26, Phase 29a: `TableStorage` and `LsmProbe` are retired; the LSM
+  table is held and called as `LsmAuthority` ([Amendments (Phase 29a)](#amendments-phase-29a-2026-11-26)).
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-21-narrow-authority](../specs/phase-21-narrow-authority.md)
 - **Related:** supersedes two rules of ADR 0013 (the single trait's shape, and "every commit
@@ -125,3 +127,23 @@ The body above is unchanged. What it says that is no longer true:
 - Key parameters are `&Key` (ADR 0025). `FaultyAuthority` is now `FaultyTable`.
 - "Synchronous representations" in decision 5 means bitmap indexes only (ADR 0035 decision 4).
 - `LsmAuthority` is the only implementor of `TableStorage` and `LsmProbe`; retiring single-implementor traits is a P3 Phase 29 item.
+
+## Amendments (Phase 29a, 2026-11-26)
+
+### 2026-11-26, Phase 29a: the single-implementor traits are retired
+
+`TableStorage` (decision 1's background storage of an LSM table) and `LsmProbe` (the LSM test
+and measurement hooks) had one implementor, `LsmAuthority`, and no test double ([Phase 29a
+spec](../specs/phase-29a-deletion.md), "Single-implementor traits"; work item 6). Both traits
+are gone: `Table.storage` is `Option<Arc<LsmAuthority>>` and `TableProbe::lsm()` returns
+`Option<&LsmAuthority>`, so `LsmAuthority` is `#[doc(hidden)] pub` (unnameable outside
+`nexdb-txn`), as `LsmProbe` was. Every trait method was a delegation to an inherent method
+of the same name except three: `freeze(at)`, whose callers call `freeze_at`, and `row_runs`
+and `index_upper_bytes`, whose bodies became inherent `pub(crate)` methods. The four
+production traits (`TableReader`, `ApplySink`, `DurableComponent`, `Gc`) are unchanged,
+`TableProbe` changes only in `lsm()`'s return type, and `Table::with_faults` still replaces
+only the four production ones. The decision's narrow-trait rule stands for those; the LSM
+table's background storage is a type, not a trait, until a second storage needs one.
+Decision 2's "outside its own module and its constructor in `open.rs`, the engine never names
+`LsmAuthority`" no longer holds: the registry (`table.rs`), the storage task (`storage.rs`)
+and the `lsm_*` wrappers (`lsm_control.rs`) name it where they named the traits.

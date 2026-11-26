@@ -103,7 +103,7 @@ impl EngineInner {
                 return Err(Error::Poisoned);
             };
             // Drained: the freeze point is the section's `visible_ts` (P7).
-            lsm.freeze(self.drained_visible_ts(&section));
+            lsm.freeze_at(self.drained_visible_ts(&section));
         }
         self.checkpoint_run_with(true)?;
         // Spec note 70 (ADR 0037 rule 4): an explicit flushing checkpoint marks the quiet trees
