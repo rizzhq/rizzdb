@@ -4,6 +4,8 @@
 - **Audit (2026-11-26):** Amended (context only) by ADR 0033. The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
+- **Amended:** 2026-11-26, Phase 29a: databases of an earlier format are refused with
+  `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0025 (encoded keys; its reserved nullable and float components are
@@ -155,3 +157,11 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - The Context's "bitmap indexes of one NOT NULL column" is outdated: 1–16 positions (ADR 0033). The Decision is unchanged.
+
+### 2026-11-26, Phase 29a
+
+A database of a format before this one is refused with `Error::UnsupportedFormat { file,
+kind, found, expected }` naming the manifest, WAL segment or record payload ([Phase 29a
+spec](../specs/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018). Decision 6's
+`Unsupported` of the columnar test authority for ordered indexes is not a format refusal and
+is unchanged.
