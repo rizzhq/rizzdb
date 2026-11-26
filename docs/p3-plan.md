@@ -130,6 +130,10 @@ that settles.
 - **Encoded-data filters** (row 30(a)): RLE and the per-entry DICT `select`, cut from Phase 25,
   are candidates where a P3 query filters on such columns; included only if the baseline shows
   a query that needs them.
+- **Access-path choice by cost** (P2 rows 33(c), 34(b), 40(c), 59): the planner chooses between
+  a bitmap lookup and a column scan by a cost model, not the fixed fraction
+  `BITMAP_MAX_FRACTION_COLUMN` = 0.35; the 50 % column lookup (1.44 × and 1.55 × the fastest
+  path, against ≤ 1.25 ×) is its test case.
 - **Typed MIN/MAX kernel** (row 30(a); P2 row 58): cut from Phase 25's A9 with its Fx-map
   fallback; it comes with the P3 aggregate operators, since MIN and MAX are common there.
 
@@ -204,6 +208,7 @@ that settles.
 | Query layer's fixed cost (paced history p50 2.15 ×) | rows 18, 23 | 30 |
 | RLE and the per-entry DICT `select` (cut from Phase 25) | row 30(a) | 30, if a query needs them |
 | Typed MIN/MAX kernel (cut from Phase 25) | rows 30(a), 58 | 30, with the aggregate operators |
+| Automatic choice at the 50 % column lookup (1.44–1.55 ×) | rows 33(c), 34(b), 40(c), 59 | 30, access-path choice by cost |
 | Half-load checkout tail (reported, not a miss) | rows 46(d), 52, 53 | 28 (explained, with the production configuration) |
 | Orders-shaped larger-than-memory run (criterion 7's proxy) | decision 16, row 44(c) | 28 |
 
