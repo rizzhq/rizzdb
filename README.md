@@ -11,8 +11,8 @@ core and per-table physical storage.**
 > There is no SQL frontend, no server, no stable on-disk format and no stable API. Nothing here
 > is claimed to be production-ready.
 >
-> **Which gate claims rest on.** Checks currently rest on local runs: GitHub Actions has run no
-> job since 2026-11-14 (every run was refused for billing; see the [P3 plan](docs/p3-plan.md) and
+> **Which gate claims rest on.** Checks currently rest on local runs: GitHub Actions has started
+> no job during P2 or since (every run was refused for billing; see the [P3 plan](docs/p3-plan.md) and
 > [decision log](docs/p2-decision-log.md) rows 67 and 81). Performance figures come from the GCP
 > measurement host described in [docs/bench-gcp.md](docs/bench-gcp.md).
 
@@ -24,7 +24,8 @@ access for application workloads, columnar scans for analytics, and secondary ac
 facets and search, on one transactional foundation instead of several synchronized systems. The
 working target is the database of an e-shop, transactional and analytical in one
 ([P2 plan](docs/p2-plan.md#goal)). No claim of superiority over PostgreSQL, DuckDB or other
-systems is made; comparisons are measured and reported.
+systems is made; comparisons are measured and reported in a
+[standing comparison table](docs/experiments/comparison-table.md) (defined; no figures yet).
 
 ## Core thesis
 
@@ -35,8 +36,9 @@ systems is made; comparisons are measured and reported.
 - **A table's storage is chosen at creation:** row-primary or column-primary. The table's
   storage is its own authority; a table is not stored twice. Converting a table's storage is not
   provided.
-- **Secondary indexes are derived:** ordered indexes and bitmap/facet indexes, each with a
-  coverage contract (invariants 5 and 7).
+- **Secondary indexes:** ordered indexes are further trees of the table (authority,
+  [ADR 0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md)); bitmap/facet indexes
+  are derived, rebuildable, and carry a coverage contract (invariants 5 and 7).
 
 **Open question.** Whether one column-primary layout can serve transactional point access and
 analytics on the same table, or whether a second representation (such as a covering index)
@@ -48,7 +50,7 @@ consequences leave the covering index open.
 ## Architecture as built
 
 The workspace ([Cargo.toml](Cargo.toml)) has seven crates under `crates/` plus the reference
-model under `tests/model`. Phase 29 will move these boundaries (`nexdb-column` folds into
+model under `tests/model`. Phase 29b will move these boundaries (`nexdb-column` folds into
 `nexdb-lsm`, indexes and facets leave `nexdb-txn` as `nexdb-index`; [P3 plan](docs/p3-plan.md)).
 
 | Crate | What it holds |
@@ -56,7 +58,7 @@ model under `tests/model`. Phase 29 will move these boundaries (`nexdb-column` f
 | `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, errors |
 | `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
 | `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction. It knows no transactions |
-| `nexdb-column` | The delta log: the chunked, append-only memtable of every LSM table |
+| `nexdb-column` | The delta log: the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is `nexdb-lsm`'s key log) |
 | `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, secondary indexes and their builds, checkpoints, backup |
 | `nexdb-query` | The query core: rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
 | `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |
@@ -72,6 +74,12 @@ order (apply to the tables the commit touched, then bitmap indexes, then the com
 `visible_ts`); snapshots read at `visible_ts`. `Durability::Sync` (the default) returns once the
 commit is durable and visible; `Durability::Async` once it is visible. Each commit applies only
 to the tables it touches ([ADR 0024](docs/adr/0024-narrow-table-storage-traits.md)).
+
+**Maintenance today.** With the default `EngineConfig` (`executor: None`) nothing runs in the
+background: flushes, compactions, checkpoints, version GC and index builds advance only when
+the embedder calls `Engine::maintain`, `maintain_storage`, `gc` and `checkpoint`, and WAL
+preallocation is off. With an `Executor` the engine spawns these tasks. A default
+configuration that maintains itself is P3 Phase 30b (exit criterion 4).
 
 **Table storage**, chosen when the table is created (`EngineConfig::row_storage`,
 `column_primary_tables`):
@@ -93,7 +101,8 @@ to the tables it touches ([ADR 0024](docs/adr/0024-narrow-table-storage-traits.m
   `CreateIndex` record at `T0`, when every commit starts writing entries; a backfill scan writes
   the existing rows at `T0` into the tree's last level; a unique index is validated once; then
   `IndexReady` makes it `Ready`. Until then reads answer `NotCovered` and the planner uses the
-  table. The build is an engine-side task (ADR 0030 amendments).
+  table. The build is an engine-side task (ADR 0030 amendments); without an executor it
+  advances inside `maintain`.
 - **Bitmap/facet indexes** (1–16 positions, optional numeric bands) are candidate supersets with
   a recheck, applied synchronously in the commit section, persisted as manifest components, and
   answer filtered facet counts ([ADR 0008](docs/adr/0008-bitmap-index-candidate-superset.md),
@@ -140,8 +149,9 @@ read(r, T) = latest committed version of r with commit_ts <= T
 
 Every storage and index honors this rule. Isolation is **snapshot isolation with
 first-committer-wins** ([ADR 0005](docs/adr/0005-snapshot-isolation-first-committer-wins.md)):
-write/write and key conflicts with commits after `read_ts` abort with `WriteConflict`, unique
-indexes add `UniqueViolation`, and write skew is allowed and tested. Read-write transactions
+write/write and key conflicts with commits after `read_ts` abort with `WriteConflict`, an
+insert of a visible key fails with `DuplicateKey`, unique indexes add `UniqueViolation`, and
+write skew is allowed (tested on the reference model). Read-write transactions
 have an age limit and read-only snapshots a retention budget
 ([ADR 0017](docs/adr/0017-conflict-table-and-two-horizons.md)). Serializable isolation is not
 implemented.
@@ -184,7 +194,7 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
   campaigns in `nexdb-bench`.
 - **Loom** models of the commit pipeline and concurrent structures.
 - The whole suite also runs with tiny LSM settings (`NEXDB_LSM_TINY=1`) and with new tables
-  column-primary (`NEXDB_STORAGE=column`).
+  column-primary (`NEXDB_STORAGE=column`); both switches are read by debug builds only.
 
 ## Not built: direction
 
@@ -199,8 +209,9 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
   geospatial; none exists.
 - **Extensions:** versioned, capability-checked extension functions, types and indexes; none
   exists.
-- **Distributed:** replication seeded from an online backup, partitions, then sharding with
-  replicated logs and object storage (P5, [P4 plan](docs/p4-plan.md#later-p5)).
+- **Distributed:** replication seeded from an online backup and single-node partitions (P5,
+  [P4 plan](docs/p4-plan.md#later-p5)); sharding, replicated logs and object storage are
+  unplanned direction.
 
 ## Prototype milestones
 
@@ -221,9 +232,9 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
 - **P2** ([plan](docs/p2-plan.md), [findings](docs/experiments/p2-findings.md),
   [review brief](docs/p2-review-brief.md)) is closed: all seven exit criteria met in Phase 27,
   criterion 7 with a proxy and a restatement; the joint review was held on 2026-11-26
-  ([decision log](docs/p2-decision-log.md) rows 63–77).
+  ([decision log](docs/p2-decision-log.md) rows 48–65).
 - **P3**, consolidation with no new features ([plan](docs/p3-plan.md)): approved, in progress
-  since 2026-11-26. Phases 28 (process and tooling), 29 (deletion and crate boundaries), 30a
+  since 2026-11-26. Phases 28 (process and tooling), 29a (deletion), 29b (crate boundaries), 30a
   (review defects) and 30b (a self-driving engine and the close measurement).
 - **P4**, query engine, SQL and server, M6–M7 ([plan](docs/p4-plan.md)): drafted.
 - **P5**, replication and partitions (part of M8): later.
