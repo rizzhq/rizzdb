@@ -371,7 +371,8 @@ echo "check-disallowed: loom names ok (${#loom_files[@]} files; fixture: $fixtur
 
 # Phase 29a (criterion 6): `Column::raw_parts_mut` hands out a column's parts unchecked; it is
 # named only in `nexdb-core/src/batch.rs` (its definition) and in `nexdb-lsm/src/encoding.rs`
-# (the column decoders, which call `assert_parts` before returning). A use is the word
+# (the column decoders, which call `debug_assert_parts` before returning: a check in debug
+# builds only, empty in release builds). A use is the word
 # `raw_parts_mut` in code (comments are not code). Test code is exempt as in the probe check
 # (`test_items`; test files and directories are not scanned). The fixture proves that the
 # check fires: it must report exactly its lines marked `// VIOLATION:`.
