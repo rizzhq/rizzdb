@@ -3,15 +3,16 @@
 # bench bucket's copy by SHA-256 (downloaded through the gateway by scripts/bench/fetch-run.sh
 # into a temporary directory: sequential requests, one retry, then the script stops). Prints the
 # counts `compared`, `equal`, `different`, `absent` and each file that is not equal, and exits
-# non-zero unless every file is equal. The gateway answers 404 for any storage error, so a file
-# is `absent` only when its run's listing does not name it (or the gateway lists no such run).
+# non-zero unless every file is equal and at least one was compared (zero compared fails). The
+# gateway answers 404 for any storage error, so a file is `absent` only when its run's listing
+# does not name it (or the gateway lists no such run).
 #
 # Usage: scripts/bench/verify-raw.sh [LIST]
 #   LIST, if given, receives one line per compared file: `status<TAB>path<TAB>bytes`.
+#   NEXDB_BENCH_GW overrides the gateway URL (read by fetch-run.sh).
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-gw="${NEXDB_BENCH_GW:-https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app}"
 raw="$root/docs/experiments/raw"
 list="${1:-/dev/null}"
 work="$(mktemp -d)"
@@ -21,22 +22,7 @@ if [ ! -d "$raw" ]; then
   echo "verify-raw: ${raw#"$root"/} does not exist" >&2
   exit 1
 fi
-code=$(curl -s -S -o "$work/runs.json" -w '%{http_code}' "$gw/runs" 2>/dev/null) || code="curl error"
-if [ "$code" != 200 ]; then
-  sleep 2
-  code=$(curl -s -S -o "$work/runs.json" -w '%{http_code}' "$gw/runs" 2>/dev/null) || code="curl error"
-fi
-case "$code" in
-  200) ;;
-  401 | 403)
-    echo "verify-raw: $gw/runs: HTTP $code, the gateway refused the key; run on the 'nexdb' environment, whose proxy injects it (docs/bench-gcp.md)" >&2
-    exit 1
-    ;;
-  *)
-    echo "verify-raw: $gw/runs: $code after one retry" >&2
-    exit 1
-    ;;
-esac
+"$root/scripts/bench/fetch-run.sh" --runs "$work/runs.json" || exit 1
 bucket_runs=$(python3 -I -c '
 import json, sys
 for run in json.load(open(sys.argv[1]))["runs"]:
@@ -92,4 +78,8 @@ echo "compared $compared"
 echo "equal $equal"
 echo "different $different"
 echo "absent $absent"
+if [ "$compared" -eq 0 ]; then
+  echo "verify-raw: no file under ${raw#"$root"/} was compared" >&2
+  exit 1
+fi
 [ "$equal" -eq "$compared" ]
