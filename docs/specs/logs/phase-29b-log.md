@@ -202,6 +202,170 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `-D warnings`), release clippy, both documentation builds with `-D warnings`, `cargo test
     --doc --workspace`, `check-bench-plain.sh` (11 commands), `cargo tree -e features,no-dev
     … | grep -c 'testing\|verify'` = 0.
+- **2026-11-26, item 3 (`83f3d95` `run.rs`, `7d351ec` `manifest.rs`): the two splits by
+  ownership.** Each is one split commit; `scripts/check-move.py <commit>` with no flag and no
+  `Move-Rewrites:` trailer (no path needed a rewrite: every moved `super::`/`crate::` path
+  names the same item) prints **MOVE** for both (0.2 s and 0.1 s), rustfmt fallback 0. No
+  limit of the script was hit: `thread_local!` (fetch counters, under `cfg(feature =
+  "testing")`) and the plain comment above it moved as one item; the `cfg`-gated methods
+  (`chunk_offset`, `read_chunk_unaccounted`) and `cfg` fields were attributed like any other.
+  - **`run.rs` → `run.rs` + `run/{format,writer,block,handle,fetch,cursor}.rs`.** Block map
+    (12): `run.rs:52-416` → `format.rs:10-378` (34 items); `418-997` → `writer.rs:21-600`
+    (25); `1000-1148` → `handle.rs:23-171` (7); `1151-1666` → `block.rs:14-529` (24);
+    `1669-1689` → `fetch.rs:18-38` (2); `1691-1716` → `handle.rs:174-199` (3); `1738-1993` →
+    `handle.rs:202-457` (4); `1995-2091` → `fetch.rs:41-137` (5); `2093-2184` →
+    `handle.rs:459-550` (15); `2186-3109` → `fetch.rs:139-1062` (45); `3112-3132` →
+    `handle.rs:554-574` (1); `3135-3343` → `cursor.rs:11-219` (14). Retained in the parent:
+    the module docs and `struct RunHandle` (`1718-1735`). Impl headers (19), all "moved" (from
+    the line given): `impl Block` (1237), `impl<'a> EntryRef<'a>` (3158), `impl RunCursor`
+    (3229), `impl RunHandle` ×3 in `fetch.rs` (1749, 2568, 2706), `impl<'a> Touched<'a>`
+    (2850), `impl Tree` (81), `impl Origin` (161), `impl RunProps` (271), `impl Footer` (365),
+    `impl Index` (1016), `impl Seek<'_>` (1703), `impl std::fmt::Debug for RunHandle` (1737),
+    `impl RunHandle` in `handle.rs` (1749), `impl Drop for RunHandle` (3111), `impl RunOptions`
+    (455), `impl Default for RunOptions` (466), `impl RunWriter` (512). The 1749 block is
+    divided between `handle.rs` and `fetch.rs`, each with the same header; the 2568 and 2706
+    blocks moved whole. Modules (6): new `mod block` … `mod writer` (files, no attributes).
+    Module docs (8 lines): one or two `//!` lines per child.
+  - **Split rule, `run.rs`.** `RunHandle` (the one struct with divided `impl` blocks): the
+    first form, its definition stays in `run.rs`, so its 13 fields keep their visibility. Its
+    methods: `handle.rs` has `open`, `open_format`, `with_cache`, `on_drop`, `run`, `id`,
+    `name`, `tree`, `table`, `props`, `filter`, `block_count`, `metadata_bytes`, `format`,
+    `zones`, `groups`, `count_column_values`, `grouped`, the `Debug` and `Drop` impls;
+    `fetch.rs` has `block` … `block_as`, `chunk` … `get_as` (`may_contain_prefix`,
+    `may_contain` and `corrupt_block` among them) and the two later blocks (`versions_of`,
+    `get_sorted`; `get_sorted_groups`).
+  - **Visibility, `run.rs` (41 keywords, each `private` → `pub(super)`, each for a reader in
+    another file of the split; the script lists them).** `Block`'s seven fields (`keys`,
+    `key_ends`, `ts`, `values`, `encoded_len`, `charge`, `grown`) and `Values`: `fetch.rs`
+    (`group_from_chunks` builds a `Block` literal with `Values::Chunks`); `Block::search`:
+    `cursor.rs`; `block_for_cursor`: `cursor.rs`; `count_row_materialized`: `block.rs`;
+    `decode_value`: `block.rs`; `RunProps::heap_bytes`: `handle.rs` (`metadata_bytes`);
+    `put_bytes`: `writer.rs`; `get_bytes`: `block.rs`, `handle.rs`; `Footer`, its ten fields,
+    `encode`, `decode`: `writer.rs` (builds and encodes it) and `handle.rs` (decodes, reads
+    each field); `u32_at`: `block.rs`, `handle.rs`, `writer.rs`; `Index`: `run.rs` (the field
+    type of `RunHandle`); `Index.count`: `fetch.rs`, `cursor.rs`; `IndexEntry` and its four
+    fields, `Index::entry`, `search`, `search_from`: `fetch.rs`, `cursor.rs` (`IndexEntry` is
+    the return type of `entry`); `Seek::before`: `cursor.rs`, `fetch.rs`; `RunHandle::grouped`:
+    `fetch.rs`, `cursor.rs`. Each was checked to be needed: a script removed each keyword in
+    turn and kept it only where `cargo check -p nexdb-lsm` (all targets with all features;
+    the library without features; release with all features) failed or warned; one, `Index.bytes`,
+    was not needed and stayed private. Plus the six `pub use child::*` globs.
+  - **Intra-split imports, `run.rs` (46).** The six globs; and `use super::{…}` in each
+    child, every name resolving to the same `nexdb_lsm::run::X` "as in the source": `block.rs`
+    `RunValue`, `TRAILER_LEN`, `Tree`, `count_row_materialized`, `decode_value`, `get_bytes`,
+    `u32_at`; `cursor.rs` `Block`, `RunHandle`, `RunValue`, `Seek`; `fetch.rs` `Block`,
+    `RunHandle`, `RunValue`, `Seek`, `Tree`, `Values`; `handle.rs` `FOOTER_LEN`, `Footer`,
+    `MAX_BLOCK_ENTRIES`, `RUN_HEADER_LEN`, `RunHandle`, `RunProps`, `TRAILER_LEN`, `Tree`,
+    `get_bytes`, `u32_at`; `writer.rs` `DEFAULT_BLOCK_BYTES`, `DEFAULT_BLOOM_BITS_PER_KEY`,
+    `Footer`, `MAX_BLOCK_ENTRIES`, `Origin`, `RUN_HEADER_LEN`, `RunProps`, `RunValue`, `Tree`,
+    `encode_owner_value`, `encode_row_value`, `put_bytes`, `u32_at`. Each child imports the
+    other names from the paths `run.rs` imported them from; unused ones are left out.
+    **Narrowed `cfg` on imports (allowed by the import rule, which accepts only narrowing):**
+    names used only in intra-doc links are imported under `#[cfg(doc)]` (`nexdb_core::Error`
+    in `run.rs` for the module docs' `Error::StorageCorrupted`/`Error::Io`; `RunRef` in
+    `format.rs`; `crate::bloom::key_hash` in `fetch.rs`), since rustc reports an import used
+    only by a doc link as unused; `nexdb_core::Error` in `cursor.rs` is used only by a
+    `debug_assertions` check, so it is imported under `#[cfg(debug_assertions)]` (release
+    clippy flagged it otherwise).
+  - **Placed beyond the table, `run.rs`.** `DEFAULT_GROUP_ENTRIES`, `DEFAULT_GROUP_BYTES` →
+    `writer.rs` (`RunOptions`' defaults, between its struct and its `impl` in the source); `u32_at`,
+    `u64_at`, `put_bytes`, `get_bytes` → `format.rs` (encode and decode helpers); `IndexEntry` →
+    `handle.rs` (with `Index`); `ChunkMode`, `part_of` → `fetch.rs` (chunk reads and their
+    cache part); `arc_str_bytes`, `value_heap_bytes`, `materialized_heap` → `block.rs` (a
+    block's charge); `sparse_row` → `fetch.rs` (the projected reads build it); `struct
+    RunHandle` → `run.rs` (split rule above).
+  - **`manifest.rs` → `manifest.rs` + `manifest/{entries,wire,component_edit}.rs`.** Block
+    map (10): `manifest.rs:90-102` → `wire.rs:19-31` (2 items: `seal`, `check_crc`);
+    `108-450` → `entries.rs:9-351` (32); `539-698` → `wire.rs:33-192` (6); `737-943` →
+    `wire.rs:194-403` (13); `945-1006` → `entries.rs:354-415` (2); `1026-1054` →
+    `wire.rs:406-434` (1, `serialize`); `1082-1180` → `wire.rs:436-534` (1, `decode_body`);
+    `1192-1237` → `entries.rs:418-463` (1, `validate`); `1293-1604` →
+    `component_edit.rs:13-324` (5); `1607-1641` → `entries.rs:466-500` (1, `check_lsm_shape`).
+    Impl headers (11): moved `impl std::fmt::Display for LsmTreeKind` (1375), `impl
+    ComponentEdit` (1430), `impl Default for LsmTree` (163), `impl LsmTree` (171), `impl
+    IndexTreeState` (219), `impl LsmEntry` (238), `impl TableComponent` (346), `impl RepKey`
+    (391), `impl DerivedState` (438); **repeated** `impl ManifestV2` in `entries.rs` and
+    `wire.rs` (both from the block at 1008). Modules (3): new `mod component_edit`, `mod
+    entries`, `mod wire` (files, no attributes); `mod edit;`, its `pub use edit::{…}` and
+    `#[cfg(test)] mod tests;` stay unchanged in the parent. Module docs (5 lines).
+  - **Split rule, `manifest.rs`.** `ManifestV2` (the one struct with a divided `impl`
+    block): the first form, its definition stays in `manifest.rs`, no field changes. The
+    parent keeps `decode_outcome` (block 504) and, of the block at 1008, `encode`, `decode`,
+    `decode_checked`, `check`, `min_replay_from`, `max_replay_from`, `persisted_derived`,
+    `files`; `wire.rs` has `serialize`, `decode_body`; `entries.rs` `validate`.
+  - **Visibility, `manifest.rs` (19 keywords, `private` → `pub(super)`).** `RepKey::encode`,
+    `RepKey::decode`: `wire.rs` (`put_derived`, `get_derived`, `unsupported_entry_kind`) and
+    `edit.rs`; `check_component`, `check_lsm_shape`: `component_edit.rs` (`ComponentEdit::apply`);
+    `validate`: `manifest.rs` (`encode`, `check`) and `wire.rs` (`decode_body`); `check_crc`,
+    `decode_v8`, `serialize`: `manifest.rs`; `seal`, `put_entry`: `tests.rs` (through its `use
+    super::*`); `unsupported_entry_kind`, `put_file_ref`, `get_file_ref`, `put_run`, `get_run`,
+    `put_component`, `get_component`, `put_derived`, `get_derived`: `edit.rs` (its existing
+    `use super::{…}`, unchanged). Checked the same way (all targets with all features, the
+    library alone, release): `decode_body` was not needed and stayed private. Plus two `pub use
+    child::*` globs. **Interpretation:** `wire.rs` has no `pub` item, so `pub use wire::*`
+    draws rustc's "glob import doesn't reexport anything with visibility `pub`" (an
+    `unused_imports` warning, an error under `-D warnings`); the parent has a private `use
+    wire::*;` instead, which reaches the same names in `manifest`, `edit.rs` and `tests.rs` (a
+    `pub use` glob would re-export them at `pub(super)` reach, the same).
+  - **Intra-split imports, `manifest.rs` (46).** The three globs; `component_edit.rs`
+    `IndexTreeState`, `LsmTree`, `MAX_LSM_LEVELS`, `RunRef`, `TableComponent`,
+    `check_component`, `check_lsm_shape`, and `LsmEntry` under `#[cfg(doc)]` (an intra-doc link
+    to `LsmEntry::merge_indexes`); `entries.rs` `LsmTreeKind`, `MAX_LSM_LEVELS`, `ManifestV2`,
+    `REP_RETIRED_PROJECTION`; `wire.rs` 30 names (`DERIVED_STATE_REBUILD_REQUIRED`,
+    `DerivedEntry`, `DerivedState`, `EDIT_HEADER_LEN`, `ENTRY_KIND_VERSION`, `EditDecodeError`
+    → `manifest::edit::EditDecodeError`, `FIXED_LEN`, `FullStateEntry`, `IndexTreeEntry`,
+    `IndexTreeState`, the six `KIND_*`, `LsmEntry`, `LsmTree`, `MANIFEST_V8_MAGIC`,
+    `MAX_LSM_LEVELS`, `MIN_RUN_REF_LEN`, `ManifestDecode`, `ManifestEdit` →
+    `manifest::edit::ManifestEdit`, `ManifestV2`, `REP_RETIRED_PROJECTION`, `RepKey`,
+    `RunRef`, `SALT_AT`, `SystemEntry`, `TableComponent`, `parse_manifest_name`), each "as in
+    the source". The rehearsal's hazard recurred and was caught as predicted: before
+    `entries.rs` imported `REP_RETIRED_PROJECTION`, `RepKey::decode`'s arm was a binding
+    (rustc: unused variable, unreachable patterns). `tests.rs` reads the parent's `IndexId`,
+    `Reader` and `Writer` imports through `use super::*`; the parent's library code no longer
+    uses them, so the parent imports them under `#[cfg(test)]` (no test file changed).
+  - **Placed beyond the table, `manifest.rs`.** All constants (`MANIFEST_V8_MAGIC` through
+    `MIN_RUN_REF_LEN`, public and private) stay in the parent with the magic: they are shared by
+    `wire.rs`, `entries.rs` (`MAX_LSM_LEVELS`), `component_edit.rs`, `edit.rs` and the parent,
+    and children read the parent's private items without a visibility change; `parse_number`
+    with the names; the "Format 2" and "Edits" banner comments; `snapshot_frame_len`,
+    `newer_binary`, `edit_frame_at`, `unsupported_entry`, `unsupported_entry_kind`, `put_entry`
+    → `wire.rs` (frame and entry decoding); `check_lsm_shape` → `entries.rs` (a `check_*`;
+    its only caller is `ComponentEdit::apply`).
+  - **ADRs citing the files by path or line (`grep docs/adr/`):** 0029 (`run.rs:63`, `Tree`)
+    and 0036 (`manifest.rs:1229`, `1229-1295`, `ComponentEdit`), each a dated one-line note in
+    its split's commit (the script prints both as the non-`.rs` diff). No other ADR cites
+    either file.
+  - **Test names.** `cargo nextest list --workspace` at `3ca6bc0` and after each split: 1 335
+    lines, identical (`diff` empty). No test file changed. `.config/nextest.toml` names no
+    path of these files; `count-lines.sh` unchanged (no new test file; its
+    `manifest/tests.rs` and `manifest/edit_tests.rs` entries still resolve).
+  - **Line count** (`count-lines.sh`, production / support / test). Before (`3ca6bc0`):
+    `nexdb-log` 8 090 / 1 147 / 12 711, `nexdb-lsm` 9 278 / 0 / 8 028, total 57 243 / 2 821 /
+    68 776. After `83f3d95`: `nexdb-lsm` 9 348 (+70), total 57 313. After `7d351ec`:
+    `nexdb-log` 8 129 (+39), total 57 352 / 2 821 / 68 776; tests and support unchanged. The
+    +70: 52 import lines (the children's `use` blocks and four `#[cfg]` attributes, minus the
+    parent's pruned ones), 6 `mod` and 6 `pub use` lines, 2 for the repeated `impl RunHandle`
+    header and brace, 4 from rustfmt re-wrapping `decode_value`'s signature after `pub(super)`.
+    The +39: 27 import lines (two `#[cfg(test)]` and one `#[cfg(doc)]` among them, and the
+    private `use wire::*`), 3 `mod` and 2 `pub use` lines, 4 for two repeated `impl ManifestV2` headers and braces, 3 from re-wrapping
+    `get_derived`'s signature (counted by stripping `use`/`mod` lines: bodies 2 610 → 2 616
+    and 1 207 → 1 214).
+  - **Checks, local only.** On each split: fmt, clippy (`--all-targets`; `--lib --bins`;
+    `--all-targets --release`), `check-disallowed.sh`, `cargo nextest run --workspace
+    --profile ci --no-fail-fast` (1 279 run; on `83f3d95`
+    `eshop_paced_analytics_skips_above_its_capacity` failed once and passed alone, the known
+    load-sensitive test; on `7d351ec` all passed), both documentation builds with `-D
+    warnings`, the loom command of `AGENTS.md` (43: `nexdb-lsm` 3, `nexdb-txn` 40),
+    `cargo nextest run --no-fail-fast -p nexdb-lsm -p nexdb-log` (425 passed, 1 skipped) and
+    `-E 'binary(recovery_v2) | binary(crash_loop)'` (69 passed).
+  - **Crash campaign** after both splits, `scripts/crash-campaign.sh 3100` (on `01d8010`, which
+    holds both; its sources are those of `7d351ec`), `summary.txt`:
+    ```text
+    crash campaign: seeds 3100-3149 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
+    binary: nexdb-experiment, profile release-checked, commit 01d801067f97562bc725ab4e4c3fa2100472de62
+    status: complete
+    runs: 300, passed: 300, failed: 0, elapsed: 410 s
+    ```
 
 ## Review log
 
