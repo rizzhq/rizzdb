@@ -229,9 +229,10 @@ the median of three runs at one commit, bound gates in every run, ratio gates wi
 P2's spend from billing is 127.50 Kč (≈ $5.6) for all of P2, under the user's ≈ $20 limit
 ([brief](p2-review-brief.md#spend)); the estimate had been ≈ $6.7–10.8, so P3 estimates should
 use ≈ $0.11 per machine-hour of Compute plus the fixed services.
-P3 has eight phases; a proposal is to keep P2's limits (≤ ≈ $5
-per launch, a total the user sets) with a cap per phase in each spec. The total is an
-[open question](#open-questions).
+**Decided (P2 row 65):** P3 total ≤ ≈ $15 (≈ 340 Kč), ≤ ≈ $5 per launch, a cap per phase in each
+spec; the coordinator stops and asks before the spend would pass 75 % of the P3 total. Expected
+≈ 40–60 machine-hours, ≈ 150–250 Kč. Spend is reported from the `run.log`s and checked by the
+user against the project-filtered billing report at the P3 review.
 
 ## Later (P4)
 
@@ -261,7 +262,7 @@ For the joint review:
    for approval before the first measurement; the D3 design choices (questions 6–8) are decided
    at the joint review; a short status for the user after Phase 31, before the join and SQL.
    **P3 does not start until the user says so.**
-3. **Budget:** the P3 total and the per-launch limit.
+3. **Budget:** decided (P2 row 65): ≤ ≈ $15 in total, ≤ ≈ $5 per launch; [Budget](#budget).
 4. **Targets the user sets:** criterion 3's factor for the joins and whether Q2/Q3 keep ≤ 3 ×;
    criterion 4's fixed-cost factor; criterion 5's network targets; or
    should Phase 28 set them by rules fixed before its runs, as Phase 18 did?
