@@ -10,7 +10,9 @@ use crate::codec::{
     CATALOG_KIND_VERSION_2, FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record,
     encode_record,
 };
-use crate::probe::{Phase, PhaseProbe, mark};
+use crate::probe::Phase;
+#[cfg(feature = "testing")]
+use crate::probe::{PhaseProbe, mark};
 use crate::record::Record;
 use crate::vfs::{SyncHandle, Vfs, VfsFile};
 
@@ -879,6 +881,7 @@ pub struct WalWriter {
     appended_through: Timestamp,
     /// The size new segments are preallocated to (`None`: not preallocated).
     preallocate: Option<u64>,
+    #[cfg(feature = "testing")]
     probe: Option<PhaseProbe>,
     shared: Arc<WalShared>,
     /// Encoded frame bytes appended since this writer was created (Phase 13b: the checkpoint
@@ -910,9 +913,8 @@ impl WalWriter {
         vfs: Arc<dyn Vfs>,
         first_commit_ts: Timestamp,
         segment_size: u64,
-        probe: Option<PhaseProbe>,
     ) -> Result<Self> {
-        Self::create_with(vfs, first_commit_ts, segment_size, probe, false)
+        Self::create_with(vfs, first_commit_ts, segment_size, false)
     }
 
     /// [`WalWriter::create`]; with `preallocate` (Phase 20 exit 6) every segment it creates is
@@ -923,7 +925,6 @@ impl WalWriter {
         vfs: Arc<dyn Vfs>,
         first_commit_ts: Timestamp,
         segment_size: u64,
-        probe: Option<PhaseProbe>,
         preallocate: bool,
     ) -> Result<Self> {
         let preallocate = preallocate.then_some(segment_size);
@@ -959,7 +960,8 @@ impl WalWriter {
             frames: 0,
             appended_through: before,
             preallocate,
-            probe,
+            #[cfg(feature = "testing")]
+            probe: None,
             shared,
             appended: Arc::default(),
             last: LastWrite::default(),
@@ -984,10 +986,21 @@ impl WalWriter {
     }
 
     /// Replaces the phase probe.
+    #[cfg(feature = "testing")]
     #[must_use]
     pub fn with_probe(mut self, probe: Option<PhaseProbe>) -> Self {
         self.probe = probe;
         self
+    }
+
+    /// Records `phase` in the phase probe, if one is set (empty without the `testing`
+    /// feature).
+    #[inline]
+    fn mark(&self, phase: Phase) {
+        #[cfg(feature = "testing")]
+        mark(self.probe.as_ref(), phase);
+        #[cfg(not(feature = "testing"))]
+        let _ = phase;
     }
 
     /// Whether an earlier failure (a write, or a sync through any sync point) permanently
@@ -1175,7 +1188,7 @@ impl WalWriter {
         let rollover = self.frames > 0 && self.len + framed_len > self.segment_size;
         let mut synced = Duration::ZERO;
         if rollover {
-            mark(self.probe.as_ref(), Phase::Rollover);
+            self.mark(Phase::Rollover);
             // The old segment is synced before the new one exists (decision 5: a tear can then
             // only be in the last segment).
             synced = self
@@ -1185,7 +1198,7 @@ impl WalWriter {
         }
         // Framed after a rollover: the CRC carries the salt of the segment it goes into.
         let framed = self.header.frame(payload, self.synced_through());
-        mark(self.probe.as_ref(), Phase::Append);
+        self.mark(Phase::Append);
         self.file.append(&framed)?;
         self.last = LastWrite {
             sync: synced,
@@ -1431,7 +1444,7 @@ mod tests {
     fn appended_bytes_count_encoded_frames() {
         let vfs = SimVfs::new(3);
         let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
-        let mut w = WalWriter::create(shared, Timestamp::new(1), 300, None).unwrap();
+        let mut w = WalWriter::create(shared, Timestamp::new(1), 300).unwrap();
         let counter = w.appended_counter();
         let mut expected = 0;
         for ts in 1..=6 {
@@ -1459,8 +1472,8 @@ mod tests {
 
     fn setup(segment_size: u64, n: u64) -> (SimVfs, WalWriter) {
         let vfs = SimVfs::new(1);
-        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), segment_size, None)
-            .unwrap();
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), segment_size).unwrap();
         for ts in 1..=n {
             w.append(&rec(ts, 100)).unwrap();
         }
@@ -1491,8 +1504,7 @@ mod tests {
     #[test]
     fn unsynced_appends_and_sync_points() {
         let vfs = SimVfs::new(2);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         assert_eq!(
             (w.appended_through(), w.synced_through()),
             (Timestamp::ZERO, Timestamp::ZERO)
@@ -1534,7 +1546,7 @@ mod tests {
     #[test]
     fn rollover_syncs_the_old_segment_first() {
         let vfs = SimVfs::new(4);
-        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 400, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 400).unwrap();
         let mut ts = 1;
         while list_segments(&vfs).unwrap().len() < 2 {
             w.append_unsynced(&rec(ts, 100)).unwrap();
@@ -1565,8 +1577,7 @@ mod tests {
     /// unsynced group), and returns the file system and the segment's name.
     fn group(n: u64, synced: u64) -> (SimVfs, String) {
         let vfs = SimVfs::new(9);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         for ts in 1..=n {
             w.append_unsynced(&rec(ts, 600)).unwrap();
             if ts == synced {
@@ -1649,8 +1660,7 @@ mod tests {
             vfs.overwrite(name, data);
         };
         let vfs = SimVfs::new(13);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         for ts in 1..=3 {
             w.append_unsynced(&rec(ts, 10)).unwrap();
         }
@@ -1665,8 +1675,7 @@ mod tests {
         );
         // The same group, then a clean close: the segment is no longer the last one.
         let vfs = SimVfs::new(13);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         for ts in 1..=3 {
             w.append_unsynced(&rec(ts, 10)).unwrap();
         }
@@ -1760,8 +1769,7 @@ mod tests {
         let vfs = SimVfs::new(17);
         let size = 800;
         let mut w =
-            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
-                .unwrap();
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, true).unwrap();
         let first = list_segments(&vfs).unwrap()[0].1.clone();
         assert_eq!(
             vfs.durable_content(&first).unwrap().len(),
@@ -1821,8 +1829,7 @@ mod tests {
         let size = 800;
         let vfs = SimVfs::new(23);
         let mut w =
-            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
-                .unwrap();
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, true).unwrap();
         let maker = w.spare_maker().unwrap();
         assert!(maker.needed());
         assert!(maker.make().unwrap());
@@ -1860,8 +1867,8 @@ mod tests {
         // A leftover spare is removed by the next writer.
         assert!(maker.make().unwrap());
         drop(w);
-        let w = WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(ts), size, None, true)
-            .unwrap();
+        let w =
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(ts), size, true).unwrap();
         assert!(
             !vfs.list()
                 .unwrap()
@@ -1873,7 +1880,7 @@ mod tests {
         let run = |halt: Option<u64>| {
             let vfs = SimVfs::new(29);
             let mut w =
-                WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
+                WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, true)
                     .unwrap();
             for ts in 1..=3 {
                 w.append(&rec(ts, 100)).unwrap();
@@ -1912,8 +1919,7 @@ mod tests {
         let size = 800;
         let vfs = SimVfs::new(37);
         let mut w =
-            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
-                .unwrap();
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, true).unwrap();
         let maker = w.spare_maker().unwrap();
         let spares = |vfs: &SimVfs| {
             vfs.list()
@@ -1942,8 +1948,7 @@ mod tests {
         // A spare whose rename fails (removed behind the writer's back) is dropped.
         let vfs = SimVfs::new(41);
         let mut w =
-            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
-                .unwrap();
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, true).unwrap();
         assert!(w.spare_maker().unwrap().make().unwrap());
         let name = vfs
             .list()
@@ -1970,8 +1975,7 @@ mod tests {
     fn torn_group_in_an_earlier_segment_is_corruption() {
         let (vfs, name) = group(3, 1);
         tear(&vfs, &name, 1);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20).unwrap();
         w.append(&rec(4, 10)).unwrap();
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
@@ -1984,8 +1988,7 @@ mod tests {
     #[test]
     fn no_durable_rise_after_a_sync_failure() {
         let vfs = SimVfs::new(3);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         w.append(&rec(1, 10)).unwrap();
         w.append_unsynced(&rec(2, 10)).unwrap();
         let earlier = w.sync_point().unwrap();
@@ -2028,8 +2031,7 @@ mod tests {
                 );
                 // Covered by the replay start, it is skipped unread.
                 let mut w =
-                    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(3), 1 << 20, None)
-                        .unwrap();
+                    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(3), 1 << 20).unwrap();
                 w.append(&rec(3, 10)).unwrap();
                 assert_eq!(
                     timestamps(&read_wal(&vfs, Timestamp::new(2)).unwrap()),
@@ -2236,7 +2238,7 @@ mod tests {
     #[test]
     fn oversized_frame_goes_alone_into_an_empty_segment() {
         let vfs = SimVfs::new(1);
-        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 256, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 256).unwrap();
         w.append(&rec(1, 1000)).unwrap();
         w.append(&rec(2, 1000)).unwrap();
         assert_eq!(list_segments(&vfs).unwrap().len(), 2);
@@ -2393,16 +2395,14 @@ mod tests {
     #[test]
     fn records_must_be_dense_within_a_segment() {
         let vfs = SimVfs::new(1);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         w.append(&rec(1, 10)).unwrap();
         w.append(&rec(1, 10)).unwrap(); // duplicate timestamp
         assert!(
             matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::WalCorrupted { reason, .. }) if reason.contains("expected"))
         );
         let vfs = SimVfs::new(1);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20).unwrap();
         w.append(&rec(1, 10)).unwrap();
         w.append(&rec(3, 10)).unwrap(); // gap
         assert!(read_wal(&vfs, Timestamp::ZERO).is_err());
@@ -2829,7 +2829,7 @@ mod tests {
             salts(&{
                 let vfs = SimVfs::new(2);
                 let mut w =
-                    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 400, None).unwrap();
+                    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 400).unwrap();
                 for ts in 1..=10 {
                     w.append(&rec(ts, 100)).unwrap();
                 }
@@ -2844,12 +2844,12 @@ mod tests {
             vfs: sim.clone(),
             values: std::sync::Mutex::new(vec![5, 5, 5, 6, 6, 6, 7]),
         });
-        let mut w = WalWriter::create(vfs.clone(), Timestamp::new(1), 200, None).unwrap();
+        let mut w = WalWriter::create(vfs.clone(), Timestamp::new(1), 200).unwrap();
         w.append(&rec(1, 100)).unwrap();
         w.append(&rec(2, 100)).unwrap(); // rollover
         assert_eq!(salts(&sim), vec![5, 6]);
         drop(w);
-        WalWriter::create(vfs.clone(), Timestamp::new(3), 200, None).unwrap();
+        WalWriter::create(vfs.clone(), Timestamp::new(3), 200).unwrap();
         assert_eq!(salts(&sim), vec![5, 6, 7]);
         assert!(vfs.values.lock().unwrap().is_empty());
     }
@@ -2869,8 +2869,7 @@ mod tests {
         let vfs = SimVfs::new(1);
         let first = p0(&vfs, &[rec(1, 10), rec(2, 10)]);
         p0(&vfs, &[rec(3, 10)]);
-        let mut w =
-            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20, None).unwrap();
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20).unwrap();
         w.append(&rec(4, 10)).unwrap();
         w.append(&rec(5, 10)).unwrap();
         let e = read_wal(&vfs, Timestamp::ZERO).unwrap_err();
@@ -3205,7 +3204,7 @@ mod review_b4_tests {
         let files = snapshot(vfs);
         let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
         assert!(matches!(
-            crate::checkpoint::bootstrap(Arc::clone(&shared), None).map(|_| ()),
+            crate::checkpoint::bootstrap(Arc::clone(&shared)).map(|_| ()),
             Err(Error::DatabaseExists)
         ));
         assert_eq!(snapshot(vfs), files, "create removed nothing");

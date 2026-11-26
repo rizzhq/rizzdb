@@ -1,5 +1,8 @@
-//! Test instrumentation: which protocol step the durable layer is in.
+//! Test instrumentation: which protocol step the durable layer is in. The probe itself is
+//! compiled only with the `testing` feature (Phase 29a); the durable layer's call sites go
+//! through `#[inline]` helpers that are empty without it.
 
+#[cfg(feature = "testing")]
 use std::sync::{Arc, Mutex};
 
 /// A protocol step, recorded when the step starts and kept until the next step starts, so a test
@@ -33,9 +36,11 @@ pub enum Phase {
 }
 
 /// Shared cell updated by the durable layer; `None` in production.
+#[cfg(feature = "testing")]
 #[derive(Clone, Debug, Default)]
 pub struct PhaseProbe(Arc<Mutex<Phase>>);
 
+#[cfg(feature = "testing")]
 impl PhaseProbe {
     /// The last recorded phase.
     pub fn get(&self) -> Phase {
@@ -55,6 +60,7 @@ impl PhaseProbe {
 }
 
 /// Records `phase` if a probe is configured.
+#[cfg(feature = "testing")]
 pub(crate) fn mark(probe: Option<&PhaseProbe>, phase: Phase) {
     if let Some(p) = probe {
         p.set(phase);

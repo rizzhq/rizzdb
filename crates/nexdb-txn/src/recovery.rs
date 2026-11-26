@@ -616,7 +616,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
-    let checkpointer = plan.checkpointer(vfs.clone(), None);
+    let checkpointer = plan.checkpointer(vfs.clone());
     let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     let manifest = std::sync::Mutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;

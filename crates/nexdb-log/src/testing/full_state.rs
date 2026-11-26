@@ -414,7 +414,7 @@ pub fn recover_full_state(
 ) -> Result<FullRecovery> {
     mark(probe, Phase::RecoveryRead);
     let mut plan = plan(vfs)?;
-    let mut checkpointer = plan.checkpointer(vfs.clone(), None);
+    let mut checkpointer = plan.checkpointer(vfs.clone());
     let mut target = FullStateTarget::open(&mut plan, vfs.as_ref())?;
     let leased = extend_lease_before_replay(&plan, &mut checkpointer, None)?;
     let replayed = replay(vfs.as_ref(), &mut plan, &mut target, policy)?;

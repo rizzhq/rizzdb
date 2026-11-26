@@ -107,7 +107,7 @@ impl Fixture {
     fn with_def(config: LsmConfig, def: TableDef) -> Self {
         let sim = SimVfs::new(7);
         let vfs: Arc<dyn Vfs> = Arc::new(sim.clone());
-        let checkpointer = nexdb_log::checkpoint::bootstrap(vfs.clone(), None).unwrap();
+        let checkpointer = nexdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
         let env = LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config);
         let locks = Arc::new(LockStats::new(false));
         let lsm = LsmAuthority::new(def.clone(), ts(0), 0, &config, env.clone(), locks.clone())

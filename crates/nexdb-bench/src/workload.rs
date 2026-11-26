@@ -563,7 +563,6 @@ pub fn engine_config(
         lsm: bench_lsm(),
         durable: nexdb_log::DurableConfig {
             segment_size: 4 << 20,
-            phase_probe: None,
             ..nexdb_log::DurableConfig::default()
         },
         stream_capacity: 65_536,

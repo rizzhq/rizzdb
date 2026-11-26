@@ -10,7 +10,7 @@ use nexdb_core::{
 
 use crate::record::{CatalogChange, MutationOp, Record, RowMutation};
 
-/// One table's meta state: everything of a [`crate::TableState`] except its rows.
+/// One table's meta state: everything of a `crate::TableState` except its rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableMeta {
     /// Definition.
@@ -26,7 +26,7 @@ pub struct TableMeta {
 /// Validation keeps every record rule that needs no rows (dense `commit_ts`, catalog version,
 /// the catalog-record rules, known tables, non-empty strictly sorted mutations,
 /// `check_row`). The row-level rules (delete of a missing row, changed or duplicate primary
-/// key) are checked only by [`crate::DurableState`]: at recovery, by the shadow validator and
+/// key) are checked only by `crate::DurableState`: at recovery, by the shadow validator and
 /// by the test support's `MirroredDurable` (ADR 0017 amendment 8).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DurableMeta {
@@ -83,7 +83,8 @@ impl CatalogLifecycle {
         }
     }
 
-    /// Lifecycle changes recorded (each one a DDL statement).
+    /// Lifecycle changes recorded (each one a DDL statement; `DurableState`'s only).
+    #[cfg(feature = "testing")]
     pub(crate) fn len(&self) -> usize {
         self.index_ready.len() + self.index_dropped.len()
     }
@@ -250,7 +251,7 @@ fn check_patch(def: &TableDef, slots: &[(ColumnId, Value)]) -> Result<(), String
     Ok(())
 }
 
-/// The meta rules shared by [`DurableMeta::validate`] and [`crate::DurableState::validate`].
+/// The meta rules shared by [`DurableMeta::validate`] and `crate::DurableState::validate`.
 pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<(), String> {
     let ts = record.commit_ts();
     let expected = view.visible_ts().next();

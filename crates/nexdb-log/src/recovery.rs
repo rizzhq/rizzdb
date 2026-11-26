@@ -1,7 +1,7 @@
 //! Recovery v2 (ADR 0002, 0012, 0018; Phase 13a spec, "Recovery v2").
 //!
 //! `nexdb-log` plans and replays; the caller (the engine, or the test support's
-//! `MirroredDurable` through [`FullStateTarget`]) opens the components and re-persists:
+//! `MirroredDurable` through `FullStateTarget`) opens the components and re-persists:
 //!
 //! 1. [`plan`]: choose the newest valid manifest, load and verify the system component, check
 //!    the table and derived entries against the catalog history, read pending loss reports. A
@@ -23,15 +23,21 @@ use nexdb_core::{Error, Key, Result, Row, RowId, TableDef, TableId, Timestamp, T
 
 use crate::checkpoint::{Checkpointer, holds_data};
 use crate::codec::{Reader, Writer};
-use crate::components::{TableFileReader, read_system_file};
+#[cfg(feature = "testing")]
+use crate::components::TableFileReader;
+use crate::components::read_system_file;
 use crate::files::{FILE_ID_LEASE, corrupted, parse_file_name};
 use crate::history::CatalogHistory;
+#[cfg(feature = "testing")]
+use crate::manifest::TableComponent;
 use crate::manifest::{
-    ManifestV2, RepKey, TableComponent, manifest_name, newest_valid_manifest, parse_manifest_name,
+    ManifestV2, RepKey, manifest_name, newest_valid_manifest, parse_manifest_name,
 };
 use crate::meta::DurableMeta;
-use crate::probe::{Phase, PhaseProbe, mark};
+#[cfg(feature = "testing")]
+use crate::probe::{Phase, mark};
 use crate::record::{CatalogChange, CommitRecord, Record};
+#[cfg(feature = "testing")]
 use crate::state::{DurableState, TableState};
 use crate::vfs::Vfs;
 use crate::wal::{
@@ -180,7 +186,7 @@ pub fn patch_image(def: &TableDef, base: &Row, slots: &[(nexdb_core::ColumnId, V
 
 /// The row reads of [`validate_commit_rows`]: a table's state at `ts − 1` (every table the
 /// record applies to has had every record below `ts` applied). Implemented by
-/// [`DurableState`] (its live rows) and by the engine's replay target (its authorities).
+/// `DurableState` (its live rows) and by the engine's replay target (its authorities).
 pub trait RowLookup {
     /// The read error (`Infallible` for an in-memory state; 13b's reads may fail).
     type Error;
@@ -227,7 +233,7 @@ pub trait RowLookup {
 /// no duplicate primary key, where a key freed by a delete in the record may be inserted by
 /// another of its mutations and two puts of one new key are a duplicate (naming the second).
 /// The meta rules must have passed. The one implementation shared by
-/// [`DurableState::validate`], the [`FullStateTarget`] and the engine's replay target, so their
+/// `DurableState::validate`, the `FullStateTarget` and the engine's replay target, so their
 /// verdicts are identical.
 ///
 /// Phase 22 (ADR 0027): a patch needs a live row (else "patch of a missing row") whose version
@@ -343,7 +349,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
     Ok(Ok(ResolvedRows { prevs, images }))
 }
 
-/// The receiver of replayed records: the engine's authorities, or a [`FullStateTarget`].
+/// The receiver of replayed records: the engine's authorities, or a `FullStateTarget`.
 ///
 /// **Routing** (Phase 14 spec, "Replay routing"): a commit record at `ts` is validated iff
 /// some mutation's table has `replay_from < ts`, and applied iff that holds or some
@@ -356,7 +362,7 @@ pub trait ReplayTarget {
 
     /// The lowest `replay_from` of the persisted derived components (indexes loaded from
     /// kind 5 entries) over `table`, if any (Phase 14). The default, `None`, is for
-    /// targets without derived components ([`FullStateTarget`], test targets).
+    /// targets without derived components (`FullStateTarget`, test targets).
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
         let _ = table;
         None
@@ -473,8 +479,8 @@ impl RecoveryPlan {
     /// The checkpointer recovery and the process continue with: based on the chosen manifest
     /// with allocations above every id on disk. The kept manifests are never deleted by it. It
     /// deletes nothing before its first install.
-    pub fn checkpointer(&self, vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Checkpointer {
-        let mut c = Checkpointer::recovered(vfs, self.manifest.clone(), &self.names, probe);
+    pub fn checkpointer(&self, vfs: Arc<dyn Vfs>) -> Checkpointer {
+        let mut c = Checkpointer::recovered(vfs, self.manifest.clone(), &self.names);
         c.set_kept_manifests(self.kept_manifests.iter().cloned());
         c
     }
@@ -1158,7 +1164,6 @@ pub fn finish(
         vfs.clone(),
         replayed.visible_ts.next(),
         segment_size,
-        None,
         preallocate,
     )?;
     // Phase 26: cleanup deletes covered segments from the writer's list, never listing.
@@ -1166,12 +1171,15 @@ pub fn finish(
 
     if wrote_manifest && !newer_manifest_exists {
         // Reported as the recovery's cleanup, not as a checkpoint's.
+        #[cfg(feature = "testing")]
         let probe = checkpointer.take_probe();
+        #[cfg(feature = "testing")]
         mark(probe.as_ref(), Phase::RecoveryCleanup);
         checkpointer.cleanup();
         // P0 checkpoints and `.tmp` files of recovery's listing (no runtime cleanup lists).
         let _ = checkpointer.remove_leftovers(&names);
         report.orphans_deleted = checkpointer.remove_orphans().unwrap_or_default();
+        #[cfg(feature = "testing")]
         checkpointer.set_probe(probe);
     } else {
         report.orphans_kept = checkpointer.orphans().unwrap_or_default();
@@ -1219,12 +1227,14 @@ fn quarantine(vfs: &dyn Vfs, first_lost: Timestamp, from_segment: Timestamp) -> 
 /// every table's rows in memory, each table with its component's replay point. Validation is
 /// [`DurableState::validate`]'s row-level part restricted to the tables whose `replay_from` is
 /// below the record (the state of those tables is exactly at `ts − 1` then).
+#[cfg(feature = "testing")]
 #[derive(Debug)]
 pub struct FullStateTarget {
     state: DurableState,
     replay_from: BTreeMap<TableId, Timestamp>,
 }
 
+#[cfg(feature = "testing")]
 impl FullStateTarget {
     /// Loads the components of `plan`: streams every full-state table file
     /// ([`TableFileReader`], file and row checks, primary key uniqueness here).
@@ -1317,6 +1327,7 @@ impl FullStateTarget {
     }
 }
 
+#[cfg(feature = "testing")]
 impl ReplayTarget for FullStateTarget {
     fn replay_from(&self, table: TableId) -> Option<Timestamp> {
         self.replay_from.get(&table).copied()

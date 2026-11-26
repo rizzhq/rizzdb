@@ -15,7 +15,13 @@ crc32c.workspace = true
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
+# Phase 29a (criterion 4): the test hooks (`set_fetch_search`, `rows_materialized`) are compiled
+# only with this feature; this crate's tests get it through the dev-dependency on itself.
+[features]
+testing = []
+
 [dev-dependencies]
+nexdb-lsm = { path = ".", features = ["testing"] }
 nexdb-model.workspace = true
 proptest.workspace = true
 rand.workspace = true

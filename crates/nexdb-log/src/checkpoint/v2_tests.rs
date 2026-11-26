@@ -203,7 +203,7 @@ fn assert_exact(vfs: &dyn Vfs, m: &ManifestV2) {
 /// deletes segments from the writer's list, never listing).
 fn segments(vfs: &SimVfs, at: &[u64]) -> SegmentList {
     for &t in at {
-        WalWriter::create(shared(vfs), ts(t), 1 << 20, None).unwrap();
+        WalWriter::create(shared(vfs), ts(t), 1 << 20).unwrap();
     }
     vfs.sync_dir().unwrap();
     SegmentList::new(list_segments(vfs).unwrap())
@@ -306,7 +306,7 @@ impl Vfs for FaultVfs {
 #[test]
 fn bootstrap_writes_an_empty_system_file_and_manifest_1() {
     let vfs = SimVfs::new(1);
-    let c = bootstrap(shared(&vfs), None).unwrap();
+    let c = bootstrap(shared(&vfs)).unwrap();
     let sys = file_name(FileId(1), FileKind::System);
     assert_eq!(vfs.list().unwrap(), vec![sys.clone(), manifest_name(1)]);
     let m = v2(&vfs);
@@ -336,7 +336,7 @@ fn bootstrap_writes_an_empty_system_file_and_manifest_1() {
             .all(|n| vfs.durable_content(n).is_some())
     );
     assert!(matches!(
-        bootstrap(shared(&vfs), None),
+        bootstrap(shared(&vfs)),
         Err(Error::DatabaseExists)
     ));
 }
@@ -352,7 +352,7 @@ fn bootstrap_removes_leftovers_but_not_data() {
         .unwrap();
     vfs.create(&checkpoint_name(Timestamp::ZERO)).unwrap();
     assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap());
-    bootstrap(shared(&vfs), None).unwrap();
+    bootstrap(shared(&vfs)).unwrap();
     assert_eq!(
         vfs.list().unwrap(),
         vec![file_name(FileId(1), FileKind::System), manifest_name(1)]
@@ -364,7 +364,7 @@ fn bootstrap_removes_leftovers_but_not_data() {
         vfs.create(&file_name(FileId(2), kind)).unwrap();
         assert!(holds_data(&vfs, &vfs.list().unwrap()).unwrap(), "{kind:?}");
         assert!(matches!(
-            bootstrap(shared(&vfs), None),
+            bootstrap(shared(&vfs)),
             Err(Error::DatabaseExists)
         ));
     }
@@ -380,7 +380,7 @@ fn holds_data_ignores_lock() {
     synth_file(&vfs, FileKind::System, FileId(1), 0).unwrap();
     vfs.create(&checkpoint_name(Timestamp::ZERO)).unwrap();
     assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap());
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     assert_eq!(
         vfs.list().unwrap(),
         vec![
@@ -404,20 +404,20 @@ fn holds_data_ignores_lock() {
 fn bootstrap_crash_at_every_operation_is_a_database_or_leftovers() {
     let total = {
         let vfs = SimVfs::new(1);
-        bootstrap(shared(&vfs), None).unwrap();
+        bootstrap(shared(&vfs)).unwrap();
         vfs.ops()
     };
     for k in 0..total {
         let vfs = SimVfs::new(1);
         vfs.halt_after(k);
-        assert!(bootstrap(shared(&vfs), None).is_err());
+        assert!(bootstrap(shared(&vfs)).is_err());
         let crashed = vfs.crash(k);
         let names = crashed.list().unwrap();
         if newest_valid_manifest(&crashed, &names).unwrap().is_some() {
             assert_files_verify(&crashed, &v2(&crashed));
         } else {
             assert!(!holds_data(&crashed, &names).unwrap(), "op {k}");
-            bootstrap(shared(&crashed), None).unwrap();
+            bootstrap(shared(&crashed)).unwrap();
         }
     }
 }
@@ -429,7 +429,7 @@ fn bootstrap_crash_at_every_operation_is_a_database_or_leftovers() {
 #[test]
 fn three_leases_of_allocations_write_exactly_three_extension_manifests() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let start = c.current().clone();
     let mut ids = Vec::new();
     for _ in 0..3 * FILE_ID_LEASE {
@@ -467,12 +467,12 @@ fn three_leases_of_allocations_write_exactly_three_extension_manifests() {
 #[test]
 fn explicit_lease_extension_covers_the_next_ids() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     c.extend_lease(5).unwrap();
     assert_eq!(c.current().next_file_id, FileId(1 + FILE_ID_LEASE + 5));
     // Recovery: allocations start above the lease and above every id on disk.
     synth_file(&vfs, FileKind::Table, FileId(5_000), 0).unwrap();
-    let mut r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &vfs.list().unwrap(), None);
+    let mut r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &vfs.list().unwrap());
     assert_eq!(r.next_id(), FileId(5_001));
     r.extend_lease(10).unwrap();
     assert_eq!(r.current().next_file_id, FileId(5_011));
@@ -494,7 +494,7 @@ fn explicit_lease_extension_covers_the_next_ids() {
 fn lease_extension_crash_at_every_operation() {
     let setup = || {
         let vfs = SimVfs::new(3);
-        let mut c = bootstrap(shared(&vfs), None).unwrap();
+        let mut c = bootstrap(shared(&vfs)).unwrap();
         for _ in 2..FILE_ID_LEASE - 3 {
             c.allocate().unwrap();
         }
@@ -525,7 +525,7 @@ fn lease_extension_crash_at_every_operation() {
                 highest < m.next_file_id,
                 "op {k}: {highest:?} not leased by {m:?}"
             );
-            let mut r = Checkpointer::recovered(shared(&crashed), m.clone(), &names, None);
+            let mut r = Checkpointer::recovered(shared(&crashed), m.clone(), &names);
             let first = r.allocate().unwrap();
             assert!(first > highest && first >= m.next_file_id, "op {k}");
             assert!(r.current().next_file_id > first);
@@ -541,7 +541,7 @@ fn lease_extension_crash_at_every_operation() {
 #[test]
 fn install_checks_entries_and_files_before_writing() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 3, &[0], false, &mut log).unwrap();
     let base = c.current().clone();
@@ -619,13 +619,13 @@ fn install_checks_entries_and_files_before_writing() {
 #[test]
 fn checkpoint_numbering_comes_from_the_listing_and_bytes_are_counted() {
     let vfs = SimVfs::new(1);
-    bootstrap(shared(&vfs), None).unwrap();
+    bootstrap(shared(&vfs)).unwrap();
     vfs.create(&manifest_name(5))
         .unwrap()
         .append(b"torn")
         .unwrap();
     let names = vfs.list().unwrap();
-    let mut c = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
+    let mut c = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names);
     let mut log = Vec::new();
     let before = *c.stats();
     checkpoint(&mut c, 3, &[0, 1], false, &mut log).unwrap();
@@ -651,7 +651,7 @@ fn checkpoint_numbering_comes_from_the_listing_and_bytes_are_counted() {
 #[test]
 fn failed_manifest_sync_removes_the_manifest_and_keeps_current() {
     let vfs = SimVfs::new(2);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     vfs.fail_syncs_matching("MANIFEST-");
     let mut log = Vec::new();
     assert!(checkpoint(&mut c, 3, &[0], false, &mut log).is_err());
@@ -676,7 +676,7 @@ fn failed_manifest_sync_removes_the_manifest_and_keeps_current() {
 fn failed_install_whose_removal_fails_strands_its_files() {
     let sim = SimVfs::new(4);
     let vfs = FaultVfs::new(&sim);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     vfs.faults().remove_prefix = Some("MANIFEST-".to_owned());
@@ -726,7 +726,7 @@ fn failed_install_whose_removal_fails_strands_its_files() {
     assert!(!names.contains(&manifest_name(3)), "older manifest deleted");
     assert!(queued_ids(&c).is_empty(), "stranded ids leave the queue");
     assert!(c.remove_orphans().unwrap().is_empty(), "never at runtime");
-    let mut r = Checkpointer::recovered(shared(&sim), v2(&sim), &names, None);
+    let mut r = Checkpointer::recovered(shared(&sim), v2(&sim), &names);
     // Recovery deletes orphans only after its own install made a manifest durable.
     r.extend_lease(1).unwrap();
     r.cleanup();
@@ -740,7 +740,7 @@ fn failed_install_whose_removal_fails_strands_its_files() {
 #[test]
 fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
     let vfs = SimVfs::new(9);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let mut log = Vec::new();
     c.set_segments(segments(&vfs, &[1, 4]));
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
@@ -754,7 +754,7 @@ fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
     vfs.create("x.tmp").unwrap();
     vfs.sync_dir().unwrap();
     let names = vfs.list().unwrap();
-    let mut r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
+    let mut r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names);
     r.set_segments(list);
     r.retire_queue().retire(orphan, FileKind::Table);
     r.cleanup();
@@ -782,7 +782,7 @@ fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
 fn a_failed_remove_keeps_the_file_queued_and_suspends_deletions() {
     let sim = SimVfs::new(5);
     let vfs = FaultVfs::new(&sim);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     let old_table = file_name(FileId(3), FileKind::Table);
@@ -812,7 +812,7 @@ fn a_failed_remove_keeps_the_file_queued_and_suspends_deletions() {
 fn a_failed_sync_dir_keeps_removed_files_queued_until_a_later_cleanup() {
     let sim = SimVfs::new(6);
     let vfs = FaultVfs::new(&sim);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     let mut created = Vec::new();
@@ -846,7 +846,7 @@ fn a_failed_sync_dir_keeps_removed_files_queued_until_a_later_cleanup() {
 #[test]
 fn a_retired_file_the_current_manifest_references_is_kept() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     let file = c.current().tables[&tid(0)].files().next().unwrap().1.id;
@@ -865,7 +865,7 @@ fn a_retired_file_the_current_manifest_references_is_kept() {
 #[test]
 fn manifests_above_the_chosen_one_survive_the_process() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     vfs.create(&manifest_name(3))
@@ -876,7 +876,7 @@ fn manifests_above_the_chosen_one_survive_the_process() {
     let names = vfs.list().unwrap();
     let m = v2(&vfs);
     assert_eq!(m.n, 2);
-    let mut r = Checkpointer::recovered(shared(&vfs), m, &names, None);
+    let mut r = Checkpointer::recovered(shared(&vfs), m, &names);
     r.set_kept_manifests([manifest_name(3)]);
     checkpoint(&mut r, 4, &[0], false, &mut log).unwrap();
     checkpoint(&mut r, 5, &[0], false, &mut log).unwrap();
@@ -889,7 +889,7 @@ fn manifests_above_the_chosen_one_survive_the_process() {
     assert!(names.contains(&manifest_name(3)));
     assert!(!names.contains(&manifest_name(2)));
     // The next process does not keep it.
-    let mut r2 = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
+    let mut r2 = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names);
     checkpoint(&mut r2, 6, &[0], false, &mut log).unwrap();
     assert_exact(&vfs, r2.current());
 }
@@ -897,7 +897,7 @@ fn manifests_above_the_chosen_one_survive_the_process() {
 #[test]
 fn retention_follows_the_oldest_replay_point() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     c.set_segments(segments(&vfs, &[1, 5, 9, 13]));
     let mut log = Vec::new();
     // Table 0 at 4, table 1 and the system at 12; a derived entry holds nothing.
@@ -976,7 +976,7 @@ fn persisted_at(at: u64, file: FileRef) -> DerivedState {
 #[test]
 fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     c.set_segments(segments(&vfs, &[1, 5, 9, 13]));
     let all = |v: &SimVfs| -> Vec<u64> {
         list_segments(v)
@@ -1112,7 +1112,7 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     let stray = synth_derived(&vfs, FileKind::Index, FileId(seg2_id.0 - 1), 1);
     vfs.sync_dir().unwrap();
     let names = vfs.list().unwrap();
-    let r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
+    let r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names);
     assert_eq!(
         r.orphans().unwrap(),
         vec![file_name(stray.id, FileKind::Index)]
@@ -1235,7 +1235,7 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
 #[test]
 fn write_wraps_a_state_as_full_state_components() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let mut files = SyntheticFiles::default();
     let state = wrapper_state(5, 2_500);
     assert!(c.write_with(&state, &mut files).unwrap());
@@ -1292,7 +1292,7 @@ fn write_wraps_a_state_as_full_state_components() {
 #[test]
 fn a_failing_wrapper_write_retires_its_files_and_keeps_the_manifest() {
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let before = c.current().clone();
     let mut files = SyntheticFiles {
         fail_table: Some(tid(1)),
@@ -1324,7 +1324,7 @@ const STEPS: [(u64, &[u32]); 4] = [(3, &[0, 1]), (6, &[0]), (9, &[0, 2]), (12, &
 
 fn crash_setup() -> (SimVfs, Checkpointer) {
     let vfs = SimVfs::new(7);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     c.set_segments(segments(&vfs, &[1, 4, 7, 10, 13]));
     // Leave three ids of the lease: the second checkpoint extends it.
     while c.next_id().0 < FILE_ID_LEASE - 2 {
@@ -1355,7 +1355,7 @@ fn recover(vfs: &SimVfs, at: u64) -> (ManifestV2, bool, Checkpointer) {
         .collect();
     let highest = highest_file_id(&names).unwrap();
     assert!(highest < chosen.next_file_id, "every file is leased");
-    let mut r = Checkpointer::recovered(shared(vfs), chosen.clone(), &names, None);
+    let mut r = Checkpointer::recovered(shared(vfs), chosen.clone(), &names);
     r.set_segments(SegmentList::new(list_segments(vfs).unwrap()));
     r.set_kept_manifests(kept.clone());
     let all: Vec<u32> = chosen.tables.keys().map(|t| t.get()).collect();
@@ -1504,7 +1504,7 @@ fn the_real_writer_rejects_a_broken_chunk_contract_before_the_manifest() {
     ];
     for script in cases {
         let vfs = SimVfs::new(1);
-        let mut c = bootstrap(shared(&vfs), None).unwrap();
+        let mut c = bootstrap(shared(&vfs)).unwrap();
         let before = c.current().clone();
         let err = c.write_from(&header, &mut Scripted(script)).unwrap_err();
         assert!(matches!(err, Error::CheckpointCorrupted { .. }), "{err}");
@@ -1516,7 +1516,7 @@ fn the_real_writer_rejects_a_broken_chunk_contract_before_the_manifest() {
     }
     // A source error is returned as is.
     let vfs = SimVfs::new(1);
-    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    let mut c = bootstrap(shared(&vfs)).unwrap();
     let failing = Err(Error::Poisoned);
     assert_eq!(
         c.write_from(&header, &mut Scripted(vec![failing])),
@@ -1531,7 +1531,7 @@ fn holds_data_uses_the_segment_salt() {
     use nexdb_core::CatalogVersion;
 
     let vfs = SimVfs::new(1);
-    let mut w = WalWriter::create(shared(&vfs), ts(1), 1 << 20, None).unwrap();
+    let mut w = WalWriter::create(shared(&vfs), ts(1), 1 << 20).unwrap();
     w.append(&Record::Catalog(CatalogRecord {
         commit_ts: ts(1),
         catalog_version: CatalogVersion::new(1),
@@ -1564,7 +1564,7 @@ fn holds_data_uses_the_segment_salt() {
 /// without writing a manifest: the recovered checkpointer with recovery's `orphans_kept` frozen
 /// (`defer_orphans`), and the orphans' names.
 fn quietly_reopened(vfs: Arc<dyn Vfs>, sim: &SimVfs) -> (Checkpointer, Vec<String>) {
-    let mut c = bootstrap(shared(sim), None).unwrap();
+    let mut c = bootstrap(shared(sim)).unwrap();
     let mut log = Vec::new();
     checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
     let mut orphans = Vec::new();
@@ -1576,7 +1576,7 @@ fn quietly_reopened(vfs: Arc<dyn Vfs>, sim: &SimVfs) -> (Checkpointer, Vec<Strin
     sim.sync_dir().unwrap();
     drop(c);
     let names = sim.list().unwrap();
-    let mut r = Checkpointer::recovered(vfs, v2(sim), &names, None);
+    let mut r = Checkpointer::recovered(vfs, v2(sim), &names);
     let kept = r.orphans().unwrap();
     assert_eq!(kept, orphans);
     r.defer_orphans(kept.into_iter().collect());
@@ -1712,7 +1712,7 @@ fn deferred_scan_drops_names_after_a_failed_remove() {
     assert_eq!(r.stats().runtime_orphans_deleted, 1);
     // The next recovery reports it again.
     let names = sim.list().unwrap();
-    let next = Checkpointer::recovered(shared(&sim), v2(&sim), &names, None);
+    let next = Checkpointer::recovered(shared(&sim), v2(&sim), &names);
     assert_eq!(next.orphans().unwrap(), vec![orphans[1].clone()]);
 }
 

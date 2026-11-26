@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 nexdb-core.workspace = true
-nexdb-log.workspace = true
+# Phase 29a item 7: `testing` stays on here until item 8 gates this crate's own test machinery
+# (`mod testing` uses `DurableState`; recovery passes the phase probe).
+nexdb-log = { workspace = true, features = ["testing"] }
 nexdb-column.workspace = true
 nexdb-lsm.workspace = true
 roaring.workspace = true
