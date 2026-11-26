@@ -112,6 +112,14 @@ and is placed in Phase 30a (row 88).
 - **Facade:** the embedding crate (`nexdb`) that hides the internals is built with P4's server,
   not here (row 71).
 
+**29a (deletion) closed on 2026-11-26** (row 97; [spec](specs/phase-29a-deletion.md),
+[log](specs/logs/phase-29a-log.md)): one format check with a typed error; the export,
+shadow, `Representation` and `Reader` vestiges and the two single-implementor traits gone;
+test machinery behind a `testing` feature and benchmarks built without it; validated
+constructors. Local checks only. **29b** (moves and splits,
+[spec](specs/phase-29b-crate-boundaries.md)) is in progress; **29c** (the foundation and
+index crates, [spec](specs/phase-29c-index-crate.md), ADR 0041) follows.
+
 Phase 30 is split in two (row 77): the defects are small, independent fixes that each come with
 a failing test; the maintenance driver is one design with an ADR. Separating them keeps both
 specs short and lets the defects close first.

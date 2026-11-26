@@ -1,6 +1,6 @@
 # Phase 29a — Deletion
 
-- **Status:** Approved (2026-11-26, by the coordinator under delegation, decision-log row 86; two review rounds, log)
+- **Status:** Implemented (2026-11-26; approved by the coordinator under delegation, decision-log row 86; closed by row 97)
 - **Log:** `docs/specs/logs/phase-29a-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (split into 29a deletion and 29b crate boundaries, decision-log row 82)
@@ -337,16 +337,16 @@ lines are net (negative = removed).
 
 | # | Item | Acceptance criteria | Est. prod / test lines | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `count-lines.sh`; baseline in the log | Criterion 7's script | 80 (shell) / 0 | — | Implemented | `63c28dd` |
-| 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR 0036, 0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Implemented | `c8cecc5`, `5475b61`, `89b89e2`, `cda40ce` |
-| 3 | WAL formats 1–5, payload formats 1–5, test encoders, table tests | Criterion 1 | −400 / −1 200 | 2 | Implemented | `b58991f`, `6c7b4d3`, `39e297d` |
-| 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Implemented | `1cbb8ea` |
-| 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Implemented | `9867e73`, `c3d01f8`, `0b35803` |
-| 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Implemented | `503c3b3` |
-| 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Implemented | `ed11e90` |
-| 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Implemented | `5f13872`, `4774706` |
-| 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Implemented | `dd21a4d` |
-| 10 | `Bands::from_decoded`; `Column` private fields (about 90 access sites) | Criterion 6 | +150 / +80 | — | Implemented | `b3699c1`, `49866aa`, `625b9cf` |
+| 1 | `count-lines.sh`; baseline in the log | Criterion 7's script | 80 (shell) / 0 | — | Reviewed | `63c28dd` |
+| 2 | `UnsupportedFormat`; manifest formats 1–7, `AnyManifest`, `legacy_database`; ADR 0036, 0018 amendments | Criterion 1 for manifests | −350 / −500 | 1 | Reviewed | `c8cecc5`, `5475b61`, `89b89e2`, `cda40ce` |
+| 3 | WAL formats 1–5, payload formats 1–5, test encoders, table tests | Criterion 1 | −400 / −1 200 | 2 | Reviewed | `b58991f`, `6c7b4d3`, `39e297d` |
+| 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Reviewed | `1cbb8ea` |
+| 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Reviewed | `9867e73`, `c3d01f8`, `0b35803` |
+| 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Reviewed | `503c3b3` |
+| 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Reviewed | `ed11e90` |
+| 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Reviewed | `5f13872`, `4774706` |
+| 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Reviewed | `dd21a4d` |
+| 10 | `Bands::from_decoded`; `Column` private fields (about 90 access sites) | Criterion 6 | +150 / +80 | — | Reviewed | `b3699c1`, `49866aa`, `625b9cf` |
 
 Review batches: items 2–3 at `ultra` (an on-disk format trust boundary; run as `max`, row
 84); 4–6 at `high`; 7–9 at `high`; 10 with 1 at `high`. Each batch's done gate is one run of
@@ -361,4 +361,61 @@ item and either narrows its design here (a logged contract change) or asks the u
 
 ## Outcome and retro
 
-Filled in at phase close.
+Closed on 2026-11-26 (decision-log row 97). **Every claim rests on local checks only.**
+
+| Criterion | Verdict | Verified by |
+| --- | --- | --- |
+| 1 One format check | Met | Table tests at the log layer and through the engine; the `ultra` review's 17 mutations, each caught by a test; crash campaigns after items 2–3, after the review fixes and at the close: 300 of 300 each |
+| 2 Vestiges gone | Met | `grep` proofs in the log; review of items 4–6 (no blocking or major finding) |
+| 3 Single-implementor traits retired | Met | The same review; ADR 0024 amended |
+| 4 No test hook without `testing` | Met | The no-feature clippy and both documentation builds; two lint rules (`cargo tree --target all`; the gate lint); the review of items 7–10 found the feature-off defaults equal to the old ones |
+| 5 Benchmarks without test machinery | Met | `check-bench-plain.sh`: 11 commands, `testing: off` |
+| 6 Validated constructors | **Met with a confined exception** (row 95) | The four column decoders append through a raw accessor under a lint and check in debug builds only |
+| 7 Production line count goes down | **Met, narrowly, on the script's measure** | 57 373 → 57 242 (−131) by `count-lines.sh`; an independent count agrees within 5 lines. The script counts items gated by `cfg(feature = "testing")` inside production files as production: the build without the feature is about 3 200 lines smaller than the baseline |
+
+**Full checks on `3a35b20`** (one run in a separate worktree, `--no-fail-fast`): format, both
+clippy runs, the lint script, the whole suite (1 335 of 1 335), doctest, release clippy, loom
+(43), both documentation builds, `check-bench-plain.sh`, the column-primary run (1 335 of
+1 335), the script lint and a crash campaign (seeds 3000–3049, 300 of 300) passed. The
+tiny-LSM run: 1 334 of 1 335, the one failure being row 88's load-sensitive harness test.
+
+**What differed from the design.**
+
+- **Two contract changes from reviews:** a manifest whose format byte is 0 keeps the CRC-first
+  rule (the stricter rule would have made a database unopenable after a manifest torn inside
+  its first sector); the torn-header area of an invalid segment header is today's rule.
+- **Item 5 moved flush timing.** Removing the dead `shadows` bookkeeping dropped a term from
+  the memtable's size figure; under tiny settings three crash-loop tests with pinned seeds
+  stopped reaching their pinned paths. Proven (restoring the term restores the old outcomes
+  exactly; every path stays reachable at the same rate over 501 seeds), the figure made exact
+  and the seeds re-pinned once (row 96). Found only because a review happened to run the slow
+  tier.
+- **Item 10 needed four shapes.** Any unconditional check inside the column decoders measured
+  slower than the 3 % rule; the implemented shape leaves their release code as it was (row 95).
+- **The `testing` gate reached further than the spec's table:** 30 more test-only items were
+  classified by the coordinator after the implementer listed them; three stay because
+  production or the measurement build calls them.
+- **Deleted against added.** Items 2–6 deleted 717 production lines; gating (items 7–9) and
+  the validated constructors added about 590 (accessors, `cfg` helpers, the feature plumbing).
+
+**Retro.**
+
+- **Did CI run?** No. Runs `45904119263` and `45901600383` were refused for billing.
+- **Did any required review not happen?** No, with two notes. The `ultra` review of items 2–3
+  was the skill at `max`, which made one pass and started no reviewer subagents, plus the
+  reviewer's own function-by-function comparison and 17 mutations (row 94). `count-lines.sh`
+  (item 1) was missed by the batch of item 10 and reviewed separately at the close: its total
+  is right within 5 lines; its robustness findings go to Phase 29b, which adds test files.
+- **Estimates against actuals.** Production: estimated about −1 040 net, actual −131 (the
+  gating was estimated at +360 and cost about +590; items 2–3 at −750 and delivered −315,
+  because the table tests' helpers and the typed error added lines back). Tests: estimated
+  −1 700, actual +346. Reviews found: 1 contract-level defect in the design (the byte-0
+  manifest), 1 failing check (the documentation build), 2 major script or lint defects, and
+  no engine behaviour change.
+- **Suggestion box:** see the phase-close report. The ones that cost most in this phase: a
+  shared checkout for several agents (a full disk three times, one agent's `git checkout`
+  reverting another's notes, a benchmark binary built with foreign changes); slow-tier tests
+  with pinned seeds outside the per-push profile; a 3 % performance rule that the session host
+  cannot resolve.
+- **Process change made already:** implementation of Phase 29b runs one agent at a time in the
+  checkout.

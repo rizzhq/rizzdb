@@ -934,3 +934,26 @@ no test was removed; 2 major, 5 minor, 3 nits.
     own unit tests.
   - `gce-startup.sh`'s header comment now names `scan-costs` among the `verify` steps
     (comment only).
+
+## Close (2026-11-26)
+
+- **Full checks at `3a35b20`** (separate worktree, `--no-fail-fast`): fmt, clippy, the
+  no-feature clippy, `check-disallowed.sh`, nextest default profile 1 335 of 1 335 in 994 s,
+  doctest, release clippy, loom (43), both documentation builds, `check-bench-plain.sh`,
+  `NEXDB_STORAGE=column` 1 335 of 1 335 in 886 s, script lint, crash campaign seeds 3000–3049
+  300 of 300 in 483 s: passed. `NEXDB_LSM_TINY=1`: 1 334 of 1 335 in 1 138 s
+  (`eshop_paced_analytics_skips_above_its_capacity`, row 88). An earlier run of the default
+  profile at `3b436f8`, under more load, failed the same single test.
+- **Review of `scripts/count-lines.sh`** (item 1; fresh agent, 2026-11-26, at `83f3d95` and at
+  the baseline `63c28dd`, with an independent count by a Python lexer with real brace
+  matching): the production total is right within 5 lines (0.01 %); all 19 test files and 6
+  support files exist and are correctly classified; no test-only file is counted as
+  production. Findings, none of which changes the criterion's verdict:
+
+| Item | Source | Finding | Resolution |
+| --- | --- | --- | --- |
+| 1 | review of the script, 1 (major by class, 0.49 %) | `memtable/delta.rs` (279 lines) is gated whole behind `testing` since the review fixes of items 7–10 and counts as production | By decision (the 29b spec says so): the file stays in the production class at baseline and now, so the gate buys no reduction |
+| 1 | review of the script, 2 (minor) | Item-level gates are invisible: production includes 2 865 lines of `cfg(feature = "testing")` items (0 at the baseline) and 802 of `cfg(test)` items (the same at the baseline); the no-feature build is about 53 400 lines | Stated in the spec's outcome and the close report; whether the milestone's criterion should count the build without the feature is the user's decision (suggestion box) |
+| 1 | review of the script, 3 (minor) | The `…test…` pattern also matches `feature = "testing"` on an inline module (5 lines today) | To fix in Phase 29b, before the splits add test files |
+| 1 | review of the script, 4–8 (minor) | Blind spots with no occurrence today (an indented test module, a comment between attribute and `mod`); a stale list entry counts zero silently; no completeness check for the test-file list; partial awk failure handling; it counts the working tree, not the commit | To fix in Phase 29b: fail on a missing listed file and on an unlisted `*tests.rs`/`*_loom.rs`; a self-check of the module count; `git ls-files` |
+| 1 | review of the script, 9–12 (nit) | `tests/model` is not counted; latent comment-rule cases; locale; `nexdb-bench` files behind `verify` count as production | Recorded; `export LC_ALL=C` with the fixes above |
