@@ -1,282 +1,152 @@
-# P3 plan — query engine and server
+# P3 plan — consolidation
 
-- **Status:** Draft (2026-11-24), for the joint review of P2 and P3. Nothing here is decided:
-  every target is a **proposal**, and the numbers the user has not set are listed as
-  [open questions](#open-questions). Phase numbering continues P2's.
-- **Inputs:** [P2 plan](p2-plan.md) (its "Later (P3)" list and decision D3),
-  [P2 findings](experiments/p2-findings.md), [P2 review brief](p2-review-brief.md) (its "Open P3
-  items"), [P2 decision log](p2-decision-log.md) (rows 14, 16, 18, 23, 28(f), 30(a), 33(d), 37(d),
-  42(b), 43(c), 43(e), 46(d)), [Phase 27 results](experiments/phase-27-results.md).
+- **Status:** Draft (2026-11-26). The milestone and its three blocks are decided by the user (P2
+  decision log row 66); the items inside each block are **proposals** until the phase's spec is
+  approved.
+- **Numbering:** this milestone was inserted after the post-P2 reviews. The former P3 (query
+  engine and server) is now [P4](p4-plan.md) with Phases 31–38; replication and partitions are P5.
+- **Inputs:** the five independent reviews in `docs/reviews/` (2026-11-25),
+  [P2 findings](experiments/p2-findings.md), [P2 decision log](p2-decision-log.md), the user's
+  discussion points of 2026-11-26.
 
 ## Goal
 
-P2 made the e-shop workload expressible and measured through the engine's API: every P2 exit
-criterion is met on the decision-grade host, criterion 7 with a proxy and a restatement accepted at the joint review
-([findings](experiments/p2-findings.md#p2-exit-criteria)). P3 makes that engine usable as a
-database:
-
-- **A query engine of our own** (decision D3): a logical plan, streaming operators, hash join,
-  then SQL, designed with DataFusion, Arrow and DuckDB as references and compared against them in
-  design and performance. The goal is partly educational, so the design is ours rather than built
-  on those systems.
-- **A server mode** with a network protocol on top of the owned sessions of Phase 26.
-- **The open P2 items** (liveness and resource bounds, the row build, the planner's fixed cost)
-  closed in the phases where their code is touched anyway.
+P2 closed with a storage and transaction core that the reviews rate highly and a set of debts
+they agree on independently: the process's independent checks did not run, the crate boundaries
+drifted, the engine does not maintain itself, and the headline benchmark ran without maintenance.
+P3 adds **no feature and no performance work**. It makes the project cheaper to change and the
+engine able to run unattended, so that P4's query engine and server are built on, and measured
+against, something that can be operated.
 
 ## Principles
 
-- **The P2 safety net stays:** the model, the differentials, the `SimVfs` crash loops, loom, the
-  work bound and the e-shop benchmark. Every new layer gets a differential against the model (and
-  for SQL, against DuckDB's results on the same data, as criterion 4 already does).
-- **Measure on the same host before and after,** with targets fixed before the data (P2 row 6).
-  The first phase sets P3's baseline and the targets; later phases report against them.
-- **Order follows D3 and the P2 plan:** query engine first, then server and protocol. Replication
-  and partitions move to P4 (the user at the joint review, P2 row 63; [Later (P4)](#later-p4)).
-- **The development process is unchanged:** a spec per phase, one agent review round, the
-  definition of done, an Outcome and a Retro at each close.
+- **Delete before refactoring.** Code that guards against users, formats or representations that
+  do not exist is removed, not reorganized.
+- **Strict where it protects data, pragmatic elsewhere.** Durability, recovery and transaction
+  correctness keep their full test net. Performance figures are reported and compared; they gate
+  only at milestone close.
+- **Behaviour-preserving moves stay small.** A crate move or a split is its own commit with no
+  logic change, so the diff reviews as a move.
+- **Short specs.** Each phase spec stays under about 600 lines (see Phase 28).
 
-## P3 exit criteria (proposals; targets set by the baseline phase)
+## Exit criteria (proposals)
 
-1. **Query engine:** the e-shop's queries, including joins of orders, order lines, products and
-   customers, run as logical plans through streaming operators and a hash join, with results
-   equal to the model's and to DuckDB's on the same data.
-2. **SQL:** a defined subset (queries with filters, grouping, ordering, limits and inner and outer
-   joins; `INSERT`, `UPDATE`, `DELETE`; the DDL of tables and indexes; transactions) passes a
-   `sqllogictest`-style corpus and the model differentials.
-3. **Analytics:** Q1–Q3 and the new join queries through SQL within a factor of DuckDB on the same
-   host (proposal: keep P2's ≤ 3 × at one thread for Q2 and Q3 at 10 M and 50 M, and add the joins
-   with a factor the baseline sets); a DataFusion figure reported beside it.
-4. **Light queries pay no fixed cost:** order history and point reads through the query engine
-   within a factor of the direct API path (closes rows 18 and 23); the row build of keyed and
-   range reads meets the gates Phases 21 and 22 missed (closes rows 14(a), 16, 28(f)).
-5. **Server:** the e-shop benchmark through the server and its protocol meets P2 criterion 1's
-   targets, or targets the baseline phase sets for the network path.
-6. **Open P2 items closed:** each item [below](#open-p2-items-placed-in-phases) has a bound or a
-   mechanism with a test that would fail without it.
-7. **No regression:** P2 criteria 1–7 still hold with their P2 gates.
+1. **Independent gate:** CI runs on every code push within the free Actions minutes, and the full
+   matrix runs at least at every phase close; the documents say which gate a claim rests on.
+2. **Process matches practice:** `docs/development-process.md` describes the process actually
+   used, including delegation and the human checkpoints.
+3. **Smaller surface:** the items of Phase 29 are deleted or moved; no test hook is reachable in a
+   build without the `testing` feature; the production line count of the workspace goes down.
+4. **The engine runs itself:** an engine opened with the default configuration flushes, compacts,
+   checkpoints and garbage-collects without the embedder calling anything, and a background
+   failure reaches the caller as a typed error.
+5. **Review defects closed:** each defect listed in Phase 30 has a test that fails without the fix.
+6. **No regression:** the differentials, crash loops and loom tests pass; P2's criteria are
+   re-measured once at the close on the P2 host, with maintenance on, and reported beside the P2
+   figures (the new figures become P4's baseline input).
 
 ## Phases
 
-| # | Phase | Size | Depends on | Closes |
-| --- | --- | --- | --- | --- |
-| 28 | P3 baseline and query benchmark | M | — | measurement; orders-shaped larger-than-memory run |
-| 29 | Engine bounds and settle points | M | 28 | rows 33(d), 37(d), 42(b), 43(e) |
-| 30 | Logical plan and streaming operators | L | 28 | rows 18, 23 (planner fixed cost); row 30(a) |
-| 31 | Read path: the row build and point reads | M | 30 | rows 14(a), 16, 28(f), 43(c) |
-| 32 | Hash join | L | 30 | — |
-| 33 | SQL frontend | L | 30, 32 | M7's SQL half |
-| 34 | Server and protocol | L | 33 | M7's server half |
-| 35 | P3 measurements, comparison and review | M | all | — |
+| # | Phase | Size | Depends on |
+| --- | --- | --- | --- |
+| 28 | Process and tooling | S | — |
+| 29 | Deletion and crate boundaries | M | 28 |
+| 30 | Self-driving engine and review defects | M | 29 |
 
-29 can run before or after 30; 31 and 32 are independent once 30 is done.
+### Phase 28 — process and tooling
 
-### Phase 28 — P3 baseline and query benchmark
+Done on 2026-11-26 (rows 67–68): a short CI on code pushes with the full matrix on demand (the
+`ci` nextest profile leaves out the 56 tests of 10 s or more: 2 min 3 s against 16 min 24 s for
+the full suite on the 4-vCPU development host); the
+cloud environment's setup script installs `cargo-nextest` and fetches `refs/`, which gained
+RocksDB, arrow-rs, sqlparser-rs, sqllogictest-rs and pgwire.
 
-- **Baseline:** the P2 engine at its close (`556a9e3`'s engine) on the same host, so P3 starts
-  from a measured state, as Phase 18 did for P2.
-- **Benchmark:** the e-shop gains join queries (order lines with products by category, orders
-  with customers by period, top products) and SQL-shaped light queries (history, point reads),
-  expressed through the API or emulated where the API cannot, and named as emulations (as P2
-  row 2).
-- **Comparison harness:** DuckDB 1.1.3 as in P2 (one thread; multi-thread reported), DataFusion
-  through its CLI at a pinned version, on the same data files.
-- **Orders-shaped larger-than-memory run:** replaces criterion 7's proxy (decision 16; estimated
-  ≈ 150–250 bench lines, P2 row 44(c)).
-- **Half-load checkout tail** (P2 rows 46(d), 52, 53): checkout p99.9 38–87 ms and max
-  179–193 ms against a p99 of ≈ 4.5 ms in `p27-p2-1..3` (service time, not queueing). Phase 28
-  explains it: the half-load run under Phase 18's protocol and again with the production
-  configuration (executor and WAL preallocation), with the slow operations attributed (inline
-  maintenance, conflict retries or the unpaced analytics). A fix that the cause needs is a work
-  item of Phase 28 or a named item of a later phase.
-- **Targets:** fixed in the spec before the runs (P2 row 6).
+Proposed:
 
-### Phase 29 — engine bounds and settle points
+- **Two-tier definition of done.** Per push: format, clippy, the lint script and the fast test
+  profile. Per work-item or phase close: the full matrix (default, tiny LSM, column-primary, loom,
+  docs). `AGENTS.md` and the process document list both, and include the `NEXDB_STORAGE=column`
+  run that CI has and `AGENTS.md` lacks.
+- **Spec size.** A spec holds the design contract (interfaces, formats, invariants, failure
+  matrix, gates, work items) in about 600 lines; implementation notes go to a separate log file.
+  At most two agent review rounds; a third means the phase is split.
+- **Cut rules** count production lines only, never tests, and a cut that changes an accepted ADR
+  amends that ADR in the same commit.
+- **Human checkpoints an agent cannot waive:** ADR acceptance, the wording of exit criteria, and
+  phase close. Everything else may be delegated; the process document says so.
+- **Model roles:** specs and spec reviews by the strongest available model, implementation by a
+  cheaper one, code review by a model other than the author's.
+- **Agent suggestion box:** `docs/suggestions.md`, where an agent appends friction and
+  improvement ideas about the process, the tooling and the codebase as it works (one dated line
+  each); the user triages it at each phase close, and the retro cites it.
+- **ADR hygiene:** a dated "Amended by" or "Superseded in part by" line at the top of every ADR
+  whose body no longer matches the code (0008, 0009, 0032, 0034, 0038, 0039 at least).
+- **Top-level documents:** the README states the present (status, the thesis as narrowed by ADR
+  0035, the real workspace); RFC 0001 gets a "historical" banner.
+- **Raw experiment output** stops going into git (8.8 MB, 1 127 files in P2); the bench bucket
+  keeps it and the repository keeps the results document and a run manifest.
+- **Standing comparison table** (reported, not gated): the long-term goal is parity with
+  PostgreSQL on OLTP, SQLite on embedded use and DuckDB on analytics. The spec defines one small
+  workload per comparison on the P2 host, including DuckDB at its default thread count and a
+  current DuckDB release; every later phase with a measurement reports the table.
 
-The four engine items the P2 review brief lists as liveness and resource bounds. They come
-before the server, which runs one engine for a long time, takes many backups and needs a close
-that settles.
+### Phase 29 — deletion and crate boundaries
 
-- **LSM open-fd bound** (row 33(d)): one fd per run, ≈ 24 per million lines; the 50 M load needs
-  a raised `ulimit -n`. An fd cache or coalescing small runs during trivial moves; needs an ADR.
-- **Index-attach catch-up bound** (row 37(d)): the handover bounds rounds, not work, so one
-  `maintain()` call can run for minutes under write saturation; bound it by time or queued work,
-  then finish under the handover's blocking step.
-- **Settle points** (row 43(e)): `maintain_storage` cannot tell idle from busy
-  (`CompactStep::Busy`), and close abandons a multi-step compaction. The bench's settle fix
-  (`1422cae`) moves into the engine.
-- **WAL tail trim of exported backups** (row 42(b)): one preallocated 4 MiB segment per backup
-  without a checkpoint (111 → 190 MB over 20 backups locally); trim a sealed segment to its last
-  frame.
+- **Format archaeology:** one fixed header check (`UnsupportedFormat { found, expected }`)
+  replaces the recognition code and test encoders for manifest versions 1–7, WAL formats 1–5 and
+  record versions 1–5.
+- **Vestiges:** `ExportMode`, `Exported::Linked` and `Vfs::local_dir` (hard-link export, cut);
+  `Chunk.shadows` and its bookkeeping on every push (projections, retired); `AnyManifest`;
+  `SyncWriter::as_any_mut`; the unused `Reader` methods; `DurableState`.
+- **Single-implementor traits:** `TableStorage` and `LsmProbe` have one implementation; keep the
+  traits that give a real seam and retire the rest (ADR 0024 amended).
+- **Crates:** `nexdb-column` folds into `nexdb-lsm`; the column scan (no transaction dependency)
+  moves to `nexdb-lsm`; indexes and facets leave `nexdb-txn` as `nexdb-index`;
+  `nexdb_core::query` moves to `nexdb-query`.
+- **`EngineInner`:** its 48 fields are grouped into owned subsystem structs; `index.rs`, `lsm.rs`
+  and `run.rs` are split by ownership, not by length.
+- **Test machinery:** `TestHooks`, the `testing` modules, the merge-all oracle and the hot-path
+  thread-local counters move behind a `testing` cargo feature.
+- **Facade:** whether an embedding crate (`nexdb`) that hides the internals belongs here or with
+  P4's server is an [open question](#open-questions).
 
-### Phase 30 — logical plan and streaming operators
+### Phase 30 — self-driving engine and review defects
 
-- **Logical plan:** a logical IR (scan, filter, project, aggregate, sort, limit, later join) with
-  types and a rule-based rewrite stage; the access-path choice of Phases 24–25 (index, bitmap,
-  column scan by selectivity) becomes a physical planning step.
-- **Streaming operators:** physical operators over the typed column batches of Phase 25,
-  streaming from `TableReader` (Phase 21). Whether operators pull (DataFusion's streams) or are
-  pushed into pipelines (DuckDB) is the spec's design question, compared in the spec.
-- **The planner's fixed cost** (rows 18, 23): light queries (a customer's history, a point read)
-  must not pay for plan construction they do not need; the spec sets a per-query fixed-cost gate.
-- **Encoded-data filters** (row 30(a)): RLE and the per-entry DICT `select`, cut from Phase 25,
-  are candidates where a P3 query filters on such columns; included only if the baseline shows
-  a query that needs them.
-- **Access-path choice by cost** (P2 rows 33(c), 34(b), 40(c), 59): the planner chooses between
-  a bitmap lookup and a column scan by a cost model, not the fixed fraction
-  `BITMAP_MAX_FRACTION_COLUMN` = 0.35; the 50 % column lookup (1.44 × and 1.55 × the fastest
-  path, against ≤ 1.25 ×) is its test case.
-- **Typed MIN/MAX kernel** (row 30(a); P2 row 58): cut from Phase 25's A9 with its Fx-map
-  fallback; it comes with the P3 aggregate operators, since MIN and MAX are common there.
+- **Maintenance driver:** the engine owns GC, flush, compaction and checkpoint scheduling; the
+  default configuration has an executor; one shared worker pool woken by work replaces one thread
+  per task polling every millisecond.
+- **Errors and logging:** background errors are surfaced, not mapped to idle; structured logging;
+  a fallible `Engine::close`.
+- **Defects from the reviews:**
+  - `Engine::create` deletes foreign files in a non-empty directory that is not a database;
+  - a retained `Plan` reads the wrong column after drop and re-add of a column;
+  - backup cleanup can leave a manifest that refers to deleted files;
+  - the index-attach work bound is bypassed by one large commit;
+  - the conflict-table prune budget ignores unique-index tuples;
+  - `SpareMaker` underflow and the `checkpoint_wal_mark` race;
+  - `DataType::Decimal` with a precision above 18 panics;
+  - no parent-directory fsync after creating the database directory;
+  - two-sided range pushdown on column scans drops the second bound.
+- **Benchmark harness:** the e-shop runs with the executor, WAL preallocation and GC on, for long
+  enough to reach a steady state, with seeds varied across runs and the analytics cross-check
+  comparing full results automatically.
+- **Close measurement** (criterion 6).
 
-### Phase 31 — read path: the row build and point reads
+## Verification tooling
 
-- **Row build** (rows 14(a), 16, 28(f)): keyed and range reads materialize rows per key; Phase
-  21's warm key range of 100 (0.82 × pre against a 0.5 × gate) and Phase 22's point by key
-  (1.09 × cold, 1.22 × warm) missed and were carried. Build rows straight into the operators'
-  batches.
-- **Point-read memtable bound** (row 43(c)): point read p50 1.261 × with Phase 26's ≈ 20 × larger
-  memtables; a bound for point reads or a faster large-memtable lookup.
-- **Column-primary point by key** (row 43(b); P2 row 61): warm 1.114 × against ≤ 1.1 × in
-  Phase 26, on a baseline that read 5.01 or 6.92 blocks per op across runs; measured here with
-  a baseline whose blocks per op are stable.
-
-### Phase 32 — hash join
-
-- **Hash join** (inner, left, semi and anti) with a build side under the engine's memory budget;
-  whether it spills in P3 is an [open question](#open-questions).
-- **Join planning:** build-side choice and a join order for the benchmark's three-way joins by
-  estimated cardinality; which statistics feed the estimate is the spec's question.
-- **Differentials:** joins against the model and against DuckDB's results.
-
-### Phase 33 — SQL frontend
-
-- **Parser, binder and types:** SQL text → AST → bound logical plan, with the type rules of
-  `Decimal`, `Date` and `Timestamp` from Phase 22. Whether the parser is our own or the
-  `sqlparser` crate DataFusion uses is an [open question](#open-questions).
-- **Statements:** the subset of criterion 2; transactions map to the owned sessions of Phase 26.
-- **Coverage:** a `sqllogictest`-style corpus (DataFusion's `sqllogictest` and SQLite's tests as
-  references, [references.md](references.md)); SQL histories in the model differentials.
-
-### Phase 34 — server and protocol
-
-- **Server mode:** a standalone process serving one engine, sessions per connection, clean close
-  (Phase 29's settle points), backup through the server (Phase 26). `Session::read_at` and
-  `Session::sync`, cut in P2 (row 41; P2 row 60), come back here, where the session API is
-  needed.
-- **Protocol:** possibly the PostgreSQL wire protocol (P2 plan); the subset and the
-  authentication are [open questions](#open-questions).
-- **Measurement:** the e-shop through the server, including the half-load checkout tail that
-  Phase 28 explained (P2 row 53).
-
-### Phase 35 — P3 measurements, comparison and review
-
-- **Measurements:** every P3 criterion on the decision-grade host, three runs at one commit (P2
-  Phase 27 decision 3), plus P2's criteria for criterion 7.
-- **Comparison (D3):** a design comparison of the logical plan, operators, join and SQL layers
-  against DataFusion, Arrow and DuckDB, and the performance comparison of criterion 3.
-- **Records:** P3 findings and review brief, as Phase 27.
-
-## Open P2 items placed in phases
-
-| Item | From | Phase |
-| --- | --- | --- |
-| LSM open-fd bound (needs an ADR) | row 33(d) | 29 |
-| Index-attach catch-up bound | row 37(d) | 29 |
-| WAL tail trim of exported backups | row 42(b) | 29 |
-| Settle points: `CompactStep::Busy`, close abandoning a multi-step compaction | row 43(e) | 29 |
-| Point-read memtable bound | row 43(c) | 31 |
-| Row build of keyed and range reads; point by key | rows 14(a), 16, 28(f) | 31 |
-| Query layer's fixed cost (paced history p50 2.15 ×) | rows 18, 23 | 30 |
-| RLE and the per-entry DICT `select` (cut from Phase 25) | row 30(a) | 30, if a query needs them |
-| Typed MIN/MAX kernel (cut from Phase 25) | rows 30(a), 58 | 30, with the aggregate operators |
-| Automatic choice at the 50 % column lookup (1.44–1.55 ×) | rows 33(c), 34(b), 40(c), 59 | 30, access-path choice by cost |
-| Half-load checkout tail (reported, not a miss) | rows 46(d), 52, 53 | 28 (explained, with the production configuration) |
-| Orders-shaped larger-than-memory run (criterion 7's proxy) | decision 16, row 44(c) | 28 |
-
-Known limits that are not placed (P2 findings, "Known limits, not gated"): adversarial
-flush-size streams (row 39(b)), group fragmentation after `ADD COLUMN` (row 29(d)) and the hard
-links cut from backup (row 41).
-
-## P2 misses and limits P3 is expected to close
-
-- **The row build** (rows 14(a), 16, 28(f)): carried from Phase 21 through Phases 23 and 25.
-  Phase 31.
-- **The planner's fixed cost** (rows 18, 23): the light history's p50 at 2.15 × pre service time.
-  Phase 30.
-- **The 50 M figures:** criterion 4 is met at 50 M (Q2 2.84 ×, Q3 2.43 ×; Q2 2.86 × in one run),
-  but Q2's margin is thin, the load needs a raised `ulimit -n` (row 33(d)) and the loader peaked
-  at 8.8 GB RSS (row 33(d)). Phases 29 and 30; criterion 3 keeps the 50 M line.
-- **Q3 is not open:** 27a/2 closed it (2.37 × at 10 M, 2.43 × at 50 M, `p27-p2-1..3`; rows 34(a),
-  40(a) closed).
-- **The proxy and the narrowing** of P2 criteria 6 and 7: the orders-shaped run (Phase 28) replaces
-  the proxy; whether P3 also gates P1's time-based write-amplification protocol (15.47 × with
-  debt, reported only, row 38) is an [open question](#open-questions).
-
-## Measurement environment
-
-Unchanged from [P2](p2-plan.md#measurement-environment): GCE `c3-standard-4-lssd` Spot (4 vCPU,
-16 GB, local NVMe, a `pd-balanced` volume), created per run through the bench gateway (P2 row 1;
-[bench-gcp.md](bench-gcp.md)), one VM at a time, the kernel recorded per run. DuckDB stays at
-1.1.3 so P2's figures remain comparable; DataFusion is pinned in Phase 28. P2's statistic applies:
-the median of three runs at one commit, bound gates in every run, ratio gates within a run
-(Phase 27 decision 3).
-
-- **Larger machines** (for parallel operators or the server under more clients) only after a
-  discussion with the user, as in P2.
-
-## Budget
-
-P2's spend from billing is 127.50 Kč (≈ $5.6) for all of P2, under the user's ≈ $20 limit
-([brief](p2-review-brief.md#spend)); the estimate had been ≈ $6.7–10.8, so P3 estimates should
-use ≈ $0.11 per machine-hour of Compute plus the fixed services.
-**Decided (P2 row 65):** P3 total ≤ ≈ $15 (≈ 340 Kč), ≤ ≈ $5 per launch, a cap per phase in each
-spec; the coordinator stops and asks before the spend would pass 75 % of the P3 total. Expected
-≈ 40–60 machine-hours, ≈ 150–250 Kč. Spend is reported from the `run.log`s and checked by the
-user against the project-filtered billing report at the P3 review.
-
-## Later (P4)
-
-Moved out of P3 by the user at the joint review (P2 row 63), so P3 closes on the query engine and
-the server:
-
-- **Replication:** a follower seeded from an online backup (Phase 26) applies the leader's WAL,
-  with bounded lag, crash loops of leader and follower and consistent snapshot reads on the
-  follower. The link-or-copy export cut in P2 (row 41; P2 row 60) comes back if the seeding cost
-  needs it. Open for P4: the failure model (manual or automatic failover, synchronous or
-  asynchronous followers) and the two-node measurement (two processes on one VM, or a gateway
-  change for two VMs).
-- **Partitions:** the partition id returns to the public API (removed in Phase 22 until
-  partitions exist), partitioned tables, partition pruning in the planner, per-partition
-  maintenance; single-node first, shard ownership and multi-node placement later (README
-  "Distributed / cloud").
+Not adopted in P3: Quint, TLA+ or Lean. The model, loom and `SimVfs` cover the single-node
+protocols, and the gaps the reviews name are testing gaps (a black-box checker over concurrent
+histories, crashes during group commit with several writers, decoder fuzzing). Those are P4
+items before the server. A specification language is reconsidered for replication (P5), where
+the protocol is new and distributed.
 
 ## Open questions
 
-For the joint review. Questions 1–3 were decided on 2026-11-26 (P2 rows 63–65); questions 4–10
-are taken up in a separate P3 planning session with the user. A proposal for question 4: Q2/Q3
-through SQL keep ≤ 3 × DuckDB (one thread, 10 M and 50 M), P2's criteria keep their gates, and
-Phase 28 sets the join, fixed-cost and server targets by rules fixed before its runs.
-
-1. **Scope:** decided (P2 row 63): replication and partitions move to P4; P3 closes on the query
-   engine and the server.
-2. **Delegation:** decided (P2 row 64): P3 is delegated to agent judgment as P2 was, from Phase
-   28, with P2's stop rules (a larger machine, spending above the limits, deleting in GCP). In
-   addition: Phase 28 sets the targets by rules fixed before its runs and shows them to the user
-   for approval before the first measurement; the D3 design choices (questions 6–8) are decided
-   at the joint review; a short status for the user after Phase 31, before the join and SQL.
-   **P3 does not start until the user says so.**
-3. **Budget:** decided (P2 row 65): ≤ ≈ $15 in total, ≤ ≈ $5 per launch; [Budget](#budget).
-4. **Targets the user sets:** criterion 3's factor for the joins and whether Q2/Q3 keep ≤ 3 ×;
-   criterion 4's fixed-cost factor; criterion 5's network targets; or
-   should Phase 28 set them by rules fixed before its runs, as Phase 18 did?
-5. **Parallelism:** does P3 add multi-threaded operators? P2 compared against DuckDB on one thread
-   because the engine is single-threaded (row 5); a parallel engine changes criterion 3's
-   comparison.
-6. **SQL parser:** our own (D3's educational goal) or the `sqlparser` crate?
-7. **Arrow:** keep our typed vectors internally and offer Arrow only for interchange (results,
-   export), or not at all in P3 (README open question 9)?
-8. **Protocol:** the PostgreSQL wire protocol, which subset (simple and extended query), and which
-   authentication?
-9. **Hash join spill:** in P3, or a memory bound that refuses joins above it?
-10. **P2 leftovers:** gate P1's time-based write-amplification protocol in P3, or keep it
-    reported? (Row 14(c) was closed at the joint review, row 57.)
+1. **Old Phase 29** (now P4 Phase 32, engine bounds and settle points): do its settle points and
+   close items move into Phase 30 here, since they are part of an engine that runs itself?
+   Proposal: yes for settle points and close; the fd bound, the catch-up bound and the WAL tail
+   trim stay in P4.
+2. **Facade crate:** here or in P4?
+3. **Delegation:** is P3 delegated as P2 was, with the human checkpoints of Phase 28?
+4. **Budget:** the close measurement is one launch of about the cost of a P2 run; under P4's
+   decided limits (row 65) or its own?

@@ -1,15 +1,55 @@
 name: CI
 
+# Two tiers (P2 decision log row 67), sized to the free Actions minutes:
+# - `fast` runs on every push to `main` that changes code. A newer push cancels an older run.
+# - the full matrix (`full`, `lsm-tiny`, `storage-column`) runs only when the workflow is started
+#   by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`), at least at every phase
+#   close.
 on:
   push:
     branches: [main]
+    paths:
+      - "crates/**"
+      - "tests/**"
+      - "scripts/check-disallowed.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "clippy.toml"
+      - "rust-toolchain.toml"
+      - ".config/nextest.toml"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  fast:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: scripts/check-disallowed.sh
+      # The `ci` profile leaves out the slowest tests (`.config/nextest.toml`).
+      - run: cargo nextest run --workspace --profile ci
+
+  full:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
@@ -36,7 +76,9 @@ jobs:
   # `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2), threaded
   # stress tests included.
   lsm-tiny:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml
@@ -52,7 +94,9 @@ jobs:
   # Phase 15 exit criterion 9: the workspace suite with new tables of `EngineConfig::default()`
   # column-primary (`NEXDB_STORAGE=column`, read by debug builds).
   storage-column:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml

@@ -34,6 +34,8 @@ the spec or ADR.
 | Per-segment background maintenance (F4) | `tiflash/dbms/src/Storages/DeltaMerge/DeltaMergeStore_InternalBg.cpp`, `DeltaMergeStore_InternalSegment.cpp` |
 | Distributed MVCC, Percolator 2PC, timestamps (M8) | `tikv/src/storage/txn/actions/` (`prewrite.rs`, `commit.rs`, `check_txn_status.rs`), `tikv/components/txn_types/src/`, `tikv/components/concurrency_manager/src/`; `tiflash/docs/design/0000-00-00-architecture-of-distributed-storage-and-transaction.md` |
 | Distributed version GC with a safe point (ADR 0006, M8) | `tikv/src/server/gc_worker/` (`gc_manager.rs`, `compaction_filter.rs`) |
+| LSM operation: open-file bound, write stalls, compaction picking (ADR 0014, 0037) | `rocksdb/db/table_cache.cc`, `rocksdb/db/column_family.cc` (`RecalculateWriteStallConditions`), `rocksdb/db/compaction/compaction_picker_level.cc` |
+| SQL parsing, test corpus runner, wire protocol (P4) | `sqlparser-rs/src/parser/`, `sqllogictest-rs/sqllogictest/src/`, `pgwire/src/api/` |
 | Overall architecture of a small Rust SQL database | `toydb/docs/architecture.md`, `toydb/docs/architecture/` |
 
 ## Repositories
@@ -52,6 +54,15 @@ the spec or ADR.
 | tikv | github.com/tikv/tikv | Rust | Apache-2.0 | Distributed transactional KV under TiDB: Percolator transactions, Raft, GC safe point (M8) |
 | tiflash | github.com/pingcap/tiflash | C++ | Apache-2.0 | TiDB's columnar replica: delta merge over a row store's change stream, learner reads; the closest analogue to NexDB's hybrid bet |
 
-Candidates for later, not cloned yet: RocksDB (LSM, if the B+tree versus LSM question comes
-back), FoundationDB (simulation testing at scale), CockroachDB (distributed MVCC, M8),
-Lance (versioned columnar format).
+| rocksdb | github.com/facebook/rocksdb | C++ | Apache-2.0 / GPL-2.0 | The reference LSM: table cache and open-file bound, write stalls and slowdown, compaction picking, block format |
+| arrow-rs | github.com/apache/arrow-rs | Rust | Apache-2.0 | Arrow arrays, validity bitmaps and compute kernels (ADR 0009, P4 batches) |
+| sqlparser-rs | github.com/apache/datafusion-sqlparser-rs | Rust | Apache-2.0 | SQL parser and AST used by DataFusion (P4 SQL frontend) |
+| sqllogictest-rs | github.com/risinglightdb/sqllogictest-rs | Rust | MIT / Apache-2.0 | `sqllogictest` runner and file format (P4 SQL corpus) |
+| pgwire | github.com/sunng87/pgwire | Rust | MIT / Apache-2.0 | PostgreSQL wire protocol in Rust (P4 server) |
+
+Candidates for later, not cloned yet: FoundationDB (simulation testing at scale), CockroachDB
+and Pebble (distributed MVCC, a Go LSM; M8), Lance (versioned columnar format).
+
+In cloud sessions the environment's setup script runs `scripts/fetch-refs.sh`, so `refs/` is
+present when a session starts (P2 decision log row 68). Until then P2's specs cited several of
+these from memory; a citation is checked against `refs/` before it goes into a spec.

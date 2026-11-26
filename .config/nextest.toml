@@ -1,0 +1,73 @@
+# nextest configuration. `cargo nextest run --workspace` (the default profile) runs everything.
+
+# Per-test durations of the last run land in target/nextest/default/junit.xml.
+[profile.default.junit]
+path = "junit.xml"
+
+# The `ci` profile is the fast tier (P2 decision log row 67): it leaves out every test that took
+# 10 s or more on the 4-vCPU development host on 2026-11-26. Those 56 tests are 87 % of the
+# suite's CPU time; they still run in the default profile, which is the full tier (the hand-started
+# CI matrix and the definition of done at a work item's or phase's close). When a new test takes
+# 10 s or more, add it here; the list is regenerated from junit.xml after a default-profile run.
+[profile.ci]
+fail-fast = false
+default-filter = """
+not (
+    test(=a_backfill_stays_within_its_buffer_plus_8_mib) |
+    test(=a_column_spilling_recovery_crashed_at_every_operation) |
+    test(=a_spilling_recovery_crashed_at_every_operation) |
+    test(=async_crash_loops_recover_a_prefix_on_lsm_storage) |
+    test(=async_crash_loops_recover_a_prefix_on_reference_storage) |
+    test(=async_crash_loops_recover_a_prefix_with_preallocated_segments) |
+    test(=checkpoint::edit_log_tests::crash_points::crash_recover_crash_keeps_acknowledged_installs) |
+    test(=cold_column_table_fits_the_cache_at_encoded_size) |
+    test(=column_engine_matches_model_on_3k_histories) |
+    test(=column_scan_completes_at_small_scale) |
+    test(=columnar_and_reference_authorities_match_the_model_on_insert_only_histories) |
+    test(=commit_disk_completes_at_small_scale) |
+    test(=crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_column_tables) |
+    test(=crash_loop_recovers_every_time) |
+    test(=crash_loop_recovers_every_time_with_column_tables) |
+    test(=crash_loop_recovers_every_time_with_lsm) |
+    test(=crash_loop_with_backup_stream) |
+    test(=crash_recovery_matches_model) |
+    test(=crashes_in_every_build_step) |
+    test(=ddl_histories_match_the_model_on_every_storage) |
+    test(=deep_trees_read_equal_the_model_and_settle) |
+    test(=engine_matches_model_on_10k_histories) |
+    test(=engine_recovers_after_crash_to_a_model_state) |
+    test(=exec::kernel_tests::typed_kernel_equals_value_fold) |
+    test(=facet_histories_match_the_model_on_every_storage) |
+    test(=facet_sel_multi_completes_and_equals_single_column_indexes) |
+    test(=forced_table_columns_at_visible_ts_is_covered) |
+    test(=fresh_snapshots_are_covered_index) |
+    test(=gather_equals_per_key) |
+    test(=handover_builds_stream_within_two_chunks) |
+    test(=historical_reads_match_model) |
+    test(=hot_row_index_prune_is_bounded) |
+    test(=index_queries_match_model_on_10k_histories) |
+    test(=index_queries_match_model_with_long_lived_bitmaps) |
+    test(=item_8_harnesses_complete_at_small_scale) |
+    test(=lines_histories_match_the_model_on_every_storage) |
+    test(=lines_queries_match_the_reference_on_every_storage) |
+    test(=lsm::tests::a_long_history_compacts_and_stays_equal) |
+    test(=lsm::tests::colscan_tests::scan_equals_merge_all) |
+    test(=lsm::tests::column_authority_equals_the_reference) |
+    test(=lsm::tests::lsm_authority_equals_the_reference) |
+    test(=lsm_engine_matches_the_reference_engine_on_identical_histories) |
+    test(=lsm_engine_matches_the_reference_engine_without_the_block_cache) |
+    test(=ordered_index_histories_match_the_model_on_every_storage) |
+    test(=ordered_index_queries_match_the_reference_on_every_storage) |
+    test(=pmap::tests::grows_and_drains) |
+    test(=queries_match_the_reference_across_schema_changes) |
+    test(=queries_match_the_reference_on_column_tables) |
+    test(=queries_match_the_reference_on_every_path) |
+    test(=queries_match_the_reference_on_the_columnar_authority) |
+    test(=random_histories_match_shadow) |
+    test(=range_scans_match_model_on_10k_histories) |
+    test(=reference_engine_matches_model_on_2k_histories) |
+    test(=reference_historical_reads_match_model) |
+    test(=representation_bytes_match_the_allocator) |
+    test(=storage_bytes_ignore_the_clock)
+)
+"""
