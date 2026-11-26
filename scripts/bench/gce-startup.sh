@@ -203,8 +203,9 @@ suite_ops-reads() {
 # 1. the standard release build (the VM's normal build): eshop-analytics 10 M with the DuckDB
 #    side, as suite_analytics: the profile's reference, the prediction's base (decision 5) and
 #    the no-regression base (decision 13);
-# 2. scan-costs at 2 M lines from the standard build: the GCP constants and Q3's step
-#    replicas (summing to Q3's warm time, exit 1);
+# 2. scan-costs at 2 M lines from the `verify` build ($VBIN; it reports the gated kernel
+#    counters, Phase 29a): the GCP constants and Q3's step replicas (summing to Q3's warm time,
+#    exit 1);
 # 3. the profiling build in target/prof (frame pointers, line tables), linux-perf, and two
 #    eshop-analytics --reuse --only-query 3 runs of it on step 1's directory under
 #    perf record -e cpu-clock -g (the VM has no PMU), their perf report --no-children and
@@ -213,7 +214,7 @@ suite_ops-reads() {
 suite_q3-profile() {
   local NEXDB_LINES=10000000
   suite_analytics
-  run_cmd scan-costs "$BIN/nexdb-experiment" scan-costs --dir /mnt/nvme/scan-costs \
+  run_cmd scan-costs "$VBIN/nexdb-experiment" scan-costs --dir /mnt/nvme/scan-costs \
     --lines 2000000
   if [ -n "$DRY" ]; then echo "scan-costs-cleanup: rm -rf /mnt/nvme/scan-costs*";
   else rm -rf /mnt/nvme/scan-costs*; fi
