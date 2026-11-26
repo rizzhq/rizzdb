@@ -6,7 +6,11 @@ set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 expected=$(grep -c 'path = ' "$root/clippy.toml")
-cd "$root/tests/fixtures/disallowed"
+if ! [[ "$expected" =~ ^[1-9][0-9]*$ ]]; then
+  echo "check-disallowed: clippy.toml is missing or lists no disallowed path" >&2
+  exit 1
+fi
+cd "$root/tests/fixtures/disallowed" || exit 1
 output=$(cargo clippy --quiet -- -D warnings 2>&1)
 status=$?
 
@@ -22,6 +26,40 @@ if [ "$status" -eq 0 ] || [ "$flagged" -ne "$expected" ]; then
   exit 1
 fi
 echo "check-disallowed: ok ($flagged/$expected methods and types flagged)"
+
+# The fixture of each awk rule below proves that the rule fires. `fixture_count <rule>
+# <file>...` prints the number of lines marked `// VIOLATION:` in the fixture files; it fails if
+# a file is missing, unreadable or empty, or if its count is not a positive integer.
+# `fixture_verify <rule> <expected> <report>` fails unless the rule's report on the fixture is
+# exactly the marked lines; it sets `fixture_hits`.
+fixture_count() {
+  local rule="$1" f n total=0
+  shift
+  for f in "$@"; do
+    if [ ! -f "$f" ] || [ ! -r "$f" ] || [ ! -s "$f" ]; then
+      echo "check-disallowed: the $rule fixture ${f#"$root"/} is missing, unreadable or empty" >&2
+      return 1
+    fi
+    n=$(grep -c '// VIOLATION:' "$f")
+    if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
+      echo "check-disallowed: the $rule fixture ${f#"$root"/} has no '// VIOLATION:' line" >&2
+      return 1
+    fi
+    total=$((total + n))
+  done
+  echo "$total"
+}
+fixture_verify() {
+  local all hits
+  all=$(grep -c . <<<"$3")
+  hits=$(grep -c '// VIOLATION:' <<<"$3")
+  if [ "$hits" -ne "$2" ] || [ "$all" -ne "$2" ]; then
+    echo "check-disallowed: the $1 check reported $all fixture lines ($hits marked), expected the $2 '// VIOLATION:' lines:" >&2
+    echo "$3" >&2
+    return 1
+  fi
+  fixture_hits=$hits
+}
 
 # Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn and nexdb-query
 # go through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
@@ -43,16 +81,9 @@ slot_reads() {
   ' "$@"
 }
 slot_fixture="$root/tests/fixtures/slot/reads.rs"
-fixture_expected=$(grep -c '// VIOLATION:' "$slot_fixture")
+fixture_expected=$(fixture_count slot "$slot_fixture") || exit 1
 fixture_report=$(slot_reads "$slot_fixture")
-fixture_all=$(grep -c . <<<"$fixture_report")
-fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
-if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
-  [ "$fixture_all" -ne "$fixture_expected" ]; then
-  echo "check-disallowed: the slot check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
-  echo "$fixture_report" >&2
-  exit 1
-fi
+fixture_verify slot "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' slot_files < <(
   find "$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" -name '*.rs' \
     ! -name '*tests.rs' ! -name '*_loom.rs' -print0
@@ -79,6 +110,7 @@ echo "check-disallowed: slot reads ok (${#slot_files[@]} files; fixture: $fixtur
 # or in `,` outside parentheses; an item whose brace follows on a later line (a multi-line
 # signature, whose parameters end in `,` inside its parentheses) up to its first brace, then
 # by depth.
+# shellcheck disable=SC2016 # an awk program: `$0` and `$` are awk's, single quotes are intended
 test_items='
     function braces(line,   o, c) {
       o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
@@ -127,16 +159,9 @@ probe_calls() {
   ' "$@"
 }
 probe_fixture="$root/tests/fixtures/probe/calls.rs"
-fixture_expected=$(grep -c '// VIOLATION:' "$probe_fixture")
+fixture_expected=$(fixture_count probe "$probe_fixture") || exit 1
 fixture_report=$(probe_calls "$probe_fixture")
-fixture_all=$(grep -c . <<<"$fixture_report")
-fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
-if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
-  [ "$fixture_all" -ne "$fixture_expected" ]; then
-  echo "check-disallowed: the probe check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
-  echo "$fixture_report" >&2
-  exit 1
-fi
+fixture_verify probe "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' probe_files < <(
   find "$root/crates/nexdb-txn/src" -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' -print0
 )
@@ -192,16 +217,9 @@ dispatch_uses() {
 }
 codec_fns='put_value|get_value|skip_value|value_len|put_data_type|get_data_type'
 dispatch_fixture="$root/tests/fixtures/dispatch/types.rs"
-fixture_expected=$(grep -c '// VIOLATION:' "$dispatch_fixture")
+fixture_expected=$(fixture_count dispatch "$dispatch_fixture") || exit 1
 fixture_report=$(dispatch_uses "$codec_fns" "$dispatch_fixture")
-fixture_all=$(grep -c . <<<"$fixture_report")
-fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
-if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
-  [ "$fixture_all" -ne "$fixture_expected" ]; then
-  echo "check-disallowed: the dispatch check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
-  echo "$fixture_report" >&2
-  exit 1
-fi
+fixture_verify dispatch "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' dispatch_files < <(
   find "$root"/crates/*/src -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' \
     ! -path "$root/crates/nexdb-bench/*" ! -path "$root/crates/nexdb-core/src/types.rs" \
@@ -261,16 +279,9 @@ removed_uses() {
   ' "$@"
 }
 removed_fixture="$root/tests/fixtures/removed/identifiers.rs"
-fixture_expected=$(grep -c '// VIOLATION:' "$removed_fixture")
+fixture_expected=$(fixture_count removed-identifier "$removed_fixture") || exit 1
 fixture_report=$(removed_uses "$removed_fixture")
-fixture_all=$(grep -c . <<<"$fixture_report")
-fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
-if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
-  [ "$fixture_all" -ne "$fixture_expected" ]; then
-  echo "check-disallowed: the removed-identifier check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
-  echo "$fixture_report" >&2
-  exit 1
-fi
+fixture_verify removed-identifier "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' removed_files < <(
   find "$root/crates" "$root/tests/model" -path '*/target' -prune -o -type f \
     \( -name '*.rs' -o -name '*.toml' -o -name '*.md' -o -name '*.txt' \) -print0
@@ -288,31 +299,63 @@ fi
 echo "check-disallowed: removed identifiers ok (${#removed_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
 # Phase 28 (spec, "Check commands"): the loom command selects its tests by the filter `loom_`
-# (modules `loom_tests`, `loom_flag`, `loom_read_guard`). No `fn` or `mod` name under
-# `crates/*/src` may contain `loom_` after an identifier character (`bloom_x` would match the
-# filter), test code included. Comments are not code. The fixture proves that the check fires:
-# it must report exactly its lines marked `// VIOLATION:`.
+# (modules `loom_tests`, `loom_flag`, `loom_read_guard`). Under `crates/*/src`, test code
+# included (comments are not code):
+# - no `fn` or `mod` name may contain `loom_` after an identifier character (`bloom_x` would
+#   match the filter);
+# - a `fn` or `mod` whose name starts with `loom_` must be cfg(loom)-gated: it is allowed only
+#   in a loom file (path `*/loom_tests.rs`, `*_loom.rs` or under `*/loom_read_guard/`), inside
+#   the braces of an allowed loom module, or, for a module, as the declaration `mod loom_tests`,
+#   `mod loom_flag` or `mod loom_read_guard` whose attribute lines just above (or on its line)
+#   include a `#[cfg(…)]` naming `loom` and not `not(loom`;
+# - a module declared from a loom file (`mod x_loom` or `#[path = "…_loom.rs"]`/`loom_tests.rs`)
+#   must carry that cfg as well.
+# Textual: an attribute spans one line, braces inside string literals are ignored, and a name a
+# macro generates is not seen. The fixtures prove that the check fires: it must report exactly
+# their lines marked `// VIOLATION:`.
 loom_names() {
   awk '
+    function braces(line,   o, c) {
+      o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
+    }
+    FNR == 1 {
+      inmod = 0; depth = 0; gated = 0; pathloom = 0
+      loomfile = (FILENAME ~ /(^|\/)loom_tests\.rs$/ || FILENAME ~ /_loom\.rs$/ ||
+                  FILENAME ~ /(^|\/)loom_read_guard\//)
+    }
     {
       code = $0
       sub(/\/\/.*/, "", code)
-      if (code ~ /(^|[^A-Za-z0-9_])(fn|mod)[ \t]+[A-Za-z0-9_]*[A-Za-z0-9_]loom_/)
-        print FILENAME ":" FNR ": " $0
+      if (match(code, /#\[cfg\([^]]*\]/)) {
+        attr = substr(code, RSTART, RLENGTH)
+        if (attr ~ /[^A-Za-z0-9_]loom[^A-Za-z0-9_]/ && attr !~ /not\([ \t]*loom/) gated = 1
+      }
+      if (code ~ /#\[path[ \t]*=[ \t]*"[^"]*(_loom|loom_tests)\.rs"/) pathloom = 1
+      bare = code
+      gsub(/"([^"\\]|\\.)*"/, "\"\"", bare)
+      bad = (bare ~ /(^|[^A-Za-z0-9_])(fn|mod)[ \t]+[A-Za-z0-9_]*[A-Za-z0-9_]loom_/)
+      decl = (bare ~ /(^|[^A-Za-z0-9_])mod[ \t]+[A-Za-z_]/)
+      loommod = (bare ~ /(^|[^A-Za-z0-9_])mod[ \t]+(loom_tests|loom_flag|loom_read_guard)([^A-Za-z0-9_]|$)/)
+      free = loomfile || inmod
+      if (decl && !free) {
+        if (bare ~ /(^|[^A-Za-z0-9_])mod[ \t]+loom_/ && !(loommod && gated)) bad = 1
+        if ((pathloom || bare ~ /(^|[^A-Za-z0-9_])mod[ \t]+[A-Za-z0-9_]*_loom([^A-Za-z0-9_]|$)/) && !gated)
+          bad = 1
+      }
+      if (!free && bare ~ /(^|[^A-Za-z0-9_])fn[ \t]+loom_/) bad = 1
+      if (bad) print FILENAME ":" FNR ": " $0
+      if (inmod) { depth += braces(bare); if (depth <= 0) inmod = 0 }
+      else if (decl && loommod && gated && bare ~ /\{/) {
+        depth = braces(bare); if (depth > 0) inmod = 1
+      }
+      if (bare !~ /^[ \t]*(#\[[^]]*\][ \t]*)*$/ && $0 !~ /^[ \t]*\/\/\//) { gated = 0; pathloom = 0 }
     }
   ' "$@"
 }
-loom_fixture="$root/tests/fixtures/loom/names.rs"
-fixture_expected=$(grep -c '// VIOLATION:' "$loom_fixture")
-fixture_report=$(loom_names "$loom_fixture")
-fixture_all=$(grep -c . <<<"$fixture_report")
-fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
-if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
-  [ "$fixture_all" -ne "$fixture_expected" ]; then
-  echo "check-disallowed: the loom-name check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
-  echo "$fixture_report" >&2
-  exit 1
-fi
+loom_fixtures=("$root/tests/fixtures/loom/names.rs" "$root/tests/fixtures/loom/gated_loom.rs")
+fixture_expected=$(fixture_count loom-name "${loom_fixtures[@]}") || exit 1
+fixture_report=$(loom_names "${loom_fixtures[@]}")
+fixture_verify loom-name "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' loom_files < <(find "$root"/crates/*/src -name '*.rs' -print0)
 if [ "${#loom_files[@]}" -eq 0 ]; then
   echo "check-disallowed: no source files found for the loom-name check" >&2
@@ -320,7 +363,7 @@ if [ "${#loom_files[@]}" -eq 0 ]; then
 fi
 loom_violations=$(loom_names "${loom_files[@]}")
 if [ -n "$loom_violations" ]; then
-  echo "check-disallowed: fn or mod names that the loom filter 'loom_' would select:" >&2
+  echo "check-disallowed: fn or mod names that the loom filter 'loom_' would select outside cfg(loom) code:" >&2
   echo "$loom_violations" >&2
   exit 1
 fi
