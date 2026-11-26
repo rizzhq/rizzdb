@@ -221,4 +221,4 @@ other projects, so row 25's 77.5 Kč overstated P2's spend; 127.50 Kč is P2's o
    directory (`<dir>.wb65536`, `<dir>.wb64`) because Phase 26's directory lock refuses three
    engines on one directory; bench only, accepted by the coordinator.
 4. **Billing must be checked** against the estimate above.
-5. The open P3 items and the half-load checkout tail, for the P3 plan.
+5. The open P3 items and the half-load checkout tail, for the P3 plan. **Placed by the user: rows 53 (tail, Phase 28) and 55 (engine items, Phases 29 and 31).**
