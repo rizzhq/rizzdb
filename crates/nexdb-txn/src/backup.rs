@@ -104,7 +104,7 @@ impl EngineInner {
     pub fn backup(
         &self,
         dest: std::sync::Arc<dyn Vfs>,
-        _options: BackupOptions,
+        options: BackupOptions,
     ) -> Result<BackupReport> {
         let _gate = self.close.enter()?;
         let _lock = dest.lock()?;
@@ -115,6 +115,9 @@ impl EngineInner {
             return Err(Error::DatabaseExists);
         }
         let mut created = Vec::new();
+        // No option remains. This destructuring fails to compile once a field is added to
+        // `BackupOptions`, so a new option cannot go unread here.
+        let BackupOptions {} = options;
         let result = self.backup_into(&*dest, &mut created);
         if result.is_err() {
             // Best effort (a halted or crashed `dest` keeps them: an interrupted backup). The
