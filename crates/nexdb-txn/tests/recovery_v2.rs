@@ -21,14 +21,16 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, Row, RowId, TableDef,
-    TableDefInput, TableId, TableStorage, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, FormatKind, IndexDef, IndexId, Row,
+    RowId, TableDef, TableDefInput, TableId, TableStorage, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
 use nexdb_log::files::{file_name, parse_file_name};
 use nexdb_log::recovery::{lost_segment_name, report_name};
 use nexdb_log::testing::{FixtureBuilder, manifest_state, model_at, write_wal};
-use nexdb_log::wal::{HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name};
+use nexdb_log::wal::{
+    FORMAT_3, FORMAT_4, FORMAT_5, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name,
+};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -1356,6 +1358,260 @@ fn invalid_edit_refuses_open_and_deletes_nothing() {
         Err(Error::DatabaseExists)
     ));
     assert!(snapshot(&vfs) == files, "create changed a file");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The format check through the engine (Phase 29a): one check per kind, no refusal weakened
+// ---------------------------------------------------------------------------------------------
+
+/// Every storage `open` is checked on.
+const STORAGES: [nexdb_txn::RowStorage; 3] = [
+    nexdb_txn::RowStorage::Reference,
+    nexdb_txn::RowStorage::Lsm,
+    nexdb_txn::RowStorage::Column,
+];
+
+/// `Engine::open` fails, on every storage and every time, with an error `open_err` accepts,
+/// `Engine::create` with one `create_err` accepts, and neither changes the directory listing or
+/// any file's bytes (with `unchanged` false, open may extend the lease but changes no WAL
+/// segment).
+fn assert_refused_through_the_engine(
+    vfs: &SimVfs,
+    case: &str,
+    open_err: impl Fn(&Error) -> bool,
+    create_err: impl Fn(&Error) -> bool,
+    unchanged: bool,
+) {
+    let segments = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for storage in STORAGES {
+        for _ in 0..2 {
+            let files = snapshot(vfs);
+            let config = EngineConfig {
+                row_storage: storage,
+                ..config(InvalidRecordPolicy::Fail, &[])
+            };
+            match Engine::open(shared(vfs), config) {
+                Err(e) => assert!(open_err(&e), "{case}, {storage:?}: open: {e:?}"),
+                Ok(_) => panic!("{case}, {storage:?}: open succeeded"),
+            }
+            if unchanged {
+                assert!(
+                    snapshot(vfs) == files,
+                    "{case}, {storage:?}: open changed a file"
+                );
+            } else {
+                assert!(
+                    segments(&snapshot(vfs)) == segments(&files),
+                    "{case}, {storage:?}: open changed a segment"
+                );
+            }
+        }
+    }
+    let files = snapshot(vfs);
+    match Engine::create(shared(vfs), config(InvalidRecordPolicy::Fail, &[])) {
+        Err(e) => assert!(create_err(&e), "{case}: create: {e:?}"),
+        Ok(_) => panic!("{case}: create succeeded"),
+    }
+    assert!(snapshot(vfs) == files, "{case}: create changed a file");
+}
+
+/// Writes `bytes` as file `name` (synced).
+fn put_file(vfs: &SimVfs, name: &str, bytes: &[u8]) {
+    let mut file = vfs.create(name).unwrap();
+    file.append(bytes).unwrap();
+    file.sync().unwrap();
+    vfs.sync_dir().unwrap();
+}
+
+/// Writes a snapshot-only copy of the newest valid manifest one number above it (the same
+/// state, valid) and returns its name.
+fn copy_newest_manifest_above(vfs: &SimVfs) -> String {
+    let mut m = newest_valid_manifest(vfs, &vfs.list().unwrap())
+        .unwrap()
+        .unwrap();
+    m.n += 1;
+    let name = manifest_name(m.n);
+    put_file(vfs, &name, &m.encode(0x29a).unwrap());
+    name
+}
+
+/// Phase 29a, table row 1 through the engine: the newest manifest's format byte patched to any
+/// value but 8 (0–7, 9, 255), alone or above an older valid manifest, is `UnsupportedFormat`
+/// naming it at `open` on every storage (never a fallback); `create` says `DatabaseExists` for
+/// an older format and returns the error for a newer one; nothing changes. (Replaces the
+/// per-version tests of manifest formats 1 to 7 and 9.)
+#[test]
+fn a_manifest_of_another_format_is_refused_through_the_engine() {
+    // The fixture with its copy above opens: the refusals below are the format byte's.
+    let vfs = current_database(7);
+    copy_newest_manifest_above(&vfs);
+    drop(open(&vfs).unwrap());
+    for above_older in [false, true] {
+        for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+            let vfs = current_database(7);
+            let older = newest_manifest_name(&vfs);
+            let name = copy_newest_manifest_above(&vfs);
+            if !above_older {
+                vfs.remove(&older).unwrap();
+                vfs.sync_dir().unwrap();
+            }
+            rewrite(&vfs, &name, |data| {
+                nexdb_log::testing::rewrite_manifest_format(data, found);
+            });
+            let refused = |e: &Error| {
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 8 }
+                    if *file == name && *f == u32::from(found))
+            };
+            assert_refused_through_the_engine(
+                &vfs,
+                &format!("format {found}, above an older one {above_older}"),
+                refused,
+                |e| {
+                    if found < 8 {
+                        matches!(e, Error::DatabaseExists)
+                    } else {
+                        refused(e)
+                    }
+                },
+                true,
+            );
+        }
+    }
+}
+
+/// Phase 29a, the manifest-less rows through the engine: without a valid manifest, a directory
+/// that holds data is `ManifestMissing` at `open` and `DatabaseExists` at `create`, and neither
+/// changes anything: a P0 checkpoint name above timestamp 0, a `.seg` leftover, a P0 segment
+/// (format byte 1) with frames, a newer segment with data or header only, and a current
+/// segment whose frames are all of payload format 5, 7 or 255. (Replaces
+/// `p0_databases_are_refused_through_the_engine`.)
+#[test]
+fn a_manifestless_directory_that_holds_data_is_refused_through_the_engine() {
+    // The first WAL segment of `current_database` without a manifest; `f` makes the case.
+    let first = segment_name(Timestamp::new(1));
+    let wal_case = |f: &dyn Fn(&mut Vec<u8>)| {
+        let vfs = current_database(7);
+        for name in vfs.list().unwrap() {
+            if name != first {
+                vfs.remove(&name).unwrap();
+            }
+        }
+        vfs.sync_dir().unwrap();
+        rewrite(&vfs, &first, f);
+        vfs
+    };
+    let only = |name: &str, bytes: &[u8]| {
+        let vfs = SimVfs::new(7);
+        put_file(&vfs, name, bytes);
+        vfs
+    };
+    let mut cases: Vec<(String, SimVfs)> = vec![
+        (
+            "a P0 checkpoint name".to_owned(),
+            only(
+                &nexdb_log::testing::checkpoint_name(Timestamp::new(8)),
+                b"a P0 checkpoint",
+            ),
+        ),
+        (
+            "a .seg leftover".to_owned(),
+            only("00000000000000000005.seg", b"an older projection file"),
+        ),
+        (
+            "a P0 segment with frames".to_owned(),
+            wal_case(&|data| nexdb_log::testing::patch_segment_format(data, 1)),
+        ),
+    ];
+    for format in [7u8, 255] {
+        cases.push((
+            format!("a newer segment {format} with data"),
+            wal_case(&|data| nexdb_log::testing::patch_segment_format(data, format)),
+        ));
+        cases.push((
+            format!("a header-only newer segment {format}"),
+            wal_case(&|data| {
+                data.truncate(HEADER_LEN);
+                nexdb_log::testing::patch_segment_format(data, format);
+            }),
+        ));
+    }
+    for payload in [5u8, 7, 255] {
+        cases.push((
+            format!("a current segment of payload format {payload}"),
+            wal_case(&|data| nexdb_log::testing::patch_payload_format(data, None, payload)),
+        ));
+    }
+    for (case, vfs) in &cases {
+        assert_refused_through_the_engine(
+            vfs,
+            case,
+            |e| matches!(e, Error::ManifestMissing),
+            |e| matches!(e, Error::DatabaseExists),
+            true,
+        );
+    }
+}
+
+/// A database of this binary whose first segment is rewritten to segment format
+/// `segment_format` is refused with `Unsupported` naming the segment and `phase`; a
+/// manifest-less directory of a genuine `segment_format` segment holds data (`ManifestMissing`;
+/// before Phase 29a it was named `Unsupported` too); nothing changes in either.
+fn refuses_an_older_segment(segment_format: u8, phase: &str) {
+    // The unmodified fixture opens: the refusals below are the old formats', nothing else.
+    assert!(open(&current_database(7)).is_ok());
+    let segments = current_database(7);
+    let first = nexdb_log::wal::list_segments(&segments).unwrap()[0]
+        .1
+        .clone();
+    rewrite(&segments, &first, |data| {
+        let header = SegmentHeader::parse(data).unwrap();
+        assert_eq!(header.format, SEGMENT_FORMAT);
+        let old = SegmentHeader {
+            format: segment_format,
+            ..header
+        };
+        data[..HEADER_LEN].copy_from_slice(&old.encode());
+    });
+    assert_refused_through_the_engine(
+        &segments,
+        &first,
+        |e| matches!(e, Error::Unsupported { message } if message.contains(&first) && message.contains(phase)),
+        |e| matches!(e, Error::DatabaseExists),
+        true,
+    );
+    let manifestless = SimVfs::new(7);
+    write_wal(&manifestless, &history()[..4], 4, segment_format, 0).unwrap();
+    assert_refused_through_the_engine(
+        &manifestless,
+        "manifest-less",
+        |e| matches!(e, Error::ManifestMissing),
+        |e| matches!(e, Error::DatabaseExists),
+        true,
+    );
+}
+
+/// Phase 22 exit criterion 7 (format gate): a WAL holding a format 3 segment that must be
+/// replayed is refused with `Unsupported` naming it and "a database written before Phase 22".
+#[test]
+fn databases_before_phase_22_are_refused() {
+    refuses_an_older_segment(FORMAT_3, "a database written before Phase 22");
+}
+
+/// Phase 23 exit criterion 9 (format gate): the same for a format 4 segment.
+#[test]
+fn databases_before_phase_23_are_refused() {
+    refuses_an_older_segment(FORMAT_4, "a database written before Phase 23");
+}
+
+/// Phase 24b exit 4 (format gate): the same for a format 5 segment.
+#[test]
+fn databases_before_phase_24b_are_refused() {
+    refuses_an_older_segment(FORMAT_5, "a database written before Phase 24b");
 }
 
 // ---------------------------------------------------------------------------------------------
