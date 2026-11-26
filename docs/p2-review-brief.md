@@ -67,7 +67,8 @@ the misses of individual phases and the open findings are in the
 4. **Criterion 6 read from Phase 26's runs** (decision 17, row 46(b)): 27a/2 changed only the
    read and scan path. **Accepted by the user (row 51); `p2-wa` is not run.**
 5. **Criterion 1 ran without an executor and without preallocation** (decision 7, row 44(f)),
-   as Phase 18 did.
+   as Phase 18 did. **Accepted by the user (row 52)**; the same run with both goes to P3 with the
+   checkout tail.
 
 ## The user's own decisions
 

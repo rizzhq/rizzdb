@@ -11,7 +11,7 @@
 ## Goal
 
 P2 made the e-shop workload expressible and measured through the engine's API: every P2 exit
-criterion is met on the decision-grade host, criteria 6 and 7 with recorded narrowings or proxies
+criterion is met on the decision-grade host, criterion 7 with a proxy and a restatement accepted at the joint review
 ([findings](experiments/p2-findings.md#p2-exit-criteria)). P3 makes that engine usable as a
 database:
 

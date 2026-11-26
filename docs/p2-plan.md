@@ -2,7 +2,7 @@
 
 - **Status:** Approved (2026-11-14, decisions D1–D5 by the user). Phase numbering continues P1's.
   **P2 is done** (2026-11-24): Phases 18–27 are closed, and Phase 27 measured all seven exit
-  criteria as met, criteria 6 and 7 with recorded narrowings or proxies
+  criteria as met, criterion 7 with a proxy and a restatement accepted at the joint review
   ([findings](experiments/p2-findings.md)). Pending the joint review
   ([review brief](p2-review-brief.md)); P3 is drafted in [p3-plan.md](p3-plan.md).
 - **Inputs:** [P1 findings](experiments/p1-findings.md), [P1 review brief](p1-review-brief.md),
@@ -227,8 +227,8 @@ other, and 24b follows 24. The order in the table is the default.
 - **Records:** the findings and the review brief.
 - Done 2026-11-24 ([spec](specs/phase-27-p2-measurements.md),
   [results](experiments/phase-27-results.md)): the bounded Q3 item brought Q3 from 3.16 × to
-  2.37 × DuckDB; every P2 criterion met on `p27-p2-1..3` at `556a9e3`, criteria 6 and 7 with
-  recorded narrowings or proxies; [findings](experiments/p2-findings.md),
+  2.37 × DuckDB; every P2 criterion met on `p27-p2-1..3` at `556a9e3`, criterion 7 with a proxy and a
+  restatement accepted at the joint review; [findings](experiments/p2-findings.md),
   [review brief](p2-review-brief.md), [P3 plan draft](p3-plan.md). **P2 is ready for the joint
   review.**
 

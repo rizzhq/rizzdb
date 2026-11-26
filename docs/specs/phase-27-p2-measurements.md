@@ -2,7 +2,7 @@
 
 - **Status:** Implemented. Phase 27 is closed (2026-11-24) with no miss
   ([results](../experiments/phase-27-results.md), [Outcome](#outcome)): every P2 exit criterion
-  is met on `p27-p2-1..3` at `556a9e3`, criteria 6 and 7 with recorded narrowings or proxies
+  is met on `p27-p2-1..3` at `556a9e3`, criterion 7 with a proxy and a restatement accepted at the joint review
   ([findings](../experiments/p2-findings.md)); Q3 went from 3.16 × to 2.37 × DuckDB with one fix
   item. P2 is complete and awaits the joint review ([brief](../p2-review-brief.md)); P3 is
   drafted in [p3-plan.md](../p3-plan.md).
