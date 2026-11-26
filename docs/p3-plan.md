@@ -252,7 +252,10 @@ the server:
 
 ## Open questions
 
-For the joint review:
+For the joint review. Questions 1–3 were decided on 2026-11-26 (P2 rows 63–65); questions 4–10
+are taken up in a separate P3 planning session with the user. A proposal for question 4: Q2/Q3
+through SQL keep ≤ 3 × DuckDB (one thread, 10 M and 50 M), P2's criteria keep their gates, and
+Phase 28 sets the join, fixed-cost and server targets by rules fixed before its runs.
 
 1. **Scope:** decided (P2 row 63): replication and partitions move to P4; P3 closes on the query
    engine and the server.

@@ -216,6 +216,10 @@ other projects, so row 25's 77.5 Kč overstated P2's spend; 127.50 Kč is P2's o
 
 ## For the final review
 
+**Joint review status (2026-11-26):** every item below is decided (decision log rows 47–62). The
+P3 draft's open questions 1–3 are decided (rows 63–65); questions 4–10 and the independent
+reviews in `docs/reviews/` go to a separate P3 planning session.
+
 1. **Accept or reject the narrowings and the proxy** above (criterion 6's protocol is the user's
    own; criterion 7's P1 2 proxy and P1 3 restatement are agent decisions). **Decided (rows 48–52).**
 2. **The proposal to replace the 50-consecutive-runs gate** with the test alone under synthetic
