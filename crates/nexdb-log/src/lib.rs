@@ -14,7 +14,9 @@ pub mod probe;
 pub mod record;
 pub mod recovery;
 pub mod sim;
+#[cfg(feature = "testing")]
 pub mod state;
+#[cfg(feature = "testing")]
 pub mod testing;
 pub mod vfs;
 pub mod wal;
@@ -22,10 +24,13 @@ pub mod wal;
 pub use checkpoint::{CheckpointSource, Checkpointer};
 pub use history::CatalogHistory;
 pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
-pub use probe::{Phase, PhaseProbe};
+pub use probe::Phase;
+#[cfg(feature = "testing")]
+pub use probe::PhaseProbe;
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
 pub use sim::{SimHold, SimHolds, SimVfs};
+#[cfg(feature = "testing")]
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
 pub use vfs::StdVfs;
@@ -43,7 +48,9 @@ use crate::wal::WalWriter;
 pub struct DurableConfig {
     /// WAL segment size in bytes.
     pub segment_size: u64,
-    /// Test instrumentation; `None` in production.
+    /// Test instrumentation; `None` in production (only with the `testing` feature: build a
+    /// `DurableConfig` with `..Default::default()`).
+    #[cfg(feature = "testing")]
     pub phase_probe: Option<PhaseProbe>,
     /// What recovery does with a WAL record that fails validation (default `Fail`; see
     /// [`InvalidRecordPolicy::StopBefore`] for the operator option, which loses commits).
@@ -58,6 +65,7 @@ impl Default for DurableConfig {
     fn default() -> Self {
         Self {
             segment_size: 64 * 1024 * 1024,
+            #[cfg(feature = "testing")]
             phase_probe: None,
             invalid_record: InvalidRecordPolicy::Fail,
             preallocate: false,
@@ -84,16 +92,19 @@ impl Durable {
     /// interrupted `create`): `<1>.sys` and `MANIFEST-1` in format 2 (Phase 13a exit criterion
     /// 1) and the first WAL segment.
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
-        let probe = config.phase_probe;
-        let mut checkpointer = bootstrap(vfs.clone(), probe.clone())?;
+        #[cfg(feature = "testing")]
+        probe::mark(config.phase_probe.as_ref(), Phase::Create);
+        let mut checkpointer = bootstrap(vfs.clone())?;
         let wal = WalWriter::create_with(
             vfs,
             Timestamp::new(1),
             config.segment_size,
-            None,
             config.preallocate,
-        )?
-        .with_probe(probe);
+        )?;
+        #[cfg(feature = "testing")]
+        checkpointer.set_probe(config.phase_probe.clone());
+        #[cfg(feature = "testing")]
+        let wal = wal.with_probe(config.phase_probe);
         checkpointer.set_segments(wal.segment_list());
         let durable = Self {
             meta: DurableMeta::default(),
@@ -107,7 +118,7 @@ impl Durable {
     /// `visible_ts`, the WAL writer on the fresh segment ([`recovery::finish`]) and the report.
     /// Recovery itself is driven by the caller (Phase 13a spec, "Recovery v2": the engine opens
     /// its authorities from the components; the test support's `MirroredDurable` uses a
-    /// [`recovery::FullStateTarget`]).
+    /// `recovery::FullStateTarget`).
     pub fn from_recovered(meta: DurableMeta, wal: WalWriter, report: RecoveryReport) -> Self {
         Self { meta, wal, report }
     }

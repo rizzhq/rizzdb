@@ -1,7 +1,7 @@
 //! The checkpointer and bootstrap (ADR 0002, 0012, 0018; Phase 13a spec, "Checkpointer v2"),
 //! the checkpoint source trait, and [`holds_data`], which tells a directory without a valid
 //! manifest that holds a database's data. The full-state writer path is test support
-//! ([`crate::testing`]).
+//! (`crate::testing`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,13 +20,14 @@ use crate::manifest::{
 pub use crate::manifest::{
     manifest_name, newest_valid_manifest, parse_checkpoint_name, parse_manifest_name,
 };
+#[cfg(feature = "testing")]
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::vfs::{Vfs, VfsFile};
 use crate::wal::{SegmentList, list_segments, segment_holds_data};
 
 /// Rows for a checkpoint, read in bounded chunks (Phase 10 spec, "Checkpoints from a pinned
 /// snapshot"): the engine reads them from a maintenance pin, recovery and tests from a
-/// [`DurableState`](crate::DurableState).
+/// `DurableState`.
 pub trait CheckpointSource {
     /// Rows of `table` at the header's `visible_ts` after `after`, in `RowId` order.
     fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk>;
@@ -307,6 +308,7 @@ pub struct Checkpointer {
     segments: Option<SegmentList>,
     /// Phase 26 (ADR 0040): the live [`FileHold`]s.
     holds: Holds,
+    #[cfg(feature = "testing")]
     probe: Option<PhaseProbe>,
     stats: CheckpointStats,
 }
@@ -341,12 +343,7 @@ fn index_of(m: &ManifestV2) -> HashMap<FileId, (FileKind, FileRef)> {
 }
 
 impl Checkpointer {
-    fn with(
-        vfs: Arc<dyn Vfs>,
-        current: ManifestV2,
-        first_id: u64,
-        probe: Option<PhaseProbe>,
-    ) -> Self {
+    fn with(vfs: Arc<dyn Vfs>, current: ManifestV2, first_id: u64) -> Self {
         let first_id = first_id.max(1);
         Self {
             vfs,
@@ -367,7 +364,8 @@ impl Checkpointer {
             roll_min: MANIFEST_ROLL_MIN,
             segments: None,
             holds: Holds::default(),
-            probe,
+            #[cfg(feature = "testing")]
+            probe: None,
             stats: CheckpointStats::default(),
         }
     }
@@ -379,14 +377,9 @@ impl Checkpointer {
     /// the listing are the known ones, and the first roll is numbered above all of them.
     /// Nothing is deleted before the first install of this checkpointer, which rolls: the
     /// chosen manifest may be readable but not durable (P0 rule), and its tail may be torn.
-    pub fn recovered(
-        vfs: Arc<dyn Vfs>,
-        current: ManifestV2,
-        names: &[String],
-        probe: Option<PhaseProbe>,
-    ) -> Self {
+    pub fn recovered(vfs: Arc<dyn Vfs>, current: ManifestV2, names: &[String]) -> Self {
         let first = Self::first_free(&current, names);
-        let mut c = Self::with(vfs, current, first, probe);
+        let mut c = Self::with(vfs, current, first);
         c.known
             .extend(names.iter().filter_map(|n| parse_manifest_name(n)));
         c.next_number = c.known.last().map_or(1, |n| n + 1).max(c.next_number);
@@ -446,21 +439,25 @@ impl Checkpointer {
     }
 
     /// Replaces the phase probe.
+    #[cfg(feature = "testing")]
     pub fn set_probe(&mut self, probe: Option<PhaseProbe>) {
         self.probe = probe;
     }
 
     /// Removes and returns the phase probe (recovery reports its cleanup as its own phase).
+    #[cfg(feature = "testing")]
     pub fn take_probe(&mut self) -> Option<PhaseProbe> {
         self.probe.take()
     }
 
-    /// The directory (the full-state writer path of [`crate::testing`]).
+    /// The directory (the full-state writer path of `crate::testing`).
+    #[cfg(feature = "testing")]
     pub(crate) fn vfs(&self) -> &Arc<dyn Vfs> {
         &self.vfs
     }
 
-    /// The phase probe (the full-state writer path of [`crate::testing`]).
+    /// The phase probe (the full-state writer path of `crate::testing`).
+    #[cfg(feature = "testing")]
     pub(crate) fn probe(&self) -> Option<&PhaseProbe> {
         self.probe.as_ref()
     }
@@ -786,6 +783,7 @@ impl Checkpointer {
         if log.len + frame.len() as u64 > MAX_MANIFEST_LEN as u64 {
             return None;
         }
+        #[cfg(feature = "testing")]
         mark(self.probe.as_ref(), Phase::ManifestWrite);
         let written = log.file.append(&frame).and_then(|()| log.file.sync_data());
         if let Err(e) = written {
@@ -825,6 +823,7 @@ impl Checkpointer {
                 return Err(corrupted(&name, rule));
             }
         };
+        #[cfg(feature = "testing")]
         mark(self.probe.as_ref(), Phase::ManifestWrite);
         self.known.insert(n);
         let written = vfs.create(&name).and_then(|mut file| {
@@ -877,7 +876,7 @@ impl Checkpointer {
     }
 
     /// Installs a whole manifest as a roll (recovery's tests and the full-state writer path of
-    /// [`crate::testing`]; the engine installs edits). The checkpointer sets `n` and
+    /// `crate::testing`; the engine installs edits). The checkpointer sets `n` and
     /// `next_file_id`. Checked as [`Checkpointer::install_edit`] checks an edit, over the whole
     /// manifest (O(manifest)), and the system entry and every full-state entry must name a
     /// file.
@@ -966,6 +965,7 @@ impl Checkpointer {
         if self.deferred.is_empty() || self.suspended || !self.durable {
             return;
         }
+        #[cfg(feature = "testing")]
         mark(self.probe.as_ref(), Phase::RuntimeOrphanScan);
         let below = self
             .current
@@ -1027,6 +1027,7 @@ impl Checkpointer {
         if self.suspended || !self.durable {
             return;
         }
+        #[cfg(feature = "testing")]
         mark(self.probe.as_ref(), Phase::CheckpointCleanup);
         if self.try_cleanup().is_err() {
             self.suspended = true;
@@ -1239,8 +1240,7 @@ fn empty_system_body() -> Vec<u8> {
 /// `DatabaseExists` (an older manifest format among the reasons); `UnsupportedFormat` for a
 /// newer manifest format and `Unsupported` for a newer binary's manifest; I/O errors (the
 /// leftovers are removed by the next attempt).
-pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
-    mark(probe.as_ref(), Phase::Create);
+pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
     let names = vfs.list()?;
     // A valid manifest first (cheap); a manifest of an older format (Phase 29a: on the magic
     // alone, format byte 0 only CRC-valid) counts as a database too. Only a manifest-less
@@ -1294,7 +1294,7 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
     file.append(&bytes)?;
     file.sync()?;
     vfs.sync_dir()?;
-    let mut checkpointer = Checkpointer::with(vfs, manifest, 2, probe);
+    let mut checkpointer = Checkpointer::with(vfs, manifest, 2);
     // Phase 26: this process wrote `MANIFEST-1` and synced it, so edits append to it (no
     // other process's tear can follow its snapshot).
     checkpointer.log = Some(OpenLog {

@@ -1573,7 +1573,7 @@ impl Block {
                 .get_or_init(|| {
                     let row = block.row(i).map(RunValue::Row);
                     if row.is_some() {
-                        ROWS_MATERIALIZED.with(|n| n.set(n.get() + 1));
+                        count_row_materialized();
                     }
                     row
                 })
@@ -2786,6 +2786,10 @@ pub enum FetchSearch {
     Linear,
 }
 
+// Phase 29a (criterion 4): the two test hooks below exist only with the `testing` feature;
+// their call sites go through `fetch_search` and `count_row_materialized`, which without it
+// return the rule and do nothing.
+#[cfg(feature = "testing")]
 thread_local! {
     static FETCH_SEARCH: std::cell::Cell<FetchSearch> = const {
         std::cell::Cell::new(FetchSearch::Auto)
@@ -2794,6 +2798,7 @@ thread_local! {
 }
 
 /// **Test only:** forces this thread's fetches to one way of finding positions.
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn set_fetch_search(mode: FetchSearch) {
     FETCH_SEARCH.with(|m| m.set(mode));
@@ -2801,9 +2806,26 @@ pub fn set_fetch_search(mode: FetchSearch) {
 
 /// **Test only:** rows this thread materialized from decoded row groups (run cursors'
 /// `EntryRef::value`; `compaction_copies_values_without_rows`).
+#[cfg(feature = "testing")]
 #[doc(hidden)]
 pub fn rows_materialized() -> u64 {
     ROWS_MATERIALIZED.with(std::cell::Cell::get)
+}
+
+/// This thread's way of finding positions: [`FetchSearch::Auto`] unless a test forced one.
+#[inline]
+fn fetch_search() -> FetchSearch {
+    #[cfg(feature = "testing")]
+    return FETCH_SEARCH.with(std::cell::Cell::get);
+    #[cfg(not(feature = "testing"))]
+    FetchSearch::Auto
+}
+
+/// Counts a row materialized from a decoded row group (a no-op without `testing`).
+#[inline]
+fn count_row_materialized() {
+    #[cfg(feature = "testing")]
+    ROWS_MATERIALIZED.with(|n| n.set(n.get() + 1));
 }
 
 /// One group touched by a point read or a fetch: the chunks it has needed so far, read once
@@ -2828,7 +2850,7 @@ impl<'a> Touched<'a> {
     /// Group `g` of `run`, which is to serve about `k_g` keys.
     fn new(run: &'a RunHandle, g: usize, k_g: usize) -> Self {
         let m = &run.groups[g];
-        let linear_wanted = match FETCH_SEARCH.with(std::cell::Cell::get) {
+        let linear_wanted = match fetch_search() {
             FetchSearch::Auto => k_g >= (m.distinct as usize) / 16 && k_g > 1,
             FetchSearch::Gallop => false,
             FetchSearch::Linear => true,

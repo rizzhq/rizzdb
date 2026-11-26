@@ -163,7 +163,7 @@ fn files_present(vfs: &dyn Vfs, m: &ManifestV2) -> bool {
 #[test]
 fn an_install_appends_one_synced_frame() {
     let vfs = TestVfs::new(1);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let edit = replace(&mut c, 0, 3);
     let (lists, ops, bytes) = (vfs.lists(), vfs.sim.ops(), c.stats().manifest_bytes);
     let outcome = c.install_edit(&edit).unwrap();
@@ -186,7 +186,7 @@ fn an_install_appends_one_synced_frame() {
 #[test]
 fn rolls_at_volume() {
     let vfs = TestVfs::new(2);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let snapshot = c.stats().manifest_bytes;
     let frame = edit_frame(0, 1, &lease(&c, 1)).unwrap().len() as u64;
     // The snapshot rule: roll_min below the snapshot.
@@ -221,7 +221,7 @@ fn rolls_at_volume() {
     assert_eq!(c.current().n, 3);
     // After open: the first install rolls, above every listed manifest.
     let names = vfs.list().unwrap();
-    let mut r = Checkpointer::recovered(Arc::new(vfs.clone()), chosen(&vfs), &names, None);
+    let mut r = Checkpointer::recovered(Arc::new(vfs.clone()), chosen(&vfs), &names);
     assert!(!r.log_open());
     let e = lease(&r, 1);
     assert!(r.install_edit(&e).unwrap().rolled);
@@ -243,7 +243,7 @@ fn rolls_at_volume() {
 #[test]
 fn a_frame_past_the_size_cap_rolls() {
     let vfs = TestVfs::new(3);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     c.set_roll_min(u64::MAX);
     // Pretend the file is just below the cap.
     let log = c.log.as_mut().unwrap();
@@ -258,7 +258,7 @@ fn a_frame_past_the_size_cap_rolls() {
 #[test]
 fn failed_append_closes_the_log() {
     let vfs = TestVfs::new(4);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let first = replace(&mut c, 0, 2);
     c.install_edit(&first).unwrap();
     let before = c.current().clone();
@@ -313,7 +313,7 @@ fn failed_roll_then_install() {
     // The states in order (acknowledged and attempted), and the index of the last acknowledged.
     let scenario = |halt: Option<u64>| -> (TestVfs, Vec<ManifestV2>, usize) {
         let vfs = TestVfs::new(5);
-        let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+        let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
         let lists = vfs.lists();
         let mut states = vec![c.current().clone()];
         let e = replace(&mut c, 0, 2);
@@ -381,7 +381,7 @@ fn failed_roll_then_install() {
     };
     let start = {
         let vfs = TestVfs::new(5);
-        let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+        let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
         let e = replace(&mut c, 0, 2);
         c.install_edit(&e).unwrap();
         c.close_log();
@@ -417,7 +417,7 @@ fn failed_roll_then_install() {
 #[test]
 fn a_removed_failed_roll_is_forgotten() {
     let vfs = TestVfs::new(6);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let e = replace(&mut c, 0, 2);
     c.install_edit(&e).unwrap();
     c.close_log();
@@ -444,7 +444,7 @@ fn a_removed_failed_roll_is_forgotten() {
 fn cleanup_removes_manifests_first() {
     let setup = || {
         let vfs = TestVfs::new(6);
-        let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+        let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
         // Three manifests, each a roll replacing table 0's file: the older ones reference the
         // files the newer ones retired.
         for at in 2..5 {
@@ -492,7 +492,7 @@ fn cleanup_removes_manifests_first() {
 #[test]
 fn retire_by_edit() {
     let vfs = TestVfs::new(7);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let run = |c: &mut Checkpointer, lo: u64, hi: u64, key: &str| {
         let id = c.allocate().unwrap();
         let mut w = c.vfs.create(&file_name(id, FileKind::Run)).unwrap();
@@ -556,7 +556,7 @@ fn retire_by_edit() {
 #[test]
 fn install_edit_checks_its_files() {
     let vfs = TestVfs::new(8);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     let ok = replace(&mut c, 0, 2);
     c.install_edit(&ok).unwrap();
     let before = (
@@ -639,7 +639,7 @@ fn manifest_bytes_are_amortized() {
     nexdb_model::seed::for_each_seed(24, |seed| {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let vfs = TestVfs::new(seed);
-        let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+        let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
         let lists = vfs.lists();
         c.set_roll_min(rng.random_range(64..4_096));
         let s0 = c.stats().manifest_bytes;
@@ -706,9 +706,9 @@ fn manifest_bytes_are_amortized() {
 #[test]
 fn a_hold_defers_deletion_until_dropped() {
     let vfs = TestVfs::new(9);
-    let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
     for t in [1, 4, 7] {
-        WalWriter::create(Arc::new(vfs.clone()), ts(t), 1 << 20, None).unwrap();
+        WalWriter::create(Arc::new(vfs.clone()), ts(t), 1 << 20).unwrap();
     }
     vfs.sim.sync_dir().unwrap();
     c.set_segments(SegmentList::new(

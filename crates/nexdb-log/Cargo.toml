@@ -12,7 +12,14 @@ crc32c.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 
+# Phase 29a (criterion 4): test machinery (`mod testing`, `DurableState`, `FullStateTarget`,
+# `PhaseProbe`) is compiled only with this feature. This crate's own tests get it through the
+# dev-dependency on itself below, other crates' tests through their dev-dependencies.
+[features]
+testing = []
+
 [dev-dependencies]
+nexdb-log = { path = ".", features = ["testing"] }
 nexdb-model.workspace = true
 proptest.workspace = true
 stats_alloc = "0.1"

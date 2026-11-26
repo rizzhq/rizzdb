@@ -372,7 +372,7 @@ fn recovery_does_not_clean_up_after_an_unsynced_manifest() {
     // and the empty segment 9 a recovery at 8 would create (so nothing is left to replay).
     let vfs = SimVfs::new(1);
     drop(database(&vfs, 1 << 20, 8));
-    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(9), 1 << 20, None).unwrap();
+    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(9), 1 << 20).unwrap();
     // A twin database provides valid component files at 8 and a manifest naming them.
     let twin = SimVfs::new(2);
     let mut db = database(&twin, 1 << 20, 8);
@@ -642,7 +642,7 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
 fn torn_group_recovers_a_prefix_and_new_commits_follow() {
     let vfs = SimVfs::new(11);
     drop(database(&vfs, 1 << 20, 3));
-    let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20, None).unwrap();
+    let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20).unwrap();
     w.append(&insert(4)).unwrap();
     w.append_unsynced(&insert(5)).unwrap();
     w.append_unsynced(&insert(6)).unwrap();

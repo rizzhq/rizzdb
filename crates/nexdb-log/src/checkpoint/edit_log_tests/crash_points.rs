@@ -37,7 +37,7 @@ enum Fault {
 /// after it), and the operation count.
 fn run(seed: u64, halt: Option<u64>, steps: usize) -> (TestVfs, Vec<ManifestV2>, u64) {
     let vfs = TestVfs::new(seed);
-    let c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+    let c = bootstrap(Arc::new(vfs.clone())).unwrap();
     run_from(c, vfs, seed, halt, steps)
 }
 
@@ -268,7 +268,7 @@ fn recover(sim: SimVfs) -> (TestVfs, Checkpointer) {
         .filter(|n| parse_manifest_name(n).is_some_and(|k| k > m.n))
         .cloned()
         .collect();
-    let mut c = Checkpointer::recovered(Arc::new(vfs.clone()), m, &names, None);
+    let mut c = Checkpointer::recovered(Arc::new(vfs.clone()), m, &names);
     c.set_kept_manifests(kept);
     (vfs, c)
 }
