@@ -530,8 +530,9 @@ pub trait Gc: Send + Sync {
     /// reflect, under one lock hold. For per-row index prunes (Phase 10 spec, "Incremental
     /// representation prunes"). Work: the versions walked, at least 1 per row; the prefix
     /// ends before the row that would take the work above `max`, but always contains the
-    /// first row. A row whose retained chain is longer than [`WORK_BOUND`] is not walked
-    /// (`None`, 1 item): the caller leaves it alone. Rows the table no longer holds are
+    /// first row. A row whose retained chain is longer than
+    /// [`WORK_BOUND`](crate::locks::WORK_BOUND) is not walked (`None`, 1 item): the caller
+    /// leaves it alone. Rows the table no longer holds are
     /// omitted from [`RetainedBatch::rows`] (1 item each). No row is cloned (review of items
     /// 6b–10, finding 5).
     ///
@@ -613,7 +614,7 @@ pub struct SinkCalls {
 pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64)>> + Send>;
 
 /// [`TableProbe::latest`] of a table whose reads are `reader`: every live row's latest version
-/// at `applied_through`, in chunks of [`WORK_BOUND`].
+/// at `applied_through`, in chunks of [`WORK_BOUND`](crate::locks::WORK_BOUND).
 ///
 /// # Errors
 ///

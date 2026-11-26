@@ -404,3 +404,63 @@ if [ -n "$raw_parts_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: raw parts confined ok (${#raw_parts_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
+
+# Phase 29a (criterion 4, spec "The `testing` feature"): no build without dev-dependencies has
+# test machinery. (a) `cargo tree -e features,no-dev --workspace` names no `testing` or
+# `verify` feature: no member enables one through a normal dependency (tests get them through
+# their dev-dependencies). (b) Under `crates/*/src`, a `pub mod testing` or `pub struct
+# TestHooks` line follows a `cfg(feature = "testing")` among the attribute lines just above it
+# (not `cfg(test)`, not `cfg(any(test, …))`); comments are not code. The fixtures prove that
+# the rules fire: each must report exactly its lines marked `// VIOLATION:`.
+tree_features() {
+  grep -E 'feature "(testing|verify)"' "$@"
+}
+testing_gates() {
+  awk '
+    FNR == 1 { gated = 0 }
+    {
+      code = $0
+      sub(/\/\/.*/, "", code)
+      if (code ~ /^[ \t]*#\[/) {
+        if (code ~ /cfg\(feature[ \t]*=[ \t]*"testing"\)/) gated = 1
+        next
+      }
+      if (code ~ /^[ \t]*pub[ \t]+(mod[ \t]+testing|struct[ \t]+TestHooks)([^A-Za-z0-9_]|$)/ && !gated)
+        print FILENAME ":" FNR ": " $0
+      gated = 0
+    }
+  ' "$@"
+}
+tree_fixture="$root/tests/fixtures/testing/tree.txt"
+fixture_expected=$(fixture_count tree-feature "$tree_fixture") || exit 1
+fixture_report=$(tree_features "$tree_fixture")
+fixture_verify tree-feature "$fixture_expected" "$fixture_report" || exit 1
+tree_hits=$fixture_hits
+if ! tree=$(cd "$root" && cargo tree --quiet -e features,no-dev --workspace 2>&1) ||
+  ! grep -q '^nexdb-txn v' <<<"$tree"; then
+  echo "check-disallowed: cargo tree -e features,no-dev --workspace failed:" >&2
+  echo "$tree" >&2
+  exit 1
+fi
+tree_violations=$(tree_features <<<"$tree" || true)
+if [ -n "$tree_violations" ]; then
+  echo "check-disallowed: a build without dev-dependencies enables a testing or verify feature:" >&2
+  echo "$tree_violations" >&2
+  exit 1
+fi
+gates_fixture="$root/tests/fixtures/testing/gates.rs"
+fixture_expected=$(fixture_count testing-gate "$gates_fixture") || exit 1
+fixture_report=$(testing_gates "$gates_fixture")
+fixture_verify testing-gate "$fixture_expected" "$fixture_report" || exit 1
+mapfile -d '' gate_files < <(find "$root"/crates/*/src -name '*.rs' -print0)
+if [ "${#gate_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the testing-gate check" >&2
+  exit 1
+fi
+gate_violations=$(testing_gates "${gate_files[@]}")
+if [ -n "$gate_violations" ]; then
+  echo "check-disallowed: 'pub mod testing' or 'pub struct TestHooks' without cfg(feature = \"testing\"):" >&2
+  echo "$gate_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: testing feature ok (cargo tree no-dev: none; fixture: $tree_hits flagged; testing gates: ${#gate_files[@]} files, fixture: $fixture_hits/$fixture_expected flagged)"
