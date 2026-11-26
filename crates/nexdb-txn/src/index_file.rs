@@ -525,7 +525,14 @@ pub(crate) fn read_index_file(
         for i in 0..band_count {
             bounds.push(body.bound(p, i)?);
         }
-        let bands = (band_count > 0).then(|| Bands::decoded(bounds));
+        let bands = if band_count == 0 {
+            None
+        } else {
+            // Type-free rules here; X11 below compares them with the definition (Phase 29a).
+            let bands = Bands::from_decoded(bounds)
+                .map_err(|e| body.fail(format!("X11: position {p}: band bounds: {e}")))?;
+            Some(bands)
+        };
         let expected_type = expect.data_types[p];
         let column = u16::try_from(column)
             .ok()

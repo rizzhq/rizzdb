@@ -1202,6 +1202,22 @@ fn banded_positions_x5_x6_and_x11() {
     let mut c = craft.clone();
     c.bounds.pop();
     rejects(read_craft(&c, &expect), "X11: position 0: bands");
+    // Phase 29a (criterion 6): bounds that are not strictly ascending values of one variant
+    // fail at decode, before the comparison with the definition. A `band_count` is a `u8` and
+    // 0 means unbanded, so an empty or a 256-entry list cannot be written.
+    for bad in [
+        vec![Value::Int64(10), Value::Int64(1)],
+        vec![Value::Int64(1), Value::Int64(1)],
+        vec![Value::Int64(1), Value::Int64(10), Value::Int64(10)],
+        vec![Value::Int64(1), Value::text("a")],
+        vec![Value::Null, Value::Int64(1)],
+    ] {
+        let c = Craft {
+            bounds: bad,
+            ..craft.clone()
+        };
+        rejects(read_craft(&c, &expect), "X11: position 0: band bounds: ");
+    }
     // An unbanded file under the banded definition, and the other way round.
     let c = Craft {
         bounds: Vec::new(),

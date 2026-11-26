@@ -28,13 +28,34 @@ impl Bands {
         Ok(bands)
     }
 
-    /// Bands decoded from the log or a file, **unchecked**: the codec checks structure only,
-    /// and nothing may use them before the catalog's check of the decoded definition
-    /// ([`IndexDef::validate`](crate::IndexDef::validate), with [`Bands::admits`]). Unchecked
-    /// bounds may be unordered (then [`Bands::band_of`] is not a band) or more than 255 (then
-    /// it saturates at 255). Public only because the codec lives in another crate.
-    pub fn decoded(bounds: Vec<Value>) -> Self {
-        Self { bounds }
+    /// Bands decoded from the log or a file, with the rules that need no column type: 1 to
+    /// [`MAX_BAND_BOUNDS`] values of one `Value` variant, strictly ascending in `Value` order
+    /// (the order [`Bands::new`] checks). Every list `new` accepts is accepted. The typed rules
+    /// (a bandable type, values it admits) stay with the catalog's check of the decoded
+    /// definition ([`IndexDef::validate`](crate::IndexDef::validate), with [`Bands::admits`]).
+    /// Public because the decoders live in other crates.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` naming the broken rule; a decoder maps it to its corruption error.
+    pub fn from_decoded(bounds: Vec<Value>) -> Result<Self> {
+        let bands = Self { bounds };
+        bands.check_count()?;
+        let first = std::mem::discriminant(&bands.bounds[0]);
+        if let Some(b) = bands
+            .bounds
+            .iter()
+            .find(|b| std::mem::discriminant(*b) != first)
+        {
+            return Err(Error::InvalidSchema {
+                message: format!(
+                    "band bounds must be of one variant: {:?} then {b:?}",
+                    bands.bounds[0]
+                ),
+            });
+        }
+        bands.check_ascending()?;
+        Ok(bands)
     }
 
     /// The bounds, ascending.
@@ -47,7 +68,7 @@ impl Bands {
         self.bounds.len()
     }
 
-    /// Never true for bands built by [`Bands::new`] (one bound at least).
+    /// Never true (one bound at least, by [`Bands::new`] and [`Bands::from_decoded`]).
     pub fn is_empty(&self) -> bool {
         self.bounds.is_empty()
     }
@@ -62,7 +83,7 @@ impl Bands {
     /// column's type (the caller's rule; other values are compared in `Value` order).
     pub fn band_of(&self, v: &Value) -> u8 {
         let band = self.bounds.partition_point(|b| b <= v);
-        // At most 255 bounds once checked; saturated for unchecked `decoded` bands.
+        // At most 255 bounds, by both constructors.
         u8::try_from(band).unwrap_or(u8::MAX)
     }
 
@@ -78,20 +99,33 @@ impl Bands {
                 "a banded column must be Int64, Decimal, Date or Timestamp, not {ty:?}"
             ));
         }
-        if self.bounds.is_empty() || self.bounds.len() > MAX_BAND_BOUNDS {
-            return invalid(format!(
-                "bands have 1 to {MAX_BAND_BOUNDS} bounds, not {}",
-                self.bounds.len()
-            ));
-        }
+        self.check_count()?;
         if let Some(b) = self.bounds.iter().find(|b| !ty.admits(b)) {
             return invalid(format!("band bound {b:?} is not a value of {ty:?}"));
         }
+        self.check_ascending()
+    }
+
+    fn check_count(&self) -> Result<()> {
+        if self.bounds.is_empty() || self.bounds.len() > MAX_BAND_BOUNDS {
+            return Err(Error::InvalidSchema {
+                message: format!(
+                    "bands have 1 to {MAX_BAND_BOUNDS} bounds, not {}",
+                    self.bounds.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_ascending(&self) -> Result<()> {
         if let Some(w) = self.bounds.windows(2).find(|w| w[0] >= w[1]) {
-            return invalid(format!(
-                "band bounds must be strictly ascending: {:?} then {:?}",
-                w[0], w[1]
-            ));
+            return Err(Error::InvalidSchema {
+                message: format!(
+                    "band bounds must be strictly ascending: {:?} then {:?}",
+                    w[0], w[1]
+                ),
+            });
         }
         Ok(())
     }
@@ -139,11 +173,41 @@ mod tests {
         assert!(!b.admits(DataType::Float64));
         assert_eq!(b.len(), 2);
         assert!(!b.is_empty());
-        // Unchecked decoded bands: refused by `admits`, and `band_of` never panics.
-        let many = Bands::decoded(ints(&(0..300).collect::<Vec<_>>()));
-        assert!(!many.admits(DataType::Int64));
-        assert_eq!(many.band_of(&Value::Int64(1_000)), 255);
-        assert!(!Bands::decoded(ints(&[3, 1])).admits(DataType::Int64));
+    }
+
+    /// Phase 29a (criterion 6): decoded bounds are 1 to 255 strictly ascending values of one
+    /// variant; the typed rules stay with [`Bands::admits`].
+    #[test]
+    fn from_decoded_checks_count_order_and_variant() {
+        let all: Vec<i64> = (0..256).collect();
+        for bad in [
+            Vec::new(),
+            ints(&all),
+            ints(&[3, 1]),
+            ints(&[1, 1]),
+            ints(&[1, 2, 2]),
+            vec![Value::Int64(1), Value::text("a")],
+            vec![Value::Null, Value::Int64(1)],
+            vec![Value::Int64(1), Value::date_days(2).unwrap()],
+        ] {
+            assert!(Bands::from_decoded(bad.clone()).is_err(), "{bad:?}");
+        }
+        assert!(message(Bands::from_decoded(Vec::new())).contains("1 to 255"));
+        assert!(message(Bands::from_decoded(ints(&all))).contains("1 to 255"));
+        assert!(message(Bands::from_decoded(ints(&[1, 1]))).contains("ascending"));
+        let mixed = vec![Value::Int64(1), Value::text("a")];
+        assert!(message(Bands::from_decoded(mixed)).contains("one variant"));
+        assert_eq!(
+            Bands::from_decoded(ints(&all[..255])).unwrap(),
+            Bands::new(DataType::Int64, ints(&all[..255])).unwrap()
+        );
+        // Type-free: a list of one variant that no bandable column admits decodes, and the
+        // catalog's typed check refuses it.
+        let text = Bands::from_decoded(vec![Value::text("a"), Value::text("b")]).unwrap();
+        assert!(!text.admits(DataType::Int64));
+        let money = |units: i64, scale: u8| Value::decimal(units, scale).unwrap();
+        let scales = Bands::from_decoded(vec![money(1, 1), money(2, 2)]).unwrap();
+        assert!(!scales.admits(DataType::decimal(9, 2).unwrap()));
     }
 
     #[test]
@@ -201,6 +265,8 @@ mod tests {
                 _ => (DataType::Timestamp, |m| Value::timestamp_micros(m).unwrap()),
             };
             let bands = Bands::new(ty, sorted.iter().map(|v| of(*v)).collect()).unwrap();
+            // Every list the checked constructor accepts decodes to the same bands (Phase 29a).
+            prop_assert_eq!(&Bands::from_decoded(bands.bounds().to_vec()).unwrap(), &bands);
             for p in probes {
                 let linear = sorted.iter().filter(|b| **b <= p).count();
                 prop_assert_eq!(usize::from(bands.band_of(&of(p))), linear);
