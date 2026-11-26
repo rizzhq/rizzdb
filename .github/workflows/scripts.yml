@@ -20,6 +20,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: pip install ruff
+      # pipx, not pip: the runner's system Python is externally managed (PEP 668). Pinned to the
+      # ruff the lint was last run with locally (`ruff --version`); raise both together.
+      - run: pipx install ruff==0.16.9
+      - run: ruff --version
       - run: shellcheck --version
       - run: scripts/check-scripts.sh
