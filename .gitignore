@@ -3,3 +3,4 @@ target/
 tests/fixtures/disallowed/target/
 tests/fixtures/disallowed/Cargo.lock
 .claude/worktrees/
+__pycache__/
