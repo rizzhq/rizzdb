@@ -45,7 +45,7 @@ and the phase results they link; every decision is in the [P2 decision log](p2-d
 | 3 | Filtered facets within target; price/stock leave other facets clean | **Met** | facet p99 14.643 ms (≤ 338 ms); five facets 0 dirty inserts |
 | 4 | Analytics within 3 × DuckDB (one thread), 10–50 M lines | **Met** at 10 M and 50 M | 10 M Q2 2.77 ×, Q3 2.37 ×; 50 M Q2 2.84 ×, Q3 2.43 ×; results equal |
 | 5 | Composite PK, unique/range indexes, decimal/date/timestamp in model, differentials and crash loop with DDL | **Met** | definition of done at the measured tree; crash campaign 300 / 300 |
-| 6 | Write amplification follows change at every rate | **Met, narrowed** (equal-work protocol, the user's, row 38) | `r` 4.159 (≤ 10), rates 0.9995 ×; from `p26-post-1..3` (decision 17) |
+| 6 | Write amplification follows change at every rate | **Met** (equal-work protocol, the user's, row 38; joint review, row 48) | `r` 4.159 (≤ 10), rates 0.9995 ×; from `p26-post-1..3` (decision 17) |
 | 7 | No regression of P1 criteria 1, 3, 4, 6, 8; P1 2 for order tables with indexes | **Met, with a proxy** (P1 2, decision 16) **and a restatement** (P1 3, row 37(a)) | holds ≤ 128 µs, `commit()` p99 88.1 / 91.2 µs, recovery ratio ≤ 0.029, 0 divergences, `ltm` within bounds ×6 |
 
 Every GCP-measured gate is met in its decision-grade form; no P2 criterion is missed. Details,
@@ -56,7 +56,8 @@ the misses of individual phases and the open findings are in the
 
 1. **Criterion 6 — the equal-work protocol** (row 38, the user's choice). The gate reads two
    rates with fixed checkpoint and `gc()` counts; P1's 600-s protocol at 100 commits/s still reads
-   15.47 × with debt (reported only).
+   15.47 × with debt (reported only). **Decided at the joint review (row 48): plain Met, not a
+   narrowing.**
 2. **Criterion 7, P1 2 — a proxy** (decision 16, row 44(c)): the `big` table with a bitmap and an
    ordered index stands in for "order tables with secondary indexes"; no orders-shaped run exists.
 3. **Criterion 7, P1 3 — restated** (row 37(a)): with projections retired, the forced column
