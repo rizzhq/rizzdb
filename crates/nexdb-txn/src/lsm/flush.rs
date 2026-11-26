@@ -1,0 +1,372 @@
+//! The `flush` mutex: the in-progress flush, the uninstalled flushes and the idle marks.
+
+use std::collections::HashSet;
+
+use nexdb_core::{Result, Timestamp};
+use nexdb_log::Checkpointer;
+use nexdb_log::manifest::RunRef;
+use nexdb_lsm::colblock::BlockFormat;
+use nexdb_lsm::{FlushJob, KeyLogRoot, Origin, RunOptions, Tree, TreeActivity};
+
+use crate::clock::MonoTime;
+use crate::locks::rank;
+use crate::sync::Ordering;
+
+use super::{LsmAuthority, LsmRoot, std_lock};
+
+/// A flush installed in memory only (flush step 0, a replay spill): its runs are in the
+/// `Version` and named by the table's next install.
+#[derive(Clone, Debug)]
+pub(super) struct Uninstalled {
+    pub(super) freeze_ts: Timestamp,
+    /// The flush's runs, one per tree that had entries.
+    pub(super) runs: Vec<(Tree, RunRef)>,
+}
+
+impl Uninstalled {
+    /// The run of `tree`, if the flush wrote one.
+    pub(super) fn run(&self, tree: Tree) -> Option<&RunRef> {
+        self.runs.iter().find(|(t, _)| *t == tree).map(|(_, r)| r)
+    }
+}
+
+/// The in-progress flush (behind the `flush` mutex; review 13b-10): whoever holds the mutex
+/// continues it.
+#[derive(Debug, Default)]
+pub(super) struct FlushState {
+    job: Option<(u64, FlushJob)>,
+    /// Consecutive failed attempts: the storage task and helpers back off
+    /// (`backoff × 2^(k−1)`).
+    failures: u32,
+    /// The storage task retries no earlier (clock seam), nor does a stalled committer's help
+    /// (`EngineInner::admit_storage`).
+    retry_at: MonoTime,
+}
+
+/// The idle marks of a table's trees (ADR 0037 rule 4; behind `LsmAuthority::flush_marks`).
+#[derive(Debug, Default)]
+pub(super) struct IdleMarks {
+    /// Per tree, the WAL append counter at its last run-writing flush install (absent: 0).
+    flushed: std::collections::HashMap<Tree, u64>,
+    /// Phase 26 (26a/4 follow-up, spec note 70): the trees an explicit
+    /// `Engine::checkpoint_flushing` marked idle. Such a tree counts as idle without the
+    /// volume interval and the cost limit until its next run-writing flush, its next write
+    /// (the traffic flag, seen by its next pick) or its next idle push-down from level 0,
+    /// which consumes the mark: one bypass per explicit checkpoint.
+    pub(super) explicit: HashSet<Tree>,
+}
+
+/// `backoff × 2^(failures − 1)` after `now`.
+pub(crate) fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
+    let factor = 1u32 << failures.saturating_sub(1).min(16);
+    now.saturating_add(backoff.saturating_mul(factor))
+}
+
+/// What one flush step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushStep {
+    /// No frozen memtable (or, for a task step, the flush backs off or another holder runs it).
+    Nothing,
+    /// One bounded step of the oldest frozen memtable's flush.
+    Stepped,
+    /// The flush finished and installed (durably or in memory).
+    Installed,
+}
+
+impl LsmAuthority {
+    /// After recovery's re-persist (or at creation): flush installs of a table with an entry
+    /// are durable from now on. Before it (replay spills, the re-persist's own flushes) every
+    /// flush is installed in memory and named by the re-persist (no manifest mid-replay).
+    pub(crate) fn start_storage(&self) {
+        self.storage.store(true, Ordering::Release);
+    }
+
+    /// The run options of a flush, spill or backfill: the shallow group bounds (compactions
+    /// pick theirs by output level, [`Self::group_bounds`]).
+    pub(super) fn tuning_options(&self, origin: Origin, format: &BlockFormat) -> RunOptions {
+        let [shallow, _] = self.group_bounds();
+        RunOptions {
+            block_bytes: self.config.block_bytes.max(1),
+            bloom_bits_per_key: self.config.bloom_bits_per_key,
+            origin,
+            format: format.clone(),
+            group_entries: shallow.group_entries,
+            group_bytes: shallow.group_bytes,
+            max_group_entries: shallow.max_group_entries,
+        }
+    }
+
+    /// Marks the table's storage task dead (it panicked): committers help from now on.
+    pub(crate) fn mark_task_dead(&self) {
+        self.task_dead.store(true, Ordering::Release);
+    }
+
+    /// Whether the table's storage task panicked.
+    pub(crate) fn task_dead(&self) -> bool {
+        self.task_dead.load(Ordering::Acquire)
+    }
+
+    /// Whether storage work may run (after recovery's re-persist; review 13b-3.2).
+    pub(crate) fn storage_started(&self) -> bool {
+        self.storage.load(Ordering::Acquire)
+    }
+
+    /// Flushes the oldest frozen memtable to completion and installs it (step 4 if the table
+    /// has an entry and storage runs, else in memory, step 0). Returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// The flush's I/O errors and install errors; the outputs are retired and the memtable
+    /// stays frozen (step 5).
+    pub(crate) fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let mut state = std_lock(&self.flush);
+        self.flush_locked(&mut state, manifest)
+    }
+
+    /// One step of the oldest frozen memtable's flush (storage step 1, Phase 13b "Storage
+    /// tasks"): at most one block written, or the install once the job is done. A **task**
+    /// step (`task`) skips the flush while another holder has the `flush` mutex (it continues
+    /// the same shared flush) or while a failed flush backs off (`backoff × 2^(k−1)`, clock
+    /// seam); a helper's step waits for the mutex and ignores the backoff (its error goes to
+    /// the committer).
+    ///
+    /// # Errors
+    ///
+    /// The flush's I/O and install errors (outputs retired, memtable still frozen).
+    pub(crate) fn flush_step(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<FlushStep> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let mut state = if task {
+            match self.flush.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(FlushStep::Nothing),
+            }
+        } else {
+            std_lock(&self.flush)
+        };
+        if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
+            return Ok(FlushStep::Nothing);
+        }
+        self.flush_step_locked(&mut state, manifest)
+    }
+
+    /// When the failed flush may be retried (clock seam), or `None` after a success.
+    pub(crate) fn flush_retry_at(&self) -> Option<MonoTime> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let state = std_lock(&self.flush);
+        (state.failures > 0).then_some(state.retry_at)
+    }
+
+    /// Replay (Phase 13b, "Replay"): spills every frozen memtable to runs installed in memory
+    /// (named by the re-persist), if `allowed` (the pre-replay lease has ids left); else the
+    /// memtables stay frozen and the skip is counted.
+    pub(crate) fn spill(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        // The lease is checked before every flush (review of 13b item 5): a spill never
+        // extends the lease mid-replay.
+        while !self.load().frozen.is_empty() {
+            if !allowed() {
+                self.spills_skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            self.flush_oldest(manifest)?;
+        }
+        Ok(())
+    }
+
+    /// Drives the oldest frozen memtable's flush to its install (`flush` mutex held).
+    pub(super) fn flush_locked(
+        &self,
+        state: &mut FlushState,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        loop {
+            match self.flush_step_locked(state, manifest)? {
+                FlushStep::Nothing => return Ok(false),
+                FlushStep::Stepped => {}
+                FlushStep::Installed => return Ok(true),
+            }
+        }
+    }
+
+    /// Counts a failed flush attempt (step 5) and sets its backoff.
+    fn flush_failed(&self, state: &mut FlushState) {
+        state.failures = state.failures.saturating_add(1);
+        state.retry_at = retry_after(self.env.clock.now(), self.env.backoff, state.failures);
+        self.env
+            .counters
+            .flush_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One step of the shared in-progress flush of the oldest frozen memtable (`flush` mutex
+    /// held; review 13b-10): continue it, or start it, or install it once done.
+    fn flush_step_locked(
+        &self,
+        state: &mut FlushState,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<FlushStep> {
+        let root = self.load();
+        let Some(f) = root.frozen.last().cloned() else {
+            return Ok(FlushStep::Nothing);
+        };
+        drop(root);
+        if state.job.as_ref().is_some_and(|(t, _)| *t != f.token) {
+            // Engine bug: the in-progress flush is not of the oldest frozen memtable.
+            debug_assert!(false, "engine bug: a flush of a memtable no longer frozen");
+            if let Some((_, job)) = state.job.take() {
+                self.retire(job.files().iter().copied());
+            }
+        }
+        if state.job.is_none() {
+            let origin = if self.storage.load(Ordering::Acquire) {
+                // Phase 20: the install raises `replay_from` to `freeze_ts`, which an apply
+                // freeze may have taken at a not yet durable `Async` commit.
+                if let Err(e) = self.env.make_durable(f.freeze_ts) {
+                    self.flush_failed(state);
+                    return Err(e);
+                }
+                Origin::Flush
+            } else {
+                Origin::Spill
+            };
+            let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+            // Phase 16: the memtable's own schema (a later `ADD` does not reach its rows).
+            // Phase 23 item 8: a dropped index's log in a frozen memtable is not flushed.
+            let attached = self.index_trees();
+            let logs: Vec<(Tree, &KeyLogRoot)> = f
+                .mem
+                .logs
+                .iter()
+                .filter(|(t, _)| !matches!(t, Tree::Index(_)) || attached.contains(t))
+                .map(|(t, l)| (*t, l))
+                .collect();
+            let job = FlushJob::of_trees(
+                self.def.id,
+                f.schema.slot_count(),
+                &f.mem.rows,
+                &logs,
+                f.freeze_ts,
+                h,
+                self.tuning_options(origin, &f.schema.format),
+            );
+            state.job = Some((f.token, job));
+        }
+        let (_, job) = state.job.as_mut().expect("set above");
+        if !job.is_done() {
+            if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
+                let (_, job) = state.job.take().expect("in progress");
+                self.retire(job.files().iter().copied());
+                self.flush_failed(state);
+                return Err(e);
+            }
+            if !job.is_done() {
+                return Ok(FlushStep::Stepped);
+            }
+        }
+        let (_, job) = state.job.take().expect("done");
+        let files = job.files().to_vec();
+        let out = job.finish();
+        #[cfg(feature = "testing")]
+        {
+            let hook = std_lock(&self.flush_hook).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let written = out.stats.bytes_written;
+        let row_bytes = out.run(Tree::Rows).map_or(0, |r| r.file.len);
+        match self.install_flush(manifest, &f, out, &files) {
+            Ok(()) => {
+                state.failures = 0;
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                self.env.counters.flushes.fetch_add(1, Ordering::Relaxed);
+                self.env
+                    .counters
+                    .flush_bytes
+                    .fetch_add(written, Ordering::Relaxed);
+                self.env
+                    .counters
+                    .row_tree_bytes
+                    .fetch_add(row_bytes, Ordering::Relaxed);
+                Ok(FlushStep::Installed)
+            }
+            Err(e) => {
+                self.flush_failed(state);
+                Err(e)
+            }
+        }
+    }
+
+    /// What GC picking may do with `tree`'s level 0 (ADR 0037 rule 4): the traffic flag; idle
+    /// by volume once neither traffic nor a run-writing flush of the tree came for
+    /// `checkpoint_wal_bytes` of global WAL, with the WAL since `idle_push_at` (the tree's
+    /// previous idle push-down) for the cost limit.
+    ///
+    /// A tree an explicit flushing checkpoint marked ([`Self::mark_explicit_idle`]) is idle
+    /// without a cost limit while it has no traffic; traffic clears the mark (spec note 70).
+    pub(super) fn tree_activity(
+        &self,
+        tree: Tree,
+        traffic: bool,
+        idle_push_at: u64,
+    ) -> TreeActivity {
+        let now = self.env.wal_position();
+        let mark = {
+            let mut marks = std_lock(&self.flush_marks);
+            if traffic {
+                marks.explicit.remove(&tree);
+            } else if marks.explicit.contains(&tree) {
+                return TreeActivity::IDLE;
+            }
+            marks.flushed.get(&tree).copied().unwrap_or(0)
+        };
+        let idle = !traffic && now.saturating_sub(mark) >= self.config.checkpoint_wal_bytes;
+        TreeActivity {
+            traffic,
+            idle_wal: idle.then(|| now.saturating_sub(idle_push_at)),
+        }
+    }
+
+    /// The idle marks of the trees `runs` wrote into (a flush install; ADR 0037 rule 4).
+    pub(super) fn mark_flushed(&self, runs: &[(Tree, RunRef)]) {
+        let now = self.env.wal_position();
+        let mut marks = std_lock(&self.flush_marks);
+        for (tree, _) in runs {
+            marks.flushed.insert(*tree, now);
+            marks.explicit.remove(tree);
+        }
+    }
+
+    /// Spec note 70 (26a/4 follow-up): an explicit flushing checkpoint marks every tree of the
+    /// table without traffic idle until its next run-writing flush, write or idle push-down
+    /// from level 0, so the next storage step may push its tombstone-heavy level 0 down
+    /// without waiting `checkpoint_wal_bytes` of WAL and the cost limit (the checkpoint's own
+    /// flushes just reset the volume mark). Called after the checkpoint, holding no lock.
+    pub(crate) fn mark_explicit_idle(&self) {
+        let root = self.load();
+        let quiet: Vec<Tree> = self
+            .trees()
+            .into_iter()
+            .filter(|t| !Self::tree_traffic(&root, *t))
+            .collect();
+        drop(root);
+        std_lock(&self.flush_marks).explicit.extend(quiet);
+    }
+
+    /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a
+    /// frozen memtable holds an entry, so a flush into its level 0 is coming.
+    pub(super) fn tree_traffic(root: &LsmRoot, tree: Tree) -> bool {
+        std::iter::once(&root.mem)
+            .chain(root.frozen.iter().map(|f| &f.mem))
+            .any(|m| m.has_entries(tree))
+    }
+}

@@ -1,0 +1,736 @@
+//! Lock-free readers: `impl TableReader`, the row scan, `impl ChunkSource`, the
+//! storage view and the schema snapshot.
+
+use std::ops::Bound;
+
+use nexdb_core::{
+    ColumnId, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+};
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
+use nexdb_lsm::key::row_key;
+use nexdb_lsm::memtable::MemSchema;
+use nexdb_lsm::{Levels, MergeCursor, RunValue, Tree, multi_point_read_projected, point_read};
+
+use crate::authority::assert_outside_commit_section;
+use crate::sync::Ordering;
+use crate::table::{ChunkedRead, Fetched, Projection, RowIdRange, TableReader};
+
+use super::{LsmAuthority, LsmRoot, colscan, std_lock};
+
+/// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
+#[cfg(feature = "testing")]
+pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
+    colscan::with_merge_all(f)
+}
+
+/// The row tree's block format of `def` (Phase 15): columns for a column-primary table.
+pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
+    match def.storage {
+        nexdb_core::TableStorage::Column => BlockFormat::Columns(
+            def.columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ColumnSpec {
+                    data_type: c.data_type,
+                    // Phase 16: a dropped slot holds `Null` in rows written after the drop.
+                    nullable: def
+                        .accepts_null(ColumnId::new(u16::try_from(i).expect("slots fit u16"))),
+                })
+                .collect(),
+        ),
+        _ => BlockFormat::Entries,
+    }
+}
+
+/// What the storage rules read of one table (one root load; `LsmAuthority::storage_view`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StorageView {
+    /// Frozen memtables.
+    pub frozen: usize,
+    /// Heap bytes of the active memtable.
+    pub active_bytes: usize,
+    /// Heap bytes of the active and frozen memtables.
+    pub memtable_bytes: usize,
+    /// The WAL append counter when the active memtable's oldest entry was applied (the
+    /// WAL-retention rule; ADR 0037 decision 1; `Durable::appended_counter`).
+    pub active_wal_from: Option<u64>,
+    /// The first tree in list order whose level 0 holds at least `l0_stop` runs.
+    pub l0_full: Option<Tree>,
+    /// Whether compactions can run (an entry and no uninstalled runs).
+    pub compactable: bool,
+    /// Flushes installed in memory only.
+    pub uninstalled: usize,
+    /// Whether the table has a manifest entry.
+    pub has_entry: bool,
+    /// Whether a tree's compaction met corrupt data.
+    pub corrupt: bool,
+    /// Phase 16: the current definition is newer than the durable system file (flush installs
+    /// stay in memory until a checkpoint).
+    pub schema_pending: bool,
+}
+
+/// Phase 16: one definition of an LSM table with what its storage derives from it.
+#[derive(Debug)]
+pub(crate) struct SchemaSnapshot {
+    /// The definition.
+    pub(crate) def: TableDef,
+    /// The row tree's block format: entries for an LSM table, columns for a column-primary
+    /// table (Phase 15), one spec per slot, dropped slots nullable.
+    pub(crate) format: BlockFormat,
+    /// The definition's column types: what a memtable generation's `DeltaWriter` is built
+    /// over.
+    pub(crate) mem_schema: std::sync::Arc<MemSchema>,
+    /// The commit timestamp of the DDL that produced it (0 for the definition at creation or
+    /// open, durable by construction).
+    pub(crate) changed_at: Timestamp,
+}
+
+impl SchemaSnapshot {
+    pub(super) fn new(def: &TableDef, changed_at: Timestamp) -> Self {
+        let types: Vec<_> = def.columns.iter().map(|c| c.data_type).collect();
+        Self {
+            def: def.clone(),
+            format: block_format(def),
+            mem_schema: std::sync::Arc::new(MemSchema::new(&types)),
+            changed_at,
+        }
+    }
+
+    /// The definition's slot count (a run's `schema_columns`).
+    pub(crate) fn slot_count(&self) -> u32 {
+        u32::try_from(self.def.columns.len()).unwrap_or(u32::MAX)
+    }
+}
+
+pub(super) fn row_id(sequence: u64) -> RowId {
+    RowId::new(sequence)
+}
+
+/// A key-range bound as key-tree bytes: the key tree's keys are `Key` bytes (ADR 0025), so a
+/// range of encoded keys is a range of tree keys as it is.
+fn bound_key(b: Bound<&Key>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(k) => Bound::Included(k.as_bytes()),
+        Bound::Excluded(k) => Bound::Excluded(k.as_bytes()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+impl LsmAuthority {
+    /// Keys walked per root load in `scan_key_range` (tests lower it).
+    pub(crate) fn with_batch(mut self, batch: usize) -> Self {
+        self.batch = batch.max(1);
+        self
+    }
+
+    /// The current schema snapshot (Phase 16).
+    pub(crate) fn schema(&self) -> std::sync::Arc<SchemaSnapshot> {
+        std_lock(&self.schema).clone()
+    }
+
+    /// What the storage rules read from the published root (one root load).
+    pub(crate) fn storage_view(&self) -> StorageView {
+        let root = self.load();
+        let compactable = root.uninstalled == 0 && std_lock(&self.durability).component.is_some();
+        StorageView {
+            frozen: root.frozen.len(),
+            active_bytes: root.mem.bytes,
+            memtable_bytes: Self::memtables_of(&root),
+            active_wal_from: root.mem.first_wal,
+            l0_full: root
+                .version
+                .trees()
+                .iter()
+                .find(|t| t.level(0).len() >= self.config.l0_stop.max(1))
+                .map(Levels::tree),
+            compactable,
+            uninstalled: root.uninstalled,
+            has_entry: std_lock(&self.durability).component.is_some(),
+            corrupt: self.any_corrupt.load(Ordering::Acquire),
+            schema_pending: self.schema_changed_at.load(Ordering::Acquire)
+                > self.durable_through.load(Ordering::Acquire),
+        }
+    }
+
+    /// The row of `seq` visible at `ts` in `root`.
+    /// The row of `seq` visible at `ts` in `root`, without its version's timestamp (Phase 25a,
+    /// review of A5 8: a clean format-2 group then reads no timestamps).
+    fn row_in(root: &LsmRoot, seq: u64, ts: Timestamp) -> Result<Option<Row>> {
+        let found =
+            nexdb_lsm::point_read_value(&root.row_mems(), root.version.rows(), &row_key(seq), ts)?;
+        Ok(match found {
+            Some(Some(RunValue::Row(row))) => Some(row),
+            _ => None,
+        })
+    }
+
+    /// The visible rows at `ts` among `ids` (`RowId` order) in `root`, by one batched point
+    /// read of the row tree (Phase 21 item 7); with `slots`, run values are decoded projected.
+    fn rows_in(
+        root: &LsmRoot,
+        ids: &[RowId],
+        ts: Timestamp,
+        slots: Option<&[usize]>,
+    ) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        let keys: Vec<[u8; 8]> = ids.iter().map(|id| row_key(id.sequence)).collect();
+        let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+        let mut found = Vec::new();
+        multi_point_read_projected(
+            &root.row_mems(),
+            root.version.rows(),
+            &refs,
+            ts,
+            slots,
+            &mut found,
+        )?;
+        Ok(ids
+            .iter()
+            .zip(found)
+            .filter_map(|(id, f)| match f {
+                Some((t, Some(RunValue::Row(row)))) => Some((*id, t, row)),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Phase 25a item A10c: the visible rows at `ts` among `ids` (`RowId` order) in `root`,
+    /// projected to `columns` of `def` as a batch: the newest versions in clean, dense groups
+    /// gathered typed per touched group (`multi_point_read_columns`), every other row read per
+    /// key and its slots pushed as `Row::slot` reads them (a short row's default); a slot
+    /// `def` drops reads NULL. No `Row` is built for a gathered row.
+    fn columns_in(
+        root: &LsmRoot,
+        ids: &[RowId],
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+    ) -> Result<Fetched> {
+        // The slots read from storage: the columns `def` does not drop.
+        let stored: Vec<usize> = columns
+            .iter()
+            .filter(|c| !def.is_dropped(**c))
+            .map(|c| c.index())
+            .collect();
+        let types: Vec<nexdb_core::DataType> =
+            stored.iter().map(|c| def.columns[*c].data_type).collect();
+        let seqs: Vec<u64> = ids.iter().map(|id| id.sequence).collect();
+        let fetch = nexdb_lsm::multi_point_read_columns(
+            &root.row_mems(),
+            root.version.rows(),
+            &seqs,
+            ts,
+            &stored,
+            &types,
+        )?;
+        if fetch.read.is_empty()
+            && fetch.gathered.iter().all(|g| *g)
+            && stored.len() == columns.len()
+        {
+            return Ok(Fetched::Columns(nexdb_core::Batch {
+                row_ids: ids.to_vec(),
+                columns: fetch.columns,
+            }));
+        }
+        let mut row_ids = Vec::with_capacity(ids.len());
+        let mut out: Vec<nexdb_core::Column> = columns
+            .iter()
+            .map(|c| nexdb_core::Column::with_capacity(def.columns[c.index()].data_type, ids.len()))
+            .collect();
+        // `out`'s column of each stored slot, in `stored` order.
+        let at_out: Vec<usize> = (0..columns.len())
+            .filter(|i| !def.is_dropped(columns[*i]))
+            .collect();
+        let dropped: Vec<usize> = (0..columns.len())
+            .filter(|i| def.is_dropped(columns[*i]))
+            .collect();
+        // The gathered keys from `from` to `to` (exclusive) of `fetch.columns`, appended.
+        let flush = |out: &mut [nexdb_core::Column], from: &mut Option<usize>, to: usize| {
+            if let Some(f) = from.take() {
+                for (s, &o) in at_out.iter().enumerate() {
+                    out[o].append(&fetch.columns[s], f..to);
+                }
+            }
+        };
+        let mut read = fetch.read.iter().peekable();
+        let (mut next, mut from) = (0, None);
+        for (k, id) in ids.iter().enumerate() {
+            if fetch.gathered[k] {
+                row_ids.push(*id);
+                from.get_or_insert(next);
+                next += 1;
+                for &i in &dropped {
+                    out[i].push(&Value::Null);
+                }
+                continue;
+            }
+            flush(&mut out, &mut from, next);
+            if let Some((_, _, value)) = read.next_if(|(j, ..)| *j == k)
+                && let Some(RunValue::Row(row)) = value
+            {
+                row_ids.push(*id);
+                for (col, c) in out.iter_mut().zip(columns) {
+                    col.push(row.slot(def, *c));
+                }
+            }
+        }
+        flush(&mut out, &mut from, next);
+        Ok(Fetched::Columns(nexdb_core::Batch {
+            row_ids,
+            columns: out,
+        }))
+    }
+
+    /// **Test oracle** (item A10c): `multi_get`'s answer by the per-key path
+    /// (`multi_point_read_projected`, then `chunked::shape`), the path before the gather.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn multi_get_per_key(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched> {
+        let slots = crate::chunked::projected_slots(projection)?;
+        let root = self.load();
+        let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
+        Ok(crate::chunked::shape(rows, projection, None))
+    }
+
+    /// The owner of `key` visible at `ts` in `root`.
+    fn owner_in(root: &LsmRoot, key: &[u8], ts: Timestamp) -> Result<Option<u64>> {
+        let found = point_read(&root.key_mems(), root.version.keys(), key, ts)?;
+        Ok(match found {
+            Some((_, Some(RunValue::Owner(seq)))) => Some(seq),
+            _ => None,
+        })
+    }
+
+    /// A key-tree entry without its row at `ts`: `SnapshotTooOld` if the reader is below the
+    /// horizon loaded **after** the miss (its pin was excluded; review 13b-2.7), else
+    /// corruption.
+    fn missing_row(&self, ts: Timestamp, key: &Key, seq: u64) -> Error {
+        let horizon = Timestamp::new(self.lower.load(Ordering::Acquire));
+        if ts < horizon {
+            return Error::SnapshotTooOld {
+                requested: ts,
+                horizon,
+            };
+        }
+        Error::StorageCorrupted {
+            file: format!("table {}", self.def.name),
+            offset: 0,
+            reason: format!(
+                "key {} names row {seq}, which has no row at {ts}",
+                key.display(&self.def)
+            ),
+        }
+    }
+}
+
+impl TableReader for LsmAuthority {
+    fn lower(&self) -> Timestamp {
+        Timestamp::new(self.lower.load(Ordering::Acquire))
+    }
+
+    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
+        assert_outside_commit_section();
+        let root = self.load();
+        Self::row_in(&root, id.sequence, ts)
+    }
+
+    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
+        assert_outside_commit_section();
+        // One root for both trees (review 13b-6).
+        let root = self.load();
+        let Some(seq) = Self::owner_in(&root, key.as_bytes(), ts)? else {
+            return Ok(None);
+        };
+        match Self::row_in(&root, seq, ts)? {
+            Some(row) => Ok(Some((row_id(seq), row))),
+            None => Err(self.missing_row(ts, key, seq)),
+        }
+    }
+
+    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
+        assert_outside_commit_section();
+        let root = self.load();
+        Ok(Self::owner_in(&root, key.as_bytes(), ts)?.map(row_id))
+    }
+
+    /// Phase 23 (ADR 0029 decision 3): one root; the merged index tree from `prefix`, runs
+    /// skipped by their prefix filters; the first entry with the prefix visible at `ts`.
+    fn index_probe(
+        &self,
+        ts: Timestamp,
+        index: nexdb_core::IndexId,
+        prefix: &Key,
+    ) -> Result<Option<RowId>> {
+        assert_outside_commit_section();
+        let root = self.load();
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        let p = prefix.as_bytes();
+        let mut cursor = MergeCursor::with_prefix(&root.log_mems(tree), levels, p)?;
+        while let Some(kv) = cursor.next_key(ts)? {
+            if !kv.key.starts_with(p) {
+                break;
+            }
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                return Ok(Some(row_id(*seq)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Phase 23: one root; at most `max` keys of the merged index tree walked from `after`
+    /// (or the range's start), the visible ones kept.
+    fn index_entries(
+        &self,
+        ts: Timestamp,
+        index: nexdb_core::IndexId,
+        range: &nexdb_core::KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        let root = self.load();
+        let tree = Tree::Index(index);
+        let levels = root
+            .version
+            .get(tree)
+            .ok_or(Error::UnknownIndex { index })?;
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let from = match after {
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.lower.as_ref()),
+        };
+        let mut cursor = MergeCursor::new(&root.log_mems(tree), levels, from)?;
+        let mut walked = 0;
+        while let Some(kv) = cursor.next_key(ts)? {
+            let key = Key::from_bytes(&kv.key);
+            if !range.contains(&key) {
+                break; // past the upper bound (the walk starts inside the range)
+            }
+            walked += 1;
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                chunk.entries.push((key.clone(), row_id(*seq)));
+            }
+            chunk.last = Some(key);
+            if walked == max.max(1) {
+                chunk.more = true;
+                break;
+            }
+        }
+        Ok(chunk)
+    }
+
+    /// Phase 21 item 7: one root for the call and one batched point read of the row tree
+    /// (`multi_point_read`; the table holds no lock, so no work bound splits it), projected
+    /// for `Projection::Columns`.
+    fn multi_get(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched> {
+        assert_outside_commit_section();
+        // A real check (review of items 5–8b): one pass, cheaper than sorting.
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "multi_get ids strictly ascending"
+        );
+        let slots = crate::chunked::projected_slots(projection)?;
+        let root = self.load();
+        if let Projection::Columns { def, columns } = projection {
+            return Self::columns_in(&root, ids, ts, def, columns);
+        }
+        let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
+        Ok(crate::chunked::shape(rows, projection, None))
+    }
+
+    /// Phase 15: `Projection::Columns` over the whole table is the columnar merge over the
+    /// memtables and runs of one root (`colscan`), for column-format runs and 13b entries runs
+    /// alike; every other shape walks the row tree with one merge cursor of one root for the
+    /// whole read (`LsmRowScan`, Phase 21 review of items 5–8b).
+    fn scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: Option<&'a ValueRange>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        assert_outside_commit_section();
+        let Projection::Columns { def, columns } = projection else {
+            return LsmRowScan::open(self, ts, range, projection, filter);
+        };
+        if range != RowIdRange::all() {
+            return LsmRowScan::open(self, ts, range, projection, filter);
+        }
+        let positions = crate::chunked::column_positions(def, columns, filter)?;
+        let counters = self.env.counters.clone();
+        let sink = Box::new(move |s: colscan::ColumnScanStats| {
+            use std::sync::atomic::Ordering::Relaxed;
+            counters
+                .column_blocks_read
+                .fetch_add(s.blocks_read, Relaxed);
+            counters.column_bytes_read.fetch_add(s.bytes_read, Relaxed);
+            counters
+                .column_values_decoded
+                .fetch_add(s.values_decoded, Relaxed);
+            counters
+                .column_values_skipped
+                .fetch_add(s.values_skipped, Relaxed);
+            counters.scan.add(&s.scan);
+        });
+        let filter = filter.map(|f| (f.column.index(), f.clone()));
+        #[cfg(feature = "testing")]
+        if colscan::merge_all_forced() {
+            // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
+            return Ok(Box::new(colscan::LsmColumnScan::merge_all(
+                self.load(),
+                ts,
+                &self.schema().format,
+                def,
+                &positions,
+                filter,
+                sink,
+            )?));
+        }
+        Ok(Box::new(colscan::LsmColumnScan::new(
+            self.load(),
+            ts,
+            &self.schema().format,
+            def,
+            &positions,
+            filter,
+            sink,
+        )?))
+    }
+
+    fn key_range<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: &'a KeyRange,
+        projection: Projection<'a>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        crate::chunked::key_range(self, ts, range, projection)
+    }
+}
+
+/// Walks at most `max ≥ 1` keys of `cursor` (the row tree) at `ts`, stopping after `until`;
+/// `pending` holds a key read but not yet taken (the first key of the next chunk).
+fn walk_rows(
+    cursor: &mut MergeCursor,
+    pending: &mut Option<nexdb_lsm::KeyVersion>,
+    ts: Timestamp,
+    until: Option<RowId>,
+    max: usize,
+) -> Result<crate::chunked::RowsChunk> {
+    let mut chunk = crate::chunked::RowsChunk::default();
+    let mut visited = 0;
+    loop {
+        let kv = match pending.take() {
+            Some(kv) => kv,
+            None => match cursor.next_key(ts)? {
+                Some(kv) => kv,
+                None => return Ok(chunk), // the end of the tree: `more` stays false
+            },
+        };
+        let seq = nexdb_lsm::key::row_sequence(&kv.key).expect("row keys are 8 bytes");
+        if until.is_some_and(|u| seq > u.sequence) {
+            return Ok(chunk);
+        }
+        if visited == max {
+            *pending = Some(kv);
+            chunk.more = true;
+            return Ok(chunk);
+        }
+        visited += 1;
+        chunk.last = Some(row_id(seq));
+        if let Some((t, Some(RunValue::Row(row)))) = kv.version {
+            chunk.rows.push((row_id(seq), t, row));
+        }
+    }
+}
+
+/// A row-tree scan of an LSM table (Phase 21 review of items 5–8b): one root and one merge
+/// cursor for the read's life, so a stream keeps its position (and the root's runs) between
+/// chunks instead of loading a root and seeking a new cursor per chunk.
+struct LsmRowScan<'a> {
+    _root: crate::sync::Arc<LsmRoot>,
+    cursor: MergeCursor,
+    /// The key read past the previous chunk's end.
+    pending: Option<nexdb_lsm::KeyVersion>,
+    ts: Timestamp,
+    until: Option<RowId>,
+    projection: Projection<'a>,
+    filter: Option<&'a ValueRange>,
+    done: bool,
+}
+
+impl<'a> LsmRowScan<'a> {
+    fn open(
+        table: &LsmAuthority,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: Option<&'a ValueRange>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        crate::chunked::check_read(projection, filter)?;
+        let root = table.load();
+        let from = range.after.map(|id| row_key(id.sequence));
+        let bound = from
+            .as_ref()
+            .map_or(Bound::Unbounded, |k| Bound::Excluded(&k[..]));
+        let cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
+        Ok(Box::new(LsmRowScan {
+            _root: root,
+            cursor,
+            pending: None,
+            ts,
+            until: range.until,
+            projection,
+            filter,
+            done: false,
+        }))
+    }
+}
+
+impl ChunkedRead for LsmRowScan<'_> {
+    fn next_chunk(&mut self, max: usize) -> Result<crate::table::ReadChunk> {
+        crate::chunked::check_chunk_max(max)?;
+        assert_outside_commit_section();
+        if self.done {
+            return Ok(crate::table::ReadChunk {
+                fetched: crate::chunked::shape(Vec::new(), self.projection, None),
+                examined_through: None,
+                more: false,
+            });
+        }
+        let chunk = walk_rows(
+            &mut self.cursor,
+            &mut self.pending,
+            self.ts,
+            self.until,
+            max,
+        )?;
+        self.done = !chunk.more;
+        Ok(crate::table::ReadChunk {
+            fetched: crate::chunked::shape(chunk.rows, self.projection, self.filter),
+            examined_through: chunk.last,
+            more: chunk.more,
+        })
+    }
+}
+
+/// The hold primitives of the LSM table (Phase 21 item 5; item 7 batches the point reads of
+/// `key_chunk` and `ids_chunk`): one root load each, no table lock.
+impl crate::chunked::ChunkSource for LsmAuthority {
+    fn row_chunk(
+        &self,
+        ts: Timestamp,
+        range: RowIdRange,
+        max: usize,
+    ) -> Result<crate::chunked::RowsChunk> {
+        assert_outside_commit_section();
+        crate::chunked::check_chunk_max(max)?;
+        let root = self.load();
+        let from = range.after.map(|id| row_key(id.sequence));
+        let bound = from
+            .as_ref()
+            .map_or(Bound::Unbounded, |k| Bound::Excluded(&k[..]));
+        let mut cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
+        walk_rows(&mut cursor, &mut None, ts, range.until, max)
+    }
+
+    fn key_chunk(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        after: Option<&Key>,
+        max: usize,
+        slots: Option<&[usize]>,
+    ) -> Result<crate::chunked::KeysChunk> {
+        assert_outside_commit_section();
+        crate::chunked::check_chunk_max(max)?;
+        let upper = bound_key(range.upper.as_ref());
+        let below_upper = |k: &[u8]| match upper {
+            Bound::Included(u) => k <= u,
+            Bound::Excluded(u) => k < u,
+            Bound::Unbounded => true,
+        };
+        let from = match after {
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.lower.as_ref()),
+        };
+        // One root for both trees (review 13b-6).
+        let root = self.load();
+        let mut cursor = MergeCursor::new(&root.key_mems(), root.version.keys(), from)?;
+        let mut chunk = crate::chunked::KeysChunk::default();
+        // Phase 21 item 7: walk the keys first, then read their rows by one batched point read
+        // of the row tree in the same root, and emit in key order.
+        let mut owners: Vec<(Box<[u8]>, u64)> = Vec::new();
+        let mut walked = 0;
+        let mut last = None;
+        let mut end = false;
+        while walked < max {
+            let Some(kv) = cursor.next_key(ts)? else {
+                end = true;
+                break;
+            };
+            if !below_upper(&kv.key) {
+                end = true;
+                break;
+            }
+            walked += 1;
+            if let Some(RunValue::Owner(seq)) = kv.visible() {
+                owners.push((kv.key.clone(), *seq));
+            }
+            last = Some(kv.key);
+        }
+        let mut seqs: Vec<u64> = owners.iter().map(|(_, s)| *s).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        let ids: Vec<RowId> = seqs.iter().map(|s| row_id(*s)).collect();
+        let rows = Self::rows_in(&root, &ids, ts, slots)?;
+        for (key, seq) in owners {
+            match rows.binary_search_by_key(&seq, |(id, _, _)| id.sequence) {
+                Ok(i) => chunk.rows.push(rows[i].clone()),
+                Err(_) => {
+                    return Err(self.missing_row(ts, &Key::from_bytes(&key), seq));
+                }
+            }
+        }
+        if end {
+            return Ok(chunk);
+        }
+        chunk.resume = match last {
+            // A tree key that is no key of the table is corruption (checked once per chunk).
+            Some(k) => Some(
+                Some(Key::from_bytes(&k))
+                    .filter(|key| key.decode(&self.def).is_some())
+                    .ok_or_else(|| Error::StorageCorrupted {
+                        file: format!("table {}", self.def.id),
+                        offset: 0,
+                        reason: "an undecodable primary key in the key tree".to_owned(),
+                    })?,
+            ),
+            None => None,
+        };
+        Ok(chunk)
+    }
+
+    fn ids_chunk(&self, ts: Timestamp, ids: &[RowId]) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        assert_outside_commit_section();
+        Self::rows_in(&self.load(), ids, ts, None)
+    }
+
+    fn batch(&self) -> usize {
+        self.batch
+    }
+}
