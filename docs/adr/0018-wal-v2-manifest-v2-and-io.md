@@ -228,10 +228,12 @@ spec](../specs/phase-29a-deletion.md), "Format check"; ADR 0036's amendment of t
 The "Amendment note (Phase 19, 2026-11-14)" no longer holds for manifests and manifest-less
 directories:
 
-- A manifest of format 1 (or any format byte but 8) is refused with
+- A manifest of format 1 (or any format byte 1–7 or above 8) is refused with
   `Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on its magic
-  alone, with no CRC check. **An older manifest magic is never a fallback and never a
-  leftover**: `create` refuses the directory (`DatabaseExists`) and deletes nothing.
+  alone, with no CRC check. **An older manifest magic 1–7 is never a fallback and never a
+  leftover**: `create` refuses the directory (`DatabaseExists`) and deletes nothing. Format
+  byte 0 keeps the CRC-first rule (a torn file unless its CRC is valid; ADR 0036's amendment
+  says why).
 - Without a valid manifest, `open` refuses a directory that holds data (`holds_data`: a P0
   checkpoint name above timestamp 0, a `.seg` leftover, a WAL segment that holds data) with
   `ManifestMissing`; the P0-specific `Unsupported` texts (`legacy_database`) are gone. `create`

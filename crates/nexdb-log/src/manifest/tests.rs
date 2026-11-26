@@ -523,12 +523,17 @@ fn byte_level_rules_are_named() {
     let mut bad = good.clone();
     *bad.last_mut().unwrap() ^= 1;
     rejects(&bad, "CRC mismatch");
-    // Phase 29a: any other format byte is refused on the magic alone, its CRC valid or not
+    // Phase 29a: a format byte 1–7 or above 8 is refused on the magic alone, its CRC valid or
+    // not; 0 only with a valid CRC over the whole file, else it is torn
     // (`unknown_versions_are_unsupported_not_invalid`).
     for format in [0, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
         let mut bad = good.clone();
         bad[7] = format;
-        rejects(&bad, &format!("manifest format {format}, "));
+        if format == 0 {
+            rejects(&bad, "torn or CRC mismatch");
+        } else {
+            rejects(&bad, &format!("manifest format {format}, "));
+        }
         rejects(&resealed(bad), &format!("manifest format {format}, "));
     }
     assert_eq!(
@@ -859,10 +864,12 @@ fn oversized_manifest_is_corruption_unread() {
     );
 }
 
-/// Phase 29a: the manifest magic with any format byte but 8 is `UnsupportedFormat` on the magic
-/// alone, its CRC valid or not (older formats included: never a fallback); a CRC-valid format 8
-/// snapshot with an unknown entry kind or `kind_version` (a newer binary's) is `Unsupported`.
-/// Both are unsupported, not invalid: `newest_valid_manifest` fails instead of falling back.
+/// Phase 29a: the manifest magic with a format byte 1–7 or above 8 is `UnsupportedFormat` on the
+/// magic alone, its CRC valid or not (older formats included: never a fallback), and with
+/// format byte 0 only when the CRC over the whole file is valid (else torn, as before the
+/// phase); a CRC-valid format 8 snapshot with an unknown entry kind or `kind_version` (a newer
+/// binary's) is `Unsupported`. Both are unsupported, not invalid: `newest_valid_manifest` fails
+/// instead of falling back.
 #[test]
 fn unknown_versions_are_unsupported_not_invalid() {
     let m = base();
@@ -879,7 +886,10 @@ fn unknown_versions_are_unsupported_not_invalid() {
         };
         let mut patched = good.clone();
         patched[7] = found;
-        cases.push((patched.clone(), format(found)));
+        // Byte 7 = 0 keeps the CRC-first rule: only a CRC-valid file is unsupported (below).
+        if found != 0 {
+            cases.push((patched.clone(), format(found)));
+        }
         cases.push((resealed(patched), format(found)));
     }
     let newer = |reason: &str| Error::Unsupported {
@@ -936,6 +946,25 @@ fn unknown_versions_are_unsupported_not_invalid() {
         ManifestV2::decode_outcome(&name, &bad),
         ManifestDecode::Invalid(_)
     ));
+    // Byte 7 = 0 with an invalid CRC over the whole file is torn, as before Phase 29a (the
+    // magic's bytes 5 and 6 are zero, so the magic's first bytes followed by zeros look like
+    // it): the real file patched, and the magic's first five bytes followed by zeros.
+    let mut zero = good.clone();
+    zero[7] = 0;
+    let mut cases = vec![zero];
+    for len in [8, 9, 12, 512, good.len()] {
+        let mut bytes = MANIFEST_V8_MAGIC[..5].to_vec();
+        bytes.resize(len, 0);
+        cases.push(bytes);
+    }
+    for bytes in &cases {
+        assert_eq!(
+            ManifestV2::decode_outcome(&name, bytes),
+            ManifestDecode::Invalid("torn or CRC mismatch".to_owned()),
+            "{} bytes",
+            bytes.len()
+        );
+    }
     assert_eq!(
         ManifestV2::decode_outcome(&name, &good),
         ManifestDecode::Valid(m)

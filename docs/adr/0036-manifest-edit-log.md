@@ -2,8 +2,9 @@
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code (decisions 4–6 were not traced line by line).
-- **Amended:** 2026-11-26, Phase 29a: a manifest of any other format is `UnsupportedFormat` on
-  its magic alone, never a fallback or a leftover (decisions 4 and 7; [Amendments](#amendments)).
+- **Amended:** 2026-11-26, Phase 29a: a manifest of format 1–7 or above 8 is
+  `UnsupportedFormat` on its magic alone, never a fallback or a leftover; format byte 0 keeps
+  the CRC-first rule (decisions 4 and 7; [Amendments](#amendments)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
@@ -138,19 +139,28 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 
 One typed error replaces per-version recognition ([Phase 29a
 spec](../specs/phase-29a-deletion.md), "Format check"; decision-log row 86). A file whose first
-seven bytes are the manifest magic and whose format byte (byte 7) is not 8 is refused with
-`Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on the magic alone,
-with no CRC check, older and newer alike (`ManifestV2::decode_outcome`,
-`ManifestDecode::Unsupported` carrying the error). The new rule: **an older manifest magic is
-never a fallback and never a leftover.** Before, a CRC-invalid file of formats 0–7 was a torn
-file, so decision 4's recovery fell back to an older manifest and `Engine::create` could delete
-it. `bootstrap` returns `DatabaseExists` for `found < 8` and the error for `found > 8`.
+seven bytes are the manifest magic and whose format byte (byte 7) is 1 to 7 or above 8 is
+refused with `Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on
+the magic alone, with no CRC check, older and newer alike (`ManifestV2::decode_outcome`,
+`ManifestDecode::Unsupported` carrying the error). The new rule: **an older manifest magic 1–7
+is never a fallback and never a leftover.** Before, a CRC-invalid file of formats 1–7 was a
+torn file, so decision 4's recovery fell back to an older manifest and `Engine::create` could
+delete it. A torn write of format 8 cannot produce a non-zero wrong format byte.
+
+**Format byte 0 keeps the rule of before** (the CRC over the whole file first, as formats 0–7
+had): a mismatch is a torn file, which recovery falls back past and `create` treats as a
+leftover as before; only a CRC-valid file is `UnsupportedFormat { found: 0 }`. The magic's own
+bytes 5 and 6 are zero, so a manifest whose first bytes were written and whose rest reads as
+zeros (a crash that tore it inside its first sector) has the magic prefix with byte 7 = 0;
+refusing it on the magic alone would leave the database unopenable although an older valid
+manifest exists (contract change of 2026-11-26, from the `ultra` review of the phase's items
+2–3). `bootstrap` returns `DatabaseExists` for `found < 8` and the error for `found > 8`.
 
 What no longer holds:
 
 - Decision 4: "the highest-numbered file whose snapshot frame is complete and CRC-valid" is
-  chosen among files of format 8; a higher-numbered file of another format byte refuses
-  recovery instead of being skipped.
+  chosen among files of format 8; a higher-numbered file of format byte 1–7 or above 8, or a
+  CRC-valid one of format byte 0, refuses recovery instead of being skipped.
 - Decision 7: a v7 manifest is not refused with `Unsupported` naming Phase 26; it is
   `UnsupportedFormat { found: 7 }` like every other format byte. `AnyManifest`, the format 1
   `Manifest` struct, the magics of formats 1–7 and their reason strings are gone.
