@@ -214,11 +214,11 @@ other projects, so row 25's 77.5 Kč overstated P2's spend; 127.50 Kč is P2's o
 ## For the final review
 
 1. **Accept or reject the narrowings and the proxy** above (criterion 6's protocol is the user's
-   own; criterion 7's P1 2 proxy and P1 3 restatement are agent decisions).
+   own; criterion 7's P1 2 proxy and P1 3 restatement are agent decisions). **Decided (rows 48–52).**
 2. **The proposal to replace the 50-consecutive-runs gate** with the test alone under synthetic
-   load plus a few full runs (row 37).
+   load plus a few full runs (row 37). **Adopted (row 54).**
 3. **The `scan-costs` directory-copy workaround** (row 45(c)): the Q3 replica copies the data
    directory (`<dir>.wb65536`, `<dir>.wb64`) because Phase 26's directory lock refuses three
-   engines on one directory; bench only, accepted by the coordinator.
-4. **Billing must be checked** against the estimate above.
+   engines on one directory; bench only, accepted by the coordinator. **Accepted by the user (row 56).**
+4. **Billing must be checked** against the estimate above. **Done (rows 47): 127.50 Kč, ≈ $5.6.**
 5. The open P3 items and the half-load checkout tail, for the P3 plan. **Placed by the user: rows 53 (tail, Phase 28) and 55 (engine items, Phases 29 and 31).**
