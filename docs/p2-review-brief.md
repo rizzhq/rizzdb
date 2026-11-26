@@ -65,7 +65,7 @@ the misses of individual phases and the open findings are in the
    query is `TableColumns`; bitmap indexes keep Phase 11's narrowing.
    **Accepted by the user (row 50): Met, restated.**
 4. **Criterion 6 read from Phase 26's runs** (decision 17, row 46(b)): 27a/2 changed only the
-   read and scan path.
+   read and scan path. **Accepted by the user (row 51); `p2-wa` is not run.**
 5. **Criterion 1 ran without an executor and without preallocation** (decision 7, row 44(f)),
    as Phase 18 did.
 
