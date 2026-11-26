@@ -60,10 +60,10 @@ fn config(inject: Option<(RepId, Timestamp)>) -> EngineConfig {
             memory_budget: 1 << 20,
             block_bytes: 256,
             run_target_bytes: 2_048,
-            memtable_bytes: Some(1 << 20),
             checkpoint_wal_bytes: 64 << 20,
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(1 << 20),
         test: TestHooks {
             work_batch: 16,
             inject_rep_panic: inject,

@@ -150,9 +150,13 @@ pub struct LsmConfig {
     pub checkpoint_wal_bytes: u64,
     /// The longest a stalled commit waits (60 s; item 6).
     pub stall_timeout: std::time::Duration,
-    /// **Test only:** the memtable size, overriding `min(16 MiB, write_buffer / 4)`.
+    /// The memtable size, overriding `min(16 MiB, write_buffer / 4)`: none by default, 4 KiB
+    /// in [`LsmConfig::tiny`]; tests set it with `LsmConfig::with_memtable_bytes` (the
+    /// `testing` feature). Read through [`LsmConfig::memtable_bytes`]. Phase 29a: the
+    /// override's value is private, so no other production code can choose one, while a
+    /// literal still takes `..Default::default()`.
     #[doc(hidden)]
-    pub memtable_bytes: Option<usize>,
+    pub memtable_bytes: MemtableOverride,
     /// **Test only:** `false` disables the block cache (every block read goes to the `Vfs`,
     /// so `CheckedVfs` sees every read; agent code review of item 6). Only with the `testing`
     /// feature; read through [`LsmConfig::block_cache_enabled`].
@@ -176,6 +180,13 @@ pub struct LsmConfig {
     /// reach `max(manifest_roll_min, snapshot bytes)` (1 MiB; tiny 4 KiB).
     pub manifest_roll_min: u64,
 }
+
+/// [`LsmConfig::memtable_bytes`]'s override (Phase 29a): its value is private to this module,
+/// set only by [`LsmConfig::tiny`] and, with the `testing` feature,
+/// `LsmConfig::with_memtable_bytes`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemtableOverride(Option<usize>);
 
 /// The environment variable that makes every [`LsmConfig::default`] tiny in builds with the
 /// `testing` feature (Phase 13b, exit criterion 10: the CI job running the whole workspace's
@@ -221,7 +232,7 @@ impl LsmConfig {
             l0_overlap_ratio: nexdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO,
             checkpoint_wal_bytes: 64 << 20,
             stall_timeout: std::time::Duration::from_secs(60),
-            memtable_bytes: None,
+            memtable_bytes: MemtableOverride(None),
             #[cfg(feature = "testing")]
             block_cache: true,
             group_entries: nexdb_lsm::run::DEFAULT_GROUP_ENTRIES,
@@ -241,7 +252,7 @@ impl LsmConfig {
             run_target_bytes: 16 << 10,
             level_base_bytes: 64 << 10,
             l0_trigger: 2,
-            memtable_bytes: Some(4 << 10),
+            memtable_bytes: MemtableOverride(Some(4 << 10)),
             group_entries: [16, 64],
             group_bytes: [1 << 10, 4 << 10],
             max_group_entries: 128,
@@ -282,14 +293,23 @@ impl LsmConfig {
     }
 
     /// The memtable size at which apply freezes (`min(16 MiB, write_buffer / 4)`, at least 1
-    /// KiB, or the test override).
+    /// KiB, or the override of [`LsmConfig::tiny`] or a test).
     pub fn memtable_bytes(&self) -> usize {
-        self.memtable_bytes.unwrap_or_else(|| {
+        self.memtable_bytes.0.unwrap_or_else(|| {
             let derived = (16u64 << 20)
                 .min(self.write_buffer_bytes() / 4)
                 .max(1 << 10);
             usize::try_from(derived).unwrap_or(usize::MAX)
         })
+    }
+
+    /// **Test only:** these settings with a memtable of `bytes` (the override
+    /// [`LsmConfig::memtable_bytes`] returns).
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn with_memtable_bytes(mut self, bytes: usize) -> Self {
+        self.memtable_bytes = MemtableOverride(Some(bytes));
+        self
     }
 
     /// The WAL segment size cap with LSM tables (`max(1 MiB, memory_budget / 16)`): replay

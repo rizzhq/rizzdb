@@ -56,20 +56,17 @@ fn tiny() -> LsmConfig {
         level_base_bytes: 1_024,
         level_ratio: 2,
         l0_trigger: 2,
-        memtable_bytes: Some(2_048),
         // Phase 15: column runs of several blocks (as the 128-byte entry blocks).
         group_entries: [4, 4],
         group_bytes: [128, 128],
         ..LsmConfig::default()
     }
+    .with_memtable_bytes(2_048)
 }
 
 /// `tiny` with memtables that never freeze on their own (deterministic tests).
 fn roomy() -> LsmConfig {
-    LsmConfig {
-        memtable_bytes: Some(1 << 20),
-        ..tiny()
-    }
+    tiny().with_memtable_bytes(1 << 20)
 }
 
 fn ts(t: u64) -> Timestamp {

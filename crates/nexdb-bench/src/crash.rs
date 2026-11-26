@@ -486,7 +486,6 @@ fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineC
     config.lsm = LsmConfig {
         run_target_bytes: 16 << 10,
         l0_trigger: 2,
-        memtable_bytes: Some(4 << 10),
         // After the halt every help step fails (`Io`) and is waited out until the timeout,
         // which the `HaltClock` then runs through fast (a `WriteStalled` ends the run like a
         // failed commit).
@@ -495,7 +494,8 @@ fn crash_config(storage: RowStorage, preallocate: bool, vfs: &SimVfs) -> EngineC
         backfill_buffer_bytes: 4 << 10,
         // Not `default()`: the tuned seeds stay valid under `NEXDB_LSM_TINY=1`.
         ..LsmConfig::standard()
-    };
+    }
+    .with_memtable_bytes(4 << 10);
     config
 }
 

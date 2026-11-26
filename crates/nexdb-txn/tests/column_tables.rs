@@ -562,7 +562,7 @@ fn directory_is_exact_after_flush_compaction_and_spill() {
         let mut c = config(RowStorage::Column);
         c.lsm.l0_stop = 1_000; // no helper checkpoint: the WAL tail stays long
         c.lsm.max_group_entries = 64;
-        c.lsm.memtable_bytes = Some(64 << 10); // the hot row's versions in one memtable
+        c.lsm = c.lsm.with_memtable_bytes(64 << 10); // the hot row's versions in one memtable
         c
     };
     let e = Engine::create(shared(&vfs), cfg()).unwrap();
@@ -649,7 +649,7 @@ fn rowid_range_across_a_continuation() {
     let mut cfg = config(RowStorage::Column);
     cfg.lsm.group_entries = [16, 16];
     cfg.lsm.max_group_entries = 16;
-    cfg.lsm.memtable_bytes = Some(64 << 10);
+    cfg.lsm = cfg.lsm.with_memtable_bytes(64 << 10);
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("c")).unwrap();
     put(&e, t, 0..10, "a");

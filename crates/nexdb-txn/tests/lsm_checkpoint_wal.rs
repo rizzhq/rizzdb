@@ -53,10 +53,10 @@ fn config(checkpoint_wal_bytes: u64, storage: RowStorage) -> EngineConfig {
             run_target_bytes: 2_048,
             level_base_bytes: 4_096,
             l0_trigger: 2,
-            memtable_bytes: Some(1 << 20),
             checkpoint_wal_bytes,
             ..LsmConfig::standard()
-        },
+        }
+        .with_memtable_bytes(1 << 20),
         ..EngineConfig::default()
     }
 }

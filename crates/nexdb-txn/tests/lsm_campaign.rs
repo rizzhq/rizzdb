@@ -57,9 +57,9 @@ fn config(storage: RowStorage) -> EngineConfig {
             run_target_bytes: 2_048,
             level_base_bytes: 4_096,
             l0_trigger: 2,
-            memtable_bytes: Some(1 << 20),
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(1 << 20),
         test: TestHooks {
             work_batch: 3,
             ..TestHooks::default()

@@ -1170,10 +1170,10 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
             run_target_bytes: 8 << 10,
             level_base_bytes: 16 << 10,
             l0_trigger: 2,
-            memtable_bytes: Some(4 << 10),
             block_cache,
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(4 << 10),
         test: TestHooks {
             work_batch: 5,
             ..config().test
