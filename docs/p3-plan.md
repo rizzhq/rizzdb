@@ -1,4 +1,4 @@
-# P3 plan — query engine, server, replication and partitions
+# P3 plan — query engine and server
 
 - **Status:** Draft (2026-11-24), for the joint review of P2 and P3. Nothing here is decided:
   every target is a **proposal**, and the numbers the user has not set are listed as
@@ -20,7 +20,6 @@ database:
   design and performance. The goal is partly educational, so the design is ours rather than built
   on those systems.
 - **A server mode** with a network protocol on top of the owned sessions of Phase 26.
-- **Replication** and **partitions**, as the P2 plan's "Later (P3)" lists them.
 - **The open P2 items** (liveness and resource bounds, the row build, the planner's fixed cost)
   closed in the phases where their code is touched anyway.
 
@@ -31,8 +30,8 @@ database:
   for SQL, against DuckDB's results on the same data, as criterion 4 already does).
 - **Measure on the same host before and after,** with targets fixed before the data (P2 row 6).
   The first phase sets P3's baseline and the targets; later phases report against them.
-- **Order follows D3 and the P2 plan:** query engine first, then server and protocol, then
-  replication, then partitions. Each later area builds on the previous one's interfaces.
+- **Order follows D3 and the P2 plan:** query engine first, then server and protocol. Replication
+  and partitions move to P4 (the user at the joint review, P2 row 63; [Later (P4)](#later-p4)).
 - **The development process is unchanged:** a spec per phase, one agent review round, the
   definition of done, an Outcome and a Retro at each close.
 
@@ -52,13 +51,9 @@ database:
    range reads meets the gates Phases 21 and 22 missed (closes rows 14(a), 16, 28(f)).
 5. **Server:** the e-shop benchmark through the server and its protocol meets P2 criterion 1's
    targets, or targets the baseline phase sets for the network path.
-6. **Replication:** a follower applies the leader's commit stream with bounded lag, survives
-   crashes of either side in a crash loop, and serves consistent snapshot reads.
-7. **Partitions:** partitioned tables with partition pruning in the planner, covered by the model,
-   the differentials and the crash loop.
-8. **Open P2 items closed:** each item [below](#open-p2-items-placed-in-phases) has a bound or a
+6. **Open P2 items closed:** each item [below](#open-p2-items-placed-in-phases) has a bound or a
    mechanism with a test that would fail without it.
-9. **No regression:** P2 criteria 1–7 still hold with their P2 gates.
+7. **No regression:** P2 criteria 1–7 still hold with their P2 gates.
 
 ## Phases
 
@@ -71,13 +66,9 @@ database:
 | 32 | Hash join | L | 30 | — |
 | 33 | SQL frontend | L | 30, 32 | M7's SQL half |
 | 34 | Server and protocol | L | 33 | M7's server half |
-| 35 | Replication | L | 34 | — |
-| 36 | Partitions | L | 33 | — |
-| 37 | P3 measurements, comparison and review | M | all | — |
+| 35 | P3 measurements, comparison and review | M | all | — |
 
-29 can run before or after 30; 31 and 32 are independent once 30 is done. 35 and 36 are
-independent of each other. Whether 35 and 36 stay in P3 is an
-[open question](#open-questions) (P3 is large).
+29 can run before or after 30; 31 and 32 are independent once 30 is done.
 
 ### Phase 28 — P3 baseline and query benchmark
 
@@ -177,26 +168,10 @@ that settles.
 - **Measurement:** the e-shop through the server, including the half-load checkout tail that
   Phase 28 explained (P2 row 53).
 
-### Phase 35 — replication
-
-- **Commit-stream replication:** a follower seeded from an online backup (Phase 26) applies the
-  leader's WAL; bounded lag; consistent snapshot reads on the follower. The link-or-copy export
-  cut in P2 (row 41; P2 row 60) comes back if the seeding cost needs it.
-- **Failure model:** crash loops of leader and follower; failover scope (manual or automatic) is
-  an [open question](#open-questions).
-
-### Phase 36 — partitions
-
-- **Partitions:** the partition id returns to the public API (removed in Phase 22 until
-  partitions exist), partitioned tables, partition pruning in the planner, per-partition
-  maintenance.
-- **Scope:** single-node partitions; shard ownership and multi-node placement stay later (README
-  "Distributed / cloud").
-
-### Phase 37 — P3 measurements, comparison and review
+### Phase 35 — P3 measurements, comparison and review
 
 - **Measurements:** every P3 criterion on the decision-grade host, three runs at one commit (P2
-  Phase 27 decision 3), plus P2's criteria for criterion 9.
+  Phase 27 decision 3), plus P2's criteria for criterion 7.
 - **Comparison (D3):** a design comparison of the logical plan, operators, join and SQL layers
   against DataFusion, Arrow and DuckDB, and the performance comparison of criterion 3.
 - **Records:** P3 findings and review brief, as Phase 27.
@@ -246,9 +221,6 @@ Unchanged from [P2](p2-plan.md#measurement-environment): GCE `c3-standard-4-lssd
 the median of three runs at one commit, bound gates in every run, ratio gates within a run
 (Phase 27 decision 3).
 
-- **Replication** needs two nodes. The gateway runs one VM at a time, so either the leader and
-  the follower run as two processes on one VM (the network is loopback), or the gateway is
-  changed; this is an [open question](#open-questions).
 - **Larger machines** (for parallel operators or the server under more clients) only after a
   discussion with the user, as in P2.
 
@@ -257,21 +229,37 @@ the median of three runs at one commit, bound gates in every run, ratio gates wi
 P2's spend from billing is 127.50 Kč (≈ $5.6) for all of P2, under the user's ≈ $20 limit
 ([brief](p2-review-brief.md#spend)); the estimate had been ≈ $6.7–10.8, so P3 estimates should
 use ≈ $0.11 per machine-hour of Compute plus the fixed services.
-P3 has more phases than P2 and a two-node measurement; a proposal is to keep P2's limits (≤ ≈ $5
+P3 has eight phases; a proposal is to keep P2's limits (≤ ≈ $5
 per launch, a total the user sets) with a cap per phase in each spec. The total is an
 [open question](#open-questions).
+
+## Later (P4)
+
+Moved out of P3 by the user at the joint review (P2 row 63), so P3 closes on the query engine and
+the server:
+
+- **Replication:** a follower seeded from an online backup (Phase 26) applies the leader's WAL,
+  with bounded lag, crash loops of leader and follower and consistent snapshot reads on the
+  follower. The link-or-copy export cut in P2 (row 41; P2 row 60) comes back if the seeding cost
+  needs it. Open for P4: the failure model (manual or automatic failover, synchronous or
+  asynchronous followers) and the two-node measurement (two processes on one VM, or a gateway
+  change for two VMs).
+- **Partitions:** the partition id returns to the public API (removed in Phase 22 until
+  partitions exist), partitioned tables, partition pruning in the planner, per-partition
+  maintenance; single-node first, shard ownership and multi-node placement later (README
+  "Distributed / cloud").
 
 ## Open questions
 
 For the joint review:
 
-1. **Scope:** do replication (35) and partitions (36) stay in P3, or move to a P4 so P3 closes
-   on the query engine and the server?
+1. **Scope:** decided (P2 row 63): replication and partitions move to P4; P3 closes on the query
+   engine and the server.
 2. **Delegation:** is P3 delegated to agent judgment as P2 was (with the same stop rules: a larger
    machine, spending above a limit, deleting in GCP), and from which phase?
 3. **Budget:** the P3 total and the per-launch limit.
 4. **Targets the user sets:** criterion 3's factor for the joins and whether Q2/Q3 keep ≤ 3 ×;
-   criterion 4's fixed-cost factor; criterion 5's network targets; criterion 6's lag bound; or
+   criterion 4's fixed-cost factor; criterion 5's network targets; or
    should Phase 28 set them by rules fixed before its runs, as Phase 18 did?
 5. **Parallelism:** does P3 add multi-threaded operators? P2 compared against DuckDB on one thread
    because the engine is single-threaded (row 5); a parallel engine changes criterion 3's
@@ -281,9 +269,6 @@ For the joint review:
    export), or not at all in P3 (README open question 9)?
 8. **Protocol:** the PostgreSQL wire protocol, which subset (simple and extended query), and which
    authentication?
-9. **Replication's failure model:** manual or automatic failover; synchronous or asynchronous
-   followers.
-10. **Two-node measurement:** two processes on one VM, or a gateway change for two VMs?
-11. **Hash join spill:** in P3, or a memory bound that refuses joins above it?
-12. **P2 leftovers:** gate P1's time-based write-amplification protocol in P3, or keep it
+9. **Hash join spill:** in P3, or a memory bound that refuses joins above it?
+10. **P2 leftovers:** gate P1's time-based write-amplification protocol in P3, or keep it
     reported? (Row 14(c) was closed at the joint review, row 57.)
