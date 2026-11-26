@@ -12,10 +12,11 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, Row, RowId, TableDef,
-    TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, FormatKind, IndexDef, IndexId, Row,
+    RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
+use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{FILE_ID_LEASE, FileId, FileKind, SmallFileWriter, file_name};
 use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey};
 use nexdb_log::recovery::{
@@ -957,6 +958,251 @@ fn a_file_above_the_lease_is_left_by_the_recovery_that_finds_it() {
     assert_eq!(db.state(), &model(&records, 17));
     assert_eq!(db.recovery_report().orphans_deleted, vec![newer.clone()]);
     assert!(!vfs.list().unwrap().contains(&newer));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The format check (Phase 29a): one check per kind, no refusal weakened
+// ---------------------------------------------------------------------------------------------
+
+/// Every file of the directory with its content.
+fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
+    vfs.list()
+        .unwrap()
+        .into_iter()
+        .map(|n| {
+            let data = vfs.open(&n).unwrap().read_all().unwrap();
+            (n, data)
+        })
+        .collect()
+}
+
+/// Replaces `name`'s content by `f` of it (synced).
+fn rewrite(vfs: &SimVfs, name: &str, f: impl FnOnce(&mut Vec<u8>)) {
+    let mut data = vfs.open(name).unwrap().read_all().unwrap();
+    f(&mut data);
+    vfs.remove(name).unwrap();
+    let mut file = vfs.create(name).unwrap();
+    file.append(&data).unwrap();
+    file.sync().unwrap();
+    vfs.sync_dir().unwrap();
+}
+
+/// Writes `bytes` as file `name` (synced).
+fn put_file(vfs: &SimVfs, name: &str, bytes: &[u8]) {
+    let mut file = vfs.create(name).unwrap();
+    file.append(bytes).unwrap();
+    file.sync().unwrap();
+    vfs.sync_dir().unwrap();
+}
+
+/// A current database of `history()`: the fixture's manifest 1 (the system at 0) and its WAL.
+fn current_fixture() -> SimVfs {
+    fixture(&FixtureBuilder::new(history().records), 1)
+}
+
+/// Writes a snapshot-only copy of the newest valid manifest one number above it (the same
+/// state, valid) and returns its name.
+fn copy_newest_manifest_above(vfs: &SimVfs) -> String {
+    let mut m = newest(vfs);
+    m.n += 1;
+    let name = manifest_name(m.n);
+    put_file(vfs, &name, &m.encode(0x29a).unwrap());
+    name
+}
+
+/// `open` fails with an error `open_err` accepts, `create` with one `create_err` accepts, and,
+/// with `unchanged`, neither changes the directory listing or any file's bytes (with
+/// `unchanged` false, open may extend the lease but changes no WAL segment).
+fn assert_refused_by_both(
+    vfs: &SimVfs,
+    case: &str,
+    open_err: impl Fn(&Error) -> bool,
+    create_err: impl Fn(&Error) -> bool,
+    unchanged: bool,
+) {
+    let files = snapshot(vfs);
+    let segments = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    match open(vfs) {
+        Err(e) => assert!(open_err(&e), "{case}: open: {e:?}"),
+        Ok(_) => panic!("{case}: open succeeded"),
+    }
+    if unchanged {
+        assert_eq!(snapshot(vfs), files, "{case}: open changed the directory");
+    } else {
+        assert_eq!(
+            segments(&snapshot(vfs)),
+            segments(&files),
+            "{case}: open changed a segment"
+        );
+    }
+    let files = snapshot(vfs);
+    match MirroredDurable::create(shared(vfs), config(InvalidRecordPolicy::Fail)) {
+        Err(e) => assert!(create_err(&e), "{case}: create: {e:?}"),
+        Ok(_) => panic!("{case}: create succeeded"),
+    }
+    assert_eq!(snapshot(vfs), files, "{case}: create changed the directory");
+}
+
+/// The manifest format bytes of the table test: every older one, and newer ones.
+const OTHER_MANIFEST_FORMATS: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 255];
+
+/// Phase 29a, table row 1 (log level): the newest manifest's format byte patched to any value
+/// but 8, alone or above an older valid manifest, is `UnsupportedFormat` at `open` on the magic
+/// alone (never a fallback to the older manifest, never a torn file); `create` says
+/// `DatabaseExists` for an older format and returns the error for a newer one; nothing changes.
+#[test]
+fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
+    // The fixture with its copy above opens: the refusals below are the format byte's.
+    let vfs = current_fixture();
+    copy_newest_manifest_above(&vfs);
+    drop(open(&vfs).unwrap());
+    for above_older in [false, true] {
+        for found in OTHER_MANIFEST_FORMATS {
+            let vfs = current_fixture();
+            let name = copy_newest_manifest_above(&vfs);
+            if !above_older {
+                vfs.remove(&manifest_name(1)).unwrap();
+                vfs.sync_dir().unwrap();
+            }
+            rewrite(&vfs, &name, |data| {
+                nexdb_log::testing::rewrite_manifest_format(data, found);
+            });
+            let refused = |e: &Error| {
+                matches!(e, Error::UnsupportedFormat { file, kind: FormatKind::Manifest, found: f, expected: 8 }
+                    if *file == name && *f == u32::from(found))
+            };
+            assert_refused_by_both(
+                &vfs,
+                &format!("format {found}, above an older one {above_older}"),
+                refused,
+                |e| {
+                    if found < 8 {
+                        matches!(e, Error::DatabaseExists)
+                    } else {
+                        refused(e)
+                    }
+                },
+                true,
+            );
+        }
+    }
+}
+
+/// Phase 29a, the manifest-less rows (log level): without a valid manifest, a directory that
+/// holds data is `ManifestMissing` at `open` (no per-format error any more) and
+/// `DatabaseExists` at `create`, and neither changes anything: a P0 checkpoint name above
+/// timestamp 0, a `.seg` leftover, a P0 segment (format byte 1) with frames or a torn first
+/// frame, a newer segment with data or header only, and a current segment whose frames are all
+/// of payload format 5, 7 or 255.
+#[test]
+fn a_manifestless_directory_that_holds_data_is_refused() {
+    // The WAL of `history()` without its manifest; `f` makes the case of it.
+    let wal_case = |f: &dyn Fn(&SimVfs)| {
+        let vfs = current_fixture();
+        for name in vfs.list().unwrap() {
+            if !name.starts_with("wal-") {
+                vfs.remove(&name).unwrap();
+            }
+        }
+        for (_, name) in list_segments(&vfs).unwrap().into_iter().skip(1) {
+            vfs.remove(&name).unwrap();
+        }
+        vfs.sync_dir().unwrap();
+        f(&vfs);
+        vfs
+    };
+    let first = segment_name(Timestamp::new(1));
+    let segment_format = |format: u8, header_only: bool| {
+        let first = first.clone();
+        move |vfs: &SimVfs| {
+            rewrite(vfs, &first, |data| {
+                if header_only {
+                    data.truncate(nexdb_log::wal::HEADER_LEN);
+                }
+                nexdb_log::testing::patch_segment_format(data, format);
+            });
+        }
+    };
+    let mut cases: Vec<(String, SimVfs)> = Vec::new();
+    let only = |name: &str, bytes: &[u8]| {
+        let vfs = SimVfs::new(1);
+        put_file(&vfs, name, bytes);
+        vfs
+    };
+    cases.push((
+        "a P0 checkpoint name".to_owned(),
+        only(
+            &nexdb_log::testing::checkpoint_name(Timestamp::new(8)),
+            b"a P0 checkpoint",
+        ),
+    ));
+    cases.push((
+        "a .seg leftover".to_owned(),
+        only("00000000000000000005.seg", b"an older projection file"),
+    ));
+    cases.push((
+        "a P0 segment with frames".to_owned(),
+        wal_case(&segment_format(1, false)),
+    ));
+    cases.push((
+        "a P0 segment, its first frame torn".to_owned(),
+        wal_case(&|vfs| {
+            segment_format(1, false)(vfs);
+            rewrite(vfs, &first, |data| data.truncate(16 + 5));
+        }),
+    ));
+    for format in [7u8, 255] {
+        cases.push((
+            format!("a newer segment {format} with data"),
+            wal_case(&segment_format(format, false)),
+        ));
+        cases.push((
+            format!("a header-only newer segment {format}"),
+            wal_case(&segment_format(format, true)),
+        ));
+    }
+    for payload in [5u8, 7, 255] {
+        cases.push((
+            format!("a current segment of payload format {payload}"),
+            wal_case(&|vfs| {
+                rewrite(vfs, &first, |data| {
+                    nexdb_log::testing::patch_payload_format(data, None, payload);
+                });
+            }),
+        ));
+    }
+    for (case, vfs) in &cases {
+        assert_refused_by_both(
+            vfs,
+            case,
+            |e| matches!(e, Error::ManifestMissing),
+            |e| matches!(e, Error::DatabaseExists),
+            true,
+        );
+    }
+}
+
+/// A format 2 database whose first segment is a P0 one (not covered by its components) is
+/// refused at `open` as WAL format 1; `create` says `DatabaseExists`; nothing changes.
+#[test]
+fn a_format_1_segment_under_a_current_manifest_is_refused() {
+    let records = history().records;
+    let vfs = SimVfs::new(1);
+    drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
+    vfs.remove(&segment_name(Timestamp::new(1))).unwrap();
+    write_wal(&vfs, &records[..3], 3, FORMAT_1, 0).unwrap();
+    assert_refused_by_both(
+        &vfs,
+        "a P0 segment",
+        |e| matches!(e, Error::Unsupported { message } if message.contains("WAL format 1")),
+        |e| matches!(e, Error::DatabaseExists),
+        true,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
