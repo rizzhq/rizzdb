@@ -287,6 +287,14 @@ pub(crate) struct LsmColumnScan {
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
 }
 
+// The scans are `Send` (a compile-time check; Phase 29b's cut C2 keeps them so).
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<LsmColumnScan>();
+    #[cfg(feature = "testing")]
+    assert_send::<MergeAllScan>();
+};
+
 /// The output of one `next_chunk`.
 struct Out {
     row_ids: Vec<RowId>,
