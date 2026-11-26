@@ -331,7 +331,7 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
 /// # Errors
 ///
 /// The first chunk's error.
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 pub(crate) fn collect_key_range(
     reader: &dyn crate::table::TableReader,
     ts: Timestamp,

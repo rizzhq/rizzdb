@@ -376,7 +376,7 @@ impl Session {
 
     /// **Test only:** the engine's shared state (its watermarks and test hooks), also after
     /// the close.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn inner(&self) -> &EngineInner {
         &self.inner
     }

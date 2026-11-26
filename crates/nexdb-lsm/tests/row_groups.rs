@@ -15,8 +15,7 @@ use nexdb_log::{SimVfs, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::encoding::{Encoding, PackedU64};
 use nexdb_lsm::group::{
-    ChunkId, Close, GroupBounds, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, decode_directory,
-    encode_directory,
+    ChunkId, GroupBuilder, GroupMeta, MAX_GROUP_ENTRIES, decode_directory, encode_directory,
 };
 use nexdb_lsm::key::row_key;
 use nexdb_lsm::run::encode_row_value;
@@ -779,6 +778,7 @@ fn a_full_span_does_not_overflow() {
 #[cfg(debug_assertions)]
 #[test]
 fn group_estimate_is_constant_per_entry() {
+    use nexdb_lsm::group::{Close, GroupBounds};
     let s: Arc<[ColumnSpec]> =
         vec![spec(DataType::Int64, false), spec(DataType::Text, true)].into();
     let bounds = GroupBounds {

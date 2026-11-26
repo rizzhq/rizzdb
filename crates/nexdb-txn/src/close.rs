@@ -179,14 +179,14 @@ impl CloseState {
     }
 
     /// **Test only:** how often an outermost entry point took the shared side.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn outermost_entries(&self) -> u64 {
         self.outermost.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// **Test only:** whether this thread holds this engine's gate (is inside one of its entry
     /// points).
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn held_here(&self) -> bool {
         depth(self.key()) > 0
     }

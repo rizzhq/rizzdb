@@ -267,3 +267,42 @@ if [ -n "$removed_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: removed identifiers ok (${#removed_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
+
+# Phase 28 (spec, "Check commands"): the loom command selects its tests by the filter `loom_`
+# (modules `loom_tests`, `loom_flag`, `loom_read_guard`). No `fn` or `mod` name under
+# `crates/*/src` may contain `loom_` after an identifier character (`bloom_x` would match the
+# filter), test code included. Comments are not code. The fixture proves that the check fires:
+# it must report exactly its lines marked `// VIOLATION:`.
+loom_names() {
+  awk '
+    {
+      code = $0
+      sub(/\/\/.*/, "", code)
+      if (code ~ /(^|[^A-Za-z0-9_])(fn|mod)[ \t]+[A-Za-z0-9_]*[A-Za-z0-9_]loom_/)
+        print FILENAME ":" FNR ": " $0
+    }
+  ' "$@"
+}
+loom_fixture="$root/tests/fixtures/loom/names.rs"
+fixture_expected=$(grep -c '// VIOLATION:' "$loom_fixture")
+fixture_report=$(loom_names "$loom_fixture")
+fixture_all=$(grep -c . <<<"$fixture_report")
+fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
+if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
+  [ "$fixture_all" -ne "$fixture_expected" ]; then
+  echo "check-disallowed: the loom-name check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
+  echo "$fixture_report" >&2
+  exit 1
+fi
+mapfile -d '' loom_files < <(find "$root"/crates/*/src -name '*.rs' -print0)
+if [ "${#loom_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the loom-name check" >&2
+  exit 1
+fi
+loom_violations=$(loom_names "${loom_files[@]}")
+if [ -n "$loom_violations" ]; then
+  echo "check-disallowed: fn or mod names that the loom filter 'loom_' would select:" >&2
+  echo "$loom_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: loom names ok (${#loom_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"

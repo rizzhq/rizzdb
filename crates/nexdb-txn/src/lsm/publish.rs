@@ -166,4 +166,4 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
 }
 
 #[cfg(all(test, loom))]
-mod loom;
+mod loom_tests;
