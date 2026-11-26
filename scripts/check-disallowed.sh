@@ -407,28 +407,65 @@ fi
 echo "check-disallowed: raw parts confined ok (${#raw_parts_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
 # Phase 29a (criterion 4, spec "The `testing` feature"): no build without dev-dependencies has
-# test machinery. (a) `cargo tree -e features,no-dev --workspace` names no `testing` or
-# `verify` feature: no member enables one through a normal dependency (tests get them through
-# their dev-dependencies). (b) Under `crates/*/src`, a `pub mod testing` or `pub struct
-# TestHooks` line follows a `cfg(feature = "testing")` among the attribute lines just above it
-# (not `cfg(test)`, not `cfg(any(test, …))`); comments are not code. The fixtures prove that
-# the rules fire: each must report exactly its lines marked `// VIOLATION:`.
+# test machinery. (a) `cargo tree -e features,no-dev --workspace --target all` names no
+# `testing` or `verify` feature: no member enables one through a normal dependency, on any
+# target (`--target all` also resolves `[target.'cfg(…)'.dependencies]` tables that the host
+# does not match; tests get the features through their dev-dependencies). (b) Under
+# `crates/*/src`, a `pub` or `pub(crate)` `mod testing` or `struct TestHooks` line has, among
+# the attribute lines just above it, a line that is exactly `#[cfg(feature = "testing")]`
+# (leading whitespace allowed; not a `cfg_attr` naming the feature, not `cfg(any(test, …))`);
+# a `pub(crate)` one may instead have a line that is exactly `#[cfg(test)]` (a unit-test
+# helper module, which no other crate can reach). (c) Under `crates/*/src`, no `cfg(…)`,
+# `cfg!(…)` or `cfg_attr(…)` names both `test` and `feature = "testing"` (the feature only,
+# never `cfg(any(test, …))` or `cfg(all(test, …))`), except `cfg(all(feature = "testing",
+# not(loom)))`. Comments are not code; rule (c) reads one line at a time. The fixtures prove
+# that the rules fire: each must report exactly its lines marked `// VIOLATION:`.
 tree_features() {
   grep -E 'feature "(testing|verify)"' "$@"
 }
 testing_gates() {
   awk '
-    FNR == 1 { gated = 0 }
+    FNR == 1 { feature = 0; unit = 0 }
     {
       code = $0
       sub(/\/\/.*/, "", code)
       if (code ~ /^[ \t]*#\[/) {
-        if (code ~ /cfg\(feature[ \t]*=[ \t]*"testing"\)/) gated = 1
+        if (code ~ /^[ \t]*#\[cfg\(feature[ \t]*=[ \t]*"testing"\)\][ \t]*$/) feature = 1
+        if (code ~ /^[ \t]*#\[cfg\(test\)\][ \t]*$/) unit = 1
         next
       }
-      if (code ~ /^[ \t]*pub[ \t]+(mod[ \t]+testing|struct[ \t]+TestHooks)([^A-Za-z0-9_]|$)/ && !gated)
-        print FILENAME ":" FNR ": " $0
-      gated = 0
+      if (code ~ /^[ \t]*pub(\(crate\))?[ \t]+(mod[ \t]+testing|struct[ \t]+TestHooks)([^A-Za-z0-9_]|$)/) {
+        crate = (code ~ /^[ \t]*pub\(crate\)/)
+        if (!feature && !(crate && unit)) print FILENAME ":" FNR ": " $0
+      }
+      feature = 0; unit = 0
+    }
+  ' "$@"
+}
+test_feature_cfgs() {
+  awk '
+    {
+      code = $0
+      sub(/\/\/.*/, "", code)
+      rest = code
+      bad = 0
+      while (match(rest, /(^|[^A-Za-z0-9_])cfg(_attr|!)?[ \t]*\(/)) {
+        start = RSTART + RLENGTH - 1
+        depth = 0
+        for (i = start; i <= length(rest); i++) {
+          ch = substr(rest, i, 1)
+          if (ch == "(") depth++
+          else if (ch == ")") { depth--; if (depth == 0) break }
+        }
+        expr = substr(rest, RSTART, i - RSTART + 1)
+        rest = substr(rest, i + 1)
+        flat = expr
+        gsub(/[ \t]/, "", flat)
+        sub(/^[^c]*/, "", flat)
+        if (flat == "cfg(all(feature=\"testing\",not(loom)))") continue
+        if (flat ~ /feature="testing"/ && flat ~ /[(,]test[),]/) bad = 1
+      }
+      if (bad) print FILENAME ":" FNR ": " $0
     }
   ' "$@"
 }
@@ -437,9 +474,9 @@ fixture_expected=$(fixture_count tree-feature "$tree_fixture") || exit 1
 fixture_report=$(tree_features "$tree_fixture")
 fixture_verify tree-feature "$fixture_expected" "$fixture_report" || exit 1
 tree_hits=$fixture_hits
-if ! tree=$(cd "$root" && cargo tree --quiet -e features,no-dev --workspace 2>&1) ||
+if ! tree=$(cd "$root" && cargo tree --quiet -e features,no-dev --workspace --target all 2>&1) ||
   ! grep -q '^nexdb-txn v' <<<"$tree"; then
-  echo "check-disallowed: cargo tree -e features,no-dev --workspace failed:" >&2
+  echo "check-disallowed: cargo tree -e features,no-dev --workspace --target all failed:" >&2
   echo "$tree" >&2
   exit 1
 fi
@@ -453,6 +490,7 @@ gates_fixture="$root/tests/fixtures/testing/gates.rs"
 fixture_expected=$(fixture_count testing-gate "$gates_fixture") || exit 1
 fixture_report=$(testing_gates "$gates_fixture")
 fixture_verify testing-gate "$fixture_expected" "$fixture_report" || exit 1
+gate_hits=$fixture_hits gate_expected=$fixture_expected
 mapfile -d '' gate_files < <(find "$root"/crates/*/src -name '*.rs' -print0)
 if [ "${#gate_files[@]}" -eq 0 ]; then
   echo "check-disallowed: no source files found for the testing-gate check" >&2
@@ -460,8 +498,18 @@ if [ "${#gate_files[@]}" -eq 0 ]; then
 fi
 gate_violations=$(testing_gates "${gate_files[@]}")
 if [ -n "$gate_violations" ]; then
-  echo "check-disallowed: 'pub mod testing' or 'pub struct TestHooks' without cfg(feature = \"testing\"):" >&2
+  echo "check-disallowed: 'mod testing' or 'struct TestHooks' without a '#[cfg(feature = \"testing\")]' line:" >&2
   echo "$gate_violations" >&2
   exit 1
 fi
-echo "check-disallowed: testing feature ok (cargo tree no-dev: none; fixture: $tree_hits flagged; testing gates: ${#gate_files[@]} files, fixture: $fixture_hits/$fixture_expected flagged)"
+cfgs_fixture="$root/tests/fixtures/testing/cfgs.rs"
+fixture_expected=$(fixture_count testing-cfg "$cfgs_fixture") || exit 1
+fixture_report=$(test_feature_cfgs "$cfgs_fixture")
+fixture_verify testing-cfg "$fixture_expected" "$fixture_report" || exit 1
+cfg_violations=$(test_feature_cfgs "${gate_files[@]}")
+if [ -n "$cfg_violations" ]; then
+  echo "check-disallowed: a cfg naming both test and feature = \"testing\" (use the feature only):" >&2
+  echo "$cfg_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: testing feature ok (cargo tree no-dev, all targets: none; fixture: $tree_hits flagged; testing gates: ${#gate_files[@]} files, fixture: $gate_hits/$gate_expected flagged; test-and-feature cfgs: fixture: $fixture_hits/$fixture_expected flagged)"
