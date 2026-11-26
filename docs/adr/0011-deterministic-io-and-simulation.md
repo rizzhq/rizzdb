@@ -70,3 +70,8 @@ The body above is unchanged. What it says that is no longer true:
 - **Differs from the code, with no later decision:** there is no seeded deterministic executor that runs all simulation concurrency. Deterministic tests use no executor and call `Engine::maintain`, or step hand-written manual executors; `ThreadExecutor` is the only `Executor` in engine code.
 - The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` (ADR 0018), `create_preallocated` (Phase 20, P2 decision log row 12), and `lock`, `exists`, `export`, `local_dir` (ADR 0038).
 - Still holds: `StdVfs` and `SimVfs`, 512-byte sectors, injected write and sync failures, `NEXDB_SEED`, the disallowed-methods list.
+
+### 2026-11-26, Phase 29a
+
+`Vfs::local_dir` is removed with the vestiges of the cut hard-link export, and `Vfs::export`
+returns the bytes copied (ADR 0038's Phase 29a amendment).

@@ -139,3 +139,9 @@ dependency on the model, the review levels and the ADR amendments.
 | spec | round 2, 7–8 (minor) | Scoped rewrites for Q4/Q5; a temporary re-export after Q2; the `schema.rs` assertions are mid-test; `LsmRoot`'s builder cannot take the loom `Arc` as a receiver | Fixed |
 | spec | round 2, 9 (minor) | `index/check.rs` holds inherent `impl` blocks of moving types; 29a's spec said `as_any_mut` is 29b's | Fixed: named as a moving file (29c lists it); the 29a spec says 29c |
 | spec | round 2, 10–12 (minor) | `check-scripts.sh` lints only the gateway; the single-crate checks (`nexdb-lsm` instead of `nexdb-query`); ADRs and the README following moved files | Fixed |
+
+- **2026-11-26, contract change (coordinator).** Item 8 also makes `Table.storage` private
+  behind named delegates. Source: the code review of 29a's item 6 (finding 3): with
+  `TableStorage` retired, the field exposes `LsmAuthority`'s hooks and inspection methods
+  without the probe marker, and the unwrapped production traits. No call site uses that
+  today; visibility is where this phase closes such gaps.

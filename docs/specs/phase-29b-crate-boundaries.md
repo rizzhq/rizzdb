@@ -194,7 +194,13 @@ fast profile's duration before and after is logged.
 `Table.probe` becomes private to `table.rs`. `Table` gets named delegates for the six uses in
 engine code (`key_count`, `version_count`, `changed_after`, `key_changed_after`, `lsm`, and
 the gated `sink_calls`); the read-fault constructor in `testing.rs` that builds a `Table` by
-literal becomes a method in `table.rs`. The awk probe rule, its fixture and the `// probe:`
+literal becomes a method in `table.rs`. **`Table.storage` becomes private the same way**
+(added on 2026-11-26 from the code review of 29a's item 6): since `TableStorage` was retired
+the field hands engine code the whole `LsmAuthority`, hooks, inspection methods and the
+unwrapped production traits included. `Table` gets named delegates for the background
+storage calls the engine makes today (the storage task, the checkpoint capture, the build's
+backfill, the `lsm_*` wrappers), and nothing else of `LsmAuthority` is reachable through a
+`Table`. The awk probe rule, its fixture and the `// probe:`
 markers are deleted in the same commit, with ADR 0024's dated amendment (its decision 1 says
 the lint enforces the marker).
 
@@ -227,7 +233,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Pending | |
 | 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Pending | |
 | 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Pending | |
-| 8 | Probe lint → visibility; ADR 0024 | Criterion 5 | 0 / +20 / −60 | 4 | Pending | |
+| 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Pending | |
 
 Expected net: about +800 production lines, nearly all import blocks of the 31 new files.
 

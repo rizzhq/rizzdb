@@ -536,3 +536,30 @@ the basis of the resolutions below.
 | 3 | review, `ultra`, 7 (nit) | The `create` column of the "under a current manifest" rows cannot fail (the manifest check answers first) | Recorded: only the manifest-less rows exercise `segment_holds_data`, and they are complete and mutation-sensitive |
 | 2, 3 | review, `ultra`, 8 (nit) | Leftover names and comments (test names with `format_2`, `v7`; a section header; "from segment format 3 on"; `SegmentHeader.format` always 6) | Fixed in `22c7fe2`: six tests renamed (none is listed in `.config/nextest.toml` or `scripts/count-lines.sh`), two section headers and three comments corrected, `plausible_frame`'s first doc line split; the field stays (a header's parsed value) |
 | 3 | review, `ultra`, 9 (nit) | A header-only current segment whose format byte rotted to 1 holds data only if a byte after 16 is non-zero (needs a zero salt and a zero CRC, about 2^-96) | Recorded; no change |
+
+Code review of items 4–6 (fresh agent, 2026-11-26; `/code-review` at `high` plus the
+reviewer's own old-against-new comparison and tests in a worktree at `503c3b3`): **no
+blocking or major finding; no read-path result changes, no resource bound weakened, no test
+of current behaviour deleted or weakened.** 4 minor, 5 nits.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 5 | review, `high`, 1 (minor) | `DeltaRoot::heap_bytes`'s per-chunk term still counts two bit arrays (over-count of 8 bytes per 64 entry slots; conservative) | **Fixed, reversing the coordinator's earlier "kept":** the figure becomes exact before the crash-loop seeds are re-pinned, so they are pinned once; a unit test pins the formula (the re-pin agent's commits) |
+| 5 | review, `high`, 2 (minor) | An effect of `9867e73` nobody named: an empty generation reports 0 bytes, not 8, so the budget-freeze gate `active_bytes > 0` is false for an empty active memtable | Recorded: harmless (8 bytes could never be the largest memtable above half the write buffer); no under-count, no lost stall |
+| 6 | review, `high`, 3 (minor) | `Table.storage` hands engine code the whole `LsmAuthority`: hooks and inspection without the probe marker, and the unwrapped production traits | ADR 0024's amendment says so; closed by visibility in Phase 29b item 8 (contract change in the 29b spec) |
+| 4 | review, `high`, 4 (minor) | ADR 0011's audit amendment still lists `Vfs::local_dir` | Fixed: a dated entry in ADR 0011 |
+| 6 | review, `high`, 5 (nit) | `freeze_at` lost the sentence that explains the drained freeze point | To fix (the items 7–9 agent, in `lsm.rs`) |
+| 5 | review, `high`, 6–7 (nit) | An over-long doc line; `RowSet::insert`'s return value is orphaned | To fix (the re-pin agent, in the column files) |
+| 5 | review, `high`, 8 (nit) | `Txn::try_index_scan` has no production caller | To fix: deleted, its one test adapted (the items 7–9 agent) |
+| 4 | review, `high`, 9 (nit) | `let BackupOptions {} = options` is noise | To fix (the items 7–9 agent) |
+
+- **2026-11-26, three slow-tier tests failed after item 5.** `async_crash_loops_recover_a_prefix_on_lsm_storage`,
+  `…_with_preallocated_segments` and `crash_loop_recovers_every_time_with_lsm` (not in the
+  `ci` profile) pass at `1cbb8ea` and fail from `9867e73` on (the coordinator's bisect in a
+  separate worktree). Every recovery in them succeeds; what fails is the assertion that a
+  pinned seed reaches a given crash path. Cause to be proven, then the seeds re-pinned (a
+  separate note follows). Found only because a review run happened to execute the slow tier:
+  the per-push profile cannot see it (suggestion box).
+- **2026-11-26, a second load-sensitive test.** `facets filtered_counts_over_an_index_built_online::lsm`
+  failed once in a `ci` run under host load (3.7 s) and passed 9 of 9 alone. It joins row 88's
+  test in Phase 30a.
