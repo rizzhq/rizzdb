@@ -311,8 +311,8 @@ are closed. **P2 is complete** ([plan](docs/p2-plan.md)): measured in Phase 27 o
 decision-grade host, all seven exit criteria are met, criterion 7 with a proxy and a restatement accepted at the joint review ([findings](docs/experiments/p2-findings.md)); it awaits the joint review
 ([brief](docs/p2-review-brief.md)). P2 advanced M6 (typed vectorized scans and a
 selectivity-based choice between index and column scan; cost-based planning still open).
-**P3** (query engine, SQL, server, replication, partitions; M6–M7 and part of M8) is drafted
-for that review ([plan](docs/p3-plan.md), Draft).
+**P3** (query engine, SQL, server; M6–M7) is drafted for that review
+([plan](docs/p3-plan.md), Draft); replication and partitions (part of M8) move to P4.
 
 ### First end-to-end experiment
 
