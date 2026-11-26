@@ -165,3 +165,7 @@ kind, found, expected }` naming the manifest, WAL segment or record payload ([Ph
 spec](../specs/phase-29a-deletion.md), "Format check"; see ADR 0036 and 0018). Decision 6's
 `Unsupported` of the columnar test authority for ordered indexes is not a format refusal and
 is unchanged.
+
+### 2026-11-26, Phase 29b
+
+- `run.rs` is split by ownership: `Tree` (the Context's `crates/nexdb-lsm/src/run.rs:63`) is in `crates/nexdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
