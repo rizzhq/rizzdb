@@ -7,6 +7,31 @@ checks only** until GitHub Actions starts jobs again (row 81).
 
 - **2026-11-26, inputs.** The spec was written from a read-only inventory of `crates/` taken
   at `a3408af` (definitions, callers and line counts of every item of the plan's Phase 29).
+- **2026-11-26, item 1 (`scripts/count-lines.sh`).** Classes as in the spec. The test path list
+  is every file reached only through a `mod` under `cfg(test)`/`cfg(all(test, loom))` at
+  `701dfc3` (19 files, found by the `mod` declarations and their `#[path]` attributes); the
+  support list is the spec's six files. Interpretations: "comment-only" is a line whose first
+  non-blank characters are `//` (the crates have no line that starts with `/*`); the inline
+  rule lets further column-0 attributes (`#[allow(…)]`, `#[path]`) sit between the `cfg` line
+  and `mod name {`, and counts the attribute lines with the module; a `cfg(test)` on an
+  `impl` or `fn` is not a module and stays in its file's class. A listed file that no longer
+  exists counts zero. Baseline at `701dfc3` (before any deletion):
+
+  ```text
+  crate          production    support       test
+  nexdb-bench         11794          0       2184
+  nexdb-column         1092          0        658
+  nexdb-core           3262          0       2781
+  nexdb-log            8431       1174      12630
+  nexdb-lsm            8204          0       7344
+  nexdb-query          2630          0       4733
+  nexdb-txn           21960       1674      38100
+  total               57373       2848      68430
+  ```
+
+  `scripts/check-scripts.sh` fails locally on findings in `gce-startup.sh`,
+  `check-disallowed.sh` and `fetch-refs.sh` with ShellCheck 0.11.0 (not this item's files;
+  `shellcheck scripts/count-lines.sh` is clean); suggestion box.
 
 ## Review log
 
