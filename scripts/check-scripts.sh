@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on every
 # `scripts/**/*.sh`; `ruff check` and `python3 -m py_compile` (compiled into a temporary
-# directory, nothing written beside the sources) on the bench gateway. A missing tool is an
-# error, never a silent skip. Run it when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
+# directory, nothing written beside the sources) on the bench gateway, `scripts/*.py` and
+# `scripts/tests/*.py`; then the fixture self-test of `check-move.py` (Phase 29b spec, "Move
+# discipline": scratch git repositories, the pinned `rustfmt`). A missing tool is an error,
+# never a silent skip. Run it when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
 #
 # CHECK_SCRIPTS_SKIP_SHELLCHECK=1 runs everything but `shellcheck` and ends with the line
 # `shellcheck: SKIPPED`; it is the only way to pass without the tool, and a claim resting on
@@ -16,7 +18,7 @@ failed=0
 
 need() {
   if ! command -v "$1" >/dev/null 2>&1; then
-    echo "check-scripts: '$1' is not installed (install: $install)" >&2
+    echo "check-scripts: '$1' is not installed (install: ${2:-$install})" >&2
     exit 1
   fi
 }
@@ -46,7 +48,14 @@ if [ "${#python_files[@]}" -eq 0 ]; then
   echo "check-scripts: no Python files found under ${gateway#"$root"/}" >&2
   exit 1
 fi
-if ! ruff check --no-cache "$gateway"; then
+mapfile -d '' own_python < <(find "$root/scripts" "$root/scripts/tests" -maxdepth 1 \
+  -name '*.py' -type f -print0 | sort -zu)
+if [ "${#own_python[@]}" -eq 0 ]; then
+  echo "check-scripts: no Python files found under scripts/" >&2
+  exit 1
+fi
+python_files+=("${own_python[@]}")
+if ! ruff check --no-cache "$gateway" "${own_python[@]}"; then
   echo "check-scripts: ruff check failed" >&2
   failed=1
 fi
@@ -59,6 +68,14 @@ for f in "${python_files[@]}"; do
   fi
 done
 echo "check-scripts: ruff and py_compile on ${#python_files[@]} Python files"
+
+need git "the system package manager"
+need rustfmt "rustup component add rustfmt"
+if ! PYTHONPYCACHEPREFIX="$cache" python3 "$root/scripts/tests/check_move_test.py"; then
+  echo "check-scripts: check-move.py self-test failed" >&2
+  failed=1
+fi
+echo "check-scripts: check-move.py self-test run"
 
 if [ "$skip_shellcheck" = 1 ]; then
   if [ "$failed" -ne 0 ]; then
