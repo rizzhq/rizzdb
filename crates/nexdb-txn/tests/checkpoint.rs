@@ -19,7 +19,6 @@ use nexdb_core::{
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::files::file_name;
-use nexdb_log::manifest::AnyManifest;
 use nexdb_log::manifest::RepKey;
 use nexdb_log::testing::manifest_state;
 use nexdb_log::wal::segment_name;
@@ -892,9 +891,7 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
         let crashed = sim.crash(halt);
         // A torn or unsynced manifest numbered above the one recovery chooses.
         let names = crashed.list().unwrap();
-        let chosen = match newest_valid_manifest(&crashed, &names).unwrap().unwrap() {
-            AnyManifest::V2(m) => m.n,
-        };
+        let chosen = newest_valid_manifest(&crashed, &names).unwrap().unwrap().n;
         let newer: Vec<String> = names
             .iter()
             .filter(|n| parse_manifest_name(n).is_some_and(|x| x > chosen))

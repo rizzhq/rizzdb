@@ -2,6 +2,8 @@
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
 - **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code (decisions 4–6 were not traced line by line).
+- **Amended:** 2026-11-26, Phase 29a: a manifest of any other format is `UnsupportedFormat` on
+  its magic alone, never a fallback or a leftover (decisions 4 and 7; [Amendments](#amendments)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the
@@ -129,3 +131,28 @@ a change of one entry, because flushes and checkpoints race on the same entry.
 - The test fixtures move one generation (≈ 200 mechanical lines).
 - Revisit if a future manifest needs a second writer (replication, P3): one writer per file is
   assumed throughout.
+
+## Amendments
+
+### 2026-11-26, Phase 29a
+
+One typed error replaces per-version recognition ([Phase 29a
+spec](../specs/phase-29a-deletion.md), "Format check"; decision-log row 86). A file whose first
+seven bytes are the manifest magic and whose format byte (byte 7) is not 8 is refused with
+`Error::UnsupportedFormat { kind: FormatKind::Manifest, found, expected: 8 }` on the magic alone,
+with no CRC check, older and newer alike (`ManifestV2::decode_outcome`,
+`ManifestDecode::Unsupported` carrying the error). The new rule: **an older manifest magic is
+never a fallback and never a leftover.** Before, a CRC-invalid file of formats 0–7 was a torn
+file, so decision 4's recovery fell back to an older manifest and `Engine::create` could delete
+it. `bootstrap` returns `DatabaseExists` for `found < 8` and the error for `found > 8`.
+
+What no longer holds:
+
+- Decision 4: "the highest-numbered file whose snapshot frame is complete and CRC-valid" is
+  chosen among files of format 8; a higher-numbered file of another format byte refuses
+  recovery instead of being skipped.
+- Decision 7: a v7 manifest is not refused with `Unsupported` naming Phase 26; it is
+  `UnsupportedFormat { found: 7 }` like every other format byte. `AnyManifest`, the format 1
+  `Manifest` struct, the magics of formats 1–7 and their reason strings are gone.
+- A CRC-valid format 8 snapshot with an entry, edit payload version or op of a newer binary is
+  still `Error::Unsupported` ("written by a newer binary"), unchanged.

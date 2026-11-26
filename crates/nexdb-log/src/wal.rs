@@ -45,11 +45,6 @@ pub const FORMAT_5: u8 = 5;
 /// The `Unsupported` reason of a format 5 segment that must be read (Phase 24b, decision D2).
 pub const FORMAT_5_UNSUPPORTED: &str = "WAL format 5, a database written before Phase 24b, which \
      this binary no longer reads (decision D2)";
-/// The `Unsupported` reason of a format 6 segment holding payload format 5 frames (Phases 24b
-/// and 25a) in a directory without a valid manifest (Phase 25b, decision D2; with a manifest,
-/// such a database is refused at its v6 manifest first).
-pub const PAYLOAD_5_UNSUPPORTED: &str = "WAL payload format 5, a database written before Phase \
-     25b, which this binary no longer reads (decision D2)";
 /// Header length of a format 1 segment: magic, format byte, `first_commit_ts`.
 pub const HEADER_LEN_V1: usize = 16;
 /// Header length of a format 2 to 6 segment: format 1's, then `salt` and `header_crc`.
@@ -390,19 +385,6 @@ fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &Segm
     })
 }
 
-/// The payload format byte of the first CRC-valid frame of a format 6 segment, if it is one
-/// and has such a frame (Phase 25b review of B4, M1: [`crate::checkpoint::legacy_database`]
-/// tells a Phase 24b or 25a database, payload format 5, and a newer binary's from this one's).
-pub(crate) fn format_6_payload_format(data: &[u8]) -> Option<u8> {
-    let header = SegmentHeader::parse(data).filter(|h| h.format == SEGMENT_FORMAT)?;
-    (header.header_len()..data.len()).find_map(|pos| {
-        if !plausible_frame(data, pos, Timestamp::ZERO, &header) {
-            return None;
-        }
-        checked_frame(data, pos, &header).map(|(payload, ..)| payload[0])
-    })
-}
-
 /// The `Unsupported` error of a CRC-valid frame of segment `name` whose payload format is
 /// newer than [`FORMAT_VERSION`], if `payload` is one.
 fn newer_payload(name: &str, payload: &[u8]) -> Option<Error> {
@@ -410,18 +392,6 @@ fn newer_payload(name: &str, payload: &[u8]) -> Option<Error> {
         .first()
         .filter(|f| **f > FORMAT_VERSION)
         .map(|f| newer_format_unsupported(name, &format!("record payload format {f}")))
-}
-
-/// The `Unsupported` error of a Phase 24b or 25a database's format 6 segment `name` (payload
-/// format 5 frames), or of a newer binary's (a newer payload format), for
-/// [`crate::checkpoint::legacy_database`].
-pub(crate) fn format_6_unsupported(name: &str, data: &[u8]) -> Option<Error> {
-    match format_6_payload_format(data)? {
-        PAYLOAD_FORMAT_5 => Some(Error::Unsupported {
-            message: format!("{name}: {PAYLOAD_5_UNSUPPORTED}"),
-        }),
-        f => newer_payload(name, &[f]),
-    }
 }
 
 /// The torn-group rule (ADR 0023 decision 5) for an invalid frame at `pos` of the last segment,
@@ -3519,8 +3489,8 @@ mod review_b4_tests {
         );
     }
 
-    /// M1: every CRC-valid frame of a format 6 segment holds data, whatever its payload byte;
-    /// the first one's payload format tells a Phase 24b/25a database and a newer binary's.
+    /// M1: every CRC-valid frame of a format 6 segment of payload format 5 or above holds
+    /// data, whatever its payload byte.
     #[test]
     fn format_6_frames_hold_data_whatever_their_payload() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);
@@ -3530,26 +3500,19 @@ mod review_b4_tests {
         newer.extend_from_slice(&h.frame(&payload_7(1), Timestamp::ZERO));
         let mut undecodable = h.encode();
         undecodable.extend_from_slice(&h.frame(&catalog(1, 1), Timestamp::ZERO));
-        for (what, data, payload) in [
-            ("payload 6", &current, Some(FORMAT_VERSION)),
-            ("payload 5", &older, Some(PAYLOAD_FORMAT_5)),
-            ("payload 7", &newer, Some(FORMAT_VERSION + 1)),
-            ("tag 1", &undecodable, Some(FORMAT_VERSION)),
+        for (what, data) in [
+            ("payload 6", &current),
+            ("payload 5", &older),
+            ("payload 7", &newer),
+            ("tag 1", &undecodable),
         ] {
             assert!(segment_holds_data(data), "{what}");
-            assert_eq!(format_6_payload_format(data), payload, "{what}");
         }
-        assert!(format_6_unsupported("s", &current).is_none());
-        assert!(format_6_unsupported("s", &undecodable).is_none());
-        assert!(matches!(
-            format_6_unsupported("s", &older),
-            Some(Error::Unsupported { message }) if message == format!("s: {PAYLOAD_5_UNSUPPORTED}")
-        ));
         // A payload byte below 5 (never written in a format 6 segment) is filtered; so is a
         // frame of another salt.
         let mut four = h.encode();
         four.extend_from_slice(&h.frame(&encode_record_as(&rec(1), 4), Timestamp::ZERO));
-        assert!(!segment_holds_data(&four) && format_6_payload_format(&four).is_none());
+        assert!(!segment_holds_data(&four));
         let other = SegmentHeader::new(Timestamp::new(1), 78);
         let mut resalted = other.encode();
         resalted.extend_from_slice(&older[HEADER_LEN..]);
@@ -3603,21 +3566,18 @@ mod review_b4_tests {
     }
 
     /// M1: a Phase 24b/25a WAL (payload format 5 frames in a format 6 segment) without a valid
-    /// manifest is a database written before Phase 25b: `create` refuses it (it deleted it),
-    /// `open` names it `Unsupported` (it said `NotADatabase`).
+    /// manifest holds data: `create` refuses it (it deleted it before Phase 25b), `open` says
+    /// `ManifestMissing` (Phase 29a; it said `NotADatabase` before Phase 25b, then
+    /// `Unsupported`).
     #[test]
     fn a_manifestless_phase_25a_wal_is_refused_and_kept() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);
         let vfs = manifestless(Some(&seg_as(&h, 1, 3, PAYLOAD_FORMAT_5)));
-        let name = segment_name(Timestamp::new(1));
-        assert_refused(&vfs, |e| {
-            matches!(e, Error::Unsupported { message }
-                if message.contains(&name) && message.contains("a database written before Phase 25b"))
-        });
+        assert_refused(&vfs, |e| matches!(e, Error::ManifestMissing));
     }
 
-    /// M1: a newer binary's payload in a format 6 segment without a valid manifest is refused
-    /// as a newer binary's, and kept.
+    /// M1: a newer binary's payload in a format 6 segment without a valid manifest holds data
+    /// (`ManifestMissing` since Phase 29a), and is kept.
     #[test]
     fn a_manifestless_newer_payload_wal_is_refused_and_kept() {
         let h = SegmentHeader::new(Timestamp::new(1), 77);
@@ -3626,10 +3586,7 @@ mod review_b4_tests {
             b.extend_from_slice(&h.frame(&payload_7(ts), Timestamp::new(ts - 1)));
         }
         let vfs = manifestless(Some(&b));
-        assert_refused(&vfs, |e| {
-            matches!(e, Error::Unsupported { message }
-                if message.contains("record payload format 7, written by a newer binary"))
-        });
+        assert_refused(&vfs, |e| matches!(e, Error::ManifestMissing));
     }
 
     /// M1: a current WAL whose frames do not decode (tag 1), or a leftover `.seg` file above

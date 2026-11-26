@@ -8,7 +8,7 @@ use nexdb_core::{Error, IndexId, TableId, Timestamp};
 
 use super::*;
 use crate::manifest::{
-    AnyManifest, DerivedEntry, FullStateEntry, IndexTreeEntry, LsmEntry, LsmTree, ManifestDecode,
+    DerivedEntry, FullStateEntry, IndexTreeEntry, LsmEntry, LsmTree, ManifestDecode, ManifestV2,
     RunRef, TableComponent, manifest_name, newest_valid_manifest,
 };
 use crate::sim::SimVfs;
@@ -961,7 +961,7 @@ fn dir_with(bytes: &[u8]) -> SimVfs {
     vfs
 }
 
-fn newest(vfs: &SimVfs) -> crate::Result<Option<AnyManifest>> {
+fn newest(vfs: &SimVfs) -> crate::Result<Option<ManifestV2>> {
     newest_valid_manifest(vfs, &vfs.list().unwrap())
 }
 
@@ -975,7 +975,7 @@ fn corrupted_with(bytes: &[u8], reason: &str) {
         other => panic!("expected CheckpointCorrupted ({reason}), got {other:?}"),
     }
     assert!(matches!(
-        AnyManifest::decode_outcome(&manifest_name(5), bytes),
+        ManifestV2::decode_outcome(&manifest_name(5), bytes),
         ManifestDecode::Corrupted(_)
     ));
 }
@@ -1001,10 +1001,7 @@ fn edits_after_the_snapshot_are_applied() {
         e.apply_to(&mut expected).unwrap();
     }
     assert_eq!(expected.next_file_id, FileId(200));
-    assert_eq!(
-        newest(&dir_with(&bytes)).unwrap(),
-        Some(AnyManifest::V2(expected))
-    );
+    assert_eq!(newest(&dir_with(&bytes)).unwrap(), Some(expected));
 }
 
 /// A torn snapshot (short, or CRC-invalid) falls back to the previous manifest, whatever
@@ -1013,7 +1010,7 @@ fn edits_after_the_snapshot_are_applied() {
 fn torn_snapshot_falls_back() {
     let bytes = file_of(&base_n(5), SALT, &[lease(200)]);
     let snapshot = base_n(5).encode(SALT).unwrap().len();
-    let fallback = Some(AnyManifest::V2(base_n(4)));
+    let fallback = Some(base_n(4));
     for cut in 0..snapshot {
         assert_eq!(
             newest(&dir_with(&bytes[..cut])).unwrap(),
@@ -1042,7 +1039,7 @@ fn torn_last_edit_is_dropped() {
     let after_first = {
         let mut m = base_n(5);
         edits[0].apply_to(&mut m).unwrap();
-        Some(AnyManifest::V2(m))
+        Some(m)
     };
     for cut in bytes.len() - one_frame..bytes.len() {
         assert_eq!(
@@ -1067,16 +1064,13 @@ fn torn_last_edit_is_dropped() {
     for e in &edits {
         e.apply_to(&mut all).unwrap();
     }
-    assert_eq!(
-        newest(&dir_with(&zeros)).unwrap(),
-        Some(AnyManifest::V2(all))
-    );
+    assert_eq!(newest(&dir_with(&zeros)).unwrap(), Some(all));
     // A tear in the first frame leaves the snapshot alone.
     let first = edit_frame(SALT, 1, &edits[0]).unwrap().len();
     let snapshot = bytes.len() - first - one_frame;
     assert_eq!(
         newest(&dir_with(&bytes[..snapshot + first - 1])).unwrap(),
-        Some(AnyManifest::V2(base_n(5)))
+        Some(base_n(5))
     );
 }
 
@@ -1109,10 +1103,7 @@ fn edit_after_tear_is_corruption() {
     let mut two = base_n(5);
     edits[0].apply_to(&mut two).unwrap();
     edits[1].apply_to(&mut two).unwrap();
-    assert_eq!(
-        newest(&dir_with(&stale)).unwrap(),
-        Some(AnyManifest::V2(two))
-    );
+    assert_eq!(newest(&dir_with(&stale)).unwrap(), Some(two));
     // Another file's frame (another salt) after the tear is not this file's.
     let mut foreign = bytes[..second_end].to_vec();
     foreign.extend([0; 3]);

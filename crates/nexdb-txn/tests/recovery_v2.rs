@@ -4,8 +4,10 @@
 //! manifest, a carried table, torn and empty tails) recovers to the model, with a crash at every
 //! operation of the recovery; replay validation reads the authorities at `ts − 1` (row-level
 //! rules, commit context, skipped tables, the insert-only rule of the columnar test authority);
-//! `StopBefore` through `EngineConfig`; P0 databases refused (Phase 19); reopen equivalence
-//! against a shadow model of a random workload with checkpoints and crashes.
+//! `StopBefore` through `EngineConfig`; the format check (Phase 29a: a manifest, segment or
+//! payload of another format, and manifest-less directories that hold data, refused by `open`
+//! and `create` with nothing changed); reopen equivalence against a shadow model of a random
+//! workload with checkpoints and crashes.
 //!
 //! Item 6 (the crash and upgrade campaign): every matrix case crashed at every operation of
 //! its recovery, the `StopBefore` recovery crashed at every operation under both policies, a
@@ -23,16 +25,10 @@ use nexdb_core::{
     TableDefInput, TableId, TableStorage, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
-use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{file_name, parse_file_name};
-use nexdb_log::manifest::AnyManifest;
 use nexdb_log::recovery::{lost_segment_name, report_name};
-use nexdb_log::testing::{
-    FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
-};
-use nexdb_log::wal::{
-    FORMAT_3, FORMAT_4, FORMAT_5, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name,
-};
+use nexdb_log::testing::{FixtureBuilder, manifest_state, model_at, write_wal};
+use nexdb_log::wal::{HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -543,7 +539,7 @@ fn a_lease_extending_checkpoint_crashed_at_every_operation() {
         drop(e);
         let crashed = vfs.crash(k);
         let names = crashed.list().unwrap();
-        let AnyManifest::V2(m) = newest_valid_manifest(&crashed, &names).unwrap().unwrap();
+        let m = newest_valid_manifest(&crashed, &names).unwrap().unwrap();
         for (id, _) in names.iter().filter_map(|n| parse_file_name(n)) {
             assert!(
                 id < m.next_file_id,
@@ -1067,23 +1063,8 @@ fn stop_before_crash_at_every_operation_through_the_engine() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// P0 databases are refused (Phase 19, decision D2)
+// Planted frames and rewritten files
 // ---------------------------------------------------------------------------------------------
-
-/// A P0 database: the bootstrap's empty P0 checkpoint named by `MANIFEST-1`, a P0 checkpoint at
-/// 8 (tables t0 and t1, the index) named by `MANIFEST-2`; WAL format 1 for records 1..=12 (the
-/// second index's creation among them) and format 2 for 13..=18.
-fn p0_fixture(seed: u64) -> SimVfs {
-    let records = history();
-    let vfs = SimVfs::new(seed);
-    let empty = write_p0_checkpoint(&vfs, 1, &DurableState::default()).unwrap();
-    write_manifest_v1(&vfs, &empty).unwrap();
-    let m = write_p0_checkpoint(&vfs, 2, &model(&records, 8)).unwrap();
-    write_manifest_v1(&vfs, &m).unwrap();
-    write_wal(&vfs, &records[..12], 3, FORMAT_1, 0).unwrap();
-    write_wal(&vfs, &records[12..], 3, SEGMENT_FORMAT, 0).unwrap();
-    vfs
-}
 
 /// Every file of the directory with its content.
 fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
@@ -1095,56 +1076,6 @@ fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
             (n, data)
         })
         .collect()
-}
-
-/// Exit criterion 1 through the engine: `Engine::open` refuses a P0 database with
-/// `Unsupported` naming the file and its format (the manifest checked first; without
-/// manifests the P0 checkpoint; without both the format 1 WAL), `Engine::create` refuses it as
-/// a directory holding data, and neither removes or changes a file.
-#[test]
-fn p0_databases_are_refused_through_the_engine() {
-    let vfs = p0_fixture(4);
-    let cases = [
-        (vec![], manifest_name(2), "manifest v1"),
-        (
-            vec!["MANIFEST-"],
-            nexdb_log::checkpoint::checkpoint_name(Timestamp::new(8)),
-            "a P0 checkpoint",
-        ),
-        (
-            vec!["MANIFEST-", "checkpoint-"],
-            segment_name(Timestamp::new(1)),
-            "WAL format 1",
-        ),
-    ];
-    for (removed, file, format) in cases {
-        for name in vfs.list().unwrap() {
-            if removed.iter().any(|p| name.starts_with(p)) {
-                vfs.remove(&name).unwrap();
-            }
-        }
-        vfs.sync_dir().unwrap();
-        let files = snapshot(&vfs);
-        match open(&vfs) {
-            Err(Error::Unsupported { message }) => {
-                assert!(
-                    message.contains(&file) && message.contains(format),
-                    "{message}"
-                );
-            }
-            Err(e) => panic!("expected Unsupported for {format}, got {e:?}"),
-            Ok(_) => panic!("expected Unsupported for {format}, got an engine"),
-        }
-        assert_eq!(snapshot(&vfs), files, "{format}: open removed nothing");
-        assert!(
-            matches!(
-                Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
-                Err(Error::DatabaseExists)
-            ),
-            "{format}"
-        );
-        assert_eq!(snapshot(&vfs), files, "{format}: create removed nothing");
-    }
 }
 
 /// Puts one frame of `payload` (its first record at `ts`, the next of the log) in WAL segment
@@ -1172,95 +1103,6 @@ fn plant_frame(vfs: &SimVfs, ts: Timestamp, payload: &[u8]) -> String {
         vfs.sync_dir().unwrap();
     }
     name
-}
-
-/// Rewrites the newest manifest of `vfs` (format 8, snapshot only) to manifest format `format`
-/// (`nexdb_log::testing::rewrite_manifest_format`).
-fn rewrite_manifest_format(vfs: &SimVfs, format: u8) -> String {
-    let manifest = vfs
-        .list()
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.starts_with("MANIFEST-"))
-        .max()
-        .unwrap();
-    rewrite(vfs, &manifest, |data| {
-        nexdb_log::testing::rewrite_manifest_format(data, format);
-    });
-    manifest
-}
-
-/// Phase 25b exit 11 (format generation B; ADR 0035 decision 5; spec note 18): a database
-/// written before Phase 25b (manifest format 6), with or without a column projection (here a
-/// payload format 5 creation of a projection, catalog change tag 1, in a WAL segment above the
-/// checkpoint), is refused with `Unsupported` naming the manifest and "a database written
-/// before Phase 25b" on every storage, at the manifest, before anything is read past it or
-/// written: no file is added (no pre-replay lease manifest, no spilled run), removed or
-/// changed, however often it is opened.
-#[test]
-fn a_database_written_before_phase_25b_is_refused() {
-    let storages = [
-        nexdb_txn::RowStorage::Reference,
-        nexdb_txn::RowStorage::Lsm,
-        nexdb_txn::RowStorage::Column,
-    ];
-    for with_projection in [false, true] {
-        // `current_database`: the table at 1, four commits at 2..=5.
-        let vfs = current_database(7);
-        let visible = Timestamp::new(5);
-        if with_projection {
-            // Payload format 5: kind catalog, kind version 1, `commit_ts`, catalog version 2,
-            // tag 1, then the projection's id, name, table and columns.
-            let ts = visible.next();
-            let mut w = nexdb_log::codec::Writer::new();
-            w.u8(nexdb_log::codec::PAYLOAD_FORMAT_5);
-            w.u8(nexdb_log::codec::KIND_CATALOG);
-            w.u8(nexdb_log::codec::KIND_VERSION);
-            w.u64(ts.get());
-            w.u64(2);
-            w.u8(1);
-            w.u32(0);
-            w.str("p0");
-            w.u32(0);
-            w.len(1);
-            w.u16(1);
-            plant_frame(&vfs, ts, &w.into_bytes());
-        }
-        let manifest = rewrite_manifest_format(&vfs, 6);
-        let files = snapshot(&vfs);
-        for storage in storages {
-            let case = format!("projection {with_projection}, {storage:?}");
-            for _ in 0..3 {
-                let config = EngineConfig {
-                    row_storage: storage,
-                    ..config(InvalidRecordPolicy::Fail, &[])
-                };
-                match Engine::open(shared(&vfs), config) {
-                    Err(Error::Unsupported { message }) => assert!(
-                        message.contains(&manifest)
-                            && message.contains("a database written before Phase 25b"),
-                        "{case}: {message}"
-                    ),
-                    Err(e) => panic!("{case}: expected Unsupported, got {e:?}"),
-                    Ok(_) => panic!("{case}: expected Unsupported, got an engine"),
-                }
-                let after = snapshot(&vfs);
-                let names =
-                    |s: &[(String, Vec<u8>)]| s.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
-                assert_eq!(
-                    names(&after),
-                    names(&files),
-                    "{case}: files added or removed"
-                );
-                assert!(after == files, "{case}: a file changed");
-            }
-        }
-        assert!(matches!(
-            Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
-            Err(Error::DatabaseExists)
-        ));
-        assert_eq!(snapshot(&vfs), files, "create removed nothing");
-    }
 }
 
 /// Phase 25b exit 11: a payload format 5 record cannot be reached through a v6 manifest (which
@@ -1338,12 +1180,11 @@ fn a_leftover_segment_file_is_left_alone() {
     let e = open(&vfs).unwrap();
     e.checkpoint().unwrap();
     drop(e);
-    let next_id = match newest_valid_manifest(&vfs, &vfs.list().unwrap())
+    let next_id = newest_valid_manifest(&vfs, &vfs.list().unwrap())
         .unwrap()
         .unwrap()
-    {
-        AnyManifest::V2(m) => m.next_file_id.get(),
-    };
+        .next_file_id
+        .get();
     // Below `next_file_id`: as an `.idx` of that id would be, an orphan.
     let names = [
         format!("{:020}.seg", next_id - 1),
@@ -1422,56 +1263,6 @@ fn rewrite(vfs: &SimVfs, name: &str, f: impl FnOnce(&mut Vec<u8>)) {
     vfs.sync_dir().unwrap();
 }
 
-/// Phase 22 exit criterion 7 (format gate): a database whose newest manifest has the format 2
-/// magic, or whose WAL holds a format 3 segment that must be replayed (both written by the test
-/// from the old magic and header), is refused by `Engine::open` with `Unsupported` naming the
-/// file and "a database written before Phase 22", `Engine::create` refuses both as a directory
-/// holding data, and neither adds, removes or changes a file.
-#[test]
-fn databases_before_phase_22_are_refused() {
-    refuses_older_generation(2, Some(FORMAT_3), "a database written before Phase 22");
-}
-
-/// Phase 23 exit criterion 9 (format gate): the same for a format 3 manifest and a format 4
-/// segment (payload format 3), "a database written before Phase 23".
-#[test]
-fn databases_before_phase_23_are_refused() {
-    refuses_older_generation(3, Some(FORMAT_4), "a database written before Phase 23");
-}
-
-/// Phase 24b exit 4 (format gate): the same for a format 4 manifest and a format 5 segment
-/// (payload format 4), "a database written before Phase 24b".
-#[test]
-fn databases_before_phase_24b_are_refused() {
-    refuses_older_generation(4, Some(FORMAT_5), "a database written before Phase 24b");
-}
-
-/// Phase 25a exit 1 (format generation A; decision 13): a format 5 manifest is refused with
-/// `Unsupported` naming the file and "a database written before Phase 25a", and nothing is
-/// deleted. The WAL segment and payload formats do not change in Phase 25a.
-#[test]
-fn manifest_v5_is_refused_and_nothing_deleted() {
-    refuses_older_generation(5, None, "a database written before Phase 25a");
-}
-
-/// Phase 25b exit 11 (format generation B; decision 13): a format 6 manifest is refused with
-/// `Unsupported` naming the file and "a database written before Phase 25b", and nothing is
-/// deleted. The WAL segment format does not change in Phase 25b (its payload format does, which
-/// a v6 manifest's refusal covers: `a_database_written_before_phase_25b_is_refused`).
-#[test]
-fn manifest_v6_is_refused_and_nothing_deleted() {
-    refuses_older_generation(6, None, "a database written before Phase 25b");
-}
-
-/// Phase 26 exit 2 (format generation C; decision 8): a format 7 manifest is refused with
-/// `Unsupported` naming the file and "a database written before Phase 26", nothing is deleted,
-/// and `create` says `DatabaseExists`. The WAL segment and payload formats do not change in
-/// Phase 26.
-#[test]
-fn v7_manifest_is_refused() {
-    refuses_older_generation(7, None, "a database written before Phase 26");
-}
-
 /// The newest manifest of `vfs`.
 fn newest_manifest_name(vfs: &SimVfs) -> String {
     vfs.list()
@@ -1508,7 +1299,7 @@ fn appended_edits_are_recovered() {
     assert_eq!(state(&open(&vfs).unwrap()), before);
     // Every later manifest keeps the lease.
     let names = vfs.list().unwrap();
-    let AnyManifest::V2(m) = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
+    let m = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
     assert!(m.next_file_id.0 >= 5_000, "{}", m.next_file_id.0);
     assert_eq!(state(&open(&vfs).unwrap()), before);
 }
@@ -1565,90 +1356,6 @@ fn invalid_edit_refuses_open_and_deletes_nothing() {
         Err(Error::DatabaseExists)
     ));
     assert!(snapshot(&vfs) == files, "create changed a file");
-}
-
-/// Phase 26 exit 2: a v9 (or newer) manifest is a newer binary's: refused with `Unsupported`
-/// naming it, on the magic alone, and nothing deleted.
-#[test]
-fn newer_manifest_is_refused() {
-    for format in [9, 0xff] {
-        let vfs = current_database(7);
-        let manifest = rewrite_manifest_format(&vfs, format);
-        let files = snapshot(&vfs);
-        match open(&vfs) {
-            Err(Error::Unsupported { message }) => assert!(
-                message.contains(&manifest)
-                    && message.contains("written by a newer binary")
-                    && message.contains(&format!("manifest format {format}")),
-                "{message}"
-            ),
-            Err(e) => panic!("expected Unsupported, got {e:?}"),
-            Ok(_) => panic!("expected Unsupported, got an engine"),
-        }
-        assert_eq!(snapshot(&vfs), files, "open removed nothing");
-    }
-}
-
-/// A database of this binary rewritten to manifest format `manifest_format`, one rewritten to
-/// segment format `segment_format`, and a manifest-less directory of a genuine `segment_format`
-/// segment are each refused with `Unsupported` naming the file and `phase`, and nothing changes
-/// (`segment_format` `None`: a generation that kept the segment format, only the manifest).
-fn refuses_older_generation(manifest_format: u8, segment_format: Option<u8>, phase: &str) {
-    // The unmodified fixture opens: the refusals below are the old formats', nothing else.
-    assert!(open(&current_database(7)).is_ok());
-
-    let vfs = current_database(7);
-    let manifest = vfs
-        .list()
-        .unwrap()
-        .into_iter()
-        .filter(|n| n.starts_with("MANIFEST-"))
-        .max()
-        .unwrap();
-    rewrite(&vfs, &manifest, |data| {
-        nexdb_log::testing::rewrite_manifest_format(data, manifest_format);
-    });
-
-    let mut cases = vec![(vfs, manifest)];
-    if let Some(segment_format) = segment_format {
-        let segments = current_database(7);
-        let first = nexdb_log::wal::list_segments(&segments).unwrap()[0]
-            .1
-            .clone();
-        rewrite(&segments, &first, |data| {
-            let header = SegmentHeader::parse(data).unwrap();
-            assert_eq!(header.format, SEGMENT_FORMAT);
-            let old = SegmentHeader {
-                format: segment_format,
-                ..header
-            };
-            data[..HEADER_LEN].copy_from_slice(&old.encode());
-        });
-        cases.push((segments, first));
-        // Without a manifest, a genuine old segment (written by the fixture writer) names the
-        // older database (review L4 of Phase 22).
-        let manifestless = SimVfs::new(7);
-        write_wal(&manifestless, &history()[..4], 4, segment_format, 0).unwrap();
-        cases.push((manifestless, segment_name(Timestamp::new(1))));
-    }
-
-    for (vfs, file) in &cases {
-        let files = snapshot(vfs);
-        match open(vfs) {
-            Err(Error::Unsupported { message }) => assert!(
-                message.contains(file.as_str()) && message.contains(phase),
-                "{message}"
-            ),
-            Err(e) => panic!("expected Unsupported for {file}, got {e:?}"),
-            Ok(_) => panic!("expected Unsupported for {file}, got an engine"),
-        }
-        assert_eq!(snapshot(vfs), files, "{file}: open removed nothing");
-        assert!(matches!(
-            Engine::create(shared(vfs), config(InvalidRecordPolicy::Fail, &[])),
-            Err(Error::DatabaseExists)
-        ));
-        assert_eq!(snapshot(vfs), files, "{file}: create removed nothing");
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

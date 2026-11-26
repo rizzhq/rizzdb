@@ -5,8 +5,8 @@
 //!
 //! 1. [`plan`]: choose the newest valid manifest, load and verify the system component, check
 //!    the table and derived entries against the catalog history, read pending loss reports. A
-//!    P0 database (format 1 manifest, P0 checkpoint or WAL format 1) is refused with
-//!    `Unsupported` (Phase 19, decision D2).
+//!    manifest of another format is refused with `UnsupportedFormat` (Phase 29a); a directory
+//!    without a valid manifest that holds data with `ManifestMissing`.
 //! 2. The caller opens its components; [`extend_lease_before_replay`] installs the pre-replay
 //!    lease extension (review 13a-2.4).
 //! 3. [`replay`]: stream the WAL one segment at a time from `min_replay_from + 1` into a
@@ -21,15 +21,14 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, Key, Result, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value};
 
-use crate::checkpoint::{Checkpointer, holds_data, legacy_database, legacy_unsupported};
+use crate::checkpoint::{Checkpointer, holds_data, legacy_unsupported};
 use crate::codec::FORMAT_1;
 use crate::codec::{Reader, Writer};
 use crate::components::{TableFileReader, read_system_file};
 use crate::files::{FILE_ID_LEASE, corrupted, parse_file_name};
 use crate::history::CatalogHistory;
 use crate::manifest::{
-    AnyManifest, ManifestV2, RepKey, TableComponent, manifest_name, newest_valid_manifest,
-    parse_manifest_name,
+    ManifestV2, RepKey, TableComponent, manifest_name, newest_valid_manifest, parse_manifest_name,
 };
 use crate::meta::DurableMeta;
 use crate::probe::{Phase, PhaseProbe, mark};
@@ -519,53 +518,48 @@ impl RecoveryPlan {
 /// or 5 (and no other derived entry exists), a kind 5 entry with `replay_from` at or above
 /// the representation's creation (Phase 14). Pending loss reports are read.
 ///
-/// A P0 database is refused, and no file is read beyond recognizing it (Phase 19 spec, exit
-/// 1): a format 1 manifest is the newest valid one's place (`Unsupported`, checked first);
-/// without a valid manifest, a P0 checkpoint or a format 1 WAL segment holding data
-/// ([`legacy_database`]). A format 1 segment of a format 2 database is refused by [`replay`]
-/// if it must be read; covered ones are skipped unread.
+/// A manifest of another format, older or newer, is refused in the newest valid one's place on
+/// its magic alone, and nothing is read past it (Phase 29a). Without a valid manifest, a
+/// directory that holds data ([`holds_data`]) is `ManifestMissing`, without replaying. A WAL
+/// segment of another format is refused by [`replay`] if it must be read; covered ones are
+/// skipped unread.
 ///
 /// # Errors
 ///
 /// `ManifestMissing` / `NotADatabase` (ADR 0012, with the extended `holds_data`);
-/// `Unsupported` for a newer binary's manifest or a P0 database, naming the file and its
-/// format; `CheckpointCorrupted` naming the file or the manifest and the failed check; I/O
-/// errors.
+/// `UnsupportedFormat` for a manifest of another format and `Unsupported` for a newer binary's
+/// manifest, naming the file; `CheckpointCorrupted` naming the file or the manifest and the
+/// failed check; I/O errors.
 pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
     let fs = vfs.as_ref();
     let names = fs.list()?;
     let chosen = match newest_valid_manifest(fs, &names)? {
         Some(m) => m,
-        None if holds_data(fs, &names)? => {
-            return Err(legacy_database(fs, &names)?.unwrap_or(Error::ManifestMissing));
-        }
+        None if holds_data(fs, &names)? => return Err(Error::ManifestMissing),
         None => return Err(Error::NotADatabase),
     };
-    let n = chosen.n();
+    let n = chosen.n;
     let kept_manifests: Vec<String> = names
         .iter()
         .filter(|x| parse_manifest_name(x).is_some_and(|k| k > n))
         .cloned()
         .collect();
     let mut newer_files = kept_manifests.clone();
-    let (manifest, history, next_txn_id) = match chosen {
-        AnyManifest::V2(m) => {
-            let name = manifest_name(m.n);
-            let file = m
-                .system
-                .file
-                .ok_or_else(|| corrupted(&name, "system entry without a file"))?;
-            let system = read_system_file(fs, &names, &file, m.checkpoint_ts)?;
-            check_entries(&m, &system.history)?;
-            newer_files.extend(
-                names
-                    .iter()
-                    .filter(|x| parse_file_name(x).is_some_and(|(id, _)| id >= m.next_file_id))
-                    .cloned(),
-            );
-            (m, system.history, system.next_txn_id)
-        }
-    };
+    let manifest = chosen;
+    let name = manifest_name(manifest.n);
+    let file = manifest
+        .system
+        .file
+        .ok_or_else(|| corrupted(&name, "system entry without a file"))?;
+    let system = read_system_file(fs, &names, &file, manifest.checkpoint_ts)?;
+    check_entries(&manifest, &system.history)?;
+    newer_files.extend(
+        names
+            .iter()
+            .filter(|x| parse_file_name(x).is_some_and(|(id, _)| id >= manifest.next_file_id))
+            .cloned(),
+    );
+    let (history, next_txn_id) = (system.history, system.next_txn_id);
     newer_files.sort();
     newer_files.dedup();
     let replay_bytes = replay_bytes(fs, manifest.min_replay_from())?;

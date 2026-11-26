@@ -9,9 +9,8 @@
 //! [`crate::loaded`]):
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
-//!    `next_txn_id`), the entry checks; a P0 database is refused (`Unsupported`, Phase 19), and
-//!    so is one of an older format generation at its manifest, before anything is written
-//!    (Phase 25b: a v6 manifest, whose database may hold a column projection);
+//!    `next_txn_id`), the entry checks; a manifest of another format is refused
+//!    (`UnsupportedFormat`, Phase 29a), before anything is written;
 //! 2. [`EngineReplay::open`]: every table's authority from its component
 //!    ([`EngineInner::open_authority`], rows streamed from its file), then every kind 5 entry's
 //!    file into a private writer (P3: a failing file makes that representation rebuild); then

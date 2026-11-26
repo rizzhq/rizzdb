@@ -2,8 +2,9 @@
 //! recovery matrix on `FixtureBuilder` fixtures (components at different points), replay
 //! contiguity and history checks, row-level and commit-context validation, the operator option
 //! (`StopBefore`) with a crash at every operation of its recovery, the pre-replay lease, orphans
-//! with a newer manifest, and the refusal of P0 fixtures (format 1 manifest, P0 checkpoint, WAL
-//! format 1: Phase 19, decision D2) by `open` and `create`, which remove no file.
+//! with a newer manifest, and the format check (Phase 29a: a manifest, segment or payload of
+//! another format, and manifest-less directories that hold data) at `open` and `create`, which
+//! remove no file.
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -15,16 +16,13 @@ use nexdb_core::{
     TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
-use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{FILE_ID_LEASE, FileId, FileKind, SmallFileWriter, file_name};
-use nexdb_log::manifest::{AnyManifest, DerivedState, RepKey};
+use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey};
 use nexdb_log::recovery::{
     self, FullStateTarget, ReplayTarget, ResolvedRows, lost_segment_name, report_name,
 };
 use nexdb_log::testing::MirroredDurable;
-use nexdb_log::testing::{
-    FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
-};
+use nexdb_log::testing::{FixtureBuilder, manifest_state, model_at, write_wal};
 use nexdb_log::wal::{SEGMENT_FORMAT, list_segments, segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, InvalidRecordPolicy,
@@ -198,7 +196,7 @@ fn fixture(builder: &FixtureBuilder, seed: u64) -> SimVfs {
     vfs
 }
 
-fn newest(vfs: &SimVfs) -> AnyManifest {
+fn newest(vfs: &SimVfs) -> ManifestV2 {
     newest_valid_manifest(vfs, &vfs.list().unwrap())
         .unwrap()
         .unwrap()
@@ -257,7 +255,7 @@ fn create_writes_a_format_2_manifest_and_an_empty_system_file() {
             segment_name(Timestamp::new(1)),
         ]
     );
-    let AnyManifest::V2(m) = newest(&vfs);
+    let m = newest(&vfs);
     assert_eq!(m.n, 1);
     assert_eq!(m.next_file_id, FileId(1 + FILE_ID_LEASE));
     assert!(m.tables.is_empty());
@@ -403,7 +401,7 @@ fn recovery_matrix_matches_the_model() {
     let records = history().records;
     for case in matrix() {
         let vfs = fixture(&case.builder, 1);
-        let AnyManifest::V2(chosen) = newest(&vfs);
+        let chosen = newest(&vfs);
         let db = open(&vfs).unwrap();
         let expected = model(&records, case.visible);
         assert_eq!(db.state(), &expected, "{}", case.name);
@@ -863,7 +861,7 @@ fn the_pre_replay_lease_is_written_once_before_replay() {
     );
     let db = open(&vfs).unwrap();
     // MANIFEST-1 (chosen), MANIFEST-2 (the extension), MANIFEST-3 (the re-persist).
-    let AnyManifest::V2(m) = newest(&vfs);
+    let m = newest(&vfs);
     assert_eq!(m.n, 3);
     assert!(
         m.files().all(|(_, f)| f.id > orphan),
@@ -962,148 +960,6 @@ fn a_file_above_the_lease_is_left_by_the_recovery_that_finds_it() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// P0 databases are refused (Phase 19, decision D2)
-// ---------------------------------------------------------------------------------------------
-
-/// A P0 database of `history()`: the bootstrap's empty checkpoint and `MANIFEST-1`, a P0
-/// checkpoint at 8 named by `MANIFEST-<n>`, WAL format 1 for records 1..=12 and format 2 for
-/// 13..=18, and a leftover id-named file of an interrupted earlier upgrade.
-fn p0_fixture(n: u64, seed: u64) -> SimVfs {
-    let records = history().records;
-    let vfs = SimVfs::new(seed);
-    let empty = write_p0_checkpoint(&vfs, 1, &DurableState::default()).unwrap();
-    write_manifest_v1(&vfs, &empty).unwrap();
-    if n > 1 {
-        let m = write_p0_checkpoint(&vfs, n, &model(&records, 8)).unwrap();
-        write_manifest_v1(&vfs, &m).unwrap();
-    }
-    write_wal(&vfs, &records[..12], 3, FORMAT_1, 0).unwrap();
-    write_wal(&vfs, &records[12..], 3, SEGMENT_FORMAT, 0).unwrap();
-    let mut w = SmallFileWriter::create(&vfs, FileKind::Table, FileId(3)).unwrap();
-    w.append(b"leftover").unwrap();
-    w.finish(0).unwrap();
-    vfs.sync_dir().unwrap();
-    vfs
-}
-
-/// Every file of the directory with its content.
-fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
-    vfs.list()
-        .unwrap()
-        .into_iter()
-        .map(|n| {
-            let data = vfs.open(&n).unwrap().read_all().unwrap();
-            (n, data)
-        })
-        .collect()
-}
-
-/// Removes every `MANIFEST-*` (and, with `checkpoints`, every P0 checkpoint).
-fn remove_manifests(vfs: &SimVfs, checkpoints: bool) {
-    for name in vfs.list().unwrap() {
-        if name.starts_with("MANIFEST-") || (checkpoints && name.ends_with(".ckpt")) {
-            vfs.remove(&name).unwrap();
-        }
-    }
-    vfs.sync_dir().unwrap();
-}
-
-/// `open` fails with `Unsupported` naming `file` and `format`, `create` with the data refusal
-/// (`DatabaseExists`), and neither removes or changes a file.
-fn assert_refused(vfs: &SimVfs, file: &str, format: &str) {
-    let files = snapshot(vfs);
-    match open(vfs) {
-        Err(Error::Unsupported { message }) => {
-            assert!(
-                message.contains(file) && message.contains(format),
-                "{message}"
-            );
-        }
-        Err(e) => panic!("expected Unsupported for {format}, got {e:?}"),
-        Ok(_) => panic!("expected Unsupported for {format}, got a database"),
-    }
-    assert_eq!(snapshot(vfs), files, "open removed nothing");
-    assert!(matches!(
-        MirroredDurable::create(shared(vfs), config(InvalidRecordPolicy::Fail)),
-        Err(Error::DatabaseExists)
-    ));
-    assert_eq!(snapshot(vfs), files, "create removed nothing");
-}
-
-/// Exit criterion 1 (log level): a P0 database with a format 1 manifest is refused, the
-/// manifest checked first (both P0 shapes: bootstrap only, and a P0 checkpoint at 8).
-#[test]
-fn open_and_create_refuse_a_v1_manifest() {
-    for n in [1, 2] {
-        let vfs = p0_fixture(n, 1);
-        assert!(matches!(
-            newest_valid_manifest(&vfs, &vfs.list().unwrap()),
-            Err(Error::Unsupported { .. })
-        ));
-        assert_refused(&vfs, &manifest_name(n), "manifest v1");
-    }
-}
-
-/// Without a manifest, a P0 checkpoint above timestamp 0 is refused as one.
-#[test]
-fn open_and_create_refuse_a_p0_checkpoint() {
-    let vfs = p0_fixture(2, 1);
-    remove_manifests(&vfs, false);
-    let checkpoint = nexdb_log::checkpoint::checkpoint_name(Timestamp::new(8));
-    assert_refused(&vfs, &checkpoint, "a P0 checkpoint");
-}
-
-/// Without a manifest or a P0 checkpoint, a WAL segment of format 1 holding data is refused as
-/// WAL format 1; so is one a format 2 database would have to replay. A format 2 header whose
-/// format byte is corrupted to 1 stays `ManifestMissing` (`recovery.rs`'s disguised-header
-/// test) and covered format 1 segments are not read (`wal.rs`).
-#[test]
-fn open_and_create_refuse_a_format_1_wal() {
-    let vfs = p0_fixture(2, 1);
-    remove_manifests(&vfs, true);
-    assert_refused(&vfs, &segment_name(Timestamp::new(1)), "WAL format 1");
-
-    // A format 2 database whose first segment is a P0 one (not covered by its components).
-    let records = history().records;
-    let vfs = SimVfs::new(1);
-    drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
-    vfs.remove(&segment_name(Timestamp::new(1))).unwrap();
-    write_wal(&vfs, &records[..3], 3, FORMAT_1, 0).unwrap();
-    let files = snapshot(&vfs);
-    assert!(matches!(
-        open(&vfs),
-        Err(Error::Unsupported { message }) if message.contains("WAL format 1")
-    ));
-    assert_eq!(snapshot(&vfs), files, "open removed nothing");
-    assert!(matches!(
-        MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
-        Err(Error::DatabaseExists)
-    ));
-    assert_eq!(snapshot(&vfs), files, "create removed nothing");
-}
-
-/// A torn P0 segment (its first frame cut short) with no manifest or checkpoint beside it is
-/// still a database: `create` refuses it instead of removing it (Phase 19 review), and `open`
-/// refuses it as WAL format 1.
-#[test]
-fn open_and_create_refuse_a_torn_format_1_segment() {
-    let vfs = p0_fixture(2, 1);
-    remove_manifests(&vfs, true);
-    for (_, name) in list_segments(&vfs).unwrap().into_iter().skip(1) {
-        vfs.remove(&name).unwrap();
-    }
-    let name = segment_name(Timestamp::new(1));
-    let data = vfs.open(&name).unwrap().read_all().unwrap();
-    vfs.remove(&name).unwrap();
-    let mut f = vfs.create(&name).unwrap();
-    f.append(&data[..data.len().min(16 + 5)]).unwrap();
-    f.sync_data().unwrap();
-    drop(f);
-    vfs.sync_dir().unwrap();
-    assert_refused(&vfs, &name, "WAL format 1");
-}
-
-// ---------------------------------------------------------------------------------------------
 // Persisted derived entries (Phase 14 work item 3)
 // ---------------------------------------------------------------------------------------------
 
@@ -1119,7 +975,7 @@ fn derived_fixture() -> FixtureBuilder {
 #[test]
 fn fixture_builder_writes_persisted_derived_entries_and_files() {
     let vfs = fixture(&derived_fixture(), 1);
-    let AnyManifest::V2(m) = newest(&vfs);
+    let m = newest(&vfs);
     let points: Vec<(RepKey, Option<u64>)> = m
         .derived
         .iter()
@@ -1165,7 +1021,7 @@ fn plan_checks_and_counts_persisted_entries() {
     // A manifest whose kind 5 entry predates its representation, or that lacks an entry for
     // a representation of the catalog, is a corrupted manifest (P3: a structure violation,
     // not a derived content failure).
-    let AnyManifest::V2(chosen) = newest(&vfs);
+    let chosen = newest(&vfs);
     let install = |m: &nexdb_log::manifest::ManifestV2| {
         let vfs = fixture(&derived_fixture(), 1);
         let mut f = vfs.create(&manifest_name(m.n)).unwrap();
@@ -1408,7 +1264,7 @@ fn a_full_state_recovery_releases_persisted_derived_entries() {
         (0, 0, 0)
     );
     drop(db);
-    let AnyManifest::V2(m) = newest(&vfs);
+    let m = newest(&vfs);
     assert!(
         m.derived
             .values()

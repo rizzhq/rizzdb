@@ -1182,7 +1182,7 @@ fn durable_holds(
     let kept = shared.open(&name).and_then(|f| f.read_all()).ok();
     let manifest_durable = vfs.durable_content(&name).is_some_and(|data| {
         kept.as_ref().is_some_and(|k| k.starts_with(&data))
-            && nexdb_log::manifest::AnyManifest::decode(&name, &data).is_some()
+            && nexdb_log::manifest::ManifestV2::decode(&name, &data).is_some()
     });
     let durable = manifest_durable
         && m.files()
@@ -1255,10 +1255,10 @@ fn check_installs(
     let name = manifest_name(memory.n);
     let durable = vfs
         .durable_content(&name)
-        .and_then(|data| nexdb_log::manifest::AnyManifest::decode(&name, &data));
+        .and_then(|data| nexdb_log::manifest::ManifestV2::decode(&name, &data));
     match durable {
-        Some(nexdb_log::manifest::AnyManifest::V2(m)) if m == memory => {}
-        Some(nexdb_log::manifest::AnyManifest::V2(m)) => panic!(
+        Some(m) if m == memory => {}
+        Some(m) => panic!(
             "install content check: {name}'s durable bytes are not the engine's manifest \
              (durable checkpoint_ts {}, next_file_id {}; engine {}, {})",
             m.checkpoint_ts, m.next_file_id.0, memory.checkpoint_ts, memory.next_file_id.0
