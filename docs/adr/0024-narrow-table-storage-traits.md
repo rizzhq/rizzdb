@@ -147,3 +147,11 @@ table's background storage is a type, not a trait, until a second storage needs 
 Decision 2's "outside its own module and its constructor in `open.rs`, the engine never names
 `LsmAuthority`" no longer holds: the registry (`table.rs`), the storage task (`storage.rs`)
 and the `lsm_*` wrappers (`lsm_control.rs`) name it where they named the traits.
+
+**Decision 1's lint no longer covers the LSM's hooks and inspection methods** (found by the
+code review of this change): `Table.storage` hands engine code the whole `LsmAuthority`, so
+`set_install_hook`, `set_flush_hook`, `row_runs`, `run_ids`, `status` and the compaction
+steps are reachable without `.probe` on a `// probe:` line, and the same handle exposes the
+four production traits of the unwrapped authority (a way around the read-fault wrapper). No
+call site does either today. Phase 29b closes it with visibility (its item 8: `Table.storage`
+becomes private to `table.rs` behind named delegates, as `Table.probe` does).
