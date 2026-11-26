@@ -53,6 +53,7 @@ impl EngineInner {
     /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
     /// commit mutex without draining; `None` if it is poisoned.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn conflict_table_len(&self) -> Option<(usize, usize)> {
         Some(self.sequence_section()?.conflicts.len())
     }
@@ -72,6 +73,7 @@ impl EngineInner {
     /// `last_mut`; after recovery the last replayed commit that mutated it, code review of item
     /// 5a, M1).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn table_last_mutation(&self, table: TableId) -> Timestamp {
         self.catalog_snapshot().last_mutation(table)
     }

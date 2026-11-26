@@ -63,6 +63,7 @@ pub struct BackupReport {
 /// `testing`).
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(feature = "testing")]
 pub enum BackupPoint {
     /// The hold is taken; the WAL is not sealed yet.
     Held,
@@ -75,6 +76,7 @@ pub enum BackupPoint {
 /// **Test only:** a hook run at each [`BackupPoint`] of a backup, holding no engine lock (it
 /// may commit, flush, compact, checkpoint and run DDL).
 #[doc(hidden)]
+#[cfg(feature = "testing")]
 pub type BackupHook = std::sync::Arc<dyn Fn(&EngineInner, &BackupPoint) + Send + Sync>;
 
 impl EngineInner {
@@ -140,8 +142,7 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        #[cfg(not(feature = "testing"))]
-        let hook: Option<BackupHook> = None;
+        #[cfg(feature = "testing")]
         let at = |point: BackupPoint| {
             if let Some(hook) = &hook {
                 hook(self, &point);
@@ -149,10 +150,12 @@ impl EngineInner {
         };
         // 2. The hold, before the seal.
         let hold = lock_manifest(&self.manifest).0.hold();
+        #[cfg(feature = "testing")]
         at(BackupPoint::Held);
         // 3. A spare first (outside every lock; best effort), then the seal.
         self.wal_spare_step();
         let backup_ts = self.seal_for_backup()?;
+        #[cfg(feature = "testing")]
         at(BackupPoint::Sealed);
         let held = hold.manifest();
         // 4. One listing: the segments from the one holding `min_replay_from + 1` through the
@@ -174,6 +177,7 @@ impl EngineInner {
             ..BackupReport::default()
         };
         let mut export = |name: &str, len: u64, report: &mut BackupReport| -> Result<()> {
+            #[cfg(feature = "testing")]
             at(BackupPoint::Export(name.to_owned()));
             created.push(name.to_owned());
             report.copied_bytes += self.vfs.export(name, len, dest, name)?;

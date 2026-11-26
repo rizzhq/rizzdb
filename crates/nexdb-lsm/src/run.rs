@@ -2243,6 +2243,7 @@ impl RunHandle {
     /// **Test support** (corruption tests, item A6b): the file offset of chunk `c` of group
     /// `g`.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn chunk_offset(&self, g: usize, c: ChunkId) -> u64 {
         self.index.entry(g).offset + self.groups[g].chunk_range(c).start as u64
     }

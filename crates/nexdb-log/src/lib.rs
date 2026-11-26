@@ -24,9 +24,8 @@ pub mod wal;
 pub use checkpoint::{CheckpointSource, Checkpointer};
 pub use history::CatalogHistory;
 pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
-pub use probe::Phase;
 #[cfg(feature = "testing")]
-pub use probe::PhaseProbe;
+pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
 pub use sim::{SimHold, SimHolds, SimVfs};

@@ -172,6 +172,7 @@ impl ConflictTable {
     }
 
     /// Number of rows and keys recorded (tests).
+    #[cfg(feature = "testing")]
     pub fn len(&self) -> (usize, usize) {
         (self.rows.len(), self.keys.values().map(HashMap::len).sum())
     }

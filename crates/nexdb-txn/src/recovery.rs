@@ -31,13 +31,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nexdb_core::{Error, Key, Result, RowId, TableDef, TableId, Timestamp};
+#[cfg(feature = "testing")]
+use nexdb_log::Phase;
 use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{DerivedState, RepKey};
 use nexdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, ResolvedRows, RowLookup,
     extend_lease_before_replay, validate_commit_rows,
 };
-use nexdb_log::{Checkpointer, CommitRecord, Durable, Phase, Vfs};
+use nexdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
 use crate::loaded::{self, DerivedReport, LoadedRep, RepStates};
@@ -610,14 +612,13 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     #[cfg(feature = "testing")]
     let probe = config.durable.phase_probe.clone();
     // The phase probe exists only with the `testing` feature (Phase 29a).
+    #[cfg(feature = "testing")]
     let mark = |phase: Phase| {
-        #[cfg(feature = "testing")]
         if let Some(p) = &probe {
             p.set(phase);
         }
-        #[cfg(not(feature = "testing"))]
-        let _ = phase;
     };
+    #[cfg(feature = "testing")]
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
@@ -670,6 +671,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let history = Arc::new(std::mem::take(&mut plan.history));
 
     // Step 5: the engine checkpoint at `visible_ts` (no pin: nothing runs concurrently).
+    #[cfg(feature = "testing")]
     mark(Phase::RecoveryRepersist);
     let needed = replayed.replayed > 0 || replayed.torn_tail || replayed.truncated.is_some();
     let last_mutation = std::mem::take(&mut target.last_mutation);
@@ -747,6 +749,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             .sum();
     }
     plan.report.checkpointed = needed;
+    #[cfg(feature = "testing")]
     mark(Phase::RecoveryRepersist);
 
     // Recovery step 7's inputs: each loaded writer with its entry in the manifest now current

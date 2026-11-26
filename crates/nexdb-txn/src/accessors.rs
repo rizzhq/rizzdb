@@ -8,6 +8,7 @@ use nexdb_log::CheckpointSource;
 
 #[cfg(feature = "testing")]
 use crate::CheckpointHook;
+#[cfg(feature = "testing")]
 use crate::authority::lock_manifest;
 use crate::sync::Ordering;
 use crate::txn::{EngineRef, OwnedTxn};
@@ -25,6 +26,7 @@ impl EngineInner {
     ///
     /// An allocation's error.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn use_up_file_id_lease(&self) -> Result<u64> {
         let (mut m, _rank) = lock_manifest(&self.manifest);
         let n = m.lease_remaining();
@@ -67,6 +69,7 @@ impl EngineInner {
     /// **Test only:** the last commit a representation's writer applied (its catch-up
     /// position; Phase 21: not a read bound). `None` for an unknown representation.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn rep_applied(&self, rep: crate::RepId) -> Option<Timestamp> {
         let crate::RepId::Index(i) = rep;
         Some(self.index_state(i)?.rep.applied())
@@ -99,6 +102,7 @@ impl EngineInner {
     /// **Test support** (Phase 24b item 9, the cross-check): the rows of D at position `p` of
     /// bitmap index `i`, ascending (`None` while not attached or for a position it lacks).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn index_dirty_rows(&self, i: IndexId, p: usize) -> Option<Vec<u64>> {
         let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
         (p < root.positions.len()).then(|| root.position(p).dirty.iter().collect())
@@ -252,6 +256,7 @@ impl EngineInner {
     }
 
     /// Number of pinned snapshots.
+    #[cfg(feature = "testing")]
     pub fn pin_count(&self) -> usize {
         self.registry.pin_count()
     }

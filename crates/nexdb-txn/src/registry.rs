@@ -508,6 +508,7 @@ impl SnapshotRegistry {
     }
 
     /// Number of pins (tests).
+    #[cfg(feature = "testing")]
     pub fn pin_count(&self) -> usize {
         let pins = self.pins();
         pins.read_write.len() + pins.other.len()

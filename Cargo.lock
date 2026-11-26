@@ -310,6 +310,7 @@ name = "nexdb-column"
 version = "0.0.0"
 dependencies = [
  "loom",
+ "nexdb-column",
  "nexdb-core",
  "nexdb-model",
  "proptest",

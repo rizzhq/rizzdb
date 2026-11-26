@@ -64,12 +64,15 @@ mod txn;
 #[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
-pub use backup::{BackupHook, BackupOptions, BackupPoint, BackupReport};
+#[cfg(feature = "testing")]
+pub use backup::{BackupHook, BackupPoint};
+pub use backup::{BackupOptions, BackupReport};
 pub use batch_stream::BatchStream;
 pub use build::IndexBuildState;
 pub use catalog::{GcStats, PruneStep};
 #[cfg(feature = "testing")]
 pub(crate) use checkpoint_capture::CaptureProbeCell;
+#[cfg(feature = "testing")]
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
 pub(crate) use checkpoint_capture::{CapturedTable, CheckpointCapture, write_and_install};
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
@@ -527,6 +530,7 @@ pub struct EngineInner {
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
     pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
+    #[cfg(feature = "testing")]
     capture_steps: std::sync::atomic::AtomicU64,
     /// **Test only:** called with `true` right after a checkpoint capture entered the commit
     /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).

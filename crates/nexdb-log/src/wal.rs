@@ -10,9 +10,8 @@ use crate::codec::{
     CATALOG_KIND_VERSION_2, FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record,
     encode_record,
 };
-use crate::probe::Phase;
 #[cfg(feature = "testing")]
-use crate::probe::{PhaseProbe, mark};
+use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
 use crate::vfs::{SyncHandle, Vfs, VfsFile};
 
@@ -993,14 +992,10 @@ impl WalWriter {
         self
     }
 
-    /// Records `phase` in the phase probe, if one is set (empty without the `testing`
-    /// feature).
-    #[inline]
+    /// Records `phase` in the phase probe, if one is set (with the `testing` feature).
+    #[cfg(feature = "testing")]
     fn mark(&self, phase: Phase) {
-        #[cfg(feature = "testing")]
         mark(self.probe.as_ref(), phase);
-        #[cfg(not(feature = "testing"))]
-        let _ = phase;
     }
 
     /// Whether an earlier failure (a write, or a sync through any sync point) permanently
@@ -1188,6 +1183,7 @@ impl WalWriter {
         let rollover = self.frames > 0 && self.len + framed_len > self.segment_size;
         let mut synced = Duration::ZERO;
         if rollover {
+            #[cfg(feature = "testing")]
             self.mark(Phase::Rollover);
             // The old segment is synced before the new one exists (decision 5: a tear can then
             // only be in the last segment).
@@ -1198,6 +1194,7 @@ impl WalWriter {
         }
         // Framed after a rollover: the CRC carries the salt of the segment it goes into.
         let framed = self.header.frame(payload, self.synced_through());
+        #[cfg(feature = "testing")]
         self.mark(Phase::Append);
         self.file.append(&framed)?;
         self.last = LastWrite {

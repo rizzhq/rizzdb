@@ -434,6 +434,7 @@ impl Checkpointer {
     }
 
     /// The frozen orphan names still waiting for a successful install (tests).
+    #[cfg(feature = "testing")]
     pub fn deferred_orphans(&self) -> &BTreeSet<String> {
         &self.deferred
     }
@@ -498,11 +499,13 @@ impl Checkpointer {
     }
 
     /// The files of failed installs this process never deletes (tests).
+    #[cfg(feature = "testing")]
     pub fn stranded(&self) -> &BTreeSet<FileId> {
         &self.stranded
     }
 
     /// The manifest numbers this process knows of (tests).
+    #[cfg(feature = "testing")]
     pub fn known_manifests(&self) -> &BTreeSet<u64> {
         &self.known
     }
@@ -569,6 +572,7 @@ impl Checkpointer {
     }
 
     /// Ids left in the durable lease before the next allocation extends it (tests).
+    #[cfg(feature = "testing")]
     pub fn lease_remaining(&self) -> u64 {
         self.current.next_file_id.0.saturating_sub(self.allocated)
     }

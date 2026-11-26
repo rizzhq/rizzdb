@@ -252,6 +252,7 @@ impl EngineInner {
             backup_hook: std::sync::Mutex::new(None),
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             capture_steps: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             capture_probe: CaptureProbeCell::default(),

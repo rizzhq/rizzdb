@@ -167,10 +167,12 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        #[cfg(not(feature = "testing"))]
-        let hook: Option<CheckpointHook> = None;
+        #[cfg(feature = "testing")]
         let before_read = hook.map(|hook| move || hook(self));
+        #[cfg(feature = "testing")]
         let before_read: Option<&dyn Fn()> = before_read.as_ref().map(|f| f as &dyn Fn());
+        #[cfg(not(feature = "testing"))]
+        let before_read: Option<&dyn Fn()> = None;
         let result = write_and_install(&self.manifest, &self.vfs, &capture, before_read);
         drop(capture); // the pin
         result
@@ -185,8 +187,6 @@ impl EngineInner {
         let flushing = kind == CheckpointKind::Flushing;
         #[cfg(feature = "testing")]
         let probe = self.capture_probe.get(); // its mutex is never taken under the section
-        #[cfg(not(feature = "testing"))]
-        let probe: Option<CaptureProbe> = None;
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
@@ -194,6 +194,7 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }
+        #[cfg(feature = "testing")]
         if let Some(probe) = &probe {
             probe(true);
         }
@@ -277,11 +278,13 @@ impl EngineInner {
                 }
             })
             .collect::<Vec<_>>();
+        #[cfg(feature = "testing")]
         self.capture_steps.store(
             u64::try_from(tables.len() + reps.len()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
         drop(store);
+        #[cfg(feature = "testing")]
         if let Some(probe) = &probe {
             probe(false);
         }
@@ -306,6 +309,7 @@ impl EngineInner {
     /// table and one per index (Phase 14 exit criterion 8: O(tables +
     /// representations), no row work).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn checkpoint_capture_steps(&self) -> u64 {
         self.capture_steps
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -330,6 +334,7 @@ impl EngineInner {
     /// **Test only:** the current manifest (the last one installed or chosen at recovery).
     /// Takes the manifest mutex.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn current_manifest(&self) -> ManifestV2 {
         lock_manifest(&self.manifest).0.current().clone()
     }
@@ -337,6 +342,7 @@ impl EngineInner {
     /// **Test only:** closes the manifest's edit log, so the next install rolls to a new
     /// manifest file (Phase 26; the fault tests of the roll path).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn close_manifest_log(&self) {
         lock_manifest(&self.manifest).0.close_log();
     }
@@ -390,6 +396,7 @@ impl EngineInner {
 }
 
 /// A test probe of the checkpoint capture (`EngineInner::set_capture_probe`, with `testing`).
+#[cfg(feature = "testing")]
 pub type CaptureProbe = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
 /// The capture probe's cell: a leaf mutex read once per capture, before the commit section.
@@ -416,6 +423,7 @@ impl CaptureProbeCell {
 
 /// A test hook run before every checkpoint chunk read (`EngineInner::set_checkpoint_hook`,
 /// with `testing`).
+#[cfg(feature = "testing")]
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
 /// Checkpoint steps 4–6 (the runtime checkpoint and recovery's re-persist): write the system

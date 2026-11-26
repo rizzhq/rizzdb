@@ -23,7 +23,7 @@ loom.workspace = true
 # `TestHooks`, `AppendOnlyColumnar`, ...) are compiled only with this feature. This crate's
 # tests get it through the dev-dependency on itself, other crates' tests through theirs.
 [features]
-testing = ["nexdb-log/testing", "nexdb-lsm/testing"]
+testing = ["nexdb-log/testing", "nexdb-lsm/testing", "nexdb-column/testing"]
 
 [dev-dependencies]
 nexdb-txn = { path = ".", features = ["testing"] }
