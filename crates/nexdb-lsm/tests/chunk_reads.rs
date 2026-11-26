@@ -686,7 +686,7 @@ fn compaction_outputs_pass_the_chunk_rules() {
             let checked = block.column_block().unwrap();
             assert_eq!(&checked.recomputed_meta(&specs(), m), m);
             assert!(
-                (0..checked.columns[2].len()).all(|j| !checked.columns[2].validity[j]),
+                (0..checked.columns[2].len()).all(|j| !checked.columns[2].validity()[j]),
                 "slot 2 nulled"
             );
         }

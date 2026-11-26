@@ -316,11 +316,11 @@ impl<'q> Aggregator<'q> {
         let done = match &mut self.kernel {
             Some(kernel) if n > 0 => {
                 let q = self.q;
-                let int = |c| match &layout.column(batch, c).data {
+                let int = |c| match layout.column(batch, c).data() {
                     ColumnVec::Int64(v) => Some(v.as_slice()),
                     _ => None,
                 };
-                let no_nulls = |c| crate::kernels::all_valid(&layout.column(batch, c).validity);
+                let no_nulls = |c| crate::kernels::all_valid(layout.column(batch, c).validity());
                 let key = q.group_by.first().copied();
                 // Each aggregated column once (`COUNT(v)` and `SUM(v)` read one column).
                 let counted_ok = self.counted_columns.iter().copied().all(no_nulls);
@@ -777,7 +777,7 @@ mod tests {
     }
 
     fn int_ptr(col: &Column) -> *const i64 {
-        match &col.data {
+        match col.data() {
             ColumnVec::Int64(v) => v.as_ptr(),
             _ => panic!("not Int64"),
         }
@@ -816,7 +816,7 @@ mod tests {
         let (out, moves) = project(batch, &Layout(&needed), &b, (0..8).collect());
         let out = out.unwrap();
         assert_eq!(int_ptr(out.column(0)), before, "moved, not copied");
-        assert!(matches!(out.column(1).data, ColumnVec::Dict(_)));
+        assert!(matches!(out.column(1).data(), ColumnVec::Dict(_)));
         assert_eq!(
             moves,
             Moves {

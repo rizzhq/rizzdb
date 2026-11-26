@@ -1027,7 +1027,7 @@ impl Compaction {
                 let nulled = self
                     .nulled
                     .iter()
-                    .any(|c| columns.get(*c).is_some_and(|col| col.validity[j]));
+                    .any(|c| columns.get(*c).is_some_and(|col| col.validity()[j]));
                 if nulled {
                     self.stats.values_nulled += 1;
                 }

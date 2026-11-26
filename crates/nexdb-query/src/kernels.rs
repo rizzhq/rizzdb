@@ -35,13 +35,13 @@ impl Layout<'_> {
 /// invariant that `dict` is sorted and distinct (`Dict::new` debug-asserts it); extras compare
 /// by string.
 pub(crate) fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
-    match (col.validity[i], col.validity[j]) {
+    match (col.validity()[i], col.validity()[j]) {
         (false, false) => return Ordering::Equal,
         (false, true) => return Ordering::Less,
         (true, false) => return Ordering::Greater,
         (true, true) => {}
     }
-    match &col.data {
+    match col.data() {
         ColumnVec::Int64(v) => v[i].cmp(&v[j]),
         ColumnVec::Float64(v) => v[i].cmp(&v[j]),
         ColumnVec::Bool(v) => v[i].cmp(&v[j]),
@@ -71,14 +71,14 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
     // An `I64` column (`Int64`, `Decimal`, `Date`, `Timestamp`) compares its integers: the
     // binder checked that the literal's type is comparable with the column's (ADR 0026: a
     // decimal at the column's scale), so physical order is the logical order.
-    if let (ColumnVec::Int64(v), Physical::I64(x)) = (&col.data, lit.physical()) {
-        return Some(map(v, &col.validity, |a| a.cmp(&x), op));
+    if let (ColumnVec::Int64(v), Physical::I64(x)) = (col.data(), lit.physical()) {
+        return Some(map(v, col.validity(), |a| a.cmp(&x), op));
     }
-    Some(match (&col.data, lit) {
+    Some(match (col.data(), lit) {
         (_, Value::Null) => vec![None; col.len()],
-        (ColumnVec::Float64(v), Value::Float64(x)) => map(v, &col.validity, |a| a.cmp(x), op),
+        (ColumnVec::Float64(v), Value::Float64(x)) => map(v, col.validity(), |a| a.cmp(x), op),
         (ColumnVec::Text(v), Value::Text(x)) => {
-            map(v, &col.validity, |a| a.as_ref().cmp(x.as_ref()), op)
+            map(v, col.validity(), |a| a.as_ref().cmp(x.as_ref()), op)
         }
         (ColumnVec::Dict(d), Value::Text(x)) => {
             // Once per code: the sorted dictionary by two binary searches, `extra` one by one.
@@ -102,7 +102,7 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
                 .collect();
             d.codes
                 .iter()
-                .zip(&col.validity)
+                .zip(col.validity())
                 .map(|(c, ok)| ok.then(|| by_code[*c as usize]))
                 .collect()
         }
@@ -175,7 +175,7 @@ pub(crate) fn eval(e: &BoundExpr, batch: &Batch, layout: &Layout<'_>) -> Vec<Tri
         BoundExpr::IsNull(a) => match a.as_ref() {
             BoundExpr::Column(c, _) => layout
                 .column(batch, *c)
-                .validity
+                .validity()
                 .iter()
                 .map(|ok| Some(!ok))
                 .collect(),
@@ -223,10 +223,10 @@ pub(crate) struct Sums {
 
 /// Accumulates `col` into `sums[group[k]]` for every selected row `rows[k]`, in row order.
 pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut [Sums]) {
-    match &col.data {
+    match col.data() {
         ColumnVec::Int64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
-                if col.validity[r] {
+                if col.validity()[r] {
                     sums[g as usize].non_null += 1;
                     sums[g as usize].int += i128::from(v[r]);
                 }
@@ -234,7 +234,7 @@ pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut
         }
         ColumnVec::Float64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
-                if col.validity[r] {
+                if col.validity()[r] {
                     sums[g as usize].non_null += 1;
                     sums[g as usize].float += v[r].get();
                 }
@@ -242,7 +242,7 @@ pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut
         }
         _ => {
             for (&r, &g) in rows.iter().zip(group) {
-                if col.validity[r] {
+                if col.validity()[r] {
                     sums[g as usize].non_null += 1;
                 }
             }
@@ -278,7 +278,7 @@ type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 /// selected row. A single `Dict`, `Int64` or `Text` column groups typed (Phase 7b spec).
 pub(crate) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
     match columns {
-        [col] => match &col.data {
+        [col] => match col.data() {
             ColumnVec::Dict(d) if d.code_count() <= 2 * rows.len() + 64 => {
                 let mut slots = vec![u32::MAX; d.code_count()];
                 group_by(
@@ -363,7 +363,7 @@ fn group_by<K>(
     let mut group_of = Vec::with_capacity(rows.len());
     for &r in rows {
         let next = u32::try_from(keys.len()).expect("groups fit in u32");
-        let g = if col.validity[r] {
+        let g = if col.validity()[r] {
             slot(key(r), next)
         } else {
             *null.get_or_insert(next)
@@ -585,9 +585,12 @@ mod tests {
             });
             col.push(&v);
         }
+        // Junk in the NULL slots' payloads (the parts, rebuilt into a checked column).
+        let t = col.data_type();
+        let (mut data, validity) = col.into_parts();
         for (i, s) in seeds.iter().enumerate() {
             if s.is_none() {
-                match &mut col.data {
+                match &mut data {
                     ColumnVec::Int64(v) => v[i] = 42,
                     ColumnVec::Float64(v) => v[i] = nexdb_core::F64::new(f64::NAN),
                     ColumnVec::Bool(v) => v[i] = true,
@@ -597,7 +600,7 @@ mod tests {
                 }
             }
         }
-        col
+        Column::typed(t, data, validity)
     }
 
     proptest::proptest! {
