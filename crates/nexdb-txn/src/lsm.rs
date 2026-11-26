@@ -1743,7 +1743,9 @@ impl LsmAuthority {
 
     /// A drained commit-section step (the caller holds the commit mutex): freezes the active
     /// memtable at `at` (the section's `visible_ts`, at or above `applied`; Phase 21 P7) if it
-    /// is non-empty. Returns whether it froze.
+    /// is non-empty. Returns whether it froze. The callers take `at` from
+    /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
+    /// sequenced, unpublished commit at or below a later freeze point.
     pub(crate) fn freeze_at(&self, at: Timestamp) -> bool {
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         if w.is_empty() {
