@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on every
+# `scripts/**/*.sh`; `ruff check` and `python3 -m py_compile` (compiled into a temporary
+# directory, nothing written beside the sources) on the bench gateway. A missing tool is an
+# error, never a silent skip. Run it when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
+#
+# CHECK_SCRIPTS_SKIP_SHELLCHECK=1 runs everything but `shellcheck` and ends with the line
+# `shellcheck: SKIPPED`; it is the only way to pass without the tool, and a claim resting on
+# such a run says "shellcheck not run".
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+install="pip install ruff shellcheck-py"
+skip_shellcheck="${CHECK_SCRIPTS_SKIP_SHELLCHECK:-0}"
+failed=0
+
+need() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "check-scripts: '$1' is not installed (install: $install)" >&2
+    exit 1
+  fi
+}
+need bash
+need python3
+need ruff
+if [ "$skip_shellcheck" != 1 ]; then
+  need shellcheck
+fi
+
+mapfile -d '' shell_files < <(find "$root/scripts" -name '*.sh' -type f -print0 | sort -z)
+if [ "${#shell_files[@]}" -eq 0 ]; then
+  echo "check-scripts: no shell scripts found under scripts/" >&2
+  exit 1
+fi
+for f in "${shell_files[@]}"; do
+  if ! bash -n "$f"; then
+    echo "check-scripts: bash -n failed: ${f#"$root"/}" >&2
+    failed=1
+  fi
+done
+echo "check-scripts: bash -n on ${#shell_files[@]} scripts"
+
+gateway="$root/scripts/bench/gateway"
+mapfile -d '' python_files < <(find "$gateway" -name '*.py' -type f -print0 | sort -z)
+if [ "${#python_files[@]}" -eq 0 ]; then
+  echo "check-scripts: no Python files found under ${gateway#"$root"/}" >&2
+  exit 1
+fi
+if ! ruff check --no-cache "$gateway"; then
+  echo "check-scripts: ruff check failed" >&2
+  failed=1
+fi
+cache="$(mktemp -d)"
+trap 'rm -rf "$cache"' EXIT
+for f in "${python_files[@]}"; do
+  if ! PYTHONPYCACHEPREFIX="$cache" python3 -m py_compile "$f"; then
+    echo "check-scripts: py_compile failed: ${f#"$root"/}" >&2
+    failed=1
+  fi
+done
+echo "check-scripts: ruff and py_compile on ${#python_files[@]} Python files"
+
+if [ "$skip_shellcheck" = 1 ]; then
+  if [ "$failed" -ne 0 ]; then
+    echo "check-scripts: failed" >&2
+    echo "shellcheck: SKIPPED"
+    exit 1
+  fi
+  echo "check-scripts: ok"
+  echo "shellcheck: SKIPPED"
+  exit 0
+fi
+if ! shellcheck "${shell_files[@]}"; then
+  echo "check-scripts: shellcheck failed" >&2
+  failed=1
+fi
+if [ "$failed" -ne 0 ]; then
+  echo "check-scripts: failed" >&2
+  exit 1
+fi
+echo "check-scripts: ok (shellcheck on ${#shell_files[@]} scripts)"

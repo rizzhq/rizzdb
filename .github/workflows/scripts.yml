@@ -1,0 +1,25 @@
+name: Scripts
+
+# Phase 28 (spec, "Lints"): the script lint, not per push but when `scripts/` (or this file)
+# changes on `main`, or started by hand. `shellcheck` is preinstalled on `ubuntu-latest`.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - ".github/workflows/scripts.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: scripts-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install ruff
+      - run: shellcheck --version
+      - run: scripts/check-scripts.sh
