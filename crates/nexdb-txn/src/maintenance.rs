@@ -22,7 +22,7 @@ impl EngineInner {
         // Phase 13b: one step of each storage task and of the checkpoint task.
         let lsm = self.storage_tables();
         for table in &lsm {
-            progress |= self.storage_step(&**table) == Step::Progress;
+            progress |= self.storage_step(table) == Step::Progress;
         }
         if !lsm.is_empty() {
             progress |= self.checkpoint_step() == Step::Progress;
@@ -187,7 +187,7 @@ impl EngineInner {
                     // marked so stalled committers help instead of waiting for a task that
                     // never runs again (agent code review of item 6).
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        e.storage_step(&*lsm)
+                        e.storage_step(&lsm)
                     })) {
                         Ok(step) => step,
                         Err(panic) => {

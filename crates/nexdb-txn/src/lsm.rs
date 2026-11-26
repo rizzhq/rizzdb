@@ -1066,8 +1066,12 @@ impl SchemaSnapshot {
     }
 }
 
-/// The LSM authority of one table.
-pub(crate) struct LsmAuthority {
+/// The LSM authority of one table. `#[doc(hidden)] pub` (in a private module, so not nameable
+/// outside the crate) because [`TableProbe::lsm`](crate::TableProbe::lsm) returns it (Phase
+/// 29a, ADR 0024 amendment: the probe trait it returned had this one implementor); its
+/// methods are `pub(crate)`.
+#[doc(hidden)]
+pub struct LsmAuthority {
     /// The definition at creation or open: its id, name and primary key never change; the
     /// current slots are in `schema` (Phase 16).
     def: TableDef,
@@ -1689,6 +1693,22 @@ impl LsmAuthority {
             .version
             .get(tree)
             .map_or(0, |l| l.level(0).len())
+    }
+
+    /// Phase 23: bytes of index `index`'s tree above its last level (`None`: no such tree).
+    pub(crate) fn index_upper_bytes(&self, index: nexdb_core::IndexId) -> Option<u64> {
+        let root = self.load();
+        let levels = root.version.get(Tree::Index(index))?;
+        Some((0..LEVELS - 1).map(|l| levels.level_bytes(l)).sum())
+    }
+
+    /// The row tree's runs in the published root, level 0 first (tests: the directory's
+    /// exactness, review of A3–A4 L1).
+    pub(crate) fn row_runs(&self) -> Vec<std::sync::Arc<nexdb_lsm::RunHandle>> {
+        let root = self.load();
+        (0..LEVELS)
+            .flat_map(|l| root.version.rows().level(l).to_vec())
+            .collect()
     }
 
     /// Publishes a root with `mem` as the active memtable and `frozen` pushed in front of the
@@ -3933,7 +3953,7 @@ impl TableProbe for LsmAuthority {
         crate::table::latest_rows(self, self.applied_through())
     }
 
-    fn lsm(&self) -> Option<&dyn crate::table::LsmProbe> {
+    fn lsm(&self) -> Option<&LsmAuthority> {
         Some(self)
     }
 }
@@ -3953,157 +3973,3 @@ impl LsmAuthority {
 
 #[cfg(all(test, not(loom)))]
 mod tests;
-
-impl crate::table::LsmProbe for LsmAuthority {
-    fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
-        LsmAuthority::flush_oldest(self, manifest)
-    }
-    fn compact(&self, tree: Tree, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
-        LsmAuthority::compact(self, tree, manifest)
-    }
-    fn compact_level0(
-        &self,
-        tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
-    ) -> Result<bool> {
-        LsmAuthority::compact_level0(self, tree, manifest)
-    }
-    fn status(&self) -> LsmStatus {
-        LsmAuthority::status(self)
-    }
-    fn group_histogram(&self) -> Result<Vec<u64>> {
-        LsmAuthority::group_histogram(self)
-    }
-    fn row_runs(&self) -> Vec<std::sync::Arc<nexdb_lsm::RunHandle>> {
-        let root = self.load();
-        (0..LEVELS)
-            .flat_map(|l| root.version.rows().level(l).to_vec())
-            .collect()
-    }
-    fn trees(&self) -> Vec<Tree> {
-        LsmAuthority::trees(self)
-    }
-    fn run_ids(&self) -> BTreeSet<FileId> {
-        LsmAuthority::run_ids(self)
-    }
-    fn set_install_hook(&self, hook: Option<InstallHook>) {
-        LsmAuthority::set_install_hook(self, hook);
-    }
-    fn set_flush_hook(&self, hook: Option<InstallHook>) {
-        LsmAuthority::set_flush_hook(self, hook);
-    }
-}
-
-impl crate::table::TableStorage for LsmAuthority {
-    fn table(&self) -> nexdb_core::TableId {
-        LsmAuthority::table(self)
-    }
-    fn config(&self) -> &LsmConfig {
-        LsmAuthority::config(self)
-    }
-    fn start_storage(&self) {
-        LsmAuthority::start_storage(self);
-    }
-    fn storage_started(&self) -> bool {
-        LsmAuthority::storage_started(self)
-    }
-    fn storage_view(&self) -> StorageView {
-        LsmAuthority::storage_view(self)
-    }
-    fn trees(&self) -> Vec<Tree> {
-        LsmAuthority::trees(self)
-    }
-    fn backfill_write(
-        &self,
-        index: nexdb_core::IndexId,
-        t0: Timestamp,
-        entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
-        split: bool,
-        manifest: &std::sync::Mutex<Checkpointer>,
-        files: &mut Vec<FileId>,
-    ) -> Result<Vec<RunRef>> {
-        LsmAuthority::backfill_write(self, index, t0, entries, split, manifest, files)
-    }
-    fn backfill_merge(
-        &self,
-        index: nexdb_core::IndexId,
-        spills: &[RunRef],
-    ) -> Result<crate::table::BackfillEntries> {
-        LsmAuthority::backfill_merge(self, index, spills)
-    }
-    fn install_backfill(
-        &self,
-        index: nexdb_core::IndexId,
-        t0: Timestamp,
-        runs: &[RunRef],
-        manifest: &std::sync::Mutex<Checkpointer>,
-    ) -> Result<bool> {
-        LsmAuthority::install_backfill(self, index, t0, runs, manifest)
-    }
-    fn retire_files(&self, ids: &[FileId]) {
-        LsmAuthority::retire_files(self, ids);
-    }
-    fn level0_runs(&self, tree: Tree) -> usize {
-        LsmAuthority::level0_runs(self, tree)
-    }
-    fn index_upper_bytes(&self, index: nexdb_core::IndexId) -> Option<u64> {
-        let root = self.load();
-        let levels = root.version.get(Tree::Index(index))?;
-        Some((0..LEVELS - 1).map(|l| levels.level_bytes(l)).sum())
-    }
-    fn corruption(&self) -> Option<Error> {
-        LsmAuthority::corruption(self)
-    }
-    fn task_dead(&self) -> bool {
-        LsmAuthority::task_dead(self)
-    }
-    fn mark_task_dead(&self) {
-        LsmAuthority::mark_task_dead(self);
-    }
-    fn mark_explicit_idle(&self) {
-        LsmAuthority::mark_explicit_idle(self);
-    }
-    fn freeze(&self, at: Timestamp) -> bool {
-        LsmAuthority::freeze_at(self, at)
-    }
-    fn flush_step(
-        &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
-        task: bool,
-    ) -> Result<FlushStep> {
-        LsmAuthority::flush_step(self, manifest, task)
-    }
-    fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
-        LsmAuthority::flush_oldest(self, manifest)
-    }
-    fn flush_retry_at(&self) -> Option<MonoTime> {
-        LsmAuthority::flush_retry_at(self)
-    }
-    fn compact_step(
-        &self,
-        tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
-        task: bool,
-    ) -> Result<CompactStep> {
-        LsmAuthority::compact_step(self, tree, manifest, task)
-    }
-    fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
-        LsmAuthority::compaction_retry_at(self, tree)
-    }
-    fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
-        LsmAuthority::compact_all(self, manifest)
-    }
-    fn memtable_merge(&self) -> Option<MemMerge> {
-        LsmAuthority::memtable_merge(self)
-    }
-    fn install_memtable_merge(&self, merged: MemMerge) -> bool {
-        LsmAuthority::install_memtable_merge(self, merged)
-    }
-    fn spill(
-        &self,
-        manifest: &std::sync::Mutex<Checkpointer>,
-        allowed: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        LsmAuthority::spill(self, manifest, allowed)
-    }
-}

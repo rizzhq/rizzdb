@@ -11,7 +11,6 @@ use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, Lifec
 use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
 use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
-use crate::table::TableStorage;
 use crate::{
     CaptureProbeCell, CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters,
     RowStorage, SnapshotRegistry, Table, anatomy, columnar, conflict, index, loaded, locks, lsm,
@@ -293,7 +292,7 @@ impl EngineInner {
                 )
                 .with_batch(config.test.work_batch),
             );
-            let storage: std::sync::Arc<dyn TableStorage> = a.clone();
+            let storage = a.clone();
             return Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
                 config.test.read_faults.as_ref(),
                 &name,
@@ -373,7 +372,7 @@ impl EngineInner {
                     )?
                     .with_batch(config.test.work_batch),
                 );
-                let storage: std::sync::Arc<dyn TableStorage> = a.clone();
+                let storage = a.clone();
                 return Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
                     config.test.read_faults.as_ref(),
                     &def.name,

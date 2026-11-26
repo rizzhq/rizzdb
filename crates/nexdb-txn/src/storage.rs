@@ -4,7 +4,7 @@
 //! - **One storage task per LSM table** and one engine **checkpoint task** on the executor;
 //!   without an executor, `maintain()` runs one step of each and
 //!   [`EngineInner::maintain_storage`] runs steps until none has work. Storage work starts only
-//!   after recovery's re-persist (`TableStorage::start_storage`, asserted per step).
+//!   after recovery's re-persist (`LsmAuthority::start_storage`, asserted per step).
 //! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
 //!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
 //!   section); the WAL-retention rule (Phase 26, ADR 0037 decision 1: freeze an active
@@ -35,10 +35,10 @@ use nexdb_lsm::Tree;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
-use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
+use crate::lsm::{CompactStep, FlushStep, LsmAuthority, StorageView, retry_after};
 use crate::sync::{Condvar, Mutex};
 use crate::synchronous::WaitHistogram;
-use crate::table::{Table, TableStorage};
+use crate::table::Table;
 use crate::{EngineInner, locks};
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
@@ -393,7 +393,7 @@ fn nanos(d: Duration) -> u64 {
 impl EngineInner {
     /// The background storage of every table that has one (one store read hold, released on
     /// return).
-    pub(crate) fn storage_tables(&self) -> Vec<std::sync::Arc<dyn TableStorage>> {
+    pub(crate) fn storage_tables(&self) -> Vec<std::sync::Arc<LsmAuthority>> {
         self.catalog_snapshot()
             .tables
             .values()
@@ -402,7 +402,7 @@ impl EngineInner {
     }
 
     /// The background storage of `table`, if it has one.
-    pub(crate) fn storage_of(&self, table: TableId) -> Option<std::sync::Arc<dyn TableStorage>> {
+    pub(crate) fn storage_of(&self, table: TableId) -> Option<std::sync::Arc<LsmAuthority>> {
         self.catalog_snapshot()
             .tables
             .get(&table)
@@ -423,7 +423,7 @@ impl EngineInner {
     /// work. Errors are counted by the step (flush and compaction backoff, corrupt trees) and
     /// report no progress. A storage entry point (Phase 26, `crate::close`): `Done` after the
     /// close, and a step in flight at the close finishes before the WAL is sealed.
-    pub(crate) fn storage_step(&self, lsm: &dyn TableStorage) -> Step {
+    pub(crate) fn storage_step(&self, lsm: &LsmAuthority) -> Step {
         assert!(
             lsm.storage_started(),
             "engine bug: a storage step before recovery's re-persist"
@@ -437,7 +437,7 @@ impl EngineInner {
         }
     }
 
-    fn storage_step_inner(&self, lsm: &dyn TableStorage) -> Result<bool> {
+    fn storage_step_inner(&self, lsm: &LsmAuthority) -> Result<bool> {
         let config = *lsm.config();
         // (1) One step of the oldest frozen memtable's flush.
         if lsm.flush_step(&self.manifest, true)? != FlushStep::Nothing {
@@ -551,12 +551,12 @@ impl EngineInner {
     }
 
     /// A commit-section freeze of `lsm`'s active memtable (maintenance priority).
-    fn freeze_step(&self, lsm: &dyn TableStorage) -> bool {
+    fn freeze_step(&self, lsm: &LsmAuthority) -> bool {
         let Some(section) = self.maintenance_section() else {
             return false;
         };
         // Drained: every sequenced commit is published and applied (P6, P7).
-        lsm.freeze(self.drained_visible_ts(&section))
+        lsm.freeze_at(self.drained_visible_ts(&section))
     }
 
     /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
@@ -643,7 +643,7 @@ impl EngineInner {
         loop {
             let mut progress = false;
             for lsm in self.storage_tables() {
-                while self.storage_step(&*lsm) == Step::Progress {
+                while self.storage_step(&lsm) == Step::Progress {
                     progress = true;
                 }
             }
@@ -667,7 +667,7 @@ impl EngineInner {
             return false;
         };
         let mut any = false;
-        while self.storage_step(&*lsm) == Step::Progress {
+        while self.storage_step(&lsm) == Step::Progress {
             any = true;
         }
         any
@@ -689,7 +689,7 @@ impl EngineInner {
 
     /// The stall rule for a commit writing `lsm` (spec "Write stall"); corrupt tables are
     /// excluded from the global rule (review 13b-11).
-    fn stall_of(&self, lsm: &dyn TableStorage) -> Option<Stall> {
+    fn stall_of(&self, lsm: &LsmAuthority) -> Option<Stall> {
         let config = lsm.config();
         let view = lsm.storage_view();
         if view.corrupt {
@@ -927,7 +927,7 @@ impl EngineInner {
                 let Some(lsm) = self.storage_of(t) else {
                     return Ok(false);
                 };
-                let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&*lsm);
+                let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&lsm);
                 Ok(lsm.flush_oldest(&self.manifest)? || froze)
             }
         }

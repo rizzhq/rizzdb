@@ -23,8 +23,7 @@
 //! guard's leave check, so an excluded pin still reports `SnapshotTooOld` first), count it as a
 //! failed build attempt, end an index prune pass at it, or fail the checkpoint with it.
 
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nexdb_core::{
     Batch, ColumnId, Error, IndexDef, IndexId, Key, KeyRange, Result, Row, RowChunk, RowId,
@@ -34,14 +33,10 @@ use nexdb_core::{
 use crate::authority::{
     Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
 };
-use nexdb_log::Checkpointer;
-use nexdb_log::files::FileId;
-use nexdb_lsm::Tree;
 
 use crate::catalog::PruneStep;
-use crate::clock::MonoTime;
 use crate::locks::WORK_BOUND;
-use crate::lsm::{CompactStep, FlushStep, LsmConfig, LsmStatus, MemMerge, StorageView};
+use crate::lsm::LsmAuthority;
 
 /// Which columns a read returns (ADR 0024 decision 1).
 #[derive(Clone, Copy, Debug)]
@@ -585,8 +580,9 @@ pub trait TableProbe: Send + Sync {
         None
     }
 
-    /// The LSM test and measurement hooks; LSM tables only.
-    fn lsm(&self) -> Option<&dyn LsmProbe> {
+    /// The LSM table behind the engine's `lsm_*` test and measurement wrappers; LSM tables
+    /// only.
+    fn lsm(&self) -> Option<&LsmAuthority> {
         None
     }
 
@@ -607,131 +603,8 @@ pub struct SinkCalls {
     pub schema_changes: u64,
 }
 
-/// The LSM test and measurement hooks (the `Engine::lsm_*` targets). `#[doc(hidden)] pub`
-/// because [`TableProbe::lsm`] returns it; called only through the `Engine::lsm_*` wrappers.
-#[doc(hidden)]
-pub trait LsmProbe: Send + Sync {
-    /// Flushes the oldest frozen memtable to completion and installs it; whether there was
-    /// one.
-    ///
-    /// # Errors
-    ///
-    /// The flush's errors.
-    fn flush_oldest(&self, manifest: &Mutex<Checkpointer>) -> Result<bool>;
-
-    /// Runs one compaction of `tree` to completion; whether one was installed.
-    ///
-    /// # Errors
-    ///
-    /// The compaction's errors.
-    fn compact(&self, tree: Tree, manifest: &Mutex<Checkpointer>) -> Result<bool>;
-
-    /// Compacts every level-0 run of `tree` into level 1; whether one was installed.
-    ///
-    /// # Errors
-    ///
-    /// The compactions' errors; `Unsupported` with uninstalled runs.
-    fn compact_level0(&self, tree: Tree, manifest: &Mutex<Checkpointer>) -> Result<bool>;
-
-    /// The table's LSM counters.
-    fn status(&self) -> LsmStatus;
-
-    /// Phase 25 (item A0): the row tree's groups by entries, in powers of two (see
-    /// `Engine::lsm_group_histogram`).
-    ///
-    /// # Errors
-    ///
-    /// A read error of a block.
-    fn group_histogram(&self) -> Result<Vec<u64>>;
-
-    /// The row tree's runs in the published root, level 0 first (tests: the directory's
-    /// exactness, review of A3–A4 L1).
-    fn row_runs(&self) -> Vec<Arc<nexdb_lsm::RunHandle>>;
-
-    /// The table's trees, the row tree first (Phase 23 item 6a).
-    fn trees(&self) -> Vec<Tree>;
-
-    /// The run files the published root names.
-    fn run_ids(&self) -> BTreeSet<FileId>;
-
-    /// A hook run inside `installed` between the `Version` build and the root swap.
-    fn set_install_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>);
-
-    /// A hook run by every flush after its job finished, before its install.
-    fn set_flush_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>);
-}
-
 /// Phase 23: a backfill's sorted entries (entry key, owner), as a merge yields them.
 pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64)>> + Send>;
-
-/// The background storage of an LSM table (ADR 0024 decision 1; replaces the engine's typed
-/// registry of LSM handles). The methods are the LSM table's inherent methods of the same
-/// names, except `freeze`, which takes its timestamp.
-pub(crate) trait TableStorage: Send + Sync {
-    fn table(&self) -> TableId;
-    fn config(&self) -> &LsmConfig;
-    fn start_storage(&self);
-    fn storage_started(&self) -> bool;
-    fn storage_view(&self) -> StorageView;
-    /// The table's trees in list order, the row tree first (Phase 23 item 6a).
-    fn trees(&self) -> Vec<Tree>;
-    /// Level-0 runs of `tree` in the published root.
-    fn level0_runs(&self, tree: Tree) -> usize;
-    /// Phase 23: bytes of index `index`'s tree above its last level (`None`: no such tree).
-    fn index_upper_bytes(&self, index: IndexId) -> Option<u64>;
-    /// Phase 23: writes a backfill's sorted entries as runs at `t0` (`LsmAuthority`).
-    #[allow(clippy::too_many_arguments)]
-    fn backfill_write(
-        &self,
-        index: IndexId,
-        t0: Timestamp,
-        entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
-        split: bool,
-        manifest: &Mutex<Checkpointer>,
-        files: &mut Vec<FileId>,
-    ) -> Result<Vec<nexdb_log::manifest::RunRef>>;
-    /// Phase 23: merges a backfill's temporary runs.
-    fn backfill_merge(
-        &self,
-        index: IndexId,
-        spills: &[nexdb_log::manifest::RunRef],
-    ) -> Result<crate::table::BackfillEntries>;
-    /// Phase 23: installs a backfill's runs as the index tree's last level.
-    fn install_backfill(
-        &self,
-        index: IndexId,
-        t0: Timestamp,
-        runs: &[nexdb_log::manifest::RunRef],
-        manifest: &Mutex<Checkpointer>,
-    ) -> Result<bool>;
-    /// Phase 23: retires backfill files.
-    fn retire_files(&self, ids: &[FileId]);
-    fn corruption(&self) -> Option<nexdb_core::Error>;
-    fn task_dead(&self) -> bool;
-    fn mark_task_dead(&self);
-    /// Phase 26 (spec note 70): after an explicit flushing checkpoint, marks every tree without
-    /// traffic idle until its next flush, write or idle push-down from level 0.
-    fn mark_explicit_idle(&self);
-    /// Freezes a non-empty active memtable at `at` (the caller's drained `visible_ts`, from
-    /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
-    /// sequenced, unpublished commit at or below a later freeze point); whether it froze.
-    /// Called in a drained commit section.
-    fn freeze(&self, at: Timestamp) -> bool;
-    fn flush_step(&self, manifest: &Mutex<Checkpointer>, task: bool) -> Result<FlushStep>;
-    fn flush_oldest(&self, manifest: &Mutex<Checkpointer>) -> Result<bool>;
-    fn flush_retry_at(&self) -> Option<MonoTime>;
-    fn compact_step(
-        &self,
-        tree: Tree,
-        manifest: &Mutex<Checkpointer>,
-        task: bool,
-    ) -> Result<CompactStep>;
-    fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime>;
-    fn compact_all(&self, manifest: &Mutex<Checkpointer>) -> Result<()>;
-    fn memtable_merge(&self) -> Option<MemMerge>;
-    fn install_memtable_merge(&self, merged: MemMerge) -> bool;
-    fn spill(&self, manifest: &Mutex<Checkpointer>, allowed: &dyn Fn() -> bool) -> Result<()>;
-}
 
 /// [`TableProbe::latest`] of a table whose reads are `reader`: every live row's latest version
 /// at `applied_through`, in chunks of [`WORK_BOUND`].
@@ -771,8 +644,9 @@ pub(crate) struct Table {
     pub gc: Arc<dyn Gc>,
     /// Test and measurement probes.
     pub probe: Arc<dyn TableProbe>,
-    /// The background storage of an LSM table.
-    pub storage: Option<Arc<dyn TableStorage>>,
+    /// The background storage of an LSM table: the LSM table itself (ADR 0024 decision 1, as
+    /// amended in Phase 29a).
+    pub storage: Option<Arc<LsmAuthority>>,
     /// Phase 14's last-mutation timestamp: raised (`fetch_max`, Relaxed) by the publish step
     /// for each table a commit mutates and by the engine start after recovery; read by the
     /// checkpoint capture in a drained section, so exact there. A checkpoint raises a persisted
@@ -791,7 +665,7 @@ impl std::fmt::Debug for Table {
 
 impl Table {
     /// All trait objects from one implementation, and the table's background storage.
-    pub fn new<T>(id: TableId, a: Arc<T>, storage: Option<Arc<dyn TableStorage>>) -> Self
+    pub fn new<T>(id: TableId, a: Arc<T>, storage: Option<Arc<LsmAuthority>>) -> Self
     where
         T: TableReader + ApplySink + DurableComponent + Gc + TableProbe + 'static,
     {
