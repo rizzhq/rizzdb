@@ -1096,8 +1096,8 @@ fn a_manifest_of_another_format_is_refused_on_its_format_byte() {
 /// holds data is `ManifestMissing` at `open` (no per-format error any more) and
 /// `DatabaseExists` at `create`, and neither changes anything: a P0 checkpoint name above
 /// timestamp 0, a `.seg` leftover, a P0 segment (format byte 1) with frames or a torn first
-/// frame, a newer segment with data or header only, and a current segment whose frames are all
-/// of payload format 5, 7 or 255.
+/// frame, an older (2–5) or newer (7, 255) segment with data or header only, and a current
+/// segment whose frames are all of payload format 0–5, 7 or 255.
 #[test]
 fn a_manifestless_directory_that_holds_data_is_refused() {
     // The WAL of `history()` without its manifest; `f` makes the case of it.
@@ -1155,17 +1155,17 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             rewrite(vfs, &first, |data| data.truncate(16 + 5));
         }),
     ));
-    for format in [7u8, 255] {
+    for format in [2u8, 3, 4, 5, 7, 255] {
         cases.push((
-            format!("a newer segment {format} with data"),
+            format!("a segment of format {format} with data"),
             wal_case(&segment_format(format, false)),
         ));
         cases.push((
-            format!("a header-only newer segment {format}"),
+            format!("a header-only segment of format {format}"),
             wal_case(&segment_format(format, true)),
         ));
     }
-    for payload in [5u8, 7, 255] {
+    for payload in [0u8, 1, 2, 3, 4, 5, 7, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
             wal_case(&|vfs| {
@@ -1184,6 +1184,136 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             true,
         );
     }
+}
+
+/// A database of this binary with no commit: its only WAL segment is header-only (frameless).
+fn empty_database() -> SimVfs {
+    let vfs = SimVfs::new(1);
+    drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
+    vfs
+}
+
+/// `e` is `UnsupportedFormat` of `kind` naming `file`, with format byte `found`.
+fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
+    matches!(e, Error::UnsupportedFormat { file: f, kind: k, found: n, expected: 6 }
+        if f == file && *k == kind && *n == u32::from(found))
+}
+
+/// Phase 29a, the WAL rows under a current manifest (log level): the only (frameless) segment
+/// or a later one whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a
+/// segment whose byte 7 is 1 (header-only, or with frames), are `UnsupportedFormat` at `open`
+/// before anything is written, `DatabaseExists` at `create`, nothing changed; the last,
+/// frameless segment with byte 7 = 0 (invalid, zeros after the header) is a torn tail.
+#[test]
+fn a_segment_of_another_format_is_refused_under_a_manifest() {
+    let first = segment_name(Timestamp::new(1));
+    let later = segment_name(Timestamp::new(5));
+    let mut cases: Vec<(String, SimVfs, String, u8)> = Vec::new();
+    for found in [2u8, 3, 4, 5, 7, 255] {
+        let vfs = empty_database();
+        rewrite(&vfs, &first, |data| {
+            nexdb_log::testing::patch_segment_format(data, found);
+        });
+        cases.push((
+            format!("the only segment, format {found}"),
+            vfs,
+            first.clone(),
+            found,
+        ));
+        let vfs = current_fixture();
+        rewrite(&vfs, &later, |data| {
+            nexdb_log::testing::patch_segment_format(data, found);
+        });
+        cases.push((
+            format!("a later segment, format {found}"),
+            vfs,
+            later.clone(),
+            found,
+        ));
+    }
+    let vfs = empty_database();
+    rewrite(&vfs, &first, |data| data[7] = 1);
+    cases.push(("a header-only P0 segment".to_owned(), vfs, first.clone(), 1));
+    for name in [&first, &later] {
+        let vfs = current_fixture();
+        rewrite(&vfs, name, |data| data[7] = 1);
+        cases.push((
+            format!("{name} with frames, byte 7 = 1"),
+            vfs,
+            name.clone(),
+            1,
+        ));
+    }
+    for (case, vfs, file, found) in &cases {
+        assert_refused_by_both(
+            vfs,
+            case,
+            |e| unsupported(e, file, FormatKind::WalSegment, *found),
+            |e| matches!(e, Error::DatabaseExists),
+            true,
+        );
+    }
+    // The last, frameless segment with byte 7 = 0: a torn tail, as before.
+    let vfs = empty_database();
+    rewrite(&vfs, &first, |data| {
+        nexdb_log::testing::patch_segment_format(data, 0);
+    });
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &DurableState::default());
+    drop(db);
+    assert!(matches!(
+        MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)),
+        Err(Error::DatabaseExists)
+    ));
+}
+
+/// Phase 29a, the payload row under a current manifest (log level): one frame's payload format
+/// byte patched to 0–5, 7 or 255 (frame CRC recomputed), the first frame of a segment or the
+/// last frame of the last one, is `UnsupportedFormat` at `open` and `DatabaseExists` at
+/// `create`; no segment changes (the open may extend the lease first).
+#[test]
+fn a_record_payload_of_another_format_is_refused_under_a_manifest() {
+    let segments = list_segments(&current_fixture()).unwrap();
+    let last = segments.last().unwrap().1.clone();
+    for found in [0u8, 1, 2, 3, 4, 5, 7, 255] {
+        for (name, frame) in [(segment_name(Timestamp::new(5)), 0), (last.clone(), 1)] {
+            let vfs = current_fixture();
+            rewrite(&vfs, &name, |data| {
+                nexdb_log::testing::patch_payload_format(data, Some(frame), found);
+            });
+            assert_refused_by_both(
+                &vfs,
+                &format!("{name} frame {frame}, payload format {found}"),
+                |e| unsupported(e, &name, FormatKind::RecordPayload, found),
+                |e| matches!(e, Error::DatabaseExists),
+                false,
+            );
+        }
+    }
+}
+
+/// Without a manifest, a current header followed by zeros only holds no data, as before:
+/// `open` says `NotADatabase` and `create` deletes it.
+#[test]
+fn a_manifestless_header_followed_by_zeros_is_no_database() {
+    let vfs = empty_database();
+    let first = segment_name(Timestamp::new(1));
+    for name in vfs.list().unwrap() {
+        if name != first {
+            vfs.remove(&name).unwrap();
+        }
+    }
+    rewrite(&vfs, &first, |data| {
+        data.truncate(nexdb_log::wal::HEADER_LEN);
+        data.resize(4096, 0);
+    });
+    assert!(matches!(open(&vfs), Err(Error::NotADatabase)));
+    drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
+    assert_eq!(
+        list_segments(&vfs).unwrap().len(),
+        1,
+        "a new segment replaced it"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
