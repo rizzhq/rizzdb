@@ -1,7 +1,7 @@
 //! Phase 25 scan counters (Phase 25 spec, "Scan", the counter table; item A0): what a
-//! table-columns scan and its [`crate::BatchStream`] did, summed engine-wide into
-//! [`crate::LsmStats::scan`] (Relaxed, measurement only) and per query through
-//! [`capture_scan_stats`].
+//! table-columns scan and its batch stream (the engine's `BatchStream`) did, summed engine-wide
+//! into the engine's LSM statistics (`LsmStats::scan`; Relaxed, measurement only) and per query
+//! through [`capture_scan_stats`].
 //!
 //! Item A0 adds every counter on today's code, so each Phase 25a test that reads one fails on
 //! an assertion, not a compile error, at its item's parent commit (finding R2-L11). Today's
@@ -128,9 +128,9 @@ impl ScanStats {
     }
 }
 
-/// The engine-wide sums behind [`crate::LsmStats::scan`] (Relaxed; measurement only).
+/// The engine-wide sums behind the engine's `LsmStats::scan` (Relaxed; measurement only).
 #[derive(Debug)]
-pub(crate) struct ScanCounters([AtomicU64; ScanStats::FIELDS]);
+pub struct ScanCounters([AtomicU64; ScanStats::FIELDS]);
 
 impl Default for ScanCounters {
     fn default() -> Self {
@@ -140,7 +140,7 @@ impl Default for ScanCounters {
 
 impl ScanCounters {
     /// Adds one scan's or stream's counts, and records them in this thread's captures.
-    pub(crate) fn add(&self, s: &ScanStats) {
+    pub fn add(&self, s: &ScanStats) {
         for (c, v) in self.0.iter().zip(s.values()) {
             if v != 0 {
                 c.fetch_add(v, Ordering::Relaxed);
@@ -149,7 +149,8 @@ impl ScanCounters {
         record(s);
     }
 
-    pub(crate) fn snapshot(&self) -> ScanStats {
+    /// The sums so far (Relaxed loads).
+    pub fn snapshot(&self) -> ScanStats {
         ScanStats::from_values(std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed)))
     }
 }

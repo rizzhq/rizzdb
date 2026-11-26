@@ -50,7 +50,6 @@ pub mod registry;
 pub mod repr;
 mod retention;
 mod root;
-mod scan_stats;
 mod stats;
 mod storage;
 mod stream;
@@ -84,6 +83,7 @@ pub use facets::{BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, I
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
+pub use nexdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use ordered::IndexKeep;
 pub use pipeline::Durability;
 pub use registry::{
@@ -97,7 +97,6 @@ pub use root::Lifecycle;
 /// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
 /// callers of Phase 11 item 7).
 pub use root::Lifecycle as SyncLifecycle;
-pub use scan_stats::{ScanStats, capture_scan_stats};
 pub use storage::LsmStats;
 pub use stream::{Published, Subscription};
 pub use synchronous::{SyncStats, WaitHistogram};
