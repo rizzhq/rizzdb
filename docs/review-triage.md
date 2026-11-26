@@ -120,6 +120,7 @@ Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 | `workload_matches_the_shadow_oracle` depends on wall-clock time and failed on a reviewer's host | C | P3 / 30a |
 | `eshop_paced_analytics_skips_above_its_capacity` is load-sensitive: it failed in Phase 28's tiny-LSM full run under load (added 2026-11-26, row 88) | Phase 28 close | P3 / 30a |
 | `facets filtered_counts_over_an_index_built_online` is load-sensitive: it failed once in a fast-profile run under load and passed 9 of 9 alone (added 2026-11-26, row 94) | Phase 29a | P3 / 30a |
+| `a_failing_help_flush_is_retried_only_after_its_backoff` is load-sensitive: it failed under a host load of 13 and passed 40 of 40 alone before and after P3's changes (added 2026-11-26, row 96) | Phase 29a | P3 / 30a |
 | Gateway: a session shared across threads, no HTTP timeouts, token in `git clone` arguments, unpinned image | Ag | P3 / 30b |
 | Startup script: failures of the DuckDB side, `fio` and upload are swallowed; DuckDB download unverified | Ag | P3 / 30b |
 | The analytics cross-check compares three scalars by eye; "cold" Q2 and Q3 share Q1's cache | As, F, Ag2 | P3 / 30b |

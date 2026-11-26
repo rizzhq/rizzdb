@@ -868,3 +868,15 @@ of current behaviour deleted or weakened.** 4 minor, 5 nits.
 - **2026-11-26, a second load-sensitive test.** `facets filtered_counts_over_an_index_built_online::lsm`
   failed once in a `ci` run under host load (3.7 s) and passed 9 of 9 alone. It joins row 88's
   test in Phase 30a.
+
+- **2026-11-26, coordinator: the re-pin and a third load-sensitive test.**
+  - The re-pinned `PIN_LSM` is 238 (the smallest seed at or above the old 195 that satisfies
+    the test), not 192 (the first from 0, the file's older convention): a pin that moves
+    forward shows in the history that it was moved. Kept; the constant's comment says so.
+  - `a_failing_help_flush_is_retried_only_after_its_backoff` (`nexdb-txn`, `tests/lsm_storage.rs`)
+    failed in a fast-profile run of the item-10 work under a host load of 13 and passed 5 of 7
+    alone there. Run alone 40 times at the pre-P3 commit `9b9f1c0` and 40 times at `3b436f8`
+    with a load of 1.5–1.8: 40 of 40 at both. A load-sensitive test, not a regression; it
+    joins row 88's and row 94's tests in Phase 30a (row 96).
+  - The slow tier (the 56 tests the `ci` profile leaves out) passed 56 of 56 on the re-pinned
+    tree, so no other slow test moved between `1cbb8ea` and `main`.

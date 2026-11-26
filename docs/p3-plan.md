@@ -136,7 +136,8 @@ Each item is a failing test first, then the fix. The full list is in the
 - **Oracles and checks:** the model's `insert_as` skips the unique check; the differentials run
   once in `release`; a debug-mode recheck on ordered-index reads; cross-layer cases for float
   equality; the wall-clock-coupled `workload_matches_the_shadow_oracle` and the load-sensitive
-  `eshop_paced_analytics_skips_above_its_capacity` (row 88).
+  `eshop_paced_analytics_skips_above_its_capacity`, `filtered_counts_over_an_index_built_online`
+  and `a_failing_help_flush_is_retried_only_after_its_backoff` (rows 88, 94, 96).
 - **Planner:** two-sided range pushdown on column scans drops the second bound.
 
 ### Phase 30b — self-driving engine, benchmark harness and close measurement
