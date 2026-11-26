@@ -62,10 +62,10 @@ fn config() -> EngineConfig {
             ..DurableConfig::default()
         },
         lsm: LsmConfig {
-            memtable_bytes: Some(4 << 10),
             l0_trigger: 2,
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(4 << 10),
         test: TestHooks {
             work_batch: 16,
             ..TestHooks::default()

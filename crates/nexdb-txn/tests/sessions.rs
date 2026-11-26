@@ -156,10 +156,7 @@ fn close_iteration(executor: &Arc<ThreadExecutor>, seed: u64) {
             segment_size: 4 << 10,
             ..DurableConfig::default()
         },
-        lsm: LsmConfig {
-            memtable_bytes: Some(2 << 10),
-            ..LsmConfig::default()
-        },
+        lsm: LsmConfig::default().with_memtable_bytes(2 << 10),
         test: TestHooks {
             work_batch: 16,
             ..TestHooks::default()

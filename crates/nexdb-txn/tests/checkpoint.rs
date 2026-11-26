@@ -49,12 +49,12 @@ fn storage_config(storage: RowStorage) -> EngineConfig {
             let mut cfg = EngineConfig {
                 row_storage: storage,
                 lsm: nexdb_txn::LsmConfig {
-                    memtable_bytes: Some(1 << 10),
                     l0_trigger: 2,
                     l0_stop: 1_000,
                     max_frozen: 1_000,
                     ..nexdb_txn::LsmConfig::standard()
-                },
+                }
+                .with_memtable_bytes(1 << 10),
                 ..Default::default()
             };
             if storage == RowStorage::Column {

@@ -75,10 +75,10 @@ fn small() -> LsmConfig {
         block_bytes: 512,
         run_target_bytes: 8 << 10,
         level_base_bytes: 64 << 10,
-        memtable_bytes: Some(256 << 10),
         checkpoint_wal_bytes: C,
         ..LsmConfig::standard()
     }
+    .with_memtable_bytes(256 << 10)
 }
 
 fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
@@ -194,13 +194,13 @@ fn clock_run(storage: RowStorage, tick: Duration) -> [u64; 7] {
     let mut cfg = config(
         storage,
         LsmConfig {
-            memtable_bytes: Some(128 << 10),
             checkpoint_wal_bytes: 256 << 10,
             level_base_bytes: 256 << 10,
             run_target_bytes: 64 << 10,
             block_bytes: 1 << 10,
             ..LsmConfig::standard()
-        },
+        }
+        .with_memtable_bytes(128 << 10),
     );
     cfg.clock = clock.clone();
     let vfs = SimVfs::new(26);
@@ -578,9 +578,9 @@ fn delete_heavy_l0_terminates() {
 fn l0_trigger_one_compaction_ends() {
     let lsm = LsmConfig {
         l0_trigger: 1,
-        memtable_bytes: Some(1 << 20),
         ..LsmConfig::standard()
-    };
+    }
+    .with_memtable_bytes(1 << 20);
     let vfs = SimVfs::new(46);
     let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, lsm)).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();

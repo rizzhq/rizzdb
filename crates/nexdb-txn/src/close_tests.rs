@@ -85,9 +85,9 @@ fn config(memtable: usize) -> EngineConfig {
             run_target_bytes: 2_048,
             level_base_bytes: 4_096,
             l0_trigger: 2,
-            memtable_bytes: Some(memtable),
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(memtable),
         test: TestHooks {
             work_batch: 3,
             ..TestHooks::default()

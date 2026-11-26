@@ -494,6 +494,7 @@ impl Checkpointer {
     /// Closes the log, so the next install rolls (test support: the roll paths of the engine's
     /// fault tests; a closed log is otherwise only the state after open or a failure).
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn close_log(&mut self) {
         self.log = None;
     }

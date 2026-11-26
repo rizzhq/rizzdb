@@ -208,7 +208,6 @@ impl DeltaStore {
 
     /// The rows visible at `ts` (each row's newest version at or below `ts`, unless a
     /// delete), in `RowId` order (tests).
-    #[cfg(feature = "testing")]
     pub fn visible_at(&self, ts: Timestamp) -> Vec<(RowId, Vec<Value>)> {
         self.versions
             .iter()

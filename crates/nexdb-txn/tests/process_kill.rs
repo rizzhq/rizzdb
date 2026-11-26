@@ -57,14 +57,14 @@ fn config(storage: RowStorage) -> EngineConfig {
         },
         row_storage: storage,
         lsm: LsmConfig {
-            memtable_bytes: Some(4 << 10),
             run_target_bytes: 16 << 10,
             l0_trigger: 2,
             // Only column blocks read these.
             group_entries: [16, 16],
             group_bytes: [256, 256],
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(4 << 10),
         ..EngineConfig::default()
     }
 }

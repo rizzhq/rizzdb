@@ -406,7 +406,7 @@ fn scan_memory_is_bounded_with_deep_sources() {
     lsm.l0_trigger = 1_000;
     lsm.l0_stop = 1_000;
     lsm.max_frozen = 1_000;
-    lsm.memtable_bytes = Some(256 << 20);
+    lsm = lsm.with_memtable_bytes(256 << 20);
     let vfs = SimVfs::new(5);
     let cfg = config(RowStorage::Column, lsm);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
@@ -493,7 +493,7 @@ fn scan_memory_is_bounded_with_a_long_last_sequence() {
     lsm.l0_trigger = 1_000;
     lsm.l0_stop = 1_000;
     lsm.max_frozen = 1_000;
-    lsm.memtable_bytes = Some(256 << 20);
+    lsm = lsm.with_memtable_bytes(256 << 20);
     lsm.block_cache = false;
     let cfg = EngineConfig {
         // Batches smaller than a chunk, so batches are returned while the group is loaded.

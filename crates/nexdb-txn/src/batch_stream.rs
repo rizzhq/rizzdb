@@ -163,12 +163,14 @@ impl<'t> BatchStream<'t> {
     /// **Measurement only** (Phase 25 item A0, "the per-row `BatchStream::pull` cost"): a
     /// stream of `columns` of `t` whose cursor hands out `chunks` as they are, one per
     /// `next_chunk` call, each with its last row id as `examined_through`, so draining it
-    /// times the stream's own work without a storage read.
+    /// times the stream's own work without a storage read. With the `testing` feature only
+    /// (the `verify` bench's `scan-costs`).
     ///
     /// # Errors
     ///
     /// `UnknownTable`, `UnknownColumnName`.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn replay(
         txn: &'t Txn<'t>,
         t: TableId,
@@ -194,6 +196,7 @@ impl<'t> BatchStream<'t> {
     ///
     /// `UnknownTable`, `UnknownColumnName`.
     #[doc(hidden)]
+    #[cfg(feature = "testing")]
     pub fn replay_through(
         txn: &'t Txn<'t>,
         t: TableId,
@@ -383,8 +386,10 @@ impl Drop for BatchStream<'_> {
 }
 
 /// [`BatchStream::replay`]'s cursor: the given chunks, in order.
+#[cfg(feature = "testing")]
 struct Replay(VecDeque<(Batch, Option<RowId>)>);
 
+#[cfg(feature = "testing")]
 impl ChunkedRead for Replay {
     fn next_chunk(&mut self, max: usize) -> Result<crate::table::ReadChunk> {
         crate::chunked::check_chunk_max(max)?;

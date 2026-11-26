@@ -592,12 +592,12 @@ fn lsm_holds_bounded_with(block_cache: bool, storage: nexdb_txn::RowStorage) {
             run_target_bytes: 8 << 10,
             level_base_bytes: 16 << 10,
             l0_trigger: 2,
-            memtable_bytes: Some(16 << 10),
             block_cache,
             group_entries: [16, 16],
             group_bytes: [512, 512],
             ..LsmConfig::default()
-        },
+        }
+        .with_memtable_bytes(16 << 10),
         ..EngineConfig::default()
     };
     let vfs = SimVfs::new(9);
@@ -682,11 +682,11 @@ fn ddl_holds_are_bounded() {
                 run_target_bytes: 8 << 10,
                 level_base_bytes: 16 << 10,
                 l0_trigger: 2,
-                memtable_bytes: Some(16 << 10),
                 group_entries: [16, 16],
                 group_bytes: [512, 512],
                 ..LsmConfig::default()
-            },
+            }
+            .with_memtable_bytes(16 << 10),
             ..EngineConfig::default()
         };
         let vfs = SimVfs::new(10);
