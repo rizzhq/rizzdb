@@ -12,7 +12,7 @@
 //! **Steps** are bounded by one block: at most [`MAX_BLOCK_ENTRIES`] entries read and at most
 //! one output block written (a run's last block and its meta region count as that block).
 
-use nexdb_column::DeltaRoot;
+use crate::memtable::DeltaRoot;
 use nexdb_core::{Error, Result, TableId, Timestamp};
 use nexdb_log::Vfs;
 use nexdb_log::files::FileId;

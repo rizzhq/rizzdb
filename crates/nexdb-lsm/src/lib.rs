@@ -4,6 +4,9 @@
 //! leveled compaction. The crate knows no transactions, locks or pins: it reads
 //! immutable files and memtable roots and writes files; the authority in `nexdb-txn` owns
 //! publication and horizons.
+//!
+//! [`memtable`] is the delta log (ADR 0016), the row tree's memtable of every LSM table; until
+//! Phase 29b it was the crate `nexdb-column`.
 
 pub mod bloom;
 pub mod cache;
@@ -16,6 +19,7 @@ pub mod hash;
 pub mod iter;
 pub mod key;
 pub mod keylog;
+pub mod memtable;
 pub mod run;
 pub mod version;
 

@@ -306,17 +306,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nexdb-column"
-version = "0.0.0"
-dependencies = [
- "loom",
- "nexdb-column",
- "nexdb-core",
- "nexdb-model",
- "proptest",
-]
-
-[[package]]
 name = "nexdb-core"
 version = "0.0.0"
 dependencies = [
@@ -346,7 +335,6 @@ version = "0.0.0"
 dependencies = [
  "crc32c",
  "loom",
- "nexdb-column",
  "nexdb-core",
  "nexdb-log",
  "nexdb-lsm",
@@ -387,7 +375,6 @@ version = "0.0.0"
 dependencies = [
  "crc32c",
  "loom",
- "nexdb-column",
  "nexdb-core",
  "nexdb-log",
  "nexdb-lsm",

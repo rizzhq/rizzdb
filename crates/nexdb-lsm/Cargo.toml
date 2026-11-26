@@ -1,7 +1,7 @@
 [package]
 name = "nexdb-lsm"
 version = "0.0.0"
-description = "The LSM row store of NexDB (ADR 0014): key encoding, run files, Bloom filters, block cache, key log."
+description = "The LSM row store of NexDB (ADR 0014): key encoding, run files, Bloom filters, block cache, key log, and the delta log that is the memtable of every LSM table (ADR 0016, ADR 0035)."
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -9,14 +9,18 @@ publish.workspace = true
 [dependencies]
 nexdb-core.workspace = true
 nexdb-log.workspace = true
-nexdb-column.workspace = true
 crc32c.workspace = true
 
+# Phase 11, folded in from `nexdb-column` in Phase 29b: the delta log's atomics and set-once
+# slots (`memtable`) go through `memtable::sync`, so the loom models in `nexdb-txn` drive the
+# real log types.
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
 
-# Phase 29a (criterion 4): the test hooks (`set_fetch_search`, `rows_materialized`) are compiled
-# only with this feature; this crate's tests get it through the dev-dependency on itself.
+# Phase 29a (criterion 4): the test hooks (`set_fetch_search`, `rows_materialized`) and the
+# delta log's test oracle (`memtable::oracle`, the P0 delta store, folded in from `nexdb-column`
+# in Phase 29b) are compiled only with this feature; this crate's tests get it through the
+# dev-dependency on itself.
 [features]
 testing = []
 

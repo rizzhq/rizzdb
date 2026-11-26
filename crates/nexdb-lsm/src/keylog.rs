@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_column::{Arena, ArenaWriter, RunMergePolicy, SealStats};
+use crate::memtable::{Arena, ArenaWriter, RunMergePolicy, SealStats};
 use nexdb_core::Timestamp;
 
 /// The owner value of a tombstone.
@@ -369,7 +369,7 @@ impl KeyLogRoot {
     /// Heap bytes (Phase 13b: counted against the write buffer): the arena's slots, the keys
     /// (with their `Arc` headers) and the runs' entries. An estimate from slot sizes, O(runs).
     pub fn heap_bytes(&self) -> usize {
-        let slot = std::mem::size_of::<nexdb_column::SetOnce<KeyEntry>>();
+        let slot = std::mem::size_of::<crate::memtable::SetOnce<KeyEntry>>();
         let entry = std::mem::size_of::<KeyEntry>();
         let run_entries: usize = self.runs.iter().map(|r| r.len()).sum();
         self.log.chunks() * self.log.chunk_entries() * slot

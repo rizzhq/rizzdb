@@ -14,13 +14,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_column::{DeltaRoot, DeltaWriter, MemSchema};
 use nexdb_core::{DataType, Error, Row, RowId, TableId, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_log::files::FileId;
 use nexdb_log::manifest::{LsmTree, RunRef};
 use nexdb_lsm::compact::{at_base, droppable};
 use nexdb_lsm::key::row_key;
+use nexdb_lsm::memtable::{DeltaRoot, DeltaWriter, MemSchema};
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, KeyLogRoot, KeyLogWriter,
     LEVELS, LevelEdit, Levels, Mem, MergeCursor, Origin, Picker, RunCursor, RunHandle, RunOptions,

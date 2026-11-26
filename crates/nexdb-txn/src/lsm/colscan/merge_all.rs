@@ -9,11 +9,11 @@
 //! decision 8; since item A5 the cache holds chunks, not groups); a 13b entries run (an LSM
 //! table's) is read through its cached row-form block.
 
-use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
 use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec};
 use nexdb_lsm::group::RawGroup;
+use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 

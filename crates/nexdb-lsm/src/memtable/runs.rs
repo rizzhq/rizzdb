@@ -66,7 +66,7 @@ impl Default for RunMergePolicy {
     }
 }
 
-/// A run merged outside every lock, to install with [`crate::DeltaWriter::install_merged_run`].
+/// A run merged outside every lock, to install with [`crate::memtable::DeltaWriter::install_merged_run`].
 #[derive(Debug)]
 pub struct MergedRun {
     pub(crate) generation: u64,
