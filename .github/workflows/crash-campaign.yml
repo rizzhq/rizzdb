@@ -16,6 +16,12 @@ env:
 jobs:
   campaign:
     runs-on: ubuntu-latest
+    # 60 minutes: the build (cold cache, release-checked: about 15 minutes at most) plus 300
+    # runs at about 1.7 s each (496 s for 300 runs measured on 4 vCPUs, Phase 28 log) is about
+    # 25 minutes. A hanging run is stopped after CRASH_CAMPAIGN_TIMEOUT (600 s) and counted as
+    # failed ("timed out"), so up to 3 hanging runs fit (25 + 3 x 10 = 55 minutes); with more,
+    # the job timeout ends the campaign, and the uploaded summary.txt (rewritten after every
+    # seed, status "in progress") still names the runs that failed so far.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +32,7 @@ jobs:
         run: scripts/crash-campaign.sh "$FIRST_SEED" target/crash-campaign
         env:
           FIRST_SEED: ${{ inputs.first_seed }}
+          CRASH_CAMPAIGN_TIMEOUT: "600"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
