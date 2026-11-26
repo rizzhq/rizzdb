@@ -257,6 +257,21 @@ pub enum Error {
         /// What is not supported.
         message: String,
     },
+    /// Phase 29a: a file of a format this binary does not read, older or newer (ADR 0018 and
+    /// 0036 as amended: one check per kind, on the format byte; an older format is never a
+    /// fallback and never a leftover). The file itself was not modified. (For
+    /// [`FormatKind::RecordPayload`], recovery may already have extended the manifest's lease.)
+    #[error("{file}: {kind} format {found}, this binary reads format {expected} only")]
+    UnsupportedFormat {
+        /// The file.
+        file: String,
+        /// What kind of format.
+        kind: FormatKind,
+        /// The format byte found.
+        found: u32,
+        /// The format this binary reads.
+        expected: u32,
+    },
     /// A write in a read-only transaction (ADR 0017: the kind is fixed at begin). Raised at
     /// operation time; nothing is buffered.
     #[error("write in a read-only transaction")]
@@ -277,6 +292,27 @@ pub enum Error {
         /// The column.
         column: ColumnId,
     },
+}
+
+/// The kind of format an [`Error::UnsupportedFormat`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormatKind {
+    /// A manifest file (the format byte of its magic).
+    Manifest,
+    /// A WAL segment (the format byte of its header).
+    WalSegment,
+    /// A WAL record payload (its first byte).
+    RecordPayload,
+}
+
+impl std::fmt::Display for FormatKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FormatKind::Manifest => "manifest",
+            FormatKind::WalSegment => "WAL segment",
+            FormatKind::RecordPayload => "WAL record payload",
+        })
+    }
 }
 
 /// What a [`Error::WriteConflict`] conflicted on.

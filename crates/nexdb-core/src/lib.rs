@@ -15,7 +15,7 @@ pub mod value;
 pub use bands::{Bands, MAX_BAND_BOUNDS};
 pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
 pub use chunk::RowChunk;
-pub use error::{ConflictTarget, Error, Result};
+pub use error::{ConflictTarget, Error, FormatKind, Result};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, RowId, Snapshot, SnapshotInterval, TableId, Timestamp, TxnId,
 };
