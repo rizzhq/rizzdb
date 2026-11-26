@@ -82,8 +82,9 @@ reasoning.
 
 - **Specs and ADRs** are drafted and reviewed by the strongest model available.
 - **Implementation** may use a cheaper model, working from the approved spec.
-- **Code review** is done by a fresh agent on a different model than the one that wrote the code,
-  given the commit range, the spec, the relevant ADRs and the README invariants.
+- **Code review** is done by a fresh agent, given the commit range, the spec, the relevant ADRs
+  and the README invariants but not the author's reasoning. It may run on the same model as the
+  author (P2 decision log row 73).
 - **Milestone reviews** are run by several independent reviewers that do not read each other's
   reports (`docs/reviews/`).
 

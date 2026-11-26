@@ -1,9 +1,8 @@
 # P3 plan — consolidation
 
-- **Status:** Draft (2026-11-26). The milestone and its three blocks are decided by the user (P2
-  decision log row 66), as are its delegation and the placement of settle points and the facade
-  (rows 69–71). The other items inside Phases 29 and 30 are **proposals** until the phase's spec
-  is approved.
+- **Status:** Approved by the user (2026-11-26, P2 decision log rows 66, 69–71, 73–75): the
+  milestone and its three blocks, the exit criteria, delegation, model roles and budget. Not
+  started. The items inside Phases 29 and 30 are settled in each phase's spec.
 - **Numbering:** this milestone was inserted after the post-P2 reviews. The former P3 (query
   engine and server) is now [P4](p4-plan.md) with Phases 31–38; replication and partitions are P5.
 - **Inputs:** the five independent reviews in `docs/reviews/` (2026-11-25),
@@ -30,7 +29,7 @@ against, something that can be operated.
   logic change, so the diff reviews as a move.
 - **Short specs.** Each phase spec stays under about 600 lines (see Phase 28).
 
-## Exit criteria (proposals)
+## Exit criteria (accepted by the user, row 74)
 
 1. **Independent gate:** CI runs on every code push within the free Actions minutes, and the full
    matrix runs at least at every phase close; the documents say which gate a claim rests on.
@@ -136,7 +135,12 @@ histories, crashes during group commit with several writers, decoder fuzzing). T
 items before the server. A specification language is reconsidered for replication (P5), where
 the protocol is new and distributed.
 
-## Open questions
+## Review findings
 
-1. **Budget:** the close measurement is one launch of about the cost of a P2 run; under P4's
-   decided limits (row 65) or its own? Until decided, row 65's per-launch limit applies.
+Every finding of the five post-P2 reviews is placed in [review-triage.md](review-triage.md)
+(a proposal until the user accepts it). Its rows for Phases 28–30 extend the lists above.
+
+## Budget
+
+The close measurement is one launch under the limits decided for P4 (≤ ≈ $5 per launch, within
+P4's ≤ ≈ $15 total; rows 65, 75).
