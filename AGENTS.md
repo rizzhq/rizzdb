@@ -22,6 +22,8 @@
 ## Commands
 
 Setup (once): `cargo install cargo-nextest --locked`. The toolchain is pinned in `rust-toolchain.toml`.
+For the script lint: `pip install ruff shellcheck-py` (`shellcheck` is missing in the cloud
+environment: there `CHECK_SCRIPTS_SKIP_SHELLCHECK=1`, and claims say "shellcheck not run").
 
 Before every push (a few minutes; CI runs the same on code pushes):
 
@@ -44,5 +46,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 NEXDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
 NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
 ```
+
+When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -n`, `shellcheck`,
+`ruff`, `py_compile`).
 
 Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.

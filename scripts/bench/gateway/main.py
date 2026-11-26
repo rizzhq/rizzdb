@@ -168,7 +168,7 @@ def create_run():
         active = [i for i in bench_instances() if i["status"] not in ("TERMINATED",)]
         if len(active) >= MAX_ACTIVE:
             return jsonify(error="too many active VMs", active=[i["name"] for i in active]), 409
-        today = datetime.date.today().isoformat()
+        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
         launched, _ = objects(f"gw/launches/{today}/")
         if len(launched) >= MAX_PER_DAY:
             return jsonify(error=f"daily launch limit {MAX_PER_DAY} reached"), 429
@@ -212,8 +212,8 @@ def create_run():
         r = http.post(f"{COMPUTE}/instances", json=instance)
         if r.status_code >= 300:
             return jsonify(error="compute API", detail=r.json()), 502
-        write_object(f"gw/launches/{today}/{run}",
-                     f"{commit} {suite} {machine} {datetime.datetime.utcnow().isoformat()}Z")
+        at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
+        write_object(f"gw/launches/{today}/{run}", f"{commit} {suite} {machine} {at}Z")
     return jsonify(run=run, instance=name, machine=machine, suite=suite, commit=commit), 202
 
 
