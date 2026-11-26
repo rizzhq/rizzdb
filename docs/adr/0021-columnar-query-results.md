@@ -1,6 +1,7 @@
 # 0021. Columnar query results
 
 - **Status:** Accepted (2026-11-03, with the [Phase 12 spec](../specs/phase-12-columnar-results.md); agent judgment, P1 delegated by the user 2026-11-02)
+- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.7; P0 review decision 1)
 - **Related:** amends ADR 0009

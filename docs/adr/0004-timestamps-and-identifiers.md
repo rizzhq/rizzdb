@@ -1,6 +1,8 @@
 # 0004. Timestamps and identifiers
 
 - **Status:** Accepted (2026-10-31, with the Phase 0 spec)
+- **Audit (2026-11-26):** Amended by ADR 0018, 0025. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0
 - **Related:** ADR 0002, ADR 0003, README invariant 4, README "Logical identity and MVCC"
@@ -54,3 +56,12 @@ in Phase 0.
 - Changing to HLC timestamps later changes how timestamps are produced, not the visibility
   rule.
 - Allocated but never committed sequences (aborted inserts) leave gaps. That is fine.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- `RowId` is `{ sequence: u64 }`, 8 bytes, allocated per table; `PartitionId` is deleted until partitions exist (ADR 0025 decision 5).
+- `next_sequence` is stored in each table's manifest component and `next_txn_id` in the system component, not in one checkpoint (ADR 0018).
+- Still holds: the `Timestamp`, `TxnId` and `CatalogVersion` newtypes and `Snapshot { read_ts, catalog_version }`.

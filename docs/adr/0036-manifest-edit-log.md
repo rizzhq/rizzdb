@@ -1,6 +1,7 @@
 # 0036. The manifest as an edit log
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
+- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code (decisions 4–6 were not traced line by line).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0012 ("Manifest") and ADR 0018 ("Manifest v2 and components", the

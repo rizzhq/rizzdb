@@ -1,6 +1,8 @@
 # 0027. Partial-column update records
 
 - **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
+- **Audit (2026-11-26):** Amended by ADR 0029, 0031, 0033, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
@@ -97,3 +99,13 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
 - A persisted projection is rebuilt instead of replayed when a patch reaches it in a
   derived-only record; this goes away with projections in Phase 25.
 - Memtables and runs still hold full rows, so write amplification below the WAL is unchanged.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- A patch that names an indexed column dirties the row only when the indexed code changes, per position (ADR 0031 decision 1, ADR 0033).
+- The projection parts of decision 4 are removed (ADR 0035).
+- The WAL payload format is 6, not 3; the op tag is unchanged.
+- `Applied` also carries the index deltas (ADR 0029 decision 5).

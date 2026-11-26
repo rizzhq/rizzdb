@@ -1,6 +1,8 @@
 # 0013. Authority interface and per-table storage
 
 - **Status:** Accepted (2026-11-02, with the Phase 8 spec)
+- **Audit (2026-11-26):** Superseded in part by ADR 0024; amended by ADR 0025. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 sections 8.1, 8.3)
 - **Related:** supersedes ADR 0001; ADR 0002, 0005, 0012; README invariants 1, 3, 4, 5
@@ -63,3 +65,14 @@ authority implements it for column-format runs. `AccessPath::TableColumns` force
 table storage, `TableStorage::Column` (catalog tag 3), is an LSM table with column-format row
 runs (ADR 0015 as rewritten); like LSM tables it is `Unsupported` in an engine configured for
 references only.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The single `Authority` trait is replaced by `TableReader`, `ApplySink`, `DurableComponent` and `Gc`, plus `TableStorage` and the probes (ADR 0024 decision 1).
+- A commit reaches only the tables it touches; the coverage upper bound is the engine's `visible_ts`, not each authority's `applied_through` (ADR 0024 decision 3).
+- Storage is chosen from `EngineConfig` (`RowStorage::{Lsm, Reference, Column}`, `column_primary_tables`), not by `storage = 'row' | 'columnar'` in the definition.
+- `Authority::column_scan` is `TableReader::scan` with a projection. Keys are encoded `Key`s and `PartitionId` is removed (ADR 0025).
+- Still holds: one authority per table, conflicts through the recent-change table, the reference authority as the oracle.

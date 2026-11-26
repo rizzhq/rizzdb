@@ -1,6 +1,8 @@
 # 0022. Persisted secondary representations
 
 - **Status:** Accepted (2026-11-03, with the Phase 14 spec, amendments below)
+- **Audit (2026-11-26):** Superseded in part by ADR 0035; amended by ADR 0033. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6; prototype plan sections 1.1 and 7)
 - **Related:** amends ADR 0002, 0007, 0008, 0012; ADR 0018
@@ -71,3 +73,12 @@ decided by agent judgment, delegated 2026-11-02):
 7. **Resident in P1** (decision 2); the segment format is pageable; paging is later.
 8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
    portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR 0020).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Column projections as manifest components with `<id>.seg` files are deleted; the manifest refuses the retired representation kind (ADR 0035 decisions 1 and 5).
+- The index file is body version 2 with one section per position (ADR 0033).
+- Still holds for bitmap indexes: a manifest component with its own `replay_from`, `rebuild-required`, the rewrite rule, and load, exact replay and settle at open.

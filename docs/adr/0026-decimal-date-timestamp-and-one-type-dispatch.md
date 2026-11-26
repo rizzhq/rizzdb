@@ -1,6 +1,8 @@
 # 0026. Decimal, date and timestamp types, and one type-dispatch point
 
 - **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
+- **Audit (2026-11-26):** Amended by ADR 0029, 0033, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
@@ -99,3 +101,11 @@ edits per type and eight places to get wrong (architecture review P7).
 - Query literals must be built at the column's scale (`Decimal::parse("12.50", 2)`); P3's SQL
   layer will add casts.
 - The column-primary scan and the kernels handle money and time at the cost of `Int64`.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Decision 6 (resident projections reject the three types) is moot: projections are removed (ADR 0035).
+- The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others (ADR 0033 decision 3, ADR 0029).

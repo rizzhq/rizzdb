@@ -1,6 +1,8 @@
 # 0032. Filtered facet counts and bitmap selection in the planner
 
 - **Status:** Accepted (Phase 24, 2026-11-18, after two review rounds of the spec)
+- **Audit (2026-11-26):** Amended by ADR 0033, 0035 and P2 decision log rows 33(c), 59. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24-facets-v2
 - **Related:** ADR 0008 (superset with recheck), ADR 0031 (dirty on change), ADR 0024
@@ -86,3 +88,12 @@ scan by selectivity) has been open since P0.
   rule keeps precedence; both are accepted until P3's statistics.
 - Revisit the two fractions with statistics in P3, and when Phase 25's scan changes the column
   path's cost per row.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35 in Phase 25a, P2 decision log rows 33(c) and 59); `BITMAP_MAX_FRACTION_ROW` stays 0.7. The 50 % column lookup misses its 1.25 × gate (rows 34(b), 40(c), 59); a cost-based choice is a P4 item.
+- There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` (ADR 0035 decision 6).
+- "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index (ADR 0033).

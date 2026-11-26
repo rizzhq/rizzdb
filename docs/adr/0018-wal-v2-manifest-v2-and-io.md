@@ -1,6 +1,8 @@
 # 0018. WAL format 2, manifest v2 and storage I/O
 
 - **Status:** Accepted (WAL format 2 and storage I/O parts with the Phase 9 spec; manifest part with the Phase 13a spec, 2026-11-03, amendments below)
+- **Audit (2026-11-26):** Superseded in part by ADR 0023, 0036; amended by ADR 0029, 0035, 0038. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6, questions 6 and 10)
 - **Related:** amends ADR 0002, 0011, 0012
@@ -201,3 +203,15 @@ decision log row 22).
   The scan itself is attempted once (Phase 25a review of items A1–A2, M1): a failed delete drops
   the remaining names, which the next recovery reports again, and does not suspend the general
   deletions, since the frozen names belong to no manifest a restart could choose.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The engine writes and reads only WAL segment format 6 and payload format 6; formats 1–5 are refused; the frame header adds `synced_through` (ADR 0023 decision 5).
+- Manifest v2 with full-snapshot manifests and "no edit log" is replaced by the manifest v8 edit log; v2–v7 are refused (ADR 0036).
+- Persisted representation components are bitmap indexes only; ordered indexes live in the table component (ADR 0035, ADR 0029 decision 1).
+- Runtime cleanup removes manifests first and does not list the directory (ADR 0036 decisions 2 and 6).
+- The `Vfs` also has the lock, `exists`, export and preallocation (ADR 0038).
+- Still holds: components with `replay_from`, the `next_file_id` lease, the recovery steps, no `mmap`, the decoded-block cache.

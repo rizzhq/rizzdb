@@ -1,6 +1,8 @@
 # 0029. Ordered secondary indexes as trees of the table
 
 - **Status:** Accepted (2026-11-16, with the Phase 23 spec after two agent review rounds;
+- **Audit (2026-11-26):** Amended (context only) by ADR 0033. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
@@ -146,3 +148,10 @@ table, in the same apply as the key tree.
   `SchemaChanged` (the `index_version` rule).
 - The query planner can push an equality prefix plus one range of an index into a key range.
   The same rule for composite primary keys stays out of Phase 23 (a Phase 24 follow-up).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The Context's "bitmap indexes of one NOT NULL column" is outdated: 1–16 positions (ADR 0033). The Decision is unchanged.

@@ -65,8 +65,9 @@ RocksDB, arrow-rs, sqlparser-rs, sqllogictest-rs and pgwire.
 Done on 2026-11-26 (row 72): the development process rewritten for delegation
 ([process](development-process.md), with a table of what P2 taught us): two-tier definition of
 done, spec size and phase logs, review rules, cut rules, stop rules and the phase-close report,
-model roles, the suggestion box (`docs/suggestions.md`), the ADR lifecycle. The ADR audit (every
-ADR checked against the code, headers and index updated) is in progress.
+model roles, the suggestion box (`docs/suggestions.md`), the ADR lifecycle. The ADR audit is done:
+all 40 ADRs checked against the code, 35 with an amendments section, the
+[index](adr/README.md) updated.
 
 Remaining:
 

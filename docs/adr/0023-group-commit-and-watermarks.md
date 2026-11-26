@@ -1,6 +1,8 @@
 # 0023. Group commit, three watermarks and an ordered publish stage
 
 - **Status:** Accepted (2026-11-14, Phase 20 spec; agent judgment under the P2 delegation)
+- **Audit (2026-11-26):** Amended by ADR 0024, 0035, 0039. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-14
 - **Phase / spec:** phase-20-commit-pipeline
 - **Related:** ADR 0002 (WAL), ADR 0005 (snapshot isolation), ADR 0016 (synchronous
@@ -213,3 +215,14 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
    handles share one open file description, so a concurrent `fdatasync` could succeed after
    another consumed the error. A drainer or rollover holding the commit section may wait for
    one in-progress sync there.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The WAL segment format and the payload format are 6, not 3; frames keep `synced_through` and formats 2–5 are refused.
+- Publish applies only the tables a commit touched, not every authority (ADR 0024 decision 3).
+- `Closed` is also checked in the section before a timestamp is assigned, and the WAL seal is part of the close (ADR 0039 decision 3).
+- The drain list's "projection installs" are gone (ADR 0035).
+- Checked and unchanged: `Txn::prepare` runs outside the commit section; the record's byte encoding and size check run inside it, as decision 2.2 says.

@@ -1,6 +1,8 @@
 # 0038. A directory lock and a link-or-copy export in the `Vfs`
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review round 1, 2026-11-22)
+- **Audit (2026-11-26):** Superseded in part: the hard-link export (decision 3) was cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
@@ -82,3 +84,11 @@ checkpoint links immutable files and copies the rest, falling back to copies whe
   limit. The process-wide set covers only the same process.
 - Rust opens files with `O_CLOEXEC`, so the lock does not pass through `exec`. A `fork` without
   `exec` shares the open file description, and with it the lock; NexDB never forks.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- **Cut:** `StdVfs::export` does not hard-link. Every `Vfs` copies in every mode; `ExportMode::LinkOrCopy`, `Exported::Linked` and `Vfs::local_dir` remain as unused vestiges, to be removed in P3 Phase 29. Exported files never share inodes (P2 decision log rows 41, 60; the link returns with replication in P5 if seeding needs it, row 63).
+- Still holds: the directory lock (`flock` plus a process-wide path set) and `exists`.

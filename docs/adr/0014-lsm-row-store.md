@@ -1,6 +1,8 @@
 # 0014. LSM tree for the row-primary store
 
 - **Status:** Accepted (2026-11-03, with the Phase 13b spec, amendments below)
+- **Audit (2026-11-26):** Amended by ADR 0025, 0029, 0034, 0036, 0037. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.2, question 1)
 - **Related:** ADR 0002, 0013, 0015, 0018; README open question 1
@@ -164,3 +166,14 @@ spec](../specs/phase-26-operations-base.md), "Freeze and level-0 rules"):
 - **Decision 9, flushes.** The 60 s age rule is deleted: memtables are frozen when full, by the
   budget rule, or once `checkpoint_wal_bytes` of WAL was appended since their first entry (the
   WAL-retention rule). No storage decision reads the clock.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- A table has one more tree per ordered index, besides the row and key trees (ADR 0029 decisions 1–2).
+- Keys are memcomparable `Key`s with an 8-byte `RowId` (ADR 0025).
+- The L0 run-count trigger and the 60 s age flush are replaced by a byte rule with `l0_overlap_ratio` and tiered intra-L0 merges, with no clock (ADR 0037).
+- A compaction installs by an appended manifest edit, not a manifest switch (ADR 0036 decision 2).
+- Column block format 1 is refused; format 2 uses row groups (ADR 0034 decision 1).

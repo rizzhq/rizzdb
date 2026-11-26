@@ -1,6 +1,8 @@
 # 0030. Online index build, and dropping indexes and projections
 
 - **Status:** Accepted (2026-11-16, with the Phase 23 spec after two agent review rounds;
+- **Audit (2026-11-26):** Superseded in part by ADR 0035; amended (P2 decision log row 17). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
@@ -123,3 +125,12 @@ review). Phase 25 retires projections, so it needs a way to remove them.
   Phase 25's retirement of projections uses `drop_projection`.
 - A build that cannot finish (for example, an `Io` error in its scan) leaves the index
   `Building` and retries with the storage task's backoff. It never blocks commits.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- `drop_projection`, `DropProjection` and the projection half of `ColumnInUse` (decision 7) are deleted; only `drop_index` remains (ADR 0035 decisions 1 and 5).
+- The build is an engine-side state machine with its own task (`StorageTask::Build`, `build_step`), not a maintenance step of the table (P2 decision log row 17).
+- Before the install, a flushing checkpoint raises the table's `replay_from` to `T0` (ADR 0037 implementation note).

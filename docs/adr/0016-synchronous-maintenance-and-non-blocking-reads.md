@@ -1,6 +1,8 @@
 # 0016. Synchronous maintenance of cheap representations and non-blocking reads
 
 - **Status:** Accepted (2026-11-03, with the Phase 11 spec, amendments below)
+- **Audit (2026-11-26):** Amended by ADR 0023, 0024, 0029, 0030, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.4, question 5)
 - **Related:** amends ADR 0003, 0006, 0007, 0008; README invariants 2, 5, 7
@@ -119,3 +121,14 @@ A representation loaded from its persisted component at recovery is attached at 
 the first commit, without the handover (amendment 7's lifecycle gains `Attached` at open); the
 handover stays the path for new and rebuilt representations ([Phase 14
 spec](../specs/phase-14-persisted-representations.md), ADR 0022 amendment 6).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Projections are removed, so bitmap indexes are the only synchronous representation; generation swaps and followers are deleted (ADR 0035 decisions 1 and 4).
+- Coverage's upper bound is `visible_ts` while attached, not the representation's own `applied_through`; only writers of touched tables apply (ADR 0024 decision 5).
+- The commit section no longer spans the WAL sync: a sequence step and a publish step, with the sync outside (ADR 0023).
+- Not every expensive index is an asynchronous representation: ordered indexes are authority trees with an online backfill (ADR 0029 decision 1, ADR 0030).
+- Still holds: `catch_unwind` per apply, the lifecycle states, the handover, the work bound of 1 024.

@@ -1,6 +1,8 @@
 # 0039. Owned sessions and the engine's close
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
+- **Audit (2026-11-26):** Superseded in part: `Session::read_at`, `Session::sync` and the `sealed` flag were cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0003 (single commit sequencer), ADR 0017 (pin age limits), ADR 0019 (lock
@@ -80,3 +82,13 @@ holds `Arc`s (`registry.rs:203-210`), and so does the catalog snapshot.
 - `BatchStream<'t>` still borrows its transaction. An owned stream is P3 server work.
 - A loom model of commit against close, in a `*_loom` module, joins the definition of done.
   A stress test covers a committer stalled at the close.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- **Cut:** `Session` offers only `begin`, `begin_read_only` and `is_closed`; `read_at` and `sync` (decision 2) do not exist (P2 decision log rows 41, 60; they return with the server in P4 Phase 37).
+- **Cut:** `CloseState` has `closed` and `gate` only; there is no `sealed` flag (decision 3).
+- Close runs only in `Drop` and discards a seal error; a fallible `Engine::close` is a P3 Phase 30 item.
+- Still holds: `EngineRef`, `OwnedTxn`, the storage-gate close barrier.

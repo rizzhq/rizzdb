@@ -1,6 +1,8 @@
 # 0019. Lock-hold invariant
 
 - **Status:** Accepted (2026-11-02, with the Phase 10 spec, amendments below)
+- **Audit (2026-11-26):** Amended by ADR 0034, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.5, question 4)
 - **Related:** ADR 0003, 0016; P0 finding F3
@@ -115,3 +117,11 @@ ADR 0034 changes two of the work items listed under "Decision"
 - **Read holds.** A column-primary scan's chunk under the transaction's read guard examines at
   most `work_batch` units. A unit is one row chain, or one group skipped whole by its zone. A
   skip reads no chunk, so its cost per unit is constant.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The `Projection` hold class and the commit-section installs for the follower tail, tail seal and run merge are deleted with projections; the handover tail and the prune install remain (ADR 0035 decision 4).
+- Compaction steps are group steps for format-2 runs; segment builds are gone (noted below, Phase 25a).

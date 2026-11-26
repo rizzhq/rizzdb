@@ -1,6 +1,8 @@
 # 0009. Own lightweight batch type; Arrow and DataFusion later
 
 - **Status:** Accepted (2026-11-01, with the Phase 4 spec)
+- **Audit (2026-11-26):** Amended by ADR 0021, 0026; two points differ from the code. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0 (type), phase-6 (operators)
 - **Related:** ADR 0010, README "Query engine", README open question 9
@@ -50,3 +52,13 @@ their own memory model, and P0 needs only a handful of operators.
   list of result batches, typed `Column`s **without `row_ids`** (projections and aggregates
   have no row identity). "Every batch carries `row_ids`" now applies to scan batches only;
   `Batch` and the `Reader` trait are unchanged.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- `ColumnVec` is the physical vector; `Column` carries the logical `data_type`, and `ColumnVec::Int64` also holds decimal units, days and microseconds (ADR 0026 decision 4).
+- **Differs from the code, with no later decision:** the "separate validity bitmap" is `Column.validity: Vec<bool>`, one byte per slot.
+- **Consequence:** conversion to Arrow is not mechanical as stated; validity needs packing and the logical type sits outside the vector. Whether Arrow is offered is an open P4 question (P2 decision log row 64).
+- Still holds: no Arrow or DataFusion dependency; `Batch { row_ids, columns }`.

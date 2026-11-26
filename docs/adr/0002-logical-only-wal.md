@@ -1,6 +1,8 @@
 # 0002. Logical-only WAL with checksummed commit records
 
 - **Status:** Accepted (2026-10-31, with the Phase 1 spec)
+- **Audit (2026-11-26):** Amended by ADR 0018, 0022, 0023, 0027, 0036. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
 - **Related:** ADR 0001, ADR 0003, ADR 0004, ADR 0011, ADR 0012, README invariants 2 and 3, README open question 2
@@ -109,3 +111,15 @@ plan](../p2-plan.md), "Decisions"; [Phase 19 spec](../specs/phase-19-engine-deco
 A database holding them is refused with `Unsupported` naming the file and its format, and
 `create` refuses its directory; no file is removed. The record layout and recovery rules of this
 ADR hold for format 2 as ADR 0018 amends them.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Update records: besides full after-images there is a partial-column record, `MutationOp::Patch { base_ts, slots }` (ADR 0027).
+- Framing: segments have a salted header and frames carry `synced_through`; the segment format is 6 (`SEGMENT_FORMAT`) and older formats are refused (ADR 0018, ADR 0023 decision 5).
+- A valid frame after an invalid one is no longer always corruption: it is accepted as a torn group when `synced_through` allows it (ADR 0023 decision 5).
+- One full checkpoint with replay from `checkpoint_ts + 1` is replaced by per-component `replay_from` in the manifest (ADR 0018, 0022, 0036).
+- A commit is not always acknowledged only after fsync: `Durability::Async` exists (ADR 0023 decision 4).
+- Still holds: the WAL is logical only, one record per commit or DDL, a 16 MiB record limit, a torn tail is never truncated in place.
