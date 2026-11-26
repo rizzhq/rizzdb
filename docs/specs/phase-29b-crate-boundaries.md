@@ -29,8 +29,8 @@ here.
    `nexdb-lsm/src/run.rs`, `nexdb-log/src/manifest.rs`.
 5. **The probe lint is replaced by visibility:** `Table`'s probe object is private to
    `table.rs`; the awk rule and its fixture are deleted.
-6. **Every move commit passes `scripts/check-move.py`**, and the suite, the loom models and
-   the crash campaign pass unchanged at each batch's gate.
+6. **Every move commit passes `scripts/check-move.py` and `scripts/check-mir.sh`**, and the
+   suite, the loom models and the crash campaign pass unchanged at each batch's gate.
 
 P3's criterion "the production line count goes down" is judged at the end of Phase 29 (the
 close of 29c), not here: splits add import blocks (see the estimates).
@@ -106,6 +106,20 @@ tests with `use super::*` and existing sibling imports (`manifest/edit.rs` impor
 items of `manifest.rs`) still resolve.
 Test files keep names ending in `tests.rs`; every path in `.config/nextest.toml` stays valid;
 `scripts/count-lines.sh` gains each new test file in the commit that creates it.
+
+**MIR equality (added on 2026-11-26, row 98).** The `ultra` review of the first batch got
+`check-move.py` to print MOVE for commits that change behaviour through name resolution (an
+import removed so that a glob takes over; an item moved beside a different binding of a name
+it uses), through code leaving the build (a destination no `mod` line declares, or one behind
+an unchanged `cfg`) and through `(x,)` against `(x)`. The script is fixed for each, but a
+textual tool cannot be the only evidence. **A move or split commit is accepted only if, in
+addition, `scripts/check-mir.sh REV` passes:** for every crate the commit touches, the MIR
+that rustc emits (`--emit=mir`) before and after the commit is equal in the dev, test,
+release and `--features testing` builds, after normalising module paths by the commit's
+declared rewrites, spans and allocation ids; an item present on one side only fails. MIR is
+the compiler's own answer to "does every name still resolve to the same item, and is every
+item still built". It does not see comments, documentation or visibility, which the textual
+script covers. For a move between crates the check compares the union of the two crates.
 
 Anything that is not a move is a **cut**: its own commit before the move it enables, small,
 with its pin named below.
@@ -228,7 +242,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
+| 1 | `scripts/check-move.py` and its fixtures; `scripts/check-mir.sh`; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases; the review's adversarial cases fail; MIR equality on the moves already made | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
 | 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Implemented | `f09c316`, `0c2c729` (script fix `b650b14`) |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Implemented | `83f3d95`, `7d351ec` |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Implemented | `ee4f204` (`count-lines.sh` fixes `a205156`) |

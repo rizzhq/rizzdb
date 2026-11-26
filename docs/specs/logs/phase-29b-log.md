@@ -665,3 +665,32 @@ dependency on the model, the review levels and the ADR amendments.
   (shared by most children, owning no state); (3) the placements beyond the table
   (constructors and `install_flush` in `durable.rs`, the storage-task flags in `flush.rs`,
   `impl Gc` in `retained.rs`, `impl Debug` in `probe.rs`). The batch's review checks them.
+
+`ultra` review of items 1–3 (fresh agent, 2026-11-26; the `/code-review` skill at `max`, which
+again made one pass, plus the reviewer's own work). **Verdict: the three moves and the
+visibility commit change nothing but location; the script is not yet evidence enough.**
+
+What the reviewer proved independently of the script, with a lexer and item splitter of its
+own: the fold (191 items, 16 591 tokens, whole files token-identical), `run.rs` (196 items;
+41 byte-layout functions and 10 constants identical; 443 literals equal) and `manifest.rs`
+(108 items; 30 byte-layout functions and 18 constants identical; 230 literals equal); the
+only token differences are two trailing commas from rustfmt. **And by the compiler:** the MIR
+of `nexdb-lsm` across the `run.rs` split and of `nexdb-log` across the `manifest.rs` split is
+identical in the dev, test, release and `testing` builds; every block of the old
+`nexdb-column` is present in `nexdb-lsm`. Each of the 60 `pub(super)` of the two splits is
+needed (reverted one at a time). All builds, both clippy runs, both documentation builds and
+43 loom tests pass at each commit.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 1 | review, `ultra`, 1 (blocking) | `check-move.py` prints MOVE when a name rebinds: an explicit import removed while a glob supplies the name; an item moved into a file whose unchanged import or private function of the same name differs (each reproduced with a probe that prints a different value) | To fix in the script; **and MIR equality becomes a second, required check** (spec, Move discipline; row 98) |
+| 1 | review, `ultra`, 2 (major) | Code leaves the build with a MOVE verdict: a destination file that no `mod` line declares; a destination behind an unchanged `cfg`; a module line moved over an item; a dropped `mod` line when its file changes | To fix; MIR equality catches each (a missing item) |
+| 1 | review, `ultra`, 3 (major) | A `use` whose visibility changes in place is neither printed nor checked (2 of the fold's 53 changes were not printed) | To fix |
+| 1 | review, `ultra`, 4 (major) | Two same-named items swap files and callers silently call the other | To fix; MIR equality catches it |
+| 1 | review, `ultra`, 5 (major) | The comma rule equates `(x,)` with `(x)`; the spec's rule table prescribed it | To fix: a comma that makes a one-element tuple is kept. The spec's row is corrected by the same commit's log note |
+| 1 | review, `ultra`, 6–7 (minor) | Rewrites are not validated (`u32::=u64::` passes); non-`.rs` changes (a feature default, an `include!`d file, `.cargo/config`) end in an unqualified MOVE | To fix: a rewrite's old prefix must name a module or crate of the old tree; the verdict line says how many non-`.rs` files must be read and fails on toolchain and cargo configuration |
+| 1 | review, `ultra`, 8–9 (minor) | A constant used as a match pattern that loses its import becomes a binding (caught today only by `-D warnings`); a "kept" re-export can publish an item whose old module was private | To fix |
+| 1 | review, `ultra`, 10 (minor) | Sixteen of 59 rule mutants survive the self-test (among them the split ceiling and three rule-table rules) | To fix: a fixture per surviving rule |
+| 1 | review, `ultra`, 11, 15 (nit) | A new `pub mod` that replaces nothing has no ceiling check; the self-test runs whatever rustfmt is on the path | To fix |
+| 2, 3 | review, `ultra`, 12–14 (nit) | A wrong phrase in a commit message; two ADR notes redirect line citations that were already stale; a stray banner comment in `manifest.rs` | Recorded; the banner goes with the next commit that touches the file |
+| — | the skill's pass, outside the range, not verified by the reviewer | `FaultyTable`'s `ApplySink` impl (`nexdb-txn/src/testing.rs`) does not forward the ordered-index methods; `gce-startup.sh` runs `recovery` only from the `verify` binary | The first is placed in Phase 30a for verification (row 98); the second is by 29a's design for the ratio, and Phase 30b's harness work decides how the loaded arm's absolute time is taken from the plain binary |

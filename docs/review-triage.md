@@ -121,6 +121,7 @@ Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 | `eshop_paced_analytics_skips_above_its_capacity` is load-sensitive: it failed in Phase 28's tiny-LSM full run under load (added 2026-11-26, row 88) | Phase 28 close | P3 / 30a |
 | `facets filtered_counts_over_an_index_built_online` is load-sensitive: it failed once in a fast-profile run under load and passed 9 of 9 alone (added 2026-11-26, row 94) | Phase 29a | P3 / 30a |
 | `a_failing_help_flush_is_retried_only_after_its_backoff` is load-sensitive: it failed under a host load of 13 and passed 40 of 40 alone before and after P3's changes (added 2026-11-26, row 96) | Phase 29a | P3 / 30a |
+| `FaultyTable`'s `ApplySink` impl may not forward the ordered-index methods, so read-fault tests over ordered indexes would test less than they claim (reported by a review pass in Phase 29b, unverified; added 2026-11-26, row 98) | Phase 29b | P3 / 30a (verify first) |
 | Gateway: a session shared across threads, no HTTP timeouts, token in `git clone` arguments, unpinned image | Ag | P3 / 30b |
 | Startup script: failures of the DuckDB side, `fio` and upload are swallowed; DuckDB download unverified | Ag | P3 / 30b |
 | The analytics cross-check compares three scalars by eye; "cold" Q2 and Q3 share Q1's cache | As, F, Ag2 | P3 / 30b |
