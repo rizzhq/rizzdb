@@ -96,6 +96,28 @@ rests on **local checks only** until GitHub Actions starts jobs again (item 7).
     `workflow_dispatch`; `pip install ruff`, then the script) parses as YAML (PyYAML).
   - Lines: shell 81 (`check-scripts.sh`) + 34/−15 (`check-disallowed.sh`), YAML 25, Python
     3/−3; fixture 31.
+- **2026-11-26, item 3 (local checks only; shellcheck not run).** Commit `5e4834c`.
+  - *Flags* from `crates/nexdb-bench/src/main.rs` (`crash`) and Phase 26 notes 35 and 63:
+    `nexdb-experiment crash --storage reference|lsm|column --seed N --async-percent 0|50
+    --rows 300 --iterations 2`; the backup stream is on unless `--no-backups`, so no flag.
+  - *The run.* `scripts/crash-campaign.sh 2800` on the 4-vCPU session host, binary built from
+    `8bd6dcb` (the script itself not yet committed; no change under `crates/`); the
+    manifest and verification downloads of item 4 ran beside it (network, little CPU).
+    `summary.txt`, verbatim:
+
+    ```text
+    crash campaign: seeds 2800-2849 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on
+    binary: nexdb-experiment, profile release-checked, commit 8bd6dcb161d957a02a098828d4b53e15abc95001
+    runs: 300, passed: 300, failed: 0, elapsed: 496 s
+    ```
+
+    301 files in the output directory (300 run outputs and the summary). Backup counters
+    summed over the 300 outputs: 1 975 backups started, 1 395 restored, 580 refused. No
+    failure, so no decision-log row.
+  - *Workflow.* `.github/workflows/crash-campaign.yml` (`workflow_dispatch`, input
+    `first_seed`, `timeout-minutes: 60`, `upload-artifact` with `if: always()`) parses as YAML
+    (PyYAML); not run (Actions billing, item 7).
+  - Lines: shell 76, YAML 34.
 
 ## Review log
 
