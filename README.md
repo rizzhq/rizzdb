@@ -1,68 +1,114 @@
 # NexDB
 
-**An experimental, storage-first SQL database built around universal MVCC and multiple first-class physical representations.**
+**An experimental single-node storage and transaction engine in Rust, built around one MVCC
+core and per-table physical storage.**
 
-> **Status: design / pre-prototype.** NexDB is an architectural exploration, not a working database. The interfaces, SQL syntax, implementation choices, and roadmap below are proposals rather than supported functionality. There are no published performance or correctness guarantees.
+> **Status: a working Rust library, not a database product.** NexDB has a single-node storage
+> and transaction engine: snapshot-isolated transactions, a write-ahead log with group commit,
+> row-primary and column-primary LSM tables, ordered and bitmap/facet secondary indexes, a
+> rule-based query core, crash recovery and online backup. Milestones P0–P2 are closed; P3
+> (consolidation, no new features) was approved and has been in progress since 2026-11-26.
+> There is no SQL frontend, no server, no stable on-disk format and no stable API. Nothing here
+> is claimed to be production-ready.
+>
+> **Which gate claims rest on.** Checks currently rest on local runs: GitHub Actions has run no
+> job since 2026-11-14 (every run was refused for billing; see the [P3 plan](docs/p3-plan.md) and
+> [decision log](docs/p2-decision-log.md) rows 67 and 81). Performance figures come from the GCP
+> measurement host described in [docs/bench-gcp.md](docs/bench-gcp.md).
 
-## Vision
+## Vision (direction, not built)
 
-Build one SQL database that can evolve from an in-process library, to a standalone server, to a distributed cloud system without changing its logical data model or SQL semantics.
-
-NexDB aims to combine:
-
-- Transactional row-oriented access for application workloads.
-- Compressed column-oriented access for analytical scans.
-- Secondary access paths for facets, JSON, full-text, and vector search.
-- Extensibility through versioned, capability-aware extensions.
-- Standards-oriented SQL with pragmatic PostgreSQL dialect and wire-protocol compatibility.
-- A deployment architecture that supports local storage, replicated logs, sharding, and decoupled compute/storage.
-
-The goal is not to claim superiority to PostgreSQL, DuckDB, ClickHouse, or specialized search systems. It is to explore whether a single transactional foundation and optimizer can offer competitive performance across selected workloads while eliminating cross-database synchronization.
+One database that can grow from an in-process library to a standalone server and later to a
+distributed system without changing its logical data model or its semantics: transactional
+access for application workloads, columnar scans for analytics, and secondary access paths for
+facets and search, on one transactional foundation instead of several synchronized systems. The
+working target is the database of an e-shop, transactional and analytical in one
+([P2 plan](docs/p2-plan.md#goal)). No claim of superiority over PostgreSQL, DuckDB or other
+systems is made; comparisons are measured and reported.
 
 ## Core thesis
 
-**The transaction commits logical changes; physical representations materialize those changes.**
+**The transaction commits logical changes; physical storage materializes them.** As narrowed by
+[ADR 0035](docs/adr/0035-resident-projections-retired.md):
 
-A table is a logical collection of rows with stable identities and versioned values. Its row pages, column segments, posting lists, and vector indexes are alternative physical representations with explicit snapshot-coverage contracts. They do not define SQL visibility independently.
+- **One transactional core:** MVCC snapshots and one commit stream with a single commit order.
+- **A table's storage is chosen at creation:** row-primary or column-primary. The table's
+  storage is its own authority; a table is not stored twice. Converting a table's storage is not
+  provided.
+- **Secondary indexes are derived:** ordered indexes and bitmap/facet indexes, each with a
+  coverage contract (invariants 5 and 7).
 
-NexDB separates five concerns:
+**Open question.** Whether one column-primary layout can serve transactional point access and
+analytics on the same table, or whether a second representation (such as a covering index)
+returns. In P2 the column-primary table met the analytics gate (criterion 4) while its warm point
+read by key was accepted at 1.114 × against a 1.1 × gate
+([P2 findings](docs/experiments/p2-findings.md#misses-carried-through-p2), row 43(b)); ADR 0035's
+consequences leave the covering index open.
 
-1. **Logical data model:** tables, schemas, stable row identities, and data types.
-2. **Transactional core:** snapshots, write intents, conflict detection, commit ordering, and recovery.
-3. **Representation engine:** row, column, and index layouts with different update and scan strategies.
-4. **Query engine:** SQL binding, optimization, and vectorized execution across representations.
-5. **Runtime:** embedded, server, and eventually distributed storage/compute arrangements.
+## Architecture as built
 
-## Proposed architecture
+The workspace ([Cargo.toml](Cargo.toml)) has seven crates under `crates/` plus the reference
+model under `tests/model`. Phase 29 will move these boundaries (`nexdb-column` folds into
+`nexdb-lsm`, indexes and facets leave `nexdb-txn` as `nexdb-index`; [P3 plan](docs/p3-plan.md)).
 
-```text
-   Embedded API / SQL / PostgreSQL wire protocol
-                         |
-              Parser / Binder / Catalog
-                         |
-             Cost-Based SQL Optimizer
-                         |
-             Vectorized Execution Engine
-                         |
-            Transaction / Snapshot Core
-                (Universal MVCC)
-                         |
-               Representation Catalog
-                         |
-       +-----------------+--------------------+
-       |                 |                    |
-    Row pages       Column segments     Secondary indexes
-    + deltas        + delta merge        B-tree / bitmap /
-                                         inverted / vector
-       +-----------------+--------------------+
-                         |
-         Logical commit log / WAL / manifests
-                         |
-             Storage and runtime adapters
-              /                      \
-        Local files           Replicated log +
-                              object storage
-```
+| Crate | What it holds |
+| --- | --- |
+| `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, errors |
+| `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
+| `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction. It knows no transactions |
+| `nexdb-column` | The delta log: the chunked, append-only memtable of every LSM table |
+| `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, secondary indexes and their builds, checkpoints, backup |
+| `nexdb-query` | The query core: rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
+| `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |
+| `tests/model` (`nexdb-model`) | The reference MVCC model the engine is checked against |
+
+**Commit pipeline** ([ADR 0023](docs/adr/0023-group-commit-and-watermarks.md), code in
+`crates/nexdb-txn/src/pipeline.rs`). A transaction prepares its record outside any lock. In the
+commit section it is validated against the recent-change table (first-committer-wins), gets
+`commit_ts = assigned_ts + 1`, and its record is appended to the WAL without a sync. The fsync
+runs outside the section: the first waiting commit becomes the leader, syncs, and raises
+`durable_ts`, so one fsync covers a group. Commits are then published strictly in `commit_ts`
+order (apply to the tables the commit touched, then bitmap indexes, then the commit stream, then
+`visible_ts`); snapshots read at `visible_ts`. `Durability::Sync` (the default) returns once the
+commit is durable and visible; `Durability::Async` once it is visible. Each commit applies only
+to the tables it touches ([ADR 0024](docs/adr/0024-narrow-table-storage-traits.md)).
+
+**Table storage**, chosen when the table is created (`EngineConfig::row_storage`,
+`column_primary_tables`):
+
+- **Row-primary:** an LSM tree implemented in NexDB with a row tree keyed by `RowId` and a key
+  tree for the primary key ([ADR 0014](docs/adr/0014-lsm-row-store.md)).
+- **Column-primary:** the same LSM, whose row-tree runs store row groups column-wise with typed
+  encodings and zone maps; a scan merges only overlapping ranges
+  ([ADR 0015](docs/adr/0015-column-primary-tables.md),
+  [ADR 0034](docs/adr/0034-column-run-format-v2-and-no-merge-scan.md)).
+- A **reference** authority (in-memory version maps) is kept as the test oracle.
+
+**Secondary indexes:**
+
+- **Ordered indexes** (1–16 columns, optionally unique) are more trees of their table: written in
+  the same apply step as the rows, read at the same root, so they need no recheck
+  ([ADR 0029](docs/adr/0029-ordered-secondary-indexes-as-table-trees.md)). Their build
+  ([ADR 0030](docs/adr/0030-online-index-build-and-representation-drops.md)): `Building` from the
+  `CreateIndex` record at `T0`, when every commit starts writing entries; a backfill scan writes
+  the existing rows at `T0` into the tree's last level; a unique index is validated once; then
+  `IndexReady` makes it `Ready`. Until then reads answer `NotCovered` and the planner uses the
+  table. The build is an engine-side task (ADR 0030 amendments).
+- **Bitmap/facet indexes** (1–16 positions, optional numeric bands) are candidate supersets with
+  a recheck, applied synchronously in the commit section, persisted as manifest components, and
+  answer filtered facet counts ([ADR 0008](docs/adr/0008-bitmap-index-candidate-superset.md),
+  [ADR 0031](docs/adr/0031-bitmap-dirty-only-on-change.md)–[0033](docs/adr/0033-multi-column-bitmap-indexes-and-bands.md)).
+  A new one is built from a pinned snapshot, catches up from the commit stream, and becomes
+  query-visible only when it attaches under the commit section
+  ([ADR 0016](docs/adr/0016-synchronous-maintenance-and-non-blocking-reads.md)).
+- `drop_index` removes either kind for every snapshot; the planner falls back to the table.
+
+**Backup** ([ADR 0040](docs/adr/0040-online-backup.md)): `Engine::backup` holds the current
+manifest, seals the WAL, copies every referenced file and the sealed WAL segments into an empty
+directory, and writes the manifest last; opening the copy recovers exactly the commits up to the
+backup's timestamp.
+
+Every decision is an ADR: see the [ADR index](docs/adr/README.md) with each ADR's status.
 
 ### Non-negotiable invariants
 
@@ -71,297 +117,142 @@ NexDB separates five concerns:
 3. **Durable recovery.** A reported successful durable commit survives the declared failure model and can be reconstructed from authoritative storage.
 4. **Stable logical identity.** `RowId` does not depend on file offset, page address, or column-segment position.
 5. **Explicit representation coverage.** A representation declares which partitions, columns, and snapshot interval it can answer, and how to reconcile missing changes.
+   Since ADR 0035 the derived representations it governs are bitmap/facet indexes (`RepId::Index`
+   in `crates/nexdb-txn/src/repr.rs`), which answer `NotCovered` outside their coverage; a
+   table's storage and its ordered-index trees are authority, covering from the table's lower
+   bound up to `visible_ts` (ADR 0024, ADR 0029).
 6. **Safe reclamation.** Compaction and version GC never discard data needed by an active supported snapshot, backup, replica, or index build.
 7. **Deterministic index lifecycle.** Index builds and catch-up replay are idempotent, versioned, and only become query-visible after a valid publication boundary.
 
-## Logical identity and MVCC
+## Identity, MVCC and transactions
 
-A minimal conceptual model:
+A row is identified by `RowId { sequence }`, allocated per table and never reused; it has no
+partition ([ADR 0025](docs/adr/0025-encoded-keys-and-composite-primary-keys.md)). Primary keys
+have 1–16 columns and are stored as order-preserving encoded `Key`s. A `Snapshot` is a `read_ts`
+and the catalog version at it.
 
-```rust
-struct RowId {
-    partition_id: u32,
-    sequence: u64,
-}
-
-struct Snapshot {
-    read_ts: u64,
-    catalog_version: u64,
-}
-
-struct RowMutation {
-    table_id: TableId,
-    row_id: RowId,
-    operation: MutationKind,
-    changes: ColumnChanges,
-}
-```
-
-These are illustrative types, **not** a finalized wire or on-disk format. Transaction IDs, commit timestamps, schema versions, and representation-local identifiers must remain separate concepts. In distributed mode, partition ownership and routing generations also need explicit identities.
-
-For an item `r` and snapshot `T`, the visible value is the latest committed version of `r` whose commit timestamp is at most `T`, unless that version is a tombstone:
+For an item `r` and snapshot `T`, the visible value is the latest committed version of `r` whose
+commit timestamp is at most `T`, unless that version is a tombstone:
 
 ```text
 read(r, T) = latest committed version of r with commit_ts <= T
 ```
 
-Physical storage may use version chains, timestamp-suffixed keys, immutable segments with deltas, or another layout. They must all honor the same logical visibility rule.
+Every storage and index honors this rule. Isolation is **snapshot isolation with
+first-committer-wins** ([ADR 0005](docs/adr/0005-snapshot-isolation-first-committer-wins.md)):
+write/write and key conflicts with commits after `read_ts` abort with `WriteConflict`, unique
+indexes add `UniqueViolation`, and write skew is allowed and tested. Read-write transactions
+have an age limit and read-only snapshots a retention budget
+([ADR 0017](docs/adr/0017-conflict-table-and-two-horizons.md)). Serializable isolation is not
+implemented.
 
-### Transaction lifecycle (single-node target)
+## Storage: authority and redundancy
 
-1. Start a transaction against a consistent snapshot; accumulate private writes.
-2. Validate write/write conflicts, constraints, and the guarantees required by the isolation level.
-3. Assign a commit order and produce an authoritative logical mutation record.
-4. Atomically persist the commit record and commit marker according to durability policy.
-5. Publish the complete commit to authoritative reads only after the durable decision and required in-memory publication steps.
-6. Apply secondary representations synchronously or asynchronously, subject to their snapshot contracts.
+Each table has one authoritative storage, recovered from its files and the WAL. A table's storage
+is chosen at creation: row-primary, or column-primary since P1 Phase 15 (an LSM table whose
+row-tree runs store column-format row groups, ADR 0015 and ADR 0034). A column layout is a
+table's own authority, not a redundant copy: resident column projections of row-primary tables
+were retired in P2 Phase 25b (ADR 0035), so a table that needs columnar scans is created
+column-primary, and selective or ordered access comes from secondary indexes. Bitmap indexes are
+derived and can be rebuilt; ordered indexes are part of the table.
 
-A logical change stream is distinct from physical page logging, checkpoint data, and structural maintenance records. The recovery design must define their ordering and replay rules.
-
-Initial target: **snapshot isolation**, with read committed as a possible additional mode. Serializable isolation requires extra conflict/predicate validation and is a later milestone; snapshot isolation alone permits write skew.
-
-## First-class physical representations
-
-`DataRepresentation` is a conceptual interface, not a requirement that every format be implemented with the same low-level KV operations.
-
-```rust
-trait DataRepresentation {
-    fn capabilities(&self) -> Capabilities;
-
-    fn scan(
-        &self,
-        snapshot: Snapshot,
-        columns: &[ColumnId],
-        predicate: &Predicate,
-    ) -> BatchStream;
-
-    fn fetch(
-        &self,
-        snapshot: Snapshot,
-        row_ids: &[RowId],
-        columns: &[ColumnId],
-    ) -> RecordBatch;
-
-    fn apply_changes(
-        &mut self,
-        changes: &CommittedChangeBatch,
-    ) -> Result<ApplyProgress>;
-}
-```
-
-Production interfaces will need asynchronous I/O, resource ownership, cancellation, error types, capability negotiation, and explicit snapshot-coverage checks.
-
-### Row representation
-
-Optimized for point reads, index lookups, and updates. Candidate implementations include B+tree pages or an LSM-based layout. The first prototype should choose one rather than implement both.
-
-### Column representation
-
-Immutable compressed column segments optimized for batch scans, predicates, joins, and aggregation. Mutable and recently committed data is handled through a versioned delta layer; background compaction consolidates segments and deltas without changing logical visibility.
-
-Possible encodings include dictionary, run-length, delta, and bit-packing; zone maps and statistics support data skipping.
-
-### Snapshot-aware column reads
-
-```text
-Column segment at T0
-        +
-Committed changes in (T0, T]
-        +
-Transaction-local writes (when relevant)
-        =
-Logical snapshot at T
-```
-
-Updates and deletes must invalidate older row versions correctly. An immutable segment's watermark is not permission to serve stale answers for newer snapshots.
-
-A representation's `complete_through` watermark must represent a **contiguous applied prefix** of the relevant commit stream, not merely the highest observed timestamp.
-
-### Authority and redundancy
-
-Row and column formats should be first-class **query access paths**, but a partition needs an unambiguous authoritative recovery path. Initially this can be a durable commit stream plus an authoritative checkpoint/state representation. Secondary representations (indexes) can lag and be rebuilt. A table's storage is chosen at creation: row-primary, or column-primary since P1 Phase 15 (an LSM table whose row-tree runs store column-format row groups, ADR 0015 and ADR 0034). A column layout is a table's own authority, not a redundant copy: resident column projections of row-primary tables were retired in P2 Phase 25b (ADR 0035), so a table that needs columnar scans is created column-primary, and selective or ordered access comes from secondary indexes.
-
-Proposed, non-standard SQL sketch:
+Storage is selected through `EngineConfig`, not SQL. A SQL form is a sketch only, **not
+implemented** and not claimed to be standard SQL:
 
 ```sql
 CREATE TABLE events (
     id BIGINT PRIMARY KEY,
     tenant_id BIGINT NOT NULL,
     occurred_at TIMESTAMP NOT NULL,
-    kind TEXT,
-    payload JSON
+    kind TEXT
 ) WITH (storage = 'column');
 
 CREATE INDEX events_by_tenant_time ON events (tenant_id, occurred_at);
 CREATE INDEX events_by_kind ON events USING BITMAP (kind);
 ```
 
-This syntax illustrates intent; it is not implemented and is not claimed to be standard SQL.
+## Correctness and testing
 
-## Unified index framework
+What runs (commands in [AGENTS.md](AGENTS.md); gates in the
+[development process](docs/development-process.md#definition-of-done)):
 
-Indexes are materialized access paths over logical rows, governed by the same visibility and publication rules as other representations.
+- **The reference model** (`tests/model`): a naive single-threaded MVCC model whose semantics are
+  normative; randomized histories are checked against it, seeds reproducible with `NEXDB_SEED`.
+- **Differentials:** the LSM and column-primary engines against the reference authority and each
+  other, and every access path (row, column-primary, bitmap, ordered index) at the same snapshot.
+- **Crash loops:** deterministic crash, recover and continue cycles on `SimVfs`, and crash
+  campaigns in `nexdb-bench`.
+- **Loom** models of the commit pipeline and concurrent structures.
+- The whole suite also runs with tiny LSM settings (`NEXDB_LSM_TINY=1`) and with new tables
+  column-primary (`NEXDB_STORAGE=column`).
 
-Candidate index families:
+## Not built: direction
 
-- B-tree / ordered indexes for selective lookups and range scans.
-- Bitmap or roaring-bitmap-style indexes for facets and set operations.
-- Inverted indexes for JSON paths and full-text search.
-- Vector indexes (e.g., HNSW) for approximate nearest-neighbor search.
-- Later: geospatial and custom extension-provided indexes.
-
-Each candidate access path should expose:
-
-| Capability | Meaning |
-| --- | --- |
-| Exactness | Exact match vs. approximate query semantics |
-| Ordering | Guaranteed result order, if any |
-| Coverage | Partitions, columns, and supported snapshot interval |
-| Covering fetch | Whether it can produce projected values without base fetch |
-| Predicate support | Pushdown and post-filter requirements |
-| Cost | Estimated CPU, I/O, memory, and network overhead |
-| ANN quality | Recall target/estimate and reranking requirements |
-
-An index build follows a state machine such as `REGISTERED -> BUILDING -> CATCHING_UP -> READY`. The builder chooses a snapshot, backfills it, applies a continuous stream of subsequent commits, then publishes the index atomically only when coverage is proven.
-
-Approximate vector search introduces recall considerations; visibility correctness must never be approximate. Filtered ANN searches may require pre-filtering, post-filtering with oversampling, or an exact fallback.
-
-Illustrative future syntax:
-
-```sql
-CREATE INDEX products_facets ON products USING FACET (brand, category);
-CREATE INDEX products_json ON products USING INVERTED (attributes);
-CREATE INDEX products_embedding ON products USING HNSW (embedding);
-```
-
-## Query engine
-
-One logical SQL semantics layer serves all deployments:
-
-```text
-SQL dialect -> AST -> binder/type checking -> logical IR
--> memo-based cost optimizer -> physical plan -> vectorized operators
-```
-
-The optimizer chooses row fetch, column scan, bitmap intersection, inverted lookup, ANN search, or hybrid plans according to cardinality, snapshot coverage, delta-merge cost, selectivity, data locality, and resource constraints.
-
-Apache Arrow may be useful for batch interchange, but does not have to dictate all internal memory layouts. Apache DataFusion is worth evaluating for an initial query prototype; deep storage-aware optimization may require custom components.
-
-**SQL compatibility goals:** standards-oriented SQL, SQL/JSON, and pragmatic PostgreSQL syntax compatibility. PostgreSQL dialect, wire-protocol, and full behavioral compatibility are different goals. No claim of full PostgreSQL compatibility is made.
-
-## Extensions
-
-A versioned extension system should eventually support scalar/aggregate functions, types, indexes, table functions, and external data providers. WASM is a candidate for portable isolated functions; native extensions can serve performance-critical components with stricter trust and ABI requirements.
-
-Persistent extensions need capability and version checks, deterministic recovery behavior, lifecycle handling, and distributed deployment policies.
-
-## Deployment roadmap
-
-### 1. Embedded
-
-- In-process runtime, `:memory:` and local database files.
-- Local snapshots, WAL, page/segment cache, and transaction management.
-- Deterministic recovery and a minimal public API.
-
-### 2. Single-node server
-
-- Same transaction and representation semantics.
-- SQL network server, optional PostgreSQL wire protocol, authentication, observability, backup/restore.
-- Replication and operational hardening before production claims.
-
-### 3. Distributed / cloud
-
-- Partition/shard ownership with fencing epochs.
-- Replicated durable commit logs for low-latency writes.
-- Immutable snapshots and segments in object storage.
-- Independent elastic read compute with local SSD caching.
-- Distributed read plans and consistent snapshot metadata.
-- Shard-local transactions first; multi-shard atomic commits and serializable transactions later.
-
-**Object storage is not assumed to be the synchronous commit path for each OLTP write.** The durable log and shard ownership protocol must define durability and failover. Multi-shard transactions require a recoverable commit protocol (for example, 2PC over replicated participant logs), consistent timestamps, and coordinator-failure handling.
-
-## Correctness and testing strategy
-
-The first prototype is a **storage correctness experiment**, not a benchmark contest.
-
-- Build a simple reference in-memory MVCC model.
-- Differentially compare row scans, column scans, index scans, and hybrid scans at identical snapshots.
-- Property-test insert/update/delete histories and schema evolution boundaries.
-- Inject crashes before/after log flush, commit publication, checkpoint, and compaction.
-- Validate read-your-writes, atomic publication, conflict behavior, and snapshot retention.
-- Test index backfill/replay idempotency and interrupted rebuilds.
-- Measure and bound write amplification, read amplification, snapshot pinning, and compaction backlog.
-
-Once correctness holds, compare selected workloads against PostgreSQL, DuckDB, ClickHouse, and specialized index/search engines. Track point-read/update p95/p99, bulk ingest, analytical scans, filtered top-k recall/latency, memory usage, and mixed-workload interference. Avoid broad performance claims without reproducible benchmark setups.
+- **Query engine and SQL.** What exists is `nexdb-query`: a rule-based planner that picks a
+  key point or range, a full or columnar table scan, an ordered-index path or a bitmap path (by a
+  selectivity fraction, [ADR 0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md)),
+  a scan-based executor with typed filter and aggregate kernels, and facet queries, through a builder API. A logical plan,
+  streaming operators, hash join, a SQL frontend and cost-based planning are planned for P4
+  ([P4 plan](docs/p4-plan.md)).
+- **Server:** a network server and protocol on top of owned sessions (P4 Phase 37).
+- **More index families:** JSON-path and full-text inverted indexes, vector (ANN) indexes,
+  geospatial; none exists.
+- **Extensions:** versioned, capability-checked extension functions, types and indexes; none
+  exists.
+- **Distributed:** replication seeded from an online backup, partitions, then sharding with
+  replicated logs and object storage (P5, [P4 plan](docs/p4-plan.md#later-p5)).
 
 ## Prototype milestones
 
 - [x] **M1 — Logical log and recovery:** stable row identity, commit records, atomic durable replay.
 - [x] **M2 — MVCC transactions:** snapshots, write sets, conflict detection, version retention.
 - [x] **M3 — Row representation:** basic point lookup, mutation, and ordered scans.
-- [x] **M4 — Column representation:** immutable segments, delta merge, snapshot-correct scans.
+- [x] **M4 — Column representation:** done in P0 as projections (ADR 0007, superseded by ADR 0035); today column-primary tables.
 - [x] **M5 — Index framework:** lifecycle, bitmap/facet index, snapshot verification.
-- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning. (P0 slice done: typed kernels, filtering, aggregates, rule-based planning; cost-based planning open)
-- [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol.
-- [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads.
+- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning. (P0 slice and P2's typed scans and selectivity-based path choice done; cost-based planning open, P4)
+- [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol. (P4 Phases 36–37)
+- [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads. (Replication and partitions in P5)
 
-**Plans.** P0 ([plan](docs/prototype-plan.md), [review brief](docs/p0-review.md)) and P1
-([plan](docs/p1-plan.md), [findings](docs/experiments/p1-findings.md), [review brief](docs/p1-review-brief.md))
-are closed. **P2 is complete** ([plan](docs/p2-plan.md)): measured in Phase 27 on the
-decision-grade host, all seven exit criteria are met, criterion 7 with a proxy and a restatement accepted at the joint review ([findings](docs/experiments/p2-findings.md)); it awaits the joint review
-([brief](docs/p2-review-brief.md)). P2 advanced M6 (typed vectorized scans and a
-selectivity-based choice between index and column scan; cost-based planning still open).
-**P3** is a consolidation milestone with no new features ([plan](docs/p3-plan.md), Draft):
-process and tooling, deletion and crate boundaries, an engine that maintains itself. **P4**
-(query engine, SQL, server; M6–M7) is drafted ([plan](docs/p4-plan.md), Draft); replication and
-partitions (part of M8) move to P5.
+**Plans.**
 
-### First end-to-end experiment
-
-Use a table with at least one million generated records, with `id`, `category`, `value`, and JSON payload columns. Maintain the table in row-primary and in column-primary storage, each with a category bitmap index (P0 ran it with a column projection of the row table; projections were retired in Phase 25b, ADR 0035). Concurrently perform randomized updates, historical snapshot reads, aggregates, faceted filters, and background compaction. Check every result against the reference model at the same snapshot; then test crash/recovery and measure overhead.
-
-## Proposed Rust workspace
-
-```text
-nexdb/
-├── crates/
-│   ├── nexdb-core/          # Logical IDs, schemas, common types
-│   ├── nexdb-txn/           # MVCC, conflict detection, snapshots
-│   ├── nexdb-log/           # Durability, WAL, recovery, checkpoints
-│   ├── nexdb-storage/       # Representation contracts and I/O
-│   ├── nexdb-row/           # Row format
-│   ├── nexdb-column/        # Delta log: the memtable of LSM tables
-│   ├── nexdb-index/         # Index interfaces and lifecycle
-│   ├── nexdb-query/         # Logical/physical execution
-│   ├── nexdb-sql/           # Parsing, binding, SQL semantics
-│   ├── nexdb-embedded/      # In-process runtime
-│   ├── nexdb-server/        # Standalone server
-│   └── nexdb-distributed/   # Future distributed runtime
-├── tests/
-│   ├── model/
-│   ├── recovery/
-│   └── differential/
-└── docs/
-    └── rfcs/
-```
-
-The directory tree is a proposed target, not an existing implementation. The initial repository can start much smaller.
+- **P0** ([plan](docs/prototype-plan.md), [review](docs/p0-review.md)) and **P1**
+  ([plan](docs/p1-plan.md), [findings](docs/experiments/p1-findings.md),
+  [review brief](docs/p1-review-brief.md)) are closed.
+- **P2** ([plan](docs/p2-plan.md), [findings](docs/experiments/p2-findings.md),
+  [review brief](docs/p2-review-brief.md)) is closed: all seven exit criteria met in Phase 27,
+  criterion 7 with a proxy and a restatement; the joint review was held on 2026-11-26
+  ([decision log](docs/p2-decision-log.md) rows 63–77).
+- **P3**, consolidation with no new features ([plan](docs/p3-plan.md)): approved, in progress
+  since 2026-11-26. Phases 28 (process and tooling), 29 (deletion and crate boundaries), 30a
+  (review defects) and 30b (a self-driving engine and the close measurement).
+- **P4**, query engine, SQL and server, M6–M7 ([plan](docs/p4-plan.md)): drafted.
+- **P5**, replication and partitions (part of M8): later.
 
 ## Open design questions
 
-1. B+tree versus LSM for the first mutable authoritative representation?
-2. Logical-only WAL versus a combination of logical commits and physical page/manifest logging?
-3. What constitutes a safe commit-publication barrier after recovery and during concurrent reads?
-4. How should version IDs and schema epochs interact with column-segment construction?
-5. What are the exact semantics of per-representation coverage and delta reconciliation?
-6. How should old snapshots be pinned, expired, and garbage-collected?
-7. Which isolation level is required for the first release, and how are predicate conflicts handled later?
+Answered by an ADR:
+
+1. B+tree versus LSM for the first mutable authoritative representation: LSM ([ADR 0014](docs/adr/0014-lsm-row-store.md)).
+2. Logical-only WAL versus logical commits plus physical logging: logical-only WAL ([ADR 0002](docs/adr/0002-logical-only-wal.md)), with component manifests ([ADR 0018](docs/adr/0018-wal-v2-manifest-v2-and-io.md), [ADR 0036](docs/adr/0036-manifest-edit-log.md)).
+3. A safe commit-publication barrier: contiguous publication in commit order with three watermarks ([ADR 0003](docs/adr/0003-single-commit-sequencer.md), [ADR 0023](docs/adr/0023-group-commit-and-watermarks.md)).
+4. Version IDs and schema epochs against column-segment construction: stable column identifiers and catalog versions ([ADR 0020](docs/adr/0020-stable-column-ids-and-schema-evolution.md)); column segments are retired ([ADR 0035](docs/adr/0035-resident-projections-retired.md)).
+5. Per-representation coverage and delta reconciliation: coverage up to `visible_ts`, applied only for touched tables ([ADR 0024](docs/adr/0024-narrow-table-storage-traits.md)); no delta merge remains ([ADR 0035](docs/adr/0035-resident-projections-retired.md)).
+6. Pinning, expiring and collecting old snapshots: two horizons and a pin policy ([ADR 0017](docs/adr/0017-conflict-table-and-two-horizons.md)).
+7. The isolation level of the first release: snapshot isolation with first-committer-wins ([ADR 0005](docs/adr/0005-snapshot-isolation-first-committer-wins.md)). Predicate conflicts and serializable isolation remain open.
+
+Open:
+
 8. Which indexing contracts allow safe untrusted extensions?
-9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model?
+9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? NexDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is a P4 open question ([P4 plan](docs/p4-plan.md#open-questions)).
 10. How can embedded transaction semantics carry forward to sharded distributed operation?
+11. Can one column-primary layout serve point access and analytics on the same table (see [Core thesis](#core-thesis))?
 
 ## Project stage
 
-NexDB is currently private, experimental design work. There are no install instructions because no implementation has been published. APIs and formats will change. A license and contribution policy have not yet been chosen.
+NexDB is private and experimental. An implementation exists as a Rust workspace; it has no
+releases and no install instructions, and its APIs and on-disk formats change without
+migration (an older database is refused at open). No license or contribution policy has been
+chosen yet.
 
-The next step is to turn the core invariants into a focused storage-engine RFC covering version encoding, WAL/checkpoint formats, `read(snapshot)`, `commit()`, `compact()`, and crash-recovery state machines before expanding the implementation scope.
+How work is done: [AGENTS.md](AGENTS.md) and the [development process](docs/development-process.md).
+The storage design before P1 is in [RFC 0001](docs/rfcs/0001-storage-engine.md) (historical).

@@ -1,5 +1,27 @@
 # RFC 0001 — Storage engine
 
+> **Historical document.** This RFC was accepted on 2026-11-02, before P1, and is not kept up
+> to date. Its decisions were recorded as ADRs 0013–0021, with this present status in the
+> [ADR index](../adr/README.md):
+>
+> - [0013](../adr/0013-authority-interface-and-table-storage.md) Authority interface and per-table storage: Accepted; superseded in part by 0024; amended by 0025
+> - [0014](../adr/0014-lsm-row-store.md) LSM tree for the row-primary store: Accepted; amended by 0025, 0029, 0034, 0036, 0037
+> - [0015](../adr/0015-column-primary-tables.md) Column-primary tables: Accepted (Phase 15; rewritten before acceptance); amended by 0024, 0034
+> - [0016](../adr/0016-synchronous-maintenance-and-non-blocking-reads.md) Synchronous maintenance of cheap representations and non-blocking reads: Accepted (Phase 11); amended by 0023, 0024, 0029, 0030, 0035
+> - [0017](../adr/0017-conflict-table-and-two-horizons.md) Recent-change table for conflicts, and two horizons: Accepted (table part, Phase 8; horizons and pin policy, Phase 10); amended by 0023, 0025, 0029, 0037
+> - [0018](../adr/0018-wal-v2-manifest-v2-and-io.md) WAL format 2, manifest v2 and storage I/O: Accepted; superseded in part by 0023, 0036; amended by 0029, 0035, 0038
+> - [0019](../adr/0019-lock-hold-invariant.md) Lock-hold invariant: Accepted (Phase 10); amended by 0034, 0035
+> - [0020](../adr/0020-stable-column-ids-and-schema-evolution.md) Stable column identifiers and schema evolution: Accepted (identity part Phase 8, DDL part Phase 16); amended by 0025, 0027, 0030, 0035
+> - [0021](../adr/0021-columnar-query-results.md) Columnar query results: Accepted
+>
+> Section-level details are superseded where those ADRs and later ones say so. Among them:
+> section 8.1's single authority trait and "every commit reaches every authority" (ADR 0024
+> supersedes these two rules of ADR 0013); section 8.3's column block format (ADR 0034 no longer
+> writes the Phase 15 blocks); section 8.6's WAL format 2 (ADR 0023 decision 5) and full-snapshot
+> manifest v2 (ADR 0036 amends ADR 0018's "Manifest v2 and components"); and the column
+> projection of sections 5 and 8.6 (ADR 0035 removes projections and supersedes ADR 0007). The
+> [README](../../README.md) and the [ADR index](../adr/README.md) are current.
+
 - **Status:** Accepted (2026-11-02; revision 4; agent review rounds 1 and 2 resolved, section 12; all open questions decided with the user, section 9). Decisions recorded as ADR 0013–0021.
 - **Authors:** agent draft, for review with the user
 - **Inputs:** P0 ([prototype plan](../prototype-plan.md)), ADRs 0001–0012,

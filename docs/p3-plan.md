@@ -1,8 +1,10 @@
 # P3 plan — consolidation
 
 - **Status:** Approved by the user (2026-11-26, P2 decision log rows 66, 69–71, 73–75): the
-  milestone and its three blocks, the exit criteria, delegation, model roles and budget. Not
-  started. The items inside Phases 29 and 30 are settled in each phase's spec.
+  milestone and its three blocks, the exit criteria, delegation, model roles and budget.
+  **Started on 2026-11-26** (row 78), under delegation. The items inside Phases 29 and 30 are
+  settled in each phase's spec. Every claim rests on local checks only until GitHub Actions
+  starts jobs again (row 81).
 - **Numbering:** this milestone was inserted after the post-P2 reviews. The former P3 (query
   engine and server) is now [P4](p4-plan.md) with Phases 31–38; replication and partitions are P5.
 - **Inputs:** the five independent reviews in `docs/reviews/` (2026-11-25),
