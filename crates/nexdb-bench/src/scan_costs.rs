@@ -548,13 +548,31 @@ impl Out {
         use nexdb_core::ColumnVec;
         self.row_ids.clear();
         for c in &mut self.columns {
-            c.validity.clear();
-            match &mut c.data {
-                ColumnVec::Int64(v) => v.clear(),
-                ColumnVec::Float64(v) => v.clear(),
-                ColumnVec::Bool(v) => v.clear(),
-                _ => *c = nexdb_core::Column::with_capacity(c.data_type(), c.validity.capacity()),
-            }
+            // The parts cleared and rebuilt into a checked column, or a new column (Phase 29a).
+            let t = c.data_type();
+            let (mut data, mut validity) =
+                std::mem::replace(c, nexdb_core::Column::empty(t)).into_parts();
+            let kept = match &mut data {
+                ColumnVec::Int64(v) => {
+                    v.clear();
+                    true
+                }
+                ColumnVec::Float64(v) => {
+                    v.clear();
+                    true
+                }
+                ColumnVec::Bool(v) => {
+                    v.clear();
+                    true
+                }
+                _ => false,
+            };
+            *c = if kept {
+                validity.clear();
+                nexdb_core::Column::typed(t, data, validity)
+            } else {
+                nexdb_core::Column::with_capacity(t, validity.capacity())
+            };
         }
     }
 }

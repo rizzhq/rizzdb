@@ -368,3 +368,39 @@ if [ -n "$loom_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: loom names ok (${#loom_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
+
+# Phase 29a (criterion 6): `Column::raw_parts_mut` hands out a column's parts unchecked; it is
+# named only in `nexdb-core/src/batch.rs` (its definition) and in `nexdb-lsm/src/encoding.rs`
+# (the column decoders, which call `assert_parts` before returning). A use is the word
+# `raw_parts_mut` in code (comments are not code). Test code is exempt as in the probe check
+# (`test_items`; test files and directories are not scanned). The fixture proves that the
+# check fires: it must report exactly its lines marked `// VIOLATION:`.
+raw_parts_uses() {
+  awk "$test_items"'
+    {
+      code = $0
+      sub(/\/\/.*/, "", code)
+      if (code ~ /(^|[^A-Za-z0-9_])raw_parts_mut([^A-Za-z0-9_]|$)/) print FILENAME ":" FNR ": " $0
+    }
+  ' "$@"
+}
+raw_parts_fixture="$root/tests/fixtures/raw_parts/uses.rs"
+fixture_expected=$(fixture_count raw-parts "$raw_parts_fixture") || exit 1
+fixture_report=$(raw_parts_uses "$raw_parts_fixture")
+fixture_verify raw-parts "$fixture_expected" "$fixture_report" || exit 1
+mapfile -d '' raw_parts_files < <(
+  find "$root"/crates/*/src "$root/tests/model/src" -name '*.rs' ! -name '*tests.rs' \
+    ! -name '*_loom.rs' ! -path "$root/crates/nexdb-core/src/batch.rs" \
+    ! -path "$root/crates/nexdb-lsm/src/encoding.rs" -print0
+)
+if [ "${#raw_parts_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the raw-parts check" >&2
+  exit 1
+fi
+raw_parts_violations=$(raw_parts_uses "${raw_parts_files[@]}")
+if [ -n "$raw_parts_violations" ]; then
+  echo "check-disallowed: Column::raw_parts_mut outside batch.rs and the column decoders (encoding.rs):" >&2
+  echo "$raw_parts_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: raw parts confined ok (${#raw_parts_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"

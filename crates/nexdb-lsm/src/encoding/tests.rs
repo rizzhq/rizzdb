@@ -779,7 +779,7 @@ fn fold(
             c.decode_range(r.clone(), &mut part, None)?;
             let want: Vec<u32> = r
                 .clone()
-                .filter(|j| part.validity[j - r.start])
+                .filter(|j| part.validity()[j - r.start])
                 .map(|j| u32::try_from(j).unwrap())
                 .collect();
             assert_eq!(sel, want, "select over {r:?}");
@@ -1031,7 +1031,7 @@ fn select_slices(
         kept.extend(part.iter().map(|x| x + at));
         at = to;
     }
-    assert_eq!(col.validity, vec![true; col.len()]);
+    assert_eq!(col.validity(), vec![true; col.len()]);
     Ok((kept, decoded_of(&col), f))
 }
 

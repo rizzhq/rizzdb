@@ -906,7 +906,7 @@ impl GroupBuilder {
                     spec.data_type
                 ));
             }
-            let null = nulled.contains(&c) || !col.validity[j];
+            let null = nulled.contains(&c) || !col.validity()[j];
             if null && !spec.nullable {
                 return Err(format!("NULL in NOT NULL column {c}"));
             }
@@ -922,7 +922,7 @@ impl GroupBuilder {
                 continue;
             }
             self.slots[c].push_from(col, j);
-            if col.validity[j] {
+            if col.validity()[j] {
                 self.note_from(c, col, j);
             }
         }
@@ -938,7 +938,7 @@ impl GroupBuilder {
     /// The estimate's running state for a non-NULL value `j` of `col` in slot `c`, read in
     /// place ([`GroupBuilder::note`] without a `Value`).
     fn note_from(&mut self, c: usize, col: &Column, j: usize) {
-        match &col.data {
+        match col.data() {
             ColumnVec::Int64(v) => {
                 let b = (v[j] as u64) ^ (1 << 63);
                 let r = self.i64_range[c].get_or_insert((b, b));
@@ -1388,7 +1388,7 @@ impl CheckedGroup {
         let mut heap = n * (8 + 8 + 1 + 4);
         for col in &self.columns {
             heap += col.len();
-            heap += match &col.data {
+            heap += match col.data() {
                 ColumnVec::Int64(v) => 8 * v.len(),
                 ColumnVec::Float64(v) => 8 * v.len(),
                 ColumnVec::Bool(v) => v.len(),

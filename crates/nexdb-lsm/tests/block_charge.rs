@@ -333,7 +333,7 @@ fn run_cursor_holds_one_group() {
     let (mut peak, mut entries, mut sum) = (0i64, 0u64, 0i64);
     while let Some(e) = c.entry() {
         if let Some((cols, j)) = e.columns()
-            && let nexdb_core::ColumnVec::Int64(v) = &cols[0].data
+            && let nexdb_core::ColumnVec::Int64(v) = cols[0].data()
         {
             sum += v[j];
         }

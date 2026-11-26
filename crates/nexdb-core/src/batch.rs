@@ -156,9 +156,9 @@ impl Dict {
 #[derive(Clone, Debug)]
 pub struct Column {
     /// Values (physical).
-    pub data: ColumnVec,
+    data: ColumnVec,
     /// `validity[i]` is false for NULL.
-    pub validity: Vec<bool>,
+    validity: Vec<bool>,
     /// The logical type; its physical type is `data`'s.
     data_type: DataType,
 }

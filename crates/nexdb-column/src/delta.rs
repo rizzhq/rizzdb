@@ -39,7 +39,7 @@ pub struct PruneProgress {
 
 /// An empty column of the same type, sharing a `Dict`'s dictionary.
 fn empty_like(col: &Column) -> Column {
-    match &col.data {
+    match col.data() {
         ColumnVec::Dict(d) => Column::typed(
             DataType::Text,
             ColumnVec::Dict(Dict::new(d.dict.clone())),

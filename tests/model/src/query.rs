@@ -598,7 +598,7 @@ mod tests {
         assert!(e.result.batches().iter().all(|b| {
             b.columns()
                 .iter()
-                .all(|c| !matches!(c.data, nexdb_core::ColumnVec::Dict(_)))
+                .all(|c| !matches!(c.data(), nexdb_core::ColumnVec::Dict(_)))
         }));
         let engine = |last_id: i64| {
             let dict: std::sync::Arc<[std::sync::Arc<str>]> =

@@ -335,7 +335,7 @@ fn columns_range(tx: &nexdb_txn::Txn<'_>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
 /// The `(k, ver)` pairs of a two-column batch, sorted by key, each key once, inside `lo..hi`.
 fn sorted_pairs(batch: &nexdb_core::Batch, lo: u64, hi: u64, what: &str) -> Vec<(u64, u64)> {
     let (nexdb_core::ColumnVec::Int64(ks), nexdb_core::ColumnVec::Int64(vs)) =
-        (&batch.columns[0].data, &batch.columns[1].data)
+        (batch.columns[0].data(), batch.columns[1].data())
     else {
         panic!("(k, ver) are Int64")
     };
@@ -639,7 +639,7 @@ fn verify_representations(
             .expect("forced index scan");
         // The key column read directly: `Batch::rows` would allocate a row per key (about
         // 60 MiB for the ~860 000 rows at version 1).
-        let nexdb_core::ColumnVec::Int64(column) = &batch.columns[0].data else {
+        let nexdb_core::ColumnVec::Int64(column) = batch.columns[0].data() else {
             panic!("k is Int64")
         };
         let mut ks: Vec<u64> = column

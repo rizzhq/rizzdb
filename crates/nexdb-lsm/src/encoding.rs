@@ -920,21 +920,27 @@ impl ValueChunk {
             return Ok(Value::from_physical(t, Physical::I64(x)));
         }
         let mut col = Column::with_capacity(self.spec.data_type, 1);
-        self.push_value(self.data_index(i), &mut col, None)?;
+        let (data, validity) = col.raw_parts_mut();
+        let pushed = self.push_value(self.data_index(i), data, validity, None);
+        col.debug_assert_parts();
+        pushed?;
         Ok(col.get(0))
     }
 
-    /// Appends data value `j` (a non-NULL slot) to `out`, checked, folding it into `fused`.
+    /// Appends data value `j` (a non-NULL slot) to a column's parts (`Column::raw_parts_mut`;
+    /// the caller checks the column), checked, folding it into `fused`. On an error nothing is
+    /// appended.
     #[allow(clippy::too_many_lines)]
     fn push_value(
         &self,
         j: usize,
-        out: &mut Column,
+        data: &mut ColumnVec,
+        validity: &mut Vec<bool>,
         fused: Option<&mut FusedCheck>,
     ) -> Result<(), String> {
         let b = self.body();
         let t = self.spec.data_type;
-        match (&self.data, &mut out.data) {
+        match (&self.data, &mut *data) {
             (Data::For(h), ColumnVec::Int64(v)) => {
                 let d = h.delta(b, j);
                 let raw = h
@@ -1005,7 +1011,7 @@ impl ValueChunk {
                 if let Some(f) = fused {
                     f.fold_code(code);
                 }
-                out.push(&value);
+                validity.push(data.push_value(&value));
                 return Ok(());
             }
             (Data::Plain { offsets, bytes }, _) => {
@@ -1013,12 +1019,12 @@ impl ValueChunk {
                 // completed fused check) covers every pair.
                 let raw = slice_at(b, offsets, bytes, j, "PLAIN offsets")?;
                 let value = text_value(t, raw)?;
-                out.push(&value);
+                validity.push(data.push_value(&value));
                 return Ok(());
             }
             (d, c) => unreachable!("chunk data {d:?} into column {c:?}"),
         }
-        out.validity.push(true);
+        validity.push(true);
         Ok(())
     }
 
@@ -1152,10 +1158,12 @@ impl ValueChunk {
             None => false,
         };
         let end = r.end;
+        // Phase 29a: the parts in place; the column is checked (debug builds) before each return.
+        let (data, validity) = out.raw_parts_mut();
         // Phase 25a item A10 (decision 18, the one lever): a FOR slot without NULLs unpacks
         // word-wise, one unaligned 8-byte load per value instead of a loop over its bytes.
         if self.validity.is_none()
-            && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut out.data)
+            && let (Data::For(h), ColumnVec::Int64(v)) = (&self.data, &mut *data)
         {
             v.reserve(r.len());
             let mut n = 0;
@@ -1164,10 +1172,11 @@ impl ValueChunk {
                 v.push(x);
                 n += 1;
             });
-            out.validity.extend(std::iter::repeat_n(true, n));
+            validity.extend(std::iter::repeat_n(true, n));
             if folding && let Some(f) = fused {
                 f.folded(end, result.is_ok());
             }
+            out.debug_assert_parts();
             return result;
         }
         let mut j = if r.start < self.puts {
@@ -1180,7 +1189,7 @@ impl ValueChunk {
             let valid = self.is_valid(i);
             let f = if folding { fused.as_deref_mut() } else { None };
             if valid {
-                if let Err(e) = self.push_value(j, out, f) {
+                if let Err(e) = self.push_value(j, data, validity, f) {
                     result = Err(e);
                     break;
                 }
@@ -1189,12 +1198,13 @@ impl ValueChunk {
                 if let Some(f) = f {
                     f.nulls += 1;
                 }
-                out.push(&Value::Null);
+                validity.push(data.push_value(&Value::Null));
             }
         }
         if folding && let Some(f) = fused {
             f.folded(end, result.is_ok());
         }
+        out.debug_assert_parts();
         result
     }
 
@@ -1280,8 +1290,10 @@ impl ValueChunk {
             "slots {r:?} of {}",
             self.puts
         );
+        // Phase 29a: the parts in place; the column is checked (debug builds) before the return.
+        let (data, validity) = out.raw_parts_mut();
         let (Some(Data::For(h)), ColumnVec::Int64(v)) =
-            (self.selects_i64().then_some(&self.data), &mut out.data)
+            (self.selects_i64().then_some(&self.data), data)
         else {
             panic!("select_i64 of a FOR slot without NULLs into an Int64 column")
         };
@@ -1308,11 +1320,11 @@ impl ValueChunk {
             // No value of the chunk passes: still checked and folded.
             _ => self.unpack_for(h, r, f, |_, _, _| {}),
         };
-        out.validity
-            .extend(std::iter::repeat_n(true, v.len() - before));
+        validity.extend(std::iter::repeat_n(true, v.len() - before));
         if folding && let Some(f) = fused {
             f.folded(end, result.is_ok());
         }
+        out.debug_assert_parts();
         result
     }
 
@@ -1326,15 +1338,22 @@ impl ValueChunk {
     ///
     /// If a slot is out of range.
     pub fn gather(&self, sel: &[u32], out: &mut Column) -> Result<(), String> {
+        // Phase 29a: the parts in place; the column is checked (debug builds) before the return.
+        let (data, validity) = out.raw_parts_mut();
+        let mut result = Ok(());
         for &i in sel {
             let i = i as usize;
             if self.is_valid(i) {
-                self.push_value(self.data_index(i), out, None)?;
+                if let Err(e) = self.push_value(self.data_index(i), data, validity, None) {
+                    result = Err(e);
+                    break;
+                }
             } else {
-                out.push(&Value::Null);
+                validity.push(data.push_value(&Value::Null));
             }
         }
-        Ok(())
+        out.debug_assert_parts();
+        result
     }
 
     /// Appends to `sel` the slots of `within` whose value `range` matches (NULL never matches).
@@ -1361,7 +1380,7 @@ impl ValueChunk {
         self.decode_range(within, &mut col, fused)?;
         let mut evaluations = 0;
         for i in 0..col.len() {
-            if !col.validity[i] {
+            if !col.validity()[i] {
                 continue;
             }
             evaluations += 1;
@@ -1433,10 +1452,12 @@ fn offsets_full(
 
 /// The candidates of one slot: `(encoding, data bytes)`.
 fn candidates(t: PhysicalType, values: &Column) -> Vec<(Encoding, Vec<u8>)> {
-    let present: Vec<usize> = (0..values.len()).filter(|i| values.validity[*i]).collect();
+    let present: Vec<usize> = (0..values.len())
+        .filter(|i| values.validity()[*i])
+        .collect();
     let q = present.len();
     let mut out = Vec::new();
-    match (&values.data, t) {
+    match (values.data(), t) {
         (ColumnVec::Int64(v), PhysicalType::I64) => {
             let biased: Vec<u64> = present.iter().map(|i| bias(v[*i])).collect();
             let mut data = Vec::new();
@@ -1536,7 +1557,7 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
         "a slot of {:?}",
         spec.data_type
     );
-    let nulls = values.validity.iter().any(|v| !v);
+    let nulls = values.validity().iter().any(|v| !v);
     assert!(!nulls || spec.nullable, "NULL in a NOT NULL slot");
     let rank = |e: Encoding| match e {
         Encoding::For | Encoding::Float | Encoding::Bool => 0,
@@ -1552,7 +1573,7 @@ pub fn encode_slot(spec: ColumnSpec, values: &Column, out: &mut Vec<u8>) -> Enco
     out.push(encoding as u8);
     out.push(u8::from(nulls));
     if nulls {
-        put_bitmap(values.validity.iter().copied(), out);
+        put_bitmap(values.validity().iter().copied(), out);
     }
     out.extend_from_slice(&data);
     seal(out, from);

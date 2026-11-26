@@ -1696,7 +1696,7 @@ fn a_slot_past_the_groups_reads_the_default_and_a_dropped_slot_null() {
     assert_eq!(got.rows(), per_key.into_batch().unwrap().rows());
     assert_eq!(got.row_ids.len(), 40);
     assert!(
-        got.columns[1].validity.iter().all(|v| !v),
+        got.columns[1].validity().iter().all(|v| !v),
         "a dropped slot reads NULL"
     );
 }

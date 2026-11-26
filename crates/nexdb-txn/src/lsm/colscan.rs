@@ -715,7 +715,7 @@ impl LsmColumnScan {
                     let kept = kept.insert(Vec::new());
                     // Item A10b: the range as raw bounds once (no `Value` per value).
                     let bounds = range.i64_bounds(vc.spec().data_type);
-                    let passes = |col: &Column, j: usize| match (bounds, &col.data) {
+                    let passes = |col: &Column, j: usize| match (bounds, col.data()) {
                         (Some((lo, hi)), ColumnVec::Int64(v)) => lo <= v[j] && v[j] <= hi,
                         _ => range.matches(&col.get(j)),
                     };
@@ -736,14 +736,14 @@ impl LsmColumnScan {
                     } else if 8 * n >= r.len() {
                         let col = self.decode_over(i, fk, vc, &r)?;
                         // `select` over the range: every value decoded is tested.
-                        let evaluated = col.validity.iter().filter(|v| **v).count();
+                        let evaluated = col.validity().iter().filter(|v| **v).count();
                         self.stats.scan.filter_evaluations += evaluated as u64;
                         if n == r.len() {
                             // The candidates are the range (a bulk slice): no mask (item A10b).
-                            kept.extend((0..n).filter(|j| col.validity[*j] && passes(&col, *j)));
+                            kept.extend((0..n).filter(|j| col.validity()[*j] && passes(&col, *j)));
                         } else {
                             let pass: Vec<bool> = (0..r.len())
-                                .map(|j| col.validity[j] && passes(&col, j))
+                                .map(|j| col.validity()[j] && passes(&col, j))
                                 .collect();
                             kept.extend((0..n).filter(|x| pass[puts[*x] as usize - r.start]));
                         }
@@ -754,7 +754,7 @@ impl LsmColumnScan {
                             .map_err(|reason| self.corrupt_in(i, &reason))?;
                         self.stats.values_decoded += n as u64;
                         for x in 0..n {
-                            if col.validity[x] {
+                            if col.validity()[x] {
                                 self.stats.scan.filter_evaluations += 1;
                                 if passes(&col, x) {
                                     kept.push(x);
