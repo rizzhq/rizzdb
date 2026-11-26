@@ -4,3 +4,4 @@ tests/fixtures/disallowed/target/
 tests/fixtures/disallowed/Cargo.lock
 .claude/worktrees/
 __pycache__/
+docs/experiments/raw/

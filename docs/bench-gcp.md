@@ -80,6 +80,20 @@ curl -s $G/runs/p18-baseline-1
 - **Changing a limit** (for example a larger machine after the discussion with the user) means
   redeploying with a changed environment variable.
 
+## Raw output and the run manifest
+
+Raw output stays in the bucket (Phase 28); the repository holds the results documents and
+`docs/experiments/runs.tsv` ([docs/experiments/README.md](experiments/README.md)). Three
+scripts reach it through the gateway, with sequential requests and one retry:
+
+- `scripts/bench/fetch-run.sh RUN [DEST]`: downloads one run's files (default
+  `docs/experiments/raw/<run>/`, ignored by git).
+- `scripts/bench/manifest.sh`: rewrites `docs/experiments/runs.tsv`, one line per file of every
+  run the gateway lists (`run`, `file`, bytes, SHA-256); it writes nothing if a fetch fails.
+  Re-run after every launch, in the commit that adds the results document.
+- `scripts/bench/verify-raw.sh [LIST]`: compares every file under `docs/experiments/raw/` with
+  the bucket's copy by SHA-256 and prints `compared`, `equal`, `different`, `absent`.
+
 ## Launch through gcloud (fallback)
 
 The MCP tool asks for approval on every call; use this path only when the gateway is down.
