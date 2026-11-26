@@ -31,6 +31,10 @@ The rules (the spec's table):
 - Visibility: every changed keyword is printed. A new visibility passes if it is no wider than
   the old one, or no wider than the ceiling (the split's root module, for an item of a file
   whose moved items all go to modules below it; the crate otherwise), or names `--allow-pub`.
+  A visible `use` (a re-export) is printed too and passes the ceiling, or is the same re-export
+  its source scope had (the same item after the rewrites) at the same or a narrower reach
+  (printed "as in the source"): a crate root's `pub use` moved into a module's `mod.rs` keeps
+  its API without widening anything. A new or widened re-export fails unless `--allow-pub`.
 - Imports, by name and scope: each name a changed `use` line imports in a destination scope
   must resolve, after the rewrites, to the path it had in the scopes its items came from, and
   its `cfg` (with the enclosing modules' `cfg`) may only narrow. Names resolved through the
@@ -43,7 +47,9 @@ The rules (the spec's table):
   replaces; an attribute on a `mod` line that replaces nothing fails. A `mod` line removed
   while its file stays fails.
 - Rewrites: only path prefixes ending in `::`, optionally scoped to a path glob matched against
-  the old or the new path of the file (`fnmatch`, so `*` crosses `/`). They must be recorded in
+  the whole old or new path of the file (`*` and `?` stay within one path component, `**`
+  crosses `/`, everything else is literal: `crates/x/src/*` names the files directly in `src/`,
+  `crates/x/src/**` every file below it). They must be recorded in
   the commit's `Move-Rewrites:` trailer (one or more, separated by commas or spaces); a
   `--rewrite` that is not recorded makes the run fail. A rewrite applies to paths in the old
   text, to comments, and, when its old prefix starts with a crate name, to resolved absolute
@@ -78,6 +84,9 @@ Limits (what the script cannot see; the reviewer reads these by eye):
   item or field name, the type for a tuple-struct field.
 - Module paths come from the file layout (`src/a/b.rs`, `src/a/b/mod.rs`, `tests/`, `src/bin/`)
   and the `[lib]` or `[package]` name in `Cargo.toml`; unusual layouts resolve approximately.
+  A file of its own under `tests/`, `benches/`, `examples/` or `src/bin/` (or its `<name>/main.rs`)
+  and `src/main.rs` are crate roots of their own; a shared helper such as `tests/common/mod.rs`
+  is taken for a crate of its own too, so names it defines resolve only inside it.
 - The reviewer still reads: the visibility list, the intra-split import list, the module
   declarations, the module docs, the non-`.rs` diff, and every cut (non-move commits).
 """
@@ -87,7 +96,6 @@ from __future__ import annotations
 import argparse
 import bisect
 import difflib
-import fnmatch
 import re
 import subprocess
 import sys
@@ -698,7 +706,27 @@ class Rewrite:
         self.comment_re = re.compile(r"(?<![\w:])" + re.escape(self.old))
 
     def applies(self, *paths):
-        return self.glob is None or any(p and fnmatch.fnmatchcase(p, self.glob) for p in paths)
+        return self.glob is None or any(p and glob_re(self.glob).fullmatch(p) for p in paths)
+
+
+def glob_re(glob):
+    """A rewrite's path glob: `**` matches any characters, `/` included; `*` and `?` match
+    within one path component (not `/`); every other character is literal."""
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("".join(out))
 
 
 def fwd(abs_path, rewrites, paths):
@@ -766,6 +794,16 @@ def crate_of(repo, rev, path):
         if parts[k] == "src":
             return "crate", "/".join(parts[:k + 1]), tuple(_mod_parts(parts[k + 1:]))
     return "crate", "", tuple(_mod_parts(parts))
+
+
+def crate_root(path, srcdir, module):
+    """The root file of a crate of its own (an integration test, a bench, an example, a
+    binary): `tests/t.rs` is its own root, `tests/t/main.rs` the root of `tests/t/`."""
+    if module:
+        return None
+    if path.rsplit("/", 1)[0] == srcdir:
+        return path
+    return srcdir + "/main.rs"
 
 
 def _cargo_name(text):
@@ -895,6 +933,7 @@ class ModuleDB:
         self.repo, self.rev = repo, rev
         self.parsed = parsed  # path -> ParsedFile, the changed files of this side
         self.crates = {}  # crate name -> source dir
+        self.roots = {}  # crate name -> root file, for crates of their own (tests, bins)
         self.path_map = {}  # file -> module path, from `#[path]`
         self._files = {}
         self._info = {}
@@ -919,6 +958,14 @@ class ModuleDB:
             return self.path_map[path]
         name, srcdir, mod = crate_of(self.repo, self.rev, path)
         self.crates.setdefault(name, srcdir)
+        if "/" in name:
+            root = crate_root(path, srcdir, mod)
+            if root is not None:
+                self.roots.setdefault(name, root)
+            elif name not in self.roots and srcdir + "/main.rs" in self.repo.files(self.rev):
+                # A file below the root of `tests/t/main.rs` (a root's `mod` lines resolve
+                # in the root's own directory).
+                self.roots[name] = srcdir + "/main.rs"
         return (name,) + mod
 
     def file_of(self, module):
@@ -929,6 +976,8 @@ class ModuleDB:
             if m == module:
                 return path
         rel = "/".join(module[1:])
+        if not rel and module[0] in self.roots:
+            return self.roots[module[0]]
         cands = ([f"{srcdir}/lib.rs", f"{srcdir}/main.rs"] if not rel
                  else [f"{srcdir}/{rel}.rs", f"{srcdir}/{rel}/mod.rs"])
         files = self.repo.files(self.rev)
@@ -1504,7 +1553,8 @@ class Check:
                     old = fwd(abs_path(g.segs, s, self.olddb), self.rewrites,
                               (g.unit.pf.path, path))
                     if old == pd:
-                        self._reexport(where, shown, vis, intra, module, u)
+                        self._reexport(where, shown, vis, intra, module, u,
+                                       self._source_vis(g, s, path))
                         return
             if intra:
                 self.r.add("intra-split imports", f"{where} `use {shown}` (glob in the split)")
@@ -1517,20 +1567,21 @@ class Check:
             for rs in resolve(self.olddb, s, imp.name):
                 fp = (rs.imp.unit.pf.path,) if rs.imp else ()
                 c = fwd(canonical(self.olddb, rs.abs, self.roots), self.rewrites, fp + files)
-                cands.append((c, rs))
+                cands.append((c, rs, s))
                 if rs.imp is not None:
                     segs = _rewrite_segs(rs.imp.segs, self.rewrites, fp + files)
                     if segs != rs.imp.segs:
-                        cands.append((abs_path(segs, module, self.newdb), rs))
-        for c, rs in cands:
+                        cands.append((abs_path(segs, module, self.newdb), rs, s))
+        for c, rs, s in cands:
             if c in (pd, pd_c) and set(atoms_new) >= set(rs.atoms):
                 if intra:
                     self.r.add("intra-split imports",
                                f"{where} `use {shown}` -> `{pd_c}` (as in the source)")
-                self._reexport(where, shown, vis, intra, module, u)
+                old = self._source_vis(rs.imp, s, path) if rs.imp is not None else None
+                self._reexport(where, shown, vis, intra, module, u, old)
                 return
         if under(pd_c, self.roots):
-            olds = [c for c, _ in cands]
+            olds = [c for c, _, _ in cands]
             if olds and not any(under(c, self.roots) for c in olds):
                 self.r.fail(f"{where}: `use {shown}` names `{pd_c}` in the split, where its "
                             f"items had `{olds[0]}`")
@@ -1539,7 +1590,7 @@ class Check:
             self._reexport(where, shown, vis, True, module, u)
             return
         if cands:
-            same = [c for c, rs in cands if c in (pd, pd_c)]
+            same = [c for c, _, _ in cands if c in (pd, pd_c)]
             if same:
                 self.r.fail(f"{where}: `use {shown}` drops a `cfg` its source import had "
                             f"({sorted(cands[0][1].atoms)} -> {sorted(atoms_new)})")
@@ -1550,12 +1601,29 @@ class Check:
             self.r.fail(f"{where}: `use {shown}`: no scope its items came from imports "
                         f"`{imp.name}`")
 
-    def _reexport(self, where, shown, vis, intra, module, u):
+    def _source_vis(self, imp, scope, path):
+        """The reach of the source scope's own import `imp`, in the new tree; None when `imp`
+        belongs to another module (it was reached through a glob)."""
+        if imp.unit.module != scope:
+            return None
+        ov = imp.unit.vis[0][1] if imp.unit.vis else ""
+        oreach = reach(ov, scope, self.olddb)
+        if not oreach:
+            return ()
+        return tuple(fwd("::".join(oreach), self.rewrites, (imp.unit.pf.path, path)).split("::"))
+
+    def _reexport(self, where, shown, vis, intra, module, u, old=None):
+        """A visible `use` passes the ceiling, or is the same re-export its source scope had
+        (`old`: that import's reach) at the same or a narrower reach."""
         if not vis:
             return
         note = "" if intra else "  (not a split path)"
+        nreach = reach(vis, module, self.newdb)
+        kept = old is not None and within(nreach, old)
+        if kept and not intra:
+            note += "  (as in the source)"
         self.r.add("visibility", f"{where} `{vis} use {shown}`{note}")
-        if not intra and not within(reach(vis, module, self.newdb), self.ceiling(None, u)) \
+        if not intra and not kept and not within(nreach, self.ceiling(None, u)) \
                 and shown.split("::")[-1] not in self.allow_pub:
             self.r.fail(f"{where}: `{vis} use {shown}` re-exports beyond the ceiling")
 

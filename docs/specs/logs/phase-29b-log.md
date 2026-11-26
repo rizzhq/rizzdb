@@ -96,6 +96,32 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   after the keyword (the type for a tuple-struct field); module paths come from the layout and
   `Cargo.toml`. What the reviewer reads: the visibility list, the intra-split imports, the
   module declarations and docs, the non-`.rs` diff, the cuts.
+- **2026-11-26, item 1 follow-up (found by item 2's move, coordinator's decision): three fixes
+  to `check-move.py`, fixtures first.** The fold of `nexdb-column` (a crate root moved into a
+  module of another crate) was rejected for two reasons that are not differences, and one
+  rewrite glob matched more than it said:
+  (i) every `pub use` of the old crate root failed "re-exports beyond the ceiling": the check
+  never compared with the source's own re-export. Now a visible `use` passes when its source
+  scope had the same re-export (the same item after the rewrites) at the same or a narrower
+  reach, printed "as in the source"; a new or widened one still fails unless `--allow-pub`.
+  (ii) No import of a single-file integration test (`tests/t.rs`) resolved: `file_of` looked for
+  `tests/lib.rs`, so a `use` line that rustfmt moved within its group failed "no scope its items
+  came from imports". Crate roots of their own (`tests/`, `benches/`, `examples/`, `src/bin/`,
+  their `<name>/main.rs`, and `src/main.rs`, which was read as `src/lib.rs`) now resolve to
+  their own file. (iii) Rewrite globs were `fnmatch` (`*` crosses `/`): `@crates/nexdb-lsm/src/*`
+  also hit `src/memtable/*`. Now `*` and `?` stay within one path component and `**` crosses
+  `/`. Fixtures (8 new, 42 in all, all as expected): a crate root's `pub use child::Item` folded
+  into `parent/mod.rs` → pass; the same with `pub(crate)` widened to `pub` → fail; a `pub use`
+  the source did not have → fail; an integration test's `use zeta::Arc` rewritten to
+  `alpha::parent::Arc` and reordered → pass; the same line importing `std::sync::Arc` → fail
+  (naming both paths); the same reorder in `src/bin/tool.rs` → pass; `@src/*` on an edit in
+  `src/c/inner.rs` → fail; `@src/**` → pass. Real history re-run (a full clone): the eight moves
+  (`8d32dc5`, `fb752b1`, `717bc6c`, `b71aca2`, `1076b03`, `e3f6a2a`, `dc9ab43`, `2f1d6e0`) →
+  MOVE; `d51fd42` (2), `4e6601b` (2), `c1b803d` (49), `503c3b3` (87), `9867e73` (23) → NOT A
+  MOVE as before; `79a93c4` → NOT A MOVE with 211 differences instead of 292: the 81 gone were
+  all "no scope its items came from imports" on integration tests' `use nexdb_txn::…` lines
+  (fix ii), no other difference changed. Limit kept and documented: a shared helper such as
+  `tests/common/mod.rs` is still taken for a crate of its own.
 
 ## Review log
 
