@@ -58,8 +58,12 @@ use nexdb_model::seed;
 /// `release-checked` search from 897, 2026-11-23) covers every one, the `A + 1` path included.
 /// Phase 26 item 26a/4 (the change-driven storage policy moves flushes and compactions) moved
 /// them again: seeds 950–980 miss the `A + 1` path; 981 (the first of a `release-checked`
-/// search from 950, 2026-11-23) covers every one.
-const SEED_LSM: u64 = 981;
+/// search from 950, 2026-11-23) covers every one. Phase 29a item 5 (`9867e73` and
+/// `a302a21`: `DeltaRoot::heap_bytes` no longer counts the removed shadow prefix and the
+/// removed `shadows` bit array, so memtables flush at other points) moved them again: seeds
+/// 981–1000 miss the `A + 1` path; 1001 (the first of a `release-checked` search from 981,
+/// 2026-11-26) covers every one.
+const SEED_LSM: u64 = 1001;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -249,9 +253,12 @@ const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
 /// 8d 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear before it).
 // Phase 26 item 26a/3: 24, the first of a `release-checked` search from 0. Item 26a/4 (the
 // change-driven storage policy): 195, the first of a `release-checked` search from 0 (no seed
-// of 0–194 tears a group).
+// of 0–194 tears a group). Phase 29a item 5 (`9867e73` and `a302a21`: `DeltaRoot::heap_bytes`
+// no longer counts the removed shadow prefix and `shadows` bit array, so memtables flush at
+// other points; 195 no longer tears a group): 238, the first of a `release-checked` search
+// from 195 (of 0–800 only 192 and 238 tear a group).
 const PIN_LSM: Pinned = Pinned {
-    seed: 195,
+    seed: 238,
     torn: true,
 };
 /// LSM storage, preallocated: seed 32 tears, loses, checkpoints, loads `side_v` (the review of
@@ -259,9 +266,11 @@ const PIN_LSM: Pinned = Pinned {
 /// 6 and Phase 23 item 11 26, the code review of items 8c and 8d 21, item 8d 8, item 2 18,
 /// before it 33, and 16 before Phase 21 item 4c).
 // Phase 26 item 26a/3: 76, the first of a `release-checked` search from 0. Item 26a/4: 63, the
-// first of a `release-checked` search from 0.
+// first of a `release-checked` search from 0. Phase 29a item 5 (`9867e73` and `a302a21`, as
+// for `PIN_LSM`; 63 no longer tears a group): 98, the first of a `release-checked` search
+// from 0.
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 63,
+    seed: 98,
     torn: true,
 };
 
