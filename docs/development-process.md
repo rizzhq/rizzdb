@@ -121,6 +121,11 @@ work item starts.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run` pass.
 - New behavior is covered by tests. Randomized tests print their seed and are reproducible
   with `NEXDB_SEED`.
+- **Load-sensitive tests** (a test that is new, replaced, or fixed after a failure, whose result
+  depends on timing or machine load): it runs alone at least 200 times under synthetic load that
+  saturates every core, in both the release and the debug build, plus at least 3 full workspace
+  runs. A failure keeps its seed and state, and its cause is fixed (not hidden by a longer
+  timeout). "N consecutive full workspace runs" is not used as a gate (P2 decision log row 54).
 - Public items have doc comments stating which invariants they uphold (the README's
   "Non-negotiable invariants" are referenced by number, for example `// Invariant 2`).
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.

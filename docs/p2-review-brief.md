@@ -174,7 +174,8 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
   fixed window mislead; prefer gates per operation (applied from Phase 24b).
 - **The 50-consecutive-runs rule** (row 37): the rule for a replaced load-sensitive test cost
   about 10 h per series. **Proposed cheaper equivalent:** the test alone under synthetic load,
-  plus a few full workspace runs.
+  plus a few full workspace runs. **Adopted by the user (row 54)** as a standing rule in
+  [development-process.md](development-process.md#definition-of-done-every-push-to-main).
 - **Phase 25a retro:** measure the gate's ratio where the gate is read before the post runs
   (local 2.34 ×, GCP 3.02 ×); escalations to named costs worked better than levers but doubled
   Part A's items; a single constant serving two paths leaves a known miss; long loads need an fd
