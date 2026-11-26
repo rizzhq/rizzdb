@@ -668,6 +668,57 @@ checks only** until GitHub Actions starts jobs again (row 81).
     as given by the environment (`Co-Authored-By: Claude Opus 5.5`), not the brief's
     `Claude Fable 5.2`.
 
+- **2026-11-26, item 5: crash-loop seeds re-pinned (`crash_loop.rs`).** Three slow-tier
+  tests failed from `9867e73` on (pass at `1cbb8ea`; the coordinator's bisect):
+  `async_crash_loops_recover_a_prefix_on_lsm_storage` ("pinned seed 195 lost an Async
+  suffix"), `async_crash_loops_recover_a_prefix_with_preallocated_segments` ("pinned seed 63
+  ...") and `crash_loop_recovers_every_time_with_lsm` ("the A + 1 path ran", seed 981). Every
+  recovery succeeded; only path-coverage asserts of pinned seeds failed. **Cause:** `9867e73`
+  removed `8 * shadow_prefix.len()` from `DeltaRoot::heap_bytes`, the write-buffer figure that
+  tiny-settings memtables flush on, so flushes and compactions land elsewhere and the halts of
+  the pinned seeds hit other operations. Evidence, `nexdb-experiment crash` (`release-checked`,
+  the tests' arguments, `--no-backups`) on worktrees of `1cbb8ea` (before), `9867e73` (after)
+  and `9867e73` with the term restored (`+ 8 * (self.len / ce + 1)`):
+
+  | Seed (test) | Before: flushes, compactions, outcome | After | Term restored |
+  | --- | --- | --- | --- |
+  | 195 (async LSM) | 448, 221; lost 2, torn 1 | 263, 142; lost 0, torn 0 | = before |
+  | 63 (preallocated LSM) | 238, 153; lost 1, torn 1 | 237, 153; lost 0, torn 0 | = before |
+  | 981 (LSM loop) | 1 095, 777; `A + 1` 1 | 930, 586; `A + 1` 0 | = before |
+
+  With the term restored the three tests pass on `9867e73` (debug, one run). Flush or
+  compaction counts differ between before and after for 389 of seeds 0–500 (async LSM), 185 of
+  0–230 (preallocated) and 35 of 960–1009 (LSM loop). The review fix `a302a21` (one bit array
+  per chunk, above) moves them again, so the seeds are chosen on that tree.
+  **Reachability** (seeds with the path; before = `1cbb8ea`, after = `9867e73` up to 259 and
+  `70f60b7` above for the async LSM row, 129 and above for the preallocated row; fixed =
+  `a302a21`):
+
+  | Loop, seeds | Path | Before | After | Fixed |
+  | --- | --- | --- | --- | --- |
+  | async LSM, 0–500 | `async_lost > 0` | 221 | 219 | 235 |
+  | | torn group | 1 | 0 | 2 |
+  | | `A + 1` | 2 | 1 | 1 |
+  | | `at_acknowledged ≥ 1` | 465 | 473 | 472 |
+  | preallocated LSM, 0–230 | `async_lost > 0` | 90 | 83 | 92 |
+  | | torn group | 1 | 2 | 1 |
+  | | `A + 1` | 3 | 1 | 0 |
+  | LSM loop (5 000 rows, 8 iterations), 960–1009 | `A + 1` | 2 | 1 | 1 |
+  | | `at_acknowledged ≥ 1` | 50 | 50 | 50 |
+  | LSM loop (300 rows, 8 iterations, sync only), 0–66 and 150–218 | `A + 1` (of 1 088 iterations) | 3 | – | 5 |
+  | | a commit in flight at the halt (iterations) | 126 | – | 132 |
+
+  The rare paths stay rare and reachable (a torn group in about 1 of 250–400 seeds, `A + 1`
+  in about 1 of 200–350 iterations); the counts are too small to tell the trees apart. At
+  `70f60b7` 195 and 63 give the same counts as at `9867e73`. **New seeds** (fixed tree,
+  every assertion of the test): `SEED_LSM` 981 → 1001 (the first from 981; 1001 gives the
+  same counts on all three trees), `PIN_LSM` 195 → 238 (the first from 195; of 0–800 only 192
+  and 238 tear a group), `PIN_LSM_PREALLOCATED` 63 → 98 (the first from 0 and from 63). Each
+  test passed 3 times with its new seed in the default, `NEXDB_LSM_TINY=1` and
+  `NEXDB_STORAGE=column` configurations (the tests set their storage and LSM settings
+  explicitly); the whole `crash_loop` binary passed 10/10 on `e292bc3` with the new seeds. No
+  assertion changed.
+
 - **2026-11-26, item 8 follow-up: the test-only items in neither column (coordinator's
   classification).** Commit `3b39528`. Rule: gated if no caller in production code and none
   in the plain build of `nexdb-bench`; checked by grep and by `cargo clippy --workspace --lib
