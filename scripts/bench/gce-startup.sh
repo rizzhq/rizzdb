@@ -7,6 +7,9 @@
 set -uo pipefail
 export HOME=/root
 BIN=/opt/nexdb/target/release
+# Phase 29a (criterion 5): the `verify` build (shadow validator, test hooks) for `correctness`
+# and `recovery`'s ratio; every timed step runs the measurement build in $BIN.
+VBIN=/opt/nexdb/target/verify/release
 DUCKDB_VERSION=v1.1.3
 
 # ---- suites (functions, so a dry run can list them) -------------------------------------
@@ -35,8 +38,8 @@ suite_baseline() {
   run_cmd wa-lsm "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm
   run_cmd wa-column "$BIN/nexdb-experiment" latency --seconds 600 --storage column
   run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000
-  run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
-  run_cmd recovery-column "$BIN/nexdb-experiment" recovery --storage column --rows 1000000
+  run_cmd recovery-lsm "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-column "$VBIN/nexdb-experiment" recovery --storage column --rows 1000000
 }
 
 # Phase 20 item 4: group commit on both disks, with and without WAL preallocation (exits 2, 5,
@@ -154,7 +157,7 @@ suite_ops-pre() {
   run_cmd lsm-reads-unsettled "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000 \
     --unsettled
   # Exit 9's recovery gate needs a pre figure; the p25b-post runs (suite columns) have none.
-  run_cmd recovery-lsm-pre "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-lsm-pre "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
 }
 
 # Phase 26 post runs (p26-post-1..3; exits 4, 8, 9): suite_ops-pre plus the no-regression runs
@@ -173,7 +176,7 @@ suite_ops() {
   # Spec note 71 (reported, not gated): six flushed rounds of updates left in level 0.
   run_cmd lsm-reads-unsettled-updates "$BIN/nexdb-experiment" lsm-reads --rows 1000000 \
     --ops 20000 --unsettled-updates 6
-  run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-lsm "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
   run_cmd backup-nvme "$BIN/nexdb-experiment" backup --dir /mnt/nvme/backup \
     --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20
 }
@@ -287,9 +290,9 @@ suite_p2() {
   run_cmd latency-reference "$BIN/nexdb-experiment" latency --seconds 60
   run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
     --representations index
-  run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
-  run_cmd recovery-column "$BIN/nexdb-experiment" recovery --storage column --rows 1000000
-  run_cmd correctness "$BIN/nexdb-experiment" correctness --seconds 600
+  run_cmd recovery-lsm "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-column "$VBIN/nexdb-experiment" recovery --storage column --rows 1000000
+  run_cmd correctness "$VBIN/nexdb-experiment" correctness --seconds 600
   # Decision 16: the big table with its bitmap and ordered indexes on the NVMe file system.
   run_cmd ltm-lsm "$BIN/nexdb-memory" larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 \
     --seconds 300 --representations --ordered
@@ -505,6 +508,7 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolcha
 . "$HOME/.cargo/env"
 rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null
 T0=$(date +%s); cargo build --release -q -p nexdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
+CARGO_TARGET_DIR=target/verify cargo build --release -q -p nexdb-bench --features verify
 upload
 
 trap - ERR

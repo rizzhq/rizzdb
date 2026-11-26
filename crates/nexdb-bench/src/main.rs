@@ -5,11 +5,16 @@
 // The bench measures with `Instant::now` (Phase 10 spec, "Clock seam": measurement code).
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 
+#[cfg(feature = "verify")]
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "verify")]
+use std::time::Instant;
 
+#[cfg(feature = "verify")]
 use nexdb_bench::workload::{WorkloadConfig, engine_config, run, setup};
 use nexdb_log::SimVfs;
+#[cfg(feature = "verify")]
 use nexdb_txn::{Engine, ThreadExecutor};
 
 fn arg(name: &str, default: u64) -> u64 {
@@ -20,6 +25,16 @@ fn arg(name: &str, default: u64) -> u64 {
         .map_or(default, |v| v.parse().expect("number"))
 }
 
+/// Exits 2 with one line when the run needs the `verify` feature and this build lacks it
+/// (Phase 29a, criterion 5).
+fn needs_verify(run: &str) {
+    if !cfg!(feature = "verify") {
+        eprintln!("{run}: needs the verify feature (cargo build --features verify)");
+        std::process::exit(2);
+    }
+}
+
+#[cfg(feature = "verify")]
 fn correctness() {
     let rows = i64::try_from(arg("--rows", 1_000_000)).expect("rows");
     let seconds = arg("--seconds", 3_600);
@@ -79,6 +94,7 @@ fn storage() -> nexdb_txn::RowStorage {
     nexdb_bench::parse_storage(value, nexdb_txn::RowStorage::Reference)
 }
 
+#[cfg(feature = "verify")]
 fn crash() {
     let rows = i64::try_from(arg("--rows", 20_000)).expect("rows");
     let iterations = usize::try_from(arg("--iterations", 20)).expect("iterations");
@@ -113,9 +129,15 @@ fn recovery() {
     if storage().is_lsm() {
         let dirty = usize::try_from(arg("--dirty-updates", 0)).expect("updates");
         for run in 0..arg("--runs", 1) {
-            let r =
-                nexdb_bench::crash::recovery_loaded_vs_rebuilt(rows, dirty, seed + run, storage());
+            let r = nexdb_bench::recovery::recovery_loaded_vs_rebuilt(
+                rows,
+                dirty,
+                seed + run,
+                storage(),
+            );
             println!("run {}: {r:#?}", run + 1);
+            // Without `verify` only the loaded arm runs: its times, no ratio, no verdict.
+            #[cfg(feature = "verify")]
             println!(
                 "verdict: loaded {:?}, rebuilt {:?}, ratio {:.3} ({})",
                 r.loaded.covered,
@@ -130,7 +152,7 @@ fn recovery() {
         }
         return;
     }
-    let times = nexdb_bench::crash::recovery_times(rows, 10_000, seed);
+    let times = nexdb_bench::recovery::recovery_times(rows, 10_000, seed);
     println!("{times:#?}");
 }
 
@@ -271,13 +293,18 @@ fn lsm_settings() {
 
 fn main() {
     use nexdb_bench::experiments;
+    use nexdb_bench::validation::VALIDATION;
+    // Phase 29a (criterion 5): the build and its effective settings head every run.
+    println!("{}", nexdb_bench::build_header());
     lsm_settings();
     let seed = arg("--seed", 1);
     match std::env::args().nth(1).as_deref() {
         Some("v3") => {
+            println!("{VALIDATION}");
             experiments::v3(rows(), seed);
         }
         Some("v2") => {
+            println!("{VALIDATION}");
             let window = seconds("--seconds", 30);
             #[allow(clippy::cast_precision_loss)]
             let rate = arg("--rate", 10_000) as f64;
@@ -294,6 +321,7 @@ fn main() {
             assert!(executor.panics().is_empty(), "{:?}", executor.panics());
         }
         Some("latency") => {
+            println!("{VALIDATION}");
             #[allow(clippy::cast_precision_loss)]
             let rate = arg("--commit-rate", 1_000) as f64;
             let lock_stats = arg("--lock-stats", 1) != 0;
@@ -339,6 +367,7 @@ fn main() {
             );
         }
         Some("commit-disk") => {
+            println!("{VALIDATION}");
             let args: Vec<String> = std::env::args().collect();
             let dir = args
                 .iter()
@@ -398,7 +427,10 @@ fn main() {
             }
         }
         Some("drop-column") => {
-            // Phase 16 exit criterion 4: `--runs N` runs (seeds `seed..seed + N`).
+            // Phase 16 exit criterion 4: `--runs N` runs (seeds `seed..seed + N`). Its result
+            // check reads runs through the test support (Phase 29a: `verify`).
+            needs_verify("drop-column");
+            #[cfg(feature = "verify")]
             for run in 0..arg("--runs", 1) {
                 experiments::drop_column(rows(), seed + run);
             }
@@ -434,16 +466,21 @@ fn main() {
         Some("eshop-analytics") => eshop_analytics(seed),
         Some("scan-costs") => {
             // Phase 25 item A0: the analytics cost model's constants; Phase 27 item 27a/1:
-            // Q3's per-step breakdown (local and suite q3-profile).
-            let dir = str_arg("--dir").expect("--dir <empty directory>");
-            let costs = nexdb_bench::scan_costs::scan_costs(
-                std::path::Path::new(&dir),
-                i64::try_from(arg("--lines", 2_000_000)).expect("lines"),
-                usize::try_from(arg("--reps", 7)).expect("reps"),
-                seed,
-            );
-            println!("{costs:#?}");
-            print!("{}", costs.q3.table());
+            // Q3's per-step breakdown (local and suite q3-profile). It reports the gated
+            // kernel counters (Phase 29a: `verify`).
+            needs_verify("scan-costs");
+            #[cfg(feature = "verify")]
+            {
+                let dir = str_arg("--dir").expect("--dir <empty directory>");
+                let costs = nexdb_bench::scan_costs::scan_costs(
+                    std::path::Path::new(&dir),
+                    i64::try_from(arg("--lines", 2_000_000)).expect("lines"),
+                    usize::try_from(arg("--reps", 7)).expect("reps"),
+                    seed,
+                );
+                println!("{costs:#?}");
+                print!("{}", costs.q3.table());
+            }
         }
         Some("manifest-install") => {
             // Phase 26 (item 26a/0, exit 1; local, release build): one flush install's time
@@ -487,8 +524,16 @@ fn main() {
             );
             print!("{}", report.render());
         }
-        Some("correctness") => correctness(),
-        Some("crash") => crash(),
+        Some("correctness") => {
+            needs_verify("correctness");
+            #[cfg(feature = "verify")]
+            correctness();
+        }
+        Some("crash") => {
+            needs_verify("crash");
+            #[cfg(feature = "verify")]
+            crash();
+        }
         Some("recovery") => recovery(),
         _ => {
             eprintln!(

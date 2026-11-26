@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::validation::Validator;
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::{FacetPath, FacetQuery, Trace, execute, execute_traced};
-use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, ThreadExecutor};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -147,9 +147,10 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     // kept alive, its full copy of the table shared the measurement window and moved the
     // 0.97 % lookup from 0.79 to 1.21 ms (bisect of 2026-11-03, b95b2a2). The 5 % update
     // phase below is therefore not shadow-validated.
-    let validator = ShadowValidator::attach(&engine).expect("shadow validator");
-    setup(&engine, rows, seed);
-    drop(validator);
+    {
+        let _validator = Validator::attach(&engine);
+        setup(&engine, rows, seed);
+    }
     let view = engine.read_at(engine.visible_ts()).expect("pin");
     let counts = execute(
         &view,
@@ -374,7 +375,7 @@ pub fn v2(engine: &Engine, rows: i64, rate: f64, window: Duration, seed: u64) ->
     std::thread::sleep(Duration::from_secs(1));
     // Checks this window's commits (Phase 10 spec, "Shadow validator"), drained by the control
     // thread every 100 ms like the workload and latency runs.
-    let mut validator = ShadowValidator::attach(engine).expect("shadow validator");
+    let mut validator = Validator::attach(engine);
     let published: Mutex<VecDeque<(Timestamp, Instant)>> = Mutex::new(VecDeque::new());
     let done = AtomicBool::new(false);
     let committed_rows = AtomicUsize::new(0);
@@ -1668,7 +1669,7 @@ pub fn latency_with(
         }
         scope.spawn(|| {
             // Every committed record is checked against the row-level rules (Phase 10 spec).
-            let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
+            let mut validator = Validator::attach(&engine);
             let now = Instant::now();
             let (mut last_sample, mut last_versions, mut last_ckpt) = (now, now, now);
             let mut last_pin = now;
@@ -3142,7 +3143,7 @@ pub fn column_scan(rows: i64, seed: u64) -> ColumnScanReport {
     report
 }
 
-/// One side of [`drop_column`].
+/// One side of `drop_column` (with the `verify` feature).
 #[derive(Debug)]
 pub struct DropColumnSide {
     /// `Lsm` or `Column`.
@@ -3162,6 +3163,7 @@ pub struct DropColumnSide {
 /// The same forced rewrite before and after the drop (code review of item 5): a flushing
 /// checkpoint, GC, the storage settled, `lsm_compact_all`, a checkpoint; returns the row-tree
 /// bytes and the rewrite's time.
+#[cfg(feature = "verify")]
 fn rewrite_settled(engine: &Engine) -> (u64, Duration) {
     engine.checkpoint_flushing().expect("flushing checkpoint");
     engine.gc();
@@ -3187,6 +3189,7 @@ fn rewrite_settled(engine: &Engine) -> (u64, Duration) {
 /// # Panics
 ///
 /// On engine errors, a payload value left in a run, or no payload value before the drop.
+#[cfg(feature = "verify")]
 pub fn drop_column(rows: i64, seed: u64) -> Vec<DropColumnSide> {
     let mut out = Vec::new();
     let payload = crate::data::items_table()

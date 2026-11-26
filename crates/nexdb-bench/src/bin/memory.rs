@@ -214,7 +214,7 @@ struct Transient {
 fn build_transient(rows: i64) -> Transient {
     let vfs = Arc::new(SimVfs::new(1));
     let config = engine_config(None);
-    let work_batch = config.test.work_batch;
+    let work_batch = config.test_work_batch();
     let engine = Engine::create(vfs, config).expect("create");
     engine.create_table(items_table()).expect("table");
     let mut rng = ChaCha8Rng::seed_from_u64(1);
@@ -273,7 +273,7 @@ fn rep_bytes(rows: i64) -> bool {
     engine.gc();
     // Warm the LSM caches (as `build-transient`), so their growth during the builds' scans is
     // not counted as representation heap.
-    let work_batch = engine_config(None).test.work_batch;
+    let work_batch = engine_config(None).test_work_batch();
     for table in [ITEMS, TAGS] {
         max_chunk(&engine, table, work_batch);
         max_chunk(&engine, table, work_batch);
@@ -318,6 +318,8 @@ fn rep_bytes(rows: i64) -> bool {
 }
 
 fn main() {
+    // Phase 29a (criterion 5): the build and its effective settings head every run.
+    println!("{}", nexdb_bench::build_header());
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| {
         args.iter()
@@ -424,6 +426,7 @@ fn main() {
         return;
     }
     if let Some(seconds) = flag("--workload") {
+        println!("{}", nexdb_bench::validation::VALIDATION);
         workload(rows, seconds.parse().expect("seconds"));
         return;
     }

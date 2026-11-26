@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::validation::Validator;
 use nexdb_core::{DataType, Value};
 use nexdb_txn::Engine;
-use nexdb_txn::testing::ShadowValidator;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -105,7 +105,7 @@ struct DiskEnv<'a> {
     engine: &'a Engine,
     /// Drained every 100 ms by the control thread, so its queue (pushed inside the commit
     /// section) stays short (review of items 6b–10, finding 4).
-    validator: Mutex<&'a mut ShadowValidator>,
+    validator: Mutex<&'a mut Validator>,
     /// Whether the control thread writes a checkpoint every 10 s.
     checkpoints: bool,
 }
@@ -350,7 +350,7 @@ pub fn commit_disk(
         nexdb_txn::WalPreallocation::Off
     };
     let engine = Engine::create(vfs, config).expect("create (the directory must be empty)");
-    let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
+    let mut validator = Validator::attach(&engine);
     let (items, _) = engine.create_table(disk_table("kv")).expect("table");
     let (padded, _) = engine.create_table(disk_table("padded")).expect("table");
     let small: Arc<str> = Arc::from("");

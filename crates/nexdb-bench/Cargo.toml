@@ -9,10 +9,8 @@ publish.workspace = true
 [dependencies]
 nexdb-core.workspace = true
 nexdb-log.workspace = true
-# Phase 29a item 8: `testing` stays on here (and on `nexdb-query`) until item 9 splits the
-# bench (`verify`).
-nexdb-txn = { workspace = true, features = ["testing"] }
-nexdb-query = { workspace = true, features = ["testing"] }
+nexdb-txn.workspace = true
+nexdb-query.workspace = true
 nexdb-model.workspace = true
 nexdb-lsm.workspace = true
 stats_alloc = "0.1"
@@ -20,6 +18,15 @@ stats_alloc = "0.1"
 rand.workspace = true
 rand_chacha.workspace = true
 serde_json.workspace = true
+
+# Phase 29a (criterion 5): the measurement build has no test machinery. `verify` adds the
+# shadow validator, the crash and correctness harnesses and the checks that read test hooks
+# (spec, "Benchmarks and harnesses"); the bench's own tests always have it.
+[features]
+verify = ["nexdb-txn/testing", "nexdb-query/testing"]
+
+[dev-dependencies]
+nexdb-bench = { path = ".", features = ["verify"] }
 
 [[bin]]
 name = "nexdb-experiment"
