@@ -4,9 +4,18 @@
 - **Date:** 2026-11-26
 - **Phase / spec:** [phase-29c-index-crate](../specs/phase-29c-index-crate.md)
 - **Related:** ADR 0016 (synchronous maintenance, non-blocking reads), ADR 0019 (lock-hold
-  invariant), ADR 0024 (narrow table traits), ADR 0029 and 0030 (ordered indexes and their
-  build), ADR 0035 (bitmap indexes are the only synchronous representation); README
-  invariants 1, 2, 5 and 7; P2 decision log rows 82 and 87
+  invariant), ADR 0022 (persisted representations), ADR 0024 (narrow table traits), ADR 0029
+  and 0030 (ordered indexes and their build), ADR 0035 (bitmap indexes are the only
+  synchronous representation); README invariants 1, 2, 5 and 7; P2 decision log rows 82, 87
+  and 90
+- **Amends on acceptance** (a dated entry in each, in the commit that moves the code): 0016
+  and 0035 (where the synchronous framework lives; the framework trait gains a crate-private
+  accessor to the index writer), 0019 (the commit-section flag, `LockClass`, `rank` and
+  `WORK_BOUND` live in the foundation; the flag's functions are public there), 0022 (the
+  rewrite rule, load, replay and settle live in the index crate), 0024 (a second, narrower
+  read contract `RowSource`; `Gc::retained_values` and `Applied` name two plain data types of
+  the index crate), 0029 and 0030 (the ordered core and `IndexDelta` live in the index crate),
+  0031 (a line-number citation becomes a symbol)
 
 ## Context
 
@@ -42,7 +51,11 @@ index code reads rows through a generic parameter.
    - `stream`: `Subscription`, `Published`, `publish_to`.
 2. **Dependency direction:** `nexdb-core ← nexdb-log ← nexdb-base ← nexdb-index ← nexdb-txn`,
    with `nexdb-lsm` beside them under `nexdb-txn`. `nexdb-index` names no engine type and does
-   not depend on `nexdb-lsm`.
+   not depend on `nexdb-lsm`; it depends directly on `nexdb-core`, `nexdb-log` (the recovery
+   plan, the manifest's derived entries, the `Vfs`, the codec), `nexdb-base`, `roaring`,
+   `crc32c`, and `loom` under `cfg(loom)`. **Enforced by a lint:** only `nexdb-txn` depends on
+   `nexdb-index`, and only `nexdb-index` and `nexdb-txn` depend on `nexdb-base`
+   (`cargo tree`, in `check-disallowed.sh`).
 3. **`nexdb-index` holds everything about indexes that is not engine glue:** the persistent
    structures (`PMap`, `PBitmap`); the representation contract (`RepId`, `Root`, `LiveRoot`,
    `Lifecycle`, `RepControl`, `RepShared`); the synchronous-apply machinery (`SyncWriter`,
@@ -50,15 +63,22 @@ index code reads rows through a generic parameter.
    its prune install, keep sets); the index file format and its persistence decisions; the
    loading of representations at recovery; the facet request types and their set algebra; the
    ordered-index key encoding and deltas.
-4. **Engine glue stays in `nexdb-txn`, and is defined as:** every `impl EngineInner` block
-   and every `impl Txn` block. That is the prune pass loop (`prune_position`), the handover
-   state machine (`handover_attempt` and its retries), the bitmap, facet and ordered read
-   methods of a transaction (catalog validation, the coverage wait, the write-set overlay),
-   the online ordered-index build (`build.rs`), DDL and recovery's calls. About 1 300
-   production lines plus `build.rs`. These blocks take the commit and maintenance sections,
-   subscribe to the commit stream and hold the engine's guards; moving them needs host traits
-   that restructure how those guards are held, which is a redesign with its own loom models,
-   not part of this decision.
+4. **Engine glue stays in `nexdb-txn`, and is a closed list,** not "whatever sits in an
+   engine `impl`": the prune *pass* (`maintain_index`, `prune_indexes`, `prune_index`,
+   `prune_position`'s loop: root load, batch selection, the hook, the retained-values read,
+   taking the maintenance section); the handover state machine (`handover_step`,
+   `handover_attempt`, its retries and restarts, `SyncBuild`); a transaction's bitmap, facet
+   and ordered read methods (catalog validation, the coverage wait, the write-set overlay,
+   fetch and merge); the online ordered-index build (`build.rs`); DDL and recovery's calls.
+   These take the commit and maintenance sections, subscribe to the commit stream and hold
+   the engine's guards; moving them needs host traits that restructure how those guards are
+   held, a redesign with its own loom models, not part of this decision. **What needs none of
+   that moves even though it sits in such a block today:** the prune *install step* (the epoch
+   check, the install, the publication, the `catch_unwind` with its disconnect and retire)
+   needs only the synchronous set, the lock statistics and counters, as `try_attach` does,
+   and becomes a function of the index crate that the engine's pass and the loom models both
+   call. The phase spec caps the residue (in production lines, by block) and the log reports
+   it.
 5. **Rows are read through a generic `RowSource`** defined in `nexdb-index` and implemented in
    `nexdb-txn` for the table reader. It is a type parameter with an associated cursor type, so
    no call gains dynamic dispatch or an allocation, and every read happens at the same point
@@ -67,15 +87,23 @@ index code reads rows through a generic parameter.
    beside the flag it is reset with; `enter` and the guard's `drop` keep their statements, in
    their order, with their `cfg`s. `CheckedVfs`, which reads and sets the state, stays in the
    engine.
-7. **`nexdb-txn`'s public API does not change.** It re-exports the index and foundation types
+7. **Invariants that crate privacy enforced are enforced by the dependency lint.** The
+   single-writer rule of the synchronous set (ADR 0016), the rule that only the commit path
+   sets the section flag (ADR 0019) and the publication protocol's entry points
+   (`SyncReps`' mutators, `RootCell::swap`, `RepShared`'s attach, disconnect and reset, the
+   prune install) were `pub(crate)` in one crate; they are now `pub` between three. Decision
+   2's lint keeps every caller inside `nexdb-index` and `nexdb-txn`, which is the same set of
+   code as before.
+8. **`nexdb-txn`'s public API does not change.** It re-exports the index and foundation types
    that `nexdb-query` and `nexdb-bench` name through it; its `locks` module re-exports an
    explicit list, so the commit-section functions that become `pub` in the foundation are not
    reachable through the engine's API. They are `#[doc(hidden)]`: any crate that depends on
    the foundation can mark a thread as inside the commit section, which is acceptable while
    the workspace is unpublished and is revisited with P4's facade crate.
-8. **Tests.** Tests that create an engine stay in `nexdb-txn` and reach index internals
-   through a `nexdb-index/testing` feature; tests and loom models that need only index or
-   foundation types move with their code.
+9. **Tests.** Tests that need an engine stay in `nexdb-txn` and reach index internals
+   through a `nexdb-index/testing` feature. Tests and loom models that need only index or
+   foundation types move with their code; the index file's decode-rule tests are first made
+   independent of an engine so that they move with the reader.
 
 ## Alternatives considered
 
@@ -86,11 +114,20 @@ index code reads rows through a generic parameter.
 - **Foundation in `nexdb-log` or `nexdb-lsm`:** the first is the durability crate and has no
   loom build; the second would make the index crate depend on the LSM for nothing else, and
   the LSM deliberately takes a function pointer instead of naming engine locks.
+- **A generic `Subscription<T>` in a foundation that does not depend on `nexdb-log`:** the
+  stream type needs `Record` only for one helper, so this is possible; but then `Published`,
+  the commit stream's record that the checkpoint capture and the shadow validator also
+  consume, has to live in the index crate (the wrong owner) or be defined twice. One
+  dependency edge with no cycle is the smaller cost.
 - **A dependency-free foundation without the commit stream:** then `SyncReps`, `try_attach`
   and their loom models stay in the engine and the index crate holds only the `SyncWriter`
   trait; about 335 more lines stay, a narrowing of the user's decision.
-- **A registered callback or a wrapper guard for the rollover reset:** a process global and an
-  indirect call on every commit, or an order kept only by convention.
+- **A registered callback for the rollover reset:** a process global and an indirect call on
+  every commit; an unregistered callback silently never resets.
+- **A wrapper guard in the engine that resets the rollover state:** it would keep the WAL
+  concept out of the foundation (the two thread-local stores have nothing between them, so
+  their order is immaterial), but any caller of the foundation's own enter functions would
+  skip the reset; keeping the reset inside the one guard makes that impossible.
 - **A thin extraction** (the leaf structures, the file format, the algebra; 29 % of the index
   code): recommended by the coordinator for its low risk, not chosen by the user (row 87).
 - **Moving the glue too, through host traits:** see decision 4.
@@ -100,9 +137,16 @@ index code reads rows through a generic parameter.
 - The workspace gains two crates. The index code can be read, tested and later extended
   (other index kinds) without the engine; its unit tests and four loom models build without
   it.
-- About 5 200 production lines move (about 740 to the foundation, about 4 450 to the index
-  crate) and 350–500 are added (the `RowSource` adapter, facet glue, re-exports, accessors for
-  the tests). P3's line-count criterion has to absorb that.
+- About 5 200 production lines move (about 770 to the foundation, about 4 450 to the index
+  crate) and about 500–700 are added (the `RowSource` adapter, facet glue, the install step's
+  signature, re-exports, the two crates' roots). **P3's criterion "the production line count
+  goes down" is at risk from this decision:** the phase spec states the expected total, and
+  the milestone close reports the measured one against the P3 baseline whichever way it
+  falls.
+- The foundation is not concept-free: `LockClass` names the engine's lock classes and
+  `Rollover` the WAL's segment states. They are there because the checks that use them must
+  sit below the index crate.
+- The index crate's `SyncStats` keeps the commit pipeline's wait counters it holds today.
 - Small non-generic functions on hot paths (`ranked`, `in_commit_section`, the section guard,
   `MonoTime`, `PBitmap::contains`) become cross-crate calls and get `#[inline]`; the phase
   reports commit latency before and after.

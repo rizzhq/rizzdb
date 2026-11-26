@@ -1,0 +1,37 @@
+# Phase 29c log
+
+Spec: [phase-29c-index-crate.md](../phase-29c-index-crate.md); ADR
+[0041](../../adr/0041-foundation-crate-and-index-crate.md). Every claim rests on **local
+checks only** until GitHub Actions starts jobs again (row 81).
+
+## Implementation notes
+
+- **2026-11-26, inputs.** The user chose a full extraction of `nexdb-index` (row 87). A second
+  read-only design study (code at `503c3b3`, with 29a's later items assumed as specified)
+  produced the foundation's contents, the cuts with their pins and the residue. It had not
+  read ADRs 0008, 0016, 0022, 0029–0033; the review below did.
+
+## Review log
+
+Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
+as drafted", the spec "not approvable"; 2 blocking, 10 major, 10 minor. The reviewer found no
+hidden engine dependency in the moving files and confirmed as logic-free B1, B3, B5, B6, B11
+and B13 as described, the GAT shape of `RowSource`, the four movable loom models, the
+43-test count and that `nexdb-base → nexdb-log` creates no cycle.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| spec | round 1, 1 (blocking) | Items 1–4 would start while ADR 0041 is `Proposed` | Fixed: the ADR is accepted before item 1 |
+| spec | round 1, 2 (blocking) | Items 3, 5 and 7 below the process's review level (facet reads implement snapshot equivalence; the index file reader and loading; the commit-section flag) | Fixed: `ultra` for items 1–7 |
+| spec | round 1, 3 (major) | B9's engine-wide hook map could deadlock (hooks commit and reach other indexes' prunes) and its new test was vacuous (index ids are never reused) | Fixed: the hook stays in `IndexShared` as a closure that upgrades the engine's weak reference; B9 is logic-free |
+| spec | round 1, 4 (major) | Pins that do not exercise the changed path (B7 through `LogBuild`; B5 through a model's copy; B15 has no negative test) | Fixed: engine-path pins named; a new build test; a negative test first for B15 |
+| spec | round 1, 5–6 (major) | The testing export surface was about half of what staying tests and loom models touch; `not(loom)` helpers would start compiling under loom | Fixed: the list is in the spec; gates keep `not(loom)`; the loom command must be warning-free after I2 and I3 |
+| ADR, spec | round 1, 7 (major) | "Glue = every engine `impl` block" cannot fail, and left the prune install (the same shape as `try_attach`) and its failure semantics in the engine, with a hand-written copy in the loom models | Fixed: ADR decision 4 is a closed list; new cut B8 `install_step` in the index crate, called by the engine's pass and the loom models; the residue is capped per block |
+| ADR | round 1, 8 (major) | Invariants that crate privacy enforced become convention across three crates | Fixed: ADR decision 7 and a dependency lint (`cargo tree`) |
+| ADR, spec | round 1, 9 (major) | Missing amendments: 0019, 0022, 0024, 0029, 0030 | Fixed: listed in the ADR's header; each made in the commit that moves the code |
+| spec | round 1, 10 (major) | The grouping left drop order to the implementer (`dir_lock` must stay last) | Fixed: the rule is in the spec; each field that moves earlier is justified in the log |
+| ADR, spec | round 1, 11 (major) | Line figures disagreed between the ADR, the items and the cut rules; the line-count criterion waved through | Fixed: reconciled (5 200 moved, about +700 added); the expected total against the baseline is stated before item 1 and the user is told if it is above |
+| ADR, spec | round 1, 12 (major) | "Tested without the engine" overstated: every decode-rule test of the index file stays in the engine | Fixed: cut B18 makes those tests engine-free and they move with the reader; criterion 6 |
+| ADR | round 1, 13–14 (minor) | Dependencies understated; the foundation still carries engine concepts; missing alternatives (a generic `Subscription<T>`; the wrapper guard's real weakness) | Fixed: stated; both alternatives added with their reasons |
+| spec | round 1, 15–18 (minor) | B1's "mirror" undefined; B13's lazy reader, counter order and return value; `RowChunk`; what "the ordered core" is | Fixed: each specified |
+| spec | round 1, 19–22 (minor) | The `#[inline]` list; the latency comparison on a loaded host; closing chores; an "unchanged orders" list | Fixed: list extended; both binaries run back to back at the close; chores listed; the section added |

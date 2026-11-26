@@ -339,3 +339,15 @@ allows two), and no finding left a design question open.
   reading under which no refusal weakens (a magic-less segment with byte 7 = 1 and non-zero
   bytes only in 16..28 stays refused). Confirmed; the spec's row now says so. No behaviour
   differs from what was implemented.
+
+- **2026-11-26, coordinator's answers on items 4–6.**
+  - `DeltaRoot::heap_bytes` still counts 16 bytes per bitmap word where one of the two bit
+    arrays is gone (8 bytes per 64 entries too many). **Kept:** correcting it changes the
+    write-buffer figure that triggers flushes, a behaviour change this phase does not make.
+    Suggestion-box entry.
+  - `LsmAuthority` is `#[doc(hidden)] pub` inside its private module because the public
+    `TableProbe::lsm()` returns it. **Accepted:** it cannot be named outside the crate, and
+    `LsmProbe` was `#[doc(hidden)] pub` for the same reason.
+  - The documentation build fails in `nexdb-log/src/wal.rs` since `b58991f` (two public items
+    link to private ones). **To be fixed with the review fixes of items 2–3;** the batch's
+    done gate includes the documentation build.
