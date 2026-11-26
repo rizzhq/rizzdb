@@ -1,14 +1,18 @@
 # Phase 29b — Crate boundaries: moves and splits
 
-- **Status:** Draft (round 2)
+- **Status:** Approved (2026-11-26, by the coordinator under delegation, decision-log row 93; two review rounds, log)
 - **Log:** `docs/specs/logs/phase-29b-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (29a deletion; 29b moves and splits; 29c the foundation and index crates, rows 82 and 90)
 - **ADRs:** amends 0035 (decision 3 names `nexdb-column` and its test oracle) and 0024
-  (decision 1's `// probe:` lint); no new ADR. ADR bodies cite symbols, so the splits amend
-  none; an ADR found citing a split file by path gets a dated note in the split's commit.
+  (decision 1's `// probe:` lint); no new ADR. An ADR that cites a split or moved file by
+  path or line (0031 and 0032 cite `index.rs`, 0034 the column scan) gets a dated note in the
+  commit that moves the file.
 - **References:** none studied; the phase moves existing code and designs no mechanism.
-- **Depends on:** Phase 29a closed (the `testing` feature, retired traits, `ManifestV2`).
+- **Depends on:** Phase 29a closed (the `testing` feature, retired traits, `ManifestV2`),
+  including its rule that `loom` is a `[target.'cfg(loom)'.dependencies]` entry of
+  `nexdb-txn` (a crate's dev-dependency on itself makes cargo build its plain library under
+  `--cfg loom`).
 - **Gate for every claim:** local checks only, until GitHub Actions starts jobs (row 81).
 
 ## Goal and exit criteria
@@ -50,28 +54,39 @@ A **move commit** contains only: `git mv` or the re-homing of whole items; `mod`
 documentation paths; and what rustfmt does to the moved text. It may exceed 500 lines. A
 moved test file takes its `proptest-regressions` file with it.
 
-**`scripts/check-move.py REV`** (Python; linted by `check-scripts.sh`) decides whether a
-commit is a move. A multiset of lines is not enough: it rejects every split (a divided `impl`
+**`scripts/check-move.py REV`** (Python; `check-scripts.sh` is extended to lint
+`scripts/*.py` and to run the script's fixture self-test) decides whether a commit is a
+move. It needs no Rust parser: a lexer (strings, byte and raw strings, char literals against
+lifetimes, nested block comments and line comments are single tokens, so a changed literal
+is seen) and a brace-matched item splitter (`use`, `const`, `static`, `type` and `mod x;`
+end at a depth-0 `;` with all three bracket kinds counted; everything else at its matching
+`}`; attributes and doc comments attach to the item that follows). It fails hard on
+`macro_rules!` or `#[macro_use]` in a split source (none of the four files has one). A multiset of lines is not enough: it rejects every split (a divided `impl`
 block, a de-indented inline module, rustfmt's re-wrapping) and accepts real changes (reordered
 match arms, a swapped `use`, a widened `pub`). The rules:
 
 | Rule | What it checks |
 | --- | --- |
-| Tokens, not lines | Each top-level item is compared as a whitespace-free token stream, with a `,` before `)`, `]` or `}` removed, so rustfmt's re-wrapping and de-indentation pass |
-| Order-preserving | Each destination file's item sequence is an order-preserving image of the source: contiguous blocks that start at a top-level item (or at a method, when an `impl` block is divided). The script prints the **block map** (source range → destination file); the reviewer reads the map, not the lines |
-| Divided `impl` blocks | Allowed additions are exactly: a repeated `impl` header with identical generics, where-clause and attributes, and its closing brace; `//!` module doc lines; `mod` lines. Each is printed |
-| Imports | `use` lines are not ignored: every path a destination file imports must, after the declared prefix rewrites, be in the source file's import set (multi-line `use {…}` handled). Anything else fails: `crate::sync::Arc` against `std::sync::Arc` is the case that would silently remove loom coverage |
-| Visibility | Every changed visibility keyword is printed. The ceiling is `pub(super)` in a split and `pub(crate)` in a move; a wider one passes only for names given as `--allow-pub NAME` |
-| Module attributes | The attributes of each new `mod` line equal those of the inline module or declaration it replaces (`#[cfg(feature = "testing")]`, `#[cfg(all(test, loom))]`) |
-| Rewrites | Only path prefixes ending in `::`, given as `--rewrite OLD=NEW` and recorded in the commit's `Move-Rewrites:` trailer; the reviewer runs exactly those |
+| Tokens, not lines | Each item is compared as a token stream, with a `,` before `)`, `]` or `}` removed. Where the streams still differ (de-indentation and longer paths let rustfmt flatten `=> { expr }` and `\|x\| { expr }`), the script writes the source item, de-indented and with the declared rewrites applied, to a temporary file, runs the pinned `rustfmt` with the repository's configuration on it and compares that |
+| Order-preserving | Each destination file's item sequence is a subsequence of the source's, in blocks that start at a top-level item or at a method (a method may leave the middle of an `impl` block). The script prints the **block map** (source range → destination file); the reviewer reads the map, not the lines |
+| Divided `impl` blocks | A method is keyed by the header **of the `impl` block it came from**, attributes included (`index.rs` has four `impl IndexWriter` blocks, two of them under a test `cfg`). Allowed additions are exactly: a repeated header identical to that block's, with its closing brace; `//!` module doc lines; `mod` lines. Each is printed |
+| Imports | `use` lines are not ignored, and are checked by name and scope: each name a destination imports has, after the declared rewrites, the path it had in the scope its items came from (a file imports `crate::sync::Ordering` at the top and `std`'s `Ordering` inside its test module; swapping them would silently remove loom coverage). Paths rooted in the split module itself (`self::child::*`, `super::…`, `pub use child::*`) are allowed and printed |
+| Visibility | Every changed visibility keyword is printed. The ceiling is "not visible outside the split's root module" (`pub(super)` in a direct child, `pub(in crate::<root>)` in a grandchild) in a split and `pub(crate)` in a move; a wider one passes only for names given as `--allow-pub NAME` |
+| Module attributes | The attributes of each new `mod` line equal those of the inline module or declaration it replaces; an attribute on a `mod` line that replaces nothing fails (this covers `cfg` and `#[path]`) |
+| Existing destinations | Where the destination file exists already, or a file in the commit is edited without moving (the import sites), only added text is checked, and edited files must be token-equal after the rewrites |
+| Rewrites | Only path prefixes ending in `::`, optionally scoped to a path glob (`--rewrite 'OLD=NEW@GLOB'`), recorded in the commit's `Move-Rewrites:` trailer; the reviewer runs exactly those |
 | Comments | Compared too; only the declared path rewrites may differ |
 | Other files | The full diff of non-`.rs` files is printed for reading |
 
 Fixtures (a scratch repository built by the script's own test): must pass — a pure move, a
 split with a divided `impl`, an inline test module turned into a file, a rustfmt-reflowed
-line; must fail — a changed literal, swapped match arms, an attribute moved to a neighbouring
-item, a widened `pub`, a swapped `use`, a `cfg` dropped from a `mod` line, a statement moved
-between bodies. The coordinator runs the script on each move commit and pastes its block map
+line, a block-bodied match arm that rustfmt flattens on de-indentation; must fail — a changed
+literal, swapped match arms, an attribute moved to a neighbouring item, a widened `pub`, a
+swapped `use`, a `cfg` dropped from a `mod` line, a statement moved between bodies, a method
+moved between two `impl` blocks of one type with different `cfg`. What the reviewer still
+reads by eye: the visibility list, the intra-split import list, the non-`.rs` diff and the
+cuts. A name collision through a glob or a missing import is a compile error, not a silent
+change. The coordinator runs the script on each move commit and pastes its block map
 into the log; the reviewer re-runs it.
 
 **Split rule.** For each struct whose `impl` blocks are divided, the implementer chooses, and
@@ -79,11 +94,15 @@ the log lists the choice:
 
 - the definition stays in the parent module and the `impl` blocks go to children (children see
   the parent's private fields; no field visibility changes); or
-- the definition goes to a child with its main `impl`, and only the fields that sibling
-  modules or the module's tests read get `pub(super)` (the script lists them).
+- the definition goes to a child with its main `impl`, and the fields, methods and private
+  items that any other file of the split reads get the narrowest visibility that reaches the
+  split's root module (the script lists them).
 
-The parent keeps private `use child::*` globs, so tests with `use super::*` and existing
-sibling imports (`manifest/edit.rs` imports 18 private items of `manifest.rs`) still resolve.
+The parent keeps `pub use child::*` globs (a glob re-exports each item at the lower of its
+own visibility and the glob's, so nothing widens), so paths from outside
+(`crate::index::IndexShared`, `nexdb_log::manifest::RepKey`, the crate roots' `pub use`),
+tests with `use super::*` and existing sibling imports (`manifest/edit.rs` imports 18 private
+items of `manifest.rs`) still resolve.
 Test files keep names ending in `tests.rs`; every path in `.config/nextest.toml` stays valid;
 `scripts/count-lines.sh` gains each new test file in the commit that creates it.
 
@@ -95,15 +114,18 @@ with its pin named below.
 - `crates/nexdb-lsm/src/memtable/{mod.rs, delta.rs, log.rs, runs.rs, schema.rs, sync.rs,
   view.rs}`; `mod.rs` is the old `lib.rs` with its re-exports; `pub mod memtable`, not
   re-exported at the crate root.
-- Commit 1, the move: `crate::` paths (19, two of them intra-doc links) become `super::`; the
+- Commit 1, the move: `crate::` paths (19, two of them intra-doc links) become
+  `crate::memtable::` (one uniform rewrite; `super::` would be wrong inside the nested test
+  modules); the
   13 import sites change path (`EngineConfig.run_merge_policy`'s type is then
   `nexdb_lsm::memtable::RunMergePolicy`); `nexdb-column` leaves the workspace; the README's
   crate table; ADR 0035's dated amendment.
 - Commit 2: the moved files' `pub(crate)` items (53) become `pub(super)`, so the fold does not
   widen them to all of `nexdb-lsm`.
-- Commit 3: `delta.rs`'s `oracle` module (the P0 delta store, a test oracle; users: `view.rs`'s
-  tests and `nexdb-txn`'s `loom_read_guard`) goes behind `nexdb-lsm/testing` (29a's criterion
-  4 missed it). In `count-lines.sh` the file **stays in the production class**, so the gate
+- Commit 3: `delta.rs` (`mod delta` and its `pub mod oracle`, the P0 delta store, a test
+  oracle; users: `view.rs`'s tests and `nexdb-txn`'s `loom_read_guard`) goes behind
+  `nexdb-lsm/testing` (29a's criterion 4 missed it). The loom command is run after this
+  commit: the loom models reach the oracle only through the feature. In `count-lines.sh` the file **stays in the production class**, so the gate
   buys no line-count reduction.
 - The loom command loses `-p nexdb-column` (`AGENTS.md`, `ci.yml`); the count stays 43.
   `log.rs` sizes its pages with `cfg!(any(test, loom))`, now also true in `nexdb-lsm`'s
@@ -121,10 +143,13 @@ with its pin named below.
 An item the table does not place goes to the file of the lock or state that owns it, and the
 log lists it. **For `index.rs` the second form of the split rule is mandatory** for the types
 Phase 29c moves (`IndexWriter`, `LoadedIndexWriter`, `IndexShared`, `IndexRoot`,
-`PositionRoot`, `ValueCodes`, `LatestValues`, the prune and keep types): each lives in its
-child file with its `impl` blocks, and the fields that `index/check.rs` and `index/tests.rs`
-read get `pub(super)`; 29c then moves whole files and replaces those field reads by gated
-accessors. Each split is one commit (the `index.rs` split two: production, then the test
+`PositionRoot`, `PositionState`, `ValueCodes`, `LatestValues`, the prune and keep types):
+each lives in its child file with its `impl` blocks, and what `index/check.rs`,
+`index/maintain.rs` and `index/tests.rs` read gets the narrowest visibility that reaches
+`index` (`PruneCursor`'s field in `writer/prune.rs` needs `pub(in crate::index)`); 29c then
+moves whole files, `index/check.rs` among them (it holds inherent `impl` blocks of the
+moving types: the images, rule checks, `WriterImage`, `exact_root`), and replaces the field
+reads by gated accessors. Each split is one commit (the `index.rs` split two: production, then the test
 modules), checked by the script.
 
 ### M2 — the column scan → `nexdb_lsm::colscan`
@@ -136,7 +161,7 @@ tests `LsmAuthority` through a fixture).
 | Cut | Change | Logic-free? | Pinned by |
 | --- | --- | --- | --- |
 | C1 | `scan_stats.rs` goes to `nexdb_lsm::scan_stats`; `nexdb-txn` re-exports `ScanStats` and `capture_scan_stats`; `ScanCounters` and its `add` and `snapshot` become `pub`; two intra-doc links to engine items are reworded (so this is a cut with a move inside, not a pure move; the script runs with the doc lines printed). `ScanStats` keeps the engine's stream counters it has today | Yes | The script; the scan-statistics tests of `tests/column_scan.rs` |
-| C2 | The scan takes `ColumnScanInput { hold: Box<dyn Send>, mems: Vec<DeltaRoot>, version: Arc<Version> }` instead of `Arc<LsmRoot>`; a method on `LsmRoot` builds it. `hold` is the first field, as `_root` is today (it drops before the sources); `mems` is the active memtable, then the frozen ones newest first, as the scan reads them; the scan calls `version.rows()` as today (the root already holds the version in a `std::sync::Arc`, so nothing new is cloned) | Yes | `scan_equals_merge_all`, `column_engine_matches_model_on_3k_histories`, `tests/column_scan.rs`, `tests/column_tables.rs`; a compile-time assertion, added first, that the scan is `Send` |
+| C2 | The scan takes `ColumnScanInput { hold: Box<dyn Send>, mems: Vec<DeltaRoot>, version: Arc<Version> }` instead of `Arc<LsmRoot>`; an associated function taking the root's `Arc` builds it (the loom switch's `Arc` is not a receiver type), cloning the version's `Arc` once per scan. `hold` is the first field, as `_root` is today (it drops before the sources); `mems` is the active memtable, then the frozen ones newest first, as the scan reads them; the scan calls `version.rows()` as today (the root already holds the version in a `std::sync::Arc`) | Yes, apart from one reference-count increment per scan | `scan_equals_merge_all`, `column_engine_matches_model_on_3k_histories`, `tests/column_scan.rs`, `tests/column_tables.rs`; a compile-time assertion, added first, that the scan is `Send` |
 | C3 | A small trait in the scan's module, `ColumnChunks { fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> }` with `ScanChunk { batch, examined_through, more }`, implemented by `LsmColumnScan` and `MergeAllScan` in place of `ChunkedRead`; one adapter in `nexdb-txn`, `ColumnRead<S: ColumnChunks>`, implements `ChunkedRead` by wrapping the batch in `Fetched::Columns`. `ChunkedRead` stays the engine's table-read contract; the `max == 0` check keeps a private copy in the scan | Yes: one more statically dispatched call per chunk | The same tests; `cold_column_table_fits_the_cache_at_encoded_size` |
 | C4 | Private copies of `type Handle` and `row_id` in the scan; `MERGE_ALL` and its two functions go to `lsm/read.rs`, beside the call site; `LsmColumnScan`, `MergeAllScan`, `ColumnScanStats` become `pub` with doc comments | Yes | Compile; the no-feature clippy |
 | C5 | The move to `crates/nexdb-lsm/src/colscan.rs` and `colscan/merge_all.rs` (the latter under `feature = "testing"`); `count-lines.sh`'s support list follows `merge_all.rs` in the same commit | A move | The script |
@@ -150,16 +175,18 @@ every crate's tests use the model, so the test dependencies are untangled first.
 | Step | Change |
 | --- | --- |
 | Q1 | A new workspace member `tests/seed` (`nexdb-seed`) holds `seed.rs` (98 lines). The 41 unit-test sites under `crates/*/src` and the 8 sites in `nexdb-lsm`'s integration tests use `nexdb_seed`; `nexdb-core` and `nexdb-lsm` drop their `nexdb-model` dev-dependency (for `nexdb-lsm` this is also what lets the loom build stay clear of the engine); the model re-exports `seed`, so every other integration test is unchanged. Today's core ↔ model test cycle goes |
-| Q2 | Inside `nexdb-core`: the `From<…> for Value` impls go to `value.rs` (the orphan rule keeps them in core); `AccessPath` goes beside `Error` (so `Error::AccessPathUnavailable` is unchanged); `ResultSet`, `RowView`, `Rows` become `result.rs` beside `ResultBatch` |
-| Q3 | `nexdb-txn` takes the model as a `[target.'cfg(not(loom))'.dev-dependencies]` entry: its `loom` is a dev-dependency, so the plain engine must never be compiled under `--cfg loom` as the model's dependency. `check-disallowed.sh` gains a rule with a fixture: `nexdb_model` is not named under `crates/*/src` outside `nexdb-bench` (a unit test using the model's query types would see two instances of `nexdb-query`). Handed to 29c: `nexdb-base` and `nexdb-index` never dev-depend on the model |
-| Q4 | The move: `CmpOp`, `Expr`, `col`, `lit`, `AggFunc`, `Agg` and its builders, `Order`, `Query`, `BoundExpr`, `BoundAgg`, `BoundQuery` and their tests go to `nexdb-query/src/ast.rs`, re-exported at the crate root; `nexdb-query` re-exports `AccessPath` and the result types. One `schema.rs` test binds a query through locals of its own: its tail is **rewritten** as a `nexdb-query` unit test (a cut, outside the script, listed in the log) |
+| Q2 | Inside `nexdb-core`: the `From<…> for Value` impls go to `value.rs` (the orphan rule keeps them in core); `AccessPath` goes beside `Error` (so `Error::AccessPathUnavailable` is unchanged); `ResultSet`, `RowView`, `Rows` become `result.rs` beside `ResultBatch`. Until Q5, `nexdb_core::query` re-exports them |
+| Q3 | `nexdb-txn` takes the model as a `[target.'cfg(not(loom))'.dev-dependencies]` entry, which keeps the model and the query crate out of the loom build (the engine's plain library itself builds under loom since 29a). The loom command is run after this step. `check-disallowed.sh` gains a rule with a fixture: `nexdb_model` is not named under `crates/*/src` outside `nexdb-bench` (a unit test using the model's query types would see two instances of `nexdb-query`). Handed to 29c: `nexdb-base` and `nexdb-index` never dev-depend on the model |
+| Q4 | The move: `CmpOp`, `Expr`, `col`, `lit`, `AggFunc`, `Agg` and its builders, `Order`, `Query`, `BoundExpr`, `BoundAgg`, `BoundQuery` and their tests go to `nexdb-query/src/ast.rs`, re-exported at the crate root; `nexdb-query` re-exports `AccessPath` and the result types. One `schema.rs` test binds a query through locals of its own: its binding assertions are **rewritten** as a `nexdb-query` unit test that builds the same definitions (a cut, outside the script, listed in the log) |
 | Q5 | The 47 import sites change (`nexdb-bench` 16, `nexdb-query` 26, the model 4, `nexdb-txn/tests/common` 1); `nexdb-model` gains a normal dependency on `nexdb-query` and re-exports the AST, which is how `nexdb-txn`'s integration tests keep naming `Query` without depending on the query crate |
 
 Consequences, stated: `cargo test -p nexdb-log` now compiles the engine (the model depends on
 the query crate), and single-crate test builds mix feature settings that no workspace build
 has (`nexdb-log` with `testing`, the engine above it without). The full tier therefore gains
-`cargo check -p <crate> --all-targets` for `nexdb-log`, `nexdb-txn`, `nexdb-query` and
-`nexdb-model`, each alone; `AGENTS.md`, the process document and `ci.yml` change with it. The
+`cargo check -p <crate> --all-targets` for `nexdb-log`, `nexdb-lsm`, `nexdb-txn` and
+`nexdb-model`, each alone (a compile check: warnings are accepted there on purpose);
+`AGENTS.md`, the process document and `ci.yml` change with it. The README's crate table and
+the `Cargo.toml` descriptions follow M1, M2 and M4 in their move commits. The
 fast profile's duration before and after is logged.
 
 ### Probe lint → visibility
@@ -177,7 +204,7 @@ the lint enforces the marker).
 | --- | --- |
 | 1–4 | `check-move.py` on every move and split commit (block maps in the log); `nexdb_column` and `nexdb_core::query` are gone from `crates/` and `tests/`; the suite passes with no test deleted |
 | 2 | The differentials named in the cuts, in the default, tiny and column configurations |
-| 3 | The loom command builds and runs 43 tests; the new lint fixture; the four single-crate checks |
+| 3 | The loom command builds and runs 43 tests (also after M1's third commit and after Q3); the new lint fixture; the four single-crate checks |
 | 5 | `check-disallowed.sh` has no probe rule |
 | 6 | Full checks and the crash campaign at each batch's gate; `count-lines.sh` after each item |
 
@@ -193,7 +220,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `scripts/check-move.py` and its fixtures | The eleven fixture cases | 0 / 400 (Python) / 150 | — | Pending | |
+| 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Pending | |
 | 2 | M1: the fold; visibility; `oracle` gated; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Pending | |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Pending | |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Pending | |

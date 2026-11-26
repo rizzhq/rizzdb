@@ -24,7 +24,7 @@ current database does. 29b then moves what is left.
 2. **Vestiges are gone:** `ExportMode`, `Exported`, `Vfs::local_dir`; `Chunk.shadows` and its
    bookkeeping; `AnyManifest`; five unused `Reader` methods; the `Representation` trait.
    `DurableState` leaves production builds (criterion 4). The "overlapping" `ApplySink` pairs
-   are documented as the two states they are (row 85). `SyncWriter::as_any_mut` is 29b's.
+   are documented as the two states they are (row 85). `SyncWriter::as_any_mut` is 29c's.
 3. **Single-implementor traits retired:** `TableStorage` and `LsmProbe`.
 4. **No test hook is reachable in a build without the `testing` feature.** A check builds the
    workspace, and its documentation, without it.
@@ -176,6 +176,10 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
 
 ### The `testing` feature (criterion 4)
 
+- **Loom.** A crate's dev-dependency on itself makes cargo build its plain library under
+  `--cfg loom` too, so `loom` becomes a `[target.'cfg(loom)'.dependencies]` entry of
+  `nexdb-txn` (as `nexdb-lsm` has it), and the loom command must pass, warning-free, after
+  each of items 7 and 8 (contract clarification of 2026-11-26, from the 29b spec's review).
 - **Features:** `nexdb-log/testing`; `nexdb-lsm/testing`; `nexdb-txn/testing` (enables both);
   `nexdb-query/testing` (enables `nexdb-txn/testing`). Items are gated with
   `#[cfg(feature = "testing")]` only, never `cfg(any(test, …))`; each crate gets the feature
