@@ -152,7 +152,8 @@ impl Dict {
 /// variant stores [`Column::data_type`]. The fields are private, so every constructor checks
 /// it ([`Column::typed`], [`Column::new`]); the only in-place access outside this module is
 /// [`Column::raw_parts_mut`], confined by `scripts/check-disallowed.sh` to the column
-/// decoders, which call [`Column::assert_parts`] before returning.
+/// decoders, which call [`Column::debug_assert_parts`] before returning: debug builds check
+/// each decoded column, release builds trust the decoders.
 #[derive(Clone, Debug)]
 pub struct Column {
     /// Values (physical).
