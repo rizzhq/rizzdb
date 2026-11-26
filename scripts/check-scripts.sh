@@ -2,9 +2,10 @@
 # Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on every
 # `scripts/**/*.sh`; `ruff check` and `python3 -m py_compile` (compiled into a temporary
 # directory, nothing written beside the sources) on the bench gateway, `scripts/*.py` and
-# `scripts/tests/*.py`; then the fixture self-test of `check-move.py` (Phase 29b spec, "Move
-# discipline": scratch git repositories, the pinned `rustfmt`). A missing tool is an error,
-# never a silent skip. Run it when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
+# `scripts/tests/*.py`; then the fixture self-tests of `check-move.py` (Phase 29b spec, "Move
+# discipline": scratch git repositories, the pinned `rustfmt`) and of `count-lines.sh`. A
+# missing tool is an error, never a silent skip. Run it when `scripts/` changes (CI:
+# `.github/workflows/scripts.yml`).
 #
 # CHECK_SCRIPTS_SKIP_SHELLCHECK=1 runs everything but `shellcheck` and ends with the line
 # `shellcheck: SKIPPED`; it is the only way to pass without the tool, and a claim resting on
@@ -76,6 +77,10 @@ if ! PYTHONPYCACHEPREFIX="$cache" python3 "$root/scripts/tests/check_move_test.p
   failed=1
 fi
 echo "check-scripts: check-move.py self-test run"
+if ! "$root/scripts/count-lines.sh" --self-test; then
+  echo "check-scripts: count-lines.sh self-test failed" >&2
+  failed=1
+fi
 
 if [ "$skip_shellcheck" = 1 ]; then
   if [ "$failed" -ne 0 ]; then
