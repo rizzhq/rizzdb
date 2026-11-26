@@ -156,7 +156,7 @@ No P2 criterion is missed at the end of P2; the misses above are gates of indivi
   one (run 1: 184.57 ms), so the tail is in the operation itself, not in queueing. Checkout also
   retries (97, 120, 87 operations; 40, 54, 39 aborted) and skips out-of-stock carts. The run has no
   executor and no preallocation by Phase 18's protocol; the cause is not established
-  (row 46(d)).
+  (row 46(d)). Investigated in P3's Phase 28, with the production configuration (row 53).
 - **The closest gate of P2:** NVMe preallocated W16/W1 at 4.35 × in run 2 (median 4.47 ×, gate
   4 ×; Phase 20: 4.74 ×). Without preallocation it is 6.74 ×.
 - **Criterion 4's margins** are 0.14–0.23 × at Q2 (2.77 × at 10 M, 2.84 × at 50 M; run 1 at 50 M

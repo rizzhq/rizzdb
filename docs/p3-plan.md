@@ -91,6 +91,12 @@ independent of each other. Whether 35 and 36 stay in P3 is an
   through its CLI at a pinned version, on the same data files.
 - **Orders-shaped larger-than-memory run:** replaces criterion 7's proxy (decision 16; estimated
   ≈ 150–250 bench lines, P2 row 44(c)).
+- **Half-load checkout tail** (P2 rows 46(d), 52, 53): checkout p99.9 38–87 ms and max
+  179–193 ms against a p99 of ≈ 4.5 ms in `p27-p2-1..3` (service time, not queueing). Phase 28
+  explains it: the half-load run under Phase 18's protocol and again with the production
+  configuration (executor and WAL preallocation), with the slow operations attributed (inline
+  maintenance, conflict retries or the unpaced analytics). A fix that the cause needs is a work
+  item of Phase 28 or a named item of a later phase.
 - **Targets:** fixed in the spec before the runs (P2 row 6).
 
 ### Phase 29 — engine bounds and settle points
@@ -157,9 +163,8 @@ that settles.
   (Phase 29's settle points), backup through the server (Phase 26).
 - **Protocol:** possibly the PostgreSQL wire protocol (P2 plan); the subset and the
   authentication are [open questions](#open-questions).
-- **Measurement:** the e-shop through the server; the half-load checkout tail (p99.9 38–87 ms,
-  max 179–193 ms at half load, row 46(d)) is investigated here at the latest, since the server
-  carries the same commit path.
+- **Measurement:** the e-shop through the server, including the half-load checkout tail that
+  Phase 28 explained (P2 row 53).
 
 ### Phase 35 — replication
 
@@ -196,7 +201,7 @@ that settles.
 | Row build of keyed and range reads; point by key | rows 14(a), 16, 28(f) | 31 |
 | Query layer's fixed cost (paced history p50 2.15 ×) | rows 18, 23 | 30 |
 | RLE and the per-entry DICT `select` (cut from Phase 25) | row 30(a) | 30, if a query needs them |
-| Half-load checkout tail (reported, not a miss) | row 46(d) | 28 (measured), 34 at the latest |
+| Half-load checkout tail (reported, not a miss) | rows 46(d), 52, 53 | 28 (explained, with the production configuration) |
 | Orders-shaped larger-than-memory run (criterion 7's proxy) | decision 16, row 44(c) | 28 |
 | Cart, price_stock, facet_global p50 at higher load (open for the P2 review) | row 14(c) | 28, re-read at equal load |
 

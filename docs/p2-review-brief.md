@@ -147,7 +147,8 @@ named above as the user's. "Spec" means that phase's spec; "results" its results
 - **One host type.** Every decision-grade figure is from `c3-standard-4-lssd` with an unpinned
   image (kernel recorded per run, row 16); nothing is measured on consumer or other enterprise
   disks.
-- **The half-load checkout tail** (p99.9 38–87 ms, max 179–193 ms, service time) is unexplained.
+- **The half-load checkout tail** (p99.9 38–87 ms, max 179–193 ms, service time) is unexplained;
+  the user moved its investigation to P3's Phase 28, with the production configuration (row 53).
 - **The proxy and the narrowing** above: no orders-shaped larger-than-memory run; P1's
   time-based write-amplification protocol still reads 15.47 ×.
 - **Liveness and resource bounds open for P3:** the LSM's open fds (needs a raised `ulimit -n`
