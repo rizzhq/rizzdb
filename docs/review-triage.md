@@ -70,7 +70,7 @@ Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 | Recognition code and test encoders for dead manifest, WAL and record formats | C, Ag, F | P3 / 29 |
 | Vestiges of the cut hard-link export: `ExportMode`, `Exported::Linked`, `Vfs::local_dir` | C, Ag2, F | P3 / 29 |
 | Dead projection code that still runs on every `DeltaWriter::push` (`Chunk.shadows`) | Ag | P3 / 29 |
-| `AnyManifest`, `SyncWriter::as_any_mut`, overlapping `ApplySink` methods, unused `Reader` methods, `DurableState` | Ag, C, F | P3 / 29; the `ApplySink` pairs: P4 / 32 (row 83) |
+| `AnyManifest`, `SyncWriter::as_any_mut`, overlapping `ApplySink` methods, unused `Reader` methods, `DurableState` | Ag, C, F | P3 / 29 (the `ApplySink` pairs are two states, documented, not merged: row 85) |
 | Single-implementor traits (`TableStorage`, `LsmProbe`) | F, Ag | P3 / 29 |
 | `nexdb-column` holds only a memtable; fold it into `nexdb-lsm` | all | P3 / 29 |
 | The column scan has no transaction dependency; move it to `nexdb-lsm` | Ag | P3 / 29 |
