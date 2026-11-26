@@ -9,8 +9,7 @@
 use nexdb_core::{Error, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp, TxnId};
 
 use crate::codec::{
-    FORMAT_VERSION, Reader, Writer, decode_record, encode_record, get_row, get_row_id, put_row,
-    put_row_id, row_len,
+    Reader, Writer, decode_record, encode_record, get_row, get_row_id, put_row, put_row_id, row_len,
 };
 use crate::files::{
     FileId, FileKind, FileRef, SmallFileWriter, VerifiedSmallFile, corrupted, file_name,
@@ -76,16 +75,15 @@ pub fn decode_system_body(body: &[u8], count: u64) -> std::result::Result<System
     for i in 0..count {
         let len = r.u32()? as usize;
         let payload = r.bytes(len)?;
-        let record =
-            match decode_record(payload, FORMAT_VERSION).map_err(|e| format!("record {i}: {e}"))? {
-                Record::Catalog(c) => c,
-                Record::Commit(c) => {
-                    return Err(format!(
-                        "record {i}: a commit record at commit_ts {}",
-                        c.commit_ts
-                    ));
-                }
-            };
+        let record = match decode_record(payload).map_err(|e| format!("record {i}: {e}"))? {
+            Record::Catalog(c) => c,
+            Record::Commit(c) => {
+                return Err(format!(
+                    "record {i}: a commit record at commit_ts {}",
+                    c.commit_ts
+                ));
+            }
+        };
         if record.commit_ts > replay_from {
             return Err(format!(
                 "record {i}: commit_ts {} after replay_from {replay_from}",

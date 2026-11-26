@@ -696,7 +696,7 @@ mod tests {
                 }],
             };
             let bytes = crate::codec::encode_record(&r);
-            crate::codec::decode_record(&bytes, crate::codec::FORMAT_VERSION).unwrap()
+            crate::codec::decode_record(&bytes).unwrap()
         };
         for bad in [
             vec![Value::text("a")],
