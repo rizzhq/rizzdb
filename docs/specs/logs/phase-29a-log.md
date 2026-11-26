@@ -461,6 +461,74 @@ checks only** until GitHub Actions starts jobs again (row 81).
   the largest memtable above half the write buffer. The chunk-term change moves the
   tiny-settings flush points again (the crash-loop re-pin below is made on this tree).
 
+- **2026-11-26, item 10, part B continued: three more shapes; F accepted.** Commits `49866aa`
+  (`batch.rs`: checked `new`/`typed`, the accessors, `raw_parts_mut`, `assert_parts`,
+  `debug_assert_parts`, `ColumnVec::push_value`, unit tests; the fields still `pub` so the
+  commit builds) and `625b9cf` (fields private, the access sites, the lint rule). Decision
+  rule (the coordinator's contract clarification, replacing the 5-run median): 101-run ABBA
+  sets under `nice -n -20`, before = the `b3699c1` binary, two sets of the shape and one A/A
+  control in the same session; accept if the median paired after/before ratio is ≤ 1.03 for
+  Q2 and Q3 in both sets. Command per run as above (`eshop-analytics --dir D --lines 1000000
+  --reuse`, its "warm median of 5"); cells are min/median/max (ms), then median difference and
+  median paired ratio; load is the 1-minute average before each set.
+  - **Shapes.** *Closure* (`append_with`, earlier entry): not accepted. *Guard*
+    (`parts_mut() -> ColumnParts`, the check in `Drop`, skipped while panicking): not accepted.
+    *R*: `raw_parts_mut()` once at the top of the four decoders, their pre-part-B bodies with
+    `data`/`validity` for `out.data`/`out.validity`, `assert_parts()` (every build) on every
+    return path: not accepted (Q3 1.036 in set 1). *F*: R with `debug_assert_parts()` (empty in
+    release) in the decoders: accepted. `Column::from_parts` was removed: decoders build
+    through `raw_parts_mut`, so no checked constructor for decoded parts is needed.
+    `append_with` and `ColumnParts` are not in the code.
+
+    | Set | Load | Q2 before | Q2 after | Q2 Δ, paired | Q3 before | Q3 after | Q3 Δ, paired |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | guard 1 | 8.6 | 9.64/18.89/41.07 | 12.86/21.69/33.79 | +14.8 %, 1.113 | 8.18/15.93/27.80 | 7.11/15.76/31.47 | −1.1 %, 1.028 |
+    | A/A (guard session) | 10.7 | 8.62/19.34/36.62 | 10.46/20.30/42.11 | +4.9 %, 1.020 | 7.57/17.69/29.21 | 8.80/17.35/38.68 | −1.9 %, 0.980 |
+    | guard 2 | 10.6 | 8.64/19.38/40.93 | 9.53/22.20/42.17 | +14.6 %, 1.157 | 7.79/16.14/38.94 | 6.67/16.98/34.30 | +5.2 %, 1.018 |
+    | R 1 | 3.4 | 8.89/11.47/23.80 | 9.71/12.10/49.34 | +5.5 %, 1.028 | 7.03/9.47/25.32 | 7.32/9.68/44.04 | +2.1 %, 1.036 |
+    | A/A (R session) | 4.2 | 8.86/12.11/25.29 | 8.26/11.16/25.20 | −7.8 %, 1.010 | 7.12/9.93/20.51 | 7.06/9.65/26.18 | −2.7 %, 0.955 |
+    | R 2 | 7.8 | 8.98/14.36/27.85 | 9.11/14.38/37.82 | +0.2 %, 1.022 | 6.43/12.04/27.34 | 6.34/11.19/30.94 | −7.1 %, 1.023 |
+    | F (tree with foreign changes) | 18.2 | 7.19/12.08/22.82 | 7.44/12.69/52.20 | +5.1 %, 1.013 | 5.47/7.82/25.96 | 5.74/8.33/25.45 | +6.5 %, 1.004 |
+    | A/A | 19.3 | 7.22/9.77/16.37 | 7.38/9.80/20.98 | +0.3 %, 1.011 | 5.86/7.36/11.99 | 5.78/7.39/13.02 | +0.4 %, 1.016 |
+    | F clean 1 | 14.1 | 7.31/10.19/32.43 | 7.33/10.39/25.30 | +2.0 %, 1.013 | 5.85/7.82/28.27 | 5.83/7.75/16.64 | −0.9 %, 1.016 |
+    | A/A (F clean session) | 15.7 | 7.33/10.02/26.69 | 7.45/9.78/23.73 | −2.3 %, 0.989 | 5.60/7.82/18.70 | 6.05/7.63/21.01 | −2.4 %, 0.987 |
+    | F clean 2 | 12.9 | 7.23/9.66/18.59 | 7.27/10.07/15.62 | +4.2 %, 1.023 | 5.60/7.54/17.46 | 5.51/7.60/11.69 | +0.8 %, 1.025 |
+
+  - **Loads and the binaries.** No window below 4 came in the 30 minutes before the guard sets
+    (8–17); R's first set started at 3.4 and the load rose to 17 during the session; F ran at
+    13–19. The R and first F binaries were built in the shared checkout while another agent's
+    uncommitted item-7 changes were in it (since committed as `ed11e90`: the `nexdb-lsm` test
+    hooks gated); "F clean" is `b3699c1` plus exactly the F diff, built in a scratch copy, and
+    is the figure the decision rests on (both sets ≤ 1.03 for Q2 and Q3). R's Q3 1.036 is
+    within its session's control spread (A/A Q3 0.955), but the rule is strict, so F.
+  - **What F means.** In release builds the column decoders are trusted as before Phase 29a:
+    their release code is the pre-part-B code by construction, and the raw accessor is confined
+    to them by the lint (`raw_parts_mut` named only in `nexdb-core/src/batch.rs` and
+    `nexdb-lsm/src/encoding.rs`, test code exempt; fixture `tests/fixtures/raw_parts/uses.rs`,
+    6 lines flagged). Debug builds (every test) check each decoder's column on every return.
+    Everywhere else the invariant holds in every build: the fields are private, `typed` and
+    `new` check always, and `scan_costs::Out::clear` and the kernels test helper rebuild
+    through `into_parts` and `typed`. `ColumnVec::push_value` is public API (accepted).
+  - Access sites changed: `nexdb-lsm` 25 (the four decoders, `push_value`, the writer's and
+    `select`'s reads, `compact.rs`, `group.rs`, tests), `nexdb-query` 21, `nexdb-txn` 7,
+    `nexdb-bench` 4, `nexdb-column` 1, `tests/model` 1. Tests: `typed_refuses_parts_of_different_lengths`,
+    `new_refuses_parts_of_different_lengths`, `constructors_check_lengths_and_variants`,
+    `raw_parts_mut_appends_to_both_parts`, `assert_parts_catches_a_length_mismatch`,
+    `assert_parts_catches_another_variant`; `typed_refuses_data_of_another_physical_type` now
+    runs in every build.
+  - Checks (local only): on the working tree (F plus another agent's uncommitted work in
+    `nexdb-txn`/`nexdb-query`), `cargo clippy --workspace --all-targets -- -D warnings` and
+    `--release`, `check-disallowed.sh`, `--profile ci` 1 279/1 279, the full-profile
+    differentials 44/44; on the exact tree of `625b9cf` (archived into a scratch directory):
+    fmt, clippy, `check-disallowed.sh`. The commit-1 tree (`49866aa`) passed clippy and the
+    `nexdb-core` tests on its own. A `--profile ci` run of R under load 13 failed
+    `eshop_paced_analytics_skips_above_its_capacity` (passed alone) and
+    `a_failing_help_flush_is_retried_only_after_its_backoff` (`help_failures` 2, expected 3;
+    alone 5 passes in 7): a timing race in the test, not a `Column` path; the F run passed it.
+    The disk filled once (another agent's builds); the differentials ran after space returned.
+  - `count-lines.sh` at `625b9cf`: production 56 826, support 2 821, test 68 772 (`nexdb-core`
+    production 3 365, `nexdb-lsm` 8 235; includes the commits of other items since `b3699c1`).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer
