@@ -27,28 +27,47 @@ echo "check-disallowed: ok ($flagged/$expected methods and types flagged)"
 # go through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
 # `.values()[` is allowed only on a line marked `// slot: <why the row has the slot>` (or the
 # line after such a marker). Test code (test files and an inline `#[cfg(test)]` /
-# `#[cfg(all(test, …))]` module, to the end of the file) is exempt.
-slot_violations=$(
+# `#[cfg(all(test, …))]` module, to the end of the file) is exempt. The fixture (Phase 28)
+# proves that the check fires: it must report exactly its lines marked `// VIOLATION:`.
+slot_reads() {
+  awk '
+    FNR == 1 { done = 0; marked = 0; cfg = 0 }
+    done { next }
+    cfg && /^#\[/ { next }
+    cfg && /^(pub(\(crate\))? )?mod [a-z_0-9]+ \{/ { done = 1; next }
+    { cfg = 0 }
+    /^#\[cfg\((all\()?test/ { cfg = 1; next }
+    /\/\/ slot:/ { if ($0 ~ /\.values\(\)\[/) { marked = 0; next } marked = 1; next }
+    /\.values\(\)\[/ { if (!marked) print FILENAME ":" FNR ": " $0 }
+    { marked = 0 }
+  ' "$@"
+}
+slot_fixture="$root/tests/fixtures/slot/reads.rs"
+fixture_expected=$(grep -c '// VIOLATION:' "$slot_fixture")
+fixture_report=$(slot_reads "$slot_fixture")
+fixture_all=$(grep -c . <<<"$fixture_report")
+fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
+if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
+  [ "$fixture_all" -ne "$fixture_expected" ]; then
+  echo "check-disallowed: the slot check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
+  echo "$fixture_report" >&2
+  exit 1
+fi
+mapfile -d '' slot_files < <(
   find "$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" -name '*.rs' \
-    ! -name '*tests.rs' ! -name '*_loom.rs' -print0 |
-    xargs -0 awk '
-      FNR == 1 { done = 0; marked = 0; cfg = 0 }
-      done { next }
-      cfg && /^#\[/ { next }
-      cfg && /^(pub(\(crate\))? )?mod [a-z_0-9]+ \{/ { done = 1; next }
-      { cfg = 0 }
-      /^#\[cfg\((all\()?test/ { cfg = 1; next }
-      /\/\/ slot:/ { if ($0 ~ /\.values\(\)\[/) { marked = 0; next } marked = 1; next }
-      /\.values\(\)\[/ { if (!marked) print FILENAME ":" FNR ": " $0 }
-      { marked = 0 }
-    '
+    ! -name '*tests.rs' ! -name '*_loom.rs' -print0
 )
+if [ "${#slot_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the slot check" >&2
+  exit 1
+fi
+slot_violations=$(slot_reads "${slot_files[@]}")
 if [ -n "$slot_violations" ]; then
   echo "check-disallowed: positional slot reads without Row::slot or a '// slot:' marker:" >&2
   echo "$slot_violations" >&2
   exit 1
 fi
-echo "check-disallowed: slot reads ok"
+echo "check-disallowed: slot reads ok (${#slot_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
 # The test-item exemption of the probe and dispatch checks (awk rules, prepended to each
 # program; they consume the lines of test items). An item whose attribute is `#[cfg(test)]` or
