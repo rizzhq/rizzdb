@@ -28,6 +28,50 @@ pub enum ColumnVec {
     Dict(Dict),
 }
 
+impl ColumnVec {
+    /// Appends `value`'s physical payload (a type default for NULL) and returns whether it is
+    /// valid (not NULL): [`Column::push`] on the parts that [`Column::raw_parts_mut`] hands
+    /// out, whose caller pushes the returned flag to the validity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the value has a different physical type.
+    #[inline]
+    pub fn push_value(&mut self, value: &Value) -> bool {
+        let p = value.physical();
+        match (&mut *self, p) {
+            (ColumnVec::Int64(v), Physical::I64(x)) => v.push(x),
+            (ColumnVec::Int64(v), Physical::Null) => v.push(0),
+            (ColumnVec::Float64(v), Physical::F64(x)) => v.push(x),
+            (ColumnVec::Float64(v), Physical::Null) => v.push(F64::new(0.0)),
+            (ColumnVec::Bool(v), Physical::Bool(x)) => v.push(x),
+            (ColumnVec::Bool(v), Physical::Null) => v.push(false),
+            // Text and JSON share the value's `Arc` instead of copying `p`'s borrow.
+            (ColumnVec::Text(v), Physical::Text(_)) => {
+                let Value::Text(x) = value else {
+                    unreachable!("physical text is a text value")
+                };
+                v.push(x.clone());
+            }
+            (ColumnVec::Text(v), Physical::Null) => v.push(Arc::from("")),
+            (ColumnVec::Dict(d), Physical::Text(_)) => {
+                let Value::Text(x) = value else {
+                    unreachable!("physical text is a text value")
+                };
+                let code = d.code_of(x);
+                d.codes.push(code);
+            }
+            (ColumnVec::Dict(d), Physical::Null) => d.codes.push(0),
+            (ColumnVec::Json(v), Physical::Json(x)) => v.push(x.clone()),
+            (ColumnVec::Json(v), Physical::Null) => {
+                v.push(Json::parse("null").expect("valid JSON"));
+            }
+            (data, _) => panic!("{value:?} does not fit column {data:?}"),
+        }
+        p != Physical::Null
+    }
+}
+
 /// Dictionary-encoded text: codes below `dict.len()` index `dict`, the others index `extra`.
 ///
 /// Invariant: equal codes if and only if equal strings (`extra` holds no string of `dict` and
@@ -102,7 +146,13 @@ impl Dict {
 ///
 /// `data` is physical (ADR 0026 decision 4): [`ColumnVec::Int64`] holds the integers of every
 /// [`PhysicalType::I64`] type (`Int64`, decimal units, day numbers, microseconds); the logical
-/// type is [`Column::data_type`], private so that it stays consistent with `data`.
+/// type is [`Column::data_type`].
+///
+/// Invariant (Phase 29a, criterion 6): `data` and `validity` have one length, and `data`'s
+/// variant stores [`Column::data_type`]. The fields are private, so every constructor checks
+/// it ([`Column::typed`], [`Column::new`]); the only in-place access outside this module is
+/// [`Column::raw_parts_mut`], confined by `scripts/check-disallowed.sh` to the column
+/// decoders, which call [`Column::assert_parts`] before returning.
 #[derive(Clone, Debug)]
 pub struct Column {
     /// Values (physical).
@@ -137,11 +187,44 @@ fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
     )
 }
 
+/// The number of values in `data` (a `Dict`'s codes).
+fn data_len(data: &ColumnVec) -> usize {
+    match data {
+        ColumnVec::Int64(v) => v.len(),
+        ColumnVec::Float64(v) => v.len(),
+        ColumnVec::Bool(v) => v.len(),
+        ColumnVec::Text(v) => v.len(),
+        ColumnVec::Json(v) => v.len(),
+        ColumnVec::Dict(d) => d.codes.len(),
+    }
+}
+
+/// Why `data` and `validity` are not a column of `t`, if they are not (the invariant of
+/// [`Column`]).
+fn mismatch(t: DataType, data: &ColumnVec, validity: &[bool]) -> Option<String> {
+    if !holds(data, t.physical()) {
+        return Some(format!("{t:?} is not stored as {}", variant_name(data)));
+    }
+    let n = data_len(data);
+    (n != validity.len()).then(|| {
+        format!(
+            "{} values of {} but {} validity flags",
+            n,
+            variant_name(data),
+            validity.len()
+        )
+    })
+}
+
 impl Column {
     /// A column of the P0 type of `data` ([`ColumnVec::Int64`] is `Int64`, [`ColumnVec::Dict`]
     /// is `Text`). Only for tests and for columns that are P0 by construction (counts, row
     /// ids, P0 aggregate results): it cannot know that integers are decimals, dates or
     /// timestamps. Code building a column of a schema type uses [`Column::typed`].
+    ///
+    /// # Panics
+    ///
+    /// Unless `data` and `validity` have one length (an engine bug; checked in every build).
     pub fn new(data: ColumnVec, validity: Vec<bool>) -> Self {
         let data_type = match &data {
             ColumnVec::Int64(_) => DataType::Int64,
@@ -150,28 +233,76 @@ impl Column {
             ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
             ColumnVec::Json(_) => DataType::Json,
         };
-        Self {
-            data,
-            validity,
-            data_type,
-        }
+        Self::typed(data_type, data, validity)
     }
 
     /// A column of type `t` over physical `data`.
     ///
     /// # Panics
     ///
-    /// Debug builds panic unless `data` holds `t`'s physical type.
+    /// Unless `data` holds `t`'s physical type and has `validity`'s length (an engine bug;
+    /// checked in every build, Phase 29a).
     pub fn typed(t: DataType, data: ColumnVec, validity: Vec<bool>) -> Self {
-        debug_assert!(
-            holds(&data, t.physical()),
-            "{t:?} is not stored as {data:?}"
-        );
+        if let Some(why) = mismatch(t, &data, &validity) {
+            panic!("invalid column: {why}");
+        }
         Self {
             data,
             validity,
             data_type: t,
         }
+    }
+
+    /// The values (physical; a NULL slot holds a type default).
+    #[inline]
+    pub fn data(&self) -> &ColumnVec {
+        &self.data
+    }
+
+    /// `validity()[i]` is false for NULL.
+    #[inline]
+    pub fn validity(&self) -> &[bool] {
+        &self.validity
+    }
+
+    /// The values and the validity flags, by value (one length).
+    #[inline]
+    pub fn into_parts(self) -> (ColumnVec, Vec<bool>) {
+        (self.data, self.validity)
+    }
+
+    /// The values and the validity flags for an in-place append by a column decoder: two plain
+    /// references, no check. **Contract:** the caller leaves both parts one length and `data`
+    /// of the column's physical type, and calls [`Column::debug_assert_parts`] (or
+    /// [`Column::assert_parts`]) before it returns. In release builds the decoders are trusted
+    /// as before Phase 29a; this accessor is confined to them by the lint.
+    /// Named only in `nexdb-core/src/batch.rs` and `nexdb-lsm/src/encoding.rs` (test code
+    /// exempt), by a rule of `scripts/check-disallowed.sh` (Phase 29a).
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_parts_mut(&mut self) -> (&mut ColumnVec, &mut Vec<bool>) {
+        (&mut self.data, &mut self.validity)
+    }
+
+    /// Checks the column's invariant: `data` holds the type's physical type and has
+    /// `validity`'s length (O(1)).
+    ///
+    /// # Panics
+    ///
+    /// If it does not (an engine bug; checked in every build).
+    #[inline]
+    pub fn assert_parts(&self) {
+        if let Some(why) = mismatch(self.data_type, &self.data, &self.validity) {
+            panic!("invalid column after an append: {why}");
+        }
+    }
+
+    /// [`Column::assert_parts`] in debug builds; nothing in release builds, so a decoder's
+    /// release code is what it was before Phase 29a (item 10's timing rule).
+    #[inline]
+    pub fn debug_assert_parts(&self) {
+        #[cfg(debug_assertions)]
+        self.assert_parts();
     }
 
     /// An empty column of a type.
@@ -219,37 +350,8 @@ impl Column {
             "{value:?} is not a {:?}",
             self.data_type
         );
-        let p = value.physical();
-        self.validity.push(p != Physical::Null);
-        match (&mut self.data, p) {
-            (ColumnVec::Int64(v), Physical::I64(x)) => v.push(x),
-            (ColumnVec::Int64(v), Physical::Null) => v.push(0),
-            (ColumnVec::Float64(v), Physical::F64(x)) => v.push(x),
-            (ColumnVec::Float64(v), Physical::Null) => v.push(F64::new(0.0)),
-            (ColumnVec::Bool(v), Physical::Bool(x)) => v.push(x),
-            (ColumnVec::Bool(v), Physical::Null) => v.push(false),
-            // Text and JSON share the value's `Arc` instead of copying `p`'s borrow.
-            (ColumnVec::Text(v), Physical::Text(_)) => {
-                let Value::Text(x) = value else {
-                    unreachable!("physical text is a text value")
-                };
-                v.push(x.clone());
-            }
-            (ColumnVec::Text(v), Physical::Null) => v.push(Arc::from("")),
-            (ColumnVec::Dict(d), Physical::Text(_)) => {
-                let Value::Text(x) = value else {
-                    unreachable!("physical text is a text value")
-                };
-                let code = d.code_of(x);
-                d.codes.push(code);
-            }
-            (ColumnVec::Dict(d), Physical::Null) => d.codes.push(0),
-            (ColumnVec::Json(v), Physical::Json(x)) => v.push(x.clone()),
-            (ColumnVec::Json(v), Physical::Null) => {
-                v.push(Json::parse("null").expect("valid JSON"));
-            }
-            (data, _) => panic!("{value:?} does not fit column {data:?}"),
-        }
+        let valid = self.data.push_value(value);
+        self.validity.push(valid);
     }
 
     /// The value at `i`, built from its physical value by [`Value::from_physical`] (text and
@@ -1255,12 +1357,81 @@ mod tests {
         Column::empty(DataType::decimal(12, 2).unwrap()).push(&Value::decimal(5, 3).unwrap());
     }
 
-    /// Item 4: debug builds refuse data of another physical type in `Column::typed`.
-    #[cfg(debug_assertions)]
+    /// Item 4: `Column::typed` refuses data of another physical type (Phase 29a: in every
+    /// build).
     #[test]
     #[should_panic(expected = "is not stored as")]
     fn typed_refuses_data_of_another_physical_type() {
         let _ = Column::typed(DataType::Date, ColumnVec::Bool(Vec::new()), Vec::new());
+    }
+
+    /// Phase 29a (criterion 6): `typed` and `new` refuse parts of different lengths, in every
+    /// build.
+    #[test]
+    #[should_panic(expected = "2 values of Int64 but 1 validity flags")]
+    fn typed_refuses_parts_of_different_lengths() {
+        let _ = Column::typed(DataType::Date, ColumnVec::Int64(vec![1, 2]), vec![true]);
+    }
+
+    #[test]
+    #[should_panic(expected = "0 values of Dict but 1 validity flags")]
+    fn new_refuses_parts_of_different_lengths() {
+        let _ = Column::new(ColumnVec::Dict(Dict::new(Vec::new().into())), vec![false]);
+    }
+
+    /// Phase 29a (criterion 6): the checked constructors accept consistent parts; the
+    /// accessors and `into_parts` give the parts back.
+    #[test]
+    fn constructors_check_lengths_and_variants() {
+        let date = DataType::Date;
+        let c = Column::typed(date, ColumnVec::Int64(vec![3, 0]), vec![true, false]);
+        assert_eq!(c.data_type(), date);
+        assert!(matches!(c.data(), ColumnVec::Int64(v) if *v == [3, 0]));
+        assert_eq!(c.validity(), [true, false]);
+        assert_eq!(c.get(0), Value::date_days(3).unwrap());
+        let n = Column::new(ColumnVec::Bool(vec![true]), vec![true]);
+        assert_eq!(n.data_type(), DataType::Bool);
+        let (data, validity) = c.clone().into_parts();
+        assert_eq!(Column::typed(date, data, validity), c);
+        let text = ColumnVec::Dict(Dict::new(Vec::new().into()));
+        assert_eq!(Column::typed(DataType::Text, text, Vec::new()).len(), 0);
+    }
+
+    /// Phase 29a (criterion 6): `raw_parts_mut` lends both parts; a consistent append passes
+    /// `assert_parts`.
+    #[test]
+    fn raw_parts_mut_appends_to_both_parts() {
+        let mut c = Column::empty(DataType::Text);
+        let (data, validity) = c.raw_parts_mut();
+        for v in [Value::text("a"), Value::Null, Value::text("b")] {
+            validity.push(data.push_value(&v));
+        }
+        c.assert_parts();
+        assert_eq!(
+            (0..3).map(|i| c.get(i)).collect::<Vec<_>>(),
+            [Value::text("a"), Value::Null, Value::text("b")]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "after an append: 2 values of Int64 but 1 validity flags")]
+    fn assert_parts_catches_a_length_mismatch() {
+        let mut c = Column::empty(DataType::Int64);
+        let (data, validity) = c.raw_parts_mut();
+        let ColumnVec::Int64(v) = data else {
+            unreachable!()
+        };
+        v.extend([1, 2]);
+        validity.push(true);
+        c.assert_parts();
+    }
+
+    #[test]
+    #[should_panic(expected = "after an append: Int64 is not stored as Bool")]
+    fn assert_parts_catches_another_variant() {
+        let mut c = Column::empty(DataType::Int64);
+        *c.raw_parts_mut().0 = ColumnVec::Bool(Vec::new());
+        c.assert_parts();
     }
 
     #[test]
