@@ -17,8 +17,9 @@
 > Section-level details are superseded where those ADRs and later ones say so. Among them:
 > section 8.1's single authority trait and "every commit reaches every authority" (ADR 0024
 > supersedes these two rules of ADR 0013); section 8.3's column block format (ADR 0034 no longer
-> writes the Phase 15 blocks); section 8.6's WAL format 2 (ADR 0023 decision 5) and full-snapshot
-> manifest v2 (ADR 0036 amends ADR 0018's "Manifest v2 and components"); and the column
+> writes the Phase 15 blocks); section 8.6's WAL format 2 (ADR 0018, amendments of 2026-11-26: formats
+> 1–5 are refused; ADR 0023 decision 5 added `synced_through`) and full-snapshot manifest v2
+> (ADR 0036 replaces it with an edit log; ADR 0018's header: superseded in part); and the column
 > projection of sections 5 and 8.6 (ADR 0035 removes projections and supersedes ADR 0007). The
 > [README](../../README.md) and the [ADR index](../adr/README.md) are current.
 

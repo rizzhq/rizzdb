@@ -175,3 +175,23 @@ Spec review, round 1 (fresh agent, 2026-11-26): no blocking finding, 8 major, 14
 | spec | round 1, note | "amends ADR N" lint suggestion unaddressed | Out of scope, left for the user's triage (spec, Scope) |
 
 No second round: no blocking finding, and every fix is a narrowing or a stated rule.
+
+Document review of items 5 and 6 (fresh agent, 2026-11-26, at `701dfc3`): README and RFC
+banner 0 blocking, 3 major, 6 minor, 3 nits; comparison table 2 blocking, 9 major, 4 minor,
+1 nit. The reviewer checked the README's links, invariants (byte-identical), crate table,
+commit pipeline, backup text and the banner's nine ADR statuses as clean.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 5 | docs review, A1 (major) | "Secondary indexes are derived … each with a coverage contract" contradicts ADR 0029 decision 1 (ordered-index trees are authority); the spec's verdict wording had the same error | Fixed in the README: ordered indexes are trees of the table, bitmap/facet indexes are derived with a coverage contract |
+| 5 | docs review, A2 (major) | Missing present-day fact: the default configuration runs no background work | Fixed: a "Maintenance today" paragraph; the ordered-index build note |
+| 5 | docs review, A3 (major) | The joint review's rows are 48–65, not 63–77; `p2-plan.md` still said "pending the joint review" | Fixed in both |
+| 5 | docs review, A4–A8 (minor) | Phase 29's split not reflected; `DuplicateKey` omitted and "write skew … tested" overstated; sharding and object storage are not in P5; no link to the comparison table; `AGENTS.md` index line not updated | Fixed, each as proposed; the P3 plan's phase table names 29a and 29b |
+| 5 | docs review, A9–A10 (minor, nit) | Banner: ADR 0023 does not name WAL format 2 as replaced; "amends" against the index's "superseded in part" | Fixed: the claim cites ADR 0018's amendments and header |
+| 5 | docs review, A11–A12 (nit) | `nexdb-column` is the row tree's memtable only; the env switches are debug-only; "since 2026-11-14" unsourced | Fixed |
+| 6 | docs review, B1 (blocking) | The analytics section contradicted the common rules: "exactly as P2's suite" means the default configuration with no executor, a forced full compaction and a median of three DuckDB rounds | Fixed: the table's analytics row follows the common rules and one timing protocol for both systems; it says it is not P2's protocol and that the close measurement reports criterion 4 by P2's protocol beside it |
+| 6 | docs review, B2 (blocking) | The steady-state rule was not mechanically evaluable and, read strictly, unreachable for one thread | Fixed: counters, when sampled, the condition (a completed flush), extension of the same run to 600 s, the mark for an unsatisfied run, run order; maintenance counts always reported |
+| 6 | docs review, B3–B5 (major) | SQLite's `BIGINT PRIMARY KEY` is not a rowid alias; statements, drivers and the draw were not fixed; conflict handling undefined | Fixed: DDL and pragmas; the three statements, the NexDB calls, the driver crates, the draw; retry on `WriteConflict` |
+| 6 | docs review, B6–B7 (major) | Reporting ambiguous (median of what, percentile definition, ratio direction); run and load lifecycle | Fixed: per-metric median, exact nearest-rank percentiles, NexDB ÷ competitor; a fresh load per run |
+| 6 | docs review, B8–B11 (major) | Unlisted asymmetries (deferred work, background threads, analytics schema); on-disk size underdefined | Fixed: listed; PostgreSQL's checkpoint count and WAL bytes and every system's CPU time reported; size as `du -sb`, total and without WAL, three rows |
+| 6 | docs review, B12–B16 (minor, nit) | "Default configuration" with a 4 GiB budget; "the server's figure replaces it" against "never edited"; "settles" names no API; version policy; the insert-id gaps | Fixed: stated as the one non-default setting; a pre-declared server row; the engine's settle point of Phase 30b; listed; stated intended |

@@ -3,8 +3,9 @@
 - **Status:** Approved (2026-11-14, decisions D1–D5 by the user). Phase numbering continues P1's.
   **P2 is done** (2026-11-24): Phases 18–27 are closed, and Phase 27 measured all seven exit
   criteria as met, criterion 7 with a proxy and a restatement accepted at the joint review
-  ([findings](experiments/p2-findings.md)). Pending the joint review
-  ([review brief](p2-review-brief.md)); P3 is drafted in [p3-plan.md](p3-plan.md).
+  ([findings](experiments/p2-findings.md)). The joint review was held on
+  2026-11-26 ([review brief](p2-review-brief.md), [decision log](p2-decision-log.md) rows
+  48–65); the consolidation milestone that followed is [P3](p3-plan.md).
 - **Inputs:** [P1 findings](experiments/p1-findings.md), [P1 review brief](p1-review-brief.md),
   the independent [architecture review](p2-architecture-review.md) (problems P1–P12 below refer to
   it).

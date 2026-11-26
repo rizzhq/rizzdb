@@ -1,105 +1,162 @@
 # Standing comparison table
 
-- **Status:** Defined (P3 Phase 28, decision-log row 80). **No figures yet:** the drivers are
-  built in Phase 30b and the first column is P3's close measurement.
+- **Status:** Defined (P3 Phase 28, decision-log row 80; revised after its document review on
+  2026-11-26, before any data). **No figures yet:** the driver is built in Phase 30b and the
+  first column is P3's close measurement.
 - **Purpose:** NexDB's long-term goal is parity with PostgreSQL on OLTP, SQLite on embedded use
-  and DuckDB on analytics. This table says how far it is, on one small workload per
-  comparison. It is **reported, never gated** ([process](../development-process.md#measurements)).
-- **Rule:** this protocol was fixed before any of its data existed. A change after the first
-  column is a stop-and-ask; a changed protocol starts a new table and the old one stays.
-- Every later phase that measures on the host adds a dated column. Figures are never edited.
+  and DuckDB on analytics ([P3 plan](../p3-plan.md#phase-28--process-and-tooling)). This table
+  says how far it is, on one small workload per comparison. It is **reported, never gated**
+  ([process](../development-process.md#measurements)).
+- **Rule:** this protocol is fixed before any of its data exists. A change after the first
+  column is a stop-and-ask; a changed protocol starts a new table and the old one stays. Every
+  later phase that measures on the host adds a dated column. Figures are never edited.
 
 ## Host and common rules
 
 - `c3-standard-4-lssd` (4 vCPU, 16 GB, local NVMe), as P2 ([bench host](../bench-gcp.md)). All
-  data files on the NVMe disk. One system runs at a time; the page cache is dropped
-  (`echo 3 > /proc/sys/vm/drop_caches`) before each system's load.
-- **Three runs per cell**, with seeds `1`, `2`, `3` for the key generator. The table shows the
-  median run and, in parentheses, the minimum and maximum.
-- NexDB is measured **as deployed**: the default configuration with its executor (after
-  Phase 30b), WAL preallocation and GC on, `LsmConfig::memory_budget = 4 GiB`, block cache on.
-- Versions, package hashes and each system's non-default settings are written to the run's
-  `host.txt`.
+  data files are on the NVMe disk. One system runs at a time.
+- **Three runs per cell,** seeds `1`, `2`, `3`. **Every run starts from an empty directory and
+  its own load.** The page cache is dropped (`echo 3 > /proc/sys/vm/drop_caches`) before a
+  run's load and not again. Order per seed: NexDB first (it fixes the window, below), then the
+  competitor.
+- **NexDB as deployed:** the default `EngineConfig` of the measured commit, with Phase 30b's
+  default executor unmodified (its worker count is recorded), WAL preallocation and GC on. One
+  setting differs from the default: `lsm.memory_budget = 4 GiB` (which gives a 2 GiB block
+  cache and a 1 GiB write buffer; the default is 256 MiB). The measurement binary is built
+  without the `testing` feature.
+- **"Settled"** means the engine's own settle point of Phase 30b (flushes and compactions
+  until idle, then a checkpoint), with **no forced full compaction**.
+- **Cell value:** each metric's cell is the median of its three run values, with the minimum
+  and maximum in parentheses, per metric independently. **Ratio = NexDB ÷ competitor**
+  everywhere (above 1 is better for throughput, worse for time and size).
+- Versions, package hashes, every non-default setting and each run's process CPU time
+  (user + sys) are written to the run's output.
 
 ## 1. OLTP against PostgreSQL
 
 - **Table:** `accounts(id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, filler TEXT NOT NULL)`.
-- **Load:** ids `0 … 999 999` in order, `balance = 0`, `filler` = 100 bytes: the id in decimal,
-  left-padded with `x` to 100 characters. Loaded in transactions of 1 000 rows; then NexDB
-  settles (flush and compaction until idle, a checkpoint), PostgreSQL runs `CHECKPOINT` and
-  `VACUUM ANALYZE`.
-- **Mix,** drawn per transaction from a ChaCha8 generator seeded with `seed × 1000 + thread`:
-  50 % read one row by `id`; 40 % `balance = balance + 1` for one `id`; 10 % insert one row.
-  Read and update ids are uniform over the loaded range `0 … 999 999`. Insert ids are
-  `1 000 000 + thread + 4 × n` for the thread's `n`-th insert (no conflicts, monotonic per
-  thread).
-- **Clients:** 4 threads, closed loop, each transaction its own commit, durable before the call
-  returns. 30 s warm-up, then a 120 s measured window.
-- **Steady-state rule:** if the NexDB engine completed no memtable flush **and** no compaction
-  inside the measured window, that run's window is extended in 120 s steps until it has, to at
-  most 600 s; the window used is reported. PostgreSQL and SQLite run the same window length as
-  the NexDB run with the same seed.
-- **NexDB:** row-primary table, in-process, 4 threads, `Durability::Sync`.
+- **Load:** ids `0 … 999 999` in order, `balance = 0`, `filler` = the id in decimal,
+  left-padded with `x` to 100 characters; transactions of 1 000 rows. Then NexDB settles;
+  PostgreSQL runs `CHECKPOINT` and `VACUUM ANALYZE`. The ~150 MB table fits every system's
+  cache: the comparison is of the commit path and CPU, not of read I/O.
+- **One driver binary** runs all three systems. Each thread has a ChaCha8 generator seeded
+  with `seed × 1000 + thread`. Per transaction it draws `op = next_u32() % 100` (below 50 read,
+  below 90 update, else insert), then, for a read or update, `id = random_range(0..1_000_000)`.
+  The thread's `n`-th insert, counted from the start of warm-up, has
+  `id = 1 000 000 + thread + 4 × n` and the load's `balance` and `filler` rule (the gaps with
+  fewer than four threads are intended). Inserted rows are never read or updated.
+- **Statements.** Read: `SELECT balance FROM accounts WHERE id = $1`. Update:
+  `UPDATE accounts SET balance = balance + 1 WHERE id = $1`. Insert:
+  `INSERT INTO accounts VALUES ($1, 0, $2)`. NexDB has no SQL: a read is the transaction API's
+  point read by primary key (it returns the whole row); an update is one read-write
+  transaction that reads the row by key, writes it with `balance + 1` and commits; an insert
+  is one transaction with one insert.
+- **Clients:** 4 threads, closed loop; each operation is its own transaction, durable before
+  the call returns. 30 s warm-up, then a 120 s measured window.
+- **Conflicts.** A NexDB `WriteConflict` is retried at once with the same id; the
+  transaction's latency includes its retries; it counts once; the number of retries is
+  reported. Any other error in any system aborts the run.
+- **Window rule.** The NexDB run samples the `accounts` row tree's completed flushes and
+  compactions at the window's start and end. If no flush completed inside the window, the same
+  run continues in 120 s steps, checked at each step, to at most 600 s, and its figures cover
+  the whole extended window. A run that ends without a flush is reported and marked
+  `no flush in window`. The numbers of flushes, compactions, checkpoints and GC passes in the
+  window are always reported. The competitor's run with the same seed uses the NexDB run's
+  window length.
+- **NexDB:** row-primary table, in-process, `Durability::Sync`.
 - **PostgreSQL:** the Debian 12 `postgresql` package (version recorded), data directory on the
   NVMe disk, `shared_buffers = 4GB`, `fsync = on`, `synchronous_commit = on`,
-  `full_page_writes = on`, everything else default. 4 connections over the Unix socket,
-  prepared statements, autocommit single-statement transactions, the default isolation level.
-- **Reported:** transactions/s; p50, p99 and p99.9 latency over all transactions and per
-  operation type; on-disk size of the data directory at the end of the window, before any
-  further settling.
+  `full_page_writes = on`, everything else default; 4 connections over the Unix socket through
+  the `postgres` crate (synchronous client), prepared statements, autocommit, the default
+  isolation level. Its checkpoint count and WAL bytes over the window are reported.
+- **Reported:** `tx/s` = transactions completed in the window ÷ window seconds. Latency = the
+  client's wall time around the whole transaction call, retries included, all threads pooled;
+  p50, p99 and p99.9 are exact nearest-rank percentiles over the window. Per-operation
+  percentiles go to the results document, not the table. Size, as defined below.
 
 ## 2. Embedded against SQLite
 
-- The same table, load, mix, seeds, windows and steady-state rule, with **one** thread
+- The same load, generator, statements, window rule and reporting, with **one** thread
   (`thread = 0`).
-- **NexDB:** as above with one thread.
-- **SQLite:** the library bundled by the driver crate (version recorded), in-process, database
-  file on the NVMe disk, `journal_mode = WAL`, `synchronous = FULL`, `cache_size` = 4 GiB,
-  default WAL autocheckpoint, prepared statements, one transaction per operation.
-- **Reported:** as in 1.
+- **SQLite:** the library bundled by the `rusqlite` crate (`bundled` feature; version
+  recorded), in-process, database file on the NVMe disk. DDL:
+  `CREATE TABLE accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, filler TEXT NOT
+  NULL)` (the rowid alias, so one B-tree as in the other systems). `PRAGMA journal_mode = WAL`,
+  `PRAGMA synchronous = FULL`, `PRAGMA cache_size = -4194304` (4 GiB), default page size and
+  WAL autocheckpoint, prepared statements, one transaction per operation. After the load:
+  `PRAGMA wal_checkpoint(TRUNCATE)` and `ANALYZE`.
 
 ## 3. Analytics against DuckDB
 
-- **Data and queries:** the e-shop analytics data set and its Q1, Q2 and Q3 at 10 M
-  `order_lines`, exactly as P2's `analytics` suite generates and runs them
-  (`scripts/bench/gce-startup.sh`, `suite_analytics`; the queries are not changed here).
-- **NexDB:** column-primary table, loaded, then settled. One thread (scans are
-  single-threaded). Warm: each query is run once unmeasured, then 5 times; the median is
-  reported.
-- **DuckDB,** loaded from the same CSV, the same warm rule, in three configurations:
+- **Data:** the e-shop analytics data set at 10 M `order_lines`, generated as P2's `analytics`
+  suite generates it, with P2's data seed in all three runs. A run is a fresh load of both
+  systems from the same CSV.
+- **Queries:** Q1, Q2 and Q3 of that suite; the timed statements are P2's, unchanged.
+- **NexDB:** the common rules above (as deployed, 4 GiB budget), column-primary table, loaded,
+  then settled. Scans run on one thread.
+- **DuckDB:** database file on the NVMe disk, default `memory_limit`, in three configurations:
   the **current stable release** at its **default thread count**; the same release at
-  `threads = 1`; and **1.1.3** at `threads = 1`, the bridge to P2's figures. "Current stable"
-  is resolved once per dated column from DuckDB's releases and recorded with the archive's
-  SHA-256; the download is verified against it.
-- **Results must agree:** each query's full result from NexDB is compared with DuckDB's by a
-  script that fails on inequality (Phase 30b builds it); a column whose check fails is not
-  reported.
+  `threads = 1`; and **1.1.3** at `threads = 1`. "Current stable" is resolved once per dated
+  column from DuckDB's releases and recorded with the archive's SHA-256, against which the
+  download is verified.
+- **Timing, both systems:** one process per configuration; the sequence Q1, Q2, Q3 is run six
+  times; the first round is discarded; a query's time is the median of its other five. DuckDB
+  is timed by its CLI's `.timer on` real time (millisecond resolution), NexDB by its harness's
+  wall clock.
+- **This is not P2's protocol.** P2's criterion 4 ran NexDB with the default configuration and
+  no executor after a forced full compaction, and took DuckDB's median of three rounds. P3's
+  close measurement re-measures criterion 4 by P2's protocol separately; the two figures are
+  reported side by side and not mixed.
+- **Results must agree.** A separate, untimed pass emits each query's full result rows from
+  both systems, and a script that fails on inequality compares them (Phase 30b). A column
+  whose check fails is not reported.
 - **Reported:** per query, NexDB's time, each DuckDB configuration's time and the three
-  ratios; on-disk size of each system's data after its load and settle.
+  ratios; size, as defined below.
+
+## On-disk size
+
+`du -sb` (apparent bytes) of the system's data directory at the end of the run, before any
+further settling, as two numbers: the total, and the total without the write-ahead log (NexDB's
+WAL segments, PostgreSQL's `pg_wal`, SQLite's `-wal` and `-shm` files).
 
 ## Asymmetries, stated
 
 - **In-process against a socket.** NexDB and SQLite are called in-process; PostgreSQL pays a
-  Unix-socket round trip and a parse-free execute per statement. The OLTP row therefore
-  flatters NexDB until P4's server exists; the server's figure then replaces it.
-- **Isolation.** NexDB runs snapshot isolation; PostgreSQL its default `READ COMMITTED`;
-  SQLite is serializable through a single writer.
-- **Group commit.** Each system uses its own: NexDB's flat-combining leader, PostgreSQL's
-  `commit_delay = 0` default with WAL flush batching. No system's is tuned.
+  Unix-socket round trip per statement. The OLTP row flatters NexDB until P4's server exists.
+  A row "OLTP over the server" is declared here for that time; the in-process row stays.
+- **Isolation and conflicts.** NexDB runs snapshot isolation and aborts and retries a
+  write/write conflict; PostgreSQL at its default `READ COMMITTED` waits on the row lock;
+  SQLite has a single writer.
+- **Group commit.** Each system uses its own; none is tuned.
+- **Deferred work.** NexDB flushes and may compact inside the window. PostgreSQL at its
+  defaults normally completes no checkpoint in a window this short after the explicit
+  `CHECKPOINT`, and pays full-page images after it, mostly in warm-up. SQLite checkpoints
+  inline. The reported flush, compaction and checkpoint counts show what each run paid.
+- **Background threads.** NexDB's worker pool and PostgreSQL's auxiliary processes use the
+  other vCPUs; SQLite does everything on the caller's thread. Process CPU time is reported.
 - **Threads in analytics.** NexDB scans on one thread; DuckDB's default uses all four vCPUs.
-  The table shows both DuckDB figures so the gap from parallelism is visible separately.
-- **Maturity of the surface.** NexDB has no SQL layer: its side of 1 and 2 is the library API
-  and of 3 the query crate's plan API.
+  Both DuckDB figures are shown so the gap from parallelism is visible separately.
+- **Analytics schema.** NexDB's `order_lines` has the primary key `(order_id, line)` with its
+  key tree, drops the CSV's `id` column and stores money as `Decimal` and the day as `Date`;
+  DuckDB loads eight `BIGINT` columns, `id` included, with no key or index. This affects size
+  and may affect scan cost.
+- **Point reads.** NexDB's read returns the whole row; the SQL systems return `balance`.
+- **Versions.** DuckDB is its current stable release, re-resolved per column; PostgreSQL is
+  what Debian 12 ships; SQLite is what the driver bundles. All are recorded.
+- **Surface.** NexDB has no SQL layer: its side of 1 and 2 is the library API and of 3 the
+  query crate's plan API.
 
 ## Table
 
 | Comparison | Metric | P3 close |
 | --- | --- | --- |
-| OLTP, 4 threads | NexDB tx/s; PostgreSQL tx/s; ratio | not yet measured |
-| OLTP, 4 threads | p50 / p99 / p99.9 (NexDB; PostgreSQL) | not yet measured |
-| Embedded, 1 thread | NexDB tx/s; SQLite tx/s; ratio | not yet measured |
-| Embedded, 1 thread | p50 / p99 / p99.9 (NexDB; SQLite) | not yet measured |
-| Analytics Q1 | NexDB ms; ÷ DuckDB current default; ÷ current 1 thread; ÷ 1.1.3 1 thread | not yet measured |
+| OLTP, 4 threads | tx/s: NexDB; PostgreSQL; ratio | not yet measured |
+| OLTP, 4 threads | p50 / p99 / p99.9: NexDB; PostgreSQL | not yet measured |
+| OLTP, 4 threads | size, total and without WAL: NexDB; PostgreSQL | not yet measured |
+| Embedded, 1 thread | tx/s: NexDB; SQLite; ratio | not yet measured |
+| Embedded, 1 thread | p50 / p99 / p99.9: NexDB; SQLite | not yet measured |
+| Embedded, 1 thread | size, total and without WAL: NexDB; SQLite | not yet measured |
+| Analytics Q1 | NexDB ms; ratio to DuckDB current at default threads; at 1 thread; to 1.1.3 at 1 thread | not yet measured |
 | Analytics Q2 | as Q1 | not yet measured |
 | Analytics Q3 | as Q1 | not yet measured |
-| On-disk size | NexDB; PostgreSQL; SQLite; DuckDB | not yet measured |
+| Analytics | size: NexDB; DuckDB | not yet measured |

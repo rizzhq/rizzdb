@@ -1,6 +1,6 @@
 # AGENTS.md
 
-- Vision, architecture, invariants: [README.md](README.md)
+- Status, architecture as built, invariants, direction: [README.md](README.md)
 - Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md); current milestone:
   [docs/p3-plan.md](docs/p3-plan.md) (consolidation), next: [docs/p4-plan.md](docs/p4-plan.md)
 - How work is done (phase cycle, reviews, definition of done): [docs/development-process.md](docs/development-process.md)
