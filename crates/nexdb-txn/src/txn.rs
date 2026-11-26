@@ -779,14 +779,6 @@ impl<'e> Txn<'e> {
         self.guarded(None, || self.index_scan_unguarded(i, value, columns, true))
     }
 
-    /// [`Txn::index_scan`] without the re-attach wait (the automatic planner; see
-    /// [`Txn::try_index_lookup`]).
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    pub fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-        self.guarded(None, || self.index_scan_unguarded(i, value, columns, false))
-    }
-
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
     /// through the bitmap index (Phase 7c spec, "Facet counts").
     ///
