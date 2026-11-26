@@ -227,13 +227,17 @@ impl DeltaRoot {
     }
 
     /// Heap bytes of this root's structures (Phase 13b: counted against the write buffer): the
-    /// chunks, the arenas and their values, the runs, the tail and the row set. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
-    /// interning map is counted as one 32-byte slot per string.
+    /// chunks, the arenas and their values, the runs, the tail and the row set. An estimate from
+    /// slot sizes and lengths, O(1) in the entries: per chunk 8 bytes per entry for `row` and
+    /// for `ts`, one bit array (`put`), and per column 8 bytes per entry plus a validity bit
+    /// array; per arena chunk one slot per entry; one run entry per entry; the row set's nodes
+    /// and pages. The writer's interning map is counted as one 32-byte slot per string. An empty
+    /// generation reports 0.
     pub fn heap_bytes(&self) -> usize {
         let ce = self.chunk_entries;
         let words = ce.div_ceil(64);
         let columns = self.schema.types().len();
-        let chunk = 16 * ce + 16 * words + columns * (8 * ce + 8 * words);
+        let chunk = 16 * ce + 8 * words + columns * (8 * ce + 8 * words);
         let arena_slot = std::mem::size_of::<crate::sync::SetOnce<Arc<str>>>()
             .max(std::mem::size_of::<crate::sync::SetOnce<Json>>());
         let arenas = (self.text.chunks() + self.json.chunks()) * ce * arena_slot
@@ -584,6 +588,44 @@ pub(crate) mod tests {
         // Per entry: row, ts (16 B), five columns (40 B), a 25-byte string, a run entry (24 B).
         let floor = 10_000 * (16 + 40 + 25 + 24);
         assert!(h >= floor && h <= 4 * floor, "{h} vs {floor}");
+    }
+
+    /// Phase 29a item 5 (review of `9867e73`): `heap_bytes` pinned exactly for small shapes,
+    /// from the documented formula, so an accounting change cannot pass unnoticed. Tombstones
+    /// only (no arena chunks, no value bytes); 64 entries per chunk (one bit-array word) and the
+    /// five columns of `schema()`.
+    #[test]
+    fn heap_bytes_is_exact_for_small_shapes() {
+        use crate::log::{INNER_BYTES, PAGE_BYTES};
+        assert_eq!(std::mem::size_of::<RunEntry>(), 24);
+        // Per chunk: `row` and `ts` 2 * 8 * 64, `put` 8, five columns of 8 * 64 + 8.
+        let chunk = 2 * 8 * 64 + 8 + 5 * (8 * 64 + 8);
+        assert_eq!(chunk, 3_632);
+        let mut w = DeltaWriter::new(schema(), 0, 64, 1_024);
+        assert_eq!(w.root().heap_bytes(), 0, "an empty generation");
+        w.append(id(0), ts(6), None);
+        // One chunk, one run entry, one page under one inner node (tests: 64 rows per page).
+        let root = w.root();
+        assert_eq!((root.rows.pages(), root.rows.inner_nodes()), (1, 1));
+        assert_eq!(root.heap_bytes(), chunk + 24 + INNER_BYTES + PAGE_BYTES);
+        for r in 1..64 {
+            w.append(id(r), ts(6), None);
+        }
+        // One full chunk: still one chunk and one page, 64 run entries.
+        let root = w.root();
+        assert_eq!((root.rows.pages(), root.rows.inner_nodes()), (1, 1));
+        assert_eq!(
+            root.heap_bytes(),
+            chunk + 64 * 24 + INNER_BYTES + PAGE_BYTES
+        );
+        w.append(id(64), ts(6), None);
+        // The 65th entry opens a second chunk and a second page (same inner node: 2 slots).
+        let root = w.root();
+        assert_eq!((root.rows.pages(), root.rows.inner_nodes()), (2, 1));
+        assert_eq!(
+            root.heap_bytes(),
+            2 * chunk + 65 * 24 + INNER_BYTES + 2 * PAGE_BYTES
+        );
     }
 
     /// Review of 13b items 2–3 (2026-11-03): an LSM memtable gets sparse updates of old rows.

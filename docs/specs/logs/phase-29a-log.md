@@ -449,6 +449,18 @@ checks only** until GitHub Actions starts jobs again (row 81).
     `count-lines.sh` at `678b77f`: production 56 695, support 2 821, test 68 699;
     `nexdb-log` production 8 051, support 1 147, test 12 725 (F2 adds three production lines).
 
+- **2026-11-26, item 5 review fix (`DeltaRoot::heap_bytes`).** The chunk term charged two bit
+  arrays per chunk (`16 * words`: `put` and the removed `shadows`); it now charges the one
+  (`8 * words`), so the figure is exact for the structures it names and the doc comment lists
+  each term. New unit test `view::tests::heap_bytes_is_exact_for_small_shapes` pins the figure
+  for an empty generation, one entry, one full chunk and a second chunk (64 entries per chunk,
+  five columns). `RowSet::insert` returns `()` (its one caller, `DeltaWriter::push`, discards
+  the result since `9867e73`; no test used it). Since `9867e73` an empty generation reports 0
+  bytes (it reported 8 before: the prefix's one word), so the budget-freeze gate
+  `active_bytes > 0` is false for an empty active memtable; harmless, 8 bytes could never be
+  the largest memtable above half the write buffer. The chunk-term change moves the
+  tiny-settings flush points again (the crash-loop re-pin below is made on this tree).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26): 3 blocking, 13 major, 6 minor. The reviewer
