@@ -196,7 +196,7 @@ pub struct EngineConfig {
     pub maintenance_priority_wait: std::time::Duration,
     /// The tiered merge policy of the delta runs of LSM memtables (Phase 11 spec, "Delta
     /// log").
-    pub run_merge_policy: nexdb_column::RunMergePolicy,
+    pub run_merge_policy: nexdb_lsm::memtable::RunMergePolicy,
     /// How new tables store their rows (Phase 13b; default [`RowStorage::Lsm`] since item 7).
     /// A database's existing tables keep their kind (mixed databases).
     pub row_storage: RowStorage,
@@ -319,7 +319,7 @@ impl Default for EngineConfig {
             rebuild_backoff: std::time::Duration::from_millis(10),
             max_rebuilds: 5,
             maintenance_priority_wait: std::time::Duration::from_millis(2),
-            run_merge_policy: nexdb_column::RunMergePolicy::default(),
+            run_merge_policy: nexdb_lsm::memtable::RunMergePolicy::default(),
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
             stream_batch_rows: 8_192,

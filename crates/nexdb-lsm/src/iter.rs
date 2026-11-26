@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_column::{DeltaCursor, DeltaRoot};
+use crate::memtable::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Result, Row, Timestamp};
 
 use crate::bloom::key_hash;

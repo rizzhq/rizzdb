@@ -70,7 +70,7 @@ jobs:
       # `loom_` selects exactly the loom tests (`scripts/check-disallowed.sh` keeps other names
       # from matching it).
       - name: loom
-        run: cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom_
+        run: cargo test -p nexdb-txn -p nexdb-lsm --release --lib loom_
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom

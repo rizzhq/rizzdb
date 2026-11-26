@@ -4,7 +4,7 @@
 use nexdb_core::DataType;
 
 /// The column types the entries of one generation of the delta log hold: what a memtable
-/// generation's [`crate::DeltaWriter`] is built over (the column types of its table's
+/// generation's [`crate::memtable::DeltaWriter`] is built over (the column types of its table's
 /// definition). Text and JSON values live in the generation's arenas, so a schema holds no
 /// dictionary and no rows.
 #[derive(Clone, Debug, PartialEq, Eq)]

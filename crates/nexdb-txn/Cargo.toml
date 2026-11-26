@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 nexdb-core.workspace = true
 nexdb-log.workspace = true
-nexdb-column.workspace = true
 nexdb-lsm.workspace = true
 roaring.workspace = true
 crc32c.workspace = true
@@ -23,7 +22,7 @@ loom.workspace = true
 # `TestHooks`, `AppendOnlyColumnar`, ...) are compiled only with this feature. This crate's
 # tests get it through the dev-dependency on itself, other crates' tests through theirs.
 [features]
-testing = ["nexdb-log/testing", "nexdb-lsm/testing", "nexdb-column/testing"]
+testing = ["nexdb-log/testing", "nexdb-lsm/testing"]
 
 [dev-dependencies]
 nexdb-txn = { path = ".", features = ["testing"] }

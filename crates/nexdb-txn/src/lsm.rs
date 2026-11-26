@@ -34,7 +34,6 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 
-use nexdb_column::{DeltaRoot, DeltaWriter, MemSchema};
 use nexdb_core::{
     ColumnId, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
@@ -46,6 +45,7 @@ use nexdb_log::manifest::{IndexTreeState, LsmEntry, LsmTree, RunRef};
 use nexdb_log::{Checkpointer, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::key::row_key;
+use nexdb_lsm::memtable::{DeltaRoot, DeltaWriter, MemSchema};
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, FlushOutput, KeyLogRoot,
     KeyLogWriter, LEVELS, Levels, Mem, MergeCursor, Origin, Picker, RunHandle, RunOptions,
@@ -381,7 +381,7 @@ pub(crate) struct LsmEnv {
     /// compaction (doubling per consecutive failure).
     pub backoff: std::time::Duration,
     /// `EngineConfig::run_merge_policy`, for the memtables' tiered run merges.
-    pub run_merge_policy: nexdb_column::RunMergePolicy,
+    pub run_merge_policy: nexdb_lsm::memtable::RunMergePolicy,
     /// Bumped by every flush, compaction and freeze install (stalled committers wait on it).
     pub progress: std::sync::Arc<StorageProgress>,
     /// Engine-wide storage counters (`LsmStats`).
@@ -1012,7 +1012,7 @@ pub(crate) struct StorageView {
 
 /// A computed memtable run merge (outside every lock), installed in the commit section.
 pub(crate) struct MemMerge {
-    rows: Option<nexdb_column::MergedRun>,
+    rows: Option<nexdb_lsm::memtable::MergedRun>,
     logs: Vec<(Tree, nexdb_lsm::keylog::MergedKeyRun)>,
 }
 

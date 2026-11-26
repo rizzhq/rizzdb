@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use nexdb_core::{Json, Physical, PhysicalType, Timestamp, Value};
 
-use crate::log::{Arena, Chunk, RowSet, float_of};
-use crate::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, next_merge};
-use crate::schema::MemSchema;
+use crate::memtable::log::{Arena, Chunk, RowSet, float_of};
+use crate::memtable::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, next_merge};
+use crate::memtable::schema::MemSchema;
 
 /// An immutable view of one generation of the delta log: the entries below `len` of the
 /// writer's chunks, the runs indexing `[0, sealed)` and the arenas up to their lengths. Cheap
@@ -238,8 +238,8 @@ impl DeltaRoot {
         let words = ce.div_ceil(64);
         let columns = self.schema.types().len();
         let chunk = 16 * ce + 8 * words + columns * (8 * ce + 8 * words);
-        let arena_slot = std::mem::size_of::<crate::sync::SetOnce<Arc<str>>>()
-            .max(std::mem::size_of::<crate::sync::SetOnce<Json>>());
+        let arena_slot = std::mem::size_of::<crate::memtable::sync::SetOnce<Arc<str>>>()
+            .max(std::mem::size_of::<crate::memtable::sync::SetOnce<Json>>());
         let arenas = (self.text.chunks() + self.json.chunks()) * ce * arena_slot
             + self.value_bytes
             + 32 * self.text_len;
@@ -352,8 +352,8 @@ pub(crate) mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::log::DeltaWriter;
-    use crate::oracle::DeltaStore;
+    use crate::memtable::log::DeltaWriter;
+    use crate::memtable::oracle::DeltaStore;
 
     pub(crate) const TYPES: [DataType; 5] = [
         DataType::Int64,
@@ -432,7 +432,7 @@ pub(crate) mod tests {
     /// Phase 13b item 3: `newest_at`, `values`, `versions_of` and `cursor` of `root` equal the
     /// oracle `d` for every row and snapshot.
     fn check_lsm_reads(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
-        let chains: BTreeMap<u64, Vec<crate::oracle::DeltaVersion>> =
+        let chains: BTreeMap<u64, Vec<crate::memtable::oracle::DeltaVersion>> =
             d.versions().map(|(r, chain)| (r.sequence, chain)).collect();
         let resolve = |v: Option<u32>| v.map(|e| root.values(e));
         for r in 0..42u64 {
@@ -596,7 +596,7 @@ pub(crate) mod tests {
     /// five columns of `schema()`.
     #[test]
     fn heap_bytes_is_exact_for_small_shapes() {
-        use crate::log::{INNER_BYTES, PAGE_BYTES};
+        use crate::memtable::log::{INNER_BYTES, PAGE_BYTES};
         assert_eq!(std::mem::size_of::<RunEntry>(), 24);
         // Per chunk: `row` and `ts` 2 * 8 * 64, `put` 8, five columns of 8 * 64 + 8.
         let chunk = 2 * 8 * 64 + 8 + 5 * (8 * 64 + 8);
@@ -635,7 +635,7 @@ pub(crate) mod tests {
     /// their pages and nodes.
     #[test]
     fn row_set_heap_follows_rows_touched() {
-        use crate::log::{INNER_BYTES, PAGE_BYTES, RowSet};
+        use crate::memtable::log::{INNER_BYTES, PAGE_BYTES, RowSet};
         let set_of = |rows: &mut dyn Iterator<Item = u64>| {
             let mut w = DeltaWriter::new(schema(), 0, 64, 64);
             for r in rows {
@@ -896,7 +896,7 @@ pub(crate) mod tests {
     }
 }
 
-/// Loom smoke model of the `crate::sync` shim (the publication models drive these types from
+/// Loom smoke model of the `crate::memtable::sync` shim (the publication models drive these types from
 /// `nexdb-txn`, Phase 11 items 6 and 7).
 #[cfg(all(test, loom))]
 mod loom_tests {
@@ -905,7 +905,7 @@ mod loom_tests {
     use loom::sync::Mutex;
     use nexdb_core::{DataType, RowId, Timestamp, Value};
 
-    use crate::{DeltaWriter, MemSchema};
+    use crate::memtable::{DeltaWriter, MemSchema};
 
     /// A two-entry commit (crossing a chunk boundary, sealed, with two strings) published
     /// through a mutex is seen whole or not at all, and never as an unset slot.

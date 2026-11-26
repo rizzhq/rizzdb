@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use nexdb_core::{DataType, F64, Json, Physical, PhysicalType, RowId, Timestamp, Value};
 
-use crate::runs::{MergedRun, RunEntry, SortedRun};
-use crate::schema::MemSchema;
-use crate::sync::{AtomicU64, Ordering, SetOnce};
-use crate::view::DeltaRoot;
+use crate::memtable::runs::{MergedRun, RunEntry, SortedRun};
+use crate::memtable::schema::MemSchema;
+use crate::memtable::sync::{AtomicU64, Ordering, SetOnce};
+use crate::memtable::view::DeltaRoot;
 
 /// Entries per chunk (N in production; tests and loom use 2–8).
 pub const CHUNK_ENTRIES: usize = 1_024;

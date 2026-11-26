@@ -49,16 +49,16 @@ consequences leave the covering index open.
 
 ## Architecture as built
 
-The workspace ([Cargo.toml](Cargo.toml)) has seven crates under `crates/` plus the reference
-model under `tests/model`. Phase 29b will move these boundaries (`nexdb-column` folds into
-`nexdb-lsm`, indexes and facets leave `nexdb-txn` as `nexdb-index`; [P3 plan](docs/p3-plan.md)).
+The workspace ([Cargo.toml](Cargo.toml)) has six crates under `crates/` plus the reference
+model under `tests/model`. Phase 29 moves these boundaries (in 29b `nexdb-column` folded into
+`nexdb-lsm` as `nexdb_lsm::memtable`; in 29c indexes and facets leave `nexdb-txn` as
+`nexdb-index`; [P3 plan](docs/p3-plan.md)).
 
 | Crate | What it holds |
 | --- | --- |
 | `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, errors |
 | `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
-| `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction. It knows no transactions |
-| `nexdb-column` | The delta log: the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is `nexdb-lsm`'s key log) |
+| `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log). It knows no transactions |
 | `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, secondary indexes and their builds, checkpoints, backup |
 | `nexdb-query` | The query core: rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
 | `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |

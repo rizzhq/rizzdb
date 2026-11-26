@@ -109,3 +109,4 @@ The body above is unchanged. What it says that is no longer true:
 
 - Decision 6 (resident projections reject the three types) is moot: projections are removed (ADR 0035).
 - The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others (ADR 0033 decision 3, ADR 0029).
+- 2026-11-26, Phase 29b: the crate `nexdb-column` named in the context and in decision 6 is folded into `nexdb-lsm`; the delta log is `nexdb_lsm::memtable` ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M1).

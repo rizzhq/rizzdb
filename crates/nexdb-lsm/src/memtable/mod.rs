@@ -22,5 +22,5 @@ pub use view::{DeltaCursor, DeltaRoot};
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod oracle {
-    pub use crate::delta::{DeltaStore, DeltaVersion, PruneProgress};
+    pub use crate::memtable::delta::{DeltaStore, DeltaVersion, PruneProgress};
 }

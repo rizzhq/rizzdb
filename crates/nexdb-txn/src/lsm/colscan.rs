@@ -39,7 +39,6 @@ mod merge_all;
 
 use std::sync::Arc;
 
-use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, ColumnVec, DataType, Result, RowId, Timestamp, Value, ValueRange};
 use nexdb_lsm::RunHandle;
 #[cfg(feature = "testing")]
@@ -47,6 +46,7 @@ use nexdb_lsm::colblock::Zone;
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::encoding::{Checked, FusedCheck, ValueChunk};
 use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
+use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 

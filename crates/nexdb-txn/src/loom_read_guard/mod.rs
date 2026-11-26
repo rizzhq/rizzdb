@@ -87,8 +87,8 @@ pub(crate) fn exact_or_too_old<R>(outcome: Result<R>, exact: impl FnOnce(R)) {
 /// Phase 11 item 7.
 #[test]
 fn loom_excluded_reader_never_sees_pruned_representations() {
-    use nexdb_column::oracle::DeltaStore;
     use nexdb_core::{DataType, RowId, Value};
+    use nexdb_lsm::memtable::oracle::DeltaStore;
 
     use crate::sync::{RwLock, read, write};
 

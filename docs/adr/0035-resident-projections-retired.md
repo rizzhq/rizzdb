@@ -5,6 +5,9 @@
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26, Phase 29a: databases that could hold a projection are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
+- **Amended:** 2026-11-26, Phase 29b: decision 3's crate `nexdb-column` is folded into `nexdb-lsm`
+  as `nexdb_lsm::memtable`; the oracle is behind `nexdb-lsm`'s `testing` feature
+  ([Amendments](#2026-11-26-phase-29b)).
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part B, Phase 25b)
 - **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
@@ -120,3 +123,12 @@ Decision 5's "refused at open with `Unsupported`" no longer holds: a manifest or
 of an older format is refused with `Error::UnsupportedFormat { file, kind, found, expected }`,
 and nothing is deleted ([Phase 29a spec](../specs/phase-29a-deletion.md), "Format check"; see
 ADR 0036 and 0018).
+
+### 2026-11-26, Phase 29b
+
+Decision 3's "What stays in `nexdb-column`" now reads "what stays in `nexdb_lsm::memtable`": the
+crate `nexdb-column` is folded into `nexdb-lsm` as the module `memtable`
+(`crates/nexdb-lsm/src/memtable/`), unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md),
+M1). The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the P0 delta
+store, the delta log's test oracle (`memtable::oracle`, the gated `mod delta`), is compiled only
+with `nexdb-lsm`'s `testing` feature, which `nexdb-txn`'s `testing` enables.
