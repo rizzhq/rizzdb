@@ -33,18 +33,15 @@ use nexdb_core::{Error, Result, Timestamp};
 use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::files::{FileId, corrupted, file_name};
 use nexdb_log::wal::list_segments;
-use nexdb_log::{ExportMode, Exported, LOCK_FILE, Vfs};
+use nexdb_log::{LOCK_FILE, Vfs};
 
 use crate::EngineInner;
 use crate::authority::lock_manifest;
 
-/// How [`EngineInner::backup`] places files.
+/// Options of [`EngineInner::backup`]. None remain: every file is copied (`Vfs::export`;
+/// Phase 26's cut-list item 1), and Phase 29a removed the export mode (ADR 0040 amendment).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct BackupOptions {
-    /// The export mode of every file (`Vfs::export`; every `Vfs` copies since Phase 26's
-    /// cut-list item 1).
-    pub mode: ExportMode,
-}
+pub struct BackupOptions {}
 
 /// What a backup wrote ([`EngineInner::backup`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,8 +52,6 @@ pub struct BackupReport {
     pub files: u64,
     /// WAL segments exported.
     pub wal_segments: u64,
-    /// Bytes placed by hard links (0: every `Vfs` copies).
-    pub linked_bytes: u64,
     /// Bytes copied (the files, the segments and the manifest).
     pub copied_bytes: u64,
     /// Bytes of the held manifest's files that the source no longer references when the
@@ -117,7 +112,8 @@ impl EngineInner {
             return Err(Error::DatabaseExists);
         }
         let mut created = Vec::new();
-        let result = self.backup_into(&*dest, options, &mut created);
+        let BackupOptions {} = options; // none remain
+        let result = self.backup_into(&*dest, &mut created);
         if result.is_err() {
             // Best effort (a halted or crashed `dest` keeps them: an interrupted backup). The
             // manifest goes first and its removal is synced before any data file goes, so a
@@ -137,12 +133,7 @@ impl EngineInner {
 
     /// Steps 2–7 of [`EngineInner::backup`]; `created` collects the names this backup created
     /// (or may have created) in `dest`.
-    fn backup_into(
-        &self,
-        dest: &dyn Vfs,
-        options: BackupOptions,
-        created: &mut Vec<String>,
-    ) -> Result<BackupReport> {
+    fn backup_into(&self, dest: &dyn Vfs, created: &mut Vec<String>) -> Result<BackupReport> {
         let hook = self
             .backup_hook
             .lock()
@@ -182,10 +173,7 @@ impl EngineInner {
         let mut export = |name: &str, len: u64, report: &mut BackupReport| -> Result<()> {
             at(BackupPoint::Export(name.to_owned()));
             created.push(name.to_owned());
-            match self.vfs.export(name, len, dest, name, options.mode)? {
-                Exported::Linked => report.linked_bytes += len,
-                Exported::Copied { bytes } => report.copied_bytes += bytes,
-            }
+            report.copied_bytes += self.vfs.export(name, len, dest, name)?;
             Ok(())
         };
         for (kind, file) in held.files() {

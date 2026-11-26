@@ -3,6 +3,9 @@
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review round 1, 2026-11-22)
 - **Audit (2026-11-26):** Superseded in part: the hard-link export (decision 3) was cut (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
+- **Amended:** 2026-11-26, Phase 29a: the export vestiges (`ExportMode`, `Exported`,
+  `Vfs::local_dir`) are removed; `Vfs::export` returns the bytes copied ([Amendments (Phase
+  29a)](#amendments-phase-29a-2026-11-26)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
@@ -92,3 +95,15 @@ The body above is unchanged. What it says that is no longer true:
 
 - **Cut:** `StdVfs::export` does not hard-link. Every `Vfs` copies in every mode; `ExportMode::LinkOrCopy`, `Exported::Linked` and `Vfs::local_dir` remain as unused vestiges, to be removed in P3 Phase 29. Exported files never share inodes (P2 decision log rows 41, 60; the link returns with replication in P5 if seeding needs it, row 63).
 - Still holds: the directory lock (`flock` plus a process-wide path set) and `exists`.
+
+## Amendments (Phase 29a, 2026-11-26)
+
+### 2026-11-26, Phase 29a: export vestiges removed
+
+The vestiges the audit amendment above names are deleted ([Phase 29a
+spec](../specs/phase-29a-deletion.md), "Vestiges"; work item 4): `ExportMode`, `Exported` and
+`Vfs::local_dir` are gone from the trait and every implementor and wrapper.
+`Vfs::export(name, len, dest, to)` takes no mode and returns `Result<u64>`, the bytes copied
+(`len`); `copy_export` likewise. Decision 3's link-or-copy choice and decision 4's
+`local_dir` no longer exist in the code; a link returns, if ever, with its own decision (P5
+replication, P2 decision log row 63).

@@ -470,8 +470,7 @@ fn main() {
         Some("backup") => {
             // Phase 26 (item 26b/4, exit 8): `--backups N` backups in a row of a loaded LSM
             // database on `StdVfs` under `--commit-rate`, a window of equal length without,
-            // and a restore check. `--copy` asks for copies (every export copies since the
-            // cut-list item 1, so both modes measure the same).
+            // and a restore check. Every export copies (the cut-list item 1).
             let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
             let dest = str_arg("--dest").expect("--dest <directory for the backups>");
             #[allow(clippy::cast_precision_loss)]
@@ -479,11 +478,6 @@ fn main() {
                 rows: rows(),
                 commit_rate: arg("--commit-rate", 100) as f64,
                 backups: usize::try_from(arg("--backups", 20)).expect("backups"),
-                mode: if flag("--copy") {
-                    nexdb_log::ExportMode::Copy
-                } else {
-                    nexdb_log::ExportMode::LinkOrCopy
-                },
                 seed,
             };
             let report = nexdb_bench::backup::backup_bench(
@@ -498,7 +492,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--copy] [--no-backups]"
+                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
             );
             std::process::exit(2);
         }

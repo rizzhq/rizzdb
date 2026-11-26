@@ -175,7 +175,7 @@ suite_ops() {
     --ops 20000 --unsettled-updates 6
   run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
   run_cmd backup-nvme "$BIN/nexdb-experiment" backup --dir /mnt/nvme/backup \
-    --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20 --copy
+    --dest /mnt/nvme/backup-dest --rows 1000000 --commit-rate 100 --backups 20
 }
 
 # wa_runs: criterion 6's equal-work runs and P1's 600-s run at 100 commits/s (suite_ops-pre's

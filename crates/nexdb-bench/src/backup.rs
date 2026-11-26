@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexdb_core::Value;
-use nexdb_log::{ExportMode, StdVfs, Vfs};
+use nexdb_log::{StdVfs, Vfs};
 use nexdb_txn::{BackupOptions, BackupReport, Engine, RowStorage, ThreadExecutor};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -38,8 +38,6 @@ pub struct BackupBenchOpts {
     pub commit_rate: f64,
     /// Backups in the backups window.
     pub backups: usize,
-    /// The export mode (`--copy`: [`ExportMode::Copy`]; both copy since the cut-list item 1).
-    pub mode: ExportMode,
     /// The load's and the writers' seed.
     pub seed: u64,
 }
@@ -100,14 +98,13 @@ impl BackupBenchReport {
             let _ = writeln!(
                 out,
                 "backup {i}: {:.1} ms, seal hold {:.3} ms, T {}, files {}, segments {}, \
-                 copied {} B, linked {} B, held retired {} B",
+                 copied {} B, held retired {} B",
                 ms(b.duration),
                 ms(b.seal_hold),
                 r.backup_ts,
                 r.files,
                 r.wal_segments,
                 r.copied_bytes,
-                r.linked_bytes,
                 r.held_retired_bytes
             );
         }
@@ -121,7 +118,6 @@ impl BackupBenchReport {
         let [d50, dmax] = sorted(|b| b.duration);
         let [s50, smax] = sorted(|b| b.seal_hold);
         let copied: u64 = self.backups.iter().map(|b| b.report.copied_bytes).sum();
-        let linked: u64 = self.backups.iter().map(|b| b.report.linked_bytes).sum();
         let held = self
             .backups
             .iter()
@@ -131,7 +127,7 @@ impl BackupBenchReport {
         let _ = writeln!(
             out,
             "backups: {} — time p50 {:.1} ms, max {:.1} ms; seal hold p50 {:.3} ms, max {:.3} \
-             ms; copied {copied} B, linked {linked} B in all; held retired at most {held} B",
+             ms; copied {copied} B in all; held retired at most {held} B",
             self.backups.len(),
             ms(d50),
             ms(dmax),
@@ -286,7 +282,7 @@ pub fn backup_bench(dir: &Path, dest: &Path, opts: &BackupBenchOpts) -> BackupBe
             engine.take_anatomy_window();
             let t = Instant::now();
             let r = engine
-                .backup(dest_vfs, BackupOptions { mode: opts.mode })
+                .backup(dest_vfs, BackupOptions::default())
                 .expect("backup");
             let duration = t.elapsed();
             let seal_hold = engine.take_anatomy_window().kind_max

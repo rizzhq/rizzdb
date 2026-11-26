@@ -210,15 +210,11 @@ impl Vfs for CheckedVfs {
         len: u64,
         dest: &dyn nexdb_log::Vfs,
         to: &str,
-        mode: nexdb_log::ExportMode,
-    ) -> nexdb_core::Result<nexdb_log::Exported> {
+    ) -> nexdb_core::Result<u64> {
         // Never in the commit section, the WAL's included: the export and so every operation
         // of `dest` it makes (Phase 26, review of 26b/1–2, N3; the backup exports outside it).
         self.check.never_in_section("export", name);
-        self.inner.export(name, len, dest, to, mode)
-    }
-    fn local_dir(&self) -> Option<&std::path::Path> {
-        self.inner.local_dir()
+        self.inner.export(name, len, dest, to)
     }
 }
 
@@ -327,7 +323,7 @@ mod tests {
     /// Phase 26 (exit 5, ADR 0038): the wrapper forwards the lock and `exists` (required
     /// methods, finding L6): a lock through it excludes one through another wrapper of the same
     /// directory and one on the raw file system, on `SimVfs` and on `StdVfs`; item 26b/2: it
-    /// forwards `export` and `local_dir` too.
+    /// forwards `export` too.
     #[test]
     #[allow(clippy::disallowed_methods)] // the test owns its temporary directory
     fn lock_and_exists_are_forwarded() {
@@ -363,14 +359,13 @@ mod tests {
             assert!(!a.exists("x").unwrap());
             drop(a.create("x").unwrap());
             assert!(a.exists("x").unwrap());
-            // Phase 26 item 26b/2: `export` and `local_dir` too.
-            assert_eq!(a.local_dir(), raw().local_dir().map(|_| dir.as_path()));
+            // Phase 26 item 26b/2: `export` too.
             let mut f = a.create("y").unwrap();
             f.append(b"abc").unwrap();
             f.sync().unwrap();
             let dest = SimVfs::new(9);
-            let done = a.export("y", 2, &dest, "z", nexdb_log::ExportMode::default());
-            assert_eq!(done.unwrap(), nexdb_log::Exported::Copied { bytes: 2 });
+            let done = a.export("y", 2, &dest, "z");
+            assert_eq!(done.unwrap(), 2);
             assert_eq!(dest.open("z").unwrap().read_all().unwrap(), b"ab");
             a.remove("y").unwrap();
         }
@@ -448,13 +443,7 @@ mod tests {
         let mut w = vfs.create("wal-00000000000000000001.log").unwrap();
         w.append(b"header").unwrap();
         w.sync().unwrap();
-        let _ = vfs.export(
-            "wal-00000000000000000001.log",
-            6,
-            &dest,
-            "copy",
-            nexdb_log::ExportMode::Copy,
-        );
+        let _ = vfs.export("wal-00000000000000000001.log", 6, &dest, "copy");
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         vfs.sync_dir().unwrap();
         assert_eq!(

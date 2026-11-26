@@ -2798,12 +2798,8 @@ mod tests {
             len: u64,
             dest: &dyn crate::vfs::Vfs,
             to: &str,
-            mode: crate::vfs::ExportMode,
-        ) -> nexdb_core::Result<crate::vfs::Exported> {
-            self.vfs.export(name, len, dest, to, mode)
-        }
-        fn local_dir(&self) -> Option<&std::path::Path> {
-            self.vfs.local_dir()
+        ) -> nexdb_core::Result<u64> {
+            self.vfs.export(name, len, dest, to)
         }
     }
 

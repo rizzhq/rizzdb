@@ -480,12 +480,8 @@ impl Vfs for FaultVfs {
         len: u64,
         dest: &dyn nexdb_log::Vfs,
         to: &str,
-        mode: nexdb_log::ExportMode,
-    ) -> nexdb_core::Result<nexdb_log::Exported> {
-        self.sim.export(name, len, dest, to, mode)
-    }
-    fn local_dir(&self) -> Option<&std::path::Path> {
-        self.sim.local_dir()
+    ) -> nexdb_core::Result<u64> {
+        self.sim.export(name, len, dest, to)
     }
 }
 

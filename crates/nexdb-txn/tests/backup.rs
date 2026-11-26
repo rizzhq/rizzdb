@@ -236,7 +236,6 @@ fn equals_snapshot(executor: &Arc<ThreadExecutor>, seed: u64) {
         "storage work forced between exports"
     );
     assert!(e.horizon() <= report.backup_ts && pin.snapshot().read_ts <= report.backup_ts);
-    assert_eq!(report.linked_bytes, 0, "copy only");
     assert!(report.files > 0 && report.wal_segments > 0, "{report:?}");
     let at_t = e.read_at(report.backup_ts).unwrap();
     let restored = Engine::open(shared(&dest), config()).unwrap();
