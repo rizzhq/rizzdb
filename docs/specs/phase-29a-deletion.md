@@ -1,6 +1,6 @@
 # Phase 29a — Deletion
 
-- **Status:** Draft (round 2)
+- **Status:** Approved (2026-11-26, by the coordinator under delegation, decision-log row 86; two review rounds, log)
 - **Log:** `docs/specs/logs/phase-29a-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (split into 29a deletion and 29b crate boundaries, decision-log row 82)
@@ -73,36 +73,42 @@ current-format write cannot produce it (a tear leaves absent bytes zero, so the 
 not match). `bootstrap` maps `found < 8` to `DatabaseExists` and returns the error for
 `found > 8`, as today; `is_old_manifest_reason` and the string match go.
 
-**WAL segment** (`expected = 6`). One function classifies a segment's first bytes:
+**WAL segment** (`expected = 6`). One classifier looks at a segment's first bytes, before the
+name and contiguity checks, and every reader uses it:
 
 | Header bytes | Class | `read_wal`, `replay_bytes` | `segment_holds_data` |
 | --- | --- | --- | --- |
 | Magic, byte 7 = 6, 28-byte header CRC valid | current | read frames | as today: a plausible CRC-valid frame follows |
-| Magic, byte 7 in 2–5, 28-byte header CRC valid | older | `UnsupportedFormat`, **before any write and whatever follows** (a header-only or preallocated segment too) | **true**, whatever follows |
-| Magic, byte 7 above 6 | newer | `UnsupportedFormat`, as `newer_segment_format` decides today | **true**, as today |
-| Anything else (no magic, a bad header CRC, byte 7 of 0 or 1) | invalid | torn if every byte after the header area is zero, else `WalCorrupted`, as today | not torn ⇒ true, as today |
+| Magic, byte 7 in 2–5, 28-byte header CRC valid | older | `UnsupportedFormat`, **whatever follows** (a header-only or preallocated segment too) | **true**, whatever follows |
+| Magic, byte 7 above 6, 28-byte header CRC valid (today's `newer_segment_format`) | newer | `UnsupportedFormat` | **true**, as today |
+| Magic, byte 7 = 1 (a P0 header has 16 bytes and no CRC) | P0 | `UnsupportedFormat { found: 1 }`, **never torn** (today: refused as a P0 segment even when header-only) | true if any byte after byte 16 is non-zero, as today |
+| Anything else (no magic, a bad header CRC, byte 7 = 0) | invalid | torn if every byte after the 28-byte header area is zero, else `WalCorrupted`, as today | not torn ⇒ true, as today |
 
-- The header area for the torn test stays 16 bytes when byte 7 is 1 and 28 otherwise, so a
-  genuine P0 segment (16-byte header, no CRC) with any frame byte is never "torn".
-- `replay_bytes` keeps its header check for **every** segment it will read, before recovery
-  writes anything.
+- `replay_bytes` runs the classifier on **every** segment it will read, before recovery writes
+  anything, and returns `UnsupportedFormat` for older, newer and P0 alike (today it checks
+  only older formats and stops at the first current segment; `current_seen` goes, and a newer
+  header is no longer first met after the lease extension).
+- A current header whose format byte rots to 1 was `WalCorrupted` and is now
+  `UnsupportedFormat { found: 1 }`; rotted to anything else it fails its CRC and takes the
+  invalid path as today. Both refuse.
 - `plausible_frame` does **not** filter on the payload's format byte: a CRC-valid frame of any
   payload format makes its segment hold data and is seen by `torn_group`.
 - What goes: `record_format`, the format 1 header length and unsalted frame CRC in
   `SegmentHeader`, `is_format_1_segment`, `disguised_format_2`, the per-format frame-header
-  lengths, `old_format_unsupported`, `format_6_unsupported`, the constants `FORMAT_2..5`,
-  `HEADER_LEN_V1` (its one use becomes a literal with a comment), `FRAME_HEADER_V2` and the
-  four reason strings. A current header whose format byte rots fails its CRC and takes the
-  invalid path, as today.
+  lengths, `old_format_unsupported`, `format_6_unsupported`, `format_6_payload_format`,
+  `newest_format`, the constants `FORMAT_2..5`, `HEADER_LEN_V1` (its uses become a literal
+  with a comment), `FRAME_HEADER_V2` and the four reason strings.
 
-**Record payload** (`expected = 6`). `decode_record` runs after the frame's CRC; a format byte
-other than 6 is `UnsupportedFormat` (today: `WalCorrupted` for older under a manifest,
-`Unsupported` for newer). It is met during replay, after `extend_lease_before_replay`, so the
-manifest may have been rewritten; the segment is untouched. `FORMAT_1`, `PAYLOAD_FORMAT_2..5`
-and `encode_record_as` go.
+**Record payload** (`expected = 6`). The WAL reader checks the payload's first byte after the
+frame's CRC, at both places that decode a frame (`read_next` and `torn_group`), and returns
+`UnsupportedFormat` for any value other than 6 (today: `WalCorrupted` for older under a
+manifest, `Unsupported` for newer; `newer_payload` goes). `decode_record` no longer sees
+another format. The check is met during replay, after `extend_lease_before_replay`, so the
+manifest may have been rewritten; the segment is untouched. `FORMAT_1`,
+`PAYLOAD_FORMAT_2..5` and `encode_record_as` go.
 
 **Manifest-less directories.** `legacy_database` and `legacy_unsupported` go; they only chose
-the error text. `plan` returns `ManifestMissing` before any WAL read when no valid manifest
+the error text. `plan` returns `ManifestMissing` without replaying when no valid manifest
 exists and `holds_data` is true; `bootstrap` returns `DatabaseExists` through `holds_data`,
 which is at least as inclusive as today by the table above.
 
@@ -119,14 +125,16 @@ CRC) stay as byte patchers.
 both `recovery_v2.rs`) are replaced by table tests, at the log layer and through the engine.
 "Unchanged" means the directory listing and every file's bytes are equal before and after.
 
-| Case (`found` in `{0 … expected−1, expected+1, 255}` where a version applies) | `open` | `create` | Unchanged |
+| Case | `open` | `create` | Unchanged |
 | --- | --- | --- | --- |
-| Newest manifest patched, alone and above an older valid manifest | `UnsupportedFormat` | `DatabaseExists` (`found < 8`), the error (`found > 8`) | yes |
-| Under a current manifest: the only (preallocated, frameless) segment's header patched | `UnsupportedFormat` | `DatabaseExists` | yes |
-| Under a current manifest: a later segment's header patched | `UnsupportedFormat` | `DatabaseExists` | yes |
-| Under a current manifest: one frame's payload format patched (frame CRC recomputed) | `UnsupportedFormat` | `DatabaseExists` | segments yes; the manifest may differ |
-| No manifest: a patched segment with data; a header-only older segment; a header-only newer segment; a current segment whose frames are all of a patched payload format | `ManifestMissing` | `DatabaseExists` | yes |
-| No manifest: a P0 checkpoint name above timestamp 0; a `.seg` leftover; a P0 segment (16-byte header) with a frame byte | `ManifestMissing` | `DatabaseExists` | yes |
+| Newest manifest's byte 7 patched to each of 0–7, 9, 255; alone and above an older valid manifest | `UnsupportedFormat` | `DatabaseExists` (`found < 8`), the error (`found > 8`) | yes |
+| Under a current manifest: the only (preallocated, frameless) segment's header patched to each of 2–5, 7, 255 (CRC recomputed) | `UnsupportedFormat` | `DatabaseExists` | yes |
+| The same for a later segment | `UnsupportedFormat` | `DatabaseExists` | yes |
+| Under a current manifest: a segment's byte 7 set to 1, header-only and with frames | `UnsupportedFormat { found: 1 }` | `DatabaseExists` | yes |
+| Under a current manifest: the last, frameless segment's byte 7 set to 0 (invalid class, zeros after the header) | succeeds as a torn tail, as today | `DatabaseExists` | — |
+| Under a current manifest: one frame's payload format patched to each of 0–5, 7, 255 (frame CRC recomputed) | `UnsupportedFormat` | `DatabaseExists` | segments yes; the manifest may differ |
+| No manifest: an older or newer segment with data; a header-only older segment; a header-only newer segment; a current segment whose frames are all of a patched payload format | `ManifestMissing` | `DatabaseExists` | yes |
+| No manifest: a P0 checkpoint name above timestamp 0; a `.seg` leftover; a P0 segment with a frame byte | `ManifestMissing` | `DatabaseExists` | yes |
 | No manifest: a current header followed by zeros only | as today | deletes it, as today | — |
 
 The torn-header, corruption and crash tests of the current format stay unchanged.
@@ -181,22 +189,25 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
 
 | Stays in production builds | Behind `testing` |
 | --- | --- |
-| `SimVfs` and `CheckedVfs` (an in-memory VFS and the commit-section I/O check; measurements and the doctest use `SimVfs`) | `nexdb-log`: `mod testing` (both files), `DurableState` (`state.rs`), `recovery::FullStateTarget`, `PhaseProbe`'s constructors |
-| `TableProbe`'s read-only statistics and the `lsm_*` wrappers that read them (`status`, `row_runs`, `run_ids`, `group_histogram`, key and version counts) and the manual maintenance actions (`lsm_flush_oldest`, `lsm_compact`, `lsm_compact_level0`): until Phase 30b the embedder drives maintenance with them | `nexdb-txn`: `TestHooks` and `EngineConfig.test`; `mod testing`; `AppendOnlyColumnar` (`columnar.rs`, reachable only through `TestHooks::columnar_tables`) and its branches in `open.rs` and `ddl.rs`; `RefAuthority::with_apply_checks`; every hook field of `EngineInner` and every `set_*_hook`; `TableProbe`'s oracle-only methods (`latest`, `sink_calls`); `check_bitmap_index_fresh`; `sequence_allocated`; the merge-all oracle (`merge_all.rs`, `MERGE_ALL`, `with_merge_all_scan`); `INJECT` and `inject_*` |
-| `Txn`'s debug-build cross-check on `TableProbe` (`changed_after`, `key_changed_after`) | `nexdb-lsm`: `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/`rows_materialized` |
+| `SimVfs` and `CheckedVfs` (an in-memory VFS and the commit-section I/O check; measurements and the doctest use `SimVfs`) | `nexdb-log`: `mod testing` (both files), `DurableState` (`state.rs`), `recovery::FullStateTarget`, `PhaseProbe` and the field `DurableConfig.phase_probe` |
+| `TableProbe`'s read-only statistics (`key_count`, `version_count`, `changed_after`, `key_changed_after`) and the engine's `lsm_*` methods that read statistics or run maintenance by hand (`lsm_stats`, `lsm_cache_stats`, the status, run and histogram readers, `lsm_flush`, `lsm_freeze`, `lsm_drain_level0`, `lsm_compact_all` and the compaction steps they call): until Phase 30b the embedder drives maintenance with them | `nexdb-txn`: `TestHooks` and `EngineConfig.test`; `mod testing`; `AppendOnlyColumnar` (`columnar.rs`) and its branches in `open.rs` and `ddl.rs`; `RefAuthority::with_apply_checks`; every hook and probe field and its setter, on `EngineInner` (`checkpoint_hook`, `build_hook`, `create_index_hook`, `backup_hook`, `capture_probe`/`set_capture_probe`), on `LsmAuthority` (`install_hook`, `flush_hook`) and on the index (`prune_hook`); the oracle-only `latest`, `sink_calls` and `SinkCalls`; `check_bitmap_index_fresh`; `create_ordered_index_empty`, its `empty` branch in the create path and `ApplySink::sequence_allocated`; the merge-all oracle (`merge_all.rs`, `MERGE_ALL`, `with_merge_all_scan`); `INJECT` and `inject_*`; the call sites that take `testing` types (`ReadFaults::wrap` in `open.rs`, `FacetCaptureHook` in `facets.rs`) as `cfg` blocks |
+| `Txn`'s debug-build cross-check on `TableProbe` | `nexdb-lsm`: `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/`rows_materialized` |
 | `capture_scan_stats` and `FETCHED` (the production trace) | `nexdb-query`: `GROUP_KEY_VALUES`, `KERNEL_ROWS` and their readers |
 
-- If the implementer finds a `TableProbe` or `lsm_*` method that fits neither column's
-  description, it is listed in the log and classified by the coordinator before it is gated.
-- **Reads of `config.test.*`** go through accessors on `EngineConfig` (it is read in
-  `open.rs` before an engine exists) that return the production default without the feature.
+- Any other public item or field the implementer finds that exists only for tests, and any
+  item that fits neither column's description, is listed in the log and classified by the
+  coordinator before it is gated.
+- **Reads of `config.test.*`** go through `pub` accessors on `EngineConfig` (it is read in
+  `open.rs` before an engine exists, and `nexdb-memory` reads the work batch) that return the
+  production default without the feature.
 - **No promotion.** No `TestHooks` field becomes public configuration: `work_batch` is ADR
   0019's work bound and `load_representations` is destructive. A measurement that set one
   uses the default without the feature (next section).
 - **Environment switches.** `NEXDB_STORAGE` and `NEXDB_LSM_TINY` are read only with the
   feature, in `nexdb-txn` as today (`nexdb-lsm` only documents the effect). Today they are
-  read in debug builds only; after this, release *test* builds honour them too and a
-  production build of either profile never does.
+  read in debug builds only; after this, release builds *with the feature* (tests, the
+  `verify` bench binary, the crash campaign) honour them too, and a build without it never
+  does. The bench header prints the effective storage and LSM settings.
 - **Checks.** Per push: `cargo clippy --workspace --lib --bins -- -D warnings`, which builds
   no dev-dependency and so no `testing` (resolver 3; no member enables it through a normal
   dependency). `check-disallowed.sh` gains two rules: `cargo tree -e features,no-dev
@@ -214,21 +225,32 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
 
 | Without `verify` (measurement build) | Only with `verify` |
 | --- | --- |
-| `eshop`, `eshop-analytics`, `latency`, `commit-disk`, `lsm-reads`, `backup`, `facet-sel`, `facet-plan`, `column-scan`, `drop-column`, `new-values`, `help-tail`, `manifest-install`, `v2`, `v3`; `recovery`'s loaded arm; `nexdb-memory` | `correctness`, `crash`; `scan-costs` (reports the gated kernel counters); `recovery`'s rebuilt arm (`load_representations`); every validation arm that uses the shadow oracle or a hook; `nexdb-memory`'s self-tests that need a hook |
+| `eshop`, `eshop-analytics`, `lsm-reads`, `backup`, `facet-sel`, `facet-plan`, `column-scan`, `new-values`, `help-tail`, `manifest-install`, `nexdb-memory larger-than-memory` (clean today); `latency`, `commit-disk`, `v2`, `v3` and `nexdb-memory`'s default mode **without their shadow validator**; `recovery`'s loaded arm | `correctness`, `crash`; `scan-costs` (reports the gated kernel counters); `drop-column` (its result check reads runs through `testing`); `recovery`'s rebuilt arm and its ratio; the shadow validator of the subcommands on the left; `nexdb-memory`'s self-tests that need a hook |
 
-- A subcommand or arm that needs `verify` and is run without it prints one line saying so; a
-  whole subcommand exits 2, an arm prints `skipped (no verify feature)` and the run goes on.
-- A left-column subcommand that sets `test.work_batch` today runs with the default. If the
-  implementer finds that this changes what it measures, or that a left-column subcommand
-  cannot run without a hook, the item stops and the coordinator decides by a contract change.
-  **A subcommand that P2's criteria or the comparison table use never moves right without a
-  stop-and-ask.**
+- **The shadow validator is not free.** `ShadowValidator::attach` subscribes inside the commit
+  section, so `latency` and `commit-disk` in the plain build measure a lighter commit path
+  than P2's runs did. The plain build prints `validation: skipped (no verify feature)`; with
+  `verify` both subcommands behave as in P2. Phase 30b's close measurement runs these two in
+  both builds, so the report shows the deployed figure and the like-for-like bridge to P2.
+- **`recovery`.** The two recovery functions leave `crash.rs` (which needs `testing` at module
+  level) for their own module. The plain build runs the loaded arm and prints its times with
+  no ratio and no verdict line; the ratio against the rebuilt arm
+  (`TestHooks::load_representations`) comes from the `verify` build.
+- A subcommand that needs `verify` and is run without it prints one line saying so and exits 2.
+- If the implementer finds a left-column subcommand that cannot run without a `testing` item
+  other than those named here, the item stops and the coordinator decides by a contract
+  change; moving a subcommand that P2's criteria or the comparison table use to the right is
+  a stop-and-ask.
 - Every run prints `testing: on|off` (from `BUILT_WITH_TESTING`, the engine's feature, which a
   workspace test build turns on regardless of `verify`) in its header; code under
   `cfg(not(feature = "verify"))` assumes nothing about `testing`.
 - `crash-campaign.sh` builds with `--features verify`. `gce-startup.sh` builds twice into
-  separate target directories, `-p nexdb-bench` for every timed step and `--features verify`
-  for the `correctness` step; no other edit (Phase 30b reworks the script).
+  separate target directories and gets a second binary variable: the plain binary for every
+  timed step, the `verify` binary for `correctness` and for `recovery`'s ratio; the `--copy`
+  flag goes. No other edit (Phase 30b reworks the script).
+- `scripts/check-bench-plain.sh` builds `-p nexdb-bench` without features and runs every
+  left-column command that `suite_p2` uses at the smallest scale, failing unless each exits 0
+  and prints `testing: off`. It joins the full tier.
 
 ### Validated constructors (criterion 6)
 
@@ -252,8 +274,9 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
 
 `scripts/count-lines.sh` prints, per crate and in total, lines that are not blank or
 comment-only, in three classes fixed by rules and a path list in the script: **test** (files
-reachable only through a `mod` under `cfg(test)` or `cfg(loom)`, inline test modules,
-`tests/` directories), **support** (the files this phase gates behind `testing`, listed by
+reachable only through a `mod` under `cfg(test)` or `cfg(loom)`, listed by path; inline test
+modules, detected as a column-0 `#[cfg(…test…)]` attribute followed by `mod name {` through
+the next column-0 `}`; `tests/` directories), **support** (the files this phase gates behind `testing`, listed by
 path at item 1: `nexdb-log/src/testing.rs`, `testing/full_state.rs`, `state.rs`,
 `nexdb-txn/src/testing.rs`, `columnar.rs`, `lsm/colscan/merge_all.rs`) and **production**
 (the rest). The baseline at item 1 uses the same list, so gating a file moves nothing between
@@ -266,7 +289,7 @@ classes. The criterion is on the production class; the log reports all three aft
 | 1 | The table tests; the unchanged torn-tail, corruption and crash tests; the crash campaign after items 2–3; no `FORMAT_[1-5]`, `MANIFEST_V[1-7]`, `PAYLOAD_FORMAT_[2-5]` under `crates/` |
 | 2, 3 | The identifiers are gone (`grep`, recorded); every deleted test is listed in the log with the deleted code it tested |
 | 4 | The no-feature clippy and both documentation builds pass; the two lint rules |
-| 5 | `nexdb-experiment eshop` at smoke scale in the plain release build prints `testing: off`; the bench tests pass |
+| 5 | `scripts/check-bench-plain.sh` passes; the bench tests pass |
 | 6 | The decoder tests; `Column` unit tests for each constructor and `append_with`; the Q2/Q3 figures |
 | 7 | The script: production total below the baseline |
 | all | Full checks at each batch's done gate and at the close |

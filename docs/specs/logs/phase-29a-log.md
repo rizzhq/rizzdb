@@ -36,3 +36,22 @@ segment classification.
 | spec | round 1, 20 (minor) | A typed `index_writer` accessor on `SyncWriter` would point against `nexdb-index`'s dependency direction | Fixed: `as_any_mut` is 29b's (still Phase 29) |
 | spec | round 1, 21 (minor) | `Reader::scan` is used by a test as its oracle; `shadow_prefix` changes a heap-bytes figure | Fixed: `scan` stays; the accounting change is named |
 | spec | round 1, 22 (minor) | Rows 82–83 not yet in the log; no `refs/` statement; ADR amendments | Rows are committed; "References: none" stated; ADR 0036 and 0018 amended in item 2 |
+
+Spec review, round 2 (a second fresh agent, 2026-11-26): "approvable with listed fixes"; 1
+blocking rule fix, 6 major, 8 minor. All fixed in the spec; no third round (the process
+allows two), and no finding left a design question open.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| spec | round 2, 1 (blocking) | A header-only P0 segment (byte 7 = 1) under a current manifest is refused today (`replay_bytes`, `WalReader::read_next`) and was a torn tail under the round-2 draft | Fixed: a P0 class, `UnsupportedFormat { found: 1 }`, never torn; a table row |
+| spec | round 2, 2 (major) | The tests table promised `UnsupportedFormat` for WAL `found` 0 and 1, which the classification makes invalid | Fixed: header rows use 2–5, 7, 255; separate rows for 1 and 0 |
+| spec | round 2, 3 (major) | `replay_bytes` does not check newer headers today; `newer_segment_format` needs a valid CRC | Fixed: the classifier runs on every segment to be read; the newer row requires a valid CRC; `current_seen` goes |
+| spec | round 2, 4 (major) | `recovery`'s verdict is a ratio whose rebuilt arm needs a hook; both functions live in `crash.rs` | Fixed: the functions get their own module; the plain build prints the loaded arm, the `verify` build the ratio |
+| spec | round 2, 5 (major) | `latency`, `commit-disk`, `v2`, `v3`, `nexdb-memory` attach `ShadowValidator` inside the commit section; `drop-column`'s check uses `testing` | Fixed: listed; the plain build runs without the validator and says so; the close measurement runs `latency` and `commit-disk` in both builds (to Phase 30b's spec); `drop-column` needs `verify` |
+| spec | round 2, 6 (major) | `ApplySink::sequence_allocated` has a production caller through `create_ordered_index_empty` | Fixed: that function and its `empty` branch are gated |
+| spec | round 2, 7 (major) | Hooks outside the named categories (`capture_probe`, `LsmAuthority`'s hooks, `prune_hook`, `sink_calls`, `ReadFaults::wrap` sites, `PhaseProbe`) | Fixed: each classified; the catch-all covers any test-only public item |
+| spec | round 2, 8 (minor) | Wrapper names that do not exist | Fixed: the real `lsm_*` names |
+| spec | round 2, 9 (minor) | `decode_record` has no file name to report | Fixed: the reader checks the payload byte at both decode sites |
+| spec | round 2, 10–11 (minor) | Classifier against name checks; "before any WAL read" | Fixed: the classifier runs first; "without replaying" |
+| spec | round 2, 12–13 (minor) | `gce-startup.sh` needs more than one edit; criterion 5 tested by one smoke run | Fixed: the edits are listed; `scripts/check-bench-plain.sh` |
+| spec | round 2, 14–15 (minor) | Environment switches in the `verify` release binary; the inline-test detection rule | Fixed: stated; the rule is pinned |
