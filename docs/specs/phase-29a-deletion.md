@@ -277,8 +277,15 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
   `fn append_with<R>(&mut self, f: impl FnOnce(&mut ColumnVec, &mut Vec<bool>) -> R) -> R`,
   which checks the two lengths once after `f` (O(1)); decoders call it once per chunk, not per
   value. Before and after the item, the log records the local time of
-  `eshop-analytics`' Q2 and Q3 at 1 M lines (median of 5): a difference above 3 % stops the
-  item.
+  `eshop-analytics`' Q2 and Q3 at 1 M lines: a difference above 3 % stops the item.
+  **Contract clarification of 2026-11-26:** a median of 5 cannot resolve 3 % on the session
+  host (the same binary against itself swings by 15–20 % between sets), so the figure is the
+  median paired after/before ratio of 101 interleaved runs, in two sets with a control set of
+  the old binary against itself; the item passes if the ratio is at most 1.03 for both
+  queries in both sets. The first shape (a closure, `append_with`) measured 1–6 % slower on
+  Q2 and was not pushed; the in-place appends go through a guard, `Column::parts_mut()`,
+  whose `Drop` makes the same unconditional check, so the decoders' loops stay as they were.
+  `Column::from_parts` is not added: no decoder builds a column from finished parts.
 
 ### Line count (criterion 7)
 
