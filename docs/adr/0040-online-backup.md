@@ -1,6 +1,8 @@
 # 0040. Online backup: a held manifest, exported immutable files and a sealed WAL tail
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–2, 2026-11-22)
+- **Audit (2026-11-26):** Amended: the export always copies (P2 decision log rows 41, 60). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
@@ -75,3 +77,11 @@ and copies the manifest and WAL up to known sizes (`utilities/checkpoint/checkpo
 - Restore is ordinary recovery; there is no separate code path.
 - Incremental and point-in-time backups, and backups to object storage, are not provided. An
   incremental backup could reuse holds and the edit log (ADR 0036) later.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The export is always a copy, never a link (decision 3 and the consequences); `BackupReport.linked_bytes` is always 0 (P2 decision log rows 41, 60).
+- Known cost: each backup exports one full preallocated 4 MiB WAL segment (rows 42(b), 55); the trim is P4 Phase 32.

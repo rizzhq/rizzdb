@@ -1,6 +1,8 @@
 # 0020. Stable column identifiers and schema evolution
 
 - **Status:** Accepted (stable column identifier part, Phase 8; schema evolution, Phase 16,
+- **Audit (2026-11-26):** Amended by ADR 0025, 0027, 0030, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   2026-11-14)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.8, question 9)
@@ -60,3 +62,12 @@ projection or an index references cannot be dropped in P1 (`ColumnInUse`; no `DR
 PROJECTION`/`DROP INDEX` yet); compaction removes a dropped column's data once the drop is
 durable and below the version horizon (no dedicated trigger); a writer whose snapshot predates
 an `ADD` or `DROP` of a table it put rows into fails with `SchemaChanged` (deletes do not).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Only indexes block a column drop (`ColumnInUse`); `drop_index` exists and projections are gone (ADR 0030 decision 7, ADR 0035).
+- No column of a composite primary key can be dropped (ADR 0025 decision 3).
+- WAL records are not always positional after-images: `MutationOp::Patch` logs only the changed slots (ADR 0027).

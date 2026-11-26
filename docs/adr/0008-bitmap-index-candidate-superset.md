@@ -1,6 +1,8 @@
 # 0008. Bitmap index as candidate superset with recheck
 
 - **Status:** Accepted (2026-11-01, with the Phase 5 spec; amended)
+- **Audit (2026-11-26):** Amended by ADR 0016, 0022, 0030, 0031, 0033, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-5
 - **Related:** ADR 0003, ADR 0005, ADR 0006, ADR 0007, ADR 0012, README invariants 1 and 7, README "Unified index framework"
@@ -103,3 +105,16 @@ by recheck. So the superset rule and the coverage rule must be precise.
 - Facet counts use bitmap cardinalities for rows outside D, rechecks for rows in D, then the
   write-set overlay; "never from raw bitmap cardinality" above is superseded for rows outside
   D.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The index is applied synchronously in the commit section on a persistent root, not fed from the commit stream and pruned under an apply lock; the lifecycle is `Registered`, `Building`, `CatchingUp`, `Attached`, `Disconnected`, `Failed` (ADR 0016).
+- Bitmaps are persisted as manifest components and replayed, not rebuilt after every recovery (ADR 0022).
+- The per-value structure is `PBitmap` (shared roaring containers), not `RoaringTreemap`.
+- A row becomes dirty only when its indexed value changes, not on every touch (ADR 0031).
+- An index covers 1–16 column positions with optional numeric bands, not one NOT NULL column (ADR 0033).
+- `drop_index` exists (ADR 0030). The recheck through the column projection is gone (ADR 0035).
+- Still holds: the bitmap is a candidate superset and every answer is rechecked for exactness.

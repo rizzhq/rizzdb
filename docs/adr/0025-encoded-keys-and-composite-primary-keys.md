@@ -1,6 +1,8 @@
 # 0025. Encoded keys, composite primary keys and a `RowId` without a partition
 
 - **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
+- **Audit (2026-11-26):** Amended by ADR 0029 and P2 decision log row 18. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
@@ -111,3 +113,11 @@ public API in about 140 places (architecture review P7).
   one-component prefix bound). Ranges over later components are a P3 planner concern.
 - README's illustrative `RowId { partition_id, sequence }` stays illustrative; invariant 4 is
   unchanged (the sequence is still independent of physical location).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- `Key` is not always an `Arc<[u8]>`: it is inline up to `Key::INLINE` = 22 bytes and shared above that (Phase 23 item 13b, P2 decision log row 18).
+- Nullable and `Float64` key components are implemented for ordered-index keys only (ADR 0029 decision 2).

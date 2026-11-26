@@ -22,3 +22,9 @@ The decision, stated so that an implementer can follow it without further interp
 
 What becomes easier, what becomes harder, what we must revisit and when (for example
 "revisit before larger-than-memory data in P1").
+
+## Amendments
+
+Added after acceptance, never before: one dated entry per change (`### YYYY-MM-DD, Phase N`),
+saying what no longer holds and where the change is recorded. The header gets an `Amended:` or
+`Superseded in part by:` line. Cite symbols, not line numbers.

@@ -1,6 +1,8 @@
 # 0037. A storage policy driven by change volume
 
 - **Status:** Accepted (2026-11-22, with the Phase 26 spec; revised after the Phase 26 spec's review rounds 1–3, 2026-11-22)
+- **Audit (2026-11-26):** Amended (implementation notes in this file; P2 decision log rows 43(c), 61). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a)
 - **Related:** amends ADR 0014 decisions 4 (level-0 compaction) and 9 (size- and age-based
@@ -155,3 +157,11 @@ consumes the mark (one cost-limit-free push-down per call and quiet tree). The c
 plain checkpoints do not mark, so the gated write-cost paths are unchanged; the index build's
 internal flushing checkpoint counts (rare, at most one push-down per quiet tree). Spec
 implementation note 70.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The default `l0_overlap_ratio` is 2 (`DEFAULT_L0_OVERLAP_RATIO`); `checkpoint_flushing` marks quiet trees explicitly idle (the two implementation notes below).
+- Accepted side effect: the larger memtables raise point-read p50 to 1.261 × (rows 43(c), 61; P4 Phase 34).

@@ -1,6 +1,8 @@
 # 0031. Bitmap indexes: a row becomes dirty only when its indexed value changes
 
 - **Status:** Accepted (Phase 24, 2026-11-18, after two review rounds of the spec)
+- **Audit (2026-11-26):** Amended by ADR 0033. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-18
 - **Phase / spec:** phase-24-facets-v2
 - **Related:** ADR 0008 (bitmap index as candidate superset with recheck), ADR 0016
@@ -55,3 +57,10 @@ Phase 22's patch rule into the comparison.
 - The rule is per indexed column, so Phase 24b's multi-column indexes apply it per position,
   and bands compare band numbers.
 - Revisit if a row in D with a same-value put becomes common enough to matter (alternative 3).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The dirty rule and the patch-name rule apply per index position, not per index, and a banded position compares band numbers, not values (ADR 0033 decision 6).

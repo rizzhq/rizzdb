@@ -1,6 +1,8 @@
 # 0024. Narrow table-storage traits; commits apply only to the tables they touch
 
 - **Status:** Accepted (2026-11-15, with the Phase 21 spec; agent judgment under the P2
+- **Audit (2026-11-26):** Amended by ADR 0025, 0029, 0030, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   delegation, P2 decision log row 11)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-21-narrow-authority](../specs/phase-21-narrow-authority.md)
@@ -113,3 +115,13 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
   conflicts through the recent-change table; the reference implementation as the oracle;
   memtables and key index as part of the authority.
 - On acceptance, ADR 0013 gets an amendment note that points here.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The traits have grown: `TableReader` gained `index_probe` and `index_entries`; `ApplySink` gained eight ordered-index methods; `DurableComponent` gained `checkpoint_installed`; `TableStorage` gained the `backfill_*` methods; the LSM hooks moved to `LsmProbe` (ADR 0029, 0030).
+- Key parameters are `&Key` (ADR 0025). `FaultyAuthority` is now `FaultyTable`.
+- "Synchronous representations" in decision 5 means bitmap indexes only (ADR 0035 decision 4).
+- `LsmAuthority` is the only implementor of `TableStorage` and `LsmProbe`; retiring single-implementor traits is a P3 Phase 29 item.

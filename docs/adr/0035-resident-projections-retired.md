@@ -1,6 +1,8 @@
 # 0035. Resident column projections retired: column-primary tables and secondary indexes instead
 
 - **Status:** Accepted (2026-11-22, at Phase 25b's close, decision log row 40); revised after review round 1, 2026-11-19; decided at Phase 25a's close by exit 5's D4 precondition
+- **Audit (2026-11-26):** Amended (wording only). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part B, Phase 25b)
 - **Related:** P2 plan decision D4 (the user, 2026-11-14) and D2 (no compatibility); supersedes
@@ -100,3 +102,12 @@ The LSM memtable is the delta log over an empty segment (ADR 0014 amendment 2). 
   (the projection component is deleted; the index component stays). ADR 0030 gets one
   (`drop_projection` is deleted with the kind). ADR 0032 gets one (decision 5: no projection
   fetch source).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Decision 0's precondition was missed on runs `p25-post-1/2` and met on `p25-post-5` after the user-chosen change A10c, not on the medians of `p25-post-1..3` (P2 decision log rows 33(a), 34(c)).
+- Decision 6's "Phase 25a's value" is 0.35.
+- This ADR amends ADRs 0016, 0022, 0030 and 0032 and supersedes 0007; those now say so in their headers.

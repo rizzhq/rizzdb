@@ -1,6 +1,8 @@
 # 0034. Column run format 2: row groups, typed encodings and a scan that merges only overlaps
 
 - **Status:** Accepted (2026-11-19, after review rounds 1–4)
+- **Audit (2026-11-26):** Amended: RLE and the per-entry DICT filter were cut (P2 decision log rows 30(a), 58); a FOR code-domain filter was added (rows 45, 51). The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part A, Phase 25a)
 - **Related:** ADR 0014 (LSM row store; the Phase 15 amendment: run header byte 17), ADR 0015
@@ -215,3 +217,12 @@ On acceptance:
 - ADR 0014's Phase 15 amendment note is extended with header byte 17 = 2;
 - ADR 0019 gets an amendment note: a skipped group counts as one unit of a read hold, and
   compaction is counted in groups (drafted there as proposed).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- **Cut:** RLE (decision 4) is not written and is refused on read; `Encoding::Rle` is a reserved tag only (P2 decision log rows 30(a), 58; a P4 item if a query needs it).
+- **Cut:** filters do not evaluate once per dictionary entry or once per run (decision 7); `ValueChunk::select` decodes and tests per value (rows 30(a), 58).
+- **Added:** a code-domain filter for FOR slots without NULLs, `ValueChunk::select_i64` (Phase 27a/2, rows 45, 51).

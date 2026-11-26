@@ -1,6 +1,8 @@
 # 0015. Column-primary tables
 
 - **Status:** Accepted (2026-11-13, with the Phase 15 spec; rewritten before acceptance, see
+- **Audit (2026-11-26):** Amended by ADR 0024, 0034. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
   "History")
 - **Date:** 2026-11-02 (proposed), 2026-11-13 (rewritten)
 - **Phase / spec:** P1 (RFC 0001 section 8.3, questions 3 and 7); [Phase 15
@@ -68,3 +70,13 @@ noted that the column-primary design "is an LSM in shape".
 Proposed 2026-11-02 with the segment design above. Rewritten before acceptance by the Phase 15
 spec (decision 1, decided by agent judgment under the user's delegation of 2026-11-13, flagged
 for the P1 joint review; `docs/p1-decision-log.md` row 10).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The PAX blocks of at most 1 024 entries or 16 KiB are replaced by run format 2: row groups with per-chunk CRCs, typed encodings and a group directory; Phase 15 blocks are refused (ADR 0034 decisions 1–4).
+- A columnar scan no longer merges every source: it merges only overlapping ranges, and zone maps skip I/O for isolated groups (ADR 0034).
+- Reads go through `TableReader::scan` with a projection (ADR 0024).
+- Still holds: a column-primary table is an LSM table with the LSM's key tree, memtable, compaction and recovery.

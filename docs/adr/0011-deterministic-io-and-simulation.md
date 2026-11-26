@@ -1,6 +1,8 @@
 # 0011. Deterministic I/O seam and simulation testing
 
 - **Status:** Accepted (2026-10-31, with the Phase 1 spec)
+- **Audit (2026-11-26):** Amended by ADR 0018, 0038; the deterministic executor differs from the code. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1 (Vfs), phase-2 (scheduler)
 - **Related:** ADR 0002, ADR 0003, ADR 0012, README "Correctness and testing strategy"
@@ -59,3 +61,12 @@ reproducible.
 
 - The experiment binary `nexdb-experiment` (crate `nexdb-bench`) may spawn threads. It is a test
   harness, not engine code; its crate-level `allow` names this amendment.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- **Differs from the code, with no later decision:** there is no seeded deterministic executor that runs all simulation concurrency. Deterministic tests use no executor and call `Engine::maintain`, or step hand-written manual executors; `ThreadExecutor` is the only `Executor` in engine code.
+- The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` (ADR 0018), `create_preallocated` (Phase 20, P2 decision log row 12), and `lock`, `exists`, `export`, `local_dir` (ADR 0038).
+- Still holds: `StdVfs` and `SimVfs`, 512-byte sectors, injected write and sync failures, `NEXDB_SEED`, the disallowed-methods list.

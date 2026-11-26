@@ -1,6 +1,8 @@
 # 0003. Single commit sequencer and contiguous publication
 
 - **Status:** Accepted (2026-11-01, with the Phase 2 spec)
+- **Audit (2026-11-26):** Amended by ADR 0016, 0023. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-2
 - **Related:** ADR 0002, ADR 0004, ADR 0005, ADR 0006, README invariant 2, README open question 3
@@ -71,3 +73,13 @@ publication rule over commit throughput.
 - Commit throughput is bounded by fsync latency. That is acceptable for a correctness
   prototype and is measured in Phase 7.
 - Fsync failure handling is explicit and testable through the simulated Vfs (ADR 0011).
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- Group commit is implemented, not deferred: the record is appended in the commit section, a leader fsyncs outside it, and an ordered stage publishes. There are three watermarks, `assigned_ts`, `durable_ts` and `visible_ts`, and `commit_ts = assigned_ts + 1` (ADR 0023).
+- Not every panic after the WAL write poisons the engine: a failing synchronous representation is disconnected and rebuilt; authority or publication failure still poisons (ADR 0016).
+- Cheap secondary representations are applied synchronously in the commit section, not only fed by the commit stream (ADR 0016).
+- Still holds: one commit section, dense timestamps, DDL through the same section, a bounded commit stream that disconnects slow subscribers.

@@ -1,6 +1,7 @@
 # 0028. A counting allocator for `nexdb-memory`
 
 - **Status:** Accepted (2026-11-16, code review of Phase 22 item 11; agent judgment under the
+- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
   P2 delegation)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)

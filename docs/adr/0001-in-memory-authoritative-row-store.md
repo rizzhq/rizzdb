@@ -1,6 +1,7 @@
 # 0001. In-memory authoritative row store for P0
 
 - **Status:** Superseded by 0013 (2026-11-02)
+- **Audit (2026-11-26):** checked against the code and later ADRs: superseded by ADR 0013 (header already says so); the P0 map survives only as the reference authority and test oracle.
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1 (accepted at the latest in the Phase 1 design step)
 - **Related:** ADR 0002, ADR 0003, README invariants 3 and 4, README open question 1

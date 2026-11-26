@@ -1,6 +1,8 @@
 # 0012. Catalog durability, DDL and the manifest
 
 - **Status:** Accepted (2026-10-31, with the Phase 1 spec)
+- **Audit (2026-11-26):** Superseded in part by ADR 0036; amended by ADR 0018, 0020, 0022, 0029, 0030, 0035, 0038. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
 - **Related:** ADR 0002, ADR 0003, ADR 0004, ADR 0007, ADR 0008, ADR 0011, README invariants 3 and 7
@@ -99,3 +101,16 @@ spec](../specs/phase-19-engine-decomposition.md)). A CRC-valid format 1 manifest
 like a newer binary's (recovery never falls back past it): `open` fails with `Unsupported`
 naming it and `create` refuses the directory; no file is removed. The manifest rules of this ADR
 hold for manifest v2 as ADR 0018 amends them.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The manifest is not one full `MANIFEST-<n>` per install naming one checkpoint: manifest v8 is a snapshot frame plus appended edit frames, rolled by volume, over per-component state (ADR 0018, ADR 0036 decisions 1–3).
+- Recovery falls back to an older manifest only for an invalid snapshot frame; an invalid edit is `CheckpointCorrupted`; v1–v7 are refused (ADR 0036 decisions 4 and 7).
+- DDL is `create_table`, `add_column`, `rename_column`, `drop_column`, `create_bitmap_index`, `create_ordered_index`, `drop_index`; there are no projections; DDL can invalidate a write set (`SchemaChanged`) (ADR 0020, 0030, 0035).
+- The catalog holds one piece of lifecycle state: `IndexReady` for an ordered index (ADR 0030 decisions 1 and 6).
+- Representations are not all memory-only: bitmap indexes are persisted and loaded (ADR 0022) and ordered indexes are table trees (ADR 0029).
+- Bootstrap and cleanup skip the `LOCK` file (ADR 0038); runtime cleanup does not list the directory (ADR 0036 decision 6).
+- Still holds: DDL as an auto-commit catalog record through the commit section; a single manifest writer.

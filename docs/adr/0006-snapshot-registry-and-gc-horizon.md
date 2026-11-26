@@ -1,6 +1,8 @@
 # 0006. Snapshot registry and GC horizon
 
 - **Status:** Accepted (2026-11-01, with the Phase 2 spec)
+- **Audit (2026-11-26):** Superseded in part by ADR 0017; amended by ADR 0016, 0035. The body below is the decision as accepted; what no longer
+  holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-2
 - **Related:** ADR 0003, ADR 0007, ADR 0008, README invariant 6, README open question 6
@@ -69,3 +71,14 @@ interleave with the application of a new commit.
 - A forgotten pin stops GC. Phase 7 measures pin duration and version backlog.
 - All reclaiming components query one function, which makes the invariant testable.
 - The registry lock is on the transaction-begin path. That is acceptable for P0.
+
+## Amendments (ADR audit, 2026-11-26)
+
+Every ADR was checked against the code on `main` and against later ADRs (P2 decision log row 72).
+The body above is unchanged. What it says that is no longer true:
+
+- The single horizon `min(pinned read_ts)` is replaced by two: a conflict horizon (oldest read-write pin) and a version horizon (oldest pin of any kind) (ADR 0017).
+- Pins do expire: a read-write age limit (15 minutes by default) and revocation of read-only pins under a retention budget (ADR 0017).
+- Reclamation no longer runs under a representation's apply lock; it uses `Arc` generations and per-row prunes installed under the commit section (ADR 0016).
+- The delta-store rule that defers to ADR 0007 is void: projections are retired (ADR 0035).
+- Still holds: `SnapshotRegistry`, RAII `SnapshotPin`, pinning under one lock, pins in memory only.
