@@ -79,7 +79,7 @@ rests on **local checks only** until GitHub Actions starts jobs again (item 7).
     the line before allows the read` was deleted from the fixture: `check-disallowed.sh`
     exited 1 with "the slot check reported 5 fixture lines (4 marked), expected the 4" and
     named the unmarked read.
-  - *`check-scripts.sh`.* `bash -n` on 4 scripts (then 5 with the campaign script, 7 after
+  - *`check-scripts.sh`.* `bash -n` on 4 scripts (5 with the campaign script, 8 after
     item 4), `ruff check --no-cache` and `py_compile` (`PYTHONPYCACHEPREFIX` in a temporary
     directory; nothing is written beside `main.py`) on 1 Python file. Missing `shellcheck`
     without the skip variable: exit 1, "'shellcheck' is not installed (install: pip install
@@ -118,6 +118,35 @@ rests on **local checks only** until GitHub Actions starts jobs again (item 7).
     `first_seed`, `timeout-minutes: 60`, `upload-artifact` with `if: always()`) parses as YAML
     (PyYAML); not run (Actions billing, item 7).
   - Lines: shell 76, YAML 34.
+- **2026-11-26, item 4 (local checks only; shellcheck not run).** Commits `86e25a3`
+  (scripts, `.gitignore`, `bench-gcp.md`), `56b9166` (`runs.tsv`), `e6cafb5` (the absent
+  file to `local/`), `e6efc06` (the pure deletion), `10b4e19` (`docs/experiments/README.md`).
+  - *Gateway.* Sequential requests through the session's proxy (no key handling in the
+    scripts); no 401/403 and no retry was needed. `GET /runs` lists 74 runs; `docs/experiments/raw/`
+    had 71 run directories, and the 3 never in git are `20261114-smoke1`, `gw-test-1`,
+    `p25-post-4`.
+  - *`manifest.sh`*: 74 runs, **1 196 files**, 5 min 1 s; `docs/experiments/runs.tsv` has
+    1 196 lines (74 distinct runs). It was written to the scratch directory and copied into
+    the repository minutes later, with the gateway still listing the same 74 runs. Cross-check:
+    the SHA-256 of each of the 1 126 equal local files is on its line of `runs.tsv`.
+  - *`verify-raw.sh`* (4 min 52 s): **compared 1 127, equal 1 126, different 0, absent 1**,
+    exit 1 (correct: not all equal). The absent file is `p22-post-4/status`, 129 bytes ("lost:
+    guest-kernel ext4 oops …"): the run's listing has no `status` (the run was lost before
+    writing one); the file was written in the repository with the results document. It was
+    moved to `docs/experiments/local/p22-post-4/status` (`git mv`); kept in total 129 bytes,
+    below the 200 KiB stop line, so no decision for the coordinator.
+  - *Deletion.* `e6efc06` deletes exactly the 1 126 files reported equal (the tracked list
+    equals the `equal` list; the working tree matched `HEAD` before the deletion): 240 967
+    deleted lines, no other change. `git ls-files docs/experiments/raw` is empty. The last
+    commit that contains the directory is `e6cafb53876f61f8a6ddd6226b78ccd61dc049a3`, recorded
+    in `docs/experiments/README.md`.
+  - *Old links.* 13 relative links `](raw/…)` in 11 results documents (the spec counted 15)
+    now go dead on GitHub; accepted by the spec, not rewritten.
+  - *Commit sizes.* `runs.tsv` (1 196 generated lines) is a commit of its own above the
+    500-line guideline; the deletion is the spec's exempt pure deletion.
+  - `bash -n` on 8 scripts, ruff and `py_compile` clean; no `# noqa` added.
+  - Lines: shell 232 (fetch-run 70, manifest 67, verify-raw 95); `bench-gcp.md` 14,
+    `.gitignore` 1; README 31; data 1 196.
 
 ## Review log
 
