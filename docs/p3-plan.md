@@ -255,8 +255,12 @@ For the joint review:
 
 1. **Scope:** decided (P2 row 63): replication and partitions move to P4; P3 closes on the query
    engine and the server.
-2. **Delegation:** is P3 delegated to agent judgment as P2 was (with the same stop rules: a larger
-   machine, spending above a limit, deleting in GCP), and from which phase?
+2. **Delegation:** decided (P2 row 64): P3 is delegated to agent judgment as P2 was, from Phase
+   28, with P2's stop rules (a larger machine, spending above the limits, deleting in GCP). In
+   addition: Phase 28 sets the targets by rules fixed before its runs and shows them to the user
+   for approval before the first measurement; the D3 design choices (questions 6–8) are decided
+   at the joint review; a short status for the user after Phase 31, before the join and SQL.
+   **P3 does not start until the user says so.**
 3. **Budget:** the P3 total and the per-launch limit.
 4. **Targets the user sets:** criterion 3's factor for the joins and whether Q2/Q3 keep ≤ 3 ×;
    criterion 4's fixed-cost factor; criterion 5's network targets; or
