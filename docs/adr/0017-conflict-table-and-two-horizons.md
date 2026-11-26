@@ -111,4 +111,4 @@ The body above is unchanged. What it says that is no longer true:
 - The table's keys are encoded `Key`s, plus the tuples of unique ordered indexes (`KeySpace::{Primary, Index}`) (ADR 0025, ADR 0029 decision 4).
 - With three watermarks the table is written in the sequence step (ADR 0023 decisions 1–2).
 - The flushing bullet (pins older than 60 s) is replaced by ADR 0037's rules (already noted below).
-- **Unstated condition:** the horizons advance, and the table is pruned, only when `gc()` is called; no engine task calls it. An engine-owned maintenance driver is a P3 Phase 30 item.
+- **Unstated condition:** the horizons advance, and the table is pruned, only when `gc()` is called; no engine task calls it. An engine-owned maintenance driver is a P3 Phase 30b item.
