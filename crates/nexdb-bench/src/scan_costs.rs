@@ -119,25 +119,6 @@ impl Reader for Recorded<'_> {
     fn scan_range(&self, _t: TableId, _range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         unsupported()
     }
-    fn index_lookup(&self, _i: nexdb_core::IndexId, _v: &Value) -> Result<Vec<(RowId, Row)>> {
-        unsupported()
-    }
-    fn index_scan(
-        &self,
-        _i: nexdb_core::IndexId,
-        _v: &Value,
-        _columns: &[ColumnId],
-    ) -> Result<Batch> {
-        unsupported()
-    }
-    fn scan_table_columns(
-        &self,
-        _t: TableId,
-        _columns: &[ColumnId],
-        _f: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        unsupported()
-    }
     fn table_columns<'r>(
         &'r self,
         _t: TableId,
