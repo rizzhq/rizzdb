@@ -166,7 +166,9 @@ that settles.
 ### Phase 34 — server and protocol
 
 - **Server mode:** a standalone process serving one engine, sessions per connection, clean close
-  (Phase 29's settle points), backup through the server (Phase 26).
+  (Phase 29's settle points), backup through the server (Phase 26). `Session::read_at` and
+  `Session::sync`, cut in P2 (row 41; P2 row 60), come back here, where the session API is
+  needed.
 - **Protocol:** possibly the PostgreSQL wire protocol (P2 plan); the subset and the
   authentication are [open questions](#open-questions).
 - **Measurement:** the e-shop through the server, including the half-load checkout tail that
@@ -175,7 +177,8 @@ that settles.
 ### Phase 35 — replication
 
 - **Commit-stream replication:** a follower seeded from an online backup (Phase 26) applies the
-  leader's WAL; bounded lag; consistent snapshot reads on the follower.
+  leader's WAL; bounded lag; consistent snapshot reads on the follower. The link-or-copy export
+  cut in P2 (row 41; P2 row 60) comes back if the seeding cost needs it.
 - **Failure model:** crash loops of leader and follower; failover scope (manual or automatic) is
   an [open question](#open-questions).
 
