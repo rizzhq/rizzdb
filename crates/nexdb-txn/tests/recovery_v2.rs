@@ -1110,7 +1110,7 @@ fn plant_frame(vfs: &SimVfs, ts: Timestamp, payload: &[u8]) -> String {
 /// CRC-valid frame that does not decode); a payload format 5 record there is
 /// `UnsupportedFormat` (Phase 29a). Nothing is deleted or rewritten.
 #[test]
-fn a_payload_5_record_or_a_projection_change_under_a_v7_manifest_is_corruption() {
+fn a_planted_projection_change_is_corruption_and_an_older_payload_unsupported() {
     for (what, format, tag) in [
         ("payload 5", 5, None),
         ("tag 1", nexdb_log::codec::FORMAT_VERSION, Some(1u8)),
@@ -1229,7 +1229,7 @@ fn a_leftover_segment_file_is_left_alone() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Databases written before Phase 22 are refused (Phase 22 item 1, decision D2)
+// A database whose WAL is replayed; manifest edits through the engine (Phase 26 exit 2)
 // ---------------------------------------------------------------------------------------------
 
 /// A database of this binary whose WAL must be replayed: one table, a few commits after the
@@ -1658,7 +1658,8 @@ fn unsupported(e: &Error, file: &str, kind: FormatKind, found: u8) -> bool {
         if f == file && *k == kind && *n == u32::from(found))
 }
 
-/// A database of this binary with no commit: its only WAL segment is frameless (preallocated).
+/// A database of this binary with no commit: its only WAL segment is header-only (frameless;
+/// `SimVfs` does not prefer preallocation, so the segment is not preallocated).
 fn empty_database(seed: u64) -> SimVfs {
     let vfs = SimVfs::new(seed);
     drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap());
@@ -1675,8 +1676,9 @@ fn segment_names(vfs: &SimVfs) -> Vec<String> {
 }
 
 /// Phase 29a, the WAL rows under a current manifest through the engine: the only (frameless)
-/// segment or a later one whose header is patched to format 2–5, 7 or 255 (CRC recomputed),
-/// and a segment whose byte 7 is 1 (header-only, or with frames), are `UnsupportedFormat` at
+/// segment, header-only or with a zero tail to the segment size (a preallocated one), or a
+/// later one whose header is patched to format 2–5, 7 or 255 (CRC recomputed), and a segment
+/// whose byte 7 is 1 (header-only, with a zero tail, or with frames), are `UnsupportedFormat` at
 /// `open` on every storage before anything is written, `DatabaseExists` at `create`, nothing
 /// changed; the last, frameless segment with byte 7 = 0 is a torn tail. (Replaces the
 /// per-generation segment tests of Phases 22, 23 and 24b.)
@@ -1701,6 +1703,19 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
             only,
             found,
         ));
+        // The same with a zero tail to the segment size (a preallocated segment).
+        let vfs = empty_database(7);
+        let only = segment_names(&vfs)[0].clone();
+        rewrite(&vfs, &only, |data| {
+            data.resize(512, 0);
+            nexdb_log::testing::patch_segment_format(data, found);
+        });
+        cases.push((
+            format!("the only segment, zero tail, format {found}"),
+            vfs,
+            only,
+            found,
+        ));
         let vfs = several();
         let later = segment_names(&vfs)[1].clone();
         rewrite(&vfs, &later, |data| {
@@ -1717,6 +1732,13 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
     let only = segment_names(&vfs)[0].clone();
     rewrite(&vfs, &only, |data| data[7] = 1);
     cases.push(("a frameless P0 segment".to_owned(), vfs, only, 1));
+    let vfs = empty_database(7);
+    let only = segment_names(&vfs)[0].clone();
+    rewrite(&vfs, &only, |data| {
+        data.resize(512, 0);
+        data[7] = 1;
+    });
+    cases.push(("a frameless P0 segment, zero tail".to_owned(), vfs, only, 1));
     for i in [0, 1] {
         let vfs = several();
         let name = segment_names(&vfs)[i].clone();
@@ -1743,6 +1765,63 @@ fn a_segment_of_another_format_is_refused_through_the_engine() {
         Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
         Err(Error::DatabaseExists)
     ));
+}
+
+/// Phase 29a through the engine (review finding 6): a segment wholly below the manifest's
+/// replay start is not read, so a header of another format there (older 2–5, newer 7, P0 1)
+/// does not prevent `open`, on every storage. The components are at 16 and the WAL holds every
+/// record from 1 in segments 1, 5, 9, 13 and 17; the first four are covered. The first segment
+/// read (17) of another format is refused.
+#[test]
+fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
+    let builder = FixtureBuilder::new(history()).system_at(16).wal_from(1);
+    let vfs = fixture(&builder, 1);
+    let starts: Vec<u64> = nexdb_log::wal::list_segments(&vfs)
+        .unwrap()
+        .into_iter()
+        .map(|(ts, _)| ts.get())
+        .collect();
+    assert_eq!(starts, [1, 5, 9, 13, 17]);
+    let expected = model(&history(), 18);
+    assert_eq!(state(&open(&vfs).unwrap()), expected);
+    let patch = |data: &mut Vec<u8>, found: u8| {
+        if found == 1 {
+            data[7] = 1;
+        } else {
+            nexdb_log::testing::patch_segment_format(data, found);
+        }
+    };
+    for covered in [1u64, 9, 13] {
+        for found in [2u8, 3, 4, 5, 7, 1] {
+            let case = format!("segment {covered}, format {found}");
+            for storage in STORAGES {
+                let vfs = fixture(&builder, 1);
+                rewrite(&vfs, &segment_name(Timestamp::new(covered)), |data| {
+                    patch(data, found);
+                });
+                let config = EngineConfig {
+                    row_storage: storage,
+                    ..config(InvalidRecordPolicy::Fail, &[])
+                };
+                let e = Engine::open(shared(&vfs), config)
+                    .unwrap_or_else(|e| panic!("{case}, {storage:?}: open: {e:?}"));
+                assert_eq!(state(&e), expected, "{case}, {storage:?}");
+                assert_eq!(e.recovery_report().replayed, 2, "{case}, {storage:?}");
+            }
+        }
+    }
+    for found in [2u8, 3, 4, 5, 7, 1] {
+        let vfs = fixture(&builder, 1);
+        let name = segment_name(Timestamp::new(17));
+        rewrite(&vfs, &name, |data| patch(data, found));
+        assert_refused_through_the_engine(
+            &vfs,
+            &format!("segment 17, format {found}"),
+            |e| unsupported(e, &name, FormatKind::WalSegment, found),
+            |e| matches!(e, Error::DatabaseExists),
+            true,
+        );
+    }
 }
 
 /// Phase 29a, the payload row through the engine: one frame's payload format byte patched to
