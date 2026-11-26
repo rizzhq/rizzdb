@@ -1,8 +1,9 @@
 # P3 plan — consolidation
 
 - **Status:** Draft (2026-11-26). The milestone and its three blocks are decided by the user (P2
-  decision log row 66); the items inside each block are **proposals** until the phase's spec is
-  approved.
+  decision log row 66), as are its delegation and the placement of settle points and the facade
+  (rows 69–71). The other items inside Phases 29 and 30 are **proposals** until the phase's spec
+  is approved.
 - **Numbering:** this milestone was inserted after the post-P2 reviews. The former P3 (query
   engine and server) is now [P4](p4-plan.md) with Phases 31–38; replication and partitions are P5.
 - **Inputs:** the five independent reviews in `docs/reviews/` (2026-11-25),
@@ -61,26 +62,14 @@ the full suite on the 4-vCPU development host); the
 cloud environment's setup script installs `cargo-nextest` and fetches `refs/`, which gained
 RocksDB, arrow-rs, sqlparser-rs, sqllogictest-rs and pgwire.
 
-Proposed:
+Done on 2026-11-26 (row 72): the development process rewritten for delegation
+([process](development-process.md), with a table of what P2 taught us): two-tier definition of
+done, spec size and phase logs, review rules, cut rules, stop rules and the phase-close report,
+model roles, the suggestion box (`docs/suggestions.md`), the ADR lifecycle. The ADR audit (every
+ADR checked against the code, headers and index updated) is in progress.
 
-- **Two-tier definition of done.** Per push: format, clippy, the lint script and the fast test
-  profile. Per work-item or phase close: the full matrix (default, tiny LSM, column-primary, loom,
-  docs). `AGENTS.md` and the process document list both, and include the `NEXDB_STORAGE=column`
-  run that CI has and `AGENTS.md` lacks.
-- **Spec size.** A spec holds the design contract (interfaces, formats, invariants, failure
-  matrix, gates, work items) in about 600 lines; implementation notes go to a separate log file.
-  At most two agent review rounds; a third means the phase is split.
-- **Cut rules** count production lines only, never tests, and a cut that changes an accepted ADR
-  amends that ADR in the same commit.
-- **Human checkpoints an agent cannot waive:** ADR acceptance, the wording of exit criteria, and
-  phase close. Everything else may be delegated; the process document says so.
-- **Model roles:** specs and spec reviews by the strongest available model, implementation by a
-  cheaper one, code review by a model other than the author's.
-- **Agent suggestion box:** `docs/suggestions.md`, where an agent appends friction and
-  improvement ideas about the process, the tooling and the codebase as it works (one dated line
-  each); the user triages it at each phase close, and the retro cites it.
-- **ADR hygiene:** a dated "Amended by" or "Superseded in part by" line at the top of every ADR
-  whose body no longer matches the code (0008, 0009, 0032, 0034, 0038, 0039 at least).
+Remaining:
+
 - **Top-level documents:** the README states the present (status, the thesis as narrowed by ADR
   0035, the real workspace); RFC 0001 gets a "historical" banner.
 - **Raw experiment output** stops going into git (8.8 MB, 1 127 files in P2); the bench bucket
@@ -89,6 +78,9 @@ Proposed:
   PostgreSQL on OLTP, SQLite on embedded use and DuckDB on analytics. The spec defines one small
   workload per comparison on the P2 host, including DuckDB at its default thread count and a
   current DuckDB release; every later phase with a measurement reports the table.
+- **Check commands:** the loom filter and warnings, the empty doctest run
+  ([suggestions](suggestions.md)).
+- **First hosted CI run** after 2026-12-01, with the fast job's duration recorded.
 
 ### Phase 29 — deletion and crate boundaries
 
@@ -107,16 +99,19 @@ Proposed:
   and `run.rs` are split by ownership, not by length.
 - **Test machinery:** `TestHooks`, the `testing` modules, the merge-all oracle and the hot-path
   thread-local counters move behind a `testing` cargo feature.
-- **Facade:** whether an embedding crate (`nexdb`) that hides the internals belongs here or with
-  P4's server is an [open question](#open-questions).
+- **Facade:** the embedding crate (`nexdb`) that hides the internals is built with P4's server,
+  not here (row 71).
 
 ### Phase 30 — self-driving engine and review defects
 
 - **Maintenance driver:** the engine owns GC, flush, compaction and checkpoint scheduling; the
   default configuration has an executor; one shared worker pool woken by work replaces one thread
   per task polling every millisecond.
-- **Errors and logging:** background errors are surfaced, not mapped to idle; structured logging;
-  a fallible `Engine::close`.
+- **Errors and logging:** background errors are surfaced, not mapped to idle; structured logging.
+- **Settle points and close** (moved from the former engine-bounds phase, row 69; P2 row 43(e)):
+  `maintain_storage` tells idle from busy (`CompactStep::Busy`), close does not abandon a
+  multi-step compaction, the bench's settle fix (`1422cae`) moves into the engine, and
+  `Engine::close` is fallible.
 - **Defects from the reviews:**
   - `Engine::create` deletes foreign files in a non-empty directory that is not a database;
   - a retained `Plan` reads the wrong column after drop and re-add of a column;
@@ -142,11 +137,5 @@ the protocol is new and distributed.
 
 ## Open questions
 
-1. **Old Phase 29** (now P4 Phase 32, engine bounds and settle points): do its settle points and
-   close items move into Phase 30 here, since they are part of an engine that runs itself?
-   Proposal: yes for settle points and close; the fd bound, the catch-up bound and the WAL tail
-   trim stay in P4.
-2. **Facade crate:** here or in P4?
-3. **Delegation:** is P3 delegated as P2 was, with the human checkpoints of Phase 28?
-4. **Budget:** the close measurement is one launch of about the cost of a P2 run; under P4's
-   decided limits (row 65) or its own?
+1. **Budget:** the close measurement is one launch of about the cost of a P2 run; under P4's
+   decided limits (row 65) or its own? Until decided, row 65's per-launch limit applies.

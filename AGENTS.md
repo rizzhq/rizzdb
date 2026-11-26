@@ -1,10 +1,18 @@
 # AGENTS.md
 
 - Vision, architecture, invariants: [README.md](README.md)
-- Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md)
+- Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md); current milestone:
+  [docs/p3-plan.md](docs/p3-plan.md) (consolidation), next: [docs/p4-plan.md](docs/p4-plan.md)
 - How work is done (phase cycle, reviews, definition of done): [docs/development-process.md](docs/development-process.md)
-- Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`
-- Phase specs: `docs/specs/` — template in [docs/templates/phase-spec.md](docs/templates/phase-spec.md)
+- Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`. An accepted
+  ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.
+- Phase specs: `docs/specs/` (about 600 lines at most) — template in
+  [docs/templates/phase-spec.md](docs/templates/phase-spec.md); implementation notes and review
+  logs go to `docs/specs/logs/`
+- Decisions taken under delegation: one row each in [docs/p2-decision-log.md](docs/p2-decision-log.md)
+- Noticed friction or an improvement? Append a line to [docs/suggestions.md](docs/suggestions.md).
+- Stop and ask the user before: changing a milestone exit criterion, deferring a safety or
+  resource-bound defect, skipping a required review, spending above the plan's limits.
 - Independent reviews: `docs/reviews/` — do not read existing files there when writing your own
   review unless explicitly asked.
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.sh`)
@@ -15,17 +23,25 @@
 
 Setup (once): `cargo install cargo-nextest --locked`. The toolchain is pinned in `rust-toolchain.toml`.
 
-Before every push (definition of done):
+Before every push (a few minutes; CI runs the same on code pushes):
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/check-disallowed.sh
+cargo nextest run --workspace --profile ci   # leaves out tests of 10 s or more (.config/nextest.toml)
+```
+
+Full checks, at a work item's done gate and at phase close (in CI: the hand-started matrix,
+`gh workflow run ci.yml`):
+
+```bash
 cargo nextest run --workspace
 cargo test --doc --workspace
 RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-NEXDB_LSM_TINY=1 cargo nextest run --workspace   # tiny LSM settings everywhere (CI job lsm-tiny)
+NEXDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
+NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
 ```
 
 Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.

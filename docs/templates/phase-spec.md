@@ -1,7 +1,10 @@
 # Phase N — Title
 
+<!-- At most about 600 lines: the contract, not the diary. See docs/development-process.md. -->
+
 - **Status:** Draft | Approved | Implemented
-- **Plan section:** `docs/prototype-plan.md#phase-n--…`
+- **Log:** `docs/specs/logs/phase-N-log.md` (implementation notes and the review log live there)
+- **Plan section:** `docs/pN-plan.md#phase-n--…`
 - **ADRs:** NNNN, NNNN
 
 ## Goal and exit criteria
@@ -43,23 +46,16 @@ Numbered. Must be empty before the status becomes `Approved`.
 
 Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `Work-Item: phase-N/<#>`.
 
-| # | Item | Acceptance criteria | Depends on | Status | Commits |
-| --- | --- | --- | --- | --- | --- |
-| 1 | | | | Pending | |
+| # | Item | Acceptance criteria | Est. prod / test lines | Depends on | Status | Commits |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | | | | | Pending | |
 
-## Implementation notes
+## Cut rules
 
-Clarifications made during implementation (added by implementation commits).
+What is cut, in which order and at which checkpoint, if the phase runs over. Production lines
+only; a cut that changes an accepted ADR amends it in the same commit.
 
-## Review log
+## Outcome and retro
 
-One row per finding from `/code-review` or human review. Every row needs a resolution before
-the work item becomes `Reviewed`.
-
-| Item | Source | Finding (file:line) | Resolution |
-| --- | --- | --- | --- |
-| | | | |
-
-## Retro
-
-Filled in at phase close.
+Filled in at phase close: what differed from the design; whether CI ran; whether every required
+review happened; estimates against actuals; what the suggestion box holds.

@@ -1,139 +1,230 @@
 # Development Process
 
-How NexDB moves from a roadmap phase to reviewed code on `main`. Most implementation work is done
-by coding agents, so we make the specs explicit enough to implement from without guessing,
-and we review against those specs.
+How NexDB moves from a plan to reviewed code on `main`. Implementation, review and most design
+work are done by coding agents under delegation, so the process has to keep three things true
+without a human reading every line: an independent check exists, the documents say what was
+actually done, and the user decides what only the user can decide.
+
+Revised on 2026-11-26 after the post-P2 reviews (P2 decision log rows 66–72). The section
+[What P2 taught us](#what-p2-taught-us) lists what went wrong and which rule answers it.
 
 ## Documents
 
 | Kind | Location | Purpose | Lifetime |
 | --- | --- | --- | --- |
-| Roadmap / plan | `docs/prototype-plan.md` | Phases, scope, exit criteria | Updated at the end of each phase |
-| Phase spec | `docs/specs/phase-N-<slug>.md` | Detailed design for one phase: interfaces, invariants, formats, test plan, work items | Draft → Approved → Implemented |
-| ADR | `docs/adr/NNNN-<slug>.md` | One architectural decision with context, alternatives and consequences | Immutable once Accepted; replaced by a new ADR, never edited |
-| RFC (later) | `docs/rfcs/NNNN-<slug>.md` | Cross-cutting designs spanning several phases (for example the storage-engine RFC) | Written when a design outgrows one phase spec |
+| Milestone plan | `docs/pN-plan.md` | Phases, scope, exit criteria | Updated at the end of each phase |
+| Phase spec | `docs/specs/phase-N-<slug>.md` | The design contract of one phase | Draft → Approved → Implemented |
+| Phase log | `docs/specs/logs/phase-N-log.md` | Implementation notes, review log, measurements in progress | Appended during the phase |
+| ADR | `docs/adr/NNNN-<slug>.md` | One architectural decision with context, alternatives and consequences | See [ADR lifecycle](#adr-lifecycle) |
+| Decision log | `docs/p2-decision-log.md` (continued for P3 and later, rows numbered through) | Every decision taken under delegation, one row each | Appended |
+| Suggestion box | `docs/suggestions.md` | Friction and improvement ideas noticed by agents | Appended; triaged at phase close |
 
 Specs say *what we are building now*. ADRs say *why we chose it* and outlive the spec. If a
 decision would be painful to reverse, or someone could reasonably ask "why did we do it this
 way?" in six months, it gets an ADR. Local implementation choices stay in the spec or the code.
 
-The P0 design decisions D1–D12 in the prototype plan are recorded as ADR 0001–0012 (status
-`Proposed`). Each one is accepted in the design step of the phase that first depends on it.
+### Spec size
+
+A spec is a contract a reviewer can read in one sitting: goal and exit criteria, interfaces,
+formats, invariants, the failure matrix, gates and work items. It does not prescribe internal
+function decomposition, and it does not hold a diary.
+
+- **About 600 lines at most.** A spec that needs more is two phases.
+- **Implementation notes and the review log go to the phase log,** not the spec. The spec changes
+  after approval only where the contract changes, and such a change is a decision-log row.
+- **Outcome and retro** are a short closing section of the spec (what differed from the design,
+  what to change in this process), written at phase close.
+
+### ADR lifecycle
+
+- Statuses: `Proposed` → `Accepted` → (`Superseded by NNNN` | `Deprecated`).
+- **The body of an accepted ADR is not rewritten.** A reversed decision gets a new ADR and the
+  old one is marked `Superseded by NNNN`.
+- **Anything smaller is an amendment:** a dated entry in the ADR's `Amendments` section saying
+  what changed and where it is recorded, plus a line in the header (`Amended:` or `Superseded in
+  part by:`) so a reader sees it before the body. The index in `docs/adr/README.md` carries the
+  same note.
+- **A cut is an amendment.** When a phase cuts or defers something an accepted ADR decides, the
+  ADR is amended in the same commit as the cut. An ADR never promises what the code does not do.
+- ADRs cite symbols (types, functions, constants), not line numbers.
+
+## Delegation and the user's checkpoints
+
+All phases are delegated: an agent (the coordinator) drafts specs, has them reviewed, implements,
+reviews and closes without waiting for the user. Under delegation the coordinator approves specs
+and accepts ADRs by its own judgment and records each such decision in the decision log.
+
+**The agent stops and asks the user before:**
+
+- a machine larger than the plan's measurement host, spending above the plan's limits, or
+  deleting anything in the cloud project;
+- narrowing, replacing by a proxy, restating or dropping a **milestone exit criterion**;
+- deferring a liveness, data-safety or resource-bound defect to a later milestone;
+- skipping a review this document requires;
+- changing a protocol after its data has been seen.
+
+**The phase-close report** is the user's checkpoint. At each phase close the coordinator sends
+the user one short report and the user reads it after the fact; the next phase may start
+meanwhile. It lists, with links:
+
+- the exit criteria and how each was verified, and by which gate (CI run, or local only);
+- the ADRs accepted or amended in the phase;
+- every decision-log row of the phase that cut scope or accepted a miss;
+- the open suggestion-box entries.
+
+**A milestone close** waits for the user: the criteria verdicts and the next milestone's exit
+criteria are the user's to accept.
+
+## Roles and independence
+
+The author of an artifact does not review it, and the reviewer does not see the author's
+reasoning.
+
+- **Specs and ADRs** are drafted and reviewed by the strongest model available.
+- **Implementation** may use a cheaper model, working from the approved spec.
+- **Code review** is done by a fresh agent on a different model than the one that wrote the code,
+  given the commit range, the spec, the relevant ADRs and the README invariants.
+- **Milestone reviews** are run by several independent reviewers that do not read each other's
+  reports (`docs/reviews/`).
 
 ## Review rounds
 
-Everything that goes to human review (a spec, ADRs, or a work item's code) first goes through
-**one agent review round**:
+Every spec, ADR and work item goes through an agent review round before it counts as approved or
+reviewed:
 
-1. An independent review agent reviews it. "Independent" means a fresh agent that is given
-   the artifact, the spec, the relevant ADRs and the README invariants, but not the author's
-   reasoning or conclusions. For code, this is `/code-review` on the commit range. For specs
-   and ADRs, it is a review agent asked to find gaps, contradictions with ADRs or invariants,
-   ambiguities an implementer would have to guess at, and untestable exit criteria.
-2. The author agent addresses every finding: it fixes the finding, or records why it does not
-   (in the spec's `Review log`, or for ADRs reviewed on their own in
-   `docs/adr/reviews/`).
-3. Only then is the artifact handed to the human reviewer, with a short summary of what the
-   agent round found and changed.
+1. An independent review agent reviews it (see [Roles](#roles-and-independence)). For code this
+   is `/code-review` on the commit range. For specs and ADRs the reviewer looks for gaps,
+   contradictions with ADRs or invariants, ambiguities an implementer would have to guess at,
+   and untestable exit criteria.
+2. The author addresses every finding: it fixes it, or records why not, in the phase log's
+   review log (for ADRs reviewed on their own, in `docs/adr/reviews/`).
 
-One round is the rule. A second agent round is run only if the fixes were substantial
-(for example, a redesigned section or a new algorithm).
+- **Specs: at most two rounds.** A spec that still has blocking design findings after the second
+  round is split, or the open part becomes a spike with its own small spec.
+- **Code: reviewed in batches** of two to four related work items (about 1 000–1 500 production
+  lines), which catches interactions that single-item reviews miss. At least `high`; `ultra` for
+  WAL, recovery, MVCC visibility, compaction swap and on-disk format trust boundaries.
+- **No silent skip.** Every commit range that touches `crates/` has a review-log entry before the
+  phase closes. Skipping a required review is a stop-and-ask.
 
 ## Phase cycle
 
-Every phase in `docs/prototype-plan.md` goes through the same four steps.
-
 ```text
 1. Design ──► 2. Implement ──► 3. Review ──► 4. Close
-   (human + agent)  (agent, per work item)  (agent + human)   (update plan)
-      ▲                    │
-      └── spec gap found ──┘
+      ▲                │
+      └── spec gap ────┘
 ```
 
-### 1. Design and clarification
+### 1. Design
 
 - The agent drafts `docs/specs/phase-N-<slug>.md` from `docs/templates/phase-spec.md` and lists
-  every open question explicitly.
-- Before designing, the agent studies the relevant reference implementations listed in
-  [references.md](references.md) and cites what it used in the spec.
-- We resolve the questions together. Each resolved architectural question becomes an ADR or
-  updates an existing `Proposed` ADR to `Accepted`.
-- The spec ends with **work items**: review-sized slices (usually up to about 500 changed lines),
-  each with acceptance criteria and the tests that prove them.
-- When the draft is ready, it goes through an agent review round (see
-  [Review rounds](#review-rounds)), then human review. Open questions found by either reviewer
-  are added to the spec and resolved like the others.
-- **Gate:** the spec has status `Approved`, has no open questions, and every ADR whose
-  decisions the phase implements is `Accepted`. A spec may rely on individual rules of ADRs
-  that are accepted in later phases; it quotes those rules, and if such an ADR changes, the
-  spec is revisited. The approved spec is committed to `main` before implementation starts.
+  every open question.
+- Before designing, the agent studies the relevant reference implementations in `refs/`
+  ([references.md](references.md)) and cites the files it read. A reference that is not in
+  `refs/` is fetched first; nothing is cited from memory.
+- **Estimates:** work items are sized in production lines, with tests estimated separately. P2's
+  phases landed at two to four times their estimates, so a phase whose estimate exceeds about
+  3 000 production lines is split before it starts.
+- **Cut rules** are written into the spec before implementation: what is cut, in which order,
+  at which checkpoint. They count production lines only, never tests, and a cut follows the ADR
+  rule above.
+- **Gate:** the spec is `Approved` (by the coordinator under delegation), has no open questions,
+  every ADR the phase implements is `Accepted`, and the approved spec is committed to `main`
+  before implementation starts.
 
-### 2. Implementation (agent)
+### 2. Implementation
 
 All work is committed and pushed **directly to `main`**. There are no feature branches or PRs.
-Review happens after the commits land (step 3).
 
-- One work item at a time. Its commits carry the trailer `Work-Item: phase-N/<#>` so that the
-  item's commit range can be found with `git log --grep`.
-- Write the tests first for the item's acceptance criteria, then implement until they pass.
-- Run the full definition-of-done checks **locally before every push**. `main` must stay
-  green. If CI on `main` fails anyway, fixing it is the next commit, before anything else.
-- The agent follows the spec and does not invent architecture. If the spec is wrong,
-  ambiguous or incomplete, the agent stops and raises the question. It does not decide
-  silently. Small clarifications go into the spec under `Implementation notes` in the same
-  commit. Anything architectural goes back to step 1.
-- When the item is done, the agent sets its status in the spec's work-item table to
-  `Implemented` and records the commit range (`<first>..<last>`).
+- One work item at a time. Its commits carry the trailer `Work-Item: phase-N/<#>`. A commit is
+  about 500 changed lines or fewer; a larger one is split unless it is a pure move.
+- Tests first for the item's acceptance criteria, then the implementation.
+- The **per-push checks** run locally before every push (see
+  [Definition of done](#definition-of-done)).
+- The agent follows the spec and does not invent architecture. A wrong, ambiguous or incomplete
+  spec is fixed in the spec (a contract change, logged) or goes back to step 1.
+- Friction with the process, the tooling or the codebase goes into `docs/suggestions.md` as it
+  is noticed, one dated line.
 
-### 3. Review (commits on `main`)
+### 3. Review
 
-Each work item is reviewed as its commit range on `main`, after it lands and before the next
-work item starts.
-
-- **Agent round first** (see [Review rounds](#review-rounds)): run `/code-review` on the
-  item's commit range (at least `high`; use `ultra` for correctness-critical items such as WAL,
-  recovery, MVCC visibility and compaction swap). The agent fixes the findings in follow-up
-  commits with the same `Work-Item` trailer, then asks for human review.
-- **Human review:** check the same range against the spec and invariants, not style.
-  Comments go to the agent in the conversation (or as commit comments on GitHub), each
-  referencing a file and line.
-- **Review log:** every finding, automated or human, gets a row in the spec's `Review log`:
-  source, finding, resolution (fixing commit or reason for not fixing). This replaces PR
-  threads as the record of the review.
-- **Done gate:** CI green on `main`, every review-log row resolved, acceptance criteria
-  ticked. The agent sets the work item's status to `Reviewed`. The next work item starts only
-  after that.
-- Never rewrite history on `main` (no force-push, no amend of pushed commits). Fixes are
-  always new commits.
+- The agent review round runs on the batch's commit range; fixes are follow-up commits with the
+  same trailer. Never rewrite history on `main`.
+- **Done gate for a work item:** the full checks pass, every review-log row is resolved, the
+  acceptance criteria are ticked. The item's status becomes `Reviewed`.
 
 ### 4. Phase close
 
-- Verify the phase **exit criteria** from the plan, including long-running randomized and
-  crash tests.
-- Set the spec status to `Implemented` and record what differed from the design.
-- Tick the milestone in `README.md`. Update `docs/prototype-plan.md` if later phases are
-  affected (scope, estimates, new risks).
-- Write a short retro (a few bullets at the end of the spec) on what to change in this
-  process.
+- Verify the phase's exit criteria, including the long randomized and crash tests, and run the
+  **full CI matrix** (started by hand) on the closing commit.
+- Set the spec to `Implemented`, write the outcome and the retro. The retro answers, at least:
+  did CI run; did any required review not happen; how far off were the estimates; what is in the
+  suggestion box.
+- Update the plan, the README's status and any ADR the phase amended.
+- Send the phase-close report.
 
-## Definition of done (every push to `main`)
+## Definition of done
 
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run` pass.
-- New behavior is covered by tests. Randomized tests print their seed and are reproducible
-  with `NEXDB_SEED`.
-- **Load-sensitive tests** (a test that is new, replaced, or fixed after a failure, whose result
-  depends on timing or machine load): it runs alone at least 200 times under synthetic load that
+Two tiers. The commands are in `AGENTS.md`.
+
+- **Per push:** format, clippy, the lint script and the fast test profile (`ci`), a few minutes.
+  CI runs the same on every code push.
+- **Full, at a work item's done gate and at phase close:** the whole suite in the default,
+  tiny-LSM and column-primary configurations, doctests, loom and warning-free docs. In CI this
+  is the hand-started matrix.
+
+And always:
+
+- **Say which gate a claim rests on.** "Definition of done passed" means CI ran it. If CI did not
+  run (no minutes, an outage), the documents say "local checks only" and the phase-close report
+  repeats it. A gate that cannot be enforced is reported, not assumed.
+- New behavior is covered by tests. Randomized tests print their seed and are reproducible with
+  `NEXDB_SEED`. A test that takes 10 s or more is added to the `ci` profile's exclusion list.
+- **Load-sensitive tests** (new, replaced, or fixed after a failure, with a result that depends
+  on timing or machine load): the test runs alone at least 200 times under synthetic load that
   saturates every core, in both the release and the debug build, plus at least 3 full workspace
-  runs. A failure keeps its seed and state, and its cause is fixed (not hidden by a longer
-  timeout). "N consecutive full workspace runs" is not used as a gate (P2 decision log row 54).
-- Public items have doc comments stating which invariants they uphold (the README's
-  "Non-negotiable invariants" are referenced by number, for example `// Invariant 2`).
+  runs. A failure keeps its seed and state, and its cause is fixed, not hidden by a longer
+  timeout. "N consecutive full workspace runs" is not used as a gate (P2 decision log row 54).
+- Public items have doc comments stating which invariants they uphold (by the README's number).
 - No `unsafe` without an ADR. No new dependency without a note in the commit message.
-- Spec and ADRs are in sync with the code.
+- Spec, ADRs and README are in sync with the code.
+
+## Measurements
+
+- **Targets before data.** Target rules are fixed in the spec before the runs, and a missed gate
+  is recorded and carried, never moved.
+- **Measure the engine as it would be deployed:** background executor, WAL preallocation and GC
+  on, long enough to reach a steady state. A run in another configuration is labelled as such.
+- **Report more than the gate:** the queries and percentiles outside the gate (for example Q1,
+  p99.9, the competitor at its default thread count) are reported beside it, so a gate met by a
+  narrow change is visible as narrow.
+- **Performance gates at milestone close only.** Within a phase, performance is reported against
+  the standing comparison table (PostgreSQL, SQLite, DuckDB); correctness and durability gates
+  apply everywhere.
+- Raw output stays in the bench bucket; the repository gets the results document and a run
+  manifest. Results are compared by a script that fails on inequality, not by eye.
 
 ## Conventions
 
 - Commits: Conventional Commits (`feat(log): …`, `fix(txn): …`, `docs(adr): …`).
 - Documentation language: English. Discussion may happen in Czech.
-- `AGENTS.md` at the repo root is the agent entry point: a short index of where things are.
-  `CLAUDE.md` only imports it. Build and test commands are added to it in Phase 0.
+- `AGENTS.md` at the repo root is the agent entry point: a short index and the commands.
+  `CLAUDE.md` only imports it.
+
+## What P2 taught us
+
+| What happened in P2 | Rule that answers it |
+| --- | --- |
+| CI ran no job for the whole milestone and no document said so | Say which gate a claim rests on; a short CI that fits the free minutes; the full matrix at phase close |
+| Author, reviewer and approver were the same model, and the document still described a human gate | Roles and independence; delegation written down with stop rules and a phase-close report |
+| Specs grew to 2 400–4 000 lines and took three or four review rounds | Spec size; phase log; at most two rounds |
+| A required `ultra` review was skipped without a record | No silent skip; skipping is a stop-and-ask |
+| Line-count cut rules counted tests, so thorough tests cut features (RLE, hard-link export) | Cut rules count production lines only |
+| Cuts left accepted ADRs promising things the code does not do (0038, 0039) | A cut is an amendment, in the same commit |
+| Phases landed at two to four times their estimates | Estimates in production lines; split above about 3 000 |
+| Exit criteria were narrowed or replaced by proxies under delegation | Stop-and-ask on any change to a milestone exit criterion |
+| The headline benchmark ran without executor, GC or checkpoints | Measure the engine as deployed |
+| A criterion was closed by a change shaped to one query | Report more than the gate |
+| References were cited from memory because `refs/` was absent | `refs/` fetched by the environment; nothing cited from memory |
+| Retros discussed measurement mechanics and missed the structural problems | Retro questions; the suggestion box |
+| 8.8 MB of raw benchmark output in git | Raw output stays in the bucket |

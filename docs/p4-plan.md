@@ -38,8 +38,9 @@ database:
   The first phase sets P4's baseline and the targets; later phases report against them.
 - **Order follows D3 and the P2 plan:** query engine first, then server and protocol. Replication
   and partitions move to P5 (the user at the joint review, P2 row 63; [Later (P5)](#later-p5)).
-- **The development process is unchanged:** a spec per phase, one agent review round, the
-  definition of done, an Outcome and a Retro at each close.
+- **The development process** is the one revised on 2026-11-26
+  ([process](development-process.md)): every phase delegated, short specs with phase logs, a
+  two-tier definition of done, the phase-close report.
 
 ## P4 exit criteria (proposals; targets set by the baseline phase)
 
@@ -66,7 +67,7 @@ database:
 | # | Phase | Size | Depends on | Closes |
 | --- | --- | --- | --- | --- |
 | 31 | P4 baseline and query benchmark | M | — | measurement; orders-shaped larger-than-memory run |
-| 32 | Engine bounds and settle points | M | 31 | rows 33(d), 37(d), 42(b), 43(e) |
+| 32 | Engine bounds | M | 31 | rows 33(d), 37(d), 42(b) |
 | 33 | Logical plan and streaming operators | L | 31 | rows 18, 23 (planner fixed cost); row 30(a) |
 | 34 | Read path: the row build and point reads | M | 33 | rows 14(a), 16, 28(f), 43(c) |
 | 35 | Hash join | L | 33 | — |
@@ -96,20 +97,17 @@ database:
   item of Phase 31 or a named item of a later phase.
 - **Targets:** fixed in the spec before the runs (P2 row 6).
 
-### Phase 32 — engine bounds and settle points
+### Phase 32 — engine bounds
 
-The four engine items the P2 review brief lists as liveness and resource bounds. They come
-before the server, which runs one engine for a long time, takes many backups and needs a close
-that settles.
+Three of the four engine items the P2 review brief lists as liveness and resource bounds. They
+come before the server, which runs one engine for a long time and takes many backups. The fourth,
+settle points and a close that settles, moved to [P3 Phase 30](p3-plan.md) (P2 row 69).
 
 - **LSM open-fd bound** (row 33(d)): one fd per run, ≈ 24 per million lines; the 50 M load needs
   a raised `ulimit -n`. An fd cache or coalescing small runs during trivial moves; needs an ADR.
 - **Index-attach catch-up bound** (row 37(d)): the handover bounds rounds, not work, so one
   `maintain()` call can run for minutes under write saturation; bound it by time or queued work,
   then finish under the handover's blocking step.
-- **Settle points** (row 43(e)): `maintain_storage` cannot tell idle from busy
-  (`CompactStep::Busy`), and close abandons a multi-step compaction. The bench's settle fix
-  (`1422cae`) moves into the engine.
 - **WAL tail trim of exported backups** (row 42(b)): one preallocated 4 MiB segment per backup
   without a checkpoint (111 → 190 MB over 20 backups locally); trim a sealed segment to its last
   frame.
@@ -165,8 +163,10 @@ that settles.
 
 ### Phase 37 — server and protocol
 
+- **Facade crate:** an embedding crate (`nexdb`) that hides the engine's internals, built here
+  with the server's session API (P2 row 71).
 - **Server mode:** a standalone process serving one engine, sessions per connection, clean close
-  (Phase 32's settle points), backup through the server (Phase 26). `Session::read_at` and
+  (P3 Phase 30's settle points), backup through the server (Phase 26). `Session::read_at` and
   `Session::sync`, cut in P2 (row 41; P2 row 60), come back here, where the session API is
   needed.
 - **Protocol:** possibly the PostgreSQL wire protocol (P2 plan); the subset and the
@@ -189,7 +189,7 @@ that settles.
 | LSM open-fd bound (needs an ADR) | row 33(d) | 32 |
 | Index-attach catch-up bound | row 37(d) | 32 |
 | WAL tail trim of exported backups | row 42(b) | 32 |
-| Settle points: `CompactStep::Busy`, close abandoning a multi-step compaction | row 43(e) | 32 |
+| Settle points: `CompactStep::Busy`, close abandoning a multi-step compaction | row 43(e) | P3 Phase 30 |
 | Point-read memtable bound | row 43(c) | 34 |
 | Row build of keyed and range reads; point by key | rows 14(a), 16, 28(f) | 34 |
 | Query layer's fixed cost (paced history p50 2.15 ×) | rows 18, 23 | 33 |
