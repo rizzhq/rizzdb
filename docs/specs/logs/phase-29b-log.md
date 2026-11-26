@@ -122,6 +122,86 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   all "no scope its items came from imports" on integration tests' `use nexdb_txn::…` lines
   (fix ii), no other difference changed. Limit kept and documented: a shared helper such as
   `tests/common/mod.rs` is still taken for a crate of its own.
+- **2026-11-26, item 2 (`f09c316` the move, `0c2c729` visibility): `nexdb-column` is
+  `nexdb_lsm::memtable`.** Before it, `b650b14` (item 1's follow-up above): the first version of
+  the move was stopped, not pushed, when the script rejected it, and the coordinator chose to
+  fix the script first.
+  - **The move, `f09c316`.** `git mv` of the six files and of `lib.rs` (as `memtable/mod.rs`,
+    its re-exports unchanged); `pub mod memtable;` in `nexdb-lsm` (not re-exported at the
+    root) with three added `//!` lines in its crate docs. `crate::` in the moved files: 20
+    occurrences on 20 lines, not the spec's 19: 16 code paths, 3 intra-doc links (`delta.rs`,
+    `runs.rs`, `schema.rs`) and one code span in a comment (`view.rs`'s loom model,
+    "`crate::sync` shim"). Import sites: 13, as the spec says: `nexdb-lsm`'s library 4
+    (`flush.rs` 1, `iter.rs` 1, `keylog.rs` 2), its `tests/tree.rs` 1, `nexdb-txn` 8 (`lsm.rs`
+    3 with `EngineConfig`'s `run_merge_policy` field type, `config.rs` 2, `lsm/colscan.rs` 1,
+    `colscan/merge_all.rs` 1, `loom_read_guard/mod.rs` 1); rustfmt re-sorted six of the
+    `use` lines. The trailer has five scoped rewrites (accepted by the coordinator: the spec
+    allows several path-prefix rewrites scoped by glob): `crate::=crate::memtable::` and
+    `nexdb_column::=nexdb_lsm::memtable::` on `crates/nexdb-column/src/*` (the second because
+    the script resolves the moved files' `crate::` imports to absolute crate paths),
+    `nexdb_column::=crate::memtable::@crates/nexdb-lsm/src/*`,
+    `nexdb_column::=nexdb_lsm::memtable::` on `crates/nexdb-lsm/tests/*` and
+    `crates/nexdb-txn/**`. **`scripts/check-move.py f09c316`: MOVE (0.9 s)**, no extra flags.
+    Block map (8): `delta.rs:1-356` (30 items), `log.rs:1-654` (71), `lib.rs:1-4` → `mod.rs`
+    (4), `runs.rs:1-145` (19), `schema.rs:1-26` (5), `sync.rs:1-80` (8), `view.rs:1-985` (56),
+    each to the same lines of `crates/nexdb-lsm/src/memtable/<file>`; and
+    `loom_read_guard/mod.rs:83-132` in place (1 item, through the rustfmt fallback: the
+    re-sorted `use` in the test body). Impl headers 0. Visibility (19, no keyword changed): the
+    15 `pub use` of `mod.rs` and its `oracle`, each "as in the source"; the four
+    `pub(crate) use` of loom's and `std`'s atomics in `sync.rs`. Intra-split imports 0.
+    Modules (12): `pub mod memtable` new; the other 11 (`mod delta` … `mod view`, the inline
+    `oracle`, `tests` ×2, `arena_tests`, `loom_tests`) each replace the same declaration with
+    the same attributes. Module docs: the three `//!` lines. Non-`.rs` files (11): `ci.yml`,
+    `AGENTS.md`, `Cargo.lock`, `Cargo.toml`, `README.md`, `crates/nexdb-column/Cargo.toml`
+    (deleted), the two dependents' `Cargo.toml`, ADR 0026, ADR 0035, the ADR index.
+  - **Files outside `crates/` and why.** `Cargo.toml` (the workspace dependency), `Cargo.lock`
+    (the package and two dependency entries); `AGENTS.md` and `.github/workflows/ci.yml` (the
+    loom command loses `-p nexdb-column`; still 43 tests); the README (six crates; the crate
+    table's `nexdb-lsm` row holds the delta log; the boundary sentence); ADR 0035 (an
+    `Amended:` header line and a dated section: decision 3's crate is `nexdb_lsm::memtable`,
+    the oracle is behind `nexdb-lsm/testing`), the ADR index row; ADR 0026 (a dated one-line
+    note: it names the crate in its context and decision 6; by name, not by path; kept by the
+    coordinator). No other ADR names the crate. Unchanged, checked: `scripts/count-lines.sh`
+    (it finds crates by directory and lists no `nexdb-column` path; `memtable/delta.rs` counts
+    as production, as before), `scripts/check-disallowed.sh` (no rule names the crate's
+    paths; the `crates/*/src` rules cover the new paths as they covered the old),
+    `.config/nextest.toml` (none of the 14 test names is listed), the process document (its
+    text has no loom command). Inside `crates/`, beyond the moves: `nexdb-lsm`'s
+    `Cargo.toml` (description; the loom and `testing` comments name the delta log and its
+    oracle) and `nexdb-txn`'s (`testing` no longer names `nexdb-column/testing`; `nexdb-lsm/testing`
+    was already there). No dependency was added: `nexdb-lsm` already had `nexdb-core`,
+    `loom` under `cfg(loom)`, `nexdb-model`, `proptest` and its self dev-dependency with
+    `testing`. No `proptest-regressions` existed.
+  - **Visibility, `0c2c729`.** The 53 `pub(crate)` of `log.rs` (15), `runs.rs` (9), `sync.rs`
+    (2) and `view.rs` (27) are `pub(super)`: `memtable` for items of a direct child, and for
+    the 10 inside `view.rs`'s `pub(super) mod tests`, `memtable::view` (nothing outside that
+    file uses them). No `nexdb-lsm` code outside `memtable` uses any of the 53 (it compiles).
+    Proof that only the keyword changed: a script over `git diff -U0 0c2c729^ 0c2c729` pairs
+    each removed line with its added line and checks that replacing `pub(crate)` by
+    `pub(super)` gives it: "visibility-only: 53 lines, 53 `pub(crate)` -> `pub(super)`" in the
+    four files, nothing else. `check-move.py 0c2c729` also prints MOVE (narrowing only).
+  - **`cfg!(any(test, loom))` page sizes.** `ROW_PAGE_WORDS` and `NODE_SLOTS` (`log.rs`) size
+    only the `RowSet` a `DeltaWriter` owns. No `nexdb-lsm` unit test under `src/` outside
+    `memtable` builds a `DeltaWriter` (none names it); `keylog.rs`'s unit and loom tests build
+    an `ArenaWriter`, which does not use them; `tests/tree.rs` builds one, but an integration
+    test links the library built without `cfg(test)`. Nothing changed.
+  - **Test names.** `cargo nextest list --workspace` before (`3a35b20`) and after: 1 335 both;
+    the 14 `nexdb-column …` tests are `nexdb-lsm memtable::…` (3 `delta::tests`, 1
+    `log::arena_tests`, 10 `view::tests`), and with that mapping the lists are equal: 0 lost,
+    0 new. After `0c2c729` the list is unchanged. Loom: 43 (nexdb-lsm 3, nexdb-txn 40) after
+    each commit.
+  - **Line count** (`count-lines.sh`, production / support / test). Before: `nexdb-column`
+    1 040 / 0 / 684, `nexdb-lsm` 8 237 / 0 / 7 344, total 57 242 / 2 821 / 68 776. After both
+    commits: `nexdb-lsm` 9 278 / 0 / 8 028, total 57 243 / 2 821 / 68 776. Production +1 (the
+    `pub mod memtable;` line); tests unchanged.
+  - **Checks, local only.** On each of `b650b14`, `f09c316` and `0c2c729`: fmt, clippy
+    (`--all-targets`; `--lib --bins`), `check-disallowed.sh`, `cargo nextest run --workspace
+    --profile ci --no-fail-fast` (1 279 run; on `f09c316` `eshop_paced_analytics_skips_above_its_capacity`
+    failed once and passed alone, the known load-sensitive test; otherwise all passed);
+    `check-scripts.sh` on `b650b14`. On `f09c316` and `0c2c729` also: the loom command (43,
+    `-D warnings`), release clippy, both documentation builds with `-D warnings`, `cargo test
+    --doc --workspace`, `check-bench-plain.sh` (11 commands), `cargo tree -e features,no-dev
+    … | grep -c 'testing\|verify'` = 0.
 
 ## Review log
 

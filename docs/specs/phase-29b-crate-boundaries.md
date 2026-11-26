@@ -228,7 +228,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `scripts/check-move.py` and its fixtures; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
-| 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Pending | |
+| 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Implemented | `f09c316`, `0c2c729` (script fix `b650b14`) |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Pending | |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Pending | |
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Pending | |
