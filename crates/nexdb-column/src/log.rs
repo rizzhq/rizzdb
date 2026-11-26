@@ -116,8 +116,8 @@ fn row_bit(row: u64) -> usize {
 }
 
 impl RowSet {
-    /// Adds `row`; returns whether it was absent (writer only: exact for the writer).
-    fn insert(&mut self, row: u64) -> bool {
+    /// Adds `row` (writer only).
+    fn insert(&mut self, row: u64) {
         if self.root.is_none() {
             self.root = Some(RowNode::Inner(RowNode::inner()));
             self.height = 1;
@@ -152,12 +152,7 @@ impl RowSet {
         let RowNode::Page(words) = node else {
             unreachable!("pages below the inner nodes")
         };
-        let b = row_bit(row);
-        let absent = !bit(&words[..], b);
-        if absent {
-            set_bit(&words[..], b);
-        }
-        absent
+        set_bit(&words[..], row_bit(row));
     }
 
     /// Whether `row` may have an entry (see the publication rule). O(height), in any order.
