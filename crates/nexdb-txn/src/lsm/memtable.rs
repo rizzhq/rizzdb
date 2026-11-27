@@ -117,15 +117,13 @@ impl Sources<MemRoot, Frozen, Version> {
     /// `Arc` is not a receiver type): the root itself as the hold, the memtables' row roots in
     /// the order the scan reads them (active, then frozen newest first) and the version.
     pub(super) fn column_scan_input(root: crate::sync::Arc<Self>) -> ColumnScanInput {
-        let mems = std::iter::once(root.mem.rows.clone())
-            .chain(root.frozen.iter().map(|f| f.mem.rows.clone()))
-            .collect();
-        let version = root.version.clone();
-        ColumnScanInput {
-            hold: Box::new(root),
-            mems,
-            version,
-        }
+        ColumnScanInput::new(root, |root| {
+            let mems = std::iter::once(root.mem.rows.clone())
+                .chain(root.frozen.iter().map(|f| f.mem.rows.clone()))
+                .collect();
+            let version = root.version.clone();
+            (mems, version)
+        })
     }
 
     pub(super) fn row_mems(&self) -> Vec<Mem<'_>> {
