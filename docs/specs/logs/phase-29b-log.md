@@ -1651,3 +1651,34 @@ reviewer: the full checks.
 | 8 | item 8 review, 7–8 (nit) | ADR 0024's amendment does not say that a per-use justification is no longer demanded, and omits `TableProbe::lsm` from the places that name `LsmAuthority` | Fixed in `58ea375` |
 | 5 | item 8 review, 9 (nit) | `MergeAllScan::new` is `pub` with no caller outside the crate | Fixed in `1695172` |
 | 8 | item 8 review, 10 (nit) | `LsmHooks` repeats `trees` and `flush_oldest` of `LsmStorage` | Accepted: `lsm_flush` reached `flush_oldest` through the probe before; collapsing the two is not a forwarding change |
+
+Code review, batch 3 (items 6 and 7; fresh agent at `ultra`, 2026-11-27, code at `eb0206a`;
+local checks only): **no blocking finding; the move and split commits change no behaviour**
+by both tools and by the reviewer's own token-level comparison (`29ab08f`: 222 items before,
+223 after, the extra one a repeated `impl IndexWriter` header; all 29 added visibility
+keywords needed, each removed alone breaks a build; imports keep `crate::sync` against `std`;
+`ff2c632`: 61 items each side). **Q4's MIR verdict is confirmed independently of the rule
+that had no fixture (rows 101 and 102):** in the ten `query` tests `count`, `sum`, `min`,
+`max` and `avg` are bare calls resolved by one file-level `use`, before to
+`nexdb_core::query`, after to the root glob of `ast`, whose `agg_builders!` text is
+byte-identical. The reviewer's verdicts at `eb0206a`: `29ab08f`, `ff2c632` MOVE and EQUAL;
+`03c08b9`, `e59ccf2` MOVE and EQUAL with `--no-mir-inline`; the cut `1ce790d` EQUAL (156
+items each side, one path changed). Public API (rustdoc item lists): `nexdb-txn`, `nexdb-lsm`,
+`nexdb-log` unchanged; nothing exported beyond the spec. Test names: 1 335 → 1 336, every
+difference explained. Loom 43, no model or query crate in the loom build. The `code-review`
+skill at `max` again made one pass; its 13 findings were reproduced by the reviewer. Not run
+by the reviewer: the full tier; `check-mir` with inlining on for the two cross-crate moves.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 1 | batch 3, 1 (major) | **Both tools accept a behaviour change**: the resolver they share ignores `cfg` on `use` lines and cannot see macro-made items, so a `cfg`-gated re-export beside a macro-made item of the same name resolves to the moved item (variant A: caught only by release with inlining; variant B, `cfg(loom)`: caught by nothing). `e59ccf2` does not have the shape | To fix before 29c's first move: both tools fail closed (a `use` under a `cfg`, or a module with a module-level macro invocation or `include!`, makes the name unresolved); both variants are must-fail fixtures; a move between crates is also run in release **with** inlining and every difference there is explained in the log (decision row at phase close) |
+| 1 | batch 3, 2 (minor) | `check-move.py` alone prints MOVE when a macro-made item shadows a glob re-export (`check-mir`: NOT EQUAL) | To fix with 1 |
+| 7 | batch 3, 3 (minor) | The spec's item 7 row still says the MIR verdicts are pending | To fix: the row names the verdicts and the tool commit |
+| 1 | batch 3, 4 (minor) | Seven more `check-move.py` gaps (a path in an `impl` member whose head also starts the header's path; a brace-group `use` in a function body; `&'a mut T`; a method between two `impl super::Guard` blocks; a comma in a `macro_rules!` matcher; a prelude-named variant through a glob; another edition through an in-place edit); `check-mir` reports the first five | To fix: a–e with fixtures; f is a compile error (no change); g documented as a limit |
+| 1 | batch 3, 5 (minor) | `check-move.py` prints NOT A MOVE for a correct commit that combines a re-exported module move with an item moved inside another crate (`check_rewrites()` runs before partners exist) | To fix |
+| 1 | batch 3, 6 (minor) | `check_mir.py` masks changed text in a format template that also holds a path | To fix: only header and length bytes are masked |
+| 7 | batch 3, 7 (minor) | `tests/seed` is outside two lint lists of `check-disallowed.sh` and the dirty check of `crash-campaign.sh` that covered its code as `tests/model/src/seed.rs` | To fix: added to the three lists |
+| 7 | batch 3, 8 (nit) | The new model-use lint misses a use between two `'"'` char literals and after a multi-line string's closing quote | Accepted: contrived; the lint guards against an ordinary import |
+| 7 | batch 3, 9 (nit) | `AGENTS.md`'s `for` loop over the single-crate checks returns the last status only | To fix: chained with `&&` |
+| 7 | batch 3, 10 (nit) | `nexdb-query/src/ast.rs`'s module doc still describes result sets and "evaluation elsewhere" | To fix (a doc cut) |
+| 7 | batch 3, 11 (nit) | `1ce790d`'s message says the script "refuses to check" the file; it reports six differences, all consistent with a re-homing | Recorded here; the message stands |
