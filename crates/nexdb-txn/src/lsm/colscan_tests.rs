@@ -383,6 +383,41 @@ fn run_history_with(
     }
 }
 
+/// Phase 30a item 19: no published root offers one sequence at one timestamp from two
+/// sources, so the scan's choice on a tie is free; a debug assertion pins it. An input built
+/// by hand that offers the active memtable twice trips it.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "two scan sources offer")]
+fn two_sources_offering_one_entry_are_an_engine_bug() {
+    let mut h = H::new(4, 8);
+    h.insert(0..3);
+    let input = nexdb_lsm::colscan::ColumnScanInput::new(h.f.lsm.load(), |root| {
+        let twice = vec![root.mem.rows.clone(), root.mem.rows.clone()];
+        (twice, root.version.clone())
+    });
+    let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], None).unwrap();
+    let mut s = nexdb_lsm::colscan::LsmColumnScan::new(
+        input,
+        ts(h.now),
+        &h.f.lsm.schema().format,
+        &h.f.def,
+        &positions,
+        None,
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let mut rows = 0;
+    loop {
+        let chunk = s.next_chunk(8).unwrap();
+        rows += chunk.batch.rows().len();
+        if !chunk.more {
+            break;
+        }
+    }
+    panic!("the scan chose a source on a tie and returned {rows} rows");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 16,
