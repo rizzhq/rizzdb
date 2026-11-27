@@ -1075,6 +1075,174 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   - **For the reviewer:** the item → file placements beyond the table and the readings of it
     (above, commit 1), the 29 visibility keywords, the two `cfg`-gated globs, and the parent's
     test-gated imports.
+- **2026-11-27, item 7 (M4: the query AST → `nexdb-query`, Q1–Q5; the single-crate checks).**
+  Commits, in order: `deaed48` (script fix), `03c08b9` (Q1, move), `1ce790d` (Q2, cut), `be79935`
+  (Q3, cut), `18936b3` (the schema-test cut), `c402add` (a one-line cut), `68dc1a2` (Q5's
+  re-export, cut), `e59ccf2` (Q4 with Q5's import sites, move), then `af87405` (CI and docs:
+  the single-crate checks). Pushes: `deaed48` to `68dc1a2` reached `origin/main` inside the
+  scripts agent's push of `c78c10a`, not by me, and before Q1's MIR verdict; `e59ccf2` and
+  `af87405` reached it the same way before Q4's (decision 102). I pushed nothing. All checks below are local
+  checks only.
+  - **Site counts against the spec.** Q1: 41 unit-test sites under `crates/*/src` (core 12, log
+    10, lsm 7, query 3, txn 9 lines; counted as in the spec, one per line) and 8 in
+    `nexdb-lsm/tests`, as the spec says. Q5: 47 import sites (`nexdb-bench` 16, `nexdb-query`
+    26, the model 4, `nexdb-txn/tests/common` 1), as the spec says, plus `nexdb-core`'s own 2
+    (`error.rs`'s field path, rewritten in Q2; `schema.rs`'s test, the cut).
+  - **`deaed48`, `check-move.py`: a module that becomes a crate of its own.** The script
+    crashed on Q1: the removed `mod seed`'s rewrite target is a crate root, an empty module
+    path. It also matched `Move-Allow-Pub:` against `nexdb_seed as seed` instead of the alias.
+    Fixed, with three fixtures (one must pass, two must fail). The verdicts on the earlier
+    moves are unchanged.
+  - **Q1, `03c08b9`, a move.** `tests/model/src/seed.rs` → `tests/seed/src/lib.rs` (`git mv`,
+    unchanged): the new member `nexdb-seed` (dependencies `proptest`, `rand`). The 49 sites
+    are rewritten `nexdb_model::seed::` → `nexdb_seed::`. `nexdb-core` and `nexdb-lsm` replace
+    the `nexdb-model` dev-dependency by `nexdb-seed`, which ends core's test cycle with the
+    model. `nexdb-log`, `-txn` and `-query` add `nexdb-seed`. The model says `pub use
+    nexdb_seed as seed;` in place of `pub mod seed;`. The other integration tests are
+    unchanged and keep `nexdb_model::seed`. `count-lines.sh` counts only `crates/`, so the
+    seed crate is not counted, and no list changes.
+    `scripts/check-move.py 03c08b9` (the version of `c78c10a`): **MOVE (.rs only); 9 other
+    files to read (5.8 s)**. Trailers: `Move-Rewrites: nexdb_model::seed::=nexdb_seed::` (49
+    in the text, 44 resolved paths) and `Move-Allow-Pub: seed` (the re-export keeps the public
+    path that `pub mod seed` had). Block map (1): `tests/model/src/seed.rs:1-97` →
+    `tests/seed/src/lib.rs:1-97` (14 items). Visibility (1): `pub use nexdb_seed as seed`.
+    Modules (1): `mod tests` inline, as before. `Cargo.toml` changes 12, all listed by the
+    script: the members, the workspace dependency, and the dev-dependencies above.
+    **MIR, `scripts/check-mir.sh 03c08b9 --no-mir-inline`:** NOT EQUAL with the version of
+    `645c4f9` (64 differences, every one `seed::X` against `nexdb_seed::X`). With `a935340` it
+    is NOT EQUAL with 5: the path map finds no `mod` for `nexdb_model::seed`, now a crate root;
+    and `const nexdb_seed::SEED_VAR` against an unqualified `const SEED_VAR` in all four
+    configurations. Every function body is equal. Both are the "module becomes a crate root"
+    shape and are handed to the scripts agent; **verdict pending its fix.**
+  - **Q2, `1ce790d`, a cut (re-homing inside core).** The four `From<…> for Value` impls go to
+    `value.rs` after `impl Value`. `AccessPath` goes to `error.rs` after `Error`; the field of
+    `Error::AccessPathUnavailable` reads `crate::error::AccessPath`, a path rewrite. The new
+    `pub mod result` (`result.rs`) holds `ResultSet`, `RowView`, `Rows`, `DEBUG_ROWS`, their
+    impls and `result_tests`, unchanged, with a one-line module doc and four imports.
+    `query.rs` re-exports `AccessPath` and the three result types until Q4, and loses the two
+    imports only those types used. **Why a cut:** `query.rs` holds `macro_rules!` (the
+    builders), and `check-move.py` fails hard on any split of such a file. Its run gives NOT A
+    MOVE with 6 differences: the macro hard fail; the 4 re-export lines (each names the
+    item's new home, where the source scope had the item itself); and `result_tests`' `use
+    super::*` (its parent module is now `result`). Block map (4): `query.rs:230-241` →
+    `error.rs:297-308` (1 item); `662-898` → `result.rs:9-245` (25); `995-1196` →
+    `result.rs:254-455` (14); `99-119` → `value.rs:199-219` (4). Impl headers 10, all
+    "moved". **MIR (`check-mir.sh 1ce790d`, release with inlining, one crate): EQUAL (3 729
+    items in 1 crate × 4 configurations)**, path map 19 (`AccessPath` → `error`; 5 items and
+    13 tests → `result`), 41 bodies of re-homed `impl` blocks, 45 s.
+  - **Q3, `be79935`, a cut.** `nexdb-txn` takes `nexdb-model` as a
+    `[target.'cfg(not(loom))'.dev-dependencies]` entry. The new `check-disallowed.sh` rule:
+    the word `nexdb_model` in code (comments and strings are not code) under `crates/*/src`,
+    outside `nexdb-bench/src`, test code included. Its fixture is `tests/fixtures/model/uses.rs`
+    (6 of 6 flagged); 159 files are checked and none fails. The loom command, run after:
+    43 tests (`nexdb-lsm` 3, `nexdb-txn` 40), all passed, and the build compiles no model.
+    `check-scripts.sh` passes (shellcheck run).
+  - **The schema-test cut, `18936b3`** (the spec's Q4 cut, listed here). `schema.rs`'s
+    `evolve_conform_and_slot` loses its last block, 16 lines: `use crate::query::Query`, the
+    `bind` closure, `d5` and three assertions. That block becomes
+    `query::tests::names_bind_to_live_slots`, which builds the same definitions: the schema
+    test's three-column `items`; add `n` Int64 NOT NULL with default 9 at 4, version 2; rename
+    column 1 to `cat` at 5, version 3; drop it at 6, version 4; add `cat` Text nullable with
+    default Null at 7, version 5. It makes the same three assertions. It moved with the AST in
+    Q4 and is now `nexdb-query`'s `ast::tests::names_bind_to_live_slots`.
+    `evolve_conform_and_slot` keeps everything else, including `d4.evolve(&reuse, …).is_ok()`.
+  - **`c402add`, a one-line cut, not in the spec's table.** `explain`'s signature named
+    `&nexdb_core::query::Query` while the crate docs' example names `nexdb_core::query::{…}`.
+    After the move these need `crate::` (or nothing) and `nexdb_query::`, and one path rewrite
+    per file cannot give both. The signature now names `Query` through a `use` line, which Q4
+    removes when `pub use ast::*` supplies the name.
+  - **`68dc1a2`, Q5's re-export, a cut.** Added text cannot be part of a move commit (the
+    "existing destinations" rule). The model re-exports the AST at its root: `Agg`, `AggFunc`,
+    `BoundAgg`, `BoundExpr`, `BoundQuery`, `CmpOp`, `Expr`, `Order`, `Query`, `avg`, `col`,
+    `count`, `count_star`, `lit`, `max`, `min`, `sum`. It does so from `nexdb_core::query`
+    until Q4 rewrites the path. `nexdb-txn/tests/common` imports `nexdb_model::Query`.
+    **Interpretation:** "re-exports the AST" is read as the AST items listed in Q4, at the
+    model's root (the model's own `query` module is its evaluator); `AccessPath` and the
+    result types are not re-exported.
+  - **Q4 (with Q5's import sites), `e59ccf2`, a move.** I did not split Q4 and Q5 into
+    separate compilable commits: `nexdb_core::query` cannot remain once the file has moved,
+    since core cannot depend on the query crate. So the move commit holds the import-site
+    rewrites, under the "existing destinations" rule. `git mv` of
+    `crates/nexdb-core/src/query.rs` → `crates/nexdb-query/src/ast.rs`; its `crate::` paths
+    become `nexdb_core::` (11). Core drops `pub mod query`. `nexdb-query`'s `lib.rs` gains
+    `mod ast;` and `pub use ast::*;` and loses `c402add`'s `use` line; its doc example reads
+    `nexdb_query::`. The 6 module sites become `crate::`; `nexdb-query/tests` (18), the bench
+    (16) and the model (5, the re-export included) become `nexdb_query::`. The model gains a
+    normal dependency on `nexdb-query`. README: the crate table (core: query results;
+    query: the AST and binder; the model: evaluates and re-exports the AST; a new
+    `tests/seed` row) and the architecture sentence. `Cargo.toml` descriptions of
+    `nexdb-core`, `nexdb-query` and the model. No ADR cites `query.rs` (searched).
+    **`scripts/check-move.py e59ccf2` (the version of `c78c10a`, the scripts agent's
+    re-export rules): MOVE (.rs only); 5 other files to read (3.8 s)**, no flags. Trailer
+    `Move-Rewrites:`, 10 rewrites, each a path prefix scoped to its files:
+    `crate::=nexdb_core::@crates/nexdb-query/src/ast.rs` (11 in the text, 13 resolved);
+    `nexdb_core::query::=crate::@…/src/exec.rs` (2, 4), `exec_kernel_tests.rs` (1, 0),
+    `facets.rs` (1, 0), `kernels.rs` (1, 2), `plan.rs` (1, 0);
+    `nexdb_core::query::=nexdb_query::@crates/nexdb-query/src/lib.rs` (2, 12),
+    `@crates/nexdb-query/tests/*` (18, 70), `@crates/nexdb-bench/**` (16, 16),
+    `@tests/model/**` (5, 10). Block map (2): `nexdb-core/src/query.rs:1-769` →
+    `nexdb-query/src/ast.rs:1-769` (54 items); `nexdb-query/tests/differential.rs:654-740` in
+    place (1 item, through the rustfmt fallback: `forced_table_columns_at_visible_ts_is_covered`,
+    whose `use` group rustfmt rewrapped). Impl headers 0. **Visibility (5):** `ast.rs`'s `pub
+    use nexdb_core::error::AccessPath` and `pub use nexdb_core::result::{ResultSet, RowView,
+    Rows}` (as in the source), and `lib.rs`'s `pub use ast::*` (as in the source: `pub mod
+    query`'s items were public). These are `nexdb-query`'s new public API; no
+    `Move-Allow-Pub:` was needed. Intra-split imports (1): `use ast::*`, "glob of the moved
+    module `nexdb_core::query`". Modules (2): `mod tests` inline as before; new `mod ast`
+    (private). `Cargo.toml` changes (1): the model's dependency on `nexdb-query`. Non-`.rs`
+    (5): `Cargo.lock`, README, three `Cargo.toml`. Before `c78c10a` the script reported 295
+    differences (rebinding through the root re-export, rewrite targets, the two globs). I
+    proposed rules for these; the scripts agent implemented them in `c78c10a`, and my own
+    draft was not committed.
+    **MIR, `scripts/check-mir.sh e59ccf2 --no-mir-inline` (the version of `a935340`, 863 s):
+    NOT EQUAL, 52 differences, all of four tool kinds:** (1) the macro-made builders `sum`,
+    `max`, `min`, `avg`, `count` print as `nexdb_query::ast::X` before and as rustc's visible
+    path `nexdb_query::X` after; (2) in `Query::bind`, the closure type of
+    `TableDef::live_columns` prints as `{closure}` within core and with its def path from
+    another crate; (3) nexdb-bench's `experiments` test holds `CARGO_BIN_EXE_nexdb-memory`,
+    whose before/after target paths differ in length; (4) the path map finds no `mod` for
+    `nexdb_core::query` (renamed `ast` in another crate). Path map: 17 items and 5 tests
+    `nexdb_core::query` → `nexdb_query::ast`. **Verdict pending the scripts agent's fix.**
+  - **After the item:** `grep -rn "nexdb_core::query\|core::query" crates tests` is empty, and
+    `nexdb_core` has no `query` module.
+  - **The single-crate checks** (the spec's "Consequences"): `cargo check -p <crate>
+    --all-targets` for `nexdb-log`, `nexdb-lsm`, `nexdb-txn`, `nexdb-model`, each alone, in
+    `AGENTS.md`'s full tier, `docs/development-process.md`'s full tier and `ci.yml`'s `full`
+    job. On `e59ccf2` all four pass with 0 warnings (11, 7, 11 and 6 s warm).
+  - **The fast profile** (`cargo nextest run --workspace --profile ci --no-fail-fast`, warm
+    builds, 4 cores): before (`22bff7d`) 1 279 run in 223.5 s; after (`e59ccf2`'s code) 1 280
+    run in 210.1 s. Both runs failed only `eshop_paced_analytics_skips_above_its_capacity`,
+    the known load-sensitive test, which passed when run alone. The cold build time was not
+    measured.
+  - **Test names** (`cargo nextest list --workspace`): 1 335 before, 1 336 after. Moved
+    (renamed paths): `nexdb-core query::result_tests::{debug_prints_logical_rows,
+    equality_is_logical, new_checks_column_types, new_checks_the_column_count,
+    new_drops_empty_batches, row_views_cross_boundaries}` → `nexdb-core result::result_tests::…`
+    (Q2); `nexdb-core query::tests::{binding_checks_names_and_types,
+    column_comparisons_are_normalized}` → `nexdb-query ast::tests::…` (Q4);
+    `nexdb-model seed::tests::{fixed_seeds_ignore_the_master_of_a_run,
+    splitmix_is_deterministic_and_mixes}` → `nexdb-seed tests::…` (Q1). New:
+    `nexdb-query ast::tests::names_bind_to_live_slots` (the cut;
+    `schema::tests::evolve_conform_and_slot` stays). None was deleted.
+    `.config/nextest.toml` names no moved test.
+  - **Line count** (`count-lines.sh`, production / support / test): before 57 694 / 2 827 /
+    68 757. Q1 57 694 / 2 827 / 68 756 (−1 test: rustfmt joined a line of `kernels.rs` after
+    the shorter path). Q2 57 699 (+5: `pub mod result`, `result.rs`'s four imports, two
+    re-export lines, minus two imports). Q3 unchanged. The schema cut 68 795 (+39 test). In
+    `c402add`, 57 700 (+1 `use`). Q4 57 700 / 2 827 / 68 793 (−2 test: the rustfmt rewrap in
+    `differential.rs`). **For the item: production +6 (estimate +50), test +36 (estimate
+    +30), support 0.** Per crate after: `nexdb-core` 2 884 / 0 / 2 766, `nexdb-query` 3 079 /
+    0 / 4 837.
+  - **Checks on `e59ccf2`'s code, local only.** fmt; clippy `--all-targets` and `--lib --bins`
+    (`-D warnings`); `check-disallowed.sh`; `cargo nextest run --workspace --no-fail-fast`
+    (default profile): 1 336 of 1 336 passed. `cargo test --doc --workspace` passed (the
+    crate example of `nexdb-query` now reads `nexdb_query::`). Release clippy `--all-targets
+    -D warnings` is clean. Both documentation builds with `-D warnings` pass. The loom
+    command: 43 passed (3 + 40), and no `nexdb-model` or `nexdb-query` is compiled.
+    `check-bench-plain.sh` ok (11 commands); the four single-crate checks pass. On
+    `68dc1a2`, in a worktree, all per-push checks pass (nextest `ci` 1 280 of 1 280).
+    `check-scripts.sh` passes on `deaed48` and `be79935`. **Not run:** `NEXDB_LSM_TINY=1` and
+    `NEXDB_STORAGE=column` full runs, and the crash campaign (batch gate).
 
 ## Review log
 
