@@ -15,7 +15,8 @@ depth-0 `;` or matching `}`; outer attributes and doc comments attach to the ite
 plain comments too unless a blank line separates them). `impl` blocks and inline `mod` blocks
 are split again into their members, so a method can leave the middle of an `impl` block and an
 inline module can become a file. Each item is compared as a token stream with visibility
-keywords taken out (they are compared on their own) and a `,` before `)`, `]` or `}` removed.
+keywords taken out (they are compared on their own) and a `,` before `)`, `]` or `}` removed
+(not inside a macro invocation, whose input is its tokens).
 
 The rules (the spec's table):
 - Same file before and after (or a rename): items are aligned; what is not aligned is removed
@@ -65,7 +66,9 @@ Rules added after the `ultra` review of items 1-3 (Phase 29b log, its review tab
   through workspace modules (cycles of `use super::*` and `pub use child::*` included). It fails
   if the name resolves to a different path (after the rewrites and the moves of the commit), or
   resolved to a definite path before and now only through a glob of an outside module, or not at
-  all. A bare upper-case name that resolved before and does not now is reported as a constant
+  all (a name that resolved only through such a glob may now resolve to nothing the script
+  reads when it is a prelude name, a primitive or an extern crate's path head: a pure move out
+  of a file with `use std::sync::atomic::*`). A bare upper-case name that resolved before and does not now is reported as a constant
   pattern that would become a binding.
 - Code leaving the build: every destination `.rs` file must be reachable from its crate root
   through `mod` lines of the new tree; each matched item's effective `cfg` (the `cfg` of the
@@ -84,9 +87,13 @@ Rules added after the `ultra` review of items 1-3 (Phase 29b log, its review tab
   applications is printed; a rewrite applied zero times fails.
 - Files that are not Rust source: the verdict becomes `MOVE (.rs only); N other files to read`;
   `Cargo.toml` changes to `[features]`, dependencies, `[lib]`, `[[bin]]`, `[[test]]` and
-  `[workspace]` are listed under their own heading; a change to `.cargo/config*`,
-  `rust-toolchain*` or `rustfmt.toml`, or to a file an `include!`, `include_str!`,
-  `include_bytes!` or a non-`.rs` `#[path]` names, fails.
+  `[workspace]` are listed under their own heading; a change to `package.edition`,
+  `package.rust-version`, `package.build`, `[profile.*]`, `[lints]` (or `[workspace.package]`'s
+  `edition` and `rust-version`, `[workspace.lints]`) fails, inherited values compared by what
+  they inherit; a file moved into another package needs the same effective `edition` there (and
+  into a package the commit creates, the same `rust-version`, `build` and `[lints]`); a change
+  to `.cargo/config*`, `rust-toolchain*` or `rustfmt.toml`, or to a file an `include!`,
+  `include_str!`, `include_bytes!` or a non-`.rs` `#[path]` names, fails too.
 - Re-exports "as in the source" and the ceiling compare effective reach: the visibility of
   every enclosing module's declaration narrows an item's own.
 - A new visible `mod` line that replaces nothing is listed under visibility and held to the
@@ -747,10 +754,18 @@ def norm_commas(strs):
     """Token strings without a `,` before `)`, `]` or `}`, except the comma of a one-element
     tuple (expression, pattern or type): `(x,)` is not `(x)`. A `(` after an identifier that is
     not a keyword, or after `>`, `)`, `]` or `!`, opens arguments, where the comma is
-    insignificant (`f(x,)` is `f(x)`)."""
-    out = []
+    insignificant (`f(x,)` is `f(x)`). Inside a macro invocation (`name!(...)`, `[...]`,
+    `{...}`) every comma is kept: the macro sees its tokens (`stringify!(a,)` is `"a,"`)."""
+    out, stack = [], []  # stack: for each open bracket, whether it is (in) a macro's input
     for k, x in enumerate(strs):
-        if x == ",":
+        if x in ("(", "[", "{"):
+            mac = k >= 2 and strs[k - 1] == "!" and \
+                re.match(r"^(?:r#)?[^\W\d]\w*$", strs[k - 2]) is not None and \
+                strs[k - 2] not in KEYWORDS
+            stack.append(mac or (bool(stack) and stack[-1]))
+        elif x in (")", "]", "}") and stack:
+            stack.pop()
+        if x == "," and not (stack and stack[-1]):
             j = k + 1
             while j < len(strs) and strs[j].startswith(("//", "/*")):
                 j += 1
@@ -2141,11 +2156,38 @@ class Check:
             if path in self.included:
                 how, by = self.included[path]
                 self.r.fail(f"{path} is named by `{how}` ({by}); its change is not checked")
+        roots = (_toml(self.repo.show(self.parent, "Cargo.toml")),
+                 _toml(self.repo.show(self.rev, "Cargo.toml")))
         for path in sorted(set(self.nonrs)):
             if path.rsplit("/", 1)[-1] == "Cargo.toml":
-                for line in cargo_changes(self.repo.show(self.parent, path),
-                                          self.repo.show(self.rev, path)):
+                old, new = self.repo.show(self.parent, path), self.repo.show(self.rev, path)
+                for line in cargo_changes(old, new):
                     self.r.add("Cargo.toml changes", f"{path}: {line}")
+                if old is not None and new is not None:
+                    for line in cargo_codegen_changes(old, new, roots[0], roots[1]):
+                        self.r.fail(f"{path}: {line} changes how code compiles; not a move")
+        self._check_crossing(roots)
+
+    def _check_crossing(self, roots):
+        """A file moved into another package: the packages agree on `edition` (and, for a
+        package the commit creates, on the other keys that change how code compiles)."""
+        done = set()
+        for o, n in self.pairs:
+            if o is None or n is None:
+                continue
+            mo, mn = manifest_of(self.repo, self.parent, o), manifest_of(self.repo, self.rev, n)
+            if mo is None or mn is None or (mo, mn) in done:
+                continue
+            done.add((mo, mn))
+            created = self.repo.show(self.parent, mn) is None
+            if mo == mn and not created:
+                continue
+            keys = CODEGEN_KEYS[:4] if created else (("package", "edition"),)
+            for line in cargo_codegen_changes(self.repo.show(self.parent, mo),
+                                              self.repo.show(self.rev, mn), roots[0], roots[1],
+                                              keys):
+                self.r.fail(f"{o} -> {n}: {mo} and {mn} differ, {line}; the moved code "
+                            "compiles differently")
 
     def check_reachable(self):
         """Every destination file is reachable from a crate root through `mod` lines."""
@@ -2329,6 +2371,7 @@ class Check:
         """Rebinding: every path head a matched item uses resolves, in its new scope, to what
         it resolved to in its old scope (explicit imports and definitions before globs)."""
         mmap = self.moved_map()
+        seen_headers = set()
         for path in sorted(self.new):
             for u in self.new[path].units:
                 p = u.partner
@@ -2337,7 +2380,24 @@ class Check:
                     continue
                 files = (p.pf.path, path)
                 done = set()
-                for segs in _heads(p):
+                f = p.impl
+                if f is not None and u.impl is not None:
+                    # The names of the `impl` block's header (its type and trait): a member moved
+                    # to the textually equal header of another `Guard` is another block.
+                    key = (p.pf.path, f.s, path, u.impl.s)
+                    if key not in seen_headers:
+                        seen_headers.add(key)
+                        for segs in _heads_in(p.pf, f.s, f.b, bound=_generics(p.pf, f.s, f.b)):
+                            a = self.olddb.resolve_path(p.module, segs)
+                            b = self.newdb.resolve_path(u.module, segs)
+                            msg = self._compare(a, b, mmap, files, segs, u.module[0])
+                            if msg:
+                                self.r.fail(f"{u.where()}: `{'::'.join(segs)}` in the header "
+                                            f"`{p.pf.header_text(f)}` of {u.label()} {msg}")
+                    for segs in _heads_in(p.pf, f.s, f.b, bound=_generics(p.pf, f.s, f.b)):
+                        done.add(segs[0])
+                bound = _generics(p.pf, p.s, p.e) if p.kind == "impl" else ()
+                for segs in _heads_in(p.pf, p.s, p.e, p.kind == "enum", bound):
                     if segs[0] in done:
                         continue
                     a = self.olddb.resolve_path(p.module, segs)
@@ -2375,6 +2435,8 @@ class Check:
             if bg:
                 return None if bg == ag else \
                     f"resolved through `use {_one(ag)}::*` and now through `use {_one(bg)}::*`"
+            if _outside_glob_ok(segs, ag):
+                return None
             return f"resolved through the glob `use {_one(ag)}::*` and now not at all"
         if bd:
             return ("did not resolve in its old scope (a local, the prelude or a generic) and "
@@ -2417,8 +2479,86 @@ def _one(paths):
     return paths[0] + (f" (and {len(paths) - 1} more)" if len(paths) > 1 else "")
 
 
-HEAD_SKIP_PREV = {".", "::", "fn", "struct", "enum", "union", "trait", "type", "const",
-                  "static", "mod", "let", "mut", "ref", "macro_rules", "as", "use"}
+PRIMITIVES = {"bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16",
+              "i32", "i64", "i128", "isize", "f32", "f64"}
+PRELUDE = {"Copy", "Send", "Sized", "Sync", "Unpin", "Drop", "Fn", "FnMut", "FnOnce", "drop",
+           "Box", "ToOwned", "Clone", "PartialEq", "PartialOrd", "Eq", "Ord", "AsRef", "AsMut",
+           "Into", "From", "Default", "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator",
+           "ExactSizeIterator", "Option", "Some", "None", "Result", "Ok", "Err", "String",
+           "ToString", "Vec", "TryFrom", "TryInto", "FromIterator", "Debug", "Hash"}
+
+
+def _outside_glob_ok(segs, globs):
+    """A name that resolved only through a glob of a module outside the workspace (`use
+    std::sync::atomic::*`) and resolves to nothing the script reads in its new scope, where
+    that is the prelude, a primitive type or an extern crate: a path head in lower case
+    (`std::`, `u32::MAX`; a glob that supplied a module of that name beside the extern crate
+    would be an ambiguity error), a primitive, or a prelude name, except `Result` beside a glob
+    of a module that has a `Result` of its own (`std::io::*`, `std::fmt::*`)."""
+    head = segs[0]
+    if head in PRIMITIVES or (len(segs) > 1 and head[:1].islower()):
+        return True
+    if head in PRELUDE:
+        return head != "Result" or all(g in ("std::result", "core::result") for g in globs)
+    return False
+
+
+HEAD_SKIP_PREV = {".", "::", "fn", "struct", "enum", "union", "trait", "type", "mod",
+                  "macro_rules", "use"}
+BINDERS = ("let", "mut", "ref", "for", "fn", "struct", "enum", "union", "const", "static",
+           "type", "trait", "mod")
+
+
+def _binds(t, k, e):
+    """Whether the keyword at `k` makes the identifier after it a name the unit binds: `let x`,
+    `mut x` and `ref x` in a pattern (not `&mut T`, `*mut T`, `*const T`), `for x in`, an item
+    name (`fn f`, `const C`); not `let Guard(x)` (a path pattern) nor the type after `for` in an
+    `impl Trait for Type` header."""
+    x = t[k].text
+    if x not in BINDERS or k + 1 >= e or t[k + 1].kind != "ident" or t[k + 1].text in KEYWORDS:
+        return False
+    prev = t[k - 1].text if k > 0 else ""
+    if x in ("mut", "ref", "const", "static") and prev in ("&", "*", "&&"):
+        return False
+    if x in ("let", "mut", "ref") and k + 2 < e and t[k + 2].text in ("(", "{", "::"):
+        return False
+    if x == "for":
+        depth, j = 0, k + 1
+        while j < e:
+            y = t[j].text
+            if y in ("(", "[", "<"):
+                depth += 1
+            elif y in (")", "]", ">"):
+                depth -= 1
+            elif depth <= 0 and y in ("{", ";"):
+                return False
+            elif depth <= 0 and y == "in":
+                return True
+            j += 1
+        return False
+    return True
+
+
+def _generics(pf, s, e):
+    """The type and const parameters an `impl<...>` header between `s` and `e` declares."""
+    t, out = pf.toks, set()
+    k = next((i for i in range(s, e) if t[i].text == "impl"), None)
+    if k is None or k + 1 >= e or t[k + 1].text != "<":
+        return out
+    depth, j = 0, k + 1
+    while j < e:
+        y = t[j].text
+        if y == "<":
+            depth += 1
+        elif y == ">" and t[j - 1].text != "-":
+            depth -= 1
+            if depth == 0:
+                break
+        elif depth == 1 and t[j].kind == "ident" and t[j - 1].text in ("<", ",", "const") \
+                and y not in KEYWORDS:
+            out.add(y)
+        j += 1
+    return out
 
 
 def _heads(u):
@@ -2426,58 +2566,63 @@ def _heads(u):
     bare names written in upper case (types, constants, variants), and bare names called as
     functions; not inside attributes or `use` statements, not names the unit binds itself
     (`let`, nested items, parameters), not keywords, and not tokens a rewrite changed."""
-    t, pf = u.pf.toks, u.pf
-    bound, k = set(), u.s
-    for k in range(u.s, u.e - 1):
+    return _heads_in(u.pf, u.s, u.e, u.kind == "enum")
+
+
+def _heads_in(pf, s, e, is_enum=False, bound=()):
+    """The path heads of the tokens `s`..`e` of `pf` (a unit, or an `impl` block's header)."""
+    t = pf.toks
+    bound = set(bound)
+    for k in range(s, e - 1):
         x = t[k].text
-        if x in ("let", "mut", "ref", "for", "fn", "struct", "enum", "const", "static", "type",
-                 "trait", "mod") and t[k + 1].kind == "ident":
+        if _binds(t, k, e):
             bound.add(t[k + 1].text)
         if t[k].kind == "ident" and t[k + 1].text == ":" and x[:1].islower():
             bound.add(x)
-        if x == "use" and k > u.s:  # a block's own `use`: its names are local to the unit
+        if x == "use" and k > s:  # a block's own `use`: its names are local to the unit
             j = k + 1
-            while j < u.e - 1 and t[j].text != ";":
+            while j < e - 1 and t[j].text != ";":
                 if t[j].kind == "ident" and (t[j + 1].text in (",", "}", ";") or
                                              t[j - 1].text == "as"):
                     bound.add(t[j].text)
                 j += 1
-    if u.kind == "enum":  # the variants it declares
-        b = next((i for i in range(u.s, u.e) if t[i].text == "{"), None)
+    if is_enum:  # the variants it declares
+        b = next((i for i in range(s, e) if t[i].text == "{"), None)
         depth = 0
-        for i in range(b or u.e, pf.match.get(b, u.e) if b is not None else u.e):
+        for i in range(b or e, pf.match.get(b, e) if b is not None else e):
             x = t[i].text
             if x in ("{", "(", "["):
                 depth += 1
             elif x in ("}", ")", "]"):
                 depth -= 1
-            elif depth == 1 and t[i].kind == "ident" and i + 1 < u.e and \
+            elif depth == 1 and t[i].kind == "ident" and i + 1 < e and \
                     t[i + 1].text in ("(", "{", ",", "=", "}"):
                 bound.add(x)
-    out, k = [], u.s
-    while k < u.e:
+    out, k = [], s
+    while k < e:
         tk = t[k]
-        if tk.text == "#" and k + 1 < u.e and t[k + 1].text in ("[", "!"):
+        if tk.text == "#" and k + 1 < e and t[k + 1].text in ("[", "!"):
             j = k + 1 if t[k + 1].text == "[" else k + 2
             k = pf.match.get(j, j) + 1
             continue
         if tk.text == "use" and tk.kind == "ident":
-            while k < u.e and t[k].text != ";":
+            while k < e and t[k].text != ";":
                 k = pf.match[k] + 1 if t[k].text in ("{", "(", "[") else k + 1
             continue
         if tk.kind != "ident" or tk.text in KEYWORDS or tk.text in bound or \
                 pf.touched[k] or tk.text.startswith("r#") or tk.text == "_" or \
-                (k > u.s and t[k - 1].text in HEAD_SKIP_PREV) or \
-                (k > u.s and t[k - 1].kind == "lifetime"):
+                (k > s and t[k - 1].text in HEAD_SKIP_PREV) or \
+                (k > s and _binds(t, k - 1, e)) or \
+                (k > s and t[k - 1].kind == "lifetime"):
             k += 1
             continue
-        nxt = t[k + 1].text if k + 1 < u.e else ""
+        nxt = t[k + 1].text if k + 1 < e else ""
         if nxt == "!":
             k += 1
             continue
         if nxt == "::":
             segs, j = [tk.text], k
-            while j + 2 < u.e and t[j + 1].text == "::" and t[j + 2].kind == "ident":
+            while j + 2 < e and t[j + 1].text == "::" and t[j + 2].kind == "ident":
                 segs.append(t[j + 2].text)
                 j += 2
             out.append(tuple(segs))
@@ -2530,6 +2675,60 @@ def cargo_changes(old, new):
     if "(unparsed)" in a or "(unparsed)" in b:
         out.append("not parsed: " + (a.get("(unparsed)") or b.get("(unparsed)")))
     return out
+
+
+CODEGEN_KEYS = (("package", "edition"), ("package", "rust-version"), ("package", "build"),
+                ("lints",), ("profile",), ("workspace", "package", "edition"),
+                ("workspace", "package", "rust-version"), ("workspace", "lints"))
+
+
+def _toml(text):
+    if text is None:
+        return None
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return {}
+
+
+def _effective(m, root, path):
+    """The value of `path` in the manifest `m`, a `workspace = true` taken from `root`'s
+    `[workspace.package]` (or `[workspace.lints]`)."""
+    x = m
+    for k in path:
+        x = x.get(k) if isinstance(x, dict) else None
+    if isinstance(x, dict) and x.get("workspace") is True and len(path) <= 2:
+        w = (root or {}).get("workspace", {})
+        x = w.get("lints") if path == ("lints",) else w.get("package", {}).get(path[-1])
+    return x
+
+
+def cargo_codegen_changes(old, new, root_old=None, root_new=None, keys=CODEGEN_KEYS):
+    """The changed `Cargo.toml` keys that change how code compiles, which a move may not
+    touch: `package.edition`, `package.rust-version`, `package.build`, `[lints]`,
+    `[profile.*]` and their `[workspace.package]` and `[workspace.lints]` counterparts;
+    inherited values (`edition.workspace = true`) compared by what they inherit."""
+    a, b = _toml(old) or {}, _toml(new) or {}
+    out = []
+    for path in keys:
+        x, y = _effective(a, root_old, path), _effective(b, root_new, path)
+        if x != y:
+            out.append(f"{'.'.join(path)}: {x if x is not None else '(none)'} -> "
+                       f"{y if y is not None else '(none)'}")
+    return out
+
+
+def manifest_of(repo, rev, path):
+    """The `Cargo.toml` of the package a file belongs to in tree `rev` (nearest above it)."""
+    files = repo.files(rev)
+    parts = path.split("/")[:-1]
+    while True:
+        m = "/".join(parts + ["Cargo.toml"])
+        if m in files:
+            return m
+        if not parts:
+            return None
+        parts = parts[:-1]
 
 
 def _rewrite_segs(segs, rewrites, paths):
