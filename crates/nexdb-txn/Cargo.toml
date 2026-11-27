@@ -26,12 +26,17 @@ testing = ["nexdb-log/testing", "nexdb-lsm/testing"]
 
 [dev-dependencies]
 nexdb-txn = { path = ".", features = ["testing"] }
-nexdb-model.workspace = true
 nexdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 stats_alloc = "0.1"
+
+# Phase 29b (M4, step Q3): the integration tests' reference model, outside the loom build. The
+# model depends on `nexdb-query` (from step Q5), which depends on this crate; under `--cfg loom`
+# neither is built. No unit test names the model (`scripts/check-disallowed.sh`).
+[target.'cfg(not(loom))'.dev-dependencies]
+nexdb-model.workspace = true
 
 [lints]
 workspace = true
