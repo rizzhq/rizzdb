@@ -1413,6 +1413,113 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     builds with `-D warnings`; `check-bench-plain.sh`; `count-lines.sh`. Not run: the full
     checks.
 
+- **2026-11-27, the third code review's findings (batch 3; delegated agent, local checks).**
+  Commits: `d8a6f9d` (findings 1, 2; the inlined-release mode), `0fbe418` (4, 5), `90459db` (6),
+  `1137cef` (7), `1d11f97` (9), `14418b5` (10), `10a70a1` (3). Findings 8 and 11 were accepted
+  or recorded by the review.
+  - **Finding 1 (and 2): both tools resolve a name for every configuration.**
+    - **Interpretation.** The brief's literal rule (a `use` under any `cfg`, or any module-level
+      macro invocation, makes every other name looked up there unresolved) made seven real
+      commits unprovable. Measured with that rule: `29ab08f` 383 differences, `83f3d95` 352,
+      `1ce790d` 74 (6 before), `ee4f204` 12, `e59ccf2` 3, `f09c316` 3 (1 before), `7d351ec` 1.
+      All of them came from names bound under a `cfg` in `sync` and test modules (`LsmConfig` in
+      `nexdb_txn::lsm::env`), `29ab08f`'s gated `use check::*`, and every module with a
+      `thread_local!`.
+    - **The rule taken instead (`ModuleDB.resolve_def`).** A name bound unconditionally and
+      explicitly is that binding. Otherwise the name has every binding it may have in some
+      configuration:
+      - a definition or explicit `use` under a `cfg`;
+      - an item a module-level macro invocation makes, read from a `macro_rules!` of the same
+        file (the input's identifiers and the item names its body writes), `thread_local!` (its
+        statics) or `proptest!` (its functions);
+      - unless such an invocation makes it unconditionally, what the globs supply, gated ones
+        included.
+    - **Where it stays unresolved.** Any other module-level invocation (`include!`, a foreign or
+      path-qualified macro) leaves the name unresolved there.
+    - **How each tool compares.** check-move compares the old and new sets after the commit's
+      moves; an unresolved place passes only where it is the same place on both sides. check-mir
+      follows a re-export only to a single definition, and lists the paths it compared as
+      printed.
+    - **Moved invocations.** The items a moved invocation makes move with it (`83f3d95`'s
+      `thread_local!`).
+    - **Both narrow macro rules are gone,** check-move's glob rule and check-mir's
+      `_macro_made`; `agg_builders!` is now read as a definition.
+    - **Fixtures.** check-move: `q4t_dead_cfg_import_beside_macro` (variant A),
+      `q4t_loom_import_beside_loom_macro` (variant B), `q4t_glob_shadowed_by_macro` (finding 2),
+      `q4t_glob_beside_loom_macro` and `q4t_glob_beside_unknown_macro` must fail;
+      `q4t_honest_reexport` must pass. check-mir's self-test builds A, B and the control from
+      the same trees.
+  - **Inlined release, a mode (chosen over a two-command procedure).**
+    `scripts/check-mir.sh REV --no-mir-inline --inlined-release-report` builds release again with
+    MIR inlining after the verdict and prints each difference as "to be explained"; the exit
+    status is unchanged. `AGENTS.md` names it for moves between crates.
+    - Q1 (`03c08b9`): 0 differences.
+    - Q4 (`e59ccf2`): 4 differences, all in `release`, none in a moved item's own logic:
+      - `nexdb_query::ast::Query::bind`: the inlined `TableDef::live_columns` closure's capture
+        prints `{closure} { self: copy _2 }` before (a closure of the same crate) and `{closure}
+        { 0: copy _2 }` after (a closure of another crate);
+      - `nexdb_query::exec::run_counted`, `nexdb_query::exec::run_stream` and `<Plan as
+        Display>::fmt`: other inlined scopes, with locals and scopes renumbered (`scope 69
+        (inlined <Option<ResultBatch> as IntoIterator>::into_iter)` before against `scope 62`
+        after; `Arguments::new::<36, 2>` scopes in `fmt`). Every changed line in the printed
+        diffs is a `scope`, a `let`, a `debug` line or a renumbered local; no call, constant or
+        operator differs. The diffs are cut at 30 lines each.
+  - **Finding 4 (a–e), must-fail fixtures.**
+    - a: `gap_impl_body_path_with_header_head`. A body path whose head also starts a path in the
+      header is compared on its own.
+    - b: `gap_block_use_group_rewritten` (must pass: `gap_block_use_group_moved_only`). A brace
+      group after a rewritten prefix is checked item by item.
+    - c: `gap_lifetime_mut_type`. `&'a mut T` is a type.
+    - d: `gap_impl_super_guard_other_type`. A header path from `self`, `super` or `crate` must
+      name the same type.
+    - e: `gap_macro_rules_matcher_comma`. A `macro_rules!` keeps its commas.
+    - f needs nothing. g, an edition crossed by editing two files in place, is documented in the
+      header's limits.
+  - **Finding 5.** The rewrites are checked after the items are matched; must-pass fixture
+    `rewrite_plus_item_move_in_other_crate`.
+  - **Finding 6.** A format template is read piece by piece, masking only the length bytes;
+    fixture `template_text_beside_a_location_changed` (NOT EQUAL), twin
+    `utf8_text_beside_a_location_moved`.
+  - **Every new fixture against the tool before the batch.** check-move: each must-fail case
+    gave MOVE, and each new must-pass case failed except the controls (which pass on both).
+    check-mir: variant B and the template case were EQUAL. Variant A was already NOT EQUAL in
+    the self-test, which builds release with inlining: before the fix it was EQUAL with
+    `--no-mir-inline`, the mode used for moves between crates. Self-tests: check-move 133 cases,
+    check-mir 44.
+  - **Small items.**
+    - 7: `check-disallowed.sh` passes (removed identifiers 264 files, raw parts 161); a planted
+      `ProjectionDef` and a planted `raw_parts_mut` under `tests/seed/src` are each reported.
+    - 9: the loop runs under `bash -e` in CI, and `development-process.md` has none, so only
+      `AGENTS.md` changed.
+    - 10: a doc cut.
+    - 3: the spec row names the verdicts.
+  - **Verdicts with the final tools (`90459db`).**
+
+    | Commit | `check-move.py` | `check-mir.sh` |
+    | --- | --- | --- |
+    | `e59ccf2` (Q4) | MOVE (.rs only, 5) | EQUAL `--no-mir-inline` (13 191 items, 12 crates × 4); inlined release 4 |
+    | `03c08b9` (Q1) | MOVE (.rs only, 9) | EQUAL `--no-mir-inline` (35 961, 10 × 4); inlined release 0 |
+    | `29ab08f` | MOVE (.rs only, 2) | EQUAL (13 771, 1 × 4) |
+    | `ff2c632` | MOVE (.rs only, 1) | EQUAL (13 771, 1 × 4) |
+    | `ee4f204` | MOVE (.rs only, 2) | EQUAL (14 533, 1 × 4) |
+    | `252808e` | MOVE (.rs only, 4) | EQUAL `--no-mir-inline` (20 843, 2 × 4) |
+    | `0bab2ae` (cut) | NOT A MOVE, 7 (unchanged) | EQUAL (20 809, 2 × 4) |
+    | `1ce790d` (cut) | NOT A MOVE, 6 (unchanged) | EQUAL (3 729, 1 × 4) |
+    | `f09c316` | NOT A MOVE, the one `new pub mod memtable` | EQUAL (21 052, 4 × 4) |
+    | `83f3d95` | MOVE (.rs only, 1) | EQUAL (6 276, 1 × 4) |
+    | `7d351ec` | MOVE (.rs only, 1) | EQUAL (7 027, 1 × 4) |
+
+  - **Adversarial sets (check-move).** Every reject-expected case is rejected, except:
+    - `rev13`: `16` (a `[features]` change listed for reading, by design);
+    - `r45/att`: `n4b` (a method call through a trait, a documented limit that check-mir covers)
+      and `n8` (a broad `Move-Allow-Pub`, batch 2 finding 11, for item 8);
+    - `rev67/atk`: `f3` (a compile error) and `f8` (the documented edition limit).
+  - **Adversarial sets (check-mir).** On `rev67/atk`, every attack and every finding case is NOT
+    EQUAL, with inlining and without, except `f8` (EQUAL; the item's MIR is the same).
+  - **Checks on the final HEAD.** fmt; both clippy commands; `check-disallowed.sh`; `cargo doc
+    --workspace --no-deps` with `-D warnings`; `check-scripts.sh` (shellcheck run); both
+    self-tests. Not run: nextest, loom, the full tier.
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26, code at `503c3b3`): not approvable; 3
