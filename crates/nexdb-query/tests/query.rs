@@ -771,6 +771,83 @@ fn a_retained_plan_is_refused_after_a_schema_change() {
     );
 }
 
+/// Phase 30a item 6 (batch B review, finding 6): a plain `DROP COLUMN`, with nothing re-added,
+/// changes the definition too (the slot stays; its evolution records the drop), so a retained
+/// plan of each of the six scan kinds is refused. Index DDL does not change the table's
+/// definition and refuses nothing.
+#[test]
+fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
+    let e = engine_with(EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Lsm,
+        ..EngineConfig::default()
+    });
+    let (ordered, _) = e
+        .create_ordered_index("items_value", T, vec![ColumnId::new(2)], false)
+        .unwrap();
+    e.wait_index_ready(ordered, WAIT).unwrap();
+    let base = Query::table("items").select(["id"]);
+    let queries = [
+        base.clone().filter(col("id").eq(lit(1))),
+        base.clone()
+            .filter(col("id").gt(lit(1)).and(col("id").lt(lit(4))))
+            .force_access_path(AccessPath::Row),
+        base.clone().force_access_path(AccessPath::Row),
+        base.clone()
+            .filter(col("category").eq(lit("books")))
+            .force_access_path(AccessPath::Index),
+        base.clone()
+            .filter(col("value").gt(lit(1.0)))
+            .force_access_path(AccessPath::Index),
+        base.clone()
+            .filter(col("value").gt(lit(1.0)))
+            .force_access_path(AccessPath::TableColumns),
+    ];
+    let plans: Vec<_> = queries
+        .iter()
+        .map(|q| explain(&e.begin(), q).unwrap())
+        .collect();
+    let kinds: Vec<&str> = plans
+        .iter()
+        .map(|p| match p.scan {
+            nexdb_query::Scan::RowPoint { .. } => "point",
+            nexdb_query::Scan::RowRange { .. } => "range",
+            nexdb_query::Scan::RowFull => "full",
+            nexdb_query::Scan::Bitmap { .. } => "bitmap",
+            nexdb_query::Scan::OrderedIndex { .. } => "ordered",
+            nexdb_query::Scan::TableColumns { .. } => "table columns",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "point",
+            "range",
+            "full",
+            "bitmap",
+            "ordered",
+            "table columns"
+        ]
+    );
+    let (other, _) = e
+        .create_ordered_index("items_category_o", T, vec![ColumnId::new(1)], false)
+        .unwrap();
+    e.wait_index_ready(other, WAIT).unwrap();
+    e.drop_index(other).unwrap();
+    for (plan, kind) in plans.iter().zip(&kinds) {
+        let r = nexdb_query::run(&e.begin(), plan);
+        assert!(r.is_ok(), "{kind} after index DDL: {r:?}");
+    }
+    e.drop_column(T, ColumnId::new(3)).unwrap();
+    let tx = e.begin();
+    for (plan, kind) in plans.iter().zip(&kinds) {
+        assert_eq!(
+            nexdb_query::run(&tx, plan).map(|r| r.to_rows()),
+            Err(Error::SchemaChanged { table: T }),
+            "{kind}"
+        );
+    }
+}
+
 /// Phase 30a item 8: a `BitmapCond` built over an ordered index (its fields are public) is
 /// refused with an error where a plan consumes it (`run`), and the plan still prints: no
 /// panic.
@@ -936,6 +1013,11 @@ fn a_two_sided_range_pushes_down_both_bounds() {
                 Included(Value::Int64(4)),
             ),
         ),
+        // A conjunct on another column does not fold in (batch B review, finding 7).
+        (
+            col("id").gt(lit(2)).and(v().gt(lit(1.0))),
+            range(ColumnId::ZERO, Excluded(Value::Int64(2)), Unbounded),
+        ),
         // A NULL literal is not usable; the range comes from the rest.
         (
             v().lt(lit(Value::Null))
@@ -959,6 +1041,22 @@ fn a_two_sided_range_pushes_down_both_bounds() {
     ] {
         assert_eq!(pushdown(&e, filter.clone()), expected, "{filter:?}");
     }
+    // Its result, forced to the table columns among the paths, equals the model's.
+    let q = Query::table("items")
+        .filter(col("id").gt(lit(2)).and(v().gt(lit(1.0))))
+        .select(["id"]);
+    assert!(check_all_paths(&e.begin(), &q) >= 3);
+    assert_eq!(
+        execute(&e.begin(), &q.force_access_path(AccessPath::TableColumns))
+            .unwrap()
+            .to_rows(),
+        // NaN (id 3) is above every other value.
+        vec![
+            vec![Value::Int64(3)],
+            vec![Value::Int64(5)],
+            vec![Value::Int64(6)]
+        ]
+    );
     // The explain golden: both bounds, and the whole filter residual.
     let q = Query::table("items")
         .filter(v().gt(lit(1.0)).and(v().lt(lit(5.0))))
@@ -1011,7 +1109,8 @@ fn a_two_sided_range_skips_groups_above_its_upper_bound() {
 /// Phase 30a item 20: results are unchanged on every path (against the model) for two-sided
 /// ranges: equal bounds, inverted bounds, mixed inclusive and exclusive sides, a NULL literal,
 /// and the stored NULL, NaN and 0.0 rows; on the row and column-primary storages, and over
-/// compacted column groups.
+/// compacted column groups. Besides `value` (`Float64`), the integer key `id` and (on
+/// `lines`) a `Decimal` column (batch B review, finding 7).
 #[test]
 fn two_sided_ranges_match_the_model_on_every_path() {
     let points = [
@@ -1068,7 +1167,53 @@ fn two_sided_ranges_match_the_model_on_every_path() {
             assert!(check_all_paths(&tx, &q) >= 3, "{q:?}");
         }
         assert_eq!(checked, 9 * 9 * 9 * 2);
+        let ids = [i64::MIN, -1, 0, 1, 3, 6, 50, i64::MAX].map(Value::Int64);
+        let checked = two_sided("id", &ids, &mut |filter| {
+            let q = Query::table("items").filter(filter).select(["id"]);
+            assert!(check_all_paths(&tx, &q) >= 3, "{q:?}");
+        });
+        assert_eq!(checked, 8 * 8 * 9 * 2);
     }
+    let (e, t) = typed_engine();
+    let d = |units| Value::decimal(units, 2).unwrap();
+    let prices = [
+        d(-999_999_999_999),
+        d(-9_999),
+        d(0),
+        d(2_341),
+        d(2_342),
+        d(25_787),
+        d(999_999_999_999),
+    ];
+    let checked = two_sided("price", &prices, &mut |filter| {
+        let q = Query::table("lines").filter(filter).select(["id"]);
+        same_on_every_path(&e, t, &q);
+    });
+    assert_eq!(checked, 7 * 7 * 9 * 2);
+}
+
+/// Calls `check` with every two-sided filter on `column` over `points`: a lower side (`>`,
+/// `>=`, `=`) at one point and an upper side (`<`, `<=`, `=`) at another, in both orders.
+/// Returns how many it made.
+fn two_sided(column: &str, points: &[Value], check: &mut dyn FnMut(nexdb_query::Expr)) -> usize {
+    type Side = fn(nexdb_query::Expr, nexdb_query::Expr) -> nexdb_query::Expr;
+    let lows: [Side; 3] = [|c, v| c.gt(v), |c, v| c.ge(v), |c, v| c.eq(v)];
+    let highs: [Side; 3] = [|c, v| c.lt(v), |c, v| c.le(v), |c, v| c.eq(v)];
+    let mut made = 0;
+    for a in points {
+        for b in points {
+            for low in lows {
+                for high in highs {
+                    let x = low(col(column), lit(a.clone()));
+                    let y = high(col(column), lit(b.clone()));
+                    check(x.clone().and(y.clone()));
+                    check(y.and(x));
+                    made += 2;
+                }
+            }
+        }
+    }
+    made
 }
 
 /// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
