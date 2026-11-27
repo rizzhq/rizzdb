@@ -698,6 +698,81 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     1 279 run, all passed. Test names (`cargo nextest list --workspace`): 1 335, the same
     count as at `ee4f204`; one of them, `scan_stats::tests::captures_nest_and_see_only_their_thread`,
     is `nexdb-lsm`'s since C1 (it was `nexdb-txn`'s).
+  - **A doc cut before the move, `b08ed1a`** (not in the spec's table; doc text only). The
+    first documentation build of C5's tree failed: the module docs link to the private `Fold`
+    (``[`Fold`]``), fine while the module is private to `nexdb-txn`, rejected by rustdoc
+    (`private_intra_doc_links`, `-D warnings`) once it is the public `nexdb_lsm::colscan`. The
+    link became a code span, in place in `nexdb-txn`, so that C5 stays a move. No other link
+    of the two files is on public documentation.
+  - **C5, `252808e`: the move.** `git mv` of `crates/nexdb-txn/src/lsm/colscan.rs` →
+    `crates/nexdb-lsm/src/colscan.rs` and `lsm/colscan/merge_all.rs` →
+    `crates/nexdb-lsm/src/colscan/merge_all.rs` (its `#[cfg(feature = "testing")] mod
+    merge_all;` line moves unchanged inside `colscan.rs`, so it is under `nexdb-lsm`'s
+    `testing`, which `nexdb-txn`'s `testing` enables); `pub mod colscan;` in `nexdb-lsm` with
+    one added sentence in its crate docs; `nexdb-txn` drops `mod colscan;`; its two import sites
+    change path (`lsm/read.rs`: `use nexdb_lsm::colscan;` and `use
+    nexdb_lsm::colscan::ColumnChunks;` in the `nexdb_lsm` group, `colscan` leaves `use
+    super::{…}`; `lsm/memtable.rs`: `use nexdb_lsm::colscan::ColumnScanInput;`). In the moved
+    files `nexdb_lsm::` → `crate::` (13 + 8 text occurrences, one of them in a comment), nothing
+    else. Non-`.rs`: `count-lines.sh`'s support list follows `merge_all.rs` (`--self-test`
+    ok); the README crate table's `nexdb-lsm` row and `nexdb-lsm`'s `Cargo.toml` description
+    name the scan; ADR 0034 a dated note (its Context cites the old path; no other ADR cites
+    the file). `.config/nextest.toml` names `lsm::tests::colscan_tests::scan_equals_merge_all`,
+    still valid (`colscan_tests.rs` stays in `nexdb-txn`).
+  - **Incident (2026-11-27).** The staged move was pushed inside the tools agent's script commit
+    `a75db17` (a shared index), reverted by the coordinator's `93316fc` and re-committed alone
+    as `252808e`.
+  - **`scripts/check-move.py 252808e`, the committed version of `fd2836e`** (the fixed script;
+    the older `b650b14` version gave NOT A MOVE with the one difference "`mod colscan` widened to
+    `pub`", and it has no allowance trailer): **MOVE (.rs only); 4 other files to read**
+    (2.7 s), no command-line flag. Before the commit, the trailers were tried on trial
+    `git commit-tree` objects of the same tree (on no branch): with the rewrites scoped by the old path the
+    fixed script rejects them; with no `nexdb_lsm::` rewrite 16 items differ; with no allowance
+    the two names below fail the ceiling. Trailers: `Move-Rewrites:
+    nexdb_lsm::=crate::@crates/nexdb-lsm/src/colscan.rs` (13 in the text, 62 resolved paths),
+    `nexdb_lsm::=crate::@crates/nexdb-lsm/src/colscan/*` (8, 27),
+    `super::colscan::=nexdb_lsm::colscan::@crates/nexdb-txn/src/lsm/*` (2, 3),
+    `nexdb_txn::lsm::colscan::=nexdb_lsm::colscan::` (0, 270); `Move-Allow-Pub: colscan,
+    MergeAllScan`. **Interpretations:** (1) the first two rewrites are scoped by the new path:
+    scoped by the old path, the fixed script's rewrite validation rejects them ("`crate::` is not
+    where the items of `nexdb_lsm` went"), and without them the 16 items that spell
+    `nexdb_lsm::` differ by token. (2) The two allowances are what the spec makes public: `pub
+    mod colscan` is the new module the spec names; `MergeAllScan`'s `pub use` (made `pub` in C4)
+    was reachable only inside `nexdb-txn` under the private `mod colscan` and is now public
+    (under `testing`). The other `pub` types of C4 are not reported (their keywords do not
+    change in C5). Block map (2): `lsm/colscan.rs:1-1646` → `nexdb-lsm/src/colscan.rs:1-1646`
+    (100 items), `colscan/merge_all.rs:1-562` → `colscan/merge_all.rs:1-562` (25). Rustfmt
+    fallback 0, impl headers 0, intra-split imports 0. Visibility (2): `pub use
+    merge_all::MergeAllScan`, `mod colscan` private → `pub`. Modules (2): `mod merge_all`
+    replaces itself; `mod colscan` (`nexdb-lsm/src/lib.rs:15`) replaces `nexdb-txn/src/lsm.rs:62`.
+    Module docs (3): the crate-doc sentence. `Cargo.toml` changes 0 (the description is
+    printed with the non-`.rs` diff: README, `nexdb-lsm/Cargo.toml`, ADR 0034,
+    `count-lines.sh`). **MIR check (`scripts/check-mir.sh`): pending the tool** (being finished
+    by the tools agent); item 5 is `Implemented`, not ready for `Reviewed` before it passes.
+  - **Checks on C5's tree, local only.** Pins: (a) 51/51 and (b) 7/7 passed in each of the
+    three configurations. `cargo nextest run --workspace --profile ci --no-fail-fast`: 1 279 run, 1 278 passed;
+    `eshop_paced_analytics_skips_above_its_capacity` (the known load-sensitive test) failed
+    once and passed alone. Release clippy `--all-targets -D warnings`: clean. Doctests: passed.
+    The loom command of `AGENTS.md` (`-D warnings`): 43 (`nexdb-lsm` 3, `nexdb-txn` 40), all
+    passed. `check-bench-plain.sh`: ok (11 commands). `cargo tree -e features,no-dev
+    --workspace --target all | grep -c 'testing\|verify'`: 0. `cargo nextest list --workspace`:
+    1 335 names, identical to the list on C4's tree (`diff` empty). **Interpretation:** the
+    list was compared with C4's, not built at `9f4a120` (no extra target directory); C1 is the
+    one commit of the item that moved a test (`scan_stats::tests::captures_nest_and_see_only_their_thread`,
+    `nexdb-txn` → `nexdb-lsm`), and the count is 1 335 at `ee4f204` and after C5. These ran on
+    C5's tree before the doc cut; after it, fmt, both clippy runs, `check-disallowed.sh` and
+    both documentation builds with `-D warnings` (both passed).
+  - **Line count** (`count-lines.sh`, production / support / test, total). `9f4a120` (before
+    item 5) 57 510 / 2 821 / 68 771; C1 `0bab2ae` 57 510 (`scan_stats.rs` 120 production and 26
+    test lines leave `nexdb-txn` for `nexdb-lsm`); the `Send` pin `76cf20b` 57 516 (+6); C2
+    `9aa3724` 57 538 / 2 826 (+22, +5 support: `ColumnScanInput` with its docs and
+    `column_scan_input`, the destructuring in both scans); C3 `929b74d` 57 565 / 2 827 (+27,
+    +1: `ScanChunk`, `ColumnChunks`, `check_chunk_max`, `ColumnRead` and its impl); C4 `27800a4`
+    57 568 (+3: the `Handle` and `row_id` copies, the moved thread-local, the field docs are
+    comments); C5 57 569 (+1: `pub mod colscan` in, `mod colscan` out, one more import line).
+    **Production +59 for the item** (estimate +80); tests 0 net; support +6. Per crate after C5:
+    `nexdb-lsm` 10 797 / 474 / 8 049, `nexdb-txn` 20 791 / 1 206 / 38 255 (the scan's 1 324
+    production and `merge_all.rs`'s 474 support lines moved).
 
 ## Review log
 
