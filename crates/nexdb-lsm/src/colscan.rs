@@ -106,6 +106,12 @@ fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error 
 /// constructor, holds the root it hands to the caller's closure. What it does not check: that
 /// the closure reads the sources only from that root (a closure that read another root's
 /// memtables or version would build a torn input); that is the caller's obligation.
+///
+/// The order of the sources decides nothing on a tie, because one root has none (Phase 30a
+/// item 19): no two of its sources hold an entry of one sequence at one timestamp. A flush
+/// removes the frozen memtable and adds its run in one root swap; a compaction's inputs and
+/// outputs never share a version; replay starts above the installed `freeze_ts`. Debug builds
+/// assert it in the merge.
 pub struct ColumnScanInput {
     /// Held for the scan's life: the runs are not retired while the scan reads them (README
     /// invariant 6). The first field of the scan too, so it drops before the sources.
@@ -135,6 +141,17 @@ impl ColumnScanInput {
             version,
         }
     }
+}
+
+/// Phase 30a item 19: no second source offers sequence `s` at the timestamp `chosen` an
+/// earlier source won with (`t` is a candidate entry's, `ts` the scan's). A published root
+/// never holds two such entries (see [`ColumnScanInput`]), so the merge's choice on a tie is
+/// free; a debug build asserts it.
+fn debug_assert_no_tie(s: u64, t: Timestamp, ts: Timestamp, chosen: Option<Timestamp>) {
+    debug_assert!(
+        !(t <= ts && chosen == Some(t)),
+        "engine bug: two scan sources offer sequence {s} at {t:?}"
+    );
 }
 
 /// One chunk of a column scan (Phase 29b, cut C3): what the engine's `ChunkedRead` returns,
@@ -1077,7 +1094,12 @@ impl LsmColumnScan {
         newer_than: Option<Timestamp>,
         out: &mut Out,
     ) -> Result<Option<(Timestamp, Winner)>> {
-        let better = |t: Timestamp, ts: Timestamp| t <= ts && newer_than.is_none_or(|b| t > b);
+        // Called on each entry of `s` until a winner is found, so on this source's newest
+        // entry `≤ T` among them.
+        let better = |t: Timestamp, ts: Timestamp| {
+            debug_assert_no_tie(s, t, ts, newer_than);
+            t <= ts && newer_than.is_none_or(|b| t > b)
+        };
         match &mut self.sources[i] {
             Source::Mem(m) => {
                 let mut found = None;
@@ -1201,6 +1223,7 @@ impl LsmColumnScan {
                 }
                 if found.is_none() {
                     let (t, put) = self.entry(i, pos)?;
+                    debug_assert_no_tie(s, t, self.ts, newer_than);
                     if t <= self.ts && newer_than.is_none_or(|b| t > b) {
                         let w = match put {
                             None => Winner::Hidden,
