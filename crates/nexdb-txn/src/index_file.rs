@@ -92,6 +92,10 @@ impl IndexFileHeader {
         def: &IndexDef,
         table: &nexdb_core::TableDef,
     ) -> Vec<PositionHeader> {
+        debug_assert!(
+            !def.is_ordered(),
+            "a bitmap index (`bitmap_positions` is empty for an ordered one)"
+        );
         def.bitmap_positions()
             .iter()
             .map(|p| PositionHeader {

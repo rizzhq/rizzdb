@@ -68,6 +68,10 @@ impl IndexShared {
     /// A `Registered` index with an empty root; `defaults` are its positions' column defaults
     /// (what rows stored before a column's `ADD` hold in it, Phase 16).
     pub fn new(def: IndexDef, defaults: Vec<Value>) -> Self {
+        debug_assert!(
+            !def.is_ordered(),
+            "a bitmap index (`bitmap_positions` is empty for an ordered one)"
+        );
         let positions = def.bitmap_positions().to_vec();
         debug_assert_eq!(positions.len(), defaults.len(), "one default per position");
         let default_codes = positions
@@ -98,6 +102,10 @@ impl IndexShared {
 
     /// [`Self::new`] with the defaults of `table`, the index's table.
     pub fn of(def: IndexDef, table: &nexdb_core::TableDef) -> Self {
+        debug_assert!(
+            !def.is_ordered(),
+            "a bitmap index (`bitmap_positions` is empty for an ordered one)"
+        );
         let defaults = def
             .bitmap_positions()
             .iter()

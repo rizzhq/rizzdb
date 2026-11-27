@@ -129,7 +129,7 @@ impl Txn<'_> {
                 .catalog
                 .table_def(self.snapshot.catalog_version, def.table)?;
             // Phase 24b (M5): a banded position is read by band number (`Int64`, 0..=len).
-            let admitted = match &def.bitmap_positions()[0].bands {
+            let admitted = match &def.bitmap_positions().first().expect(BITMAP).bands {
                 Some(b) => matches!(value, Value::Int64(n)
                     if usize::try_from(*n).is_ok_and(|n| n <= b.len())),
                 None => table.columns[def.bitmap_column().expect(BITMAP).column.index()]
@@ -251,7 +251,7 @@ impl Txn<'_> {
         )?;
         let batch = fetched.into_batch().expect("a projected read");
         // Phase 24b (M5): compared by code (band) at the position.
-        let position = &def.bitmap_positions()[0];
+        let position = def.bitmap_positions().first().expect(BITMAP);
         Ok(batch
             .row_ids
             .iter()
@@ -280,7 +280,7 @@ impl Txn<'_> {
     /// position is `value` (Phase 24b, M5: the band of a banded position), in `RowId` order.
     fn own_matches(&self, def: &IndexDef, value: &Value) -> Vec<(RowId, &Row)> {
         let table = def.table;
-        let position = &def.bitmap_positions()[0];
+        let position = def.bitmap_positions().first().expect(BITMAP);
         let column = position.column.index();
         self.writes
             .range((table, RowId::new(0))..)
@@ -434,7 +434,7 @@ impl Txn<'_> {
             .into_batch()
             .expect("a projected read");
         // Phase 24b (M5): by code (band) at the position.
-        let position = &def.bitmap_positions()[0];
+        let position = def.bitmap_positions().first().expect(BITMAP);
         for j in 0..replaced.row_ids.len() {
             *counts
                 .entry(position.code_of(&replaced.columns[0].get(j)))
@@ -466,7 +466,7 @@ impl Txn<'_> {
         value: &Value,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
-        let position = def.bitmap_positions()[0].clone();
+        let position = def.bitmap_positions().first().expect(BITMAP).clone();
         let column = position.column.index();
         // Phase 24b (M5): by code (band) at the position.
         let committed: Vec<(RowId, Row)> = self
@@ -485,6 +485,6 @@ impl Txn<'_> {
         let def = self.index_query(i, None)?;
         let committed = self.scan_committed(&*self.reader_of(def.table), def.table)?;
         let rows = overlay(committed, &self.writes, def.table, |_| true);
-        Ok(facets(&rows, &def.bitmap_positions()[0]))
+        Ok(facets(&rows, def.bitmap_positions().first().expect(BITMAP)))
     }
 }
