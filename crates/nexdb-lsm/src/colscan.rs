@@ -100,8 +100,11 @@ fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error 
 
 /// What a scan reads: the sources of one published root, and what keeps its runs (Phase 29b,
 /// cut C2). The sources must be one root's, so that the scan reads one snapshot (README
-/// invariant 1): the fields are private, and [`ColumnScanInput::new`] reads the sources from
-/// the root it holds.
+/// invariant 1). What the type enforces: its fields are private, so no struct literal builds
+/// one outside `colscan` (and its `merge_all` child), and [`ColumnScanInput::new`], the only
+/// constructor, holds the root it hands to the caller's closure. What it does not check: that
+/// the closure reads the sources only from that root (a closure that read another root's
+/// memtables or version would build a torn input); that is the caller's obligation.
 pub struct ColumnScanInput {
     /// Held for the scan's life: the runs are not retired while the scan reads them (README
     /// invariant 6). The first field of the scan too, so it drops before the sources.
@@ -116,6 +119,10 @@ impl ColumnScanInput {
     /// The input of the published root `root`: `sources` reads from it the memtables' row
     /// roots (the active memtable, then the frozen ones, newest first) and the version; the
     /// input then holds `root`.
+    ///
+    /// `sources` must read them only from the root it is given, never from another root or
+    /// from captured state: this function does not check that, so an input built from a
+    /// closure that breaks it can mix two snapshots.
     pub fn new<R: Send + 'static>(
         root: R,
         sources: impl FnOnce(&R) -> (Vec<DeltaRoot>, Arc<Version>),
@@ -469,7 +476,7 @@ impl LsmColumnScan {
     ///
     /// # Errors
     ///
-    /// As [`MergeAllScan::new`].
+    /// A read error of a first block (the errors of the oracle's constructor).
     #[cfg(feature = "testing")]
     pub fn merge_all(
         input: ColumnScanInput,

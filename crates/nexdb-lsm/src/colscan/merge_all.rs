@@ -103,7 +103,7 @@ impl MergeAllScan {
     /// # Errors
     ///
     /// A read error of a first block.
-    pub fn new(
+    pub(super) fn new(
         input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,
