@@ -47,6 +47,8 @@ test_files=(
   crates/nexdb-txn/src/checkpoint_capture_tests.rs
   crates/nexdb-txn/src/close_loom.rs
   crates/nexdb-txn/src/close_tests.rs
+  crates/nexdb-txn/src/index/loom_tests.rs
+  crates/nexdb-txn/src/index/tests.rs
   crates/nexdb-txn/src/index_file_tests.rs
   crates/nexdb-txn/src/lib_tests.rs
   crates/nexdb-txn/src/loom_read_guard/index.rs
