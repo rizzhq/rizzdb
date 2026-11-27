@@ -25,7 +25,7 @@
 //!
 //! **Checks** (item A6b; the spec's "Checks on the scan's chunks"). A chunk read from the file is
 //! structurally checked (`chunks_checked_structural`, `crc_bytes`); every value handed out is
-//! checked as it is decoded. Each slot chunk of a loaded group carries a [`Fold`]: a
+//! checked as it is decoded. Each slot chunk of a loaded group carries a `Fold`: a
 //! structurally checked chunk's `FusedCheck`, folded by every contiguous `decode_range` or
 //! `select` of it across `next_chunk` calls and finished, with the directory's zone, at the slice
 //! that ends the chunk (`values_checked_fused`); a cached (fully checked) chunk's next put,
