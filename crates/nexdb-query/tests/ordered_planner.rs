@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_core::query::{AccessPath, Order, Query, col, lit};
 use nexdb_core::{ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
+use nexdb_query::{AccessPath, Order, Query, col, lit};
 use nexdb_query::{execute, execute_traced, explain};
 use nexdb_txn::{Engine, EngineConfig, RowStorage};
 use rand::{Rng, SeedableRng};

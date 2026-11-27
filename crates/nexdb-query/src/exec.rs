@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use nexdb_core::query::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
+use crate::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
 use nexdb_core::{
     Batch, Column, ColumnId, ColumnVec, DataType, Error, F64, PhysicalType, Result, ResultBatch,
     Row, RowId, Value,
@@ -704,7 +704,7 @@ mod kernel_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::query::{avg, count_star, max, sum};
+    use crate::{avg, count_star, max, sum};
     use nexdb_core::{ColumnDef, ColumnId, Dict, TableDef, TableId};
     use std::sync::Arc;
 

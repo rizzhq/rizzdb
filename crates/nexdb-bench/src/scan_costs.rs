@@ -26,11 +26,11 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nexdb_core::query::Query;
 use nexdb_core::{
     Batch, ColumnId, Error, IndexDef, KeyRange, Result, Row, RowId, TableDef, TableId, Value,
     ValueRange,
 };
+use nexdb_query::Query;
 use nexdb_query::{Batches, Reader};
 use nexdb_txn::{Engine, Txn};
 
@@ -378,7 +378,7 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
                 let r = nexdb_query::execute(
                     &reader,
                     &q.clone()
-                        .force_access_path(nexdb_core::query::AccessPath::TableColumns),
+                        .force_access_path(nexdb_query::AccessPath::TableColumns),
                 )
                 .expect("replayed query");
                 times[i].push(ns(t0.elapsed()));

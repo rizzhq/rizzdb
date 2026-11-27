@@ -11,11 +11,11 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use nexdb_core::query::{AccessPath, Query, col, count, count_star, lit, sum};
 use nexdb_core::{
     Batch, Column, ColumnDef, ColumnId, ColumnVec, DataType, Error, IndexDef, KeyRange, Result,
     Row, RowId, TableDef, TableId, Value, ValueRange,
 };
+use nexdb_query::{AccessPath, Query, col, count, count_star, lit, sum};
 use nexdb_query::{Batches, Reader, execute_traced};
 
 struct Synthetic {
@@ -211,7 +211,7 @@ fn a_limit_without_order_by_stops_pulling() {
     let r = Synthetic::new(100_000, 1_000);
     let q = Query::table("t")
         .select(["v"])
-        .order_by("v", nexdb_core::query::Order::Desc)
+        .order_by("v", nexdb_query::Order::Desc)
         .limit(10)
         .force_access_path(AccessPath::TableColumns);
     let (result, _) = execute_traced(&r, &q).unwrap();

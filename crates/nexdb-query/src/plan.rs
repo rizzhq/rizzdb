@@ -5,7 +5,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::ops::Bound;
 
-use nexdb_core::query::{AccessPath, BoundExpr, BoundQuery, CmpOp, Order, Query};
+use crate::{AccessPath, BoundExpr, BoundQuery, CmpOp, Order, Query};
 use nexdb_core::{
     ColumnId, DataType, Error, IndexDef, KeyRange, Result, TableDef, TableId, TableStorage, Value,
     ValueRange,

@@ -43,12 +43,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_core::query::{AccessPath, Query};
 use nexdb_core::{Error, Timestamp, Value};
 use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::files::file_name;
 use nexdb_log::{DurableState, SimVfs, Vfs};
 use nexdb_query::execute;
+use nexdb_query::{AccessPath, Query};
 use nexdb_txn::testing::{ShadowValidator, manifest_contents};
 use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
 use rand::{Rng, SeedableRng};
@@ -331,8 +331,8 @@ fn check_representations(engine: &Engine, expected: &Contents) {
     let tx = engine.begin();
     let q = Query::table("items")
         .group_by(["category"])
-        .agg(nexdb_core::query::count_star())
-        .agg(nexdb_core::query::sum("value"))
+        .agg(nexdb_query::count_star())
+        .agg(nexdb_query::sum("value"))
         .force_access_path(AccessPath::TableColumns);
     let aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = execute(&tx, &q)
         .expect("column aggregate")

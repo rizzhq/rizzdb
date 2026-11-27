@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_core::query::{AccessPath, Expr, Query, col, lit};
 use nexdb_core::{
     Bands, BitmapColumn, ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput,
     TableId, Value,
 };
 use nexdb_log::SimVfs;
+use nexdb_query::{AccessPath, Expr, Query, col, lit};
 use nexdb_query::{FacetBy, FacetPath, FacetQuery, Scan, execute, explain, explain_facets, facets};
 use nexdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 use rand::{Rng, SeedableRng};
@@ -227,12 +227,12 @@ fn eval(e: &Expr, row: &[Value]) -> bool {
         Expr::Cmp(op, a, b) => {
             let o = value(a).cmp(&value(b));
             match op {
-                nexdb_core::query::CmpOp::Eq => o.is_eq(),
-                nexdb_core::query::CmpOp::Ne => o.is_ne(),
-                nexdb_core::query::CmpOp::Lt => o.is_lt(),
-                nexdb_core::query::CmpOp::Le => o.is_le(),
-                nexdb_core::query::CmpOp::Gt => o.is_gt(),
-                nexdb_core::query::CmpOp::Ge => o.is_ge(),
+                nexdb_query::CmpOp::Eq => o.is_eq(),
+                nexdb_query::CmpOp::Ne => o.is_ne(),
+                nexdb_query::CmpOp::Lt => o.is_lt(),
+                nexdb_query::CmpOp::Le => o.is_le(),
+                nexdb_query::CmpOp::Gt => o.is_gt(),
+                nexdb_query::CmpOp::Ge => o.is_ge(),
             }
         }
         Expr::And(a, b) => eval(a, row) && eval(b, row),
@@ -312,7 +312,7 @@ fn is_condition(q: &FacetQuery, e: &Expr) -> bool {
     fn equalities<'e>(e: &'e Expr, out: &mut Vec<&'e str>) -> bool {
         match e {
             Expr::Or(a, b) => equalities(a, out) && equalities(b, out),
-            Expr::Cmp(nexdb_core::query::CmpOp::Eq, a, b) => match (&**a, &**b) {
+            Expr::Cmp(nexdb_query::CmpOp::Eq, a, b) => match (&**a, &**b) {
                 (Expr::Column(c), Expr::Literal(_)) => {
                     out.push(c);
                     true

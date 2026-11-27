@@ -50,19 +50,21 @@ consequences leave the covering index open.
 ## Architecture as built
 
 The workspace ([Cargo.toml](Cargo.toml)) has six crates under `crates/` plus the reference
-model under `tests/model`. Phase 29 moves these boundaries (in 29b `nexdb-column` folded into
-`nexdb-lsm` as `nexdb_lsm::memtable`; in 29c indexes and facets leave `nexdb-txn` as
-`nexdb-index`; [P3 plan](docs/p3-plan.md)).
+model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves these
+boundaries (in 29b `nexdb-column` folded into `nexdb-lsm` as `nexdb_lsm::memtable`, and the
+query AST moved from `nexdb-core` to `nexdb-query`; in 29c indexes and facets leave
+`nexdb-txn` as `nexdb-index`; [P3 plan](docs/p3-plan.md)).
 
 | Crate | What it holds |
 | --- | --- |
-| `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, errors |
+| `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, query results (`ResultSet`), errors |
 | `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
 | `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
 | `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, secondary indexes and their builds, checkpoints, backup |
-| `nexdb-query` | The query core: rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
+| `nexdb-query` | The query core: the logical query AST and its binder (`Query`, `Expr`, `BoundQuery`), rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
 | `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |
-| `tests/model` (`nexdb-model`) | The reference MVCC model the engine is checked against |
+| `tests/model` (`nexdb-model`) | The reference MVCC model the engine is checked against; it evaluates bound queries and re-exports the AST |
+| `tests/seed` (`nexdb-seed`) | Seeds for randomized tests (`NEXDB_SEED`, ADR 0011), used by unit tests; the model re-exports it as `seed` |
 
 **Commit pipeline** ([ADR 0023](docs/adr/0023-group-commit-and-watermarks.md), code in
 `crates/nexdb-txn/src/pipeline.rs`). A transaction prepares its record outside any lock. In the

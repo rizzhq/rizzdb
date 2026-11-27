@@ -7,7 +7,7 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use nexdb_core::query::{Query, col, lit, sum};
+//! use nexdb_query::{Query, col, lit, sum};
 //! use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
 //! use nexdb_log::SimVfs;
 //! use nexdb_txn::{Engine, EngineConfig};
@@ -53,14 +53,14 @@
 //! # }
 //! ```
 
-use nexdb_core::query::Query;
-
+mod ast;
 mod exec;
 mod facets;
 mod kernels;
 mod plan;
 mod reader;
 
+pub use ast::*;
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{FacetBy, FacetPath, FacetQuery, explain_facets, facets};
 #[doc(hidden)]

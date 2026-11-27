@@ -9,11 +9,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_core::query::{AccessPath, Expr, Query, col, count_star, lit};
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput, TableId, Value,
 };
 use nexdb_log::SimVfs;
+use nexdb_query::{AccessPath, Expr, Query, col, count_star, lit};
 use nexdb_query::{Reader, execute, execute_traced, explain};
 use nexdb_txn::{Engine, EngineConfig, RowStorage, Txn};
 use rand::{Rng, SeedableRng};

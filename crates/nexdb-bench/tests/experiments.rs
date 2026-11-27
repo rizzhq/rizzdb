@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use nexdb_bench::experiments;
-use nexdb_core::query::AccessPath;
+use nexdb_query::AccessPath;
 
 #[test]
 fn measurement_runs_complete_at_small_scale() {

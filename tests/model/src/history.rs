@@ -16,7 +16,7 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::query::{Expected, evaluate, matches};
 use crate::{Model, ModelTxn, TableDefInput};
-use nexdb_core::query::{
+use nexdb_query::{
     Agg, Expr, Order, Query, ResultSet, avg, col, count, count_star, lit, max, min, sum,
 };
 
@@ -1565,7 +1565,7 @@ pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
 }
 
 fn agg_name(agg: &Agg) -> &'static str {
-    use nexdb_core::query::AggFunc;
+    use nexdb_query::AggFunc;
     match agg.func {
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",
