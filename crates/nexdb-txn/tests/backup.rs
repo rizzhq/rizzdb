@@ -462,11 +462,16 @@ fn interrupted_backup_is_named() {
 
 /// A `dest` over a `SimVfs` (Phase 30a item 5): once the backup has created its manifest,
 /// `dest.sync_dir` fails (the first call only, or every later one), and with `fail_remove` the
-/// manifest's `remove` fails.
+/// manifest's `remove` fails. With `fail_create` the manifest's `create` fails (nothing is
+/// created); with `remove_then_fail` the manifest's `remove` takes effect and then fails; with
+/// `fail_exists` every `exists` fails once the manifest's `create` was called.
 struct FailingDest {
     sim: SimVfs,
     fail_remove: bool,
     fail_every_sync: bool,
+    fail_create: bool,
+    remove_then_fail: bool,
+    fail_exists: bool,
     manifest_created: AtomicBool,
     failed_syncs: AtomicU64,
 }
@@ -477,6 +482,9 @@ impl FailingDest {
             sim: sim.clone(),
             fail_remove,
             fail_every_sync,
+            fail_create: false,
+            remove_then_fail: false,
+            fail_exists: false,
             manifest_created: AtomicBool::new(false),
             failed_syncs: AtomicU64::new(0),
         }
@@ -495,6 +503,9 @@ impl Vfs for FailingDest {
     fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
         if name.starts_with("MANIFEST-") {
             self.manifest_created.store(true, SeqCst);
+            if self.fail_create {
+                return Err(injected("create", name));
+            }
         }
         self.sim.create(name)
     }
@@ -509,6 +520,10 @@ impl Vfs for FailingDest {
     }
     fn remove(&self, name: &str) -> nexdb_core::Result<()> {
         if self.fail_remove && name.starts_with("MANIFEST-") {
+            return Err(injected("remove", name));
+        }
+        if self.remove_then_fail && name.starts_with("MANIFEST-") {
+            self.sim.remove(name)?;
             return Err(injected("remove", name));
         }
         self.sim.remove(name)
@@ -529,6 +544,9 @@ impl Vfs for FailingDest {
         self.sim.lock()
     }
     fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
+        if self.fail_exists && self.manifest_created.load(SeqCst) {
+            return Err(injected("exists", name));
+        }
         self.sim.exists(name)
     }
     fn export(
@@ -586,6 +604,50 @@ fn a_backup_cleanup_whose_barrier_fails_never_leaves_a_manifest_without_its_file
         assert_eq!(keys(&restored, t).len(), 120, "seed {seed}");
     }
     assert!(with_manifest > 0, "some crash keeps the manifest");
+}
+
+/// Batch A review, finding 3: the manifest's `create` fails, so no manifest can exist; a
+/// failing `sync_dir` (`fail_every_sync`) or `exists` (`fail_exists`) in the cleanup must not
+/// keep the data files: the destination ends empty, and holds no manifest after any crash.
+#[test]
+fn a_backup_whose_manifest_was_never_created_removes_its_files() {
+    let (_vfs, e, _t) = quiet(28, 120);
+    for (fail_every_sync, fail_exists) in [(true, false), (false, true), (true, true)] {
+        let sim = SimVfs::new(29);
+        let dest = FailingDest {
+            fail_create: true,
+            fail_exists,
+            ..FailingDest::new(&sim, false, fail_every_sync)
+        };
+        assert!(e.backup(Arc::new(dest), BackupOptions::default()).is_err());
+        let left = sim.list().unwrap();
+        assert!(
+            left.iter().all(|n| n == nexdb_log::LOCK_FILE),
+            "sync {fail_every_sync}, exists {fail_exists}: left {left:?}"
+        );
+        for seed in 0..50 {
+            assert!(!holds_manifest(&sim.crash(seed)), "seed {seed}");
+        }
+    }
+}
+
+/// Batch A review, finding 3: the manifest's `remove` takes effect and then reports an error;
+/// the manifest is gone (`exists` says so) and the barrier's `sync_dir` succeeds, so the cleanup
+/// removes the data files too.
+#[test]
+fn a_manifest_removal_that_took_effect_counts_as_removed() {
+    let (_vfs, e, _t) = quiet(30, 120);
+    let sim = SimVfs::new(31);
+    let dest = FailingDest {
+        remove_then_fail: true,
+        ..FailingDest::new(&sim, false, false)
+    };
+    assert!(e.backup(Arc::new(dest), BackupOptions::default()).is_err());
+    let left = sim.list().unwrap();
+    assert!(
+        left.iter().all(|n| n == nexdb_log::LOCK_FILE),
+        "left {left:?}"
+    );
 }
 
 /// A destination with any file, one holding a database (open or not), and the source's own

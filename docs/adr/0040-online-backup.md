@@ -109,3 +109,10 @@ first and syncs `dest`; if that removal or that `sync_dir` fails, it removes not
 its files stay. A failed backup may then leave a complete backup behind, which `open` recovers
 to its `T`; after a crash the directory may instead hold no manifest (an interrupted backup).
 A manifest that was never created (its `create` failed) counts as removed.
+
+### 2026-11-27, Phase 30a batch A review, finding 3: no barrier without a manifest
+
+The barrier above is needed only when a manifest may exist. When the manifest's `create`
+failed, no file can hold its snapshot (at most an empty one, which `open` skips as torn), so
+the cleanup removes that name best effort and then every data file, whatever `sync_dir` and
+`exists` return. A destination that holds a manifest is still always a complete backup.

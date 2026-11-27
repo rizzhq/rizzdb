@@ -194,8 +194,14 @@ impl EngineInner {
         let bytes = held
             .encode(dest.random_u64())
             .map_err(|rule| corrupted(&name, rule))?;
+        // Named in `created` once its `create` succeeded: only then can it hold a snapshot, and
+        // only then does the cleanup need its synced removal before the data files go (batch A
+        // review, finding 3). A failed `create` leaves at most an empty file, which no open
+        // takes for a manifest (torn); its removal is best effort.
+        let mut file = dest.create(&name).inspect_err(|_| {
+            let _ = dest.remove(&name);
+        })?;
         created.push(name.clone());
-        let mut file = dest.create(&name)?;
         file.append(&bytes)?;
         file.sync()?;
         dest.sync_dir()?;
@@ -253,14 +259,16 @@ impl EngineInner {
 
 /// The cleanup of a failed backup: removes the files it created in `dest`, newest first (best
 /// effort; a halted or crashed `dest` keeps them: an interrupted backup). The manifest, if it
-/// was created, goes first and its removal is synced before any data file goes, so a crash
-/// during this cleanup never leaves a manifest without its files. If that removal or its
-/// `sync_dir` fails (Phase 30a item 5), nothing else is removed: the manifest may survive, so
-/// its files stay, and `dest` may then hold a complete backup.
+/// was created (`created` names it only after its `create` succeeded), goes first and its
+/// removal is synced before any data file goes, so a crash during this cleanup never leaves a
+/// manifest without its files. If that removal or its `sync_dir` fails (Phase 30a item 5),
+/// nothing else is removed: the manifest may survive, so its files stay, and `dest` may then
+/// hold a complete backup. Without a manifest no barrier is needed and every file is removed.
 fn remove_created(dest: &dyn Vfs, created: &[String]) {
     let mut names = created.iter().rev();
     if let Some(last) = names.next() {
-        // A name that is not there (its `create` failed) counts as removed.
+        // A name that is not there (a `remove` that took effect and then failed) counts as
+        // removed.
         let barrier = dest
             .remove(last)
             .or_else(|e| match dest.exists(last) {
