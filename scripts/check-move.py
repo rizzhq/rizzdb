@@ -71,7 +71,8 @@ Rules added after the `ultra` review of items 1-3 (Phase 29b log, its review tab
   through `mod` lines of the new tree; each matched item's effective `cfg` (the `cfg` of the
   `mod` lines and inline modules on its module path) must be equal on both sides; a retained
   item whose inline module changes (a `mod x {` line moved over it) fails; a dropped `mod` line
-  fails whether or not its file changed, unless its file was renamed to a module still declared.
+  fails whether or not its file changed, unless its file was renamed to a module still declared
+  or to the root (`src/lib.rs`) of the crate its rewrite names (a module that becomes a crate).
 - A `use` whose visibility changes in place is printed and checked like a new re-export.
 - Exchange: the old absolute path of a moved item must not name a different item in the new
   tree (two same-named items that swap places).
@@ -119,7 +120,7 @@ Limits (what the script cannot see; the reviewer reads these by eye):
 - Visibility ceilings are computed from module paths; whether a widened item is reachable from
   further away through a re-export is left to the compiler (a glob never widens). The name a
   change is reported under (and `--allow-pub` matches) is the identifier after the keyword: the
-  item or field name, the type for a tuple-struct field.
+  item or field name, the type for a tuple-struct field, the alias of a `use x as y`.
 - Module paths come from the file layout (`src/a/b.rs`, `src/a/b/mod.rs`, `tests/`, `src/bin/`)
   and the `[lib]` or `[package]` name in `Cargo.toml`; unusual layouts resolve approximately.
   A file of its own under `tests/`, `benches/`, `examples/` or `src/bin/` (or its `<name>/main.rs`)
@@ -1914,7 +1915,7 @@ class Check:
         if not quiet:
             self.r.add("visibility", f"{where} `{vis} use {shown}`{note}")
         if not intra and not kept and not within(nreach, self.ceiling(None, u)) \
-                and shown.split("::")[-1] not in self.allow_pub:
+                and shown.split("::")[-1].split(" as ")[-1] not in self.allow_pub:
             self.r.fail(f"{where}: `{vis} use {shown}` re-exports beyond the ceiling")
 
     def check_modules(self):
@@ -1981,10 +1982,21 @@ class Check:
             target = fwd("::".join(m), self.rewrites, (d.pf.path,))
             if target in new_by_mod:
                 continue
-            info = self.newdb.info(tuple(target.split("::"))[:-1])
+            segs = tuple(target.split("::"))
+            f = self.olddb.file_of(m)
+            if len(segs) == 1:
+                # The module became a crate of its own (Phase 29b M4, `nexdb-seed`): accepted
+                # only when its file was renamed to that crate's root, `src/lib.rs`.
+                if self.newdb.find_crate(segs[0]) and any(
+                        o == f and n == self.newdb.crates[segs[0]] + "/lib.rs"
+                        for o, n in self.pairs):
+                    continue
+                self.r.fail(f"{d.pf.path}:{d.line}: `mod {d.name}` removed; its file is not "
+                            f"the root of `{segs[0]}`")
+                continue
+            info = self.newdb.info(segs[:-1])
             if info is not None and d.name in info.decls:
                 continue
-            f = self.olddb.file_of(m)
             renamed = [n for o, n in self.pairs if o == f and n is not None
                        and "::".join(self.new[n].module) in new_by_mod]
             if renamed:

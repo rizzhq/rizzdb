@@ -803,6 +803,38 @@ REVIEW_CASES = [
 ]
 CASES += REVIEW_CASES
 
+# Phase 29b item 7 (M4, step Q1): a module becomes a crate of its own (`nexdb_model::seed` →
+# `nexdb-seed`), its file the new crate's root, and the old crate keeps the public path with an
+# aliased re-export.
+KAPPA_BASE = {
+    "Cargo.toml": WS,
+    "crates/zeta/Cargo.toml": CARGO.replace('"demo"', '"zeta"'),
+    "crates/zeta/src/lib.rs": "//! Zeta.\n\npub mod child;\n",
+    "crates/zeta/src/child.rs": ZETA_CHILD,
+}
+KAPPA = {
+    "crates/zeta/Cargo.toml": CARGO.replace('"demo"', '"zeta"')
+    + '\n[dependencies]\nkappa = { path = "../kappa" }\n',
+    "crates/zeta/src/lib.rs": "//! Zeta.\n\npub use kappa as child;\n",
+    "crates/zeta/src/child.rs": None,
+    "crates/kappa/Cargo.toml": CARGO.replace('"demo"', '"kappa"'),
+    "crates/kappa/src/lib.rs": ZETA_CHILD,
+}
+KAPPA_TRAILER = "Move-Rewrites: zeta::child::=kappa::\nMove-Allow-Pub: child"
+KAPPA_CASES = [
+    ("module_becomes_crate", 0, KAPPA, "check-move: MOVE", KAPPA_TRAILER, ()),
+    ("module_becomes_crate_alias_not_allowed", 1, KAPPA,
+     "`pub use kappa as child` re-exports beyond the ceiling",
+     "Move-Rewrites: zeta::child::=kappa::", ()),
+    ("module_becomes_crate_file_not_its_root", 1,
+     dict(KAPPA, **{"crates/kappa/src/lib.rs": "//! Kappa.\n\nmod inner;\n\npub use inner::*;\n",
+                    "crates/kappa/src/inner.rs": ZETA_CHILD}),
+     "its file is not the root of `kappa`", KAPPA_TRAILER, ()),
+]
+for _n, *_ in KAPPA_CASES:
+    EXTRA_BASES[_n] = KAPPA_BASE
+CASES += KAPPA_CASES
+
 
 def _prepare(name, files):
     """Variants whose files are built from more than a dictionary."""
