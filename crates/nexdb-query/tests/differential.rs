@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use nexdb_core::query::{AccessPath, Query};
 use nexdb_core::{
     ColumnId, Error, IndexDef, IndexId, KeyRange, Row, RowId, TableDef, TableId, Value, ValueRange,
 };
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryConfig, Op, OpResult, execute, generate, result_matches};
 use nexdb_model::{Model, seed};
+use nexdb_query::{AccessPath, Query};
 use nexdb_query::{Reader, execute_traced};
 use nexdb_txn::{Engine, EngineConfig, TestHooks, Txn};
 
@@ -662,8 +662,8 @@ fn queries_match_the_reference_on_the_columnar_authority() {
 /// in `nexdb-txn`) keep the criterion's Phase 11 narrowing for bitmap indexes.
 #[test]
 fn forced_table_columns_at_visible_ts_is_covered() {
-    use nexdb_core::query::{Order, count_star};
     use nexdb_model::history::{ITEMS, execute_steps};
+    use nexdb_query::{Order, count_star};
 
     let cfg = HistoryConfig {
         gc_ratio: 0.05,

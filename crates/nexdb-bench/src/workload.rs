@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::time::{Duration, Instant};
 
 use crate::validation::Validator;
-use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{Error, IndexId, Timestamp, Value};
+use nexdb_query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_query::{Reader, execute, execute_traced};
 use nexdb_txn::Engine;
 use rand::{Rng, SeedableRng};
@@ -184,7 +184,7 @@ fn run_checked(
     paths: &[AccessPath],
     cross_check: bool,
     counters: &Counters,
-) -> nexdb_core::query::ResultSet {
+) -> nexdb_query::ResultSet {
     let row = execute(reader, &q.clone().force_access_path(AccessPath::Row)).expect("row path");
     if cross_check {
         for path in paths {

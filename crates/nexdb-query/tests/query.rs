@@ -5,13 +5,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_core::query::{
-    AccessPath, Order, Query, avg, col, count, count_star, lit, max, min, sum,
-};
 use nexdb_core::{ColumnId, Error, Row, TableId, Value};
 use nexdb_log::SimVfs;
 use nexdb_model::history::items_table;
 use nexdb_model::query::{evaluate, matches};
+use nexdb_query::{AccessPath, Order, Query, avg, col, count, count_star, lit, max, min, sum};
 use nexdb_query::{Reader, execute, execute_traced, explain};
 use nexdb_txn::{Engine, EngineConfig};
 
@@ -761,7 +759,7 @@ fn typed_engine() -> (Engine, TableId) {
 
 /// `q` on every access path (and auto) equals the reference evaluator; returns the auto
 /// result.
-fn same_on_every_path(e: &Engine, t: TableId, q: &Query) -> nexdb_core::query::ResultSet {
+fn same_on_every_path(e: &Engine, t: TableId, q: &Query) -> nexdb_query::ResultSet {
     let tx = e.begin();
     let def = tx.table_def(t).unwrap();
     let expected = evaluate(&q.bind(&def).unwrap(), tx.scan(t).unwrap()).unwrap();
@@ -982,8 +980,8 @@ fn new_type_queries_rejected_at_build_and_decimal_overflow() {
 /// key-range scan.
 mod composite_pushdown {
     use super::*;
-    use nexdb_core::query::Expr;
     use nexdb_core::{ColumnDef, DataType, TableDefInput};
+    use nexdb_query::Expr;
     use nexdb_query::Scan;
     use proptest::prelude::*;
 

@@ -6,7 +6,6 @@ pub mod chunk;
 pub mod error;
 pub mod ids;
 pub mod key;
-pub mod query;
 pub mod range;
 pub mod result;
 pub mod schema;

@@ -3,7 +3,7 @@
 //! across lanes and batches, NULLs, filters, empty batches and the typed array's span bound.
 
 use super::*;
-use nexdb_core::query::{Query, avg, count, count_star, max, min, sum};
+use crate::{Query, avg, count, count_star, max, min, sum};
 use nexdb_core::{ColumnDef, ColumnId, TableDef, TableId};
 use proptest::prelude::*;
 

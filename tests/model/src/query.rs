@@ -6,8 +6,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use nexdb_core::query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
 use nexdb_core::{Column, DataType, Error, ResultBatch, Row, RowId, Value};
+use nexdb_query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
 
 /// A reference result: the result set and, per cell, the allowed absolute error (`0` = exact,
 /// infinite = unchecked).
@@ -328,8 +328,8 @@ pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::query::{Query, avg, col, count, count_star, lit, max, min, sum};
     use nexdb_core::{ColumnDef, ColumnId, TableDef, TableId};
+    use nexdb_query::{Query, avg, col, count, count_star, lit, max, min, sum};
 
     fn table() -> TableDef {
         let c = |name: &str, data_type, nullable| ColumnDef {

@@ -2,14 +2,14 @@
 //! the ADR 0010 typing rules, and columnar result sets (ADR 0021). Evaluation lives elsewhere
 //! (the engine's operators and the model's reference evaluator), so the two stay independent.
 
-use crate::error::{Error, Result};
-use crate::ids::ColumnId;
-use crate::schema::{DataType, TableDef};
-use crate::types::TypeKind;
-use crate::value::Value;
+use nexdb_core::error::{Error, Result};
+use nexdb_core::ids::ColumnId;
+use nexdb_core::schema::{DataType, TableDef};
+use nexdb_core::types::TypeKind;
+use nexdb_core::value::Value;
 
-pub use crate::error::AccessPath;
-pub use crate::result::{ResultSet, RowView, Rows};
+pub use nexdb_core::error::AccessPath;
+pub use nexdb_core::result::{ResultSet, RowView, Rows};
 
 /// A comparison operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -625,8 +625,8 @@ impl BoundQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::TableId;
-    use crate::schema::ColumnDef;
+    use nexdb_core::ids::TableId;
+    use nexdb_core::schema::ColumnDef;
 
     fn items() -> TableDef {
         let c = |name: &str, data_type, nullable| ColumnDef {
@@ -703,8 +703,8 @@ mod tests {
     /// then add `n`, rename `category` to `cat`, drop it, add `cat` again).
     #[test]
     fn names_bind_to_live_slots() {
-        use crate::ids::Timestamp;
-        use crate::schema::SchemaChange;
+        use nexdb_core::ids::Timestamp;
+        use nexdb_core::schema::SchemaChange;
         let c = |name: &str, data_type, nullable| ColumnDef {
             name: name.to_owned(),
             data_type,

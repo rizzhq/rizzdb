@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::validation::Validator;
-use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
+use nexdb_query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_query::{FacetPath, FacetQuery, Trace, execute, execute_traced};
 use nexdb_txn::{Engine, ThreadExecutor};
 use rand::seq::SliceRandom;
@@ -127,7 +127,7 @@ impl V3Point {
 }
 
 /// Median of 9 timed `to_rows()` calls on `result` (each including dropping the rows).
-fn to_rows_median(result: &nexdb_core::query::ResultSet) -> Duration {
+fn to_rows_median(result: &nexdb_query::ResultSet) -> Duration {
     let samples: Vec<Duration> = (0..9)
         .map(|_| {
             let t = Instant::now();
@@ -2647,7 +2647,7 @@ fn fixed_cost_kinds(
     rids: &[nexdb_core::RowId],
     reports: &mut [ReadsReport; 2],
 ) {
-    use nexdb_core::query::Order;
+    use nexdb_query::Order;
     const COPY: &str = "items_bitmap";
     const COPY_KIND: &str = "query point by key, bitmap copy";
     // The copy: the generator's rows again (the same seed), every tenth key left out as in
@@ -3835,7 +3835,7 @@ enum SelPath {
 /// A [`facet_sel`] query's answer as the engine returned it, before any conversion: the
 /// planner's `ResultSet` and trace, or the facet counts and path.
 enum SelAnswer {
-    Lookup(nexdb_core::query::ResultSet, nexdb_query::Trace),
+    Lookup(nexdb_query::ResultSet, nexdb_query::Trace),
     Facets(nexdb_txn::FacetCounts, FacetPath),
 }
 

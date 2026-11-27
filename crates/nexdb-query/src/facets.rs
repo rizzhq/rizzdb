@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use nexdb_core::query::{BoundExpr, Expr, Query};
+use crate::{BoundExpr, Expr, Query};
 use nexdb_core::{
     Bands, Batch, ColumnId, Error, IndexDef, Result, TableDef, TableId, TableStorage, Value,
 };

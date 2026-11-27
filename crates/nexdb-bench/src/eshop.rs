@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nexdb_core::query::{Order, Query, col, lit, sum};
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Json, Row, TableDefInput, TableId, Value,
 };
+use nexdb_query::{Order, Query, col, lit, sum};
 use nexdb_txn::Engine;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -916,7 +916,7 @@ pub fn draw_facet(s: &Eshop, rng: &mut impl Rng, in_stock: &mut impl Rng) -> Fac
 /// On engine errors, or if the path is not `FacetPath::Bitmap` (as history asserts its path,
 /// Phase 23 review of items 12–13, M1).
 pub fn facet_of(engine: &Engine, s: &Eshop, q: &FacetDraw) -> FacetResult {
-    use nexdb_core::query::{col, lit};
+    use nexdb_query::{col, lit};
     let tx = engine.begin_read_only();
     debug_assert_eq!(tx.table("products").ok(), Some(s.products));
     let mut query =
@@ -1115,7 +1115,7 @@ pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
     // Review of items 12–13 (M1): `rows_fetched` counts only ordered-index reads, so a history
     // answered any other way would pass the rows-fetched gate trivially: the bench fails.
     assert!(
-        trace.path == nexdb_core::query::AccessPath::Index && !trace.fallback,
+        trace.path == nexdb_query::AccessPath::Index && !trace.fallback,
         "history of customer {customer} not answered through orders_customer_created: {trace:?}"
     );
     (result.to_rows(), trace.rows_fetched)
@@ -1138,7 +1138,7 @@ pub fn revenue_since(engine: &Engine, from_day: i64) -> Vec<(i64, i64)> {
 
 /// The rows of an analytics result as `(category, sum in cents)`, sorted (`-1` for an
 /// ungrouped sum): Phase 22 compares the decimal sums by their units.
-fn unit_rows(result: &nexdb_core::query::ResultSet) -> Vec<(i64, i64)> {
+fn unit_rows(result: &nexdb_query::ResultSet) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = result
         .to_rows()
         .into_iter()

@@ -3,7 +3,7 @@
 
 use std::cmp::Ordering;
 
-use nexdb_core::query::{BoundExpr, CmpOp};
+use crate::{BoundExpr, CmpOp};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
