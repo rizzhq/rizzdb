@@ -57,7 +57,9 @@ file must remain, byte for byte. A second case: each leftover shape an interrupt
 can leave is still cleaned up (the existing `bootstrap_removes_leftovers_but_not_data` plus
 one case per shape).
 *Fix:* an allow-list of names `create` itself can leave: the lock file, a `.sys` file with
-id ≤ 1, a manifest name, `checkpoint_name(0)`, a segment name without data, a spare. Any
+id ≤ 1, a manifest name, `checkpoint_name(0)`, a segment name without data, a spare, and
+the temporary name of each where the writer uses one (the implementer lists the writers'
+names from the code; each has a test case). Any
 other name: `Error::DirectoryNotEmpty { name }` (new variant in `nexdb-core`), returned
 before anything is removed.
 
@@ -73,9 +75,10 @@ none when the directory exists.
 **Item 4 — torn-tail safety rests on a caller convention** (`nexdb-log` `recovery.rs`
 `finish`). After a torn tail the caller must persist a manifest that covers the replay
 before `finish` creates the next segment; only the truncation case checks it.
-*Verify first:* whether `Checkpointer::write` can legitimately be a no-op after a torn tail
-(nothing replayed, a lagging component). If it can, the condition is "covered **or** nothing
-of the torn segment was replayed", and the log shows the case.
+Both callers already persist whenever `torn_tail` is set, also with nothing replayed
+(`needed` in the engine's recovery), and `covered` is the condition the truncation case
+uses. *Verify first:* that no caller's write can be a no-op there (a lagging component);
+if one can, the item stops for the coordinator.
 *Test:* a `torn_tail` fixture driven through `plan` → `replay` → `finish` without the
 write: `finish` must return `Unsupported`; today it returns `Ok` and the next open fails
 with `WalCorrupted`.
