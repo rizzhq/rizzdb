@@ -329,6 +329,9 @@ def move(names, edit=None, b_extra_use=""):
     return {"src/a.rs": a, "src/b.rs": b}
 
 
+OLD_MOD = "//! Old.\n\n/// A value.\npub(crate) fn value() -> u32 {\n    5\n}\n"
+NEW_MOD = {"src/lib.rs": LIB + "mod new;\n", "src/old.rs": None, "src/new.rs": OLD_MOD}
+
 # (name, expected exit code, files changed (None deletes), substring of the output,
 #  Move-Rewrites trailer, extra arguments)
 CASES = [
@@ -389,19 +392,19 @@ CASES = [
                                                  "pub(crate) fn s1")},
      "order:", None, ()),
     ("declared_rewrite", 0,
-     move(["fn r("], lambda t: t.replace("crate::old::", "crate::new::")),
+     dict(move(["fn r("], lambda t: t.replace("crate::old::", "crate::new::")), **NEW_MOD),
      "rewrite (trailer): crate::old::=crate::new::", "crate::old::=crate::new::", ()),
     ("rewrite_not_in_trailer", 1,
-     move(["fn r("], lambda t: t.replace("crate::old::", "crate::new::")),
+     dict(move(["fn r("], lambda t: t.replace("crate::old::", "crate::new::")), **NEW_MOD),
      "is not recorded in the Move-Rewrites: trailer", None,
      ("--rewrite", "crate::old::=crate::new::")),
     ("malformed_rewrite", 2, move(["fn g("]), "is not 'OLD::=NEW::[@GLOB]'",
      "crate::old=crate::new", ()),
     ("rewrite_on_an_unrelated_path_fails", 1,
-     move(["fn r("], lambda t: t.replace("crate::old::", "crate::new::")),
+     dict(move(["fn r("], lambda t: t.replace("crate::old::", "crate::new::")), **NEW_MOD),
      "removed fn r", "crate::older::=crate::new::", ()),
     ("allow_pub", 0, move(["fn g("], lambda t: t.replace("pub(crate) fn g", "pub fn g")),
-     "g: `pub(crate)` -> `pub`", None, ("--allow-pub", "g")),
+     "g: `pub(crate)` -> `pub`", "Move-Allow-Pub: g", ()),
     ("super_path_moved_deeper", 1,
      {"src/b.rs": B + "\npub(crate) fn up() -> u32 {\n    super::a::g(1)\n}\n"},
      "path `super::a::g`", None, ()),
@@ -432,7 +435,8 @@ CASES = [
      "removed const CONTINUED", None, ()),
     ("equal_items_in_two_modules", 0, None, "== visibility (0)", None, ()),
     # --- added in Phase 29b item 2 (the fold of a crate into a module of another) ---
-    ("reexport_kept_in_fold", 0, fold(), "`pub use child::Item`  (not a split path)", FOLD, ()),
+    ("reexport_kept_in_fold", 0, fold(), "`pub use child::Item`  (not a split path)",
+     f"Move-Rewrites: {FOLD}\nMove-Allow-Pub: parent", ()),
     ("reexport_widened_in_fold", 1, fold(),
      "`pub use child::Item` re-exports beyond the ceiling", FOLD, ()),
     ("reexport_added_in_fold", 1,
@@ -448,14 +452,356 @@ CASES = [
      {"crates/alpha/src/bin/tool.rs": user("Tool", NEW_USES, attr="", name="main")},
      "check-move: MOVE", BIN_RW, ()),
     ("glob_star_does_not_cross_slash", 1,
-     {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::")},
+     {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::"),
+      "src/lib.rs": LIB + "mod new;\n", "src/old.rs": None, "src/new.rs": "pub(crate) fn value() {}\n"},
      "src/c/inner.rs", "crate::old::=crate::new::@src/*", ()),
     ("glob_double_star_crosses_slash", 0,
-     {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::")},
+     {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::"),
+      "src/lib.rs": LIB + "mod new;\n", "src/old.rs": None, "src/new.rs": "pub(crate) fn value() {}\n"},
      "check-move: MOVE", "crate::old::=crate::new::@src/**", ()),
     ("edited_in_place", 1, {"src/b.rs": B.replace("fn h() {}", "fn h() {\n    g(1);\n}")},
      "added fn h at src/b.rs:3-5: not moved from anywhere", None, ()),
 ]
+
+# --- added in Phase 29b item 1 after the `ultra` review of items 1-3: each case the review's
+# adversarial commits got through as MOVE, and one per rule mutant that survived. The bases
+# are in `EXTRA_BASES` (a case named there starts from that tree instead of `BASE`).
+SYNC2 = """//! Sync.
+
+/// A stand-in for loom's ordering.
+pub enum Ordering {
+    /// Relaxed.
+    Relaxed,
+}
+"""
+W = """//! W.
+
+use crate::sync::Ordering;
+use std::sync::atomic::*;
+
+/// Which ordering.
+pub fn which() -> Ordering {
+    Ordering::Relaxed
+}
+
+/// Uses the glob.
+pub fn n() -> u32 {
+    AtomicU32::new(3).into_inner()
+}
+"""
+V = """//! V.
+
+use std::sync::atomic::Ordering;
+
+/// Std's.
+pub fn std_one() -> Ordering {
+    Ordering::Relaxed
+}
+"""
+WHICH = "/// Which ordering.\npub fn which() -> Ordering {\n    Ordering::Relaxed\n}\n"
+WI = """//! W.
+
+use crate::sync::Ordering;
+
+/// Top.
+pub fn top() -> Ordering {
+    Ordering::Relaxed
+}
+
+/// Inner.
+pub mod inner {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Which ordering.
+    pub fn which() -> Ordering {
+        let _ = top();
+        Ordering::Relaxed
+    }
+}
+"""
+BW = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod sync;\npub mod v;\npub mod w;\n",
+      "src/sync.rs": SYNC2, "src/w.rs": W, "src/v.rs": V}
+H1 = ("//! H1.\n\nfn helper() -> u32 {\n    1\n}\n\n/// Keeps helper used.\npub fn keep() -> u32 {\n"
+      "    helper()\n}\n\n/// Fa.\npub fn fa() -> u32 {\n    helper()\n}\n")
+H2 = "//! H2.\n\nfn helper() -> u32 {\n    2\n}\n\n/// Fc.\npub fn fc() -> u32 {\n    helper()\n}\n"
+FA = "\n/// Fa.\npub fn fa() -> u32 {\n    helper()\n}\n"
+BH = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod h1;\npub mod h2;\n",
+      "src/h1.rs": H1, "src/h2.rs": H2}
+S1 = "//! S1.\n\n/// V.\npub fn v() -> u32 {\n    1\n}\n\n/// Only here.\npub fn only1() {}\n"
+S2 = "//! S2.\n\n/// V.\npub fn v() -> u32 {\n    2\n}\n\n/// Only there.\npub fn only2() {}\n"
+BS = {"Cargo.toml": CARGO, "src/s1.rs": S1, "src/s2.rs": S2,
+      "src/lib.rs": "//! Demo.\n\npub mod s1;\npub mod s2;\n\n/// Caller.\npub fn call() -> u32 {\n"
+      "    s1::v()\n}\n"}
+DROP = "impl Drop for Guard {\n    fn drop(&mut self) {\n        self.0 = 9;\n    }\n}\n"
+O = ("//! O.\n\n/// A guard.\npub struct Guard(pub u32);\n\n" + DROP + "\n#[cfg(test)]\nmod tests {\n"
+     "    #[test]\n    fn u() {}\n\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n    }\n}\n")
+BO = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod o;\n", "src/o.rs": O}
+GF = ("//! G.\n\nuse std::cell::Cell;\n\n/// A guard.\npub struct Guard(pub u32);\n\n" + DROP
+      + "\n#[cfg(feature = \"fast\")]\nmod gated;\n")
+GATED = "use super::*;\n\n/// Something.\npub fn x() -> Cell<u32> {\n    Cell::new(1)\n}\n"
+BG = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod g;\n", "src/g.rs": GF,
+      "src/g/gated.rs": GATED}
+TOP = ("//! G.\n\n/// A guard.\npub struct Guard(pub u32);\n\n/// Api.\npub fn api() {}\n\n"
+       + DROP.replace("for Guard", "for crate::g::Guard")
+       + "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n")
+TOP_MOVED = ("//! G.\n\n/// A guard.\npub struct Guard(pub u32);\n\n/// Api.\npub fn api() {}\n\n"
+             "#[cfg(test)]\nmod tests {\n" + "".join(
+                 "    " + x + "\n" if x else "\n"
+                 for x in DROP.replace("for Guard", "for crate::g::Guard").split("\n")[:-1])
+             + "\n    #[test]\n    fn t() {}\n}\n")
+EXTRA = "//! Extra.\n\n#[test]\nfn t() {\n    assert_eq!(1, 1);\n}\n"
+BT = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod b;\nmod extra;\n", "src/b.rs": B,
+      "src/extra.rs": EXTRA}
+R = ("//! R.\n\nmod inner {\n    /// Secret.\n    pub fn secret() -> u32 {\n        1\n    }\n}\n\n"
+     "use inner::secret;\n\n/// Uses it.\npub fn user() -> u32 {\n    secret()\n}\n")
+BR = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod r;\n", "src/r.rs": R}
+TUP = "/// A tuple.\npub fn tup() -> (u32,) {\n    let t = (1,);\n    t\n}\n"
+BTUP = dict(BASE, **{"src/b.rs": B + "\n" + TUP})
+LIMIT_A = ("//! A.\n\n/// The limit.\npub const LIMIT: u32 = 7;\n\n/// Classifies.\npub fn classify(x: u32)"
+           " -> u32 {\n    match x {\n        LIMIT => 20,\n        _ => 30,\n    }\n}\n")
+BLIM = dict(BASE, **{"src/a.rs": LIMIT_A})
+PR_LIB = "//! Demo.\n\nmod hidden;\nmod x;\n\n/// Api.\npub fn api() -> u32 {\n    hidden::f()\n}\n"
+PR_HIDDEN = ("//! Hidden.\n\npub use crate::x::Secret;\n\n/// F.\npub fn f() -> u32 {\n    1\n}\n\n"
+             "/// G.\npub fn g() -> u32 {\n    2\n}\n")
+PG = "\n/// G.\npub fn g() -> u32 {\n    2\n}\n"
+BPR = {"Cargo.toml": CARGO, "src/lib.rs": PR_LIB, "src/hidden.rs": PR_HIDDEN,
+       "src/x.rs": "//! X.\n\n/// Internal.\npub struct Secret;\n"}
+SP = "//! Sp.\n\n/// Pub.\npub fn api() -> u32 {\n    inner()\n}\n\nfn inner() -> u32 {\n    3\n}\n"
+BSP = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod sp;\n", "src/sp.rs": SP}
+
+
+def split_sp(vis):
+    return {"src/sp.rs": "//! Sp.\n\nmod child;\n\nuse child::*;\n\n/// Pub.\npub fn api() -> u32 {\n"
+            "    inner()\n}\n",
+            "src/sp/child.rs": f"//! Child.\n\n{vis}fn inner() -> u32 {{\n    3\n}}\n"}
+
+
+SHADOW = ("//! Sh.\n\n/// Local.\npub(crate) struct Ordering;\n\nmod inner {\n"
+          "    use std::cmp::Ordering;\n\n    pub(super) fn f() -> Ordering {\n"
+          "        Ordering::Less\n    }\n}\n")
+BSH = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\nmod sh;\n", "src/sh.rs": SHADOW}
+B_OLD = dict(BASE, **{"src/lib.rs": LIB + "mod old;\n", "src/old.rs": OLD_MOD})
+FN_R = item("fn r(")
+REWRITTEN_R = FN_R.replace("crate::old::", "crate::new::")
+FEATURES = CARGO + "\n[features]\nfast = []\n"
+INC = A.replace("pub(crate) fn g(x: u32) -> u32 {\n    x + 1\n}",
+                "pub(crate) fn g(x: u32) -> u32 {\n    x + include!(\"one.in\")\n}")
+FN_ID = "pub(crate) fn gid(x: u32) -> u32 {\n    std::convert::identity(x) + 1\n}\n"
+A_ID = A + "\n" + FN_ID
+FN_HM = "pub(crate) fn hm() -> usize {\n    HashMap::<u32, u32>::new().len()\n}\n"
+A_GLOB = A.replace("use crate::sync::Arc;\n", "use crate::sync::Arc;\nuse std::collections::*;\n") \
+    + "\n" + FN_HM
+FN_ESC = "pub(crate) fn esc() -> char {\n    '\\n'\n}\n"
+KEEP = "\nfn keep() -> u32 {\n    4\n}\n"
+CYC_BASE = {"Cargo.toml": CARGO, "src/lib.rs": "//! Demo.\n\npub mod sp;\n",
+            "src/sp.rs": "//! Sp.\n\n/// Thing.\npub struct Thing;\n\n/// Use.\npub fn usethis() -> "
+            "Thing {\n    Thing\n}\n\n/// Other.\npub fn other() -> Thing {\n    Thing\n}\n"}
+CYC = {"src/sp.rs": "//! Sp.\n\nmod a;\nmod b;\n\npub use a::*;\npub use b::*;\n\n/// Use.\n"
+       "pub fn usethis() -> Thing {\n    Thing\n}\n",
+       "src/sp/a.rs": "/// Thing.\npub struct Thing;\n",
+       "src/sp/b.rs": "use super::Thing;\n\n/// Other.\npub fn other() -> Thing {\n    Thing\n}\n"}
+EXTRA_BASES = {
+    "rebind_import_removed_glob_supplies": BW,
+    "rebind_inner_import_removed_super_glob": dict(BW, **{"src/w.rs": WI}),
+    "rebind_import_added_over_glob": dict(BW, **{"src/w.rs": W.replace(
+        "use crate::sync::Ordering;\nuse std::sync::atomic::*;",
+        "use crate::sync::*;\nuse std::sync::atomic::AtomicU32;")}),
+    "rebind_moved_into_file_whose_use_differs": BW,
+    "rebind_moved_beside_private_fn": BH,
+    "orphan_destination": BO, "orphan_test_file": BO, "tests_file_renamed_to_non_rs": BT,
+    "destination_behind_cfg_mod_line": BG,
+    "mod_line_moved_over_item": dict(BG, **{"src/g.rs": TOP}),
+    "mod_line_dropped_file_changed": BT,
+    "use_made_pub_in_place": BR,
+    "same_named_items_exchanged": BS, "two_files_swap_contents": BH,
+    "one_tuple_comma_in_moved_fn": BTUP, "one_tuple_comma_in_place": BTUP,
+    "rewrite_names_no_module": dict(BASE, **{"src/b.rs": B + "\npub(crate) fn fits(x: u64) -> bool "
+                                             "{\n    x <= u32::MAX as u64\n}\n"}),
+    "rewrite_to_unrelated_place": BW,
+    "rewrite_applied_zero_times": B_OLD,
+    "rewrite_in_comment": dict(B_OLD, **{"src/a.rs": A.replace(
+        FN_R, "// Calls crate::old::value.\n" + FN_R)}),
+    "non_rs_files_listed": dict(BASE, **{"Cargo.toml": FEATURES}),
+    "include_file_changed": dict(BASE, **{"src/a.rs": INC, "src/one.in": "1\n"}),
+    "cargo_config_changed": BASE, "toolchain_changed": BASE, "rustfmt_toml_changed": BASE,
+    "constant_pattern_loses_import": BLIM,
+    "kept_reexport_of_private_module": BPR,
+    "split_ceiling": BSP,
+    "retained_item_widened_in_split_root": dict(BSP, **{"src/sp.rs": SP + KEEP}),
+    "sibling_import_through_parent_globs": CYC_BASE,
+    "one_argument_call_comma": dict(BASE, **{"src/a.rs": A_ID}),
+    "old_glob_name_now_other_item": dict(BASE, **{"src/a.rs": A_GLOB}),
+    "char_escape_changed": dict(BASE, **{"src/a.rs": A + "\n" + FN_ESC}),
+    "cargo_toml_change_listed": dict(BASE, **{"Cargo.toml": FEATURES}),
+    "names_split_item_where_source_had_other": BSH,
+    "doc_comment_changed": dict(BASE, **{"src/a.rs": A.replace("// Adds one.", "/// Adds one.")}),
+    "declared_rewrite": B_OLD, "rewrite_not_in_trailer": B_OLD,
+    "rewrite_on_an_unrelated_path_fails": B_OLD,
+}
+for _n in ("new_pub_mod_replaces_nothing", "new_pub_mod_allowed_on_command_line_only",
+           "new_pub_mod_trailer"):
+    EXTRA_BASES[_n] = BASE
+NEW_PUB = {"src/lib.rs": LIB + "pub mod extra;\n", "src/a.rs": cut(A, item("fn g(")),
+           "src/extra.rs": "//! Extra.\n\n" + item("fn g(")}
+REVIEW_CASES = [
+    # 1. Rebinding
+    ("rebind_import_removed_glob_supplies", 1,
+     {"src/w.rs": W.replace("use crate::sync::Ordering;\n", "")},
+     "`Ordering` in fn which resolved to `demo::sync::Ordering` and now only through the glob",
+     None, ()),
+    ("rebind_inner_import_removed_super_glob", 1,
+     {"src/w.rs": WI.replace("    use std::sync::atomic::Ordering;\n", "")},
+     "resolved to `std::sync::atomic::Ordering` and now to `demo::sync::Ordering`", None, ()),
+    ("rebind_import_added_over_glob", 1,
+     {"src/w.rs": W.replace("use crate::sync::Ordering;\nuse std::sync::atomic::*;",
+                            "use crate::sync::*;\nuse std::sync::atomic::{AtomicU32, Ordering};")},
+     "resolved to `demo::sync::Ordering` and now to `std::sync::atomic::Ordering`", None, ()),
+    ("rebind_moved_into_file_whose_use_differs", 1,
+     {"src/w.rs": W.replace("use crate::sync::Ordering;\n", "").replace(WHICH + "\n", ""),
+      "src/v.rs": V + "\n" + WHICH},
+     "resolved to `demo::sync::Ordering` and now to `std::sync::atomic::Ordering`", None, ()),
+    ("rebind_moved_beside_private_fn", 1,
+     {"src/h1.rs": H1.replace(FA, ""), "src/h2.rs": H2 + FA},
+     "`helper` in fn fa resolved to `demo::h1::helper` and now to `demo::h2::helper`", None, ()),
+    # 2. Code leaving the build
+    ("orphan_destination", 1,
+     {"src/o.rs": O.replace(DROP + "\n", ""),
+      "src/o/orphan.rs": "//! Orphan.\n\nuse super::Guard;\n\n" + DROP},
+     "src/o/orphan.rs is not reachable from a crate root", None, ()),
+    ("orphan_test_file", 1,
+     {"src/o.rs": O.replace("\n    #[test]\n    fn t() {\n        assert_eq!(1, 1);\n    }\n", ""),
+      "src/o/more_tests.rs": "#[test]\nfn t() {\n    assert_eq!(1, 1);\n}\n"},
+     "src/o/more_tests.rs is not reachable from a crate root", None, ()),
+    ("tests_file_renamed_to_non_rs", 1,
+     {"src/lib.rs": "//! Demo.\n\npub mod b;\n", "src/extra.rs": None, "src/extra.rs.off": EXTRA},
+     "`mod extra` removed", None, ()),
+    ("destination_behind_cfg_mod_line", 1,
+     {"src/g.rs": GF.replace(DROP + "\n", ""), "src/g/gated.rs": GATED + "\n" + DROP},
+     "cfg [] -> ['feature=\"fast\"']", None, ()),
+    ("mod_line_moved_over_item", 1, {"src/g.rs": TOP_MOVED}, "changes module", None, ()),
+    ("mod_line_dropped_file_changed", 1,
+     {"src/lib.rs": "//! Demo.\n\npub mod b;\n", "src/extra.rs": EXTRA + "\n"},
+     "`mod extra` removed", None, ()),
+    # 3. A `use` whose visibility changes in place
+    ("use_made_pub_in_place", 1, {"src/r.rs": R.replace("use inner::secret;", "pub use inner::secret;")},
+     "src/r.rs:10 `pub use inner::secret`", None, ()),
+    # 4. Two same-named items exchange places
+    ("same_named_items_exchanged", 1,
+     {"src/s1.rs": S1.replace("    1\n", "    2\n"), "src/s2.rs": S2.replace("    2\n", "    1\n")},
+     "the old path `demo::s1::v` of fn v (now `demo::s2::v`) names a different item", None,
+     ()),
+    ("two_files_swap_contents", 1,
+     {"src/h1.rs": H2.replace("H2", "H1"), "src/h2.rs": H1.replace("H1", "H2")},
+     "names a different item", None, ()),
+    # 5. The comma of a one-element tuple
+    ("one_tuple_comma_in_moved_fn", 1,
+     {"src/b.rs": B, "src/a.rs": A + "\n" + TUP.replace("(1,)", "(1)")}, "removed fn tup", None,
+     ()),
+    ("one_tuple_comma_in_place", 1, {"src/b.rs": B + "\n" + TUP.replace("(u32,)", "(u32)")},
+     "added fn tup", None, ()),
+    ("one_argument_call_comma", 0,
+     {"src/a.rs": cut(A_ID, FN_ID), "src/b.rs": B + "\n" + FN_ID.replace(
+         "identity(x)", "identity(\n        x,\n    )")},
+     "== rustfmt fallback (0)", None, ()),
+    # 6. Rewrites
+    ("rewrite_names_no_module", 1,
+     {"src/b.rs": B, "src/a.rs": A + "\npub(crate) fn fits(x: u64) -> bool {\n    x <= u64::MAX as "
+      "u64\n}\n"}, "`u32::` names no module or crate of the old tree", "u32::=u64::", ()),
+    ("rewrite_to_unrelated_place", 1,
+     {"src/w.rs": W.replace("use crate::sync::Ordering;", "use std::sync::atomic::Ordering;")},
+     "`std::sync::atomic::` is not where the items of `demo::sync` went",
+     "crate::sync::=std::sync::atomic::", ()),
+    ("rewrite_applied_zero_times", 1, NEW_MOD, "applied 0 times", "crate::old::=crate::new::", ()),
+    ("rewrite_in_comment", 0,
+     dict(NEW_MOD, **{"src/a.rs": A.replace(FN_R, "// Calls crate::new::value.\n" + REWRITTEN_R)}),
+     "rewrite (trailer): crate::old::=crate::new::: 2 in the text", "crate::old::=crate::new::",
+     ()),
+    # 7. Files that are not Rust source
+    ("non_rs_files_listed", 0,
+     dict(move(["fn g("]), **{"Cargo.toml": FEATURES.replace("fast = []", "default = [\"fast\"]\n"
+                                                              "fast = []"),
+                              "README.md": "More.\n"}),
+     "check-move: MOVE (.rs only); 2 other files to read", None, ()),
+    ("include_file_changed", 1, {"src/one.in": "2\n"},
+     "src/one.in is named by `include!` (src/a.rs)", None, ()),
+    ("cargo_config_changed", 1, {".cargo/config.toml": "[build]\nrustflags = [\"--cfg\", \"x\"]\n"},
+     ".cargo/config.toml: cargo or toolchain configuration", None, ()),
+    ("toolchain_changed", 1, None, "rust-toolchain.toml: cargo or toolchain configuration", None,
+     ()),
+    ("rustfmt_toml_changed", 1, {"rustfmt.toml": "max_width = 100\n"},
+     "rustfmt.toml: cargo or toolchain configuration", None, ()),
+    # 8. A constant used as a pattern
+    ("constant_pattern_loses_import", 1,
+     {"src/a.rs": LIMIT_A.split("/// Classifies.")[0].rstrip("\n") + "\n",
+      "src/b.rs": B + "\n/// Classifies." + LIMIT_A.split("/// Classifies.")[1]},
+     "`LIMIT` in fn classify resolved to `demo::a::LIMIT` and now not at all", None, ()),
+    # 9. A kept re-export
+    ("kept_reexport_of_private_module", 1,
+     {"src/lib.rs": PR_LIB.replace("mod x;\n", "mod x;\n\npub use crate::x::Secret;\n") + PG,
+      "src/hidden.rs": PR_HIDDEN.replace(PG, "")},
+     "`pub use crate::x::Secret` re-exports beyond the ceiling", None, ()),
+    # 10. One per rule mutant that survived the self-test
+    ("split_ceiling", 1, split_sp("pub(crate) "), "WIDER than `demo::sp`", None, ()),
+    ("glob_no_scope_had", 1,
+     move(["fn g("], b_extra_use="\nuse std::collections::*;\n"),
+     "`use std::collections::*` is a glob no scope of its items had", None, ()),
+    ("names_split_item_where_source_had_other", 1,
+     {"src/sh.rs": SHADOW.split("mod inner {")[0] + "mod inner;\n",
+      "src/sh/inner.rs": "use super::Ordering;\n\npub(super) fn f() -> Ordering {\n"
+      "    Ordering::Less\n}\n"},
+     "names `demo::sh::Ordering` in the split, where its items had `std::cmp::Ordering`", None,
+     ()),
+    ("mod_line_with_attribute_replaces_nothing", 1,
+     {"src/lib.rs": LIB + "#[allow(dead_code)]\nmod extra;\n", "src/a.rs": cut(A, item("fn g(")),
+      "src/extra.rs": "//! Extra.\n\n" + item("fn g(")},
+     "`mod extra` replaces no module but carries", None, ()),
+    ("mod_widened", 1, {"src/lib.rs": LIB.replace("mod b;", "pub mod b;")},
+     "`mod b` widened to `pub`", None, ()),
+    ("doc_comment_changed", 1,
+     {"src/a.rs": cut(A, item("fn g(")).replace("// Adds one.", "/// Adds one."),
+      "src/b.rs": B + "\n" + item("fn g(").replace("// Adds one.", "/// Adds 1.")},
+     "removed fn g", None, ()),
+    ("char_literal_changed", 1, move(["fn lits"], lambda t: t.replace("'{'", "'['")),
+     "removed fn lits", None, ()),
+    ("char_escape_changed", 1, {"src/a.rs": A, "src/b.rs": B + "\n" + FN_ESC.replace("'\\n'", "'\\t'")},
+     "removed fn esc", None, ()),
+    ("field_visibility_widened", 1,
+     move(["struct P"], lambda t: t.replace("    b: u32,", "    pub b: u32,")),
+     "visibility of b at src/b.rs:", None, ()),
+    ("inner_attribute_added", 1,
+     {"src/a.rs": cut(A, item("fn g(")), "src/b.rs": B.replace("//! B.\n", "//! B.\n\n#![allow(unused)]\n")
+      + "\n" + item("fn g(")},
+     "added inner_attr at src/b.rs:3", None, ()),
+    ("merge_commit", 2, move(["fn g("]), "exactly one parent", None, ()),
+    ("missing_rustfmt", 1, {"src/c.rs": C_PARENT, "src/c/tests.rs": C_TESTS},
+     "rustfmt is not installed", None, ()),
+    ("cargo_toml_change_listed", 0,
+     dict(move(["fn g("]), **{"Cargo.toml": FEATURES.replace("fast = []", "default = [\"fast\"]\n"
+                                                              "fast = []")}),
+     "Cargo.toml: [features] default: (none) -> ['fast']", None, ()),
+    ("retained_item_widened_in_split_root", 1,
+     dict(split_sp("pub(super) "), **{"src/sp.rs": split_sp("")["src/sp.rs"] + KEEP.replace(
+         "fn keep", "pub(crate) fn keep")}),
+     "WIDER than `demo::sp`", None, ()),
+    ("sibling_import_through_parent_globs", 0, CYC, "check-move: MOVE", None, ()),
+    ("old_glob_name_now_other_item", 1,
+     {"src/a.rs": cut(A_GLOB, FN_HM),
+      "src/b.rs": B.replace("//! B.\n", "//! B.\n\nuse std::collections::BTreeMap as HashMap;\n")
+      + "\n" + FN_HM},
+     ("resolved through the glob `use std::collections::*` and now to "
+      "`std::collections::BTreeMap`"), None, ()),
+    ("non_rs_diff_printed", 0, dict(move(["fn g("]), **{"README.md": "More.\n"}), "+More.", None,
+     ()),
+    # 11. A new `pub mod` that replaces nothing
+    ("new_pub_mod_replaces_nothing", 1, NEW_PUB, "src/lib.rs:8 new `pub mod extra`  WIDER", None,
+     ()),
+    ("new_pub_mod_allowed_on_command_line_only", 1, NEW_PUB,
+     "allow-pub 'extra' is not recorded in the Move-Allow-Pub: trailer", None,
+     ("--allow-pub", "extra")),
+    ("new_pub_mod_trailer", 0, NEW_PUB, "allow-pub (trailer): extra", "Move-Allow-Pub: extra", ()),
+]
+CASES += REVIEW_CASES
 
 
 def _prepare(name, files):
@@ -496,14 +842,22 @@ def _prepare(name, files):
                "src/b/tests.rs": "const T: u32 = 0;\n",
                "src/b/loom_tests.rs": "pub(crate) const T: u32 = 0;\n"}
         return base, new
-    if name.startswith(("reexport_", "integration_test_", "bin_import_")):
+    if name.startswith(("integration_test_", "bin_import_")):
+        # The fold is in the base already (zeta stays): the commit changes only the import site.
+        base = dict(WS_BASE, **{k: v for k, v in fold().items() if v is not None})
+        return base, files
+    if name.startswith("reexport_"):
         base = dict(WS_BASE)
         if name == "reexport_widened_in_fold":
             base["crates/zeta/src/lib.rs"] = ZETA_LIB.replace("pub use", "pub(crate) use")
         return base, files
     if name.startswith("glob_"):
-        base = dict(BASE, **{"src/c.rs": "mod inner;\n\n" + C, "src/c/inner.rs": INNER})
+        base = dict(BASE, **{"src/c.rs": "mod inner;\n\n" + C, "src/c/inner.rs": INNER,
+                             "src/lib.rs": LIB + "mod old;\n",
+                             "src/old.rs": "pub(crate) fn value() {}\n"})
         return base, files
+    if name in EXTRA_BASES:
+        return EXTRA_BASES[name], files
     return BASE, files
 
 
@@ -514,7 +868,7 @@ def git(cwd, *args):
 
 
 def write(repo, files):
-    for path, text in files.items():
+    for path, text in (files or {}).items():
         p = Path(repo) / path
         if text is None:
             if p.exists():
@@ -535,14 +889,30 @@ def run_case(tmp, name, files, trailer, args):
         shutil.copy(toolchain, repo / "rust-toolchain.toml")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "base")
+    if name == "merge_commit":
+        git(repo, "checkout", "-q", "-b", "side")
+        write(repo, {"src/sync.rs": SYNC + "\npub use std::rc::Rc;\n"})
+        git(repo, "commit", "-q", "-am", "side")
+        git(repo, "checkout", "-q", "main")
     write(repo, new)
+    if name == "toolchain_changed":
+        tc = repo / "rust-toolchain.toml"
+        tc.write_text(tc.read_text() + 'profile = "minimal"\n')
     git(repo, "add", "-A")
     msg = f"refactor: {name}\n\nWork-Item: test/1\n"
-    if trailer:
+    if trailer and trailer.startswith("Move-"):
+        msg += trailer + "\n"
+    elif trailer:
         msg += f"Move-Rewrites: {trailer}\n"
     git(repo, "commit", "-q", "-m", msg)
+    if name == "merge_commit":
+        git(repo, "merge", "-q", "--no-edit", "side")
+    env = None
+    if name == "missing_rustfmt":
+        env = dict(os.environ, PATH=os.pathsep.join(
+            d for d in ("/usr/bin", "/bin") if not Path(d, "rustfmt").exists()))
     r = subprocess.run([sys.executable, str(SCRIPT), "HEAD", *args], cwd=repo,
-                       capture_output=True, text=True, check=False)
+                       capture_output=True, text=True, check=False, env=env)
     return r.returncode, r.stdout + r.stderr
 
 
