@@ -1198,3 +1198,34 @@ needed (reverted one at a time). All builds, both clippy runs, both documentatio
   is public); six scan types public instead of the three the spec named (the public
   signatures use the other three); the `Move-Allow-Pub:` trailer for `colscan` and
   `MergeAllScan`.
+
+Code review, batch 2 (items 4 and 5, and the tools of item 1; fresh agent at `ultra`,
+2026-11-27, code at `8b9571a`; local checks only): **no blocking finding in the Rust
+commits.** `ee4f204` is location-only by the reviewer's own lexer (205 of 205 leaf items
+equal; the only differences are 65 `pub(super)` and 3 trailing commas of rustfmt) and by both
+tools; C1–C5 preserve behaviour and their pins pass in the default, tiny and column
+configurations; loom 43 of 43. Two blocking and five major findings are in the tools; each
+false accept of one tool is reported by the other, and none changes the verdict on a reviewed
+commit. The `code-review` skill at `max` again made one pass without fan-out; the findings
+below are the reviewer's own or re-verified by it. Not run by the reviewer: the full suite,
+the crash campaign, `check-mir` on the cut commits.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 1 | batch 2, 1 (blocking) | `check-move.py` `_heads`: a type name after `mut` (`&mut Guard`), `ref`, `const`, `for` or `as` is never resolved, so a move beside another `Guard` prints MOVE | To fix (tool-fix commit): binders only in pattern position; names after `as` resolved; fixture |
+| 1 | batch 2, 2 (blocking) | `check_mir.py` `Mapper._located` masks non-ASCII text beside a location in every string, not only in format templates | To fix: mask only byte-string templates; fixture |
+| 1 | batch 2, 3 (major) | `check-move.py` does not resolve the type and trait names of a moved member's `impl` header | To fix; fixtures for the three cases |
+| 1 | batch 2, 4 (major) | A declared prefix rewrite also redirects paths of items that did not move | To fix: a rewrite is accepted per item, only where the old path is gone and the new one is the moved item; the rewrites of `252808e` and `0bab2ae` are whole-module and unaffected |
+| 1 | batch 2, 5 (major) | The comma before `)` is dropped inside macro invocations (`stringify!(a,)`) | To fix: commas inside macro invocations are kept |
+| 1 | batch 2, 6 (major) | `check_mir.py` false NOT EQUAL: (a) a root-level module leaving a crate that is still built is not crate-qualified on the old side (`0bab2ae`; item 7's Q4 has the same shape); (b) `W::<u8>::c` against `W<u8>::c` for a generic inherent `impl` moved to a child | To fix before item 7's move is checked |
+| 1 | batch 2, 7 (major) | `check-move.py` rejects a pure move out of a file with an extern-crate glob (prelude and primitive heads "resolved through the glob") | To fix |
+| 1 | batch 2, 8 (minor) | `check_mir.py`'s header overstates "drop order": a field reorder is seen only where the touched crate constructs the value | To fix: both limits documented |
+| 1 | batch 2, 9 (minor) | `check-move.py` passes `edition`, `[profile.*]`, `build`, `rust-version`, `[lints]` changes in `Cargo.toml` | To fix: these keys fail a move |
+| 1 | batch 2, 10 (minor) | `check_mir.py`: `--configs ,` prints EQUAL for nothing; `--work` inside the checkout deletes `target/`; a relative `--work` crashes and leaves worktrees | To fix |
+| 5 | batch 2, 11 (minor) | `colscan.rs`: `ColumnScanInput`'s public fields let a caller build a torn view; `corrupt` and `zone_of` reach all of `nexdb_lsm`; `Move-Allow-Pub: colscan` admits a whole module | To fix with item 8 (the visibility item): private fields and one constructor; the two functions private |
+| 5 | batch 2, 12 (minor) | Since C2 the scan and its oracle take the same `ColumnScanInput`, so `scan_equals_merge_all` cannot see a wrong source list | To fix with item 8: the test builds the oracle's input from the root itself |
+| 4 | batch 2, 13 (minor) | `lsm/read.rs` is documented "lock-free readers" but holds `storage_view` and `schema()`; the spec's table says "installs" for `durable.rs`, which holds one of three; `swap_version` sits in `durable.rs` | Module doc corrected with item 8's batch; the placements stand (each install sits with its operation) and the spec's table is read that way |
+| 5 | batch 2, 14 (minor) | `AGENTS.md` says `check-mir.sh REV` must pass, and `252808e` passes only with `--no-mir-inline` (row 100); the item 5 row still says "pending"; C4 made six types `pub`, not three; C1 has no passing verdict of either tool | `AGENTS.md` and the row corrected after item 7 (which edits the same files); C1 is a cut (its evidence is reading and tests), `check-mir` is re-run on it after finding 6a's fix for the record. Row 100 refines a check that row 98 added under delegation; it changes no P3 exit criterion; reported to the user in the phase-close report |
+| 1 | batch 2, 15 (minor) | `count-lines.sh`: `#[cfg(test)]` followed by a multi-line attribute counts as production; an unlisted file under a listed test directory is silently production; an `awk` failure exits 1 silently | To fix after item 7 (which edits the script's lists) |
+| 4 | batch 2, 16 (nit) | Four `pub(super)` are needed only by `lsm/tests.rs` | Accepted: a `cfg`-dependent visibility would be worse than a `pub(super)` inside one module |
+| 5 | batch 2, 17 (nit) | The slot and probe lints of `check-disallowed.sh` scan `crates/nexdb-txn/src`; `colscan` left that scope | Slot lint's scope extended after item 7; the probe lint goes in item 8 |
