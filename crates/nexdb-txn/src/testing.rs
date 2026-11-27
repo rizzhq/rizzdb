@@ -1074,7 +1074,7 @@ pub fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     crate::lsm::with_merge_all_scan(f)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use nexdb_core::{ColumnDef, ColumnId, DataType, Key, Row, TableDefInput, Value};
 
