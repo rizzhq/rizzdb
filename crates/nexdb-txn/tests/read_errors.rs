@@ -650,3 +650,66 @@ fn ordered_index_reads_surface_the_read_error() {
         Err(Error::UniqueViolation { index, .. }) if index == i
     ));
 }
+
+/// Phase 30a item 18 (batch C review, finding 9): an online build and a drop of a unique
+/// ordered index on the faulted table, through the wrapper's `ApplySink` forwarding. The build
+/// scans and installs (`index_backfilled`, `index_is_backfilled`: else it skips the backfill
+/// and the index misses the rows before it), a writer whose uniqueness probe ran before the
+/// completion flag commits with `SchemaChanged` (`set_index_complete`, `index_complete`), and
+/// the drop removes the table's index tree (`index_dropped`).
+#[test]
+fn an_ordered_index_is_built_and_dropped_through_the_faulted_table() {
+    let faults = ReadFaults::new(FAULTY);
+    let clock = SimClock::new();
+    let e = Engine::create(Arc::new(SimVfs::new(15)), config(&faults, &clock)).unwrap();
+    let (f, _) = e.create_table(kv(FAULTY)).unwrap();
+    let mut tx = e.begin();
+    for k in 0..5 {
+        tx.insert(f, row(k, k)).unwrap();
+    }
+    tx.commit().unwrap();
+    let (i, _) = e
+        .create_ordered_index("faulty_v", f, vec![ColumnId::new(1)], true)
+        .unwrap();
+    assert_eq!(e.lsm_status(f).unwrap().index_trees, 1);
+    let mut taker = e.begin();
+    taker.insert(f, row(100, 100)).unwrap(); // probed before the flag
+    for _ in 0..1_000 {
+        if e.index_build_state(i).is_none_or(|s| s.phase >= 4) {
+            break;
+        }
+        e.build_step(i);
+    }
+    assert_eq!(
+        taker.commit().unwrap_err(),
+        Error::SchemaChanged { table: f }
+    );
+    e.wait_index_ready(i, std::time::Duration::from_secs(60))
+        .unwrap();
+    let col = nexdb_core::IndexColumn {
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let all = nexdb_core::KeyRange::index(
+        &[col],
+        &[],
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+    )
+    .unwrap();
+    let rows: Vec<Row> = e
+        .begin()
+        .index_range(i, &all, None)
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(rows, (0..5).map(|k| row(k, k)).collect::<Vec<_>>());
+    e.drop_index(i).unwrap();
+    assert_eq!(
+        e.lsm_status(f).unwrap().index_trees,
+        0,
+        "the tree left the table"
+    );
+    assert!(!e.poisoned());
+}
