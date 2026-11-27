@@ -596,8 +596,19 @@ impl EngineInner {
         let requested = counters
             .checkpoint_requested
             .swap(false, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(feature = "testing")]
+        self.run_checkpoint_step_probe();
+        // Phase 30a item 11: the WAL mark is loaded, the checkpoint run and the mark restored
+        // under the checkpoint-run mutex, so a checkpoint that ran before this step took it is
+        // never undone by the restore (the rank `checkpoint()` takes it at, inside the close
+        // gate as before).
+        let _rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
+        let _run = self
+            .checkpoint_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mark = self.checkpoint_wal_mark.load(RELAXED);
-        match self.checkpoint() {
+        match self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain) {
             Ok(()) => {
                 counters.task_checkpoints.fetch_add(1, RELAXED);
                 counters.checkpoint_failures.store(0, RELAXED);
