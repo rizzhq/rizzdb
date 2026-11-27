@@ -265,9 +265,9 @@ fn plan_facets(reader: &impl Reader, q: &FacetQuery) -> Result<FacetPlan> {
         banded.insert(c, (index.clone(), position, bands));
     }
     // The filter's conjuncts: exactly answered by a bitmap index (an equality or an `OR` of
-    // equalities on a column whose `Value` equality is SQL equality), or residual. A column
-    // addressed by band keeps its raw conjuncts residual: one column through two positions
-    // is not one request (engine rule), and its other uses are by band.
+    // equalities on a column a bitmap index holds, of an index type: `is_index_type`), or
+    // residual. A column addressed by band keeps its raw conjuncts residual: one column
+    // through two positions is not one request (engine rule), and its other uses are by band.
     let mut conds = Vec::new();
     let mut rest = Vec::new();
     for e in filter
