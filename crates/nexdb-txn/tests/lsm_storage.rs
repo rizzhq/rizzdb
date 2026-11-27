@@ -1379,16 +1379,21 @@ fn a_failing_help_flush_is_retried_only_after_its_backoff() {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(vfs.failed(), n, "{what}");
     };
-    eventually("the first help flush", || vfs.failed() == 1);
+    // Phase 30a item 21: the clock moves only once the committer counted the failure, which
+    // it does after the flush set its `retry_at` from the clock; the `Vfs`'s own count comes
+    // before that, so an advance right after it could move the backoff's base.
+    let engine = &e;
+    let failures = |n: u64| move || engine.lsm_stats().help_failures == n;
+    eventually("the first help flush", failures(1));
     quiet(1, "no retry before the first backoff (10 ms)");
     clock.advance(Duration::from_millis(10));
-    eventually("the second attempt", || vfs.failed() == 2);
+    eventually("the second attempt", failures(2));
     quiet(2, "no retry before the second backoff");
     clock.advance(Duration::from_millis(10));
     quiet(2, "the second delay is 20 ms");
     clock.advance(Duration::from_millis(10));
-    eventually("the third attempt", || vfs.failed() == 3);
-    assert_eq!(e.lsm_stats().help_failures, 3);
+    eventually("the third attempt", failures(3));
+    assert_eq!(vfs.failed(), 3);
     vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
     clock.advance(Duration::from_millis(40));
     assert!(committer.join().unwrap().is_ok(), "the commit proceeds");
