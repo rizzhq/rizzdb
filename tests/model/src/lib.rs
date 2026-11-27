@@ -15,3 +15,7 @@ pub use nexdb_seed as seed;
 
 pub use model::{Model, ModelTxn};
 pub use nexdb_core::TableDefInput;
+pub use nexdb_core::query::{
+    Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, Order, Query, avg, col, count,
+    count_star, lit, max, min, sum,
+};

@@ -2,11 +2,11 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-use nexdb_core::query::Query;
 use nexdb_core::{
     ColumnId, Error, IndexId, KeyRange, Row, RowId, Snapshot, TableDefInput, TableId, Timestamp,
     Value,
 };
+use nexdb_model::Query;
 use nexdb_model::history::{
     FacetAnswer, FacetCond, FacetTable, HistoryTarget, IndexBounds, OpResult,
 };
