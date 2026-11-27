@@ -1590,3 +1590,25 @@ is now MOVE. `f09c316` keeps its accepted verdict (NOT A MOVE, the one `pub mod 
 line); `n3b` (a `cfg` moved from an item to its new `mod` line, marked "accept") stays NOT A
 MOVE, as before. Not run: `check-mir` on `f09c316`, `83f3d95`, `7d351ec`, `29ab08f` with the
 final tool, the reviewer's `check-mir` probe set beyond `m3` and `x16`.
+
+Code review, item 8 and the batch 2 fixes (fresh agent at `high`, 2026-11-27, code at
+`eb0206a`; local checks only): **no blocking or major finding.** `ce96619` changes no
+behaviour: the 36 forwarding methods equal their targets in name, receiver, parameters,
+return type and `cfg`; `Table`'s field order and every call site's clones and borrows are
+unchanged; no path leads from a `Table` to `&LsmAuthority`; every delegate has a caller. The
+reviewer's mutations of `column_scan_input` (active memtable, each frozen memtable, the
+version dropped) each fail `scan_equals_merge_all`. Its own run: fmt, both clippy commands,
+`check-disallowed.sh`, the fast profile 1 280 of 1 280, `check-scripts.sh`. Not run by the
+reviewer: the full checks.
+
+| Item | Source | Finding (symbol or file) | Resolution |
+| --- | --- | --- | --- |
+| 1 | item 8 review, 1 (minor) | `count-lines.sh` still counts a test module as production for: an unbalanced `[` or a `]` inside an attribute's string, a multi-line `#[cfg(all(test, …))]`, and an unlisted file under a `tests/` directory | To fix: strings stripped before brackets are counted; lines joined before the `cfg` test; `*/tests/*` in the unlisted-file rule; a self-test case each |
+| 5 | item 8 review, 2 (minor) | `ColumnScanInput::new` takes any root and any closure, so a torn input can still be built from outside; the doc and `0babbbb`'s message say more than is enforced | To fix: the doc says what is enforced (the struct literal is gone; the closure must read only the root it is given). A trait for the root is not added: one caller, and P3 adds no surface |
+| 5 | item 8 review, 3 (minor) | The coordinator's brief said the hold drops last; in the code `_hold` is the first field and drops first, as its own doc says (the sources hold their own run handles) | No change: the brief was wrong, the code and its doc agree, and batch 2's row above ("on an error in `new` the sources drop before the hold") is corrected by this row |
+| 5 | item 8 review, 4 (minor) | The slot lint's scope pins two `colscan` paths by hand | To fix: the rule scans all of `crates/nexdb-lsm/src` (no hit today) |
+| 5 | item 8 review, 5 (minor) | `6934bff`'s message overstates: the old test already compared with the reference, which never used `column_scan_input`; the oracle still shares `ColumnScanInput::new`, `column_positions` and the format with the scan; the unit test no longer goes through the `MERGE_ALL` switch (the integration tests do) | Recorded here; no code change |
+| 5 | item 8 review, 6 (minor) | The order of frozen memtables is not observable (both scans pick by timestamp), yet the docs say "newest first" as a requirement | To fix: the docs say the order is not significant |
+| 8 | item 8 review, 7–8 (nit) | ADR 0024's amendment does not say that a per-use justification is no longer demanded, and omits `TableProbe::lsm` from the places that name `LsmAuthority` | To fix in the amendment (added in this phase, not yet part of a closed phase) |
+| 5 | item 8 review, 9 (nit) | `MergeAllScan::new` is `pub` with no caller outside the crate | To fix: `pub(super)`, with the doc link that needed it reworded |
+| 8 | item 8 review, 10 (nit) | `LsmHooks` repeats `trees` and `flush_oldest` of `LsmStorage` | Accepted: `lsm_flush` reached `flush_oldest` through the probe before; collapsing the two is not a forwarding change |
