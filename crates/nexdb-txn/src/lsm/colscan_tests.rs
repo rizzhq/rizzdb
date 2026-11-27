@@ -656,19 +656,28 @@ fn tombstones_in_an_isolated_group_hide_rows() {
 /// slice whose candidates are their whole put range (`n = R`) at positions one above their put
 /// indices, so a filter on the FOR slot `k` takes the select path (`select_i64`) there; the
 /// scan equals both oracles, at the snapshot with the tombstone and at the one before it.
+/// The tombstone is the first row's: a tombstone between puts whose old put the pinned
+/// snapshot keeps leaves a gap among the candidates (`n < R`), which the select path does not
+/// take. `select_slices` counts the slices that took it (batch A review, finding 5).
 #[test]
 fn a_slice_after_a_tombstone_takes_the_select_path() {
     let mut h = H::new(64, 64);
     let seqs = h.insert(0..20);
     let pin = ts(h.now);
-    h.commit(vec![delete(seqs[7])]);
+    h.commit(vec![delete(seqs[0])]);
     h.flush();
     // One run of the inserts and the tombstone (the pinned snapshot keeps both).
     while h.f.lsm.compact_level0(Tree::Rows, &h.f.manifest).unwrap() {}
-    for (from, live) in [(0, 19), (3, 16), (12, 8)] {
+    for (from, live) in [(0, 19), (3, 17), (12, 8)] {
+        let before = nexdb_lsm::colscan::select_slices();
         let (rows, s) = counters(&h, ts(h.now), &KV, Some(&keys_from(from)), 1_000);
         assert_eq!(rows.len(), live, "from {from}");
         assert_eq!((s.groups_local, s.rows_merged), (1, 0), "from {from}");
+        assert_eq!(
+            nexdb_lsm::colscan::select_slices() - before,
+            1,
+            "from {from}: the slice takes the select path"
+        );
     }
     assert_scans_equal(&h, ts(h.now));
     assert_scans_equal(&h, pin);
