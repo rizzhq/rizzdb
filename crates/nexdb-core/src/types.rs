@@ -278,8 +278,14 @@ impl fmt::Display for Decimal {
         if self.scale == 0 {
             return write!(f, "{sign}{abs}");
         }
-        let div = POW10[usize::from(self.scale)].unsigned_abs();
         let width = usize::from(self.scale);
+        let Some(div) = POW10.get(width) else {
+            // A scale above 18, which only `Value::from_physical` builds for an invalid type
+            // (Phase 30a batch B review, finding 1): every `i64` is below `10^19`, so the
+            // integer part is 0.
+            return write!(f, "{sign}0.{abs:0width$}");
+        };
+        let div = div.unsigned_abs();
         write!(f, "{sign}{}.{:0width$}", abs / div, abs % div)
     }
 }
@@ -862,6 +868,34 @@ mod tests {
         assert!(DataType::Date.is_valid() && dec(1, 0).is_valid());
     }
 
+    /// Phase 30a batch B review, finding 1: a decimal of a scale above 18 (which only
+    /// `Value::from_physical` builds, unchecked in release, for a hand-built invalid type)
+    /// displays instead of indexing `POW10` out of bounds; its integer part is 0, as every
+    /// `i64` is below `10^19`. In a release build the value is read back through
+    /// `from_physical` too (a debug build refuses it there).
+    #[test]
+    fn a_decimal_of_a_scale_above_18_displays() {
+        let at = |units, scale| Decimal { scale, units }.to_string();
+        assert_eq!(at(5, 19), "0.0000000000000000005");
+        assert_eq!(at(-5, 19), "-0.0000000000000000005");
+        assert_eq!(at(i64::MIN, 19), "-0.9223372036854775808");
+        assert_eq!(at(0, 20), "0.00000000000000000000");
+        assert_eq!(at(7, 255), format!("0.{}7", "0".repeat(254)));
+        // Valid scales are unchanged.
+        assert_eq!(at(-123_456, 3), "-123.456");
+        assert_eq!(at(MAX_UNITS, 18), "0.999999999999999999");
+        if !cfg!(debug_assertions) {
+            let t = DataType::Decimal {
+                precision: 19,
+                scale: 19,
+            };
+            let Value::Decimal(d) = Value::from_physical(t, Physical::I64(5)) else {
+                panic!("not a decimal")
+            };
+            assert_eq!(d.to_string(), "0.0000000000000000005");
+        }
+    }
+
     /// Phase 30a item 7: a `Decimal` type built by hand outside `1 ≤ p ≤ 18`, `s ≤ p` (the
     /// variant's fields are public) admits no value and has no integer range, and the public
     /// functions over it return their errors instead of indexing `POW10` out of bounds.
@@ -870,6 +904,9 @@ mod tests {
         use crate::{Bands, Column, ColumnId, Key, ValueRange};
         use std::ops::Bound;
         let invalid = |precision, scale| DataType::Decimal { precision, scale };
+        // The `f64` path of an invalid scale (batch B review, finding 8): exact, as `10^19`,
+        // `2 × 10^19` and the one division are (in debug and release builds alike).
+        assert_eq!(invalid(19, 19).avg_finish(10, 2), 5e-19);
         for t in [
             invalid(19, 0),
             invalid(255, 255),
