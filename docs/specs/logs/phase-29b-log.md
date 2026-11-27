@@ -600,6 +600,105 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     runs: 300, passed: 300, failed: 0, elapsed: 429 s
     ```
 
+- **2026-11-27, item 5 (M2: the column scan → `nexdb_lsm::colscan`), resumed after a container
+  restart.** The first agent pushed `0bab2ae` (C1), `76cf20b` (C2's `Send` pin), `9aa3724`
+  (C2) and `929b74d` (C3), and left C4 uncommitted in the tree (`lsm/colscan.rs`,
+  `colscan/merge_all.rs`, `lsm/read.rs`) with its pins running when the container died; no pin
+  result, note or log entry of it survives. The second agent (these notes) read the four
+  commits against the spec's rows, read the uncommitted diff as untrusted work in progress,
+  and **re-ran every pin itself: no result of C1–C3 is inherited.** Pins, in each of the
+  default, `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column` configurations, default nextest
+  profile: (a) `cargo nextest run --workspace --no-fail-fast -E 'test(scan_equals_merge_all) |
+  test(column_engine_matches_model_on_3k_histories) |
+  test(cold_column_table_fits_the_cache_at_encoded_size) | binary(column_scan) |
+  binary(column_tables) | test(/lsm::tests::colscan_tests::/)'` — 51 tests: `nexdb-txn`'s
+  `lsm::tests::colscan_tests` 32 (`scan_equals_merge_all` among them), `tests/column_scan.rs`
+  6, `tests/column_tables.rs` 11, `tests/differential.rs` 1
+  (`column_engine_matches_model_on_3k_histories`), `nexdb-lsm`'s `tests/row_groups.rs` 1
+  (`cold_column_table_fits_the_cache_at_encoded_size`); (b) `cargo nextest run --no-fail-fast
+  -p nexdb-query --test differential` — 7 tests.
+  - **Baseline at `929b74d` (C1–C3, the C4 diff reverse-applied with `git apply -R` and
+    re-applied after, byte-identical):** (a) 51/51 passed and (b) 7/7 passed in each of the
+    three configurations. So C1–C3 as pushed are green.
+  - **C1, `0bab2ae`** (read; matches the spec's row). `scan_stats.rs` is `git mv`ed to
+    `crates/nexdb-lsm/src/scan_stats.rs` (`pub mod scan_stats;` in `nexdb-lsm`); `nexdb-txn`
+    drops `mod scan_stats` and re-exports `pub use nexdb_lsm::scan_stats::{ScanStats,
+    capture_scan_stats}` at the old paths; `StorageCounters.scan` names
+    `nexdb_lsm::scan_stats::ScanCounters`; `ScanCounters`, `add`, `snapshot` `pub(crate)` →
+    `pub` (`snapshot` gains the doc comment `missing_docs` requires); the module docs' and
+    `ScanCounters`' intra-doc links to `crate::BatchStream` and `crate::LsmStats::scan` (twice)
+    become code spans. `LsmStats` keeps its stream counters. Trailer rewrites
+    `crate::scan_stats::=nexdb_lsm::scan_stats::@crates/nexdb-txn/src/**` and
+    `nexdb_txn::scan_stats::=nexdb_lsm::scan_stats::@crates/nexdb-txn/src/**`.
+    `scripts/check-move.py 0bab2ae` (the committed version, last changed in `b650b14`): **NOT
+    A MOVE, 7 differences, as the spec expects of "a cut with a move inside"**: block map 4
+    blocks (`scan_stats.rs:1-1`, `5-128` (14 items), `136-150` (2), `157-219` (4), each to the
+    same lines of the new file, the last one line lower); the differences are exactly the
+    reworded `ScanCounters` doc (counted as a removed and an added item), `snapshot`'s new doc
+    (the same), `add` widened to `pub`, `mod scan_stats` → `pub`, and one hard note:
+    `scan_stats.rs` holds a `macro_rules!`, so the script treats it as an unchecked split
+    source (the file moved whole, in order, by the block map). Module docs printed: the three
+    reworded `//!` lines. The two `pub use` print "as in the source".
+  - **The `Send` pin, `76cf20b`** (read): a `const _` block with `assert_send::<LsmColumnScan>()`
+    and, under `testing`, `::<MergeAllScan>()`, added before C2 as the spec asks.
+  - **C2, `9aa3724`** (read; matches the row). `ColumnScanInput { hold: Box<dyn Send>, mems:
+    Vec<DeltaRoot>, version: Arc<Version> }` (`std::sync::Arc`); `LsmColumnScan::new`,
+    `LsmColumnScan::merge_all` and `MergeAllScan::new` take it instead of
+    `crate::sync::Arc<LsmRoot>`. `LsmRoot::column_scan_input(root)` (an associated function in
+    `lsm/memtable.rs`; the loom switch's `Arc` is not a receiver type) builds it: the root's
+    `Arc` as the hold; `mems` = `root.mem.rows`, then `root.frozen`'s `mem.rows` in the
+    `frozen` order, which is exactly the chain the scan iterated before (active, then frozen
+    newest first); `version` = `root.version.clone()` (`Sources::version` is a
+    `std::sync::Arc<Version>`). The scans destructure the input; `_root` becomes `_hold`, still
+    the first field of both scans, so it drops before the sources (fields drop in declaration
+    order); `version.rows()` is called as before. **Clone accounting per scan:** before — one
+    root load (`self.load()`), one `DeltaRoot` clone per memtable (made in the scan's loop), one
+    `RunHandle` `Arc` clone per run; after — the same, with the `DeltaRoot` clones made in
+    `column_scan_input` and moved into the sources (not cloned again), plus one `Arc<Version>`
+    increment (the `version` local, released at the end of `new`), one `Box` for the hold and
+    one `Vec` of the memtable roots. Nothing else; no source order changed.
+  - **C3, `929b74d`** (read; matches the row). `ScanChunk { batch: Batch, examined_through:
+    Option<RowId>, more: bool }` and `trait ColumnChunks { fn next_chunk(&mut self, max: usize)
+    -> Result<ScanChunk>; }` in `colscan.rs`; both scans implement it in place of `ChunkedRead`
+    with the same bodies (the `ReadChunk { fetched: Fetched::Columns(Batch { … }) }` literal
+    becomes `ScanChunk { batch: Batch { … } }`). One generic adapter in `lsm/read.rs`, `struct
+    ColumnRead<S: ColumnChunks>(S)`, implements `ChunkedRead` by wrapping `chunk.batch` in
+    `Fetched::Columns` and copying `examined_through` and `more`; `TableReader::columns`
+    (both branches) boxes `ColumnRead(scan)`. The scan's private `check_chunk_max` returns the
+    same `Error::Unsupported { message: "a chunk of 0 items" }` as `crate::chunked::check_chunk_max`
+    (compared). `ChunkedRead` is unchanged.
+  - **C4, `27800a4`.** The inherited diff was read whole against the row and kept, with one doc
+    line reworded (`ColumnScanStats::values_skipped`: "not decoded because the filter excluded
+    their block, group or slice (zone maps or a constant slot)", after reading the four sites
+    that add to it). What it does: the scan's private copies `type Handle =
+    std::sync::Arc<RunHandle>` and `fn row_id(sequence: u64) -> RowId { RowId::new(sequence) }`
+    (token-equal to the engine's in `lsm.rs` and `lsm/read.rs`, which stay: `row_id` is used
+    by `read.rs` and by `colscan_tests.rs` through `use super::*`, so its `pub(super)` stays);
+    `merge_all.rs` imports them from `super::` instead of `super::super::`; the `MERGE_ALL`
+    thread-local, `with_merge_all` and `merge_all_forced` move unchanged (bodies token-equal)
+    to `lsm/read.rs` beside the call site, private there (`with_merge_all_scan` calls the
+    local `with_merge_all`; the thread-local's doc link reads `colscan::MergeAllScan`); `LsmColumnScan`, `MergeAllScan` (and its `pub use`),
+    `ColumnScanStats` and its fields, `LsmColumnScan::new`, `LsmColumnScan::merge_all`,
+    `MergeAllScan::new` become `pub`, and so do `ColumnScanInput`, `ScanChunk`, `ColumnChunks`
+    and their fields (**interpretation:** the spec names three types; the other three are in
+    the signatures of `pub` methods and the adapter's bound, so they must be at least as
+    visible, or rustc's warn-by-default `private_interfaces` lint fires and they would not be nameable from
+    `nexdb-txn` after C5). Doc comments on every public item and field: `ColumnScanStats`'s
+    four undocumented fields gain one each; `ColumnScanInput`, `LsmColumnScan` and
+    `MergeAllScan` cite README invariants 1 (one root, one snapshot) and 6 (the hold keeps the
+    runs). `ColumnScanStats::scan` is `nexdb_lsm::scan_stats::ScanStats` (was
+    `crate::ScanStats`, the same type re-exported). **Remaining `crate::` paths in the two
+    scan files: none** (`grep`); `super::` paths: `merge_all.rs`'s `use super::{ColumnChunks,
+    ColumnScanInput, ColumnScanStats, Handle, ScanChunk, check_chunk_max, corrupt, row_id,
+    zone_of}` and the doc link `super::LsmColumnScan`, all items of `colscan.rs` that move with
+    it. Every other path is `std`, `nexdb_core` or `nexdb_lsm`. Checks on the tree: fmt, clippy
+    `--all-targets` and `--lib --bins` with `-D warnings` (the spec's pin "compile; the
+    no-feature clippy"), `check-disallowed.sh`. Pins: (a) 51/51 and (b) 7/7 passed in each of
+    the three configurations. `cargo nextest run --workspace --profile ci --no-fail-fast`:
+    1 279 run, all passed. Test names (`cargo nextest list --workspace`): 1 335, the same
+    count as at `ee4f204`; one of them, `scan_stats::tests::captures_nest_and_see_only_their_thread`,
+    is `nexdb-lsm`'s since C1 (it was `nexdb-txn`'s).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26, code at `503c3b3`): not approvable; 3
