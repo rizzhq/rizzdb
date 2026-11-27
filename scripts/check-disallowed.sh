@@ -61,12 +61,14 @@ fixture_verify() {
   fixture_hits=$hits
 }
 
-# Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn and nexdb-query
-# go through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
+# Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn, nexdb-query and
+# the column scan (`nexdb-lsm/src/colscan.rs` and `colscan/`, moved out of nexdb-txn in Phase
+# 29b) go through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
 # `.values()[` is allowed only on a line marked `// slot: <why the row has the slot>` (or the
 # line after such a marker). Test code (test files and an inline `#[cfg(test)]` /
 # `#[cfg(all(test, …))]` module, to the end of the file) is exempt. The fixture (Phase 28)
-# proves that the check fires: it must report exactly its lines marked `// VIOLATION:`.
+# proves that the check fires: it must report exactly its lines marked `// VIOLATION:`; the
+# scope check fails if a file of the column scan is not among the scanned files.
 slot_reads() {
   awk '
     FNR == 1 { done = 0; marked = 0; cfg = 0 }
@@ -84,14 +86,22 @@ slot_fixture="$root/tests/fixtures/slot/reads.rs"
 fixture_expected=$(fixture_count slot "$slot_fixture") || exit 1
 fixture_report=$(slot_reads "$slot_fixture")
 fixture_verify slot "$fixture_expected" "$fixture_report" || exit 1
+slot_scan=("$root/crates/nexdb-lsm/src/colscan.rs" "$root/crates/nexdb-lsm/src/colscan/merge_all.rs")
 mapfile -d '' slot_files < <(
-  find "$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" -name '*.rs' \
-    ! -name '*tests.rs' ! -name '*_loom.rs' -print0
+  find "$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" "${slot_scan[0]}" \
+    "$root/crates/nexdb-lsm/src/colscan" -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' \
+    -print0
 )
 if [ "${#slot_files[@]}" -eq 0 ]; then
   echo "check-disallowed: no source files found for the slot check" >&2
   exit 1
 fi
+for f in "${slot_scan[@]}"; do
+  if ! printf '%s\n' "${slot_files[@]}" | grep -qxF -- "$f"; then
+    echo "check-disallowed: the slot check does not scan ${f#"$root"/} (moved? update its scope)" >&2
+    exit 1
+  fi
+done
 slot_violations=$(slot_reads "${slot_files[@]}")
 if [ -n "$slot_violations" ]; then
   echo "check-disallowed: positional slot reads without Row::slot or a '// slot:' marker:" >&2
