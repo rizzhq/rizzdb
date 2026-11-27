@@ -174,7 +174,7 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
         table: def.table,
         next_sequence,
         positions: vec![crate::index_file::PositionHeader {
-            column: def.bitmap_column(),
+            column: def.bitmap_column().expect("a bitmap index").column,
             data_type,
             bands: def.bitmap_positions()[0].bands.clone(),
         }],

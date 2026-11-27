@@ -82,6 +82,11 @@ pub struct BitmapCond {
 
 impl BitmapCond {
     /// The condition's column.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the index holds no bitmap position `position` (an ordered index, or a
+    /// position out of range): a condition the planner builds always holds one.
     pub fn column(&self) -> ColumnId {
         self.index.bitmap_positions()[usize::from(self.position)].column
     }
@@ -99,7 +104,11 @@ pub(crate) fn position_name(def: &TableDef, index: &IndexDef, p: u8) -> String {
     if index.is_plain_bitmap() {
         return index.name.clone();
     }
-    let position = &index.bitmap_positions()[usize::from(p)];
+    let Some(position) = index.bitmap_positions().get(usize::from(p)) else {
+        // A condition built by hand over a position the index does not hold (an ordered
+        // index): the engine refuses it when the plan runs (Phase 30a item 8).
+        return format!("{}[{p}]", index.name);
+    };
     let mut out = format!(
         "{}[{p}] {}",
         index.name,

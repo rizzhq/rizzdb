@@ -771,6 +771,37 @@ fn a_retained_plan_is_refused_after_a_schema_change() {
     );
 }
 
+/// Phase 30a item 8: a `BitmapCond` built over an ordered index (its fields are public) is
+/// refused with an error where a plan consumes it (`run`), and the plan still prints: no
+/// panic.
+#[test]
+fn a_bitmap_condition_over_an_ordered_index_is_an_error() {
+    let e = engine();
+    let (ordered, _) = e
+        .create_ordered_index("items_value", T, vec![ColumnId::new(2)], false)
+        .unwrap();
+    let q = Query::table("items")
+        .filter(col("category").eq(lit("books")))
+        .select(["id"])
+        .force_access_path(AccessPath::Index);
+    let tx = e.begin();
+    let mut plan = explain(&tx, &q).unwrap();
+    let def = tx.indexes_of(T).into_iter().find(|i| i.id == ordered);
+    let nexdb_query::Scan::Bitmap { conds, .. } = &mut plan.scan else {
+        panic!("{plan}")
+    };
+    conds[0].index = def.unwrap();
+    let text = plan.to_string();
+    assert!(
+        text.contains("BitmapScan items_value[0] in ('books')"),
+        "{text}"
+    );
+    match nexdb_query::run(&tx, &plan) {
+        Err(Error::InvalidQuery { message }) => assert!(message.contains("ordered"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
 /// Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
 fn typed_engine() -> (Engine, TableId) {
