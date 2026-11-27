@@ -311,7 +311,9 @@ pub(crate) fn equality_condition(def: &TableDef, e: &BoundExpr) -> Option<(Colum
 
 /// The bitmap index position the planner uses on `c`: the lowest `(index id, position)` that
 /// holds `c` **unbanded** (spec "Query layer"; Phase 24b: a banded position never answers a
-/// predicate on the raw column); never a `Float64` column (ADR 0008).
+/// predicate on the raw column); never a `Float64` column: a bitmap index holds columns of
+/// an index type only (`DataType::is_index_type`, the key types of ADR 0025 decision 3 and
+/// ADR 0026; `IndexDef::validate` refuses a `Float64` column), so the check restates that rule.
 pub(crate) fn bitmap_index_on<'i>(
     def: &TableDef,
     indexes: &'i [IndexDef],
@@ -450,9 +452,10 @@ fn bitmap_scan(def: &TableDef, indexes: &[IndexDef], filter: Option<&BoundExpr>)
 /// equality prefix `c1..cm` (`m ≥ 1`) or a range on `c1`. Choice: a unique index with every
 /// column equal first, then the longest prefix, then a range, then the lowest id. The
 /// `ORDER BY … LIMIT n` pushdown (`keep`) applies only if every conjunct of the filter is
-/// consumed by the range (none on a `Float64` column, whose SQL equality differs from the
-/// index's order), the query does not aggregate, and the `ORDER BY` columns are a non-empty
-/// prefix `c(m+1)…` of the remaining columns in one direction.
+/// consumed by the range (none on a `Float64` column: a conservative rule kept from Phase 23,
+/// not a semantic one, since canonical `F64` equality is the index's order, ADR 0010 and ADR
+/// 0029 decision 2, Phase 30a item 16), the query does not aggregate, and the `ORDER BY`
+/// columns are a non-empty prefix `c(m+1)…` of the remaining columns in one direction.
 ///
 /// # Errors
 ///
@@ -693,15 +696,17 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
 /// The filter left after `scan`: a bitmap scan returns exactly the rows meeting each of its
 /// conditions (Phase 7c, ADR 0032), so a conjunct that is one of them is dropped where
 /// `Value` equality is SQL equality (`Int64`, `Text`, `Bool`, and Phase 24 `Decimal`, `Date`,
-/// `Timestamp`, ADR 0026; not `Float64`, where NaN and -0.0 differ). A conjunct whose
-/// condition the scan does not hold stays (item 8b: a condition left out of the scan).
+/// `Timestamp`, ADR 0026). For `Float64` it is as well (ADR 0010: `F64` stores one NaN and no
+/// −0.0); its conjuncts stay because no bitmap condition is on a `Float64` column (a bitmap
+/// index holds index types only, the key types). A conjunct whose condition the scan does not
+/// hold stays (item 8b: a condition left out of the scan).
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
     let filter = filter?;
     let Scan::Bitmap { conds, .. } = scan else {
         return Some(filter.clone());
     };
-    // The key types (ADR 0025): those whose `Value` equality is SQL equality, which keys rely
-    // on as well; every type but `Float64` and `Json`.
+    // The key types (ADR 0025 decision 3), the only types a bitmap index holds
+    // (`is_index_type`): no condition is on a `Float64` or `Json` column.
     let exact = |c: ColumnId| def.columns[c.index()].data_type.is_key_type();
     filter
         .conjuncts()
