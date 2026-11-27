@@ -638,8 +638,13 @@ thread_local! {
     static FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs a plan to a result set, with how its output columns were built.
+/// Runs a plan to a result set, with how its output columns were built. A plan made under
+/// another definition of its table (a column added, dropped or renamed since) is refused with
+/// `SchemaChanged`: its column ids and types are bound to that definition (Phase 30a item 6).
 fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, usize)> {
+    if reader.table_def(plan.table)? != plan.def {
+        return Err(Error::SchemaChanged { table: plan.table });
+    }
     FETCHED.with(|f| f.set(0));
     let layout = Layout(&plan.needed);
     let q = &plan.query;
@@ -663,7 +668,8 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
 }
 
 /// Runs a plan to a result set (columnar; one batch per non-empty result today, not
-/// guaranteed).
+/// guaranteed). A plan whose table's definition at `reader`'s snapshot differs from the one
+/// it was made under returns `SchemaChanged`; plan again.
 pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
     run_counted(reader, plan).map(|(r, _, _)| r)
 }

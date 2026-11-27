@@ -710,6 +710,67 @@ fn queries_bind_the_evolved_schema() {
     }
 }
 
+/// Phase 30a item 6: a plan made before a schema change is refused by `run` with
+/// `SchemaChanged`, not run against the old definition. A dropped and re-added `payload` (the
+/// review's reproduction) read the dropped column's slot (`[[Null]]` instead of the default);
+/// a rename invalidates a plan too. On every path the planner offers.
+#[test]
+fn a_retained_plan_is_refused_after_a_schema_change() {
+    let e = engine_with(EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..EngineConfig::default()
+    });
+    let q = Query::table("items")
+        .select(["payload"])
+        .filter(col("id").eq(lit(1)));
+    let paths = [None, Some(AccessPath::Row), Some(AccessPath::TableColumns)];
+    let plans: Vec<_> = paths
+        .iter()
+        .map(|&force| {
+            let mut q = q.clone();
+            q.force = force;
+            explain(&e.begin(), &q).unwrap()
+        })
+        .collect();
+    for plan in &plans {
+        assert_eq!(
+            nexdb_query::run(&e.begin(), plan).unwrap().to_rows(),
+            vec![vec![Value::Null]]
+        );
+    }
+    e.drop_column(T, ColumnId::new(3)).unwrap();
+    e.add_column(
+        T,
+        nexdb_core::ColumnDef {
+            name: "payload".to_owned(),
+            data_type: nexdb_core::DataType::Int64,
+            nullable: false,
+        },
+        Value::Int64(7),
+    )
+    .unwrap();
+    let tx = e.begin();
+    for (plan, force) in plans.iter().zip(paths) {
+        assert_eq!(
+            nexdb_query::run(&tx, plan).map(|r| r.to_rows()),
+            Err(Error::SchemaChanged { table: T }),
+            "{force:?}"
+        );
+    }
+    // A fresh plan reads the re-added column's default.
+    assert_eq!(
+        execute(&tx, &q).unwrap().to_rows(),
+        vec![vec![Value::Int64(7)]]
+    );
+    // A rename changes the definition, so it invalidates a plan as well.
+    let plan = explain(&e.begin(), &q).unwrap();
+    e.rename_column(T, ColumnId::new(2), "amount").unwrap();
+    assert_eq!(
+        nexdb_query::run(&e.begin(), &plan).map(|r| r.to_rows()),
+        Err(Error::SchemaChanged { table: T })
+    );
+}
+
 /// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
 /// Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
 fn typed_engine() -> (Engine, TableId) {
