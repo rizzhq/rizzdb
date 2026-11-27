@@ -418,6 +418,59 @@ fn two_sources_offering_one_entry_are_an_engine_bug() {
     panic!("the scan chose a source on a tie and returned {rows} rows");
 }
 
+/// Phase 30a item 19 (batch C review, finding 10): the same pin on the format-2 path
+/// (`consume_group`): an input built by hand that offers a flushed run beside the run its
+/// compaction wrote (the same entries; a compaction's inputs and outputs never share a
+/// published version) trips the assertion.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "two scan sources offer")]
+fn two_runs_offering_one_entry_are_an_engine_bug() {
+    let mut h = H::new(4, 8);
+    let seqs = h.insert(0..3);
+    h.flush();
+    let flushed = h.f.lsm.load().version.rows().level(0)[0].clone();
+    // A second level-0 run inside the first one's sequences (the compaction merges, not
+    // moves); rows 0 and 2 keep their one entry, offered by both runs.
+    h.commit(vec![put(seqs[1], row(1, 7))]);
+    h.flush();
+    h.compact();
+    let input = nexdb_lsm::colscan::ColumnScanInput::new(h.f.lsm.load(), |root| {
+        let rows = root.version.rows();
+        assert!(rows.level(0).is_empty(), "compacted");
+        let compacted = rows.level(1)[0].clone();
+        assert_ne!(compacted.id(), flushed.id());
+        let both = nexdb_lsm::Levels::new(
+            rows.tree(),
+            rows.table(),
+            vec![vec![flushed], vec![compacted]],
+        )
+        .unwrap();
+        let version = nexdb_lsm::Version::new(both, root.version.keys().clone());
+        (Vec::new(), Arc::new(version))
+    });
+    let positions = crate::chunked::column_positions(&h.f.def, &[ColumnId::ZERO], None).unwrap();
+    let mut s = nexdb_lsm::colscan::LsmColumnScan::new(
+        input,
+        ts(h.now),
+        &h.f.lsm.schema().format,
+        &h.f.def,
+        &positions,
+        None,
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    let mut rows = 0;
+    loop {
+        let chunk = s.next_chunk(8).unwrap();
+        rows += chunk.batch.rows().len();
+        if !chunk.more {
+            break;
+        }
+    }
+    panic!("the scan chose a run on a tie and returned {rows} rows");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 16,
