@@ -1,6 +1,6 @@
 # Phase 30a — Review defects
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-27, by the coordinator under delegation, decision-log row 107; two review rounds, log)
 - **Log:** `docs/specs/logs/phase-30a-log.md`
 - **Plan section:** [P3 plan, Phase 30a](../p3-plan.md#phase-30a--review-defects)
 - **ADRs:** none new. Item 2's `create` rule and item 5's backup cleanup rule are dated
@@ -287,7 +287,7 @@ commit holds its test; the log shows the test failing on the parent.
 
 | # | Item | Triage line | Est. prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `ultra` review of `0766432`; its findings become items here by a decision-log row | 34 | — | — | Pending | |
+| 1 | `ultra` review of `0766432` (done: no defect; log). Its test-adequacy findings: the reviewer's three tests (fused check abandoned after a gap; a G7 and a G12 violation at a dropped value; structural chunks at all widths) join `encoding/tests.rs`, each shown to kill its mutant (M13, M16, M21); a colscan case for a slice after a tombstone on the select path; the three `proptest!` blocks take `nexdb_seed::proptest_config()`; the docs name `select_i64` and the real condition of the select path; one of the two equivalent guards goes | 34 | 2 / 150 | — | Pending | |
 | 2 | `create` and foreign files | 20 | 20 / 40 | — | Pending | |
 | 3 | Parent-directory fsync | 29 | 15 / 25 | — | Pending | |
 | 4 | Torn tail checked in `finish` | 30 | 5 / 30 | — | Pending | |
