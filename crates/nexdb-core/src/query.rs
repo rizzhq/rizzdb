@@ -697,6 +697,65 @@ mod tests {
         assert_eq!(ok.filter.as_ref().unwrap().conjuncts().len(), 2);
     }
 
+    /// Phase 16: names bind to live slots: a dropped name is unknown, a reused name binds the
+    /// new slot, and `SELECT *` skips the dropped slot. Phase 29b: rewritten from the end of
+    /// `schema.rs`'s `evolve_conform_and_slot`, with the same definitions (that test's `items`,
+    /// then add `n`, rename `category` to `cat`, drop it, add `cat` again).
+    #[test]
+    fn names_bind_to_live_slots() {
+        use crate::ids::Timestamp;
+        use crate::schema::SchemaChange;
+        let c = |name: &str, data_type, nullable| ColumnDef {
+            name: name.to_owned(),
+            data_type,
+            nullable,
+        };
+        let d = TableDef {
+            id: TableId::ZERO,
+            name: "items".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64, false),
+                c("category", DataType::Text, false),
+                c("value", DataType::Float64, true),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+            storage: Default::default(),
+            evolution: Default::default(),
+        };
+        let add = SchemaChange::AddColumn {
+            column: c("n", DataType::Int64, false),
+            default: Value::Int64(9),
+        };
+        let d2 = d.evolve(&add, Timestamp::new(4), 2).unwrap();
+        let rename = SchemaChange::RenameColumn {
+            column: ColumnId::new(1),
+            name: "cat".to_owned(),
+        };
+        let d3 = d2.evolve(&rename, Timestamp::new(5), 3).unwrap();
+        let drop = SchemaChange::DropColumn {
+            column: ColumnId::new(1),
+        };
+        let d4 = d3.evolve(&drop, Timestamp::new(6), 4).unwrap();
+        let reuse = SchemaChange::AddColumn {
+            column: c("cat", DataType::Text, true),
+            default: Value::Null,
+        };
+        let bind = |def: &TableDef, name: &str| {
+            Query::table("items")
+                .select([name])
+                .bind(def)
+                .map(|q| q.select)
+        };
+        assert!(matches!(
+            bind(&d4, "cat"),
+            Err(Error::UnknownColumnName { .. })
+        ));
+        let d5 = d4.evolve(&reuse, Timestamp::new(7), 5).unwrap();
+        assert_eq!(bind(&d5, "cat").unwrap(), vec![ColumnId::new(4)]);
+        let all = Query::table("items").bind(&d5).unwrap().select;
+        assert_eq!(all.len(), 4, "SELECT * skips the dropped slot: {all:?}");
+    }
+
     #[test]
     fn column_comparisons_are_normalized() {
         let b = Query::table("items")

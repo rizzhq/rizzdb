@@ -1047,22 +1047,6 @@ mod tests {
         ] {
             assert!(d4.evolve(&bad, Timestamp::new(7), 5).is_err(), "{bad:?}");
         }
-        // Names bind to live slots: a dropped name is unknown, a reused name binds the new slot.
-        use crate::query::Query;
-        let bind = |def: &TableDef, name: &str| {
-            Query::table("items")
-                .select([name])
-                .bind(def)
-                .map(|q| q.select)
-        };
-        assert!(matches!(
-            bind(&d4, "cat"),
-            Err(Error::UnknownColumnName { .. })
-        ));
-        let d5 = d4.evolve(&reuse, Timestamp::new(7), 5).unwrap();
-        assert_eq!(bind(&d5, "cat").unwrap(), vec![ColumnId::new(4)]);
-        let all = Query::table("items").bind(&d5).unwrap().select;
-        assert_eq!(all.len(), 4, "SELECT * skips the dropped slot: {all:?}");
         // Representations on a dropped slot are rejected.
         let i = IndexDef {
             id: IndexId::new(0),
