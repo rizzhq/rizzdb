@@ -773,6 +773,110 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     **Production +59 for the item** (estimate +80); tests 0 net; support +6. Per crate after C5:
     `nexdb-lsm` 10 797 / 474 / 8 049, `nexdb-txn` 20 791 / 1 206 / 38 255 (the scan's 1 324
     production and `merge_all.rs`'s 474 support lines moved).
+- **2026-11-27, item 1 follow-up: the `ultra` review's script findings fixed (`fd2836e`) and
+  `scripts/check-mir.sh` (`645c4f9`).** Resumed after a container restart on 2026-11-27 from the
+  files on disk only. Inherited and **kept** after reading and re-running: the uncommitted
+  `check-move.py` and fixture edits (most rules present, 83 of 85 fixtures passing; fixed here:
+  the resolver took a `use super::*` / `pub use child::*` cycle for a definition, which made
+  `83f3d95`, `7d351ec` and `ee4f204` fail with 81, 43 and 43 spurious rebindings; impl methods
+  counted as module names; a closure bound by `let`, an enum's own variants and a block's own
+  `use` taken for outside names; `crate::` left unresolved after a `nexdb_column::=crate::m::`
+  rewrite; `--allow-pub` alone still passed) and the draft `check_mir.py` (method sound; fixed
+  here: a shared target directory under changing `RUSTC_BOOTSTRAP` gave a spurious "can't find
+  crate for `nexdb_log`" in `f09c316`'s `testing` build, and the `file!()`, `line!()` and
+  `module_path!()` strings of the fold's tests differed). **Discarded:** the draft's verdicts
+  (taken with the faulty resolver and the shared target directory) and the scratch
+  `adv/keep10d.py` (it de-indented the cases and so tested a no-op).
+- **Incident.** `a75db17` carried another agent's staged move (the shared index); reverted by
+  `93316fc`; the script change re-committed alone as `fd2836e`. Commits since use a private index.
+- **`check-move.py` (`fd2836e`).** Per finding of the review table: (1) rebinding: every path head
+  of a matched item (paths, bare upper-case names, called names; not its own bindings) is
+  resolved in the old and new scope, definitions and explicit imports before globs, glob cycles
+  not cached; a different path, a definite path now only through an outside glob, or no
+  resolution fails; (2) destination files reachable through `mod` lines, effective `cfg` equal,
+  a `mod` line moved over a retained item and any dropped `mod` line fail; (3) in-place `use`
+  visibility printed and checked; (4) the old path of a moved item must not name another item;
+  (5) the comma of a one-element tuple is kept (**the spec's rule-table row "a `,` before `)`,
+  `]` or `}` removed" is corrected here: except the comma of a one-element tuple**); (6)
+  rewrites validated and counted, zero applications fail; (7) `MOVE (.rs only); N other files to
+  read`, `Cargo.toml` changes listed, toolchain, cargo and rustfmt configuration and `include!`d
+  files fail; (8) a constant pattern that stops resolving is named; (9) effective reach for kept
+  re-exports; (11) a new visible `mod` line is held to the ceiling, allowances only by a
+  `Move-Allow-Pub:` trailer (a `--allow-pub` the trailer lacks fails), the self-test copies
+  `rust-toolchain.toml`. 90 fixtures (85 inherited, 5 added here), about 10 s.
+- **Fixtures of the review (committed script `b683784`'s version → fixed):** import removed,
+  glob supplies → MOVE → fail; inner import removed, `super::*` supplies → MOVE → fail; import
+  added over a glob → fail → fail; moved into a file whose `use` differs → MOVE → fail; moved
+  beside a private fn of the called name → MOVE → fail; orphan destination, orphan test file,
+  tests file renamed to non-`.rs` → MOVE → fail; destination behind a `cfg` `mod` line, `mod`
+  line moved over an item, `mod` line dropped with its file changed → MOVE → fail; `use` made
+  `pub` in place → MOVE → fail; same-named items exchanged, two files swap contents → MOVE →
+  fail; `(1,)` → `(1)` moved and in place → MOVE → fail; a one-argument call's comma → MOVE →
+  MOVE (no fallback); rewrite `u32::=u64::`, rewrite to an unrelated place, rewrite applied zero
+  times → MOVE → fail; rewrite inside a comment → MOVE → MOVE; non-`.rs` files → MOVE → `MOVE
+  (.rs only); 2 other files`; `include!`d file, `.cargo/config.toml`, `rust-toolchain.toml`,
+  `rustfmt.toml` → MOVE → fail; constant pattern loses its import → MOVE → fail; kept re-export
+  of a private module → MOVE → fail; new `pub mod` → MOVE → fail; new `pub mod` with
+  `--allow-pub` only → MOVE → fail; with the trailer → MOVE → MOVE. The mutant fixtures (split
+  ceiling, glob no scope had, other item in the split, `mod` line with attributes, `mod`
+  widened, doc comment, char literal, field visibility, inner attribute, merge commit, missing
+  rustfmt, non-`.rs` diff printed) give the same result on both. The review's adversarial cases
+  (`rev13/adv.py`, `adv2.py`, 72) re-run on the fixed script: none prints MOVE for a behaviour
+  change except the default feature in `Cargo.toml`, which now ends in `MOVE (.rs only); 1 other
+  files to read` with the change listed (by design).
+- **Mutants.** The review: 16 of 59 survived. After the fix: 89 mutants (each `fail` site
+  disabled, and 59 rule substitutions: the review's that still apply and one per new rule);
+  first run 7 survivors, each given a fixture (a char escape `'\n'` → `'\t'`; a widened item
+  retained in a split root; a one-argument call's comma without the fallback; sibling imports
+  through the parent's globs; a glob name that now names another item; the `Cargo.toml` list);
+  final run **1 survivor**, "impl header key without the tokens `cfg` and `test`", equivalent
+  (no two real headers differ only in those words; "header key without its attributes" is
+  killed). Zero for the rules of the spec's table.
+- **Real history with the fixed script:** `83f3d95`, `7d351ec`, `ee4f204` MOVE (verdict now
+  `MOVE (.rs only); 1, 1, 2 other files to read`: the ADR notes); `0c2c729` MOVE (4 more
+  visibility lines: the 2 `use` lines of `memtable/sync.rs` changed in place, 2 names each);
+  `f09c316` NOT A MOVE with exactly one difference, "new `pub mod memtable` is visible beyond
+  `nexdb_lsm`" (everything else as before, plus rewrite counts and "as in the source" notes):
+  **accepted for an already-pushed commit; verified by the review's independent proof**;
+  `9867e73` (23), `503c3b3` (87), `c1b803d` (51, was 49) NOT A MOVE. Moves since: `252808e`
+  (column scan) MOVE (.rs only, 4 other files); `29ab08f` (`index.rs` split) MOVE (.rs only, 2).
+- **`check-mir.sh` (`645c4f9`): method.** Commit and parent in two worktrees under `--work` (or a
+  `mktemp -d`), removed at the end; the packages of the changed files (a package the commit
+  deletes is built on the parent side only and compared as part of the union); each built with
+  `RUSTC_BOOTSTRAP=<crate> cargo rustc --locked -p <pkg> --lib <config> -- -Zunpretty=mir
+  -Zmir-include-spans=off -Ztrim-diagnostic-paths=no` (the pinned 1.99.1; `RUSTC_BOOTSTRAP`
+  scoped to the one crate; plain stable `--emit=mir` was tried and trims paths, so a module
+  change is invisible) in dev, `--profile test`, `--release`, `--features testing`; one target
+  directory per side and crate. Normalised, each a location: impl spans → the block's header
+  text; closure spans; test descriptors' file, line and column, and the harness's test list;
+  the injected `test` crate's path; other spans; allocation ids by first use; local paths
+  crate-qualified; re-export paths → definition paths (resolved in the source tree); old
+  definition paths → new by the inferred map (same path; under the parent's new path; by an
+  absolute `Move-Rewrites:`; the one new item of that name and kind; among several the
+  token-equal one), printed, an unmatched or ambiguous old item fails; impl methods matched by
+  their path below the module; location strings (`file!()`, `line!()` in assertion messages,
+  `module_path!()`), with a compiled format template's piece-length bytes and array lengths.
+  Self-test: 21 cases (4 EQUAL, 17 must fail, among them a method call that resolves through
+  another trait, which `check-move.py` cannot see), about 20 s, run by `check-scripts.sh`.
+- **`check-mir.sh` verdicts** (4 configurations, 4 cores shared with other work): `ee4f204`
+  **EQUAL** (14 533 items, 1 crate; 297 s, 8 builds, 3.1 GB of target directories, removed);
+  `83f3d95` EQUAL (6 276 items; 166 s, 1.5 GB); `7d351ec` EQUAL (7 027 items; 141 s, 1.2 GB);
+  `f09c316` EQUAL (21 052 items in 4 crates: `nexdb-column` and `nexdb-lsm` as a union, the
+  `nexdb-lsm` test tree, `nexdb-txn`; 303 s, 22 builds, 5.9 GB); `9867e73` NOT EQUAL (89
+  differences, 83 s); `503c3b3` NOT EQUAL (387, 194 s). First real use, the column-scan move
+  `252808e`: **NOT EQUAL in `release` only**, 14 bodies of `nexdb_lsm::colscan` that differ by
+  inlined scopes (the MIR inliner now sees callees of the same crate); dev, test and `testing`
+  equal; `release` with `--no-mir-inline` (`-Zinline-mir=no`) EQUAL (4 394 items, 2 crates;
+  351 s and 83 s, 4.6 GB). Whether a move between crates is accepted with `release` compared
+  without MIR inlining is for the coordinator. `29ab08f` (`index.rs` split) EQUAL (13 771
+  items; 247 s, 3.1 GB).
+- **Remaining limits and their cover.** `check-move.py`: method calls and trait scope,
+  lower-case names that are not called, block-scoped shadowing, names through globs of other
+  crates, macro-generated items → `check-mir.sh`. `check-mir.sh`: comments, docs, visibility,
+  `use` lines as such, attributes without codegen effect, item order, configurations not built
+  (`loom`, other features, benches, examples), a string naming another `.rs` file of the tree
+  (masked as a location) → `check-move.py` and the reviewer; a bare `line!()` number that
+  moves is reported, not passed (conservative).
 
 ## Review log
 
@@ -857,15 +961,15 @@ needed (reverted one at a time). All builds, both clippy runs, both documentatio
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
-| 1 | review, `ultra`, 1 (blocking) | `check-move.py` prints MOVE when a name rebinds: an explicit import removed while a glob supplies the name; an item moved into a file whose unchanged import or private function of the same name differs (each reproduced with a probe that prints a different value) | To fix in the script; **and MIR equality becomes a second, required check** (spec, Move discipline; row 98) |
-| 1 | review, `ultra`, 2 (major) | Code leaves the build with a MOVE verdict: a destination file that no `mod` line declares; a destination behind an unchanged `cfg`; a module line moved over an item; a dropped `mod` line when its file changes | To fix; MIR equality catches each (a missing item) |
-| 1 | review, `ultra`, 3 (major) | A `use` whose visibility changes in place is neither printed nor checked (2 of the fold's 53 changes were not printed) | To fix |
-| 1 | review, `ultra`, 4 (major) | Two same-named items swap files and callers silently call the other | To fix; MIR equality catches it |
-| 1 | review, `ultra`, 5 (major) | The comma rule equates `(x,)` with `(x)`; the spec's rule table prescribed it | To fix: a comma that makes a one-element tuple is kept. The spec's row is corrected by the same commit's log note |
-| 1 | review, `ultra`, 6–7 (minor) | Rewrites are not validated (`u32::=u64::` passes); non-`.rs` changes (a feature default, an `include!`d file, `.cargo/config`) end in an unqualified MOVE | To fix: a rewrite's old prefix must name a module or crate of the old tree; the verdict line says how many non-`.rs` files must be read and fails on toolchain and cargo configuration |
-| 1 | review, `ultra`, 8–9 (minor) | A constant used as a match pattern that loses its import becomes a binding (caught today only by `-D warnings`); a "kept" re-export can publish an item whose old module was private | To fix |
-| 1 | review, `ultra`, 10 (minor) | Sixteen of 59 rule mutants survive the self-test (among them the split ceiling and three rule-table rules) | To fix: a fixture per surviving rule |
-| 1 | review, `ultra`, 11, 15 (nit) | A new `pub mod` that replaces nothing has no ceiling check; the self-test runs whatever rustfmt is on the path | To fix |
+| 1 | review, `ultra`, 1 (blocking) | `check-move.py` prints MOVE when a name rebinds: an explicit import removed while a glob supplies the name; an item moved into a file whose unchanged import or private function of the same name differs (each reproduced with a probe that prints a different value) | Fixed in `fd2836e`: names resolved in the old and new scope (5 fixtures); MIR equality is the second check, `check-mir.sh` `645c4f9` |
+| 1 | review, `ultra`, 2 (major) | Code leaves the build with a MOVE verdict: a destination file that no `mod` line declares; a destination behind an unchanged `cfg`; a module line moved over an item; a dropped `mod` line when its file changes | Fixed in `fd2836e` (reachability, effective `cfg`, `mod` line moves and drops; 6 fixtures); `check-mir.sh` `645c4f9` catches each (self-test) |
+| 1 | review, `ultra`, 3 (major) | A `use` whose visibility changes in place is neither printed nor checked (2 of the fold's 53 changes were not printed) | Fixed in `fd2836e`: printed and checked as a re-export (fixture; 4 lines now printed for `0c2c729`) |
+| 1 | review, `ultra`, 4 (major) | Two same-named items swap files and callers silently call the other | Fixed in `fd2836e`: the old path must not name another item (2 fixtures); `check-mir.sh` `645c4f9` catches it |
+| 1 | review, `ultra`, 5 (major) | The comma rule equates `(x,)` with `(x)`; the spec's rule table prescribed it | Fixed in `fd2836e`: the comma of a one-element tuple is kept (3 fixtures); the spec's row corrected by the log note of 2026-11-27 |
+| 1 | review, `ultra`, 6–7 (minor) | Rewrites are not validated (`u32::=u64::` passes); non-`.rs` changes (a feature default, an `include!`d file, `.cargo/config`) end in an unqualified MOVE | Fixed in `fd2836e`: rewrites validated and counted; `MOVE (.rs only); N other files to read`; `Cargo.toml` changes listed; configuration and `include!`d files fail (8 fixtures) |
+| 1 | review, `ultra`, 8–9 (minor) | A constant used as a match pattern that loses its import becomes a binding (caught today only by `-D warnings`); a "kept" re-export can publish an item whose old module was private | Fixed in `fd2836e`: the name that stops resolving is reported; effective reach for kept re-exports (2 fixtures) |
+| 1 | review, `ultra`, 10 (minor) | Sixteen of 59 rule mutants survive the self-test (among them the split ceiling and three rule-table rules) | Fixed in `fd2836e`: a fixture per surviving mutant; 1 of 89 survives, equivalent (log, 2026-11-27) |
+| 1 | review, `ultra`, 11, 15 (nit) | A new `pub mod` that replaces nothing has no ceiling check; the self-test runs whatever rustfmt is on the path | Fixed in `fd2836e`: held to the ceiling, `Move-Allow-Pub:` trailer; the self-test copies `rust-toolchain.toml` |
 | 2, 3 | review, `ultra`, 12–14 (nit) | A wrong phrase in a commit message; two ADR notes redirect line citations that were already stale; a stray banner comment in `manifest.rs` | Recorded; the banner goes with the next commit that touches the file |
 | — | the skill's pass, outside the range, not verified by the reviewer | `FaultyTable`'s `ApplySink` impl (`nexdb-txn/src/testing.rs`) does not forward the ordered-index methods; `gce-startup.sh` runs `recovery` only from the `verify` binary | The first is placed in Phase 30a for verification (row 98); the second is by 29a's design for the ratio, and Phase 30b's harness work decides how the loaded arm's absolute time is taken from the plain binary |
 
