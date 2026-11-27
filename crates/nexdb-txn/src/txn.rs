@@ -1540,7 +1540,7 @@ impl<'e> Txn<'e> {
             &mut section,
             prepared.mutations,
             &prepared.keys,
-            &prepared.tuples.taken,
+            &prepared.tuples,
             &prepared.tables,
             trace,
         ) {
@@ -1731,18 +1731,26 @@ impl<'e> Txn<'e> {
         section: &mut crate::CommitGuard<'_>,
         mutations: Vec<RowMutation>,
         keys: &[Key],
-        taken: &[crate::ordered::Taken],
+        tuples: &crate::ordered::WriteIndexes,
         tables: &[Arc<Table>],
         trace: CommitTrace,
     ) -> Result<Record> {
         let engine = &*self.engine;
+        let taken = &tuples.taken;
         // Steps 2–3: prune the recent-change table up to the published conflict horizon
-        // (budget: at least every entry the table owes, so it stays bounded at any commit
-        // size, Phase 8 review finding 1, Phase 30a item 9), then liveness: an expired or
-        // excluded transaction fails with `SnapshotTooOld`, not counted as a conflict.
-        let budget = section
-            .conflicts
-            .prune_budget(engine.config.test_conflict_prune_batch());
+        // (budget: twice the entries this commit records, at least the batch, so the table
+        // stays bounded at any commit size and a commit's prune is proportional to its own
+        // size, Phase 8 review finding 1, Phase 30a item 9, decision row 110), then liveness:
+        // an expired or excluded transaction fails with `SnapshotTooOld`, not counted as a
+        // conflict.
+        let recorded = crate::conflict::ConflictTable::entries_of(
+            keys.len(),
+            tuples.taken.len() + tuples.freed.len(),
+        );
+        let budget = crate::conflict::ConflictTable::prune_budget(
+            engine.config.test_conflict_prune_batch(),
+            recorded,
+        );
         prune_then_check_liveness(
             &mut section.conflicts,
             &engine.conflict_horizon,

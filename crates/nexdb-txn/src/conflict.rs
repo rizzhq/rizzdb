@@ -6,8 +6,8 @@ use std::collections::{HashMap, VecDeque};
 
 use nexdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 
-/// Items a commit prunes at least per call (ADR 0019); a table that owes more prunes up to as
-/// many as it owes ([`ConflictTable::prune_budget`]).
+/// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
+/// twice what it records ([`ConflictTable::prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
 
 /// Which keys of a table a recorded key belongs to (Phase 23: the primary key, or the tuples
@@ -42,6 +42,9 @@ pub(crate) struct ConflictTable {
     /// Entries recorded and not yet pruned (Phase 30a item 9): `record` adds what it pushed,
     /// `prune` subtracts what it removed.
     owed: usize,
+    /// **Test only:** prunes that stopped at their budget with prunable entries left.
+    #[cfg(feature = "testing")]
+    stopped: u64,
 }
 
 impl ConflictTable {
@@ -83,12 +86,19 @@ impl ConflictTable {
         }
     }
 
-    /// The prune budget of a commit: `max(batch, owed)`, so a commit may remove every entry
-    /// recorded so far, whatever each write recorded (a row and a key, plus the unique-index
-    /// tuples it took or freed), and the table stays bounded behind the horizon at any commit
-    /// size (bulk loads included).
-    pub fn prune_budget(&self, batch: usize) -> usize {
-        batch.max(self.owed)
+    /// The entries [`ConflictTable::record`] pushes for a commit of `writes` writes that takes
+    /// or frees `tuples` unique-index tuples: a row and a key per write, one per tuple.
+    pub fn entries_of(writes: usize, tuples: usize) -> usize {
+        writes.saturating_mul(2).saturating_add(tuples)
+    }
+
+    /// The prune budget of a commit that records `recorded` entries
+    /// ([`ConflictTable::entries_of`]): `max(batch, 2 × recorded)` (Phase 30a item 9, decision
+    /// row 110). Twice what a commit records keeps the table bounded behind the horizon at any
+    /// commit size (bulk loads and unique-index tuples included) and drains a backlog over the
+    /// following commits, while a commit's prune stays proportional to its own size.
+    pub fn prune_budget(batch: usize, recorded: usize) -> usize {
+        batch.max(recorded.saturating_mul(2))
     }
 
     /// Whether row `row` changed after `read_ts` (an update or delete of it conflicts). A
@@ -174,6 +184,10 @@ impl ConflictTable {
             }
         }
         self.owed -= popped;
+        #[cfg(feature = "testing")]
+        if popped >= max && self.by_ts.front().is_some_and(|(ts, _)| *ts <= horizon) {
+            self.stopped += 1;
+        }
         popped
     }
 
@@ -181,6 +195,12 @@ impl ConflictTable {
     #[cfg(feature = "testing")]
     pub fn len(&self) -> (usize, usize) {
         (self.rows.len(), self.keys.values().map(HashMap::len).sum())
+    }
+
+    /// Prunes that stopped at their budget with prunable entries left (tests).
+    #[cfg(feature = "testing")]
+    pub fn stopped_prunes(&self) -> u64 {
+        self.stopped
     }
 }
 
@@ -269,14 +289,16 @@ mod tests {
     }
 
     /// A bulk load (commits far above `PRUNE_BATCH / 2` writes) with the horizon trailing one
-    /// commit behind keeps the table at about two commits' entries (review finding 1).
+    /// commit behind keeps the table at about two commits' entries (review finding 1); a
+    /// backlog left behind drains a batch per call.
     #[test]
     fn bulk_load_stays_bounded() {
         let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let per_commit: u64 = 5_000;
+        let recorded = ConflictTable::entries_of(5_000, 0);
         for i in 0..20u64 {
-            c.prune(ts(i), c.prune_budget(PRUNE_BATCH));
+            c.prune(ts(i), ConflictTable::prune_budget(PRUNE_BATCH, recorded));
             c.record(
                 ts(i + 1),
                 (0..per_commit).map(|j| {
@@ -288,8 +310,29 @@ mod tests {
             let (rows, keys) = c.len();
             assert!(rows <= 10_000 && keys <= 10_000, "{rows} {keys}");
         }
-        c.prune(ts(20), c.prune_budget(PRUNE_BATCH));
+        assert_eq!(
+            c.prune(ts(20), ConflictTable::prune_budget(PRUNE_BATCH, 0)),
+            PRUNE_BATCH
+        );
+        while c.prune(ts(20), PRUNE_BATCH) > 0 {}
         assert_eq!(c.len(), (0, 0));
-        assert_eq!(c.prune_budget(PRUNE_BATCH), PRUNE_BATCH);
+        assert_eq!(c.owed, 0);
+    }
+
+    /// Phase 30a item 9: `entries_of` counts what `record` pushes (a row and a key per write,
+    /// one entry per taken or freed tuple), so the budget follows every entry a commit adds.
+    #[test]
+    fn entries_of_counts_what_record_pushes() {
+        let mut c = ConflictTable::default();
+        let i = IndexId::new(1);
+        c.record(
+            ts(2),
+            (0..3).map(|n| (T, r(n), key(n.cast_signed()))),
+            (0..5).map(|n| (T, i, key(n))),
+        );
+        assert_eq!(c.owed, ConflictTable::entries_of(3, 5));
+        assert_eq!(ConflictTable::entries_of(3, 5), 11);
+        assert_eq!(ConflictTable::prune_budget(4, 11), 22);
+        assert_eq!(ConflictTable::prune_budget(PRUNE_BATCH, 11), PRUNE_BATCH);
     }
 }

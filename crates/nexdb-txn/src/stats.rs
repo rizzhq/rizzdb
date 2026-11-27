@@ -58,6 +58,15 @@ impl EngineInner {
         Some(self.sequence_section()?.conflicts.len())
     }
 
+    /// **Test only:** the commits since open whose recent-change table prune stopped at its
+    /// budget with prunable entries left (Phase 30a item 9). Takes the commit mutex without
+    /// draining; `None` if it is poisoned.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn conflict_prunes_stopped(&self) -> Option<u64> {
+        Some(self.sequence_section()?.conflicts.stopped_prunes())
+    }
+
     /// The WAL segment size in use (Phase 13b: capped at `LsmConfig::segment_cap` with LSM
     /// tables; every latency run records it, review 13b-2.6).
     pub fn wal_segment_size(&self) -> u64 {

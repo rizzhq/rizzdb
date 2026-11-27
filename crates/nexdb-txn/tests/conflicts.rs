@@ -96,6 +96,8 @@ struct Counts {
     key_conflicts: usize,
     reinserts: usize,
     reopens: usize,
+    /// Commits whose prune stopped at its budget with prunable entries left.
+    stopped_prunes: u64,
 }
 
 /// An insert of `key` on both; maps the new ids.
@@ -268,6 +270,7 @@ fn run(seed: u64, variant: Variant, counts: &mut Counts) {
             model.abort(m);
             target.abort(e);
         }
+        counts.stopped_prunes += engine.conflict_prunes_stopped().unwrap();
     }
 }
 
@@ -293,9 +296,11 @@ fn conflict_table_decides_like_p0_under_contention() {
     assert!(counts.reopens > 300, "reopens: {}", counts.reopens);
 }
 
-/// Two tables and a prune budget of 3 items per commit: a prune stops inside a commit's
-/// entries and resumes on the next commit, while later commits write the same rows and keys
-/// (whose newer entries must survive the resumed prune).
+/// Two tables and a prune budget of 3 items per commit (at least; up to twice what the commit
+/// records): a prune stops inside a commit's entries and resumes on the next commit, while
+/// later commits write the same rows and keys (whose newer entries must survive the resumed
+/// prune). The count of prunes stopped by their budget shows that it happens (batch C review,
+/// finding 2).
 #[test]
 fn conflict_table_decides_like_p0_with_two_tables_and_small_prunes() {
     let variant = Variant {
@@ -318,10 +323,15 @@ fn conflict_table_decides_like_p0_with_two_tables_and_small_prunes() {
         "key conflicts: {}",
         counts.key_conflicts
     );
+    assert!(
+        counts.stopped_prunes > 0,
+        "prunes stopped by their budget: {}",
+        counts.stopped_prunes
+    );
 }
 
 /// Review finding 1: a bulk load (commits far above 512 writes) keeps the recent-change table
-/// bounded once GC advances the horizon: each commit prunes as many items as it records.
+/// bounded once GC advances the horizon: each commit prunes up to twice the entries it records.
 #[test]
 fn bulk_load_keeps_conflict_table_bounded() {
     const PER_COMMIT: i64 = 2_000;
@@ -357,8 +367,8 @@ fn bulk_load_keeps_conflict_table_bounded() {
 }
 
 /// Phase 30a item 9: with a unique ordered index a commit records one more entry per write
-/// (the tuple it takes), so a budget of two per write fell behind; the table prunes what it
-/// owes and stays under the same bound.
+/// (the tuple it takes), so a budget of two per write fell behind; a commit prunes twice the
+/// entries it records (tuples included) and the table stays under the same bound.
 #[test]
 fn bulk_load_with_a_unique_index_keeps_conflict_table_bounded() {
     const PER_COMMIT: i64 = 2_000;
@@ -396,6 +406,130 @@ fn bulk_load_with_a_unique_index_keeps_conflict_table_bounded() {
         let bound = 2 * usize::try_from(PER_COMMIT).unwrap();
         assert!(
             rows <= bound && keys <= bound,
+            "commit {commit}: {rows} rows, {keys} keys"
+        );
+    }
+}
+
+/// An engine with a large segment, the `items` table and `rows` rows inserted in commits of
+/// 5 000 without GC (the horizon stays below them), then a GC: every entry is prunable.
+fn engine_with_a_prunable_backlog(rows: i64) -> Engine {
+    let engine = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            durable: DurableConfig {
+                segment_size: 1 << 24,
+                phase_probe: None,
+                ..DurableConfig::default()
+            },
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    engine.create_table(items_table()).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    for start in (0..rows).step_by(5_000) {
+        let mut txn = engine.begin();
+        for key in start..rows.min(start + 5_000) {
+            txn.insert(ITEMS, row(&mut rng, key)).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    engine.gc();
+    assert_eq!(
+        engine.conflict_table_len().unwrap(),
+        (
+            usize::try_from(rows).unwrap(),
+            usize::try_from(rows).unwrap()
+        ),
+        "nothing pruned before the horizon moved"
+    );
+    engine
+}
+
+/// One single-row commit on `engine` after a GC; returns the entries it pruned (each removes
+/// one distinct row or key; the commit itself adds a row and a key above the horizon).
+fn single_row_commit_prunes(engine: &Engine, key: i64) -> usize {
+    let (rows, keys) = engine.conflict_table_len().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(2);
+    let mut txn = engine.begin();
+    txn.insert(ITEMS, row(&mut rng, key)).unwrap();
+    txn.commit().unwrap();
+    engine.gc();
+    let (after_rows, after_keys) = engine.conflict_table_len().unwrap();
+    rows + keys + 2 - after_rows - after_keys
+}
+
+/// Phase 30a batch C review, finding 1 (decision row 110): a commit's prune is proportional to
+/// its own size. A one-row commit after a backlog of 40 000 prunable entries prunes the batch
+/// (1 024), not the backlog, under the commit mutex.
+#[test]
+fn a_single_row_commit_after_a_backlog_prunes_at_most_the_batch() {
+    let engine = engine_with_a_prunable_backlog(20_000);
+    assert_eq!(single_row_commit_prunes(&engine, 20_000), 1_024);
+}
+
+/// Decision row 110: the backlog drains over the commits that follow, a batch per commit.
+#[test]
+fn a_prunable_backlog_drains_over_following_commits() {
+    let engine = engine_with_a_prunable_backlog(20_000);
+    let mut commits = 0;
+    while engine.conflict_table_len().unwrap() != (1, 1) {
+        let pruned = single_row_commit_prunes(&engine, 20_000 + commits);
+        assert!(pruned <= 1_024, "commit {commits} pruned {pruned}");
+        commits += 1;
+        assert!(commits <= 40, "40 000 entries drain in 40 commits");
+    }
+    assert_eq!(commits, 40);
+}
+
+/// Phase 30a item 9 (decision row 110): the budget counts the unique-index tuples a commit
+/// records. With three unique indexes each insert records five entries (a row, a key, three
+/// tuples), more than twice its two row-and-key entries, so a budget that left the tuples out
+/// would fall behind; the table stays at one commit's entries.
+#[test]
+fn bulk_load_with_three_unique_indexes_keeps_conflict_table_bounded() {
+    const PER_COMMIT: i64 = 1_000;
+    let engine = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            durable: DurableConfig {
+                segment_size: 1 << 22,
+                phase_probe: None,
+                ..DurableConfig::default()
+            },
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    engine.create_table(items_table()).unwrap();
+    let (category, value) = (ColumnId::new(1), ColumnId::new(2));
+    for (name, columns) in [
+        ("items_value", vec![value]),
+        ("items_category", vec![category]),
+        ("items_both", vec![category, value]),
+    ] {
+        engine
+            .create_ordered_index_empty(name, ITEMS, columns, true)
+            .unwrap();
+    }
+    for commit in 0..6 {
+        let mut txn = engine.begin();
+        for i in 0..PER_COMMIT {
+            let key = commit * PER_COMMIT + i;
+            let spec = RowSpec {
+                category: Arc::from(format!("c{key}")),
+                value: Some(f64::from(i32::try_from(key).unwrap())),
+                payload: None,
+            };
+            txn.insert(ITEMS, spec.to_row(key)).unwrap();
+        }
+        txn.commit().unwrap();
+        engine.gc();
+        let (rows, keys) = engine.conflict_table_len().unwrap();
+        let bound = 5 * usize::try_from(PER_COMMIT).unwrap();
+        assert!(
+            rows + keys <= bound,
             "commit {commit}: {rows} rows, {keys} keys"
         );
     }
