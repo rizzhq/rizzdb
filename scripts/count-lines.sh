@@ -7,8 +7,8 @@
 #   are reachable only through a `mod` under `cfg(test)` or `cfg(loom)`; and inline test
 #   modules, a column-0 `#[cfg(...)]` attribute that names `test` or `loom` as a word outside
 #   `not(...)` and outside string literals (so not `feature = "testing"`, not `not(test)`;
-#   further column-0 attributes may follow) then a column-0 `mod name {`, through the next
-#   column-0 `}`.
+#   further column-0 attributes may follow, also over several lines, `[` and `]` counted) then
+#   a column-0 `mod name {`, through the next column-0 `}`.
 # - support: the files in `support_files`, which Phase 29a gates behind the `testing` feature.
 #   They are listed from the start, so gating them moves nothing between classes.
 # - production: everything else.
@@ -20,12 +20,14 @@
 # - a listed test or support file that git does not track, or a tracked file missing from the
 #   working tree;
 # - a file under `crates/*/src` that looks like a test file (named `*tests.rs` or `*_loom.rs`,
-#   or under a `loom_*/` directory) and is not in `test_files`;
+#   under a `loom_*/` directory, or under the module directory of a file in `test_files`, such
+#   as `x_tests/y.rs` for `x_tests.rs`: a child module of a test module) and is not in
+#   `test_files`;
 # - a file where the number of test-gated inline modules (a `#[cfg(...)]` attribute as above at
 #   any indentation, then only attributes, comments or blank lines, then `mod name {`, outside a
 #   counted test module) differs from the number counted as test (an indented or
 #   comment-separated test module would otherwise count as production);
-# - a failure of `awk` or `git`.
+# - a failure of `awk` or `git` (the message names the step and, for `awk`, the file).
 #
 # Usage: scripts/count-lines.sh [--self-test]
 #   --self-test  runs the fixtures (a scratch git repository) and prints `count-lines: self-test ok`.
@@ -74,6 +76,14 @@ count_file() {
   awk '
     function code(line) { return line !~ /^[ \t]*$/ && line !~ /^[ \t]*\/\// }
     function skippable(line) { return line ~ /^[ \t]*$/ || line ~ /^[ \t]*\/\// || line ~ /^[ \t]*#\[/ }
+    # The `[` minus `]` of a line, at least 0 (an attribute over several lines is open while
+    # it is positive; brackets inside string literals are counted too).
+    function brackets(line,   o, c) {
+      o = gsub(/\[/, "[", line); c = gsub(/\]/, "]", line); return o > c ? o - c : 0
+    }
+    function bdelta(line,   o, c) {
+      o = gsub(/\[/, "[", line); c = gsub(/\]/, "]", line); return o - c
+    }
     # 1 when the line is a `#[cfg(...)]` attribute (any indentation) whose predicate names
     # `test` or `loom` as a word outside `not(...)` and outside string literals.
     function test_cfg(line,   c, m, r) {
@@ -101,13 +111,20 @@ count_file() {
         next
       }
       # The self-check: every test-gated inline module outside a counted one.
-      if (test_cfg($0)) cand = 1
+      if (test_cfg($0)) { cand = 1; copen = 0 }
+      else if (cand && copen > 0) { copen += bdelta($0); if (copen < 0) copen = 0 }
+      else if (cand && $0 ~ /^[ \t]*#\[/) copen = brackets($0)
       else if (cand && !skippable($0)) {
         if ($0 ~ /^[ \t]*(pub(\([^)]*\))? )?mod [A-Za-z_][A-Za-z0-9_]* *\{/) found++
         cand = 0
       }
       if (pending) {
-        if ($0 ~ /^#\[/) { held++; next }
+        if (open > 0) {
+          if (code($0)) held++
+          open += bdelta($0); if (open < 0) open = 0
+          next
+        }
+        if ($0 ~ /^#\[/) { held++; open = brackets($0); next }
         if ($0 ~ /^(pub(\([a-z]+\))? )?mod [A-Za-z_][A-Za-z0-9_]* *\{/) {
           inner += held + 1
           in_mod = ($0 !~ /\}[ \t]*$/)
@@ -118,7 +135,7 @@ count_file() {
         outer += held
         pending = 0
       }
-      if ($0 ~ /^#\[cfg\(/ && test_cfg($0)) { pending = 1; held = 1; next }
+      if ($0 ~ /^#\[cfg\(/ && test_cfg($0)) { pending = 1; held = 1; open = 0; next }
       if (code($0)) outer++
     }
     END {
@@ -135,7 +152,7 @@ count_file() {
 # Counts the tracked files of the repository in the current directory against `test_files`
 # and `support_files`; prints the table, or the errors on stderr and returns 1.
 count_tree() {
-  local listing file crate counts outer inner base rel
+  local listing file crate counts outer inner base rel dir status
   local -a files errors=()
   local -A tracked=() listed_test=() listed_support=() prod=() support=() tests=()
   local -a crates=()
@@ -151,9 +168,15 @@ count_tree() {
   for file in "${files[@]}"; do
     tracked[$file]=1
   done
+  local -a test_dirs=()
   for file in "${test_files[@]}"; do
     listed_test[$file]=1
     [ -n "${tracked[$file]+x}" ] || errors+=("listed test file is not tracked by git: $file")
+    if [[ "$file" == */mod.rs ]]; then
+      test_dirs+=("${file%/mod.rs}/")
+    else
+      test_dirs+=("${file%.rs}/")
+    fi
   done
   for file in "${support_files[@]}"; do
     listed_support[$file]=1
@@ -167,6 +190,13 @@ count_tree() {
       if [[ "$base" == *tests.rs || "$base" == *_loom.rs || "$rel" == */loom_*/* ]] &&
         [ -z "${listed_test[$file]+x}" ]; then
         errors+=("test file not in test_files: $file")
+      elif [ -z "${listed_test[$file]+x}" ]; then
+        for dir in "${test_dirs[@]}"; do
+          if [[ "$file" == "$dir"* ]]; then
+            errors+=("file under the module directory of a test file, not in test_files: $file")
+            break
+          fi
+        done
       fi
     fi
   done
@@ -184,7 +214,12 @@ count_tree() {
       support[$crate]=0
       tests[$crate]=0
     fi
-    counts="$(count_file "$file")" || return 1
+    status=0
+    counts="$(count_file "$file")" || status=$?
+    if [ "$status" -ne 0 ]; then
+      echo "count-lines: awk failed (status $status) counting $file" >&2
+      return 1
+    fi
     if ! [[ "$counts" =~ ^[0-9]+\ [0-9]+$ ]]; then
       echo "count-lines: unexpected awk output for $file: '$counts'" >&2
       return 1
@@ -304,6 +339,30 @@ EOF
   git -C "$tmp" add crates/a/src/separated.rs
   check "a comment-separated test module" 1 "crates/a/src/separated.rs: 1 test-gated inline module(s), 0 counted"
   git -C "$tmp" rm -q -f crates/a/src/separated.rs
+
+  printf '#[cfg(test)]\n#[allow(\n    dead_code,\n)]\nmod t {\n    fn t() {}\n}\n' >"$tmp/crates/a/src/attr.rs"
+  git -C "$tmp" add crates/a/src/attr.rs
+  check "a test module after a multi-line attribute" 0 "$(printf '%-14s %10d %10d %10d' total 14 1 22)"
+  printf 'fn p() {}\n#[cfg(test)]\n#[allow(\n    dead_code,\n)]\nfn helper() {}\n' >"$tmp/crates/a/src/attr.rs"
+  check "a multi-line attribute before a non-module item" 0 "$(printf '%-14s %10d %10d %10d' total 20 1 15)"
+  printf 'mod outer {\n    #[cfg(test)]\n    #[allow(\n        dead_code,\n    )]\n    mod tests {}\n}\n' >"$tmp/crates/a/src/attr.rs"
+  check "an indented test module after a multi-line attribute" 1 "crates/a/src/attr.rs: 1 test-gated inline module(s), 0 counted"
+  git -C "$tmp" rm -q -f crates/a/src/attr.rs
+
+  for name in listed_tests/child.rs listed_tests/deep/grandchild.rs; do
+    mkdir -p "$(dirname "$tmp/crates/a/src/$name")"
+    printf 'fn c() {}\n' >"$tmp/crates/a/src/$name"
+    git -C "$tmp" add "crates/a/src/$name"
+    check "unlisted child module $name of a test file" 1 "file under the module directory of a test file, not in test_files: crates/a/src/$name"
+    test_files=(crates/a/src/listed_tests.rs "crates/a/src/$name")
+    check "listed child module $name of a test file" 0 "$(printf '%-14s %10d %10d %10d' total 14 1 16)"
+    test_files=(crates/a/src/listed_tests.rs)
+    git -C "$tmp" rm -q -f "crates/a/src/$name"
+  done
+
+  awk() { return 2; }
+  check "a silent awk failure" 1 "awk failed (status 2) counting crates/a/src/lib.rs"
+  unset -f awk
 
   rm "$tmp/crates/a/src/support.rs"
   check "a tracked file missing from the working tree" 1 "tracked file missing from the working tree: crates/a/src/support.rs"
