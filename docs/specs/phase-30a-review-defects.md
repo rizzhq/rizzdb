@@ -309,9 +309,10 @@ commit holds its test; the log shows the test failing on the parent.
 | 20 | Two-sided pushdown | 36 | 20 / 25 | — | Implemented | `03d9a29` |
 | 21 | Help-flush test | 123 | 0 / 4 | — | Implemented | `d346d09` |
 | 22 | Online-index facet test | 122 | 0 / 0 | 17 | Implemented | `c1413dd` |
-| 23 | Paced-analytics test | 121 | 15 / 30 | — | Pending: the spec's change is in, the 5 % slot count fails 4 of 200 under load (log) | `07c0fa8` |
+| 23 | Paced-analytics test | 121 | 15 / 30 | — | Implemented in part: the pure slot function and its test are in; the 5 % slot count still fails 4 of 200 under load, and its cause (slots counted when a query ends, not by their scheduled time in the window) is harness accounting, moved to Phase 30b by row 110 | `07c0fa8` |
 | 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Implemented | `67d7457` |
 | 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Implemented | `241666d`, `3bba67d` |
+| 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Pending | |
 
 Expected net: about +240 production lines, +660 test lines.
 
@@ -328,6 +329,14 @@ defect out of P3 is the user's decision. Items 16 and 20 (a comment and a slow p
 move to P4 by a decision-log row if the phase runs over. If a fix needs a behaviour change
 this spec does not list, the item stops and the coordinator amends "Contract changes" (a
 logged contract change) or asks the user.
+
+### Amendment (2026-11-27, decision row 110)
+
+Item 9's budget is `max(batch, 2 × the entries this commit records)`, not `max(batch, owed)`:
+the batch C review measured the latter pruning a whole backlog under the commit mutex (539 ms
+for a one-row commit after 1 000 000 rows, release). Twice what the commit records keeps the
+table bounded in steady state, drains a backlog geometrically and keeps a commit's prune
+proportional to its own size. `owed` stays as the table's count.
 
 ## Outcome and retro
 

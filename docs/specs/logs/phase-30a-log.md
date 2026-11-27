@@ -591,3 +591,25 @@ the folded pushdown is always a superset (19 008 typed two-sided ranges match th
 | 9 | Nit | 3df3f45 | `facets.rs:268` comment gives the corrected-away reason | Fix. Fixed in `b0c1707` |
 | — | Obs | 5d0480a | `DuplicateKey` before `UniqueViolation` untested for `insert_as` | Add test. Added in `b076b94` |
 | — | Obs | 51e81c4 | `nexdb-lsm` `encoding.rs` `expect` on an invalid Decimal | Accepted: the type comes from a validated definition. Decision row 109 |
+
+### Batch C review (items 9, 10, 11, 15, 17, 18, 19), `ultra`, at 867af74
+
+Independent reviewer, own copy. Verdict: not ready as it stood — two major findings (items 9
+and 15), none blocking; items 10, 11, 17, 18, 19 do what the spec says. Item 19's claim held:
+no tie through the engine (reading of every root swap; the full default profile under tiny,
+column and both; a stress hunt of about 25 000 column scans per storage whose validation
+mutant does panic). 8 reverts, 23 mutants; 11 survive (3 equivalent).
+
+| # | Sev | Commit | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| 1 | Major | 62ca9c6 | The spec's budget `max(batch, owed)` prunes the whole backlog under the commit mutex: a one-row commit after a 1 000 000-row backlog takes 539 ms in release (0.52 ms before) | Spec amended (decision row 110): the budget is `max(batch, 2 × the entries this commit records)`; failing test first (a one-row commit after a backlog prunes at most the batch) |
+| 2 | Minor | 62ca9c6 | `TestHooks::conflict_prune_batch` inert; the small-prunes test no longer stops a prune inside a commit's entries; budget `usize::MAX` survives | Restored by finding 1's fix; a test that kills the `usize::MAX` mutant |
+| 3 | Major (debug) | 2f3f082 | The recheck panics "engine bug" where the contract is `SnapshotTooOld` (pin excluded between the entry read and `multi_get`) | Fix: `self.pin.check_live()?` before the panic; reviewer's repro as the failing test |
+| 4 | Minor | 2f3f082 | The test reads one row (recheck-first-row-only survives); `expected = "engine bug"` too wide | Two rows, the second one wrong; `expected = "names row"` |
+| 5 | Minor | dd1b570 | The due check is not repeated under `checkpoint_run` (a spurious task checkpoint after an explicit one, pre-existing); no test pins the mutex (step without `checkpoint_run` survives) | Fix: re-evaluate `checkpoint_due()` under the mutex, failing test first; that test pins the mutex |
+| 6 | Minor, pre-existing | — | A failed explicit `checkpoint()` leaves `checkpoint_wal_mark` advanced: the task runs no checkpoint although the WAL is over the threshold | New item 26 in this phase (decision row 110): restore the mark on error in `checkpoint_holding_run`; failing test first |
+| 7 | Minor | 5376a22 | The two-thread test detects the old code in about one run of eight; the skip in `make` is tested nowhere (two survivors) | A deterministic test of `make`'s skip that kills both |
+| 8 | Minor | a210ca6 | Nothing pins when `backing_off` is false (three survivors); the test would spin to its deadline on a regression | Tests for false (no registered index; `retry_at` past; boundary); a short deadline |
+| 9 | Minor | 66bb2f5 | Five forwarded `ApplySink` methods unpinned | A fault test that drops and builds an ordered index |
+| 10 | Nit | 867af74 | The assertion in `consume_group` has no firing test | Add one (a format-2 run offered twice) |
+| — | Obs | — | `async_and_sync_histories_recover_to_a_prefix` took 486 s once (a 60 s `stall_timeout` after a halted device, seed 10646864465736333409) | Line in suggestions |
