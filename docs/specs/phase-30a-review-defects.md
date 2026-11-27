@@ -311,6 +311,7 @@ commit holds its test; the log shows the test failing on the parent.
 | 22 | Online-index facet test | 122 | 0 / 0 | 17 | Pending | |
 | 23 | Paced-analytics test | 121 | 15 / 30 | — | Pending | |
 | 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Pending | |
+| 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Pending | |
 
 Expected net: about +240 production lines, +660 test lines.
 

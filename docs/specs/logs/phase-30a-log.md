@@ -365,3 +365,41 @@ loom, release.
 | 4 | nit | Five doc comments list the folders of the fused check without `select_i64` | Item 1 |
 | 5 | nit | Two guards in `select_i64` imply each other; appending to a non-empty `kept` is untested (mutant M21 survives) | Item 1: one guard; the append contract tested |
 | 6 | nit | The property test uses encoder-made chunks only; no test plants G7 or G12 at a dropped value; `decode_range`'s fast path has no G12 test of its own in `nexdb-lsm` | Item 1: the reviewer's planted-violation and structural tests |
+
+### Batch A review (items 1–5), `ultra`, at fc3a26a
+
+Independent reviewer, own copy, no access to the notes above. Verdict: no blocking finding;
+every fix's test fails on a revert. 26 reverts and mutants, 5 survive (one equivalent).
+
+| # | Sev | Commit | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| 1 | Major | 03d7648 | `create_dir_durable`: a failed or interrupted first attempt leaves the directory; the retry finds it existing and syncs nothing, so the entry may never be durable | Fix: `StdVfs::new` always syncs the parent of `dir`; failing test first (reviewer's `review_retry_after_a_failed_sync_syncs_nothing` shape) |
+| 2 | Minor | c268f22 | The create allow-list trusts names: a foreign file under an exact engine name in a data-less directory is removed | Not a defect: an exact engine name in a database directory is the engine's (spec item 2 wording). Decision row 109 |
+| 3 | Minor | b145cf2 | `remove_created`: manifest `create` failed, then `sync_dir` (or `exists`) fails → early return leaves seven data files without a manifest and without a crash; two mutants survive | Fix: the synced barrier is required only when a manifest may exist (its `remove` was needed); tests for both paths |
+| 4 | Minor | fc3a26a | Test gap: dropping `is_durable()` from the `finish` check survives | Add the reviewer's test |
+| 5 | Minor | ce5bc28 | `a_slice_after_a_tombstone_takes_the_select_path` passes with the select branch disabled | Fix the test so that it fails on that mutant (a test-visible count of select-path slices) |
+| 6 | Minor | c268f22 | `StdVfs::list` shows regular files only: a sub-directory or symlink does not refuse `create`; a refused directory gains `LOCK` | Accepted, nothing is deleted; line in suggestions. Decision row 109 |
+| 7 | Nit | fc3a26a | Misplaced doc comment in `recovery_v2.rs`; `Engine::open` `# Errors` | Fix |
+| 8 | Nit | 03d7648 | Parent-sync error reported as `create_dir` on `dir` | Fix with finding 1 (op name `sync_dir`, the parent's path) |
+| 9 | Nit | docs | ADR 0038/0040 amendments lack the `Amended:` header line and README note; `*.tmp` suggestion line missing; batch list omits item 1 | Fix |
+| 10 | Pre-existing | — | `open` removes every `*.tmp` and every `wal-spare-*` name; `create` and `open` disagree on a leftover | New item 25 in this phase (decision row 109) |
+
+### Batch B review (items 6, 7, 8, 13, 16, 20), `high`, at 03d9a29
+
+Independent reviewer, own copy. Verdict: accept, no blocking or major finding; no wrong result;
+the folded pushdown is always a superset (19 008 typed two-sided ranges match the model).
+5 reverts all fail the commits' tests; 21 mutants, 5 survive (one equivalent).
+
+| # | Sev | Commit | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| 1 | Minor | 51e81c4 | `Display for Decimal` indexes `POW10[scale]` for scale > 18 in release (`from_physical` builds it unchecked) | Fix, failing test first (release-visible: read the value back) |
+| 2 | Minor | 17cfd08 | `&[]` removed the loud check for internal bitmap code; six bare `[0]` sites in `index/read.rs` | Fix: `debug_assert!(!def.is_ordered())` in the constructors, `.first().expect(BITMAP)` at the sites |
+| 3 | Nit | 17cfd08 | `BitmapCond::column()` panics for a hand-built condition over an ordered index | Accepted: documented `# Panics`, planner-only caller. Decision row 109 |
+| 4 | Minor | 853f29f | The definition check clones and deep-compares on every `run` and after every `execute` planned | Fix: check in public `run` only (`execute` plans under the same snapshot) |
+| 5 | Nit | 853f29f | `SchemaChanged` doc/message describe only the writer case | Fix |
+| 6 | Nit | 853f29f | Comparing `.columns` only survives: no plain DROP COLUMN case; two scan kinds only | Add the reviewer's tests (drop-only; six scan kinds) |
+| 7 | Nit | 03d9a29 | Folding all columns survives the new tests; only `Float64` results | Add `id > 2 AND value > 1.0` forced to table columns; integer and decimal columns in the model test |
+| 8 | Nit | 51e81c4 | `avg_finish` invalid path untested for value | Pin `avg_finish(10, 2) == 5e-19` for scale 19 |
+| 9 | Nit | 3df3f45 | `facets.rs:268` comment gives the corrected-away reason | Fix |
+| — | Obs | 5d0480a | `DuplicateKey` before `UniqueViolation` untested for `insert_as` | Add test |
+| — | Obs | 51e81c4 | `nexdb-lsm` `encoding.rs` `expect` on an invalid Decimal | Accepted: the type comes from a validated definition. Decision row 109 |
