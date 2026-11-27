@@ -64,3 +64,7 @@ Every ADR was checked against the code on `main` and against later ADRs (P2 deci
 The body above is unchanged. What it says that is no longer true:
 
 - The dirty rule and the patch-name rule apply per index position, not per index, and a banded position compares band numbers, not values (ADR 0033 decision 6).
+
+### 2026-11-27, Phase 29b
+
+- `nexdb-txn`'s `index.rs` is split by ownership: the bitmap index's writer (the Context's `crates/nexdb-txn/src/index.rs:463`) is `IndexWriter` in `crates/nexdb-txn/src/index/writer.rs`, unchanged; the Context's `affected_by` (`index.rs:927`) had no function of that name before the split either, and the Phase 22 patch rule it describes is `IndexWriter::names_column` in the same file ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
