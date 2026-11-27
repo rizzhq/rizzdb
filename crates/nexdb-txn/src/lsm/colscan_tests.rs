@@ -617,6 +617,28 @@ fn tombstones_in_an_isolated_group_hide_rows() {
     assert_eq!(rows.len(), 20);
 }
 
+/// Phase 30a item 1 (review of `0766432`, finding 2): the puts after a tombstone are a local
+/// slice whose candidates are their whole put range (`n = R`) at positions one above their put
+/// indices, so a filter on the FOR slot `k` takes the select path (`select_i64`) there; the
+/// scan equals both oracles, at the snapshot with the tombstone and at the one before it.
+#[test]
+fn a_slice_after_a_tombstone_takes_the_select_path() {
+    let mut h = H::new(64, 64);
+    let seqs = h.insert(0..20);
+    let pin = ts(h.now);
+    h.commit(vec![delete(seqs[7])]);
+    h.flush();
+    // One run of the inserts and the tombstone (the pinned snapshot keeps both).
+    while h.f.lsm.compact_level0(Tree::Rows, &h.f.manifest).unwrap() {}
+    for (from, live) in [(0, 19), (3, 16), (12, 8)] {
+        let (rows, s) = counters(&h, ts(h.now), &KV, Some(&keys_from(from)), 1_000);
+        assert_eq!(rows.len(), live, "from {from}");
+        assert_eq!((s.groups_local, s.rows_merged), (1, 0), "from {from}");
+    }
+    assert_scans_equal(&h, ts(h.now));
+    assert_scans_equal(&h, pin);
+}
+
 /// R2-M3: a continued sequence (a hot row's 40 versions at `max_group_entries` 8) is merged
 /// across its groups at every snapshot, while the rows around it are sliced.
 #[test]
