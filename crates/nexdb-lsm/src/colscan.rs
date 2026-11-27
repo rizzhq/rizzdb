@@ -77,6 +77,22 @@ pub struct ColumnScanStats {
     pub scan: crate::scan_stats::ScanStats,
 }
 
+#[cfg(feature = "testing")]
+thread_local! {
+    /// [`select_slices`]'s count.
+    static SELECT_SLICES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// **Test only:** the slices whose filter the scans on the calling thread tested in
+/// `ValueChunk::select_i64`'s unpack loop (the select path of the filter step), since the
+/// thread started (batch A review of Phase 30a, finding 5).
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+#[must_use]
+pub fn select_slices() -> u64 {
+    SELECT_SLICES.with(std::cell::Cell::get)
+}
+
 /// The zone of table column `c` among a block's zones (every slot but Json is zoned).
 #[cfg(feature = "testing")]
 fn zone_of<'z>(specs: &[ColumnSpec], zones: Option<&'z [Zone]>, c: usize) -> Option<&'z Zone> {
@@ -828,6 +844,8 @@ impl LsmColumnScan {
                         })?;
                         self.stats.values_decoded += r.len() as u64;
                         self.stats.scan.filter_evaluations += r.len() as u64;
+                        #[cfg(feature = "testing")]
+                        SELECT_SLICES.with(|c| c.set(c.get() + 1));
                         filtered = Some((fk, Decoded::Kept(col)));
                     } else if 8 * n >= r.len() {
                         let col = self.decode_over(i, fk, vc, &r)?;
