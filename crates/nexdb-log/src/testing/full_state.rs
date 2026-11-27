@@ -11,7 +11,7 @@ use nexdb_core::{Error, Result, RowChunk, RowId, TableId};
 
 use crate::checkpoint::{CheckpointSource, Checkpointer};
 use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
-use crate::files::{FileId, FileKind, FileRef, corrupted, file_name};
+use crate::files::{FILE_ID_LEASE, FileId, FileKind, FileRef, corrupted, file_name};
 use crate::history::CatalogHistory;
 use crate::manifest::{
     DerivedState, FullStateEntry, ManifestV2, RepKey, SystemEntry, TableComponent,
@@ -400,7 +400,8 @@ pub struct FullRecovery {
 /// The full-state recovery driver of [`MirroredDurable`] (the steps of the Phase 13a spec with
 /// a [`FullStateTarget`]): plan, open, pre-replay lease, replay, re-persist through
 /// [`Checkpointer::write`] if anything was replayed, the tail was torn or the recovery was
-/// truncated, then [`finish`].
+/// truncated (after a torn tail, a lease extension if that write was a no-op and no manifest
+/// of this process is current: Phase 30a item 4), then [`finish`].
 ///
 /// # Errors
 ///
@@ -424,6 +425,15 @@ pub fn recover_full_state(
     let needed = replayed.replayed > 0 || replayed.torn_tail || replayed.truncated.is_some();
     let checkpointed = needed && checkpointer.write(&state)?;
     plan.report.checkpointed = checkpointed;
+    // Phase 30a item 4: after a torn tail a no-op write leaves the loaded manifest, which is
+    // not known durable; if a later crash lost it, recovery would fall back to an older one
+    // that needs the torn segment, by then not the last one and refused as corrupted. A lease
+    // extension installs the same state durably (`finish` requires it), as the engine's
+    // recovery always installs one.
+    let reinstalled = replayed.torn_tail && !checkpointer.is_durable();
+    if reinstalled {
+        checkpointer.extend_lease(FILE_ID_LEASE)?;
+    }
     mark(probe, Phase::RecoveryRepersist);
 
     checkpointer.set_probe(probe.cloned());
@@ -434,7 +444,7 @@ pub fn recover_full_state(
         &mut checkpointer,
         segment_size,
         false,
-        leased || checkpointed,
+        leased || checkpointed || reinstalled,
     )?;
     Ok(FullRecovery {
         meta: replayed.meta,

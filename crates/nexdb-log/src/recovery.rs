@@ -1082,12 +1082,13 @@ fn unused_k(names: &BTreeSet<String>, name: impl Fn(u64) -> Vec<String>) -> u64 
 ///
 /// A truncated recovery must leave the checkpointer's current manifest durable with every
 /// component at `visible_ts` (`min_replay_from ≥ visible_ts`): only then is no record of the
-/// quarantined segments still needed (code review of item 4).
+/// quarantined segments still needed (code review of item 4). So must a recovery of a torn
+/// tail (Phase 30a item 4), checked before the fresh segment is created.
 ///
 /// # Errors
 ///
-/// `Unsupported` for a truncated recovery whose current manifest is not durable at the
-/// recovered state; I/O errors of the side
+/// `Unsupported` for a truncated recovery or one of a torn tail whose current manifest is not
+/// durable at the recovered state; I/O errors of the side
 /// file, the renames and the fresh segment (cleanup errors are ignored: cleanup repeats later).
 pub fn finish(
     vfs: &Arc<dyn Vfs>,
@@ -1122,6 +1123,17 @@ pub fn finish(
     // the chosen manifest, whose lagging components still need their segments).
     let covered = checkpointer.is_durable()
         && checkpointer.current().min_replay_from() >= replayed.visible_ts;
+    // Phase 30a item 4: after a torn tail the fresh segment follows the torn one, which a
+    // replay from an older manifest would then refuse as corrupted (no longer the last); a
+    // loaded manifest is not known durable, so the recovered state must be in one this process
+    // made durable first.
+    if report.torn_tail && !covered {
+        return Err(Error::Unsupported {
+            message: "a recovery of a torn tail must install a manifest at the recovered state \
+                      before the next segment"
+                .to_owned(),
+        });
+    }
     if let Some(t) = &replayed.truncated {
         if !covered {
             // The quarantine drops records below `first_lost` too (they share its segment):
