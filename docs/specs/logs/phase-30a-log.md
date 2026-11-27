@@ -332,6 +332,93 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     whole workspace, bench build, each crate alone, the 200-run load rule, a crash campaign),
     `check-scripts.sh` (no script changed); shellcheck not run.
 
+- **2026-11-27, review fixes of batches A and B, and item 25 (implementer).** Local checks
+  only. Before each commit: `fmt`, both clippy lines, `check-disallowed.sh`, `nextest
+  --profile ci` (1 310 to 1 317 tests, all passed except
+  `eshop_paced_analytics_skips_above_its_capacity` in two runs, which passed alone each
+  time). Pre-fix failures were taken on the working tree with the test in place and the fix
+  absent; a test-gap row's mutant was applied by hand, its failure recorded, and removed.
+  - **Batch A, finding 1 and 8** (`86e5e70`). `create_dir_durable` syncs the parent of `path`
+    also when `path` exists, and returns `Io` itself: `create_dir` on `path`, or `sync_dir` on
+    the parent whose sync failed. Test `a_retry_after_a_failed_parent_sync_syncs_the_parent_again`
+    failed with `left: []`, `right: ["/tmp/nexdb-dir-retry-…/a"]`. Not covered: an ancestor
+    the failed first attempt created above the parent (`a` in `root/a/db` if the sync of
+    `root/a` failed) is not synced again by the retry; syncing every ancestor would open
+    directories that may not be readable (`0711` homes).
+  - **Batch A, finding 3** (`56bf01a`). The manifest's name joins `created` only after its
+    `create` succeeded (a failed `create` is removed best effort: at most an empty file, torn
+    for `open`), so `remove_created` requires the barrier only when a manifest may hold a
+    snapshot. An `append` that failed after `create` still requires it (it may have written
+    every byte). Tests: `a_backup_whose_manifest_was_never_created_removes_its_files` failed
+    with `sync true, exists false: left ["…04.run", …, "…11.run"]` (seven files; the `exists`
+    case alone the same); `a_manifest_removal_that_took_effect_counts_as_removed` (a `remove`
+    that takes effect, then fails). Mutants: no `exists` fallback fails the second (`left
+    [seven files]`); return on any barrier error fails the first. The reviewer's chaos test,
+    run once and not committed: no problem over 26 operations × 2 × 10 cleanup modes × 12
+    crashes; data files without a manifest remain only after a failed manifest `append` with a
+    failing cleanup sync (18 cases), which the invariant needs. ADR 0040 gains a dated entry.
+  - **Batch A, findings 4 and 7** (`9a7a1d4`). The reviewer's
+    `finish_refuses_a_torn_tail_covered_only_by_the_loaded_manifest`; with `covered`'s
+    `is_durable()` dropped it fails with `Ok(())`. The doc comment of
+    `stop_before_cannot_drop_a_record_a_component_holds` moved back to its test.
+  - **Batch A, finding 5** (`5f6b380`). The test never reached the select path: deleting
+    row 7 with its old put kept leaves a gap (`n = 19`, `R = 20`). It deletes row 0 now, so the
+    puts after the tombstone are the whole put range, and asserts one select-path slice per
+    scan through `nexdb_lsm::colscan::select_slices()` (a thread-local counter under `testing`
+    only). With the branch disabled: `left: 0`, `right: 1`.
+  - **Batch A, finding 9** (`a8f3bd1`). Header lines and index notes; the batch list names
+    item 1.
+  - **Item 25** (`241666d`, `3bba67d`). The engine's names of those shapes, from the code and
+    the specs: no current writer uses a `.tmp` name (item 2's list; Phase 13a writes id-named
+    files in place); the only `.tmp` name an engine ever wrote is the Phase 1 (P0)
+    checkpointer's `checkpoint-<ts:020>.ckpt.tmp` (Phase 1 spec, checkpointer step 1), which a
+    directory bootstrapped by such a binary may still hold beside its P0 checkpoints. The only
+    spare name is `SpareMaker`'s `wal-spare-<n:020>.spare`. `remove_leftovers` removes
+    `parse_checkpoint_name` names and `is_p0_temporary` names; `WalWriter::create_with`
+    removes `is_spare_name` names, the shape `create`'s allow-list already used (moved to
+    `wal.rs`). Test `open_removes_only_the_engine_s_own_leftovers` (`nexdb-log`
+    `tests/recovery_v2.rs`: both engine names removed; `notes.tmp`, `wal-spare-mine.txt`,
+    `checkpoint-3.ckpt.tmp`, `<1>.sys.tmp`, `wal-spare-7.spare`, `wal-spare-<n:020>.spare.tmp`
+    survive byte for byte) failed with `notes.tmp survives`, `left: None`; with only the
+    `.tmp` half fixed, `wal-spare-mine.txt survives`. `recovery_cleanup_removes_temporary_files`
+    expected `x.tmp` removed and now expects it kept; the recovered-checkpointer unit test
+    plants a P0 temporary name. `create` still refuses `checkpoint-<ts>.ckpt.tmp` (it is not
+    on its list: no `create` writes it), so `create` and `open` agree on spares and differ on
+    that one name. `3bba67d`: `SPARE_PREFIX`'s doc linked the private function (`cargo doc -D
+    warnings`). Lines: production +25 −14 with docs (about 10 code lines) against 15; tests
+    +53 −2 against 30.
+  - **Batch B, findings 1 and 8** (`9647219`). `Display for Decimal` is total: above 18 the
+    integer part is 0 (every `i64` is below `10^19`), the units zero-padded to the scale;
+    smaller than refusing in `from_physical`, which has no error path and would add a check to
+    every read. Test `a_decimal_of_a_scale_above_18_displays` failed with `index out of
+    bounds: the len is 19 but the index is 19` in `cargo test -p nexdb-core --lib` and with
+    `--release`; in release it also reads the value back through `from_physical`.
+    `avg_finish(10, 2) == 5e-19` for scale 19 is exact in debug and release (`10^19`, its
+    double and the one division are exact or correctly rounded); dropping the `10^s` factor
+    fails with `left: 5.0`.
+  - **Batch B, finding 2** (`f4ef605`). Test `bitmap_only_constructors_refuse_an_ordered_definition`
+    (debug only) failed without the asserts with ``called `Result::unwrap_err()` on an `Ok`
+    value: ()``. `IndexWriter::new` takes an `IndexShared`, so the test reaches it only through
+    the two constructors.
+  - **Batch B, findings 4 and 5** (`f401813`). The check is in `run`; `execute_traced` and its
+    fallback call `run_counted` without it. `Reader::table_def` returns an owned `TableDef`
+    (public trait), so `run` keeps its one clone. Message: "changed shape since the snapshot
+    or the plan".
+  - **Batch B, findings 6 and 7** (`31c1256`, trailer item 20 for both). Mutants: comparing
+    `.columns` only fails `a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column`
+    (`point: Ok([[Int64(1)]])`); folding every column's conjuncts fails
+    `a_two_sided_range_pushes_down_both_bounds` (lower `Excluded(Float64(1.0))` on `id`).
+    `two_sided_ranges_match_the_model_on_every_path` also runs `id` (8 points) and
+    `lines.price` (7 points), about 5 s.
+  - **Batch B, observation on `5d0480a`** (`b076b94`); swapping `insert_as`'s checks fails
+    with `left: Err(UniqueViolation { .. })`. **Finding 9** (`b0c1707`), comment only.
+  - **After the last code commit (`3bba67d`):** `cargo nextest run --workspace` 1 372 of
+    1 373 (the failure `eshop_paced_analytics_skips_above_its_capacity`, load-sensitive, item
+    23, passed alone); doctests; release clippy; both `cargo doc -D warnings` lines;
+    `check-bench-plain.sh`; the four crates alone; loom 43 of 43. Not run: the tiny and column
+    runs of the whole workspace, the 200-run load rule, a crash campaign; `check-scripts.sh`
+    (no script changed); shellcheck not run.
+
 ## Review log
 
 **Spec review, round 1 (coordinator, 2026-11-27).** Items 2 and 4 read against the code.
@@ -373,16 +460,16 @@ every fix's test fails on a revert. 26 reverts and mutants, 5 survive (one equiv
 
 | # | Sev | Commit | Finding | Resolution |
 | --- | --- | --- | --- | --- |
-| 1 | Major | 03d7648 | `create_dir_durable`: a failed or interrupted first attempt leaves the directory; the retry finds it existing and syncs nothing, so the entry may never be durable | Fix: `StdVfs::new` always syncs the parent of `dir`; failing test first (reviewer's `review_retry_after_a_failed_sync_syncs_nothing` shape) |
+| 1 | Major | 03d7648 | `create_dir_durable`: a failed or interrupted first attempt leaves the directory; the retry finds it existing and syncs nothing, so the entry may never be durable | Fix: `StdVfs::new` always syncs the parent of `dir`; failing test first (reviewer's `review_retry_after_a_failed_sync_syncs_nothing` shape). Fixed in `86e5e70` |
 | 2 | Minor | c268f22 | The create allow-list trusts names: a foreign file under an exact engine name in a data-less directory is removed | Not a defect: an exact engine name in a database directory is the engine's (spec item 2 wording). Decision row 109 |
-| 3 | Minor | b145cf2 | `remove_created`: manifest `create` failed, then `sync_dir` (or `exists`) fails → early return leaves seven data files without a manifest and without a crash; two mutants survive | Fix: the synced barrier is required only when a manifest may exist (its `remove` was needed); tests for both paths |
-| 4 | Minor | fc3a26a | Test gap: dropping `is_durable()` from the `finish` check survives | Add the reviewer's test |
-| 5 | Minor | ce5bc28 | `a_slice_after_a_tombstone_takes_the_select_path` passes with the select branch disabled | Fix the test so that it fails on that mutant (a test-visible count of select-path slices) |
+| 3 | Minor | b145cf2 | `remove_created`: manifest `create` failed, then `sync_dir` (or `exists`) fails → early return leaves seven data files without a manifest and without a crash; two mutants survive | Fix: the synced barrier is required only when a manifest may exist (its `remove` was needed); tests for both paths. Fixed in `56bf01a` (the manifest joins `created` only after its `create` succeeded) |
+| 4 | Minor | fc3a26a | Test gap: dropping `is_durable()` from the `finish` check survives | Add the reviewer's test. Added in `9a7a1d4` |
+| 5 | Minor | ce5bc28 | `a_slice_after_a_tombstone_takes_the_select_path` passes with the select branch disabled | Fix the test so that it fails on that mutant (a test-visible count of select-path slices). Fixed in `5f6b380` (the test never reached the path) |
 | 6 | Minor | c268f22 | `StdVfs::list` shows regular files only: a sub-directory or symlink does not refuse `create`; a refused directory gains `LOCK` | Accepted, nothing is deleted; line in suggestions. Decision row 109 |
-| 7 | Nit | fc3a26a | Misplaced doc comment in `recovery_v2.rs`; `Engine::open` `# Errors` | Fix |
-| 8 | Nit | 03d7648 | Parent-sync error reported as `create_dir` on `dir` | Fix with finding 1 (op name `sync_dir`, the parent's path) |
-| 9 | Nit | docs | ADR 0038/0040 amendments lack the `Amended:` header line and README note; `*.tmp` suggestion line missing; batch list omits item 1 | Fix |
-| 10 | Pre-existing | — | `open` removes every `*.tmp` and every `wal-spare-*` name; `create` and `open` disagree on a leftover | New item 25 in this phase (decision row 109) |
+| 7 | Nit | fc3a26a | Misplaced doc comment in `recovery_v2.rs`; `Engine::open` `# Errors` | Fix. Fixed in `9a7a1d4` |
+| 8 | Nit | 03d7648 | Parent-sync error reported as `create_dir` on `dir` | Fix with finding 1 (op name `sync_dir`, the parent's path). Fixed in `86e5e70` |
+| 9 | Nit | docs | ADR 0038/0040 amendments lack the `Amended:` header line and README note; `*.tmp` suggestion line missing; batch list omits item 1 | Fix. Fixed in `a8f3bd1` (the suggestion line was added in `2397c73`) |
+| 10 | Pre-existing | — | `open` removes every `*.tmp` and every `wal-spare-*` name; `create` and `open` disagree on a leftover | New item 25 in this phase (decision row 109). Fixed in `241666d`, `3bba67d` |
 
 ### Batch B review (items 6, 7, 8, 13, 16, 20), `high`, at 03d9a29
 
@@ -392,14 +479,14 @@ the folded pushdown is always a superset (19 008 typed two-sided ranges match th
 
 | # | Sev | Commit | Finding | Resolution |
 | --- | --- | --- | --- | --- |
-| 1 | Minor | 51e81c4 | `Display for Decimal` indexes `POW10[scale]` for scale > 18 in release (`from_physical` builds it unchecked) | Fix, failing test first (release-visible: read the value back) |
-| 2 | Minor | 17cfd08 | `&[]` removed the loud check for internal bitmap code; six bare `[0]` sites in `index/read.rs` | Fix: `debug_assert!(!def.is_ordered())` in the constructors, `.first().expect(BITMAP)` at the sites |
+| 1 | Minor | 51e81c4 | `Display for Decimal` indexes `POW10[scale]` for scale > 18 in release (`from_physical` builds it unchecked) | Fix, failing test first (release-visible: read the value back). Fixed in `9647219` |
+| 2 | Minor | 17cfd08 | `&[]` removed the loud check for internal bitmap code; six bare `[0]` sites in `index/read.rs` | Fix: `debug_assert!(!def.is_ordered())` in the constructors, `.first().expect(BITMAP)` at the sites. Fixed in `f4ef605` |
 | 3 | Nit | 17cfd08 | `BitmapCond::column()` panics for a hand-built condition over an ordered index | Accepted: documented `# Panics`, planner-only caller. Decision row 109 |
-| 4 | Minor | 853f29f | The definition check clones and deep-compares on every `run` and after every `execute` planned | Fix: check in public `run` only (`execute` plans under the same snapshot) |
-| 5 | Nit | 853f29f | `SchemaChanged` doc/message describe only the writer case | Fix |
-| 6 | Nit | 853f29f | Comparing `.columns` only survives: no plain DROP COLUMN case; two scan kinds only | Add the reviewer's tests (drop-only; six scan kinds) |
-| 7 | Nit | 03d9a29 | Folding all columns survives the new tests; only `Float64` results | Add `id > 2 AND value > 1.0` forced to table columns; integer and decimal columns in the model test |
-| 8 | Nit | 51e81c4 | `avg_finish` invalid path untested for value | Pin `avg_finish(10, 2) == 5e-19` for scale 19 |
-| 9 | Nit | 3df3f45 | `facets.rs:268` comment gives the corrected-away reason | Fix |
-| — | Obs | 5d0480a | `DuplicateKey` before `UniqueViolation` untested for `insert_as` | Add test |
+| 4 | Minor | 853f29f | The definition check clones and deep-compares on every `run` and after every `execute` planned | Fix: check in public `run` only (`execute` plans under the same snapshot). Fixed in `f401813` |
+| 5 | Nit | 853f29f | `SchemaChanged` doc/message describe only the writer case | Fix. Fixed in `f401813` |
+| 6 | Nit | 853f29f | Comparing `.columns` only survives: no plain DROP COLUMN case; two scan kinds only | Add the reviewer's tests (drop-only; six scan kinds). Added in `31c1256` |
+| 7 | Nit | 03d9a29 | Folding all columns survives the new tests; only `Float64` results | Add `id > 2 AND value > 1.0` forced to table columns; integer and decimal columns in the model test. Added in `31c1256` |
+| 8 | Nit | 51e81c4 | `avg_finish` invalid path untested for value | Pin `avg_finish(10, 2) == 5e-19` for scale 19. Pinned in `9647219` (exact in debug and release) |
+| 9 | Nit | 3df3f45 | `facets.rs:268` comment gives the corrected-away reason | Fix. Fixed in `b0c1707` |
+| — | Obs | 5d0480a | `DuplicateKey` before `UniqueViolation` untested for `insert_as` | Add test. Added in `b076b94` |
 | — | Obs | 51e81c4 | `nexdb-lsm` `encoding.rs` `expect` on an invalid Decimal | Accepted: the type comes from a validated definition. Decision row 109 |
