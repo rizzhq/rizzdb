@@ -61,8 +61,12 @@ Normalisations (each is a difference of location only):
 - Allocation ids (`allocN`, numbered in compilation order) are renamed per item by first use,
   and the item's allocation dumps sorted by the new names; a dump that holds only a string
   removed by the test-descriptor rule is dropped.
-- Paths: local paths (rustc prints them without the crate) get their crate's name, so a fold's
-  `view::X` and `nexdb_column::view::X` are one path. Then the old side's paths are mapped to
+- Paths: local paths (rustc prints them without the crate) get their crate's name, each side
+  by its own tree's root-level names (a module that leaves a crate still built, `scan_stats`
+  from `nexdb-txn` to `nexdb-lsm`, is local only on the old side), so a fold's `view::X` and
+  `nexdb_column::view::X` are one path. A call into a generic inherent `impl` outside its
+  type's module (`a::copy::<impl W<u8>>::c`) is spelled as rustc spells it inside
+  (`W::<u8>::c`). Then the old side's paths are mapped to
   the new tree. The path map is inferred from the two source trees (the module tree walked from
   each crate root through `mod` lines and `#[path]`): an item path present on both sides maps
   to itself; an old item whose path is gone maps to the new item of the same name and kind (in
@@ -102,7 +106,9 @@ another line is reported, not passed.
 
 Self-test: `--self-test` builds scratch cargo crates (a few seconds per case, run in parallel)
 and checks that a pure move with a `pub use` glob, a split `impl` block, an inline test module
-made a file and a crate folded into a module of another are EQUAL, and that the rebinding probes
+made a file, a crate folded into a module of another, a generic inherent `impl` moved to a
+child file and a root-level module (with tests) moved to another crate that is still built
+are EQUAL, and that the rebinding probes
 of the review (an import removed so that a glob supplies the name, one added over a glob, an
 item moved beside a private fn of the same name or into a file whose `use` differs, a test
 module's import replaced by `use super::*`), an orphan destination, a destination behind a
@@ -422,8 +428,9 @@ CLOSURE_RE = re.compile(r"\{(closure|coroutine|async block|async fn body|async c
 SPAN_RE = re.compile(r"(?<![\w./-])[\w./-]+\.rs:\d+:\d+(?:: \d+:\d+)?")
 TESTPATH_RE = re.compile(r"(?<![\w:'#])(?:[A-Za-z_]\w*::)*test::(?=(?:TestDescAndFn|TestDesc|"
                          r"StaticTestName|DynTestName|TestName|ShouldPanic|TestType|"
-                         r"StaticTestFn|StaticBenchFn|DynTestFn|DynBenchFn|assert_test_result|"
-                         r"test_main_static|test_main_static_abort|Bencher|RunIgnored)\b)")
+                         r"TestFn|StaticTestFn|StaticBenchFn|DynTestFn|DynBenchFn|"
+                         r"assert_test_result|test_main_static|test_main_static_abort|Bencher|"
+                         r"RunIgnored)\b)")
 SRCFILE_RE = re.compile(r'source_file: const ("(?:[^"\\]|\\.)*")')
 TESTNAME_RE = re.compile(r'StaticTestName\(const ("(?:[^"\\]|\\.)*")\)')
 LINECOL_RE = re.compile(r"\b(start_line|start_col|end_line|end_col): const \d+_usize")
@@ -586,6 +593,12 @@ def _inherent_calls(text):
             k += 1
         if split is not None:
             inner = f"<{inner[split + 5:]} as {inner[:split]}>"
+        else:
+            # A generic type is named with a turbofish in a path (`W::<u8>::c`), as rustc
+            # prints it when the block is in the type's module.
+            g = re.match(r"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*<", inner)
+            if g:
+                inner = inner[:g.end() - 1] + "::" + inner[g.end() - 1:]
         out += [text[pos:m.start()], inner]
         pos, n = i, n + 1
     out.append(text[pos:])
@@ -1076,10 +1089,12 @@ class Run:
                         items[s].append(it)
             if any(f.startswith(f"[{config}] build:") for f in self.failures):
                 continue
-            top = before.src.toplevel | after.src.toplevel
-            mapper_old = Mapper(top, quals, pmap, before.canon, before.files,
+            # Each side qualifies the root-level names of its own tree: a module that leaves a
+            # crate still built is local (`scan_stats::X`) only on the side that had it.
+            mapper_old = Mapper(before.src.toplevel, quals, pmap, before.canon, before.files,
                                 before.src.modules)
-            mapper_new = Mapper(top, quals, {}, after.canon, after.files, after.src.modules)
+            mapper_new = Mapper(after.src.toplevel, quals, {}, after.canon, after.files,
+                                after.src.modules)
             for s, mp, src in (("before", mapper_old, before.src), ("after", mapper_new,
                                                                     after.src)):
                 kept = []
@@ -1379,6 +1394,27 @@ TRAIT_BASE = dict(BASE, **{D + "lib.rs": "//! Demo.\n\npub mod a;\npub mod b;\np
 for _f in ("s1.rs", "s2.rs", "sync.rs"):
     del TRAIT_BASE[D + _f]
 
+# Finding 6b of the second code review: a generic inherent `impl` moved to a child file; the
+# caller in the type's module is printed `W::<u8>::c` before and `<impl W<u8>>::c` after.
+W_COPY = "impl<T: Copy> W<T> {\n    /// Copy.\n    pub fn c(&self) -> u32 {\n        1\n    }\n}\n\n"
+W_CALLER = "\n/// Calls `c`.\npub fn cc() -> u32 {\n    W(1u8).c()\n}\n"
+W_BASE = dict(BASE, **{D + "a.rs": A + W_CALLER})
+W_CHILD = "//! Copy.\n\nuse super::W;\n\n" + W_COPY.rstrip("\n") + "\n"
+# Finding 6a: a root-level module leaves a crate that is still built (`0bab2ae`: `scan_stats`
+# from `nexdb-txn` to `nexdb-lsm`); its local paths (`stats::k`) are crate-qualified by the
+# old side's own tree.
+STATS = ("//! Stats.\n\n/// K.\npub fn k() -> u32 {\n    4\n}\n\n/// Kk.\npub fn kk() -> u32 {\n"
+         "    k() + 1\n}\n\n/// Names.\npub const NAMES: [&str; 2] = [\"a\", \"b\"];\n\n"
+         "/// Name.\npub fn name(i: usize) -> &'static str {\n    NAMES[i]\n}\n\n#[cfg(test)]\n"
+         "mod tests {\n    #[test]\n    fn kk() {\n        assert_eq!(super::kk(), 5);\n    }\n}\n")
+STATS_TESTS = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn calls() {\n        assert_eq!(super::call(), 3);\n    }\n}\n"
+STATS_BASE = dict(FOLD_BASE, **{D + "stats.rs": STATS,
+                                D + "lib.rs": LIB + "\npub mod stats;\n" + STATS_TESTS})
+STATS_MOVE = {D + "stats.rs": None, "crates/zeta/src/stats.rs": STATS,
+              "crates/zeta/src/lib.rs": ZLIB.replace("pub mod inner;\n",
+                                                     "pub mod inner;\npub mod stats;\n"),
+              D + "lib.rs": LIB + "\npub use zeta::stats;\n" + STATS_TESTS}
+
 # (name, expected exit code, base (None: BASE), changed files, extra message lines)
 SELF_CASES = [
     ("pure_move_with_glob", 0, None,
@@ -1391,6 +1427,12 @@ SELF_CASES = [
     ("inline_tests_to_file", 0, None, {D + "a.rs": TESTS_PARENT, D + "a/tests.rs": TESTS_FILE},
      ""),
     ("crate_folded_into_module", 0, FOLD_BASE, FOLD, FOLD_TRAILER),
+    ("generic_impl_to_child", 0, W_BASE,
+     {D + "a.rs": (A + W_CALLER).replace(W_COPY, "").replace(
+         "use std::sync::atomic::*;\n", "use std::sync::atomic::*;\n\nmod copy;\n"),
+      D + "a/copy.rs": W_CHILD}, ""),
+    ("root_module_to_other_built_crate", 0, STATS_BASE, STATS_MOVE,
+     "Move-Rewrites: demo::stats::=zeta::stats::\n"),
     ("import_removed_glob_takes_over", 1,
      dict(BASE, **{D + "sync.rs": SYNC.replace("#[derive(Debug, Clone, Copy)]",
                                                "#[derive(Debug, Clone, Copy)]\n#[allow(dead_code)]")}),
