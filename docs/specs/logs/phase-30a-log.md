@@ -52,6 +52,33 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     always installs an edit (a `Checkpoint` op at least), and in recovery no LSM ticket keeps
     the WAL (`storage_started()` is false), so the engine's path is covered. The check was
     removed again by re-editing; no commit. Not fixed, for the coordinator.
+  - **Item 4, after decision-log row 108** (`fc3a26a`). The rule stays; the lax caller
+    changes. `finish` returns `Unsupported` ("a recovery of a torn tail must install a
+    manifest at the recovered state before the next segment") when `report.torn_tail` is set
+    and `covered` is false, before the next segment is created; `covered` is unchanged. The
+    full-state driver now calls `Checkpointer::extend_lease(FILE_ID_LEASE)` (the existing
+    public install that rolls a loaded manifest to one this process synced) when the tail is
+    torn and the checkpointer is not durable after its write, and passes that to `finish` as
+    a written manifest; `report.checkpointed` is unchanged. No new API. Why: a loaded manifest
+    is not known durable; if a later crash lost it, recovery would fall back to an older
+    manifest that needs the torn segment, by then not the last one and refused as corrupted.
+    Tests: `finish_refuses_a_torn_tail_its_manifest_does_not_cover` (fixture at 10 with a torn
+    tail, `plan` → lease → `replay` → `finish` without the write) failed before the fix with
+    `finish returned Ok; the next open: Err(WalCorrupted { file: "wal-00000000000000000015.log",
+    offset: 274, reason: "invalid frame" })`;
+    `a_full_state_recovery_of_a_torn_tail_with_nothing_replayed_makes_its_manifest_durable`
+    failed with `empty database: the manifest is not durable` (its second case, a fixture at
+    17, passed before too: replay bytes there make the pre-replay lease install). The four
+    tests that failed under the bare check pass with their assertions unchanged. The hazard
+    itself is not shown on the old driver: `SimVfs` cannot make a loaded manifest non-durable
+    in these fixtures (the fixture writer and `create` sync the manifest's bytes and the
+    directory, and `finish`'s fresh segment syncs the directory again), so no crash after the
+    first recovery loses it; only a hand-built directory with an older manifest beside an
+    unsynced newer one could, which would test the fixture more than the driver. Lines:
+    production +13 code lines in two files (+28 with comments and docs) against 5; tests +75
+    against 30. Checks: the per-push set (`nextest --profile ci` 1 292 of 1 292), then
+    `cargo nextest run -p nexdb-log -p nexdb-txn` (default profile) 927 of 927 (8 slow, run
+    beside the campaign) and `scripts/crash-campaign.sh 51` (seeds 51–100) 300 of 300, 618 s.
   - **Item 5** (`b145cf2`). The cleanup is a function `remove_created`. The barrier stops the
     cleanup only when the first name removed is the manifest (`parse_manifest_name`): when the
     backup failed before the manifest, no manifest can survive, so the data files are removed
