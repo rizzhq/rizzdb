@@ -1,5 +1,8 @@
-//! Lock-free readers: `impl TableReader`, the row scan, `impl ChunkSource`, the
-//! storage view and the schema snapshot.
+//! The read side of the LSM table: `impl TableReader`, the row scan, `impl ChunkSource` and
+//! the column-scan adapter, which read the published root (a column scan opens with one
+//! `schema` lock for the row-tree format); the schema snapshot and `schema()`, which takes the
+//! `schema` mutex; `storage_view`, which reads the published root and takes the `durability`
+//! mutex; and the merge-all scan hook (tests).
 
 use std::ops::Bound;
 
