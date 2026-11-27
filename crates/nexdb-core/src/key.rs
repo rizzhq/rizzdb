@@ -628,7 +628,7 @@ pub(crate) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_seed::proptest_config() })]
 
         /// `Key`'s `Ord` (eight-byte head first) is the byte order of its bytes.
         #[test]
@@ -898,7 +898,7 @@ pub(crate) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_seed::proptest_config() })]
 
         /// Phase 23 exit 2: entry byte order equals the order of `(tuple, RowId)` under
         /// `Value`'s order; a tuple prefix's encoding is a byte prefix of the entry; the entry

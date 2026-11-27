@@ -660,7 +660,7 @@ mod tests {
     use crate::record::{CatalogChange, CatalogRecord};
     use crate::sim::SimVfs;
     use nexdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, IndexDef, IndexId, Value};
-    use nexdb_model::seed::{for_each_seed, splitmix64};
+    use nexdb_seed::{for_each_seed, splitmix64};
     use proptest::prelude::*;
 
     fn table_def(id: u32) -> TableDef {
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// Table files round-trip; every truncation and every single-bit flip of the file
         /// fails the read with `CheckpointCorrupted`.

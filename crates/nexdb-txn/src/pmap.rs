@@ -739,7 +739,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
         /// `PMap` equals `BTreeMap` on random operation sequences, with the structural
         /// invariants checked after every operation (Phase 11 spec, test plan; exit

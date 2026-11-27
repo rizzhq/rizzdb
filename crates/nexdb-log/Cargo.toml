@@ -21,6 +21,7 @@ testing = []
 [dev-dependencies]
 nexdb-log = { path = ".", features = ["testing"] }
 nexdb-model.workspace = true
+nexdb-seed.workspace = true
 proptest.workspace = true
 stats_alloc = "0.1"
 

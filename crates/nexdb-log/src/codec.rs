@@ -1064,7 +1064,7 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         #[test]
         fn row_len_is_the_encoded_length(values in prop::collection::vec(value(), 0..6)) {
@@ -1831,7 +1831,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         #[test]
         fn decoding_bytes_after_a_valid_prefix_never_panics(

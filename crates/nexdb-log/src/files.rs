@@ -453,7 +453,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// System and table envelopes round-trip any body; every truncation and every
         /// single-bit flip is detected (`CheckpointCorrupted`).

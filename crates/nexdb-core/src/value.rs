@@ -312,7 +312,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         #[test]
         fn f64_order_consistent_with_eq_and_hash(a in any_f64(), b in any_f64()) {
@@ -398,7 +398,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         #[test]
         fn json_normalization_ignores_key_order_and_whitespace(

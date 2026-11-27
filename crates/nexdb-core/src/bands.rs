@@ -248,7 +248,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_seed::proptest_config() })]
         /// `band_of` equals a linear count of the bounds `≤ v`, for each bandable type.
         #[test]
         fn band_of_equals_a_linear_search(

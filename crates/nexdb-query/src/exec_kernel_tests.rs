@@ -210,7 +210,7 @@ fn rows_strategy() -> impl Strategy<Value = Vec<(Vec<R>, Option<Vec<bool>>)>> {
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 64,
-        ..nexdb_model::seed::proptest_config()
+        ..nexdb_seed::proptest_config()
     })]
 
     /// Exit 3, item A9: the typed kernel equals today's per-row fold for every shape: keys of

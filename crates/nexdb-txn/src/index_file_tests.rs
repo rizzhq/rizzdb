@@ -293,7 +293,7 @@ fn assert_round_trip(original: &WriterImage, loaded: &WriterImage) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
     /// Exit criterion 1 (index part), round trip: from random index histories (puts, deletes,
     /// prune installs at random horizons under pinned snapshots), every index's writer is

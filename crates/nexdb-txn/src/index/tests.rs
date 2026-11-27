@@ -681,7 +681,7 @@ fn dirty_inserts_count_rows_entering_d() {
 fn dirty_on_change_matches_a_model_on_every_storage() {
     use crate::RowStorage;
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
-        nexdb_model::seed::for_each_seed(4, |seed| {
+        nexdb_seed::for_each_seed(4, |seed| {
             dirty_on_change_history(storage, seed, false);
         });
     }
@@ -696,7 +696,7 @@ fn dirty_on_change_matches_a_model_on_every_storage() {
 fn dirty_on_change_by_band_matches_a_model_on_every_storage() {
     use crate::RowStorage;
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
-        nexdb_model::seed::for_each_seed(4, |seed| {
+        nexdb_seed::for_each_seed(4, |seed| {
             dirty_on_change_history(storage, seed, true);
         });
     }
@@ -912,7 +912,7 @@ fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) 
 fn two_positions_match_a_model_of_one_dirty_set_each() {
     use crate::RowStorage;
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
-        nexdb_model::seed::for_each_seed(4, |seed| two_position_history(storage, seed));
+        nexdb_seed::for_each_seed(4, |seed| two_position_history(storage, seed));
     }
 }
 

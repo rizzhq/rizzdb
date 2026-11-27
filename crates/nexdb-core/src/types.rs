@@ -1117,7 +1117,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         #[test]
         fn physical_round_trip((t, v) in typed_value()) {

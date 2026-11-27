@@ -353,7 +353,7 @@ mod tests {
         }
 
         proptest! {
-            #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+            #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_seed::proptest_config() })]
 
             /// Every bound kind × prefix length against a brute-force filter over the tuples,
             /// through `contains` and through `BTreeSet::range` on a non-empty range.
@@ -504,7 +504,7 @@ mod tests {
         }
 
         proptest! {
-            #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+            #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_seed::proptest_config() })]
 
             /// The byte range holds exactly the entries whose first `m` components equal the
             /// first entry's and whose component `m` is non-NULL and within the bounds.

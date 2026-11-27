@@ -1230,7 +1230,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
         /// Chunked scans (`scan_chunk` loops, `scan_key_range` chunks) at a pinned `T` equal
         /// the unchunked result while commits and GC at horizons `<= T` interleave between

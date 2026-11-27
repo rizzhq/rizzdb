@@ -958,7 +958,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// U1: a gather equals pushing the values (repeats and empty selections included);
         /// a `Dict` gather shares the dictionary.
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// Phase 25a item A6b: `append` of any range equals pushing its values, onto an empty
         /// or a non-empty target, NULL slots (with their junk payloads) included.
@@ -1147,7 +1147,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// Phase 25a item A10b: `DataType::i64_range` is exactly where
         /// `Value::try_from_physical` makes a value (the fused check's G12 without a `Value`).

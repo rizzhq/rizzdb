@@ -488,8 +488,7 @@ mod tests {
     #[test]
     fn typed_grouping_equals_generic_grouping() {
         use rand::{Rng, SeedableRng};
-        let mut rng =
-            rand_chacha::ChaCha8Rng::seed_from_u64(nexdb_model::seed::env_seed().unwrap_or(7));
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(nexdb_seed::env_seed().unwrap_or(7));
         let dict: Arc<[Arc<str>]> = (0..40).map(|i| Arc::from(format!("s{i:02}"))).collect();
         for _ in 0..300 {
             let n = rng.random_range(0..120);
@@ -618,7 +617,7 @@ mod tests {
     }
 
     proptest::proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// U6: the typed slot comparator equals `Value::cmp` on every pair of slots.
         #[test]

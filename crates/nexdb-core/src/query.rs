@@ -1054,7 +1054,7 @@ mod result_tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// U3: equality ignores batch boundaries, text's physical form and NULL payloads, and
         /// sees one changed cell, one extra row and other column names.

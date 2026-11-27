@@ -858,7 +858,7 @@ fn run_ops(h: &mut Harness, ops: &[Op]) {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 96, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 96, ..nexdb_seed::proptest_config() })]
 
     /// Reads equal the model at every `T ≥ H` through random freezes, flushes, compactions
     /// and horizons; the drop rules drop exactly what they allow.
@@ -898,7 +898,7 @@ fn deep_trees_read_equal_the_model_and_settle() {
     use std::cell::Cell;
     let config = ProptestConfig {
         cases: 32,
-        ..nexdb_model::seed::proptest_config()
+        ..nexdb_seed::proptest_config()
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let (cases, deep) = (Cell::new(0u32), Cell::new(0u32));
@@ -1651,7 +1651,7 @@ fn every_kind_occurs_in_random_histories() {
     // Deterministic coverage of the proptest's operations: merges, trivial moves, GC
     // rewrites, push-downs and intra-L0 merges (ADR 0037) all happen.
     use rand::{Rng, SeedableRng};
-    let seed = nexdb_model::seed::env_seed().unwrap_or(0x13b4);
+    let seed = nexdb_seed::env_seed().unwrap_or(0x13b4);
     eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run every_kind_occurs");
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let mut total: BTreeMap<String, u64> = BTreeMap::new();
@@ -1868,7 +1868,7 @@ fn intra_l0_output_is_one_run() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
     /// ADR 0037 rule 2 (spec exit 3, `intra_l0_merge_keeps_versions`): an intra-L0 merge of a
     /// random contiguous group of random level-0 runs (puts and tombstones, over older level-0

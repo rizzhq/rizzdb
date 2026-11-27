@@ -99,7 +99,7 @@ fn rows_strategy() -> impl Strategy<Value = Vec<Option<Row>>> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
     /// Arbitrary bytes, and valid blocks with a byte flipped and the CRC recomputed: decoding
     /// and every value access return `Ok` or `Err`, never panic.

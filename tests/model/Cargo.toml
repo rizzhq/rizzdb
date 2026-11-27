@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 nexdb-core.workspace = true
+nexdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
