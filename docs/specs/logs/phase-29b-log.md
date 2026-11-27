@@ -1374,6 +1374,45 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     single-crate checks with 0 warnings; `check-scripts.sh`. Not run: the crash campaign, the
     MIR check (no move commit in this batch).
 
+- **2026-11-27, the fixes for the code review of item 8** (the last table of the review log).
+  - **Row 1 (`a7b3e5b`).** `count-lines.sh`: an attribute line is read as a logical line,
+    joined with the lines that follow until its `[` and `]` balance, counted with string
+    literals (escapes honoured) and `//` comments stripped; the test-`cfg` check (counted
+    module and self-check) runs on the joined line, so a multi-line `cfg(all(test, …))` counts.
+    A file under a `tests/` directory below `src` that is not listed is an error naming it.
+    Six new self-test cases (`[` in an attribute string; `]` in a string of a multi-line
+    attribute; a multi-line `cfg` before a test module; an indented test module after one, an
+    error; `x/tests/mod.rs` and `tests/helper.rs` unlisted, errors); the HEAD classifier with
+    them added fails all six. **Totals 57 913 / 2 819 / 68 826, unchanged, and every file's
+    two counts equal the old script's.** Header comment updated.
+  - **Row 5, finding 4 (`6ef9451`).** The slot rule scans all of `crates/nexdb-lsm/src` with
+    the test-file exemption of nexdb-txn and nexdb-query (107 files, was 79; no hit). The
+    hand-pinned scope check is replaced by a check that each of the three directories exists.
+    Shown: a planted `.values()[0]` in `colscan.rs` and in `compact.rs` were both reported (the
+    old scope reported only the first); plants removed.
+  - **Row 5, findings 2 and 9 (`1695172`).** The docs of `ColumnScanInput` and
+    `ColumnScanInput::new` say what is enforced (private fields: no struct literal outside
+    `colscan`; `new` holds the root it hands to the closure) and what is not (that the closure
+    reads only that root). `MergeAllScan::new` is `pub(super)`; `LsmColumnScan::merge_all`'s
+    `# Errors` no longer links to it.
+  - **Row 5, finding 6: not done (stopped, as the brief required).** Both scans break a tie
+    of equal timestamps by source index: `LsmColumnScan::merge` with `consume`'s strict
+    `t > b` and `MergeAllScan::next_sequence` with `t > *bt`, so the first source in index
+    order (memtables first, active then frozen) wins when two sources hold the same sequence
+    at the same timestamp. The order is therefore not shown to be insignificant by the code
+    alone; it is only if no two sources can hold one `(sequence, ts)` with different contents.
+    The "newest first" docs of `ColumnScanInput` and `LsmRoot::column_scan_input` are
+    unchanged; the decision goes back to the coordinator.
+  - **Row 8 (`58ea375`).** ADR 0024's Phase 29b amendment: no per-use justification is
+    demanded any more (review, not a lint, guards new uses of the `Table` delegates and
+    `Table::lsm()`); `TableProbe::lsm`'s signature also names `LsmAuthority`, which is why it
+    is `#[doc(hidden)] pub`.
+  - **Checks on `58ea375`, local only:** fmt; clippy `--all-targets` and `--lib --bins`;
+    `check-disallowed.sh`; `check-scripts.sh` (shellcheck run); nextest `ci` 1 279 of 1 280
+    (`eshop_paced_analytics_skips_above_its_capacity` failed, passed alone); both `cargo doc`
+    builds with `-D warnings`; `check-bench-plain.sh`; `count-lines.sh`. Not run: the full
+    checks.
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26, code at `503c3b3`): not approvable; 3
