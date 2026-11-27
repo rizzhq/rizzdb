@@ -792,6 +792,53 @@ mod tests {
         assert_exact(&e, &b);
     }
 
+    /// Phase 30a item 17: after an attach overflow (`restart_after_overflow`: `retry_at` set,
+    /// no rebuild counted) `wait_for_index` without an executor waits for the backoff (clock
+    /// seam) and covers, instead of counting three idle steps and panicking. The real index
+    /// build has no `before_attach` hook, so the overflow's restart is called on the index's
+    /// control directly.
+    #[test]
+    fn wait_for_index_waits_out_the_backoff_of_an_attach_overflow() {
+        let clock = SimClock::new();
+        let e = engine(EngineConfig {
+            clock: clock.clone(),
+            rebuild_backoff: Duration::from_secs(10),
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
+            ..EngineConfig::default()
+        });
+        for k in 0..5 {
+            put(&e, k);
+        }
+        let (i, _) = e.create_index("by_k", A, ColumnId::ZERO).unwrap();
+        let state = e.index_state(i).unwrap();
+        let ctl = state.rep.control();
+        assert_eq!(ctl.lifecycle(), Lifecycle::Registered);
+        e.restart_after_overflow(ctl, ctl.epoch());
+        assert_eq!(ctl.rebuilds(), 0, "an overflow is not a failed attempt");
+        assert!(clock.now() < ctl.retry_at(), "backing off");
+        // The backoff passes on the clock seam while the caller waits (10 000 ticks).
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticker = {
+            let (clock, done) = (clock.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(Relaxed) {
+                    clock.advance(Duration::from_millis(1));
+                    std::thread::yield_now();
+                }
+            })
+        };
+        let covered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            e.wait_for_index(i, e.visible_ts(), Duration::from_secs(86_400))
+        }));
+        done.store(true, Relaxed);
+        ticker.join().unwrap();
+        assert!(covered.unwrap(), "covered after the backoff");
+        assert_eq!(ctl.lifecycle(), Lifecycle::Attached);
+    }
+
     /// A subscription that overflows during the build restarts it.
     #[test]
     fn a_subscription_overflow_restarts_the_build() {

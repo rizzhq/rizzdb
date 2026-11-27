@@ -319,12 +319,12 @@ impl EngineInner {
         }
     }
 
-    /// Whether `rep`'s next rebuild attempt waits for its backoff deadline.
+    /// Whether `rep`'s next rebuild attempt waits for its backoff deadline: a registered
+    /// representation whose `retry_at` is in the future, after a failed attempt or an attach
+    /// overflow (which counts no rebuild; Phase 30a item 17).
     fn backing_off(&self, rep: RepId) -> bool {
         let backoff = |ctl: &root::RepControl| {
-            ctl.lifecycle() == Lifecycle::Registered
-                && ctl.rebuilds() > 0
-                && self.clock().now() < ctl.retry_at()
+            ctl.lifecycle() == Lifecycle::Registered && self.clock().now() < ctl.retry_at()
         };
         let RepId::Index(i) = rep;
         self.index_state(i)
