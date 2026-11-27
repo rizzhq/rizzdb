@@ -46,7 +46,8 @@ RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p ne
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 scripts/check-bench-plain.sh                         # the measurement build (no `verify`) runs
-for p in nexdb-log nexdb-lsm nexdb-txn nexdb-model; do cargo check -p "$p" --all-targets; done   # each crate alone (warnings accepted)
+cargo check -p nexdb-log --all-targets && cargo check -p nexdb-lsm --all-targets \
+  && cargo check -p nexdb-txn --all-targets && cargo check -p nexdb-model --all-targets   # each crate alone (warnings accepted)
 NEXDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
 NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
 ```
