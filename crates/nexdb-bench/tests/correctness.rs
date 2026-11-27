@@ -19,6 +19,7 @@ fn covered(c: &Counters) -> bool {
         && c.index_answered.load(Relaxed) >= 10
         && c.historical.load(Relaxed) >= 10
         && c.checkpoints.load(Relaxed) >= 1
+        && c.rebuilds_requested.load(Relaxed) >= 2
         && c.oracle_rounds.load(Relaxed) >= 5
 }
 
@@ -35,8 +36,13 @@ fn workload_matches_the_shadow_oracle() {
         duration: std::time::Duration::from_secs(3),
         until: Some(covered),
         max_duration: std::time::Duration::from_secs(60),
-        rebuild_every: Some(std::time::Duration::from_millis(1_000)),
-        checkpoint_every: Some(std::time::Duration::from_millis(1_000)),
+        // Phase 30a item 24: counted triggers. A rebuild every second of wall time let a loaded
+        // host rebuild the index before it answered ten reads; now a rebuild follows four
+        // answered index reads, and a checkpoint every 500 commits.
+        rebuild_every: None,
+        rebuild_after_index_reads: Some(4),
+        checkpoint_every: None,
+        checkpoint_after_commits: Some(500),
         oracle_every: std::time::Duration::from_millis(300),
         ..WorkloadConfig::default()
     };

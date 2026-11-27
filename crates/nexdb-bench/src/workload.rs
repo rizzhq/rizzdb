@@ -40,8 +40,15 @@ pub struct WorkloadConfig {
     pub gc_every: Duration,
     /// Index rebuild period.
     pub rebuild_every: Option<Duration>,
+    /// Phase 30a item 24: a rebuild once the index answered this many forced reads since the
+    /// last rebuild (counted, so a loaded host cannot rebuild the index faster than it
+    /// answers); beside `rebuild_every`. `None` is off.
+    pub rebuild_after_index_reads: Option<usize>,
     /// Checkpoint period.
     pub checkpoint_every: Option<Duration>,
+    /// Phase 30a item 24: a checkpoint every this many commits; beside `checkpoint_every`.
+    /// `None` is off.
+    pub checkpoint_after_commits: Option<usize>,
     /// Run every reader query also through the applicable forced paths.
     pub cross_check: bool,
     /// Total commit attempts per second across writers (paced from intended start times);
@@ -65,7 +72,9 @@ impl Default for WorkloadConfig {
             max_duration: Duration::MAX,
             gc_every: Duration::from_millis(100),
             rebuild_every: Some(Duration::from_secs(60)),
+            rebuild_after_index_reads: None,
             checkpoint_every: Some(Duration::from_secs(30)),
+            checkpoint_after_commits: None,
             cross_check: true,
             commit_rate: None,
             rows_per_txn: (1, 10),
@@ -461,6 +470,8 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
             let mut history = engine.read_at(engine.visible_ts()).expect("pin");
             let (mut last_pin, mut last_rebuild, mut last_ckpt) =
                 (Instant::now(), Instant::now(), Instant::now());
+            // The counts at the last rebuild and checkpoint (the counted triggers).
+            let (mut reads_at_rebuild, mut commits_at_ckpt) = (0, 0);
             let mut last_oracle = Instant::now();
             let oracle_round = |shadow: &Mutex<Shadow>| {
                 let watermark = {
@@ -502,21 +513,31 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                     last_pin = Instant::now();
                 }
                 engine.gc();
+                let reads = counters.index_answered.load(Ordering::Relaxed);
                 if cfg
                     .rebuild_every
                     .is_some_and(|d| last_rebuild.elapsed() >= d)
+                    || cfg
+                        .rebuild_after_index_reads
+                        .is_some_and(|k| reads - reads_at_rebuild >= k)
                 {
                     engine.rebuild_index(INDEX);
                     counters.rebuilds_requested.fetch_add(1, Ordering::Relaxed);
                     last_rebuild = Instant::now();
+                    reads_at_rebuild = reads;
                 }
+                let commits = counters.commits.load(Ordering::Relaxed);
                 if cfg
                     .checkpoint_every
                     .is_some_and(|d| last_ckpt.elapsed() >= d)
+                    || cfg
+                        .checkpoint_after_commits
+                        .is_some_and(|n| commits - commits_at_ckpt >= n)
                 {
                     engine.checkpoint().expect("checkpoint");
                     counters.checkpoints.fetch_add(1, Ordering::Relaxed);
                     last_ckpt = Instant::now();
+                    commits_at_ckpt = commits;
                 }
             }
             drop(history);
