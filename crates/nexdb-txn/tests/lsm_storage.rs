@@ -1186,6 +1186,37 @@ fn an_explicit_checkpoint_before_the_task_takes_the_mutex_makes_it_undue() {
     );
 }
 
+/// Phase 30a item 26 (batch C review, finding 6): a failed explicit checkpoint restores the
+/// WAL mark its capture moved, so the volume rule stays due and the task runs the checkpoint.
+#[test]
+fn a_failed_explicit_checkpoint_leaves_the_task_due() {
+    let clock = SimClock::new();
+    let vfs = Arc::new(FailRuns::failing(SimVfs::new(28), ".sys"));
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    cfg.lsm.checkpoint_wal_bytes = 4_096;
+    let e = Engine::create(vfs.clone(), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    let start = e.wal_appended_bytes();
+    let mut k = 0;
+    while e.wal_appended_bytes() - start <= 4_096 {
+        insert(&e, t, k..k + 10); // the volume rule becomes due
+        k += 10;
+    }
+    vfs.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(e.checkpoint().is_err());
+    assert!(vfs.failed() > 0);
+    vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    e.maintain();
+    let stats = e.lsm_stats();
+    assert_eq!(
+        (stats.task_checkpoints, stats.task_checkpoint_failures),
+        (1, 0),
+        "the task runs the checkpoint the failed one did not"
+    );
+}
+
 /// Missing test of the review: the budget rule's help is cross-table: a commit to a small
 /// table stalled by another table's memtable (all memtables above the write buffer) freezes
 /// and flushes that other table, then commits.

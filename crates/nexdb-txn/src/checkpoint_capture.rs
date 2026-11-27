@@ -140,7 +140,9 @@ impl EngineInner {
     }
 
     /// [`Self::checkpoint`] with the checkpoint-run mutex held (asserted in debug builds:
-    /// the mutex is held, by this caller since it is not reentrant).
+    /// the mutex is held, by this caller since it is not reentrant). A failed run restores the
+    /// WAL mark its capture moved, so the checkpoint task's volume rule stays due (Phase 30a
+    /// item 26; the mutex keeps any other capture from moving the mark meanwhile).
     pub(crate) fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
         debug_assert!(
             matches!(
@@ -149,6 +151,19 @@ impl EngineInner {
             ),
             "a checkpoint runs with the checkpoint-run mutex held"
         );
+        let mark = self
+            .checkpoint_wal_mark
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let result = self.checkpoint_run_held(kind);
+        if result.is_err() {
+            self.checkpoint_wal_mark
+                .store(mark, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// [`Self::checkpoint_holding_run`] without the WAL mark's restore.
+    fn checkpoint_run_held(&self, kind: CheckpointKind) -> Result<()> {
         let capture = self.capture_checkpoint(kind)?;
         {
             let (mut manifest, _rank) = lock_manifest(&self.manifest);

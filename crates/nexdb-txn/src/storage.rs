@@ -598,10 +598,10 @@ impl EngineInner {
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         #[cfg(feature = "testing")]
         self.run_checkpoint_step_probe();
-        // Phase 30a item 11: the WAL mark is loaded, the checkpoint run and the mark restored
-        // under the checkpoint-run mutex, so a checkpoint that ran before this step took it is
-        // never undone by the restore (the rank `checkpoint()` takes it at, inside the close
-        // gate as before).
+        // Phase 30a item 11: the checkpoint runs, and a failed run restores the WAL mark
+        // (`checkpoint_holding_run`, item 26), under the checkpoint-run mutex, so a checkpoint
+        // that ran before this step took it is never undone by the restore (the rank
+        // `checkpoint()` takes it at, inside the close gate as before).
         let _rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint_run
@@ -612,7 +612,6 @@ impl EngineInner {
         if !requested && !self.checkpoint_due() {
             return Step::Idle;
         }
-        let mark = self.checkpoint_wal_mark.load(RELAXED);
         match self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain) {
             Ok(()) => {
                 counters.task_checkpoints.fetch_add(1, RELAXED);
@@ -625,9 +624,8 @@ impl EngineInner {
             }
             Err(_) => {
                 counters.task_checkpoint_failures.fetch_add(1, RELAXED);
-                // The failed capture moved the WAL mark: restore it, so the volume rule
-                // stays due (retried after the backoff).
-                self.checkpoint_wal_mark.store(mark, RELAXED);
+                // The failed run restored the WAL mark: the volume rule stays due (retried
+                // after the backoff).
                 if requested {
                     counters
                         .checkpoint_requested
