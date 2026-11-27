@@ -802,6 +802,79 @@ fn a_bitmap_condition_over_an_ordered_index_is_an_error() {
     }
 }
 
+/// Phase 30a item 16: `Float64` equality and order agree across the layers. `F64::new`
+/// stores `-0.0` as `0.0` and every NaN as one NaN, the greatest non-NULL value of the total
+/// order, so `= -0.0` finds a stored `0.0`, `= NaN` finds NaN, `> +inf` returns the NaN rows,
+/// and NULL matches no comparison: on the row path, an ordered index on `value`, the
+/// table-columns scan and the model's evaluator, on each storage.
+#[test]
+fn float_equality_and_order_agree_across_paths() {
+    let ids = |r: nexdb_query::ResultSet| -> Vec<i64> {
+        let mut ids: Vec<i64> = r
+            .to_rows()
+            .into_iter()
+            .map(|row| match row[0] {
+                Value::Int64(id) => id,
+                ref v => panic!("{v:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let q = |f| Query::table("items").filter(f).select(["id"]);
+    let (inf, nan) = (f64::INFINITY, f64::NAN);
+    // (filter, ids, whether the ordered index answers it: not a NULL literal or `<>`).
+    let cases = [
+        (col("value").eq(lit(-0.0)), vec![4, 7], true),
+        (col("value").eq(lit(0.0)), vec![4, 7], true),
+        (col("value").eq(lit(nan)), vec![3], true),
+        (col("value").gt(lit(inf)), vec![3], true),
+        (col("value").ge(lit(nan)), vec![3], true),
+        (col("value").lt(lit(nan)), vec![1, 4, 5, 6, 7], true),
+        (col("value").le(lit(-0.0)), vec![4, 7], true),
+        (col("value").gt(lit(-0.0)), vec![1, 3, 5, 6], true),
+        (col("value").ge(lit(-inf)), vec![1, 3, 4, 5, 6, 7], true),
+        (col("value").lt(lit(inf)), vec![1, 4, 5, 6, 7], true),
+        (col("value").eq(lit(Value::Null)), vec![], false),
+        (col("value").ne(lit(nan)), vec![1, 4, 5, 6, 7], false),
+    ];
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        let e = engine_with(EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        });
+        let mut tx = e.begin();
+        tx.insert(T, row(7, "toys", Some(0.0))).unwrap();
+        tx.commit().unwrap();
+        let (ordered, _) = e
+            .create_ordered_index("items_value", T, vec![ColumnId::new(2)], false)
+            .unwrap();
+        e.wait_index_ready(ordered, WAIT).unwrap();
+        let tx = e.begin();
+        for (filter, expected, indexed) in &cases {
+            let q = q(filter.clone());
+            assert_eq!(
+                ids(execute(&tx, &q).unwrap()),
+                *expected,
+                "{storage:?} {q:?}"
+            );
+            // Auto, row, table-columns and (for a usable conjunct) the ordered index on
+            // `value`, each against the model's evaluator.
+            let answered = check_all_paths(&tx, &q);
+            assert_eq!(answered, if *indexed { 4 } else { 3 }, "{storage:?} {q:?}");
+            if *indexed {
+                let forced = q.clone().force_access_path(AccessPath::Index);
+                let text = explain(&tx, &forced).unwrap().to_string();
+                assert!(text.contains("OrderedIndex items_value"), "{text}");
+            }
+        }
+    }
+}
+
 /// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
 /// Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
 fn typed_engine() -> (Engine, TableId) {
