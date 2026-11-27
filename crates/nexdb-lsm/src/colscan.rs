@@ -78,11 +78,7 @@ pub struct ColumnScanStats {
 
 /// The zone of table column `c` among a block's zones (every slot but Json is zoned).
 #[cfg(feature = "testing")]
-pub(super) fn zone_of<'z>(
-    specs: &[ColumnSpec],
-    zones: Option<&'z [Zone]>,
-    c: usize,
-) -> Option<&'z Zone> {
+fn zone_of<'z>(specs: &[ColumnSpec], zones: Option<&'z [Zone]>, c: usize) -> Option<&'z Zone> {
     let zones = zones?;
     if !crate::colblock::zoned(specs[c].data_type) {
         return None;
@@ -94,7 +90,7 @@ pub(super) fn zone_of<'z>(
     zones.get(k)
 }
 
-pub(super) fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error {
+fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error {
     nexdb_core::Error::StorageCorrupted {
         file: handle.name().to_owned(),
         offset: 0,
@@ -104,15 +100,33 @@ pub(super) fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_c
 
 /// What a scan reads: the sources of one published root, and what keeps its runs (Phase 29b,
 /// cut C2). The sources must be one root's, so that the scan reads one snapshot (README
-/// invariant 1).
+/// invariant 1): the fields are private, and [`ColumnScanInput::new`] reads the sources from
+/// the root it holds.
 pub struct ColumnScanInput {
     /// Held for the scan's life: the runs are not retired while the scan reads them (README
     /// invariant 6). The first field of the scan too, so it drops before the sources.
-    pub hold: Box<dyn Send>,
+    hold: Box<dyn Send>,
     /// The memtables' row roots: the active memtable, then the frozen ones, newest first.
-    pub mems: Vec<DeltaRoot>,
+    mems: Vec<DeltaRoot>,
     /// The version whose row runs the scan reads.
-    pub version: Arc<Version>,
+    version: Arc<Version>,
+}
+
+impl ColumnScanInput {
+    /// The input of the published root `root`: `sources` reads from it the memtables' row
+    /// roots (the active memtable, then the frozen ones, newest first) and the version; the
+    /// input then holds `root`.
+    pub fn new<R: Send + 'static>(
+        root: R,
+        sources: impl FnOnce(&R) -> (Vec<DeltaRoot>, Arc<Version>),
+    ) -> Self {
+        let (mems, version) = sources(&root);
+        Self {
+            hold: Box::new(root),
+            mems,
+            version,
+        }
+    }
 }
 
 /// One chunk of a column scan (Phase 29b, cut C3): what the engine's `ChunkedRead` returns,
