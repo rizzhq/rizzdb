@@ -778,8 +778,10 @@ fn eshop_paced_analytics_runs_at_its_rate() {
 
 /// Phase 25 (item A0; review L2): far above the thread's capacity, a paced analytics thread
 /// skips slots instead of bursting: the queries and the skipped slots together are the window's
-/// slots (rate × window), some are skipped, and a query's latency from its scheduled start is
-/// its service time (it starts at the next slot after the previous one ended).
+/// slots (rate × window), and some are skipped. That a query starts at the next slot after the
+/// previous one ended (its latency from the scheduled start is its service time) is the slot
+/// arithmetic's unit test (`the_paced_analytics_slots_skip_instead_of_bursting`, Phase 30a
+/// item 23): measured here, it was the host's wake-up latency.
 #[test]
 fn eshop_paced_analytics_skips_above_its_capacity() {
     let engine = engine();
@@ -812,12 +814,6 @@ fn eshop_paced_analytics_skips_above_its_capacity() {
         report.analytics_skipped
     );
     assert!(report.analytics_skipped > 0);
-    assert!(
-        st.latency[0] <= st.service[0] + std::time::Duration::from_millis(1),
-        "latency p50 {:?} against service p50 {:?}",
-        st.latency[0],
-        st.service[0]
-    );
 }
 
 /// Review of Phase 24b items 9–10 (L4): the bands' bounds, pinned by hand. Six products of
