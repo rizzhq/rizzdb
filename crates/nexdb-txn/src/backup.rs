@@ -19,7 +19,8 @@
 //!    then `dest.sync_dir()`. Until then `dest` has no valid manifest (`open`:
 //!    `ManifestMissing`).
 //! 7. The hold drops. On an error the hold drops and the files this backup created in `dest`
-//!    are removed (best effort): the manifest first, synced, then the data files.
+//!    are removed (best effort): the manifest first, synced, then the data files; if the
+//!    manifest's removal or that sync fails, nothing else (Phase 30a item 5).
 //!
 //! The backup syncs `dest`'s own entries; `dest`'s entry in its parent directory is made
 //! durable when `dest` is created: `StdVfs::new` syncs the parent of each directory it creates
@@ -30,7 +31,7 @@
 use std::collections::HashSet;
 
 use nexdb_core::{Error, Result, Timestamp};
-use nexdb_log::checkpoint::manifest_name;
+use nexdb_log::checkpoint::{manifest_name, parse_manifest_name};
 use nexdb_log::files::{FileId, corrupted, file_name};
 use nexdb_log::wal::list_segments;
 use nexdb_log::{LOCK_FILE, Vfs};
@@ -93,7 +94,10 @@ impl EngineInner {
     /// **An interrupted backup** (a crash or a halt before the manifest's write) leaves a
     /// directory without a manifest: `Engine::open` refuses it with `ManifestMissing`, and a new
     /// backup into it with `DatabaseExists`. Delete such a directory. A backup that fails
-    /// without a crash removes the files it created.
+    /// without a crash removes the files it created, the manifest first; if the manifest's
+    /// removal or the `sync_dir` after it fails, it removes nothing else (Phase 30a item 5), so
+    /// a failed backup may then leave a complete backup behind (it opens) or, after a crash,
+    /// a directory without a manifest.
     ///
     /// # Errors
     ///
@@ -120,18 +124,7 @@ impl EngineInner {
         let BackupOptions {} = options;
         let result = self.backup_into(&*dest, &mut created);
         if result.is_err() {
-            // Best effort (a halted or crashed `dest` keeps them: an interrupted backup). The
-            // manifest goes first and its removal is synced before any data file goes, so a
-            // crash during this cleanup never leaves a manifest without its files.
-            let mut names = created.iter().rev();
-            if let Some(last) = names.next() {
-                let _ = dest.remove(last);
-                let _ = dest.sync_dir();
-            }
-            for name in names {
-                let _ = dest.remove(name);
-            }
-            let _ = dest.sync_dir();
+            remove_created(&*dest, &created);
         }
         result
     }
@@ -256,4 +249,31 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
+}
+
+/// The cleanup of a failed backup: removes the files it created in `dest`, newest first (best
+/// effort; a halted or crashed `dest` keeps them: an interrupted backup). The manifest, if it
+/// was created, goes first and its removal is synced before any data file goes, so a crash
+/// during this cleanup never leaves a manifest without its files. If that removal or its
+/// `sync_dir` fails (Phase 30a item 5), nothing else is removed: the manifest may survive, so
+/// its files stay, and `dest` may then hold a complete backup.
+fn remove_created(dest: &dyn Vfs, created: &[String]) {
+    let mut names = created.iter().rev();
+    if let Some(last) = names.next() {
+        // A name that is not there (its `create` failed) counts as removed.
+        let barrier = dest
+            .remove(last)
+            .or_else(|e| match dest.exists(last) {
+                Ok(false) => Ok(()),
+                _ => Err(e),
+            })
+            .and_then(|()| dest.sync_dir());
+        if barrier.is_err() && parse_manifest_name(last).is_some() {
+            return;
+        }
+    }
+    for name in names {
+        let _ = dest.remove(name);
+    }
+    let _ = dest.sync_dir();
 }

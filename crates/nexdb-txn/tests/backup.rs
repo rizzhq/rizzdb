@@ -460,6 +460,134 @@ fn interrupted_backup_is_named() {
     assert_eq!(keys(&restored, t).len(), 120);
 }
 
+/// A `dest` over a `SimVfs` (Phase 30a item 5): once the backup has created its manifest,
+/// `dest.sync_dir` fails (the first call only, or every later one), and with `fail_remove` the
+/// manifest's `remove` fails.
+struct FailingDest {
+    sim: SimVfs,
+    fail_remove: bool,
+    fail_every_sync: bool,
+    manifest_created: AtomicBool,
+    failed_syncs: AtomicU64,
+}
+
+impl FailingDest {
+    fn new(sim: &SimVfs, fail_remove: bool, fail_every_sync: bool) -> Self {
+        Self {
+            sim: sim.clone(),
+            fail_remove,
+            fail_every_sync,
+            manifest_created: AtomicBool::new(false),
+            failed_syncs: AtomicU64::new(0),
+        }
+    }
+}
+
+fn injected(op: &'static str, name: &str) -> Error {
+    Error::Io {
+        op,
+        file: name.to_owned(),
+        message: "injected".to_owned(),
+    }
+}
+
+impl Vfs for FailingDest {
+    fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        if name.starts_with("MANIFEST-") {
+            self.manifest_created.store(true, SeqCst);
+        }
+        self.sim.create(name)
+    }
+    fn open(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        self.sim.open(name)
+    }
+    fn list(&self) -> nexdb_core::Result<Vec<String>> {
+        self.sim.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> nexdb_core::Result<()> {
+        self.sim.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> nexdb_core::Result<()> {
+        if self.fail_remove && name.starts_with("MANIFEST-") {
+            return Err(injected("remove", name));
+        }
+        self.sim.remove(name)
+    }
+    fn sync_dir(&self) -> nexdb_core::Result<()> {
+        if self.manifest_created.load(SeqCst)
+            && (self.fail_every_sync || self.failed_syncs.load(SeqCst) == 0)
+        {
+            self.failed_syncs.fetch_add(1, SeqCst);
+            return Err(injected("sync_dir", ""));
+        }
+        self.sim.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.sim.random_u64()
+    }
+    fn lock(&self) -> nexdb_core::Result<Box<dyn nexdb_log::VfsLock>> {
+        self.sim.lock()
+    }
+    fn exists(&self, name: &str) -> nexdb_core::Result<bool> {
+        self.sim.exists(name)
+    }
+    fn export(
+        &self,
+        name: &str,
+        len: u64,
+        dest: &dyn nexdb_log::Vfs,
+        to: &str,
+    ) -> nexdb_core::Result<u64> {
+        self.sim.export(name, len, dest, to)
+    }
+}
+
+/// Whether `vfs` holds a valid manifest.
+fn holds_manifest(vfs: &SimVfs) -> bool {
+    nexdb_log::checkpoint::newest_valid_manifest(vfs, &vfs.list().unwrap())
+        .unwrap()
+        .is_some()
+}
+
+/// Phase 30a item 5: the manifest's `sync_dir` fails and so does its removal in the cleanup.
+/// The cleanup then removes nothing else: the destination still holds the manifest, and it
+/// opens to the source's state (a complete backup left behind).
+#[test]
+fn a_backup_whose_manifest_cannot_be_removed_leaves_its_files() {
+    let (_vfs, e, t) = quiet(24, 120);
+    let sim = SimVfs::new(25);
+    let dest = FailingDest::new(&sim, true, false);
+    assert!(e.backup(Arc::new(dest), BackupOptions::default()).is_err());
+    assert!(holds_manifest(&sim), "the manifest stays");
+    let restored = Engine::open(shared(&sim), config()).unwrap();
+    assert_eq!(restored.visible_ts(), e.visible_ts());
+    assert_eq!(keys(&restored, t).len(), 120);
+}
+
+/// Phase 30a item 5: the manifest is removed but every `sync_dir` from the manifest's on fails,
+/// then a crash: whichever directory operations survive, a destination that holds a manifest
+/// opens to the source's state (200 seeds).
+#[test]
+fn a_backup_cleanup_whose_barrier_fails_never_leaves_a_manifest_without_its_files() {
+    let (_vfs, e, t) = quiet(26, 120);
+    let sim = SimVfs::new(27);
+    let dest = FailingDest::new(&sim, false, true);
+    assert!(e.backup(Arc::new(dest), BackupOptions::default()).is_err());
+    let mut with_manifest = 0;
+    for seed in 0..200 {
+        let crashed = sim.crash(seed);
+        if !holds_manifest(&crashed) {
+            continue;
+        }
+        with_manifest += 1;
+        let restored = Engine::open(shared(&crashed), config())
+            .unwrap_or_else(|err| panic!("seed {seed}: a manifest without its files: {err:?}"));
+        assert_eq!(restored.visible_ts(), e.visible_ts(), "seed {seed}");
+        assert_eq!(keys(&restored, t).len(), 120, "seed {seed}");
+    }
+    assert!(with_manifest > 0, "some crash keeps the manifest");
+}
+
 /// A destination with any file, one holding a database (open or not), and the source's own
 /// directory are refused; nothing in them changes.
 #[test]
