@@ -57,9 +57,9 @@ rm -f "$out"/run-*.txt "$out/summary.txt"
 
 commit="$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)"
 dirty=""
-if [ -n "$(git -C "$root" status --porcelain --untracked-files=no -- crates tests/model \
+if [ -n "$(git -C "$root" status --porcelain --untracked-files=no -- crates tests/model tests/seed \
   Cargo.toml Cargo.lock rust-toolchain.toml 2>/dev/null)" ]; then
-  dirty=" (with uncommitted changes under crates/, tests/model, Cargo.toml, Cargo.lock or rust-toolchain.toml)"
+  dirty=" (with uncommitted changes under crates/, tests/model, tests/seed, Cargo.toml, Cargo.lock or rust-toolchain.toml)"
 fi
 start=$(date +%s)
 passed=0

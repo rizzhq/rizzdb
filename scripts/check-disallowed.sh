@@ -233,7 +233,7 @@ echo "check-disallowed: unsafe confined to peak.rs ok"
 
 # Phase 25b (exit 10, ADR 0035 decision 1): the identifiers of resident column projections and
 # their machinery are deleted. None of them may appear anywhere in `crates/` or the model
-# (`tests/model`), code, comments and test code included, except on a line marked
+# (`tests/model`, and `tests/seed` that left it), code, comments and test code included, except on a line marked
 # `// legacy: <why>` (or the line after such a marker), as the slot rule allows. An identifier
 # matches as a whole word: a longer name that contains one is not a use. The fixture proves that
 # the check fires: it must report exactly its lines marked `// VIOLATION:`.
@@ -254,7 +254,7 @@ fixture_expected=$(fixture_count removed-identifier "$removed_fixture") || exit 
 fixture_report=$(removed_uses "$removed_fixture")
 fixture_verify removed-identifier "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' removed_files < <(
-  find "$root/crates" "$root/tests/model" -path '*/target' -prune -o -type f \
+  find "$root/crates" "$root/tests/model" "$root/tests/seed" -path '*/target' -prune -o -type f \
     \( -name '*.rs' -o -name '*.toml' -o -name '*.md' -o -name '*.txt' \) -print0
 )
 if [ "${#removed_files[@]}" -eq 0 ]; then
@@ -361,7 +361,8 @@ fixture_expected=$(fixture_count raw-parts "$raw_parts_fixture") || exit 1
 fixture_report=$(raw_parts_uses "$raw_parts_fixture")
 fixture_verify raw-parts "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' raw_parts_files < <(
-  find "$root"/crates/*/src "$root/tests/model/src" -name '*.rs' ! -name '*tests.rs' \
+  find "$root"/crates/*/src "$root/tests/model/src" "$root/tests/seed/src" -name '*.rs' \
+    ! -name '*tests.rs' \
     ! -name '*_loom.rs' ! -path "$root/crates/nexdb-core/src/batch.rs" \
     ! -path "$root/crates/nexdb-lsm/src/encoding.rs" -print0
 )
