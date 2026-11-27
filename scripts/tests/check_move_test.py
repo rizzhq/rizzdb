@@ -937,6 +937,128 @@ EXTRA_BASES["rewrite_per_item_moved"] = dict(RW_BASE, **{"src/b.rs": B + USE_V})
 EXTRA_BASES["rewrite_redirects_unmoved_item"] = dict(RW_BASE, **{"src/b.rs": B + USE_V + USE_OTHER})
 CASES += RW_CASES
 
+# Findings 1 and 3 of the second code review: names in type position after `&mut`, `*const`,
+# `as`, in a `let` path pattern, after `for` in an `impl` header, and the type and trait of the
+# `impl` header of a moved member are resolved in the old and the new scope. `b.rs` has a
+# `Guard` of its own.
+G32 = "\npub(crate) struct Guard(pub(crate) u32);\n"
+G64 = "\npub(crate) struct Guard(pub(crate) u64);\n"
+BUMP = "\npub(crate) fn bump(g: &mut Guard) {\n    g.0 += 1;\n}\n"
+RAW = "\npub(crate) fn raw(g: *const Guard) -> bool {\n    g.is_null()\n}\n"
+CAST = "\npub(crate) fn wide(x: u8) -> usize {\n    (x as Wide) as usize\n}\n"
+LETP = "\npub(crate) fn inner(g: Option<u32>) -> u32 {\n    let Some(x) = g else { return 0 };\n" \
+       "    let Wrap(y) = Wrap(x);\n    y\n}\n"
+MARK = "\npub(crate) trait Marker {}\n"
+MIMPL = "\nimpl Marker for Guard {}\n"
+GIMPL = "\nimpl Guard {\n    pub(crate) fn one(&self) -> u32 {\n        1\n    }\n}\n"
+DESC = "\npub(crate) trait Describe {\n    fn d(&self) -> u32;\n}\n"
+DIMPL = "\nimpl Describe for Guard {\n    fn d(&self) -> u32 {\n        1\n    }\n}\n"
+HEADS_BASES = {
+    "heads_mut_param_other_type": ({"src/a.rs": A + G32 + BUMP, "src/b.rs": B + G64},
+                                   {"src/a.rs": A + G32, "src/b.rs": B + G64 + BUMP}),
+    "heads_mut_param_same_type": ({"src/a.rs": A + G32 + BUMP},
+                                  {"src/a.rs": A + G32, "src/b.rs": B.replace(
+                                      "//! B.\n", "//! B.\n\nuse crate::a::Guard;\n") + BUMP}),
+    "heads_const_ptr_other_type": ({"src/a.rs": A + G32 + RAW, "src/b.rs": B + G64},
+                                   {"src/a.rs": A + G32, "src/b.rs": B + G64 + RAW}),
+    "heads_as_other_type": ({"src/a.rs": A + "\ntype Wide = u32;\n" + CAST,
+                             "src/b.rs": B + "\ntype Wide = u64;\n"},
+                            {"src/a.rs": A + "\ntype Wide = u32;\n",
+                             "src/b.rs": B + "\ntype Wide = u64;\n" + CAST}),
+    "heads_let_pattern_other_type": (
+        {"src/a.rs": A + "\npub(crate) struct Wrap(pub(crate) u32);\n" + LETP,
+         "src/b.rs": B + "\npub(crate) struct Wrap(pub(crate) u32);\n"},
+        {"src/a.rs": A + "\npub(crate) struct Wrap(pub(crate) u32);\n",
+         "src/b.rs": B + "\npub(crate) struct Wrap(pub(crate) u32);\n" + LETP}),
+    "heads_impl_for_other_type": (
+        {"src/a.rs": A + G32 + MARK + MIMPL,
+         "src/b.rs": B.replace("//! B.\n", "//! B.\n\nuse crate::a::Marker;\n") + G64},
+        {"src/a.rs": A + G32 + MARK,
+         "src/b.rs": B.replace("//! B.\n", "//! B.\n\nuse crate::a::Marker;\n") + G64 + MIMPL}),
+    "impl_member_to_other_types_block": (
+        {"src/a.rs": A + G32 + GIMPL, "src/b.rs": B + G64 + GIMPL.replace(
+            "    pub(crate) fn one(&self) -> u32 {\n        1\n    }\n",
+            "    pub(crate) fn two(&self) -> u32 {\n        2\n    }\n")},
+        {"src/a.rs": A + G32, "src/b.rs": B + G64 + GIMPL.replace(
+            "    pub(crate) fn one(&self) -> u32 {\n        1\n    }\n",
+            "    pub(crate) fn two(&self) -> u32 {\n        2\n    }\n")[:-3]
+         + "\n\n    pub(crate) fn one(&self) -> u32 {\n        1\n    }\n}\n"}),
+    "impl_trait_block_to_other_type": (
+        {"src/a.rs": A + G32 + DESC + DIMPL,
+         "src/b.rs": B.replace("//! B.\n", "//! B.\n\nuse crate::a::Describe;\n") + G64},
+        {"src/a.rs": A + G32 + DESC,
+         "src/b.rs": B.replace("//! B.\n", "//! B.\n\nuse crate::a::Describe;\n") + G64 + DIMPL}),
+    "impl_trait_block_to_same_type": (
+        {"src/a.rs": A + G32 + DESC + DIMPL},
+        {"src/a.rs": A + G32 + DESC,
+         "src/b.rs": B.replace("//! B.\n", "//! B.\n\nuse crate::a::{Describe, Guard};\n")
+         + DIMPL}),
+}
+HEADS_CASES = [
+    ("heads_mut_param_other_type", 1, "`Guard` in fn bump resolved to `demo::a::Guard`"),
+    ("heads_mut_param_same_type", 0, "check-move: MOVE"),
+    ("heads_const_ptr_other_type", 1, "`Guard` in fn raw resolved to `demo::a::Guard`"),
+    ("heads_as_other_type", 1, "`Wide` in fn wide resolved to `demo::a::Wide`"),
+    ("heads_let_pattern_other_type", 1, "`Wrap` in fn inner resolved to `demo::a::Wrap`"),
+    ("heads_impl_for_other_type", 1, "`Guard` in impl resolved to `demo::a::Guard`"),
+    ("impl_member_to_other_types_block", 1,
+     "`Guard` in the header `impl Guard` of fn one in `impl Guard` resolved to `demo::a::Guard`"),
+    ("impl_trait_block_to_other_type", 1, "in the header `impl Describe for Guard`"),
+    ("impl_trait_block_to_same_type", 0, "check-move: MOVE"),
+]
+for _n, _code, _needle in HEADS_CASES:
+    EXTRA_BASES[_n] = dict(BASE, **HEADS_BASES[_n][0])
+CASES += [(n, c, HEADS_BASES[n][1], needle, None, ()) for n, c, needle in HEADS_CASES]
+
+# Finding 5: a comma inside a macro invocation is the macro's input (`stringify!(a,)` is "a,").
+SFY = "\npub(crate) fn sfy() -> &'static str {\n    stringify!(a,)\n}\n"
+MAC_CASES = [
+    ("macro_comma_dropped", 1, {"src/a.rs": A, "src/b.rs": B + SFY.replace("(a,)", "(a)")},
+     "removed fn sfy", None, ()),
+    ("macro_comma_kept", 0, {"src/a.rs": A, "src/b.rs": B + SFY}, "check-move: MOVE", None, ()),
+]
+for _n, *_ in MAC_CASES:
+    EXTRA_BASES[_n] = dict(BASE, **{"src/a.rs": A + SFY})
+CASES += MAC_CASES
+
+# Finding 7: a pure move out of a file with a glob of a module outside the workspace; the
+# prelude, primitive and extern-crate names it uses resolved "through the glob" before.
+A_EXT = A.replace("use crate::sync::Arc;\n", "use crate::sync::Arc;\nuse std::sync::atomic::*;\n") \
+    + "\npub(crate) fn n() -> u32 {\n    AtomicU32::new(3).into_inner()\n}\n"
+MAXF = ("\npub(crate) fn max() -> u64 {\n    let s = String::new();\n"
+        "    u64::from(u32::MAX) + s.len() as u64 + std::mem::size_of::<u8>() as u64\n}\n")
+A_IO = A.replace("use crate::sync::Arc;\n", "use crate::sync::Arc;\nuse std::io::*;\n") \
+    + "\npub(crate) fn sink() -> Sink {\n    empty_sink()\n}\n"
+IOF = "\npub(crate) fn ok() -> Result<()> {\n    Ok(())\n}\n"
+EXT_CASES = [
+    ("extern_glob_pure_move", 0, {"src/a.rs": A_EXT, "src/b.rs": B + MAXF}, "check-move: MOVE",
+     None, ()),
+    # `Result` came from `std::io::*`; without the glob it is the prelude's.
+    ("extern_glob_result_becomes_prelude", 1, {"src/a.rs": A_IO, "src/b.rs": B + IOF},
+     "`Result` in fn ok resolved through the glob `use std::io::*` and now not at all", None, ()),
+]
+EXTRA_BASES["extern_glob_pure_move"] = dict(BASE, **{"src/a.rs": A_EXT + MAXF})
+EXTRA_BASES["extern_glob_result_becomes_prelude"] = dict(BASE, **{"src/a.rs": A_IO + IOF})
+CASES += EXT_CASES
+
+# Finding 9: `Cargo.toml` keys that change how the code compiles fail a move.
+CODEGEN_CASES = [
+    ("cargo_edition_changed", 1, {"Cargo.toml": CARGO.replace("2024", "2021")},
+     "package.edition: 2024 -> 2021 changes how code compiles"),
+    ("cargo_rust_version_added", 1, {"Cargo.toml": CARGO + 'rust-version = "1.85"\n'},
+     "package.rust-version: (none) -> 1.85"),
+    ("cargo_build_script_named", 1, {"Cargo.toml": CARGO + 'build = "build.rs"\n'},
+     "package.build: (none) -> build.rs"),
+    ("cargo_profile_added", 1, {"Cargo.toml": CARGO + "\n[profile.dev]\noverflow-checks = false\n"},
+     "profile: (none) -> {'dev': {'overflow-checks': False}}"),
+    ("cargo_lints_added", 1, {"Cargo.toml": CARGO + '\n[lints.rust]\nunsafe_code = "allow"\n'},
+     "lints: (none) ->"),
+    ("cargo_workspace_lints_added", 1,
+     {"Cargo.toml": CARGO + '\n[workspace]\n\n[workspace.lints.rust]\nunsafe_code = "allow"\n'},
+     "workspace.lints: (none) ->"),
+]
+CASES += [(n, c, dict(move(["fn g("]), **f), needle, None, ()) for n, c, f, needle in CODEGEN_CASES]
+
 
 def _prepare(name, files):
     """Variants whose files are built from more than a dictionary."""
