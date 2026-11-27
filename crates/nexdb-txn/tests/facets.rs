@@ -838,6 +838,7 @@ fn filtered_counts_over_an_index_built_online() {
                 self.0.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        let committed = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
             let guard = StopOnDrop(&stop);
             let writer = s.spawn(|| {
@@ -846,10 +847,22 @@ fn filtered_counts_over_an_index_built_online() {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     commit_random(&e, t, &mut rng, 80);
                     commits += 1;
+                    committed.store(commits, std::sync::atomic::Ordering::Release);
                 }
                 commits
             });
+            // Phase 30a item 22: events, not time. The build starts once the writer runs
+            // (under load the build and every query could end before its first commit), and
+            // the requests start once it committed after the attach.
+            let commits_beyond = |n: usize| {
+                while committed.load(std::sync::atomic::Ordering::Acquire) <= n {
+                    assert!(!writer.is_finished(), "the writer stopped");
+                    std::thread::yield_now();
+                }
+            };
+            commits_beyond(0);
             let d = index_on(&e, t, 4);
+            commits_beyond(committed.load(std::sync::atomic::Ordering::Acquire));
             let indexes = [first[0], first[1], first[2], d];
             for q in 0..30 {
                 let tx = e.begin_read_only();
