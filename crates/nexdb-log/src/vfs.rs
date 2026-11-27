@@ -258,6 +258,35 @@ fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Pat
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Creates `path` and its missing ancestors, then calls `sync` on the parent of each directory
+/// it created, deepest first (Phase 30a item 3): a new directory's entry is durable only once
+/// its parent is synced. An existing `path` syncs nothing. The first failing `sync` is returned.
+#[cfg(unix)]
+fn create_dir_durable(
+    path: &Path,
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // The missing directories, deepest first.
+    let mut missing = Vec::new();
+    let mut at = path;
+    while !at.try_exists()? {
+        missing.push(at);
+        match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+            _ => break,
+        }
+    }
+    fs::create_dir_all(path)?;
+    for dir in missing {
+        match dir.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => sync(Path::new("."))?,
+            Some(parent) => sync(parent)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 /// [`StdVfs::lock`]'s guard: the locked file and its entry in [`HELD_LOCKS`].
 #[cfg(unix)]
 struct StdLock {
@@ -279,10 +308,15 @@ impl Drop for StdLock {
 
 #[cfg(unix)]
 impl StdVfs {
-    /// Uses `dir`, creating it if it does not exist.
+    /// Uses `dir`, creating it if it does not exist. A created directory, and each ancestor it
+    /// created, is made durable: the parent of each is synced (Phase 30a item 3).
+    ///
+    /// # Errors
+    ///
+    /// `Io` if a directory cannot be created or a parent's sync fails.
     pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)
+        create_dir_durable(&dir, &|parent| File::open(parent)?.sync_all())
             .map_err(|e| io_error("create_dir", &dir.display().to_string(), e))?;
         Ok(Self { dir })
     }
@@ -570,6 +604,36 @@ impl VfsReadFile for StdFile {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Phase 30a item 3: creating a directory syncs the parent of each directory it created,
+    /// deepest first, so the new entries survive a crash; an existing directory syncs nothing;
+    /// a failing sync fails the creation.
+    #[test]
+    fn create_dir_durable_syncs_each_created_directory_s_parent() {
+        let root = std::env::temp_dir().join(format!("nexdb-dir-durable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        let deep = root.join("a").join("b").join("c");
+        create_dir_durable(&deep, &record).unwrap();
+        assert!(deep.is_dir());
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![root.join("a").join("b"), root.join("a"), root.clone()],
+            "one sync per created directory's parent, deepest first"
+        );
+        synced.lock().unwrap().clear();
+        create_dir_durable(&deep, &record).unwrap();
+        assert!(synced.lock().unwrap().is_empty(), "the directory exists");
+        let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
+        let e = create_dir_durable(&root.join("d"), &failing).unwrap_err();
+        assert_eq!(e.to_string(), "injected sync failure");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Phase 26 (exit 5, ADR 0038): a second lock of one directory is refused in the same
     /// process (through another `StdVfs` of the same path, a relative spelling included),
