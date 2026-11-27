@@ -601,6 +601,8 @@ impl crate::Txn<'_> {
         table: TableId,
         read: Vec<(Key, RowId, Option<Row>)>,
     ) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        #[cfg(feature = "testing")]
+        self.engine.run_index_read_probe();
         let mut ids: Vec<RowId> = read
             .iter()
             .filter(|(_, _, own)| own.is_none())
@@ -623,9 +625,13 @@ impl crate::Txn<'_> {
             let table_def = self.def_of(table)?;
             let ix = OrderedIx::new(def, table_def);
             for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {
-                if let Some(row) = fetched.get(id) {
-                    assert!(
-                        ix.entry(table_def, row, *id) == *key,
+                if let Some(row) = fetched.get(id)
+                    && ix.entry(table_def, row, *id) != *key
+                {
+                    // A pin excluded since the entry read may have read reshaped data: the
+                    // contract is `SnapshotTooOld` (batch C review, finding 3).
+                    self.pin.check_live()?;
+                    panic!(
                         "engine bug: an entry of ordered index {i:?} names row {id:?}, whose \
                          row at {} has another entry",
                         self.snapshot.read_ts
@@ -642,5 +648,31 @@ impl crate::Txn<'_> {
                 },
             })
             .collect()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl crate::EngineInner {
+    /// **Test only** (Phase 30a item 15): sets a probe that the next ordered-index read runs
+    /// once, between its entry read and its row fetch, with no engine lock held (the probe may
+    /// run GC and the storage task's steps, standing in for them running concurrently).
+    #[doc(hidden)]
+    pub fn set_index_read_probe(&self, probe: Option<crate::CheckpointHook>) {
+        *self
+            .index_read_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+
+    /// Takes and runs the index-read probe, if set.
+    fn run_index_read_probe(&self) {
+        let probe = self
+            .index_read_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(probe) = probe {
+            probe(self);
+        }
     }
 }

@@ -470,6 +470,10 @@ pub struct EngineInner {
     /// mutex (`EngineInner::set_checkpoint_step_probe`).
     #[cfg(feature = "testing")]
     checkpoint_step_probe: std::sync::Mutex<Option<CheckpointHook>>,
+    /// **Test only:** runs once in an ordered-index read between its entry read and its row
+    /// fetch (`EngineInner::set_index_read_probe`).
+    #[cfg(feature = "testing")]
+    index_read_probe: std::sync::Mutex<Option<CheckpointHook>>,
     pub(crate) poisoned: AtomicBool,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
     /// (ADR 0023 decision 1).
