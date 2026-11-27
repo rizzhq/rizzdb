@@ -10,6 +10,91 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   Every row still holds except lines 124 (confirmed, but no test is weakened: coverage is
   missing) and 125 (not a defect: no published root holds two entries with one key, sequence
   and timestamp). One engine defect was found on the way (item 17).
+- **2026-11-27, items 1–5 (implementer).** Local checks only. Before each commit: `fmt`, both
+  clippy lines, `check-disallowed.sh`, `nextest --profile ci` (1 283 to 1 290 tests, all
+  passed each time). Pre-fix failures were taken on the working tree with the test in place
+  and the fix absent (the parent's code).
+  - **Item 2** (`c268f22`). The writers on the create path, from the code: `Vfs::lock`
+    (`LOCK`), `SmallFileWriter::create` (`<1>.sys`, in place), `bootstrap`'s `vfs.create`
+    (`MANIFEST-1`, in place), `WalWriter::create_with` → `new_segment` (`wal-<ts>.log`, in
+    place, plain or preallocated) and `SpareMaker::make` (`wal-spare-<n:020>.spare`, in place;
+    a rollover renames it to a segment name). None uses a temporary name, so the allow-list
+    has no `.tmp` entry; `checkpoint_name(0)` stays (an older binary's empty checkpoint). Any
+    manifest number and any data-less segment name are accepted (`holds_data` has already
+    refused data). The check runs after the `DatabaseExists` checks, before any removal.
+    Tests: `bootstrap_refuses_a_foreign_file_and_deletes_nothing` (six foreign names, near
+    misses of the shapes among them; directory byte for byte) failed with
+    `notes.txt: bootstrap succeeded`; `create_refuses_a_foreign_file_and_deletes_nothing`
+    (nexdb-txn, beside an interrupted create's leftovers) failed with `create succeeded`;
+    `bootstrap_removes_each_leftover_shape_of_an_interrupted_create` (nine cases, one per
+    shape) passes before and after. ADR 0038 amended. Lines: production +21 code (+45 with
+    docs) against 20; tests +141 against 40.
+  - **Item 3** (`03d7648`). `create_dir_durable` is a private function of `vfs.rs` (the test
+    is a unit test there). To fail at run time rather than at compile time, the seam was added
+    first with the unfixed behaviour (create only, the closure ignored) and `StdVfs::new`
+    calling it; `create_dir_durable_syncs_each_created_directory_s_parent` then failed with
+    `left: [] right: [<root>/a/b, <root>/a, <root>]` ("one sync per created directory's
+    parent, deepest first"). The test also covers an existing directory (no sync) and a
+    failing sync (an error). A relative path's top directory syncs `.`. Lines: production
+    +24 code (+36 with docs) against 15; test +30 against 25.
+  - **Item 4: stopped at "verify first".** One caller's write can be a no-op there. The
+    full-state driver (`nexdb_log::testing::recover_full_state`, `MirroredDurable`) runs
+    `checkpointer.write(&state)` when `torn_tail` is set, and `write_from_with` returns `false`
+    without writing when the chosen manifest's `checkpoint_ts` and `min_replay_from` are both
+    already `visible_ts` (a torn tail with nothing replayed). Without a lease extension the
+    checkpointer is then not durable, so `covered` is false. A temporary check
+    (`report.torn_tail && !covered` → `Unsupported`) in `finish`, run over `nexdb-log` and
+    `nexdb-txn` (`--profile ci`, 893 tests): 4 failures, all `nexdb-log::recovery_v2` through
+    the full-state driver (`a_segment_of_another_format_is_refused_under_a_manifest`,
+    `crash_during_the_runtime_orphan_scan`, `recovery_matrix_crash_at_every_operation`,
+    `a_full_state_recovery_releases_persisted_derived_entries`), each `Unsupported` from
+    `finish`; none in `nexdb-txn`. The engine's write (`write_and_install` whenever `needed`)
+    always installs an edit (a `Checkpoint` op at least), and in recovery no LSM ticket keeps
+    the WAL (`storage_started()` is false), so the engine's path is covered. The check was
+    removed again by re-editing; no commit. Not fixed, for the coordinator.
+  - **Item 5** (`b145cf2`). The cleanup is a function `remove_created`. The barrier stops the
+    cleanup only when the first name removed is the manifest (`parse_manifest_name`): when the
+    backup failed before the manifest, no manifest can survive, so the data files are removed
+    as before. One addition the spec does not name: a manifest whose `create` failed is not
+    there, so its failed `remove` counts as removed (`exists` afterwards, the pattern of
+    `remove_tolerant`); otherwise such a failure would now leave every data file behind,
+    which "Contract changes" does not list. Tests (wrapper `FailingDest` over `SimVfs`):
+    `a_backup_whose_manifest_cannot_be_removed_leaves_its_files` (the manifest's `sync_dir`
+    and its `remove` fail) failed with `CheckpointCorrupted { file:
+    "00000000000000000009.sys", reason: "file missing" }`;
+    `a_backup_cleanup_whose_barrier_fails_never_leaves_a_manifest_without_its_files` (every
+    `sync_dir` from the manifest's on fails, so the cleanup's barrier too; then 200 crash
+    seeds) failed with `seed 5: a manifest without its files: Io { op: "open_read", file:
+    "00000000000000000004.run", message: "not found" }`. The spec's second wrapper "fails the
+    `sync_dir` after" the removal; failing that one alone lets the cleanup's last `sync_dir`
+    make every removal durable, and no crash shows the defect, so the wrapper fails every
+    later one. ADR 0040 amended. Lines: production +21 −15 code against 8; tests +128 against 100.
+  - **Item 1** (`ce5bc28`). The reviewer's tests adapted: `rev_exhaustive_edges` became
+    `select_i64_equals_decode_on_structural_chunks_of_every_width` (all widths 0–64, 12 bases,
+    four lengths, four delta kinds, 8 bound pairs per chunk of which 6 random, seeded from
+    `NEXDB_SEED`; 1.1 s in debug instead of 361 pairs at 13 lengths); the tail of
+    `rev_corrupt_inputs` became `select_i64_checks_the_values_it_drops` and
+    `select_i64_abandons_the_fused_check_after_a_gap` (the latter also compares the check with
+    `decode_range`'s after a gap). `rev_random_types_and_slices` was not taken (not among the
+    three). Mutants applied in the working tree, the test run alone, the file restored from
+    its saved text: M13 → `select_i64_abandons_the_fused_check_after_a_gap` failed (`FusedCheck
+    { next: 3, alive: true, … }`); M16 → `select_i64_checks_the_values_it_drops` failed
+    (``called `Result::unwrap_err()` on an `Ok` value``); M21 →
+    `select_i64_equals_decode_on_structural_chunks_of_every_width` failed (`invalid column
+    after an append: 2 values of Int64 but 3 validity flags`). The colscan case
+    `a_slice_after_a_tombstone_takes_the_select_path` (nexdb-txn `colscan_tests`) fails under
+    the reviewer's probe C9 (`REV-PROBE local slice on the select path`). The guard that went:
+    `lo <= hi` (kept: `dlo <= dhi`, which also bounds `span = dhi − dlo`). Docs: the five
+    comments (`encoding.rs` module and `FusedCheck`, `colscan.rs` module twice and `folded`)
+    name `select_i64`; the select path's description in `emit_puts` says `n = R`, a bulk or a
+    local slice. Lines: production 2 code (+1 guard line −2, plus docs) against 2; tests +276
+    against 150.
+  - **After the last code commit (`ce5bc28`):** `RUSTDOCFLAGS="-D warnings" cargo doc
+    --workspace --no-deps` clean; `cargo nextest run -p nexdb-log -p nexdb-lsm` (default
+    profile) 432 of 432 passed (3 slow); `scripts/crash-campaign.sh` (seeds 1–50, 300 runs)
+    300 passed, 0 failed, 626 s. Not run: the rest of the full checks (whole-workspace default
+    profile, doctests, release clippy, loom, tiny and column runs, bench build, each crate
+    alone), `check-scripts.sh` (no script changed).
 
 ## Review log
 
