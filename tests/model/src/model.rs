@@ -1356,6 +1356,16 @@ mod tests {
         assert_eq!(tx.insert_as(&mut m, t, RowId::new(9), row(3, 5)), violation);
         tx.insert_as(&mut m, t, RowId::new(9), row(3, 6)).unwrap();
         m.commit(tx).unwrap();
+        // A row that breaks both the primary key and the unique index is a `DuplicateKey`,
+        // as for `insert` (batch B review): key 1 is taken, and so is the value 6.
+        let mut tx = m.begin();
+        let duplicate = Err(Error::DuplicateKey { table: t });
+        assert_eq!(tx.insert(&mut m, t, row(1, 6)).map(|_| ()), duplicate);
+        assert_eq!(
+            tx.insert_as(&mut m, t, RowId::new(10), row(1, 6)),
+            duplicate
+        );
+        drop(tx);
         m.check_invariants();
     }
 
