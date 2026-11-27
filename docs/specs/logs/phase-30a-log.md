@@ -519,6 +519,101 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     loom, tiny and column runs, `--all-features` docs, bench build, each crate alone), the 3
     full workspace runs of the load rule, "before" counts in release, item 23's release
     "after", a crash campaign; `check-scripts.sh` (no script changed); shellcheck not run.
+- **2026-11-27, batch C review fixes and item 26 (implementer).** Local checks only. Before
+  each commit: `fmt`, both clippy lines, `check-disallowed.sh`, `nextest --profile ci` (1 322
+  to 1 329 tests, all passed each time; no `eshop_paced_analytics_skips_above_its_capacity`
+  failure seen). Loom (3 + 40 = 43 tests) passed after C1, C5, item 26 and C8. Pre-fix
+  failures were taken on the working tree with the test in place and the fix absent;
+  mutants were applied by hand, run, and removed (the reviewer's patch files reused).
+  - **C1, C2: item 9's amended budget** (`0579f63`). The entries a commit records are known
+    before the prune: `validate_and_assign` now takes the commit's `WriteIndexes` (in place
+    of its `taken` list) and computes `ConflictTable::entries_of(writes, taken + freed)`, a
+    row and a key per write and one per tuple, exactly what `record` pushes (a unit test
+    checks `owed` against it); the budget is `prune_budget(batch, recorded) = max(batch, 2 ×
+    recorded)`. Nothing in the commit section moved; prune stays before liveness. `owed`
+    stays as the table's count. `config.rs`'s two docs name the formula. Tests:
+    `a_single_row_commit_after_a_backlog_prunes_at_most_the_batch` (40 000 prunable
+    entries) failed with `left: 40000 right: 1024`; `a_prunable_backlog_drains_over_
+    following_commits` failed with `commit 0 pruned 40000` (now 40 commits of 1 024); both
+    bulk-load tests, the 62ca9c6 unique one included, pass unchanged. Beyond the work list,
+    `bulk_load_with_three_unique_indexes_keeps_conflict_table_bounded`: with one unique
+    index a budget that leaves the tuples out still passes (2 × 2 per write covers 3 per
+    write), with three it fails (`commit 1: 1500 rows, 4500 keys`). C2: a testing counter of
+    prunes stopped at their budget with prunable entries left
+    (`Engine::conflict_prunes_stopped`); the two-table small-prunes test asserts it is
+    above 0 (367). The `usize::MAX` budget mutant fails three tests (`left: 40000 right:
+    1024`, `commit 0 pruned 40000`, `prunes stopped by their budget: 0`). **Measurement**
+    (release, the reviewer's `prune_probe.rs`, not committed; 100 commits of 10 000 rows,
+    then a GC): the one-row commit took 470.9 µs and 482.5 µs in two runs (review: 539 ms
+    with `max(batch, owed)`, 0.52 ms before item 9); the table went from 1 000 001 to
+    999 490 rows and keys (1 024 entries pruned). The probe's other figure, a one-row commit
+    before the GC (nothing prunable), took 285 ms and 238 ms: not the prune; not chased.
+    Lines: production +85 −23 (with docs and the counter) against 10; tests +140.
+  - **C3, C4: item 15** (`d360a0f`). The recheck calls `self.pin.check_live()?` before its
+    panic. The reviewer's global hook became a per-engine `testing` probe,
+    `EngineInner::set_index_read_probe`, in the `set_checkpoint_step_probe` style (taken
+    and run once between the entry read and the row fetch). Test:
+    `an_ordered_read_under_an_excluded_pin_is_too_old` expects `SnapshotTooOld` for the
+    reader's `read_ts`; before the fix it panicked `engine bug: an entry of ordered index
+    IndexId(0) names row RowId(0), whose row at 5 has another entry`. The recheck test now
+    reads an untouched row first and the stale entry second, `expected = "names row"`; the
+    first-row-only mutant fails it (`panic did not contain expected string`, the read
+    returned both rows). Lines: production +41 −3 against the item's 25; tests +67.
+  - **C5: item 11** (`c304501`). After taking `checkpoint_run` the step returns idle unless a
+    checkpoint was requested or `checkpoint_due()` still holds. Test (the residual probe):
+    `an_explicit_checkpoint_before_the_task_takes_the_mutex_makes_it_undue` failed with
+    `left: (1, 0) right: (0, 0)`. **Deviation:** the step without `checkpoint_run` passes
+    that test (the second due check sees the explicit checkpoint either way), so
+    `checkpoint_holding_run` asserts in debug builds that the mutex is held (`try_lock`
+    gives `WouldBlock`); under that mutant five `lsm_storage` tests fail on the assertion
+    (`the_checkpoint_task_follows_wal_volume`, `a_failing_checkpoint_task_backs_off`, …).
+    Item 11's test `a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark` changed its
+    expectation: in that window the task now runs nothing, so `(0, 1)` "the task's run
+    failed" became `(0, 0)` with no injected failure reached; its after-backoff check is
+    kept. A failed task run that would undo an explicit checkpoint cannot be set up any
+    more, and after item 26 the step no longer touches the mark. Lines: production +14 −1;
+    tests +46 −7.
+  - **Item 26** (`5f9a417`). The restore moved from the step into
+    `checkpoint_holding_run`, which every checkpoint (explicit, task, a stalled helper's)
+    runs under `checkpoint_run`: the mark is loaded first and stored back on any error. The
+    smaller of the two choices: storing the mark only after an install would move the store
+    out of the capture's commit section, where it reads `wal_appended`. Test:
+    `a_failed_explicit_checkpoint_leaves_the_task_due` failed with `left: (0, 0) right:
+    (1, 0)`. Without the restore it and `a_failing_checkpoint_task_backs_off` fail. A failed
+    help checkpoint now also leaves the volume rule due. Lines: production +22 −9 against 5;
+    tests +31 against 30.
+  - **C7: item 10** (`f474b81`). `make_skips_its_backoff_calls_through_take_skip` (one
+    failure, one skipped call, a second failure, three skipped, then the spare). **Deviation:**
+    the old load-then-decrement code differs from `take_skip` only under a race no
+    single-threaded test can produce, so `take_skip` counts its takes in a `#[cfg(test)]`
+    thread-local and the test asserts each skip went through it. The old code in `make`
+    fails with `the skip taken by take_skip` 0 ≠ 1; a `make` that never skips fails when the
+    skipped call creates a spare (`Io sync … injected`). Tests +51 −2 (8 of them the seam).
+  - **C8: item 17** (`3f81530`). `backing_off` is `pub(crate)`;
+    `backing_off_holds_only_while_a_registered_index_waits` walks one index through
+    `retry_at` in the past, ahead, 1 ns before and at it, the three other lifecycles with
+    `retry_at` ahead, and an unknown index. Mutants: no lifecycle check fails `Failed: not
+    registered`; `<=` fails `at retry_at`; always true fails `retry_at in the past`. Item
+    17's test waits 600 s on the clock seam (was 86 400 s); 200 of 200 under load (8 busy
+    loops on 4 cores) in debug and in release. Tests +52.
+  - **C9: item 18** (`c718bc5`). `an_ordered_index_is_built_and_dropped_through_the_faulted_
+    table`: an online unique build (every earlier row answered), a writer probed before the
+    flag (`SchemaChanged`), a drop (`index_trees` 0). Each pair mutant fails it
+    (`index_dropped`: one tree left; the backfill pair: rows missing; the completion pair:
+    the writer commits), and so does each method alone except `index_backfilled`, which the
+    LSM table does not need here (it sets `Backfilled` itself at install; the method runs
+    at open for a `Ready` index and on the test-only empty create). Tests +63.
+  - **C10: item 19** (`6a16fd4`). `two_runs_offering_one_entry_are_an_engine_bug`: a flushed
+    level-0 run offered beside the level-1 run its compaction wrote (`Levels::new` refuses
+    one run twice, and a lone run's compaction is a move, so a second level-0 run updates
+    the middle sequence and rows 0 and 2 keep one entry offered by both). Without the
+    assertion in `consume_group` the scan returns 3 rows. Tests +53.
+  - **Not run:** the rest of the full checks (whole-workspace default profile, doctests,
+    release clippy, the tiny and column workspace runs, the bench build, each crate alone,
+    the release differentials), a crash campaign; `check-scripts.sh` (no script changed).
+    Run besides the per-commit checks: `cargo doc` with and without `--all-features`
+    (`-D warnings`) and the changed tests under `NEXDB_LSM_TINY=1` and
+    `NEXDB_STORAGE=column` (16 tests each, all passed). shellcheck not run.
 
 ## Review log
 
@@ -602,14 +697,14 @@ mutant does panic). 8 reverts, 23 mutants; 11 survive (3 equivalent).
 
 | # | Sev | Commit | Finding | Resolution |
 | --- | --- | --- | --- | --- |
-| 1 | Major | 62ca9c6 | The spec's budget `max(batch, owed)` prunes the whole backlog under the commit mutex: a one-row commit after a 1 000 000-row backlog takes 539 ms in release (0.52 ms before) | Spec amended (decision row 110): the budget is `max(batch, 2 × the entries this commit records)`; failing test first (a one-row commit after a backlog prunes at most the batch) |
-| 2 | Minor | 62ca9c6 | `TestHooks::conflict_prune_batch` inert; the small-prunes test no longer stops a prune inside a commit's entries; budget `usize::MAX` survives | Restored by finding 1's fix; a test that kills the `usize::MAX` mutant |
-| 3 | Major (debug) | 2f3f082 | The recheck panics "engine bug" where the contract is `SnapshotTooOld` (pin excluded between the entry read and `multi_get`) | Fix: `self.pin.check_live()?` before the panic; reviewer's repro as the failing test |
-| 4 | Minor | 2f3f082 | The test reads one row (recheck-first-row-only survives); `expected = "engine bug"` too wide | Two rows, the second one wrong; `expected = "names row"` |
-| 5 | Minor | dd1b570 | The due check is not repeated under `checkpoint_run` (a spurious task checkpoint after an explicit one, pre-existing); no test pins the mutex (step without `checkpoint_run` survives) | Fix: re-evaluate `checkpoint_due()` under the mutex, failing test first; that test pins the mutex |
-| 6 | Minor, pre-existing | — | A failed explicit `checkpoint()` leaves `checkpoint_wal_mark` advanced: the task runs no checkpoint although the WAL is over the threshold | New item 26 in this phase (decision row 110): restore the mark on error in `checkpoint_holding_run`; failing test first |
-| 7 | Minor | 5376a22 | The two-thread test detects the old code in about one run of eight; the skip in `make` is tested nowhere (two survivors) | A deterministic test of `make`'s skip that kills both |
-| 8 | Minor | a210ca6 | Nothing pins when `backing_off` is false (three survivors); the test would spin to its deadline on a regression | Tests for false (no registered index; `retry_at` past; boundary); a short deadline |
-| 9 | Minor | 66bb2f5 | Five forwarded `ApplySink` methods unpinned | A fault test that drops and builds an ordered index |
-| 10 | Nit | 867af74 | The assertion in `consume_group` has no firing test | Add one (a format-2 run offered twice) |
-| — | Obs | — | `async_and_sync_histories_recover_to_a_prefix` took 486 s once (a 60 s `stall_timeout` after a halted device, seed 10646864465736333409) | Line in suggestions |
+| 1 | Major | 62ca9c6 | The spec's budget `max(batch, owed)` prunes the whole backlog under the commit mutex: a one-row commit after a 1 000 000-row backlog takes 539 ms in release (0.52 ms before) | Spec amended (decision row 110): the budget is `max(batch, 2 × the entries this commit records)`; failing test first (a one-row commit after a backlog prunes at most the batch): `0579f63` |
+| 2 | Minor | 62ca9c6 | `TestHooks::conflict_prune_batch` inert; the small-prunes test no longer stops a prune inside a commit's entries; budget `usize::MAX` survives | Restored by finding 1's fix; a test that kills the `usize::MAX` mutant: `0579f63` |
+| 3 | Major (debug) | 2f3f082 | The recheck panics "engine bug" where the contract is `SnapshotTooOld` (pin excluded between the entry read and `multi_get`) | Fix: `self.pin.check_live()?` before the panic; reviewer's repro as the failing test: `d360a0f` |
+| 4 | Minor | 2f3f082 | The test reads one row (recheck-first-row-only survives); `expected = "engine bug"` too wide | Two rows, the second one wrong; `expected = "names row"`: `d360a0f` |
+| 5 | Minor | dd1b570 | The due check is not repeated under `checkpoint_run` (a spurious task checkpoint after an explicit one, pre-existing); no test pins the mutex (step without `checkpoint_run` survives) | Fix: re-evaluate `checkpoint_due()` under the mutex, failing test first; the mutex pinned by a debug assertion in `checkpoint_holding_run`: `c304501` |
+| 6 | Minor, pre-existing | — | A failed explicit `checkpoint()` leaves `checkpoint_wal_mark` advanced: the task runs no checkpoint although the WAL is over the threshold | New item 26 in this phase (decision row 110): restore the mark on error in `checkpoint_holding_run`; failing test first: `5f9a417` |
+| 7 | Minor | 5376a22 | The two-thread test detects the old code in about one run of eight; the skip in `make` is tested nowhere (two survivors) | A deterministic test of `make`'s skip that kills both: `f474b81` |
+| 8 | Minor | a210ca6 | Nothing pins when `backing_off` is false (three survivors); the test would spin to its deadline on a regression | Tests for false (no registered index; `retry_at` past; boundary); a short deadline: `3f81530` |
+| 9 | Minor | 66bb2f5 | Five forwarded `ApplySink` methods unpinned | A fault test that drops and builds an ordered index: `c718bc5` |
+| 10 | Nit | 867af74 | The assertion in `consume_group` has no firing test | Add one (a format-2 run offered twice): `6a16fd4` |
+| — | Obs | — | `async_and_sync_histories_recover_to_a_prefix` took 486 s once (a 60 s `stall_timeout` after a halted device, seed 10646864465736333409) | Line in suggestions (`0c66d69`) |

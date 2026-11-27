@@ -295,24 +295,24 @@ commit holds its test; the log shows the test failing on the parent.
 | 6 | Stale `Plan` | 21 | 6 / 30 | — | Implemented | `853f29f` |
 | 7 | `Decimal` precision | 27 | 5 / 10 | — | Implemented | `51e81c4` |
 | 8 | `bitmap_positions` | 28 | 10 / 10 | — | Implemented | `17cfd08` |
-| 9 | Conflict-table budget | 24 | 10 / 30 | — | Implemented | `62ca9c6` |
-| 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Implemented | `5376a22` |
-| 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Implemented | `dd1b570` |
+| 9 | Conflict-table budget (amended by row 110) | 24 | 10 / 30 | — | Implemented | `62ca9c6`, `0579f63` |
+| 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Implemented | `5376a22`, `f474b81` |
+| 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Implemented | `dd1b570`, `c304501` |
 | 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Pending | |
 | 13 | Model `insert_as` | 31 | 1 / 15 | — | Implemented | `5d0480a` |
 | 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Implemented | `5eba859` |
-| 15 | Ordered-read recheck | 33 | 25 / 30 | — | Implemented | `2f3f082` |
+| 15 | Ordered-read recheck | 33 | 25 / 30 | — | Implemented | `2f3f082`, `d360a0f` |
 | 16 | Float equality cases | 35 | 0 / 40 | — | Implemented | `3df3f45` |
-| 17 | `backing_off` after overflow | (new, row 122's cause) | 3 / 40 | — | Implemented | `a210ca6` |
-| 18 | `FaultyTable` forwarding | 124 | 35 / 40 | — | Implemented | `66bb2f5`, `c236459` |
-| 19 | Scan source order pinned | 125 | 2 / 20 | — | Implemented | `867af74` |
+| 17 | `backing_off` after overflow | (new, row 122's cause) | 3 / 40 | — | Implemented | `a210ca6`, `3f81530` |
+| 18 | `FaultyTable` forwarding | 124 | 35 / 40 | — | Implemented | `66bb2f5`, `c236459`, `c718bc5` |
+| 19 | Scan source order pinned | 125 | 2 / 20 | — | Implemented | `867af74`, `6a16fd4` |
 | 20 | Two-sided pushdown | 36 | 20 / 25 | — | Implemented | `03d9a29` |
 | 21 | Help-flush test | 123 | 0 / 4 | — | Implemented | `d346d09` |
 | 22 | Online-index facet test | 122 | 0 / 0 | 17 | Implemented | `c1413dd` |
 | 23 | Paced-analytics test | 121 | 15 / 30 | — | Implemented in part: the pure slot function and its test are in; the 5 % slot count still fails 4 of 200 under load, and its cause (slots counted when a query ends, not by their scheduled time in the window) is harness accounting, moved to Phase 30b by row 110 | `07c0fa8` |
 | 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Implemented | `67d7457` |
 | 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Implemented | `241666d`, `3bba67d` |
-| 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Pending | |
+| 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Implemented | `5f9a417` |
 
 Expected net: about +240 production lines, +660 test lines.
 
