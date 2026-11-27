@@ -830,13 +830,64 @@ mod tests {
                 }
             })
         };
+        // A deadline of 600 s on the clock seam (60 times the backoff): a regression that
+        // keeps backing off fails within about 600 000 ticks instead of spinning for a day's.
         let covered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            e.wait_for_index(i, e.visible_ts(), Duration::from_secs(86_400))
+            e.wait_for_index(i, e.visible_ts(), Duration::from_secs(600))
         }));
         done.store(true, Relaxed);
         ticker.join().unwrap();
         assert!(covered.unwrap(), "covered after the backoff");
         assert_eq!(ctl.lifecycle(), Lifecycle::Attached);
+    }
+
+    /// Phase 30a item 17 (batch C review, finding 8): `backing_off` is true only while a
+    /// registered index's `retry_at` is in the future: not before an overflow (`retry_at` in
+    /// the past), not at `retry_at` itself, not for an index in another lifecycle, not for an
+    /// unknown index.
+    #[test]
+    fn backing_off_holds_only_while_a_registered_index_waits() {
+        let clock = SimClock::new();
+        let e = engine(EngineConfig {
+            clock: clock.clone(),
+            rebuild_backoff: Duration::from_secs(10),
+            ..EngineConfig::default()
+        });
+        put(&e, 1);
+        let (i, _) = e.create_index("by_k", A, ColumnId::ZERO).unwrap();
+        let rep = crate::RepId::Index(i);
+        let state = e.index_state(i).unwrap();
+        let ctl = state.rep.control();
+        assert_eq!(ctl.lifecycle(), Lifecycle::Registered);
+        clock.advance(Duration::from_secs(1));
+        assert!(clock.now() > ctl.retry_at());
+        assert!(!e.backing_off(rep), "retry_at in the past");
+        e.restart_after_overflow(ctl, ctl.epoch());
+        assert!(e.backing_off(rep), "retry_at in the future");
+        clock.advance(Duration::from_secs(10) - Duration::from_nanos(1));
+        assert!(e.backing_off(rep), "1 ns before retry_at");
+        clock.advance(Duration::from_nanos(1));
+        assert_eq!(clock.now(), ctl.retry_at());
+        assert!(!e.backing_off(rep), "at retry_at");
+        e.restart_after_overflow(ctl, ctl.epoch());
+        assert!(e.backing_off(rep));
+        for lifecycle in [
+            Lifecycle::Failed,
+            Lifecycle::Attached,
+            Lifecycle::Disconnected,
+        ] {
+            ctl.set_lifecycle(lifecycle);
+            assert!(clock.now() < ctl.retry_at());
+            assert!(!e.backing_off(rep), "{lifecycle:?}: not registered");
+        }
+        ctl.set_lifecycle(Lifecycle::Registered);
+        assert!(e.backing_off(rep));
+        let unknown = nexdb_core::IndexId::new(i.get() + 1);
+        assert!(e.index_state(unknown).is_none());
+        assert!(
+            !e.backing_off(crate::RepId::Index(unknown)),
+            "no such index"
+        );
     }
 
     /// A subscription that overflows during the build restarts it.
