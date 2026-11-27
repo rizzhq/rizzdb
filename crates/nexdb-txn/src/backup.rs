@@ -21,9 +21,9 @@
 //! 7. The hold drops. On an error the hold drops and the files this backup created in `dest`
 //!    are removed (best effort): the manifest first, synced, then the data files.
 //!
-//! The backup syncs `dest`'s own entries, not `dest`'s entry in its parent directory: a caller
-//! that creates `dest` for the backup syncs the parent itself before it relies on the backup
-//! surviving a power loss (as with `Engine::create`).
+//! The backup syncs `dest`'s own entries; `dest`'s entry in its parent directory is made
+//! durable when `dest` is created: `StdVfs::new` syncs the parent of each directory it creates
+//! (Phase 30a item 3), as for `Engine::create`.
 //!
 //! [`FileHold`]: nexdb_log::checkpoint::FileHold
 

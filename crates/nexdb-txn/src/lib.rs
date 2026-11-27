@@ -342,7 +342,9 @@ impl Engine {
     }
 
     /// Creates a database in an empty directory. The directory's lock is taken first
-    /// (Phase 26, ADR 0038), before any other file operation.
+    /// (Phase 26, ADR 0038), before any other file operation. The directory's own entry is
+    /// durable when `vfs` created it: `StdVfs::new` syncs the parent of each directory it
+    /// creates (Phase 30a item 3).
     ///
     /// # Errors
     ///
