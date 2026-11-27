@@ -1,6 +1,8 @@
-//! Logical queries (Phase 6 spec, "Logical query"): a builder, binding against a table with
-//! the ADR 0010 typing rules, and columnar result sets (ADR 0021). Evaluation lives elsewhere
-//! (the engine's operators and the model's reference evaluator), so the two stay independent.
+//! Logical queries (Phase 6 spec, "Logical query"): the query AST, its builder, and its
+//! binding against a table with the ADR 0010 typing rules. The result types (ADR 0021) and
+//! `AccessPath` live in `nexdb-core` and are re-exported here. Planning and execution are this
+//! crate's `plan` and `exec` modules; the reference evaluator is the model's
+//! (`nexdb_model::query`), so the two evaluations stay independent.
 
 use nexdb_core::error::{Error, Result};
 use nexdb_core::ids::ColumnId;
