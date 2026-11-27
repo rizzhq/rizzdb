@@ -401,8 +401,9 @@ impl Engine {
     ///   manifest, a WAL segment the replay must read or a record payload of another format,
     ///   older or newer (Phase 29a; a manifest's and a segment's before recovery writes
     ///   anything, a payload's met during replay, after the pre-replay lease extension);
-    ///   `Unsupported` for a newer binary's manifest entries, and for a truncated recovery
-    ///   whose current manifest is not durable at the recovered state;
+    ///   `Unsupported` for a newer binary's manifest entries, and for a truncated or torn-tail
+    ///   recovery whose current manifest is not durable at the recovered state (Phase 30a
+    ///   item 4);
     /// - `CheckpointCorrupted` for a component file that is not what its manifest recorded,
     ///   or for a table whose component kind (full-state or LSM) does not match its storage;
     /// - `StorageCorrupted` naming the run for an LSM component whose run fails its checks;
