@@ -40,7 +40,9 @@ Normalisations (each is a difference of location only):
   for TYPE` for a derive: a method is keyed by its block's header, so a split `impl` block keeps
   its methods' keys and a method moved to a block with other bounds does not.
 - `{closure@FILE:L:C: L:C}` (and coroutine and async types) becomes `{closure}`: a closure's
-  body is compared under its own key `f::{closure#N}`.
+  body is compared under its own key `f::{closure#N}`. So does `{closure@PATH::{closure#N}}`
+  when PATH is in a crate of the workspace: rustc prints a closure of another crate by its
+  path, so one that was local before a move between crates is printed that way after.
 - In a test descriptor (the `TestDesc` constant of a `#[test]`), `source_file` and the four
   line and column fields: where a test is written. The descriptor's name string is a module
   path and follows the path map below.
@@ -50,6 +52,9 @@ Normalisations (each is a difference of location only):
   order; they are dropped (libtest sorts tests by name before it runs them), and each test's
   descriptor is compared on its own.
 - Any other `FILE.rs:L:C` span becomes `<span>` (counted in the output).
+- A string that holds the run's own target directory of its side (`env!("CARGO_BIN_EXE_x")`,
+  `WORK/target/before-test-x/debug/x`) is a location string (below) with that directory made
+  `<target>`.
 - Location strings: a string or byte-string constant or an allocation dump that holds a `.rs`
   path of its side's tree (with the `:LINE:COL` after it) has that path made `<file>`; one
   that is a module path of its side (`module_path!()`, proptest's test names) is mapped by the
@@ -74,8 +79,16 @@ Normalisations (each is a difference of location only):
   `nexdb_column::=nexdb_lsm::memtable::`; the one new item of that name; among several, the
   one with equal tokens). An old item with no match or two candidates fails. Bodies of `impl`
   methods (whose blocks have no name) are matched the same way by their path below the module.
-  The map is printed. Strings are not rewritten (a `module_path!()` that changes is a
-  difference), apart from test names.
+  A module whose file the commit renamed maps to the renamed file's module when the old
+  module is gone and the new one did not exist before (`nexdb_core::query` ->
+  `nexdb_query::ast`; a module that became a crate's root, `nexdb_model::seed` ->
+  `nexdb_seed`), before the rules above. A path printed through a glob re-export of a
+  function a macro makes (`nexdb_query::sum` for `nexdb_query::ast::sum`, made by
+  `agg_builders!`, which the source walk does not see) is resolved to that module only when
+  the printed module neither defines nor imports the name, has exactly one glob of a
+  workspace module, and that module's file defines a `macro_rules!` and passes the name to a
+  macro invocation. The map is printed. Strings are not rewritten (a `module_path!()` that
+  changes is a difference), apart from test names.
 
 A move between crates changes what the MIR inliner may inline in `release` (a callee that was
 in another crate is now local, or the reverse): on the column-scan move `252808e` the bodies
@@ -91,12 +104,17 @@ diff), and exit 1.
 
 What it sees: every body rustc builds in those configurations, with every callee and type
 resolved by the compiler: a rebinding through an import or a glob, an item that left the build
-(an orphan file, a `cfg` that now excludes it), a changed literal, operator, drop order or
-statement order, a method moved between `impl` blocks of different bounds, two same-named
-items exchanged. What it does not see (the textual `check-move.py` covers these): comments,
-documentation, visibility, `use` lines as such, attributes that do not change code generation
-(`#[inline]`, lints), item order, the names of types that have no body when nothing uses them,
-and configurations not built (`loom`, other features, other targets, benches, examples).
+(an orphan file, a `cfg` that now excludes it), a changed literal, operator, the order of
+statements (an explicit `drop(a); drop(b)` included), a method moved between `impl` blocks of
+different bounds, two same-named items exchanged. Two limits on drop order and layout: a
+reordered struct field is seen only where a body of the built crates constructs the value (a
+struct expression); not where a value is only moved and dropped (the drop glue that drops
+fields in declaration order is not printed), and not in dependents of the touched packages,
+which are not built (a crate that builds the struct elsewhere). What it does not see (the
+textual `check-move.py` covers these): comments, documentation, visibility, `use` lines as
+such, attributes that do not change code generation (`#[inline]`, lints), item order, the
+names of types that have no body when nothing uses them, and configurations not built
+(`loom`, other features, other targets, benches, examples).
 Unused generic code is in the MIR (polymorphic bodies); macro-generated items are keyed by the
 macro's span text. A change of `type_name` output (a type that moved) is not seen. A string
 that names a `.rs` file of the tree, or is one of its module paths, is compared as a location
@@ -105,19 +123,28 @@ or `column!()` (a number, not a string) is compared as is, so code using one tha
 another line is reported, not passed.
 
 Self-test: `--self-test` builds scratch cargo crates (a few seconds per case, run in parallel)
-and checks that a pure move with a `pub use` glob, a split `impl` block, an inline test module
-made a file, a crate folded into a module of another, a generic inherent `impl` moved to a
-child file and a root-level module (with tests) moved to another crate that is still built
-are EQUAL, and that the rebinding probes
-of the review (an import removed so that a glob supplies the name, one added over a glob, an
-item moved beside a private fn of the same name or into a file whose `use` differs, a test
-module's import replaced by `use super::*`), an orphan destination, a destination behind a
-`cfg`, `(x,)` to `(x)`, two same-named items exchanged, a changed literal, operator and drop
-order, a method moved to an `impl` with other bounds, a constant pattern that becomes a binding,
-a method call that resolves through another trait after the move (`check-move.py` does not
-resolve method calls), changed text beside a `file!()` location and a changed `include!` file
-are not. The moved and split cases carry `file!()`, `line!()` and `module_path!()` strings in
-assertions. About 20 s; `scripts/check-scripts.sh` runs it.
+and checks that these are EQUAL: a pure move with a `pub use` glob, a split `impl` block, an
+inline test module made a file, a crate folded into a module of another, a generic inherent
+`impl` moved to a child file, a root-level module (with tests) moved to another crate that is
+still built, a module that becomes the root of a new crate, a `&str` and a format template
+with non-ASCII text beside `file!()` moved to another file, a macro-made function called
+through a new glob re-export, a closure of another crate, a test using `CARGO_BIN_EXE_x`, and a
+module renamed into another crate under another name. And that these are not: their twins (the
+macro's output changed, a call to another function with another closure, changed text beside
+the `CARGO_BIN_EXE_x` path, a module renamed onto one that existed), the
+rebinding probes of the review (an import removed so that a glob supplies the name, one added
+over a glob, an item moved beside a private fn of the same name or into a file whose `use`
+differs, a test module's import replaced by `use super::*`), an orphan destination, a
+destination behind a `cfg`, `(x,)` to `(x)`, two same-named items exchanged, a changed
+literal, operator and drop order, a changed constant in a module that becomes a crate, a method
+moved to an `impl` with other bounds, a constant pattern that becomes a binding, a method call
+that resolves through another trait after the move (`check-move.py` does not resolve method
+calls), changed text beside a `file!()` location (ASCII, and non-ASCII in a `&str`) and a
+changed `include!` file. The moved and split cases carry `file!()`, `line!()` and
+`module_path!()` strings in assertions. It also checks the command line: `--configs ,` and a
+`--work` inside the checkout are refused (the caller's `target/` stays), a relative `--work`
+from a subdirectory works and leaves no worktree. About 25 s; `scripts/check-scripts.sh` runs
+it.
 """
 
 from __future__ import annotations
@@ -304,6 +331,7 @@ class SourceTree:
         self.named = {}  # qualified path tuple -> [(kind, token key)]
         self.modules = set()
         self.toplevel = {}  # qual -> set of root-level names
+        self.file_mod = {}  # `.rs` file -> its module path
         self.missing = []
         self._text = {}
 
@@ -328,6 +356,7 @@ class SourceTree:
             raise UsageError(f"{path}: {e}") from e
         pf.compute_keys()
         self.modules.add(modpath)
+        self.file_mod.setdefault(path, modpath)
         for u in pf.units:
             if u.impl is not None or not u.name or u.kind not in NAMED:
                 continue
@@ -359,9 +388,16 @@ class SourceTree:
         return stem + "/mod.rs", True
 
 
-def infer_map(old, new, seeds):
-    """The old -> new path map of named items, and its errors."""
+def infer_map(old, new, seeds, renames=()):
+    """The old -> new path map of named items, and its errors. A module whose file the
+    commit renamed (`crates/nexdb-core/src/query.rs` -> `crates/nexdb-query/src/ast.rs`) maps
+    to the renamed file's module, when the old one is gone and the new one is new."""
     pmap, used, errors = {}, set(), []
+    for o, n in renames:
+        om, nm = old.file_mod.get(o), new.file_mod.get(n)
+        if om and nm and om != nm and om not in new.modules and nm not in old.modules:
+            pmap[om] = nm
+            used.add(nm)
     by_name = {}
     for q in new.named:
         by_name.setdefault(q[-1], []).append(q)
@@ -376,6 +412,8 @@ def infer_map(old, new, seeds):
         return q not in old.named and q not in used and ks & kinds(new, q)
 
     for p in sorted((p for p in old.named if p not in new.named), key=lambda p: (len(p), p)):
+        if p in pmap:
+            continue
         ks = kinds(old, p)
         cands = []
         q0 = apply_map(pmap, p[:-1]) + (p[-1],)
@@ -386,6 +424,8 @@ def infer_map(old, new, seeds):
                 q = news + p[len(olds):]
                 if q in new.named and free(q, ks):
                     cands = [q]
+                elif len(q) == 1 and "mod" in ks and q in new.modules and q not in used:
+                    cands = [q]  # a module that became a crate's root (`nexdb_model::seed`)
         if not cands:
             cands = [q for q in by_name.get(p[-1], []) if free(q, ks)]
         if len(cands) > 1:
@@ -425,6 +465,9 @@ IMPL_AT_RE = re.compile(r"<impl at ([^<>:]+\.rs):(\d+):(\d+): (\d+):(\d+)>")
 CLOSURE_RE = re.compile(r"\{(closure|coroutine|async block|async fn body|async closure|"
                         r"async gen block|gen block|static coroutine|coroutine witness)"
                         r"@[^{}<>@]+\.rs:\d+:\d+: \d+:\d+\}")
+CLOSURE_PATH_RE = re.compile(r"\{(closure|coroutine|async block|async fn body|async closure|"
+                             r"async gen block|gen block|static coroutine|coroutine witness)"
+                             r"@((?:[A-Za-z_]\w*::)+\{(?:closure|coroutine)#\d+\})\}")
 SPAN_RE = re.compile(r"(?<![\w./-])[\w./-]+\.rs:\d+:\d+(?:: \d+:\d+)?")
 TESTPATH_RE = re.compile(r"(?<![\w:'#])(?:[A-Za-z_]\w*::)*test::(?=(?:TestDescAndFn|TestDesc|"
                          r"StaticTestName|DynTestName|TestName|ShouldPanic|TestType|"
@@ -510,6 +553,15 @@ class Side:
         self.counts = Counter()
         self._headers = {}
         self.files = frozenset(git(tree, "ls-files", "--", "*.rs").split())
+        self.workspace = set()  # the library crate names of the tree's packages
+        for m in git(tree, "ls-files", "--", "Cargo.toml", "*/Cargo.toml").split():
+            try:
+                t = tomllib.loads((Path(tree) / m).read_text())
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            if "package" in t:
+                name = t.get("lib", {}).get("name") or t["package"].get("name", "")
+                self.workspace.add(name.replace("-", "_"))
 
     def impl_header(self, m):
         path, l1, c1 = m.group(1), int(m.group(2)), int(m.group(3))
@@ -544,6 +596,16 @@ class Side:
         text = IMPL_AT_RE.sub(self.impl_header, text)
         text, n = CLOSURE_RE.subn(lambda m: "{" + m.group(1) + "}", text)
         self.counts["closure spans"] += n
+        # A closure of another crate is printed by its path, not its span
+        # (`{closure@nexdb_core::schema::TableDef::live_columns::{closure#0}}`): the same
+        # closure is local on one side of a move between crates. Only workspace crates.
+        def closure(m):
+            if m.group(2).split("::")[0] not in self.workspace:
+                return m.group(0)
+            self.counts["closure paths"] += 1
+            return "{" + m.group(1) + "}"
+
+        text = CLOSURE_PATH_RE.sub(closure, text)
         dropped = set()
         if "TestDesc {" in text:
             for m in SRCFILE_RE.finditer(text):
@@ -717,6 +779,14 @@ class Canon:
         cur, i = (segs[0],), 1
         while i < len(segs) and segs[i][:1].isidentifier() and self.db.info(cur) is not None:
             defs = {p for p, how in self.db.resolve_def(cur, segs[i]) if how == "def"}
+            if not defs or defs == {"::".join(cur + (segs[i],))}:
+                defs = self._macro_made(cur, segs[i]) or defs
+            elif len(defs) == 1:
+                # Reached through an import (`nexdb_model::count`, the model's `pub use
+                # nexdb_query::{count}`) at a name its module does not define.
+                d = tuple(next(iter(defs)).split("::"))
+                if len(d) > 1:
+                    defs = self._macro_made(d[:-1], d[-1]) or defs
             if len(defs) != 1:
                 break
             cur = tuple(next(iter(defs)).split("::"))
@@ -724,6 +794,34 @@ class Canon:
         out = cur + segs[i:]
         self.cache[segs] = out
         return out
+
+    def _macro_made(self, module, name):
+        """An item a macro makes in a module that `module` globs (`agg_builders!` makes `sum`
+        in `nexdb_query::ast`; rustc prints it `nexdb_query::sum`, through the root's `pub use
+        ast::*`): `module` neither defines nor imports `name`, has exactly one glob of a
+        workspace module, and that module's file defines a `macro_rules!`, does not define or
+        import `name` either, and passes `name` to a macro invocation. Otherwise nothing."""
+        info = self.db.info(module)
+        if info is None or name in info.defs or name in info.imports:
+            return set()
+        globs = [tuple(cm.abs_path(g.segs, module, self.db).split("::")) for g in info.globs]
+        globs = [g for g in globs if self.db.info(g) is not None]
+        if len(globs) != 1:
+            return set()
+        g = globs[0]
+        ginfo, gfile = self.db.info(g), self.db.file_of(g)
+        pf = self.db.parse(gfile) if gfile else None
+        if pf is None or not pf.has_macros or name in ginfo.defs or name in ginfo.imports:
+            return set()
+        # The name is an argument of a macro invocation in that file (`made!(sum, 3)`).
+        t = pf.toks
+        for k in range(len(t) - 2):
+            if t[k].kind == "ident" and t[k + 1].text == "!" and t[k + 2].text in "([{" and \
+                    t[k].text != "macro_rules":
+                end = pf.match.get(k + 2, k + 2)
+                if any(x.kind == "ident" and x.text == name for x in t[k + 3:end]):
+                    return {"::".join(g + (name,))}
+        return set()
 
 
 RSFILE_RE = re.compile(rb"([\w./-]+\.rs)(?::\d+){0,2}")
@@ -756,16 +854,29 @@ def _lit_bytes(body, is_bytes):
     return bytes(out)
 
 
+def _utf8(data):
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 class Mapper:
     """Qualifies local paths, resolves re-exports and maps the old side's paths to the new
     tree."""
 
-    def __init__(self, toplevel, quals, pmap, canon, files=frozenset(), mods=frozenset()):
+    def __init__(self, toplevel, quals, pmap, canon, files=frozenset(), mods=frozenset(),
+                 target=None):
         self.toplevel, self.quals, self.pmap, self.canon = toplevel, quals, pmap, canon
         self.files, self.mods = files, mods  # the side's `.rs` files; its module paths
+        # The run's own target directory of this side (`env!("CARGO_BIN_EXE_x")` is a path in
+        # it, `WORK/target/before-test-x/debug/x`): one per side and target, by design.
+        self.target_re = re.compile(re.escape(str(target).encode()) + rb"/[\w.-]+") \
+            if target is not None else None
         self.located = 0
 
-    def _located(self, data):
+    def _located(self, data, template=False):
         """`data` with every source file path of the side made `<file>` and a module path
         (`module_path!()`) mapped to the new tree, or None when it holds neither: the
         strings `file!()`, `module_path!()` and the assertion macros put in the code."""
@@ -779,6 +890,9 @@ class Mapper:
             return m.group(0)
 
         out = RSFILE_RE.sub(file, data)
+        if self.target_re is not None:
+            out, n = self.target_re.subn(b"<target>", out)
+            hit = hit or n > 0
 
         def module(m):
             nonlocal hit
@@ -797,8 +911,11 @@ class Mapper:
         if not hit:
             return None
         # A compiled format template's piece headers: a byte >= 0x80 and the length byte after
-        # it (they follow the path's length).
-        out = re.sub(rb"[\x80-\xff].", b"<tag>", out, flags=re.DOTALL)
+        # it (they follow the path's length). Only in a template: a byte string or an
+        # allocation dump that is not UTF-8 text (a header byte before a length byte below
+        # 0x80 never is); a `&str` (`concat!("grün ", file!())`) is compared as it is.
+        if template and not _utf8(data):
+            out = re.sub(rb"[\x80-\xff].", b"<tag>", out, flags=re.DOTALL)
         text = out.decode("utf-8", "backslashreplace").replace("\\", "\\\\").replace('"', '\\"')
         return re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", text)
 
@@ -811,7 +928,7 @@ class Mapper:
 
         def const(m):
             data = _lit_bytes(m.group(2), bool(m.group(1)))
-            loc = self._located(data)
+            loc = self._located(data, bool(m.group(1)))
             if loc is None:
                 return m.group(0)
             self.located += 1
@@ -823,7 +940,7 @@ class Mapper:
 
         def dump(m):
             data = _dump_bytes(["", *m.group(2).rstrip("\n").split("\n"), ""])
-            loc = self._located(data) if data is not None else None
+            loc = self._located(data, True) if data is not None else None
             if loc is None:
                 return m.group(0)
             self.located += 1
@@ -872,6 +989,13 @@ class Mapper:
                 return s
             return "::".join(self.path(qual, segs, local))
 
+        # An item at a crate's root is printed by its bare name in its own header (`const
+        # SEED_VAR: &str`); it is qualified like every other path (a module that became the
+        # root of a crate of its own is `nexdb_model::seed::SEED_VAR` before it).
+        hm = re.match(r"(const|static mut|static) ([A-Za-z_]\w*):", text)
+        if hm and hm.group(2) in top:
+            name = "::".join(self.path(qual, (hm.group(2),), True))
+            text = f"{hm.group(1)} {name}{text[hm.end(2):]}"
         m = re.search(r"^alloc\d+ \(", text, re.MULTILINE)
         if m is None:
             return TOKEN_RE.sub(repl, text)
@@ -1046,7 +1170,8 @@ class Run:
                         libs.add(t.crate)
                 side.canon = Canon(db, libs)
             quals = set(targets["before"]) | set(targets["after"])
-            pmap, errors = infer_map(sides["before"].src, sides["after"].src, self.seeds())
+            pmap, errors = infer_map(sides["before"].src, sides["after"].src, self.seeds(),
+                                     renames)
             for e in errors:
                 self.failures.append(f"path map: {e}")
             self.print_map(pmap)
@@ -1092,9 +1217,9 @@ class Run:
             # Each side qualifies the root-level names of its own tree: a module that leaves a
             # crate still built is local (`scan_stats::X`) only on the side that had it.
             mapper_old = Mapper(before.src.toplevel, quals, pmap, before.canon, before.files,
-                                before.src.modules)
+                                before.src.modules, self.work / "target")
             mapper_new = Mapper(after.src.toplevel, quals, {}, after.canon, after.files,
-                                after.src.modules)
+                                after.src.modules, self.work / "target")
             for s, mp, src in (("before", mapper_old, before.src), ("after", mapper_new,
                                                                     after.src)):
                 kept = []
@@ -1415,6 +1540,73 @@ STATS_MOVE = {D + "stats.rs": None, "crates/zeta/src/stats.rs": STATS,
                                                      "pub mod inner;\npub mod stats;\n"),
               D + "lib.rs": LIB + "\npub use zeta::stats;\n" + STATS_TESTS}
 
+# The coordinator's request after Q1 (`03c08b9`, `nexdb_model::seed` -> crate `nexdb_seed`): a
+# module becomes the root of a new crate; the old crate keeps the path by `pub use`.
+SEEDF = ("//! Seeds.\n\n/// The variable.\npub const SEED_VAR: &str = \"DEMO_SEED\";\n\n/// Reads it.\n"
+         "pub fn env() -> Option<String> {\n    std::env::var(SEED_VAR).ok()\n}\n")
+SEED_BASE = dict(BASE, **{D + "seed.rs": SEEDF, D + "lib.rs": LIB + "\npub mod seed;\n"})
+SEED_MOVE = {D + "seed.rs": None,
+             "crates/seedc/Cargo.toml": ZCARGO.replace('"zeta"', '"seedc"'),
+             "crates/seedc/src/lib.rs": SEEDF,
+             "crates/demo/Cargo.toml": CARGO.replace(
+                 "[features]", '[dependencies]\nseedc = { path = "../seedc" }\n\n[features]'),
+             D + "lib.rs": LIB + "\npub use seedc as seed;\n"}
+SEED_TRAILER = "Move-Rewrites: demo::seed::=seedc::\n"
+
+UTF8_B = B + "\n/// Where.\npub fn place() -> &'static str {\n    concat!(\"grün \", file!())\n}\n"
+UTF8_FMT = ("\n/// Checks.\npub fn check(x: u32) -> u32 {\n    assert!(x < 9, \"grün {} at {}\", x, file!());\n"
+            "    x\n}\n")
+UTF8_BASE = dict(BASE, **{D + "b.rs": UTF8_B})
+UTF8_MOVE_BASE = dict(BASE, **{D + "b.rs": UTF8_B + UTF8_FMT})
+
+# The coordinator's request after Q4 (`e59ccf2`): four kinds of difference of location only.
+# (1) A function a macro makes, printed through its module's re-export after the move.
+ZMK = ("//! Made.\n\nmacro_rules! made {\n    ($n:ident, $v:expr) => {\n        /// Made.\n"
+       "        pub fn $n() -> u32 {\n            $v\n        }\n    };\n}\n\nmade!(sum, 3);\n")
+MK_BASE = dict(FOLD_BASE, **{"crates/zeta/src/mk.rs": ZMK,
+                             "crates/zeta/src/lib.rs": ZLIB + "\npub mod mk;\n",
+                             D + "b.rs": FOLD_BASE[D + "b.rs"]
+                             + "\n/// Sums.\npub fn us() -> u32 {\n    zeta::mk::sum()\n}\n"})
+MK_MOVE = {"crates/zeta/src/lib.rs": ZLIB + "\nmod mk;\n\npub use mk::*;\n",
+           D + "b.rs": MK_BASE[D + "b.rs"].replace("zeta::mk::sum()", "zeta::sum()")}
+# The same through a third crate's re-export (`nexdb_model`'s `pub use nexdb_query::{count}`),
+# which rustc may print instead (`nexdb_model::count`).
+ACARGO = ZCARGO.replace('"zeta"', '"alpha"') + '\n[dependencies]\nzeta = { path = "../zeta" }\n'
+MKR_BASE = dict(MK_BASE, **{
+    "crates/alpha/Cargo.toml": ACARGO,
+    "crates/alpha/src/lib.rs": "//! Alpha.\n\npub use zeta::mk::sum;\n",
+    "crates/demo/Cargo.toml": CARGO.replace("[features]", '[dependencies]\nalpha = { path = '
+                                            '"../alpha" }\n\n[features]')})
+MKR_BASE[D + "b.rs"] = B + "\n/// Sums.\npub fn us() -> u32 {\n    alpha::sum()\n}\n"
+MKR_MOVE = {"crates/zeta/src/lib.rs": MK_MOVE["crates/zeta/src/lib.rs"],
+            "crates/alpha/src/lib.rs": "//! Alpha.\n\npub use zeta::sum;\n"}
+# (2) A closure of another crate is printed by its path, a local one by its span.
+EVENS = ("\n/// Evens.\npub fn evens() -> impl Iterator<Item = u32> {\n    (0..10u32).filter(|x| x % 2 == 0)"
+         "\n}\n\n/// Odds.\npub fn odds() -> impl Iterator<Item = u32> {\n    (0..10u32).filter(|x| x % 2 == 1)"
+         "\n}\n")
+TOTAL = "\n/// Total.\npub fn total() -> u32 {{\n    {evens}().sum()\n}}\n"
+CL_BASE = dict(FOLD_BASE, **{"crates/zeta/src/lib.rs": ZLIB + EVENS + TOTAL.format(evens="evens")})
+CL_MOVE = {"crates/zeta/src/lib.rs": ZLIB + EVENS,
+           D + "b.rs": FOLD_BASE[D + "b.rs"] + TOTAL.format(evens="zeta::evens")}
+# (3) `env!("CARGO_BIN_EXE_x")` names the side's own target directory.
+EXE = 'env!("CARGO_BIN_EXE_tool")'
+IT_EXE = ("//! It.\n\nfn exe() -> &'static str {{\n    {exe}\n}}\n\nfn other() -> u32 {{\n    1\n}}\n\n"
+          "#[test]\nfn t() {{\n    assert!(!exe().is_empty());\n    assert_eq!(other(), 1);\n}}\n")
+IT_SWAPPED = ("//! It.\n\nfn other() -> u32 {{\n    1\n}}\n\nfn exe() -> &'static str {{\n    {exe}\n}}\n\n"
+              "#[test]\nfn t() {{\n    assert!(!exe().is_empty());\n    assert_eq!(other(), 1);\n}}\n")
+EXE_BASE = dict(BASE, **{"crates/demo/src/bin/tool.rs": "//! Tool.\n\nfn main() {}\n",
+                         "crates/demo/tests/it.rs": IT_EXE.format(exe=EXE)})
+EXE_CAT = 'concat!(env!("CARGO_BIN_EXE_tool"), "{}")'
+EXE_CAT_BASE = dict(EXE_BASE, **{"crates/demo/tests/it.rs": IT_EXE.format(exe=EXE_CAT.format("x"))})
+# (4) A module renamed into another crate under another name; or onto a module that existed.
+CTR_BASE = dict(FOLD_BASE, **{D + "stats.rs": STATS, D + "lib.rs": LIB + "\npub mod stats;\n"})
+CTR_MOVE = {D + "stats.rs": None, "crates/zeta/src/counters.rs": STATS,
+            "crates/zeta/src/lib.rs": ZLIB.replace("pub mod inner;\n",
+                                                   "pub mod counters;\npub mod inner;\n"),
+            D + "lib.rs": LIB + "\npub use zeta::counters as stats;\n"}
+CTR_ONTO = {D + "stats.rs": None, "crates/zeta/src/inner.rs": STATS,
+            D + "lib.rs": LIB + "\npub use zeta::inner as stats;\n"}
+
 # (name, expected exit code, base (None: BASE), changed files, extra message lines)
 SELF_CASES = [
     ("pure_move_with_glob", 0, None,
@@ -1433,6 +1625,25 @@ SELF_CASES = [
       D + "a/copy.rs": W_CHILD}, ""),
     ("root_module_to_other_built_crate", 0, STATS_BASE, STATS_MOVE,
      "Move-Rewrites: demo::stats::=zeta::stats::\n"),
+    ("module_becomes_crate_root", 0, SEED_BASE, SEED_MOVE, SEED_TRAILER),
+    ("macro_made_fn_through_glob", 0, MK_BASE, MK_MOVE, ""),
+    ("macro_made_fn_through_glob_body_changed", 1, MK_BASE,
+     dict(MK_MOVE, **{"crates/zeta/src/mk.rs": ZMK.replace("(sum, 3)", "(sum, 4)")}), ""),
+    ("macro_made_fn_through_reexport", 0, MKR_BASE, MKR_MOVE, ""),
+    ("macro_made_fn_through_reexport_body_changed", 1, MKR_BASE,
+     dict(MKR_MOVE, **{"crates/zeta/src/mk.rs": ZMK.replace("(sum, 3)", "(sum, 4)")}), ""),
+    ("closure_of_other_crate", 0, CL_BASE, CL_MOVE, ""),
+    ("closure_of_other_crate_changed", 1, CL_BASE,
+     dict(CL_MOVE, **{D + "b.rs": FOLD_BASE[D + "b.rs"] + TOTAL.format(evens="zeta::odds")}), ""),
+    ("bin_exe_path_in_test", 0, EXE_BASE,
+     {"crates/demo/tests/it.rs": IT_SWAPPED.format(exe=EXE)}, ""),
+    ("bin_exe_path_beside_changed_text", 1, EXE_CAT_BASE,
+     {"crates/demo/tests/it.rs": IT_SWAPPED.format(exe=EXE_CAT.format("y"))}, ""),
+    ("module_renamed_into_other_crate", 0, CTR_BASE, CTR_MOVE, ""),
+    ("module_renamed_onto_existing_module", 1, CTR_BASE, CTR_ONTO, ""),
+    ("module_becomes_crate_root_const_changed", 1, SEED_BASE,
+     dict(SEED_MOVE, **{"crates/seedc/src/lib.rs": SEEDF.replace("DEMO_SEED", "DEMO_SEEDS")}),
+     SEED_TRAILER),
     ("import_removed_glob_takes_over", 1,
      dict(BASE, **{D + "sync.rs": SYNC.replace("#[derive(Debug, Clone, Copy)]",
                                                "#[derive(Debug, Clone, Copy)]\n#[allow(dead_code)]")}),
@@ -1494,6 +1705,11 @@ SELF_CASES = [
       "    }\n}\n"}, ""),
     ("text_beside_a_location_changed", 1, None,
      {D + "a.rs": A.replace('concat!("at ", file!()', 'concat!("in ", file!()')}, ""),
+    # Finding 2 of the second code review: non-ASCII text beside a location in a `&str`.
+    ("utf8_text_beside_a_location_changed", 1, UTF8_BASE,
+     {D + "b.rs": UTF8_B.replace("grün", "grän")}, ""),
+    ("utf8_text_beside_a_location_moved", 0, UTF8_MOVE_BASE,
+     {D + "b.rs": B, D + "s1.rs": S1 + UTF8_B[len(B):] + UTF8_FMT}, ""),
     ("method_resolves_through_other_trait", 1, TRAIT_BASE,
      {D + "a.rs": TRAIT_A.replace(FN_D, ""), D + "b.rs": TRAIT_B + "\n" + FN_D}, ""),
     ("include_file_changed", 1,
@@ -1551,6 +1767,47 @@ def _self_case(tmp, case):
     return name, code, rc, "\n".join(lines)
 
 
+def _cli_checks(tmp):
+    """Finding 10 of the second code review: `--configs ,` is no configuration (exit 2, not
+    EQUAL); `--work .` inside the checkout is refused and the caller's `target/` stays; a
+    relative `--work` from a subdirectory works and leaves no worktree registered."""
+    repo = Path(tmp) / "cli"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _write(repo, BASE)
+    toolchain = HERE.parent / "rust-toolchain.toml"
+    if toolchain.exists():
+        shutil.copy(toolchain, repo / "rust-toolchain.toml")
+    (repo / ".gitignore").write_text("target\n")
+    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, capture_output=True,
+                   check=False)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _write(repo, {D + "a.rs": A.replace("self.0 * 2", "self.0 * 3")})
+    _git(repo, "commit", "-q", "-am", "change")
+    keep = repo / "target" / "keep.txt"
+    keep.parent.mkdir()
+    keep.write_text("x")
+
+    def cli(*args, cwd=repo):
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "HEAD", *args],
+                           cwd=cwd, capture_output=True, text=True, check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    out = []
+    rc, text = cli("--configs", ",")
+    out.append(("cli_empty_configs", 2, rc, text))
+    rc, text = cli("--work", ".", "--configs", "dev")
+    rc = rc if keep.exists() else 99
+    out.append(("cli_work_inside_checkout", 2, rc, text + f"\nkeep.txt exists: {keep.exists()}"))
+    rc, text = cli("--work", "../../cli.work", "--configs", "dev", cwd=repo / "crates")
+    wts = subprocess.run(["git", "worktree", "list"], cwd=repo, capture_output=True, text=True,
+                         check=False).stdout.strip().splitlines()
+    rc = rc if len(wts) == 1 else 98
+    out.append(("cli_relative_work_from_subdir", 1, rc, text + "\n" + "\n".join(wts)))
+    return out
+
+
 def self_test(verbose=False):
     t0 = time.monotonic()
     tmp = tempfile.mkdtemp(prefix="check-mir-self-")
@@ -1558,6 +1815,7 @@ def self_test(verbose=False):
     try:
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
             results = list(pool.map(lambda c: _self_case(tmp, c), SELF_CASES))
+        results += _cli_checks(tmp)
         for name, code, rc, out in results:
             ok = rc == code
             if not ok:
@@ -1569,9 +1827,9 @@ def self_test(verbose=False):
         shutil.rmtree(tmp, ignore_errors=True)
     dt = time.monotonic() - t0
     if failed:
-        print(f"check-mir: self-test FAILED ({failed} of {len(SELF_CASES)} cases, {dt:.0f} s)")
+        print(f"check-mir: self-test FAILED ({failed} of {len(results)} cases, {dt:.0f} s)")
         return 1
-    print(f"check-mir: self-test ok ({len(SELF_CASES)} cases, {dt:.0f} s)")
+    print(f"check-mir: self-test ok ({len(results)} cases, {dt:.0f} s)")
     return 0
 
 
@@ -1600,17 +1858,30 @@ def main(argv=None):
         ap.error("REV is required")
     configs = [c for c in args.configs.split(",") if c]
     bad = [c for c in configs if c not in CONFIGS]
-    if bad:
-        print(f"check-mir: unknown configuration {', '.join(bad)} (known: "
-              f"{', '.join(CONFIGS)})", file=sys.stderr)
+    if bad or not configs:
+        print(f"check-mir: {'unknown configuration ' + ', '.join(bad) if bad else 'no configuration'}"
+              f" (known: {', '.join(CONFIGS)})", file=sys.stderr)
         return 2
     only = set(args.crates.split(",")) if args.crates else None
-    work = args.work
-    temp = work is None
-    if temp:
-        work = tempfile.mkdtemp(prefix="check-mir-")
     try:
         root = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
+    except UsageError as e:
+        print(f"check-mir: {e}", file=sys.stderr)
+        return 2
+    work = args.work
+    temp = work is None
+    if not temp:
+        # Resolved against the caller's directory (the worktrees are added from the root), and
+        # never inside the checkout: the end of the run removes `WORK/target`.
+        work = str(Path(work).resolve())
+        rp = Path(root).resolve()
+        if Path(work) == rp or rp in Path(work).parents:
+            print(f"check-mir: --work {args.work} is inside the checkout {root}; give a "
+                  "directory outside it", file=sys.stderr)
+            return 2
+    else:
+        work = tempfile.mkdtemp(prefix="check-mir-")
+    try:
         run = Run(root, args.rev, configs, only, work, args.keep,
                   extra=["-Zinline-mir=no"] if args.no_mir_inline else [])
         sys.stdout.flush()
