@@ -908,13 +908,29 @@ fn a_limited_read_asks_for_its_need_after_a_full_chunk() {
     assert_eq!(got, ids[5..10].to_vec());
 }
 
+/// The index range over every `Int64` tuple.
+fn all_teams() -> nexdb_core::KeyRange {
+    let col = nexdb_core::IndexColumn {
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    nexdb_core::KeyRange::index(
+        &[col],
+        &[],
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+    )
+    .unwrap()
+}
+
 /// Phase 30a item 15: in a debug build an ordered-index read rechecks each committed row's
 /// entry against the entry it read. Under `TestHooks::skip_index_tombstones` an update leaves
-/// the row's old entry behind; a range read over the old tuple finds that entry and its row
-/// (now outside the range) and must panic as an engine bug instead of returning the row.
+/// the row's old entry behind; a range read over the old tuple finds the entry of an untouched
+/// row, then the old entry and its row (now outside the range), and must panic as an engine
+/// bug naming that row instead of returning it (batch C review, finding 4: not the first row).
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "engine bug")]
+#[should_panic(expected = "names row")]
 fn an_ordered_read_rechecks_the_entry_of_each_row() {
     let e = Engine::create(
         Arc::new(SimVfs::new(1)),
@@ -932,9 +948,10 @@ fn an_ordered_read_rechecks_the_entry_of_each_row() {
     let (i, _) = e
         .create_ordered_index_empty("people_team", t, vec![TEAM], false)
         .unwrap();
-    let id = insert(&e, t, row(1, None, 5)).unwrap();
+    insert(&e, t, row(1, None, 1)).unwrap(); // its entry is right, and first in the range
+    let id = insert(&e, t, row(2, None, 5)).unwrap();
     let mut tx = e.begin();
-    tx.update(t, id, row(1, None, 9)).unwrap();
+    tx.update(t, id, row(2, None, 9)).unwrap();
     tx.commit().unwrap();
     let col = nexdb_core::IndexColumn {
         data_type: DataType::Int64,
@@ -949,4 +966,49 @@ fn an_ordered_read_rechecks_the_entry_of_each_row() {
     .unwrap();
     let rows = e.begin_read_only().index_range(i, &range, None).unwrap();
     panic!("the read returned {rows:?}, a row whose team is 9");
+}
+
+/// Phase 30a item 15 (batch C review, finding 3): a read whose pin is excluded between its
+/// entry read and its row fetch, followed by a flush at the raised horizon, fetches a row
+/// whose entry is not the one it read. The read guard's contract is `SnapshotTooOld`; the
+/// recheck must not panic first.
+#[test]
+fn an_ordered_read_under_an_excluded_pin_is_too_old() {
+    let clock = nexdb_txn::SimClock::new();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            clock: clock.clone(),
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(people()).unwrap();
+    let (i, _) = e
+        .create_ordered_index_empty("people_team", t, vec![TEAM], false)
+        .unwrap();
+    let id = insert(&e, t, row(1, None, 5)).unwrap(); // v0: team 5
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap()); // v0 in a run
+    let mut tx = e.begin();
+    tx.update(t, id, row(1, None, 7)).unwrap(); // v1: team 7
+    tx.commit().unwrap();
+    let reader = e.begin(); // reads v1
+    let mut tx = e.begin();
+    tx.update(t, id, row(1, None, 9)).unwrap(); // v2: team 9
+    tx.commit().unwrap();
+    e.set_index_read_probe(Some(Arc::new(move |e: &nexdb_txn::EngineInner| {
+        // A concurrent GC excludes the reader's read-write pin (past its age limit) and raises
+        // the horizon; the storage task then freezes and flushes at that horizon.
+        clock.advance(std::time::Duration::from_secs(16 * 60));
+        e.gc();
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    })));
+    let got = reader.index_range(i, &all_teams(), None);
+    assert!(
+        matches!(got, Err(Error::SnapshotTooOld { requested, .. }) if requested == reader.snapshot().read_ts),
+        "{got:?}"
+    );
 }

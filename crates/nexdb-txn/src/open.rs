@@ -226,6 +226,8 @@ impl EngineInner {
             checkpoint_hook: std::sync::Mutex::new(None),
             #[cfg(feature = "testing")]
             checkpoint_step_probe: std::sync::Mutex::new(None),
+            #[cfg(feature = "testing")]
+            index_read_probe: std::sync::Mutex::new(None),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
             assigned_ts: AtomicU64::new(visible),
