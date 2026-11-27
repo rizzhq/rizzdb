@@ -1234,17 +1234,44 @@ fn empty_system_body() -> Vec<u8> {
     w.into_bytes()
 }
 
+/// Whether `name` is a file an interrupted `create` can leave (Phase 30a item 2), in a
+/// directory [`holds_data`] found without data. The writers on the create path, none of which
+/// uses a temporary name: the lock file [`crate::LOCK_FILE`] (`Vfs::lock`); `<1>.sys`
+/// ([`SmallFileWriter::create`], in place; `<0>.sys` too); a manifest (`MANIFEST-1`, in
+/// place, any number accepted); the WAL writer's first segment (`new_segment`, in place,
+/// without data once `holds_data` said so) and a spare (`wal-spare-<n:020>.spare`, in place;
+/// a rollover renames it to a segment name); and a P0 checkpoint at timestamp 0 (an older
+/// binary's empty bootstrap checkpoint).
+fn is_create_leftover(name: &str) -> bool {
+    name == crate::LOCK_FILE
+        || parse_file_name(name)
+            .is_some_and(|(id, kind)| kind == FileKind::System && id <= FileId(1))
+        || parse_manifest_name(name).is_some()
+        || parse_checkpoint_name(name) == Some(Timestamp::ZERO)
+        || crate::wal::parse_segment_name(name).is_some()
+        || is_spare_name(name)
+}
+
+/// Whether `name` has the shape of a [`crate::wal::SpareMaker`] spare's name.
+fn is_spare_name(name: &str) -> bool {
+    name.strip_prefix(crate::wal::SPARE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".spare"))
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database
-/// (a valid manifest, a manifest of another format, a corrupted one, or [`holds_data`]),
-/// removes leftovers of an interrupted bootstrap (never [`crate::LOCK_FILE`], Phase 26), and
-/// durably writes `<1>.sys` (empty history, `replay_from = 0`, `next_txn_id = 0`) and
-/// `MANIFEST-1` with `next_file_id = 1 + FILE_ID_LEASE`.
+/// (a valid manifest, a manifest of another format, a corrupted one, or [`holds_data`]) or a
+/// file no interrupted `create` writes (Phase 30a item 2), removes leftovers of an interrupted
+/// bootstrap (never [`crate::LOCK_FILE`], Phase 26), and durably writes `<1>.sys` (empty
+/// history, `replay_from = 0`, `next_txn_id = 0`) and `MANIFEST-1` with
+/// `next_file_id = 1 + FILE_ID_LEASE`.
 ///
 /// # Errors
 ///
 /// `DatabaseExists` (an older manifest format among the reasons); `UnsupportedFormat` for a
-/// newer manifest format and `Unsupported` for a newer binary's manifest; I/O errors (the
-/// leftovers are removed by the next attempt).
+/// newer manifest format and `Unsupported` for a newer binary's manifest; `DirectoryNotEmpty`
+/// naming the first file that is not a leftover of an interrupted `create`, before anything is
+/// removed; I/O errors (the leftovers are removed by the next attempt).
 pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
     let names = vfs.list()?;
     // A valid manifest first (cheap); a manifest of an older format (Phase 29a: on the magic
@@ -1266,6 +1293,11 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
     }
     if holds_data(vfs.as_ref(), &names)? {
         return Err(Error::DatabaseExists);
+    }
+    // Phase 30a item 2: only a name an interrupted `create` writes is a leftover; anything
+    // else refuses the directory before a file is removed.
+    if let Some(name) = names.iter().find(|n| !is_create_leftover(n)) {
+        return Err(Error::DirectoryNotEmpty { name: name.clone() });
     }
     // Phase 26 (ADR 0038): the lock file is never deleted.
     let leftovers: Vec<&String> = names.iter().filter(|n| *n != crate::LOCK_FILE).collect();
