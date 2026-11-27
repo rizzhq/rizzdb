@@ -602,31 +602,49 @@ fn keep_of(
     }
 }
 
-/// The pushdown of a columnar scan over `columns`: the first usable conjunct on one of them
-/// that is not Json (Phase 7b's rule).
+/// The pushdown of a columnar scan over `columns`: on the column of the first usable conjunct
+/// on one of them that is not Json (Phase 7b's rule), every usable conjunct on that column
+/// folded into one range, the tighter bound winning and `Excluded` at equal values (Phase 30a
+/// item 20). Contradictory conjuncts keep the first one's range alone: an empty range has no
+/// form, and the residual filter answers them.
 fn pushdown_of(
     def: &TableDef,
     columns: &[ColumnId],
     conjuncts: &[(ColumnId, CmpOp, Value)],
 ) -> Option<ValueRange> {
-    conjuncts
-        .iter()
-        .find(|(c, _, _)| columns.contains(c) && def.columns[c.index()].data_type != DataType::Json)
-        .map(|(c, op, v)| {
-            let (lower, upper) = match op {
-                CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
-                CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
-                CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
-                CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
-                CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
-                CmpOp::Ne => unreachable!("filtered"),
-            };
-            ValueRange {
-                column: *c,
-                lower,
-                upper,
-            }
-        })
+    let bounds = |op: CmpOp, v: &Value| match op {
+        CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
+        CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+        CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+        CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+        CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+        CmpOp::Ne => unreachable!("filtered"),
+    };
+    let (column, op, v) = conjuncts.iter().find(|(c, _, _)| {
+        columns.contains(c) && def.columns[c.index()].data_type != DataType::Json
+    })?;
+    let (mut lower, mut upper) = (Bound::Unbounded, Bound::Unbounded);
+    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| c == column) {
+        let (l, u) = bounds(*op, v);
+        lower = tighter(lower, l, true);
+        upper = tighter(upper, u, false);
+    }
+    let empty = match (&lower, &upper) {
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+            a > b
+                || a == b
+                    && (matches!(lower, Bound::Excluded(_)) || matches!(upper, Bound::Excluded(_)))
+        }
+        _ => false,
+    };
+    if empty {
+        (lower, upper) = bounds(*op, v);
+    }
+    Some(ValueRange {
+        column: *column,
+        lower,
+        upper,
+    })
 }
 
 /// Phase 15: the table-columns scan with its pushdown on any table column.
