@@ -48,8 +48,6 @@ use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
 use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 use nexdb_lsm::{RunHandle, Version};
 
-use crate::table::{ChunkedRead, Fetched, ReadChunk};
-
 use super::{Handle, row_id};
 
 #[cfg(feature = "testing")]
@@ -129,6 +127,41 @@ pub(crate) struct ColumnScanInput {
     pub(crate) mems: Vec<DeltaRoot>,
     /// The version whose row runs the scan reads.
     pub(crate) version: Arc<Version>,
+}
+
+/// One chunk of a column scan (Phase 29b, cut C3): what the engine's `ChunkedRead` returns,
+/// with the rows as a batch.
+pub(crate) struct ScanChunk {
+    /// The visible rows among the examined units that pass the filter.
+    pub(crate) batch: Batch,
+    /// The last sequence examined or skipped (the stream's overlay point; the amended
+    /// `ChunkedRead` contract).
+    pub(crate) examined_through: Option<RowId>,
+    /// Rows may follow.
+    pub(crate) more: bool,
+}
+
+/// A column scan read in chunks (Phase 29b, cut C3): the engine's `ChunkedRead` contract, with
+/// the rows as a batch.
+pub(crate) trait ColumnChunks {
+    /// Examines at most `max` units and returns the visible rows among them that pass the
+    /// filter (the engine's `ChunkedRead::next_chunk`).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for `max == 0`; `Io`, `StorageCorrupted`.
+    fn next_chunk(&mut self, max: usize) -> Result<ScanChunk>;
+}
+
+/// `Unsupported` for `max == 0` (a chunk of no items would claim the end of the table; code
+/// review of Phase 13b item 8, M2). The scan's copy of the engine's `check_chunk_max`.
+fn check_chunk_max(max: usize) -> Result<()> {
+    if max == 0 {
+        return Err(nexdb_core::Error::Unsupported {
+            message: "a chunk of 0 items".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1532,10 +1565,10 @@ enum SlotRead {
     Constant(Value),
 }
 
-impl ChunkedRead for LsmColumnScan {
-    fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
+impl ColumnChunks for LsmColumnScan {
+    fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> {
         // A chunk of no sequences would never end the scan.
-        crate::chunked::check_chunk_max(max)?;
+        check_chunk_max(max)?;
         let mut out = Out {
             row_ids: Vec::with_capacity(max.min(8_192)),
             // Item A10b: sized for the chunk once (at most `max` rows are emitted), not grown.
@@ -1596,11 +1629,11 @@ impl ChunkedRead for LsmColumnScan {
         for i in 0..self.sources.len() {
             self.flush(i, &mut out)?;
         }
-        Ok(ReadChunk {
-            fetched: Fetched::Columns(Batch {
+        Ok(ScanChunk {
+            batch: Batch {
                 row_ids: out.row_ids,
                 columns: out.columns,
-            }),
+            },
             // The last sequence examined or skipped: a valid overlay point (the amended
             // `ChunkedRead` contract).
             examined_through: last.map(row_id),

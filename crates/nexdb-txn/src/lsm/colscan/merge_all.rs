@@ -15,10 +15,10 @@ use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec};
 use nexdb_lsm::group::RawGroup;
 use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 
-use crate::table::{ChunkedRead, Fetched, ReadChunk};
-
 use super::super::{Handle, row_id};
-use super::{ColumnScanInput, ColumnScanStats, corrupt, zone_of};
+use super::{
+    ColumnChunks, ColumnScanInput, ColumnScanStats, ScanChunk, check_chunk_max, corrupt, zone_of,
+};
 
 /// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
 /// the variants' sizes do not matter.
@@ -504,10 +504,10 @@ impl MergeAllScan {
     }
 }
 
-impl ChunkedRead for MergeAllScan {
-    fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
+impl ColumnChunks for MergeAllScan {
+    fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> {
         // A chunk of no sequences would never end the scan.
-        crate::chunked::check_chunk_max(max)?;
+        check_chunk_max(max)?;
         let mut row_ids: Vec<RowId> = Vec::new();
         let mut out: Vec<Column> = self.slots[..self.columns]
             .iter()
@@ -541,11 +541,11 @@ impl ChunkedRead for MergeAllScan {
                 col.push(v);
             }
         }
-        Ok(ReadChunk {
-            fetched: Fetched::Columns(Batch {
+        Ok(ScanChunk {
+            batch: Batch {
                 row_ids,
                 columns: out,
-            }),
+            },
             // The last sequence merged (Phase 21: the stream's overlay point).
             examined_through: last,
             more,
