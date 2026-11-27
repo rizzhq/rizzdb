@@ -10,6 +10,7 @@ use nexdb_core::ValueRange;
 
 use super::*;
 use crate::table::{Projection, RowIdRange};
+use nexdb_lsm::colscan::ColumnChunks;
 use nexdb_lsm::group::ChunkId;
 
 /// A column-primary fixture with groups closing at `target` entries and continuing at `max`,
@@ -114,7 +115,8 @@ impl H {
 /// One chunk's shape: its rows, `examined_through`, `more`.
 type Shape = (usize, Option<RowId>, bool);
 
-/// The scan's rows and chunk shapes at `t` (`oracle`: the Phase 15 merge).
+/// The scan's rows and chunk shapes at `t` (`oracle`: the Phase 15 merge, opened by
+/// [`merge_all_oracle`] on sources of its own).
 fn scan(
     f: &Fixture,
     t: Timestamp,
@@ -123,7 +125,14 @@ fn scan(
     max: usize,
     oracle: bool,
 ) -> (Vec<(RowId, Vec<Value>)>, Vec<Shape>) {
-    let run = || {
+    type Next<'a> = Box<dyn FnMut(usize) -> (nexdb_core::Batch, Option<RowId>, bool) + 'a>;
+    let mut next: Next<'_> = if oracle {
+        let mut s = merge_all_oracle(f, t, columns, filter);
+        Box::new(move |max| {
+            let chunk = s.next_chunk(max).unwrap();
+            (chunk.batch, chunk.examined_through, chunk.more)
+        })
+    } else {
         let projection = Projection::Columns {
             def: &f.def,
             columns,
@@ -132,25 +141,56 @@ fn scan(
             .lsm
             .scan(t, RowIdRange::all(), projection, filter)
             .unwrap();
-        let mut rows = Vec::new();
-        let mut shapes = Vec::new();
-        loop {
+        Box::new(move |max| {
             let chunk = s.next_chunk(max).unwrap();
             let batch = chunk.fetched.into_batch().unwrap();
-            let r = batch.rows();
-            assert!(r.len() <= max, "a chunk returns at most max rows");
-            shapes.push((r.len(), chunk.examined_through, chunk.more));
-            rows.extend(r);
-            if !chunk.more {
-                return (rows, shapes);
-            }
-        }
+            (batch, chunk.examined_through, chunk.more)
+        })
     };
-    if oracle {
-        super::with_merge_all_scan(run)
-    } else {
-        run()
+    let mut rows = Vec::new();
+    let mut shapes = Vec::new();
+    loop {
+        let (batch, examined_through, more) = next(max);
+        let r = batch.rows();
+        assert!(r.len() <= max, "a chunk returns at most max rows");
+        shapes.push((r.len(), examined_through, more));
+        rows.extend(r);
+        if !more {
+            return (rows, shapes);
+        }
     }
+}
+
+/// The Phase 15 merge at `t` on the table's published root, its input built here from the
+/// root itself rather than by `LsmRoot::column_scan_input`, which the scan under test uses
+/// (code review of 29b batch 2, finding 12: with a shared input a wrong or missing source
+/// would be the same on both sides): the active memtable, then the frozen ones ordered newest
+/// first by their freeze timestamps, and the version.
+fn merge_all_oracle(
+    f: &Fixture,
+    t: Timestamp,
+    columns: &[ColumnId],
+    filter: Option<&ValueRange>,
+) -> nexdb_lsm::colscan::MergeAllScan {
+    let positions = crate::chunked::column_positions(&f.def, columns, filter).unwrap();
+    let input = nexdb_lsm::colscan::ColumnScanInput::new(f.lsm.load(), |root| {
+        let mut frozen: Vec<&Frozen> = root.frozen.iter().map(|m| &**m).collect();
+        frozen.sort_by_key(|m| std::cmp::Reverse(m.freeze_ts));
+        let mems = std::iter::once(root.mem.rows.clone())
+            .chain(frozen.into_iter().map(|m| m.mem.rows.clone()))
+            .collect();
+        (mems, root.version.clone())
+    });
+    nexdb_lsm::colscan::LsmColumnScan::merge_all(
+        input,
+        t,
+        &f.lsm.schema().format,
+        &f.def,
+        &positions,
+        filter.map(|r| (r.column.index(), r.clone())),
+        Box::new(|_| {}),
+    )
+    .unwrap()
 }
 
 /// The row oracle: the reference's rows at `t`, projected and filtered.
@@ -252,10 +292,10 @@ fn assert_scans_equal(h: &H, t: Timestamp) {
             for max in [1, 2, 3, 7, 1_000] {
                 let what = format!("{columns:?} {filter:?} max {max} at {t}");
                 let (rows, shapes) = scan(&h.f, t, &columns, filter.as_ref(), max, false);
-                assert_eq!(rows, want, "{what}");
-                assert_contract(&rows, &shapes, &what);
                 let (oracle, _) = scan(&h.f, t, &columns, filter.as_ref(), max, true);
+                assert_eq!(rows, oracle, "the scan against merge_all, {what}");
                 assert_eq!(oracle, want, "merge_all {what}");
+                assert_contract(&rows, &shapes, &what);
             }
         }
     }
