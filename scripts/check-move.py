@@ -94,6 +94,27 @@ Rules added after the `ultra` review of items 1-3 (Phase 29b log, its review tab
   `--allow-pub NAME` that the trailer does not hold makes the run fail (a dry run), as an
   unrecorded `--rewrite` does.
 
+Rules added after the second code review (batch 2) and for item 7's query AST move:
+- A rewrite never moves an item: an old definition is expected where the commit moved it (a
+  moved item, or the module of a renamed file), else at its old path; the new side's names are
+  followed through imports and re-exports (globs included) to definitions. So `kappa::Query`,
+  re-exported by `pub use ast::*` at the root of `kappa`, is the moved `kappa::ast::Query`;
+  a `pub use other::Query` beside the glob makes it another item.
+- Each application of a rewrite to a path in code (`OLD::X` -> `NEW::X`) is accepted per item:
+  `NEW::X` must name the item `OLD::X` named, where the commit moved it, and `OLD::X`, if it
+  still resolves in the new tree, must name that item too: a prefix rewrite that redirects an
+  item that did not move (`crate::s1::other` -> `crate::s2::other`) fails. A rewrite's NEW may
+  hold the moved items through a re-export. A macro-made item (no module the script reads
+  defines it) is the moved one when the new path reaches the module it moved to through a
+  glob (`nexdb_query::sum` and `nexdb_query::ast::sum`).
+- A glob of a module that moved whole (`pub use ast::*` for `zeta::query` -> `kappa::ast`),
+  written in the module that declares it now, passes; it re-exports no further than a `pub`
+  item of the old module reached (wider fails unless `Move-Allow-Pub`). An old glob (`use
+  super::*`) is followed by the commit's moves; any other new glob fails.
+- A `mod` line removed from a crate whose file went to a declared module of another crate
+  passes when the old parent keeps no name for it (otherwise the module "became a crate" and
+  its file must be that crate's root).
+
 Limits (what the script cannot see; the reviewer reads these by eye):
 - It is not a compiler, and a move or split commit is accepted only if `scripts/check-mir.sh
   REV` (MIR equality) passes too. Name resolution is approximate: globs are followed through
@@ -428,6 +449,7 @@ class ParsedFile:
         self.has_macros = False
         self.edits = {}
         self.touched = [False] * len(self.toks)
+        self.applied = []  # (token index, rewrite): each application of a rewrite to a path
         self.tstrs = [[norm_tok(t)] for t in self.toks]
         for k, t in enumerate(self.toks):
             if t.text == "macro_rules" and k + 1 < len(self.toks) and self.toks[k + 1].text == "!":
@@ -598,7 +620,9 @@ class ParsedFile:
             e = body + 1
             if t[e].text == "(" and t[e + 1].text in VIS_SCOPES:
                 e = self.match[e] + 1
-            vis = " ".join(x.text for x in t[body:e])
+            # As `strip_vis` spells it (`pub(crate)`, `pub(in crate::a)`): `reach` reads it.
+            vis = re.sub(r" ?([()]) ?", r"\1", " ".join(x.text for x in t[body:e]))
+            vis = vis.replace(" :: ", "::")
         return ModDecl(self, inner, name, tuple(attrs), vis, inline, t[body].line, path_attr)
 
     def _unit(self, kind, name, s, e, frames, inner, body):
@@ -636,6 +660,7 @@ class ParsedFile:
                             self.edits[i + a] = ""
                         for a in range(2 * n):
                             self.touched[i + a] = True
+                        self.applied.append((i, r))
                         r.uses += 1
                         i += 2 * n - 1
                         break
@@ -1839,12 +1864,22 @@ class Check:
             for s in sources:
                 info = self.olddb.info(s)
                 for g in (info.globs if info else []):
-                    old = fwd(abs_path(g.segs, s, self.olddb), self.rewrites,
-                              (g.unit.pf.path, path))
-                    if old == pd:
+                    gabs = abs_path(g.segs, s, self.olddb)
+                    old = fwd(gabs, self.rewrites, (g.unit.pf.path, path))
+                    # By the commit's moves (`use super::*` of a test module whose parent moved
+                    # to another crate); by a rewrite only where it names that same place.
+                    if self.expect(gabs) == pd or (old == pd and self.expect(gabs) in (gabs, pd)):
                         self._reexport(where, shown, vis, intra, module, u,
                                        self._source_vis(g, s, path))
                         return
+            whole = self._moved_module_glob(pd, module)
+            if whole is not None:
+                om, oreach = whole
+                self.r.add("intra-split imports",
+                           f"{where} `use {shown}` (glob of the moved module `{'::'.join(om)}`, "
+                           "declared here)")
+                self._reexport(where, shown, vis, False, module, u, oreach)
+                return
             if intra:
                 self.r.add("intra-split imports", f"{where} `use {shown}` (glob in the split)")
                 self._reexport(where, shown, vis, True, module, u)
@@ -1889,6 +1924,29 @@ class Check:
         else:
             self.r.fail(f"{where}: `use {shown}`: no scope its items came from imports "
                         f"`{imp.name}`")
+
+    def _moved_module_glob(self, pd, module):
+        """A glob of a module that moved whole (its file renamed: `zeta::query` ->
+        `kappa::ast`), written in the module that now declares it (`pub use ast::*` at the root
+        of `kappa`): (the old module, the reach its items had there, in the new tree), or None.
+        Its items reach no further through the glob than a `pub` item of the old module did."""
+        segs = tuple(pd.split("::"))
+        if segs[:-1] != tuple(module):
+            return None
+        olds = [o for o, n in self.pairs if o is not None and n is not None
+                and self.new[n].module == segs and self.old[o].module != segs]
+        if len(olds) != 1:
+            return None
+        om = self.old[olds[0]].module
+        if self.expect("::".join(om)) != pd:
+            return None
+        info = self.newdb.info(tuple(module))
+        if info is None or segs[-1] not in info.decls:
+            return None
+        oreach = eff_reach("pub", om, self.olddb)
+        if oreach:
+            oreach = tuple(self.expect("::".join(oreach)).split("::"))
+        return om, oreach
 
     def _source_vis(self, imp, scope, path):
         """The reach of the source scope's own import `imp`, in the new tree; None when `imp`
@@ -1991,6 +2049,18 @@ class Check:
                         o == f and n == self.newdb.crates[segs[0]] + "/lib.rs"
                         for o, n in self.pairs):
                     continue
+                # Or its file was renamed to a module of that crate that is declared (Phase 29b
+                # item 7: `nexdb_core::query` -> `nexdb_query::ast`, re-exported by the crate's
+                # root), and the old parent keeps no name for it (no `pub use kappa as child`).
+                parent = self.newdb.info(m[:-1])
+                kept = parent is not None and (d.name in parent.imports or
+                                               d.name in parent.defs or
+                                               d.name in parent.decls)
+                if not kept and any(
+                        o == f and n is not None and self.new[n].module[0] == segs[0]
+                        and "::".join(self.new[n].module) in new_by_mod
+                        for o, n in self.pairs):
+                    continue
                 self.r.fail(f"{d.pf.path}:{d.line}: `mod {d.name}` removed; its file is not "
                             f"the root of `{segs[0]}`")
                 continue
@@ -2044,6 +2114,13 @@ class Check:
                     info = self.newdb.info(t)
                     if info is not None and defs & info.defs:
                         ok = True
+                    elif info is not None:
+                        # The target re-exports a moved item (`kappa`, whose root has `pub use
+                        # ast::*` for the module `zeta::query` that became `kappa::ast`).
+                        ok = ok or any(
+                            self.expect("::".join(mod + (name,))) != "::".join(mod + (name,))
+                            and (self.expect("::".join(mod + (name,))), "def")
+                            in self.newdb.resolve_def(t, name) for name in sorted(defs))
             if not ok:
                 self.r.fail(f"rewrite '{r.raw}': `{r.new}` is not where the items of "
                             f"`{'::'.join(olds[0][0])}` went")
@@ -2126,6 +2203,103 @@ class Check:
                     self.r.fail(f"{u.where()}: the old path `{old}` of {u.label()} (now "
                                 f"`{new}`) names a different item: two items exchanged places")
 
+    def moves(self):
+        """The commit's own moves, by old definition path (no rewrite applied): a moved item
+        (`zeta::query::Query` -> `kappa::ast::Query`) and a moved file's module (`zeta::query`
+        -> `kappa::ast`)."""
+        if getattr(self, "_moves", None) is None:
+            out = {}
+            for path in sorted(self.new):
+                for u in self.new[path].units:
+                    p = u.partner
+                    if p is not None and u.impl is None and u.name and p.module != u.module:
+                        out.setdefault("::".join(p.module + (p.name,)),
+                                       "::".join(u.module + (u.name,)))
+            for o, n in self.pairs:
+                if o is not None and n is not None and self.old[o].module != self.new[n].module:
+                    out.setdefault("::".join(self.old[o].module), "::".join(self.new[n].module))
+            self._moves = out
+        return self._moves
+
+    def expect(self, path):
+        """Where the old definition `path` is in the new tree: where the commit moved it (or
+        the module holding it), else at its old path. A rewrite never moves an item: it only
+        spells the path to where the item went."""
+        moves = self.moves()
+        segs = path.split("::")
+        for k in range(len(segs), 0, -1):
+            hit = moves.get("::".join(segs[:k]))
+            if hit is not None:
+                return "::".join([hit, *segs[k:]])
+        return path
+
+    def _defs_at(self, db, segs, module):
+        """The definitions a path written in `module` names, followed through imports and
+        re-exports (globs included) of the workspace; empty when not resolved there."""
+        a = abs_path(tuple(segs), module, db).split("::")
+        if len(a) < 2 or db.info((a[0],)) is None:
+            return set()
+        return {x for x, how in db.resolve_path((a[0],), tuple(a[1:])) if how == "def"}
+
+    def _via_glob(self, want, got):
+        """Whether `got`, a name no module of the new tree defines or imports (a macro-made
+        item: `agg_builders!` makes `sum` in `nexdb_query::ast`), is `want` reached through a
+        glob of its module (`nexdb_query::sum`, by the root's `pub use ast::*`)."""
+        w, g = tuple(want.split("::")), tuple(got.split("::"))
+        if len(w) < 2 or len(g) < 2 or w[-1] != g[-1]:
+            return False
+        info = self.newdb.info(g[:-1])
+        if info is None or g[-1] in info.defs or g[-1] in info.imports:
+            return False
+        winfo = self.newdb.info(w[:-1])
+        if winfo is None or w[-1] in winfo.defs:
+            return False
+        return any(tuple(abs_path(x.segs, g[:-1], self.newdb).split("::")) == w[:-1]
+                   for x in info.globs)
+
+    def check_rewrite_items(self):
+        """Each application of a rewrite to a path in code (`OLD::X` -> `NEW::X`) is accepted
+        per item: `NEW::X` names, through the new tree's imports and re-exports, the item that
+        `OLD::X` named, where the commit moved it; and `OLD::X`, if it still resolves in the new
+        tree, names that item too (a prefix rewrite must not redirect an item that did not
+        move). `use` lines are checked by the import and rebinding rules."""
+        for pf in self.old.values():
+            t = pf.toks
+            for i, r in pf.applied:
+                u = next((x for x in pf.units if x.s <= i < x.e), None)
+                if u is None or u.partner is None or u.kind == "use":
+                    continue
+                if t[i].kind in COMMENT_KINDS:
+                    continue
+                n = len(r.old_segs)
+                rest, j = [], i + 2 * n
+                while j < len(t) and t[j].kind == "ident":
+                    rest.append(t[j].text)
+                    if j + 2 < len(t) and t[j + 1].text == "::" and t[j + 2].kind == "ident":
+                        j += 2
+                    else:
+                        break
+                if not rest:
+                    continue
+                old = tuple(r.old_segs) + tuple(rest)
+                new = tuple(r.new_segs) + tuple(rest)
+                a = self._defs_at(self.olddb, old, u.module)
+                if not a:
+                    continue
+                want = {self.expect(x) for x in a}
+                b = self._defs_at(self.newdb, new, u.partner.module)
+                where = f"{u.partner.where()}: rewrite '{r.raw}' in {u.partner.label()}"
+                if b != want:
+                    now = "it did not move" if want == a else f"now `{_one(want)}`"
+                    self.r.fail(f"{where}: `{'::'.join(new)}` names "
+                                + (f"`{_one(b)}`" if b else "nothing")
+                                + f"; `{'::'.join(old)}` named `{_one(a)}` ({now})")
+                    continue
+                still = self._defs_at(self.newdb, old, u.partner.module)
+                if still and still != want:
+                    self.r.fail(f"{where}: `{'::'.join(old)}` still names `{_one(still)}`; the "
+                                f"rewrite redirects it to `{_one(b)}`")
+
     def moved_map(self):
         out = {}
         for path in sorted(self.new):
@@ -2174,10 +2348,16 @@ class Check:
                         self.r.fail(f"{u.where()}: `{'::'.join(segs)}` in {u.label()} {msg}")
 
     def _compare(self, a, b, mmap, files, segs, crate):
-        ad = {self._map_old(x, mmap, files, crate) for x, how in a if how == "def"}
-        ag = {self._map_old(x, mmap, files, crate) for x, how in a if how == "glob"}
+        # An old definition is expected where the commit moved it, or at its old path; the new
+        # side's paths are definitions too (re-exports followed), so a rewritten import that
+        # reaches the moved item through a re-export (`kappa::Query`, the root's `pub use
+        # ast::*`) is the same item, and one that redirects an item that did not move is not.
+        ad = {self.expect(x) for x, how in a if how == "def"}
+        ag = {self.expect(x) for x, how in a if how == "glob"}
         bd = {x for x, how in b if how == "def"}
         bg = {x for x, how in b if how == "glob"}
+        if len(ad) == 1 and len(bd) == 1 and ad != bd and self._via_glob(_one(ad), _one(bd)):
+            ad = bd
         const = " (a constant pattern becomes a binding)" if \
             re.fullmatch(r"[A-Z][A-Z0-9_]*", segs[-1]) and len(segs) == 1 else ""
         if ad:
@@ -2219,6 +2399,7 @@ class Check:
         self.check_cfg()
         self.check_exchanged()
         self.check_bindings()
+        self.check_rewrite_items()
         self.check_nonrs()
         self.check_rewrite_uses()
         if fmt.failed:

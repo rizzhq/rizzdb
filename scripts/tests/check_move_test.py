@@ -443,14 +443,21 @@ CASES = [
      fold(ZETA_LIB.replace("pub use child::Item;", "pub use child::{Item, Other};")),
      "imports `Other`", FOLD, ()),
     ("integration_test_import_reordered", 0,
-     {"crates/alpha/tests/t.rs": user("T", NEW_USES)}, "check-move: MOVE", TEST_RW, ()),
+     dict(fold(), **{"crates/alpha/tests/t.rs": user("T", NEW_USES)}), "check-move: MOVE",
+     f"Move-Rewrites: {FOLD}, {TEST_RW}\nMove-Allow-Pub: parent", ()),
     ("integration_test_import_changed", 1,
      {"crates/alpha/tests/t.rs": user("T", ("use std::fmt::Debug;", "use std::sync::Arc;"))},
      ("imports `Arc` from `std::sync::Arc`; the scope its items came from had "
       "`alpha::parent::Arc`"), TEST_RW, ()),
     ("bin_import_reordered", 0,
-     {"crates/alpha/src/bin/tool.rs": user("Tool", NEW_USES, attr="", name="main")},
-     "check-move: MOVE", BIN_RW, ()),
+     dict(fold(), **{"crates/alpha/src/bin/tool.rs": user("Tool", NEW_USES, attr="",
+                                                          name="main")}),
+     "check-move: MOVE", f"Move-Rewrites: {FOLD}, {BIN_RW}\nMove-Allow-Pub: parent", ()),
+    # Finding 4 of the second code review: with `zeta` kept beside its folded copy, a rewrite of
+    # the import site redirects it to another item (`zeta::Arc` did not move).
+    ("integration_test_rewrite_to_unmoved_copy", 1,
+     {"crates/alpha/tests/t.rs": user("T", NEW_USES)},
+     "`Arc` in fn t resolved to `zeta::Arc` and now to `alpha::parent::Arc`", TEST_RW, ()),
     ("glob_star_does_not_cross_slash", 1,
      {"src/c/inner.rs": INNER.replace("crate::old::", "crate::new::"),
       "src/lib.rs": LIB + "mod new;\n", "src/old.rs": None, "src/new.rs": "pub(crate) fn value() {}\n"},
@@ -835,6 +842,101 @@ for _n, *_ in KAPPA_CASES:
     EXTRA_BASES[_n] = KAPPA_BASE
 CASES += KAPPA_CASES
 
+# Phase 29b item 7 (Q4) and the coordinator's request after finding 6 of the second code review:
+# a module moves whole to another crate (`zeta::query` -> `kappa::ast`), re-exported by a root
+# glob (`pub use ast::*`); the import sites are rewritten to the crate (`zeta::query::=kappa::`,
+# inside it `zeta::query::=crate::`), the moved tests keep `use super::*`; `three` is made by a
+# macro of the moved file.
+AST_QUERY = ("//! Query.\n\npub struct Query(pub u32);\n\npub fn make() -> Query {\n    Query(1)\n}\n"
+             "\nmacro_rules! mk {\n    ($n:ident) => {\n        pub fn $n() -> u32 {\n            3\n"
+             "        }\n    };\n}\n\nmk!(three);\n"
+             "\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn makes() {\n"
+             "        assert_eq!(make().0, 1);\n    }\n}\n")
+AST_PLAN = "//! Plan.\n\nuse zeta::query::Query;\n\npub fn run(q: &Query) -> u32 {\n    q.0\n}\n"
+AST_ALPHA = ("//! Alpha.\n\nuse zeta::query::{Query, make, three};\n\npub fn a() -> Query {\n"
+             "    make()\n}\n\npub fn b() -> u32 {\n    zeta::query::make().0 + three()\n}\n")
+AST_KAPPA = "//! Kappa.\n\nmod plan;\n\npub use plan::run;\n"
+AST_OTHER = "//! Other.\n\npub struct Query(pub u64);\n\npub fn make() -> Query {\n    Query(2)\n}\n"
+AST_BASE = {
+    "Cargo.toml": WS,
+    "crates/zeta/Cargo.toml": CARGO.replace('"demo"', '"zeta"'),
+    "crates/zeta/src/lib.rs": "//! Zeta.\n\npub mod query;\n",
+    "crates/zeta/src/query.rs": AST_QUERY,
+    "crates/kappa/Cargo.toml": CARGO.replace('"demo"', '"kappa"')
+    + '\n[dependencies]\nzeta = { path = "../zeta" }\n',
+    "crates/kappa/src/lib.rs": AST_KAPPA,
+    "crates/kappa/src/plan.rs": AST_PLAN,
+    "crates/alpha/Cargo.toml": CARGO.replace('"demo"', '"alpha"')
+    + '\n[dependencies]\nkappa = { path = "../kappa" }\nzeta = { path = "../zeta" }\n',
+    "crates/alpha/src/lib.rs": AST_ALPHA,
+}
+AST_MOVE = {
+    "crates/zeta/src/lib.rs": "//! Zeta.\n",
+    "crates/zeta/src/query.rs": None,
+    "crates/kappa/src/ast.rs": AST_QUERY,
+    "crates/kappa/src/lib.rs": AST_KAPPA.replace("mod plan;\n", "mod ast;\nmod plan;\n").replace(
+        "pub use plan::run;\n", "pub use ast::*;\npub use plan::run;\n"),
+    "crates/kappa/src/plan.rs": AST_PLAN.replace("zeta::query::", "crate::"),
+    "crates/alpha/src/lib.rs": AST_ALPHA.replace("zeta::query::", "kappa::"),
+}
+AST_TRAILER = "Move-Rewrites: zeta::query::=crate::@crates/kappa/src/*, zeta::query::=kappa::"
+AST_CASES = [
+    ("ast_module_to_crate_root_glob", 0, AST_MOVE, "check-move: MOVE", AST_TRAILER, ()),
+    # `pub use other::Query` beside the glob: `kappa::Query` is now another item.
+    ("ast_reexport_shadowed_by_other_item", 1,
+     dict(AST_MOVE, **{"crates/kappa/src/other.rs": AST_OTHER,
+                       "crates/kappa/src/lib.rs": AST_MOVE["crates/kappa/src/lib.rs"].replace(
+                           "mod plan;\n", "mod other;\nmod plan;\n").replace(
+                           "pub use plan::run;\n", "pub use other::Query;\npub use plan::run;\n")}),
+     "`Query`", AST_TRAILER, ()),
+    # A root glob for a module that did not move (`kappa::plan` stays where it was).
+    ("ast_root_glob_of_unmoved_module", 1,
+     dict(AST_MOVE, **{"crates/kappa/src/lib.rs": AST_MOVE["crates/kappa/src/lib.rs"]
+                       + "pub use plan::*;\n"}),
+     "`use plan::*` is a glob no scope", AST_TRAILER, ()),
+    # The moved tests gain a glob their source scope did not have.
+    ("ast_moved_file_new_glob", 1,
+     dict(AST_MOVE, **{"crates/kappa/src/ast.rs": AST_QUERY.replace(
+         "    use super::*;\n", "    use super::*;\n    use crate::plan::*;\n")}),
+     "use crate::plan::*", AST_TRAILER, ()),
+    # The old module was `pub(crate)` in `zeta` (its items reached no further than the crate):
+    # the root glob makes them public, which needs `Move-Allow-Pub`.
+    ("ast_root_glob_widens", 1,
+     {k: v for k, v in AST_MOVE.items() if "plan" not in k and "alpha" not in k},
+     "re-exports beyond the ceiling", None, ()),
+]
+for _n, *_ in AST_CASES:
+    EXTRA_BASES[_n] = AST_BASE
+EXTRA_BASES["ast_root_glob_widens"] = dict(AST_BASE, **{
+    "crates/zeta/src/lib.rs": "//! Zeta.\n\npub(crate) mod query;\n",
+    "crates/kappa/src/plan.rs": "//! Plan.\n\npub fn run(q: &u32) -> u32 {\n    *q\n}\n",
+    "crates/alpha/src/lib.rs": "//! Alpha.\n"})
+CASES += AST_CASES
+
+# Finding 4 of the second code review: a prefix rewrite is accepted per item. `v` moves from
+# `s1` to `s2`; `other` exists in both and does not move.
+S1_RW = "pub(crate) fn v() -> u32 {\n    1\n}\n\npub(crate) fn other() -> u32 {\n    10\n}\n"
+S2_RW = "pub(crate) fn other() -> u32 {\n    20\n}\n"
+USE_V = "\npub(crate) fn use_v() -> u32 {\n    crate::s1::v()\n}\n"
+USE_OTHER = "\npub(crate) fn use_other() -> u32 {\n    crate::s1::other()\n}\n"
+RW_BASE = dict(BASE, **{"src/lib.rs": LIB + "mod s1;\nmod s2;\n", "src/s1.rs": S1_RW,
+                        "src/s2.rs": S2_RW})
+RW_AFTER = {"src/s1.rs": "pub(crate) fn other() -> u32 {\n    10\n}\n",
+            "src/s2.rs": S2_RW + "\npub(crate) fn v() -> u32 {\n    1\n}\n"}
+RW_CASES = [
+    ("rewrite_per_item_moved", 0, dict(RW_AFTER, **{"src/b.rs": B + USE_V.replace("s1", "s2")}),
+     "check-move: MOVE", "crate::s1::=crate::s2::@src/*", ()),
+    ("rewrite_redirects_unmoved_item", 1,
+     dict(RW_AFTER, **{"src/b.rs": B + (USE_V + USE_OTHER).replace("s1", "s2")}),
+     "`crate::s2::other` names `demo::s2::other`; `crate::s1::other` named `demo::s1::other`",
+     "crate::s1::=crate::s2::@src/*", ()),
+]
+for _n, *_ in RW_CASES:
+    EXTRA_BASES[_n] = RW_BASE
+EXTRA_BASES["rewrite_per_item_moved"] = dict(RW_BASE, **{"src/b.rs": B + USE_V})
+EXTRA_BASES["rewrite_redirects_unmoved_item"] = dict(RW_BASE, **{"src/b.rs": B + USE_V + USE_OTHER})
+CASES += RW_CASES
+
 
 def _prepare(name, files):
     """Variants whose files are built from more than a dictionary."""
@@ -874,6 +976,8 @@ def _prepare(name, files):
                "src/b/tests.rs": "const T: u32 = 0;\n",
                "src/b/loom_tests.rs": "pub(crate) const T: u32 = 0;\n"}
         return base, new
+    if name in ("integration_test_import_reordered", "bin_import_reordered"):
+        return dict(WS_BASE), files  # the fold and its import sites in one commit
     if name.startswith(("integration_test_", "bin_import_")):
         # The fold is in the base already (zeta stays): the commit changes only the import site.
         base = dict(WS_BASE, **{k: v for k, v in fold().items() if v is not None})
@@ -946,6 +1050,12 @@ def run_case(tmp, name, files, trailer, args):
     r = subprocess.run([sys.executable, str(SCRIPT), "HEAD", *args], cwd=repo,
                        capture_output=True, text=True, check=False, env=env)
     return r.returncode, r.stdout + r.stderr
+
+
+# `CHECK_MOVE_ONLY=a,b` runs only the cases whose names start with one of those prefixes.
+_ONLY = tuple(x for x in os.environ.get("CHECK_MOVE_ONLY", "").split(",") if x)
+if _ONLY:
+    CASES = [c for c in CASES if c[0].startswith(_ONLY)]
 
 
 class CheckMoveFixtures(unittest.TestCase):
