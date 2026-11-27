@@ -2,9 +2,9 @@ name: CI
 
 # Two tiers (P2 decision log row 67), sized to the free Actions minutes:
 # - `fast` runs on every push to `main` that changes code. A newer push cancels an older run.
-# - the full matrix (`full`, `lsm-tiny`, `storage-column`) runs only when the workflow is started
-#   by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`), at least at every phase
-#   close.
+# - the full matrix (`full`, `lsm-tiny`, `differentials`, `storage-column`) runs only when the
+#   workflow is started by hand (Actions → CI → Run workflow, or `gh workflow run ci.yml`), at
+#   least at every phase close.
 on:
   push:
     branches: [main]
@@ -109,6 +109,23 @@ jobs:
       - run: cargo nextest run --workspace
         env:
           NEXDB_LSM_TINY: "1"
+
+  # Phase 30a item 14 (P3 criterion 4): the differentials in release, where the column scan's and
+  # the commit's debug-only cross-checks are compiled out and only the oracles compare
+  # (`.config/nextest.toml`, profile `differentials`).
+  differentials:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --release --profile differentials
 
   # Phase 15 exit criterion 9: the workspace suite with new tables of `EngineConfig::default()`
   # column-primary (`NEXDB_STORAGE=column`, read by builds with the `testing` feature).
