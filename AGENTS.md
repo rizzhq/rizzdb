@@ -53,4 +53,8 @@ NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary
 When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -n`, `shellcheck`,
 `ruff`, `py_compile`).
 
+For a move or split commit (Phase 29b, 29c) both `scripts/check-move.py REV` and
+`scripts/check-mir.sh REV` (MIR equality before and after, minutes and a few GB of scratch
+space) must pass.
+
 Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.

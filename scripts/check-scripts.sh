@@ -3,7 +3,8 @@
 # `scripts/**/*.sh`; `ruff check` and `python3 -m py_compile` (compiled into a temporary
 # directory, nothing written beside the sources) on the bench gateway, `scripts/*.py` and
 # `scripts/tests/*.py`; then the fixture self-tests of `check-move.py` (Phase 29b spec, "Move
-# discipline": scratch git repositories, the pinned `rustfmt`) and of `count-lines.sh`. A
+# discipline": scratch git repositories, the pinned `rustfmt`), of `check-mir.sh` (scratch
+# cargo crates built on the pinned toolchain, about 20 s) and of `count-lines.sh`. A
 # missing tool is an error, never a silent skip. Run it when `scripts/` changes (CI:
 # `.github/workflows/scripts.yml`).
 #
@@ -77,6 +78,11 @@ if ! PYTHONPYCACHEPREFIX="$cache" python3 "$root/scripts/tests/check_move_test.p
   failed=1
 fi
 echo "check-scripts: check-move.py self-test run"
+need cargo "rustup (the toolchain pinned in rust-toolchain.toml)"
+if ! "$root/scripts/check-mir.sh" --self-test; then
+  echo "check-scripts: check-mir.sh self-test failed" >&2
+  failed=1
+fi
 if ! "$root/scripts/count-lines.sh" --self-test; then
   echo "check-scripts: count-lines.sh self-test failed" >&2
   failed=1
