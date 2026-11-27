@@ -10,6 +10,7 @@ use crate::sync::Ordering;
 
 #[cfg(doc)]
 use super::LsmEnv;
+use super::colscan::ColumnScanInput;
 use super::{LsmAuthority, SchemaSnapshot, Sources, Tokened};
 
 /// The active memtable's writers (commit section only): the row tree's delta log and one key
@@ -112,6 +113,21 @@ impl Tokened for Frozen {
 pub(crate) type LsmRoot = Sources<MemRoot, Frozen, Version>;
 
 impl Sources<MemRoot, Frozen, Version> {
+    /// The column scan's input from a loaded root (an associated function: the loom switch's
+    /// `Arc` is not a receiver type): the root itself as the hold, the memtables' row roots in
+    /// the order the scan reads them (active, then frozen newest first) and the version.
+    pub(super) fn column_scan_input(root: crate::sync::Arc<Self>) -> ColumnScanInput {
+        let mems = std::iter::once(root.mem.rows.clone())
+            .chain(root.frozen.iter().map(|f| f.mem.rows.clone()))
+            .collect();
+        let version = root.version.clone();
+        ColumnScanInput {
+            hold: Box::new(root),
+            mems,
+            version,
+        }
+    }
+
     pub(super) fn row_mems(&self) -> Vec<Mem<'_>> {
         std::iter::once(Mem::Rows(&self.mem.rows))
             .chain(self.frozen.iter().map(|f| Mem::Rows(&f.mem.rows)))

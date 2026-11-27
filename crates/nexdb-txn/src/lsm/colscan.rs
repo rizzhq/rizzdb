@@ -40,17 +40,17 @@ mod merge_all;
 use std::sync::Arc;
 
 use nexdb_core::{Batch, Column, ColumnVec, DataType, Result, RowId, Timestamp, Value, ValueRange};
-use nexdb_lsm::RunHandle;
 #[cfg(feature = "testing")]
 use nexdb_lsm::colblock::Zone;
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::encoding::{Checked, FusedCheck, ValueChunk};
 use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
 use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
+use nexdb_lsm::{RunHandle, Version};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
-use super::{Handle, LsmRoot, row_id};
+use super::{Handle, row_id};
 
 #[cfg(feature = "testing")]
 pub(crate) use merge_all::MergeAllScan;
@@ -117,6 +117,18 @@ pub(super) fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_c
         offset: 0,
         reason: format!("block {block}: {reason}"),
     }
+}
+
+/// What a scan reads: the sources of one published root, and what keeps its runs (Phase 29b,
+/// cut C2).
+pub(crate) struct ColumnScanInput {
+    /// Held for the scan's life: the runs are not retired while the scan reads them. The first
+    /// field of the scan too, so it drops before the sources.
+    pub(crate) hold: Box<dyn Send>,
+    /// The memtables' row roots: the active memtable, then the frozen ones, newest first.
+    pub(crate) mems: Vec<DeltaRoot>,
+    /// The version whose row runs the scan reads.
+    pub(crate) version: Arc<Version>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -268,7 +280,7 @@ fn seq_at(h: &RunHandle, g: usize, l: &Loaded, i: usize) -> Result<u64> {
 /// The LSM's table-columns scan (`Projection::Columns` over the whole table).
 pub(crate) struct LsmColumnScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
-    _root: crate::sync::Arc<LsmRoot>,
+    _hold: Box<dyn Send>,
     ts: Timestamp,
     specs: Option<Arc<[ColumnSpec]>>,
     types: Vec<DataType>,
@@ -315,14 +327,14 @@ enum Winner {
 }
 
 impl LsmColumnScan {
-    /// A scan of `root` at `ts` returning the table columns `columns` (positions), keeping rows
-    /// whose column `filter.0` lies in `filter.1`.
+    /// A scan of `input` at `ts` returning the table columns `columns` (positions), keeping
+    /// rows whose column `filter.0` lies in `filter.1`.
     ///
     /// # Errors
     ///
     /// A read error of a first entries block.
     pub(crate) fn new(
-        root: crate::sync::Arc<LsmRoot>,
+        input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,
         def: &nexdb_core::TableDef,
@@ -350,17 +362,22 @@ impl LsmColumnScan {
             BlockFormat::Columns(s) => Some(s.clone()),
             BlockFormat::Entries => None,
         };
+        let ColumnScanInput {
+            hold,
+            mems,
+            version,
+        } = input;
         let mut sources = Vec::new();
-        for mem in std::iter::once(&root.mem.rows).chain(root.frozen.iter().map(|f| &f.mem.rows)) {
+        for mem in mems {
             let mut cursor = mem.cursor(None);
             let current = cursor.next();
             sources.push(Source::Mem(Box::new(MemSource {
-                root: mem.clone(),
+                root: mem,
                 cursor,
                 current,
             })));
         }
-        let levels = root.version.rows();
+        let levels = version.rows();
         let mut run_sources: Vec<Vec<Handle>> =
             levels.level(0).iter().map(|r| vec![r.clone()]).collect();
         for l in 1..nexdb_lsm::LEVELS {
@@ -395,7 +412,7 @@ impl LsmColumnScan {
             }
         }
         let mut scan = Self {
-            _root: root,
+            _hold: hold,
             ts,
             specs,
             types,
@@ -420,7 +437,7 @@ impl LsmColumnScan {
     /// As [`MergeAllScan::new`].
     #[cfg(feature = "testing")]
     pub(crate) fn merge_all(
-        root: crate::sync::Arc<LsmRoot>,
+        input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,
         def: &nexdb_core::TableDef,
@@ -428,7 +445,7 @@ impl LsmColumnScan {
         filter: Option<(usize, ValueRange)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<MergeAllScan> {
-        MergeAllScan::new(root, ts, format, def, columns, filter, sink)
+        MergeAllScan::new(input, ts, format, def, columns, filter, sink)
     }
 
     // ----- entries sources --------------------------------------------------------------

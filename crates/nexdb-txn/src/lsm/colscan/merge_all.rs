@@ -17,8 +17,8 @@ use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
-use super::super::{Handle, LsmRoot, row_id};
-use super::{ColumnScanStats, corrupt, zone_of};
+use super::super::{Handle, row_id};
+use super::{ColumnScanInput, ColumnScanStats, corrupt, zone_of};
 
 /// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
 /// the variants' sizes do not matter.
@@ -74,7 +74,7 @@ enum Candidate {
 /// tests and the `merge_all` switch only).
 pub(crate) struct MergeAllScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
-    _root: crate::sync::Arc<LsmRoot>,
+    _hold: Box<dyn Send>,
     ts: Timestamp,
     specs: Option<std::sync::Arc<[ColumnSpec]>>,
     types: Vec<DataType>,
@@ -96,14 +96,14 @@ pub(crate) struct MergeAllScan {
 }
 
 impl MergeAllScan {
-    /// A scan of `root` at `ts` returning the table columns `columns` (positions), keeping rows
-    /// whose column `filter.0` lies in `filter.1`.
+    /// A scan of `input` at `ts` returning the table columns `columns` (positions), keeping
+    /// rows whose column `filter.0` lies in `filter.1`.
     ///
     /// # Errors
     ///
     /// A read error of a first block.
     pub(crate) fn new(
-        root: crate::sync::Arc<LsmRoot>,
+        input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,
         def: &nexdb_core::TableDef,
@@ -127,17 +127,22 @@ impl MergeAllScan {
                 (def.is_dropped(id), def.default_of(id).clone())
             })
             .collect();
+        let ColumnScanInput {
+            hold,
+            mems,
+            version,
+        } = input;
         let mut sources = Vec::new();
-        for mem in std::iter::once(&root.mem.rows).chain(root.frozen.iter().map(|f| &f.mem.rows)) {
+        for mem in mems {
             let mut cursor = mem.cursor(None);
             let current = cursor.next();
             sources.push(Source::Mem(Box::new(MemSource {
-                root: mem.clone(),
+                root: mem,
                 cursor,
                 current,
             })));
         }
-        let levels = root.version.rows();
+        let levels = version.rows();
         for run in levels.level(0) {
             sources.push(Source::Runs {
                 runs: vec![run.clone()],
@@ -163,7 +168,7 @@ impl MergeAllScan {
             BlockFormat::Entries => None,
         };
         let mut scan = Self {
-            _root: root,
+            _hold: hold,
             ts,
             specs,
             types,

@@ -492,7 +492,7 @@ impl TableReader for LsmAuthority {
         if colscan::merge_all_forced() {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
             return Ok(Box::new(colscan::LsmColumnScan::merge_all(
-                self.load(),
+                LsmRoot::column_scan_input(self.load()),
                 ts,
                 &self.schema().format,
                 def,
@@ -502,7 +502,7 @@ impl TableReader for LsmAuthority {
             )?));
         }
         Ok(Box::new(colscan::LsmColumnScan::new(
-            self.load(),
+            LsmRoot::column_scan_input(self.load()),
             ts,
             &self.schema().format,
             def,
