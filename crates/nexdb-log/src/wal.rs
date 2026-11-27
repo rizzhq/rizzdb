@@ -1226,7 +1226,8 @@ fn fresh_header(
 }
 
 /// Prefix of the names of spare segments ([`SpareMaker`]): not segment names, so readers never
-/// see them; a writer's creation removes leftovers (names of [`is_spare_name`]'s shape only).
+/// see them; a writer's creation removes leftovers (names of a spare's exact shape,
+/// `wal-spare-<n:020>.spare`, only).
 pub const SPARE_PREFIX: &str = "wal-spare-";
 
 /// Whether `name` has the shape of a [`SpareMaker`] spare's name, `wal-spare-<n:020>.spare`.
