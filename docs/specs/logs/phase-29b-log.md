@@ -983,3 +983,20 @@ needed (reverted one at a time). All builds, both clippy runs, both documentatio
   move is then committed on its own by its author. Lesson recorded as decision-log row 99:
   agents sharing a checkout commit through a private index (`GIT_INDEX_FILE`), since a
   path-limited commit still takes what another agent staged.
+
+- **2026-11-27, coordinator: MIR verdicts and one contract clarification.** `check-mir.sh`
+  (`645c4f9`) says EQUAL for the fold `f09c316` (21 052 items), the `run.rs` split `83f3d95`
+  (6 276), the `manifest.rs` split `7d351ec` (7 027), the `lsm.rs` split `ee4f204` (14 533,
+  not reviewed by anyone before this) and the `index.rs` split `29ab08f` (13 771), in all four
+  configurations; NOT EQUAL for two commits that are not moves. **The column-scan move
+  `252808e` is equal in dev, test and `testing` and differs in release** in 14 bodies of
+  `nexdb_lsm::colscan`, by inlined scopes only: their callees are now in the same crate. With
+  MIR inlining off the release build is EQUAL (4 394 items). Accepted, and the spec now says
+  that a move between crates is compared in release with inlining off (row 100); the
+  optimiser's different choices are a performance matter for the close measurement, which
+  re-measures the scans P2's criterion 4 rests on.
+- **2026-11-27, coordinator's answers on item 5.** Accepted: the one-line documentation cut
+  `b08ed1a` before the move (a link to a private item, which rustdoc refuses once the module
+  is public); six scan types public instead of the three the spec named (the public
+  signatures use the other three); the `Move-Allow-Pub:` trailer for `colscan` and
+  `MergeAllScan`.

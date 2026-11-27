@@ -120,6 +120,15 @@ declared rewrites, spans and allocation ids; an item present on one side only fa
 the compiler's own answer to "does every name still resolve to the same item, and is every
 item still built". It does not see comments, documentation or visibility, which the textual
 script covers. For a move between crates the check compares the union of the two crates.
+**In the release configuration a move between crates is compared with MIR inlining off**
+(`--no-mir-inline`; row 100): the inliner treats a callee of the same crate differently from
+one of another crate, so the optimised MIR of moved bodies differs by inlined scopes although
+every body is the same before inlining. A split inside one crate must be equal in release as
+built. What a move between crates does to the optimiser is a performance question, answered
+by measurement (29c's latency report, the close measurement), not by this check. The tool
+reads MIR through `-Zunpretty=mir` with `RUSTC_BOOTSTRAP` on the pinned stable toolchain
+(plain `--emit=mir` trims paths, which would hide a changed module); that is acceptable for
+a check tool and is never used to build the product.
 
 Anything that is not a move is a **cut**: its own commit before the move it enables, small,
 with its pin named below.
