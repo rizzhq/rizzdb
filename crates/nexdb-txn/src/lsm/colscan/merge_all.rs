@@ -15,9 +15,9 @@ use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec};
 use nexdb_lsm::group::RawGroup;
 use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 
-use super::super::{Handle, row_id};
 use super::{
-    ColumnChunks, ColumnScanInput, ColumnScanStats, ScanChunk, check_chunk_max, corrupt, zone_of,
+    ColumnChunks, ColumnScanInput, ColumnScanStats, Handle, ScanChunk, check_chunk_max, corrupt,
+    row_id, zone_of,
 };
 
 /// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
@@ -71,8 +71,9 @@ enum Candidate {
 }
 
 /// The Phase 15 scan: every sequence merged per entry (the oracle, `#[doc(hidden)]` in spirit:
-/// tests and the `merge_all` switch only).
-pub(crate) struct MergeAllScan {
+/// tests and the `merge_all` switch only). Its rows equal [`super::LsmColumnScan`]'s (README
+/// invariant 1).
+pub struct MergeAllScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _hold: Box<dyn Send>,
     ts: Timestamp,
@@ -102,7 +103,7 @@ impl MergeAllScan {
     /// # Errors
     ///
     /// A read error of a first block.
-    pub(crate) fn new(
+    pub fn new(
         input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,

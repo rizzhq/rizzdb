@@ -48,47 +48,32 @@ use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
 use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 use nexdb_lsm::{RunHandle, Version};
 
-use super::{Handle, row_id};
-
 #[cfg(feature = "testing")]
-pub(crate) use merge_all::MergeAllScan;
+pub use merge_all::MergeAllScan;
 
-/// Counters of one scan, handed to the sink when the scan drops (`LsmStats`).
+/// A run handle as the scan's sources hold it (the scan's copy of the engine's `Handle`).
+type Handle = std::sync::Arc<RunHandle>;
+
+/// The row id of row sequence `sequence` (the scan's copy of the engine's `row_id`).
+fn row_id(sequence: u64) -> RowId {
+    RowId::new(sequence)
+}
+
+/// Counters of one scan, handed to the sink when the scan drops (the engine adds them to its
+/// `LsmStats`; measurement only, they decide nothing).
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ColumnScanStats {
-    pub(crate) blocks_read: u64,
+pub struct ColumnScanStats {
+    /// Blocks or groups the scan read or loaded (entries blocks, format-2 groups).
+    pub blocks_read: u64,
     /// Bytes of the blocks or chunks read (on disk, cached or not).
-    pub(crate) bytes_read: u64,
-    pub(crate) values_decoded: u64,
-    pub(crate) values_skipped: u64,
-    /// Phase 25: the spec's scan counters (`crate::scan_stats`).
-    pub(crate) scan: crate::ScanStats,
-}
-
-#[cfg(feature = "testing")]
-thread_local! {
-    /// Test hook: this thread's table-columns scans use the Phase 15 merge ([`MergeAllScan`]).
-    static MERGE_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// **Test only:** runs `f` with this thread's table-columns scans on the Phase 15 merge (the
-/// oracle of exit 2).
-#[cfg(feature = "testing")]
-pub(crate) fn with_merge_all<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            MERGE_ALL.with(|m| m.set(self.0));
-        }
-    }
-    let _reset = Reset(MERGE_ALL.with(|m| m.replace(true)));
-    f()
-}
-
-/// Whether this thread's scans use the oracle.
-#[cfg(feature = "testing")]
-pub(crate) fn merge_all_forced() -> bool {
-    MERGE_ALL.with(std::cell::Cell::get)
+    pub bytes_read: u64,
+    /// Value slots decoded.
+    pub values_decoded: u64,
+    /// Value slots not decoded because the filter excluded their block, group or slice (zone
+    /// maps or a constant slot).
+    pub values_skipped: u64,
+    /// Phase 25: the spec's scan counters (`nexdb_lsm::scan_stats`).
+    pub scan: nexdb_lsm::scan_stats::ScanStats,
 }
 
 /// The zone of table column `c` among a block's zones (every slot but Json is zoned).
@@ -118,32 +103,33 @@ pub(super) fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_c
 }
 
 /// What a scan reads: the sources of one published root, and what keeps its runs (Phase 29b,
-/// cut C2).
-pub(crate) struct ColumnScanInput {
-    /// Held for the scan's life: the runs are not retired while the scan reads them. The first
-    /// field of the scan too, so it drops before the sources.
-    pub(crate) hold: Box<dyn Send>,
+/// cut C2). The sources must be one root's, so that the scan reads one snapshot (README
+/// invariant 1).
+pub struct ColumnScanInput {
+    /// Held for the scan's life: the runs are not retired while the scan reads them (README
+    /// invariant 6). The first field of the scan too, so it drops before the sources.
+    pub hold: Box<dyn Send>,
     /// The memtables' row roots: the active memtable, then the frozen ones, newest first.
-    pub(crate) mems: Vec<DeltaRoot>,
+    pub mems: Vec<DeltaRoot>,
     /// The version whose row runs the scan reads.
-    pub(crate) version: Arc<Version>,
+    pub version: Arc<Version>,
 }
 
 /// One chunk of a column scan (Phase 29b, cut C3): what the engine's `ChunkedRead` returns,
 /// with the rows as a batch.
-pub(crate) struct ScanChunk {
+pub struct ScanChunk {
     /// The visible rows among the examined units that pass the filter.
-    pub(crate) batch: Batch,
+    pub batch: Batch,
     /// The last sequence examined or skipped (the stream's overlay point; the amended
     /// `ChunkedRead` contract).
-    pub(crate) examined_through: Option<RowId>,
+    pub examined_through: Option<RowId>,
     /// Rows may follow.
-    pub(crate) more: bool,
+    pub more: bool,
 }
 
 /// A column scan read in chunks (Phase 29b, cut C3): the engine's `ChunkedRead` contract, with
 /// the rows as a batch.
-pub(crate) trait ColumnChunks {
+pub trait ColumnChunks {
     /// Examines at most `max` units and returns the visible rows among them that pass the
     /// filter (the engine's `ChunkedRead::next_chunk`).
     ///
@@ -310,8 +296,10 @@ fn seq_at(h: &RunHandle, g: usize, l: &Loaded, i: usize) -> Result<u64> {
 // ---------------------------------------------------------------------------------------------
 // The scan
 
-/// The LSM's table-columns scan (`Projection::Columns` over the whole table).
-pub(crate) struct LsmColumnScan {
+/// The LSM's table-columns scan (`Projection::Columns` over the whole table): the rows of one
+/// root visible at the scan's timestamp, the newest version at or below it deciding (README
+/// invariant 1; the module documentation).
+pub struct LsmColumnScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
     _hold: Box<dyn Send>,
     ts: Timestamp,
@@ -366,7 +354,7 @@ impl LsmColumnScan {
     /// # Errors
     ///
     /// A read error of a first entries block.
-    pub(crate) fn new(
+    pub fn new(
         input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,
@@ -469,7 +457,7 @@ impl LsmColumnScan {
     ///
     /// As [`MergeAllScan::new`].
     #[cfg(feature = "testing")]
-    pub(crate) fn merge_all(
+    pub fn merge_all(
         input: ColumnScanInput,
         ts: Timestamp,
         format: &BlockFormat,
