@@ -513,7 +513,7 @@ pub(super) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
         /// Phase 11 exit criterion 3 and Phase 13b item 3 (Phase 25b: the reads of the LSM
         /// memtable, the segment merge deleted): the delta log answers every read like the
@@ -675,7 +675,7 @@ pub(super) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
         /// Bisect fix (2026-11-03): with rows spread over many row-set pages (added out of
         /// order), every row's newest entry at every snapshot equals the oracle's, from the

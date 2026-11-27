@@ -10,7 +10,8 @@
 pub mod history;
 mod model;
 pub mod query;
-pub mod seed;
+
+pub use nexdb_seed as seed;
 
 pub use model::{Model, ModelTxn};
 pub use nexdb_core::TableDefInput;

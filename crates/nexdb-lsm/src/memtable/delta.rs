@@ -289,7 +289,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
         /// Phase 10 exit criterion 7: incremental prune steps (any batch, interleaved with
         /// applies above the horizon) equal the P0 full prune after a complete pass, and

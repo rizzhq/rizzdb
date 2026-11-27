@@ -202,7 +202,7 @@ fn check_round_trip(
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 128, ..nexdb_seed::proptest_config() })]
 
     /// Key-tree runs round-trip: properties, point reads, cursors.
     #[test]
@@ -213,7 +213,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 48, ..nexdb_seed::proptest_config() })]
 
     /// Row-tree runs round-trip, rows decoded once per block.
     #[test]
@@ -223,7 +223,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 128, ..nexdb_model::seed::proptest_config() })]
+    #![proptest_config(ProptestConfig { cases: 128, ..nexdb_seed::proptest_config() })]
 
     /// `Block::decode` and `RunProps::decode` are total on random bytes, and on random bodies
     /// with a valid CRC and count.

@@ -309,7 +309,7 @@ dependencies = [
 name = "nexdb-core"
 version = "0.0.0"
 dependencies = [
- "nexdb-model",
+ "nexdb-seed",
  "proptest",
  "serde_json",
  "thiserror",
@@ -323,6 +323,7 @@ dependencies = [
  "nexdb-core",
  "nexdb-log",
  "nexdb-model",
+ "nexdb-seed",
  "proptest",
  "rand 0.9.5",
  "rand_chacha",
@@ -338,7 +339,7 @@ dependencies = [
  "nexdb-core",
  "nexdb-log",
  "nexdb-lsm",
- "nexdb-model",
+ "nexdb-seed",
  "proptest",
  "rand 0.9.5",
  "rand_chacha",
@@ -350,6 +351,7 @@ name = "nexdb-model"
 version = "0.0.0"
 dependencies = [
  "nexdb-core",
+ "nexdb-seed",
  "proptest",
  "rand 0.9.5",
  "rand_chacha",
@@ -363,10 +365,19 @@ dependencies = [
  "nexdb-log",
  "nexdb-model",
  "nexdb-query",
+ "nexdb-seed",
  "nexdb-txn",
  "proptest",
  "rand 0.9.5",
  "rand_chacha",
+]
+
+[[package]]
+name = "nexdb-seed"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rand 0.9.5",
 ]
 
 [[package]]
@@ -379,6 +390,7 @@ dependencies = [
  "nexdb-log",
  "nexdb-lsm",
  "nexdb-model",
+ "nexdb-seed",
  "nexdb-txn",
  "proptest",
  "rand 0.9.5",

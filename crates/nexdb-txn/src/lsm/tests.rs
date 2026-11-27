@@ -675,7 +675,7 @@ fn run_equivalence_on(
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 24,
-        ..nexdb_model::seed::proptest_config()
+        ..nexdb_seed::proptest_config()
     })]
 
     /// Exit criterion 2 (authority equivalence), through the authority's test hooks.

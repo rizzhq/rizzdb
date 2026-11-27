@@ -417,7 +417,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_seed::proptest_config() })]
 
         /// `PBitmap` equals `RoaringTreemap` on random operations around chunk boundaries;
         /// emptied chunks leave the map (`check_invariants`) and `len` stays exact (Phase 11
@@ -511,7 +511,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 256, ..nexdb_seed::proptest_config() })]
 
         /// Phase 24 item 6a: `Candidates` equals `BTreeSet` for `or_of` (over persistent
         /// bitmaps, some sharing chunks), `and`, `and_not`, `or`, `len`, `contains`, `iter`,

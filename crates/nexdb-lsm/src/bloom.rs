@@ -193,7 +193,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_seed::proptest_config() })]
 
         /// No false negatives, whatever the keys and bits per key; decode round-trips.
         #[test]
@@ -222,7 +222,7 @@ mod tests {
     /// 0.5–1.5 % (expected about 0.8 %), for row keys and for text keys.
     #[test]
     fn false_positive_rate_at_ten_bits_per_key() {
-        let seed = nexdb_model::seed::env_seed().unwrap_or(7);
+        let seed = nexdb_seed::env_seed().unwrap_or(7);
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         for text in [false, true] {
             let key = |n: u64| {

@@ -32,7 +32,7 @@ mod tests {
     use super::*;
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 512, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 512, ..nexdb_seed::proptest_config() })]
 
         /// Row keys sort like sequences and round-trip.
         #[test]

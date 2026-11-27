@@ -260,12 +260,12 @@ fn name(m: &ManifestV2) -> String {
 fn small_config(cases: u32) -> ProptestConfig {
     ProptestConfig {
         cases,
-        ..nexdb_model::seed::proptest_config()
+        ..nexdb_seed::proptest_config()
     }
 }
 
 proptest! {
-    #![proptest_config(nexdb_model::seed::proptest_config())]
+    #![proptest_config(nexdb_seed::proptest_config())]
 
     /// Every kind (system, full-state, LSM trees with 1–7 levels and empty and large keys,
     /// derived kinds 4 and 5 mixed) round-trips; `decode_outcome` dispatches on the magic;

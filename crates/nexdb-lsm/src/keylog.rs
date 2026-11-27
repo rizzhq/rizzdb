@@ -513,7 +513,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 128, ..nexdb_model::seed::proptest_config() })]
+        #![proptest_config(ProptestConfig { cases: 128, ..nexdb_seed::proptest_config() })]
 
         /// The key log answers `newest_at` and cursors like a `BTreeMap` model, on random
         /// histories with seals and tiered merges at random points (installed at once, later,

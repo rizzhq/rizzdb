@@ -346,7 +346,7 @@ fn run_history_with(
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 16,
-        ..nexdb_model::seed::proptest_config()
+        ..nexdb_seed::proptest_config()
     })]
 
     /// Exit 2: the scan equals the Phase 15 merge and a row scan at every snapshot checked,

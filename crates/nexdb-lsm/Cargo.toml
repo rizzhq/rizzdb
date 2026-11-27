@@ -26,7 +26,7 @@ testing = []
 
 [dev-dependencies]
 nexdb-lsm = { path = ".", features = ["testing"] }
-nexdb-model.workspace = true
+nexdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

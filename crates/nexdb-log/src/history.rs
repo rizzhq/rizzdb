@@ -461,7 +461,7 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(nexdb_model::seed::proptest_config())]
+        #![proptest_config(nexdb_seed::proptest_config())]
 
         /// `version_at`, `table_at` and `meta_at` equal a model that applies the records to a
         /// `DurableMeta` one by one, at every timestamp; `from_meta` of the final meta rebuilds

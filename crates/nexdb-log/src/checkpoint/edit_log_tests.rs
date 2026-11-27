@@ -636,7 +636,7 @@ fn install_edit_checks_its_files() {
 /// snapshot).
 #[test]
 fn manifest_bytes_are_amortized() {
-    nexdb_model::seed::for_each_seed(24, |seed| {
+    nexdb_seed::for_each_seed(24, |seed| {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let vfs = TestVfs::new(seed);
         let mut c = bootstrap(Arc::new(vfs.clone())).unwrap();
