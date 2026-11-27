@@ -315,8 +315,8 @@ commit holds its test; the log shows the test failing on the parent.
 
 Expected net: about +240 production lines, +660 test lines.
 
-Review batches, each by a fresh agent that does not see the author's reasoning: items 2–5
-at `ultra` (deletion, durability, recovery); items 6–8, 13, 16, 20 at `high`; items 9–11,
+Review batches, each by a fresh agent that does not see the author's reasoning: items 1–5
+at `ultra` (item 1's tests; deletion, durability, recovery); items 6–8, 13, 16, 20 at `high`; items 9–11,
 15, 17–19 at `ultra` (the commit section, a lock taken earlier, visibility of rows); item 12
 at `ultra` after 29c; items 14, 21–24 at `high`. Each batch's done gate is one run of the
 full checks, with `--no-fail-fast`, and a crash campaign.

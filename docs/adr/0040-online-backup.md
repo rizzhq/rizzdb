@@ -5,6 +5,9 @@
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26, Phase 29a: `BackupOptions.mode` and `BackupReport.linked_bytes`
   are removed ([Amendments (Phase 29a)](#amendments-phase-29a-2026-11-26)).
+- **Amended:** 2026-11-27, Phase 30a item 5: a failed backup's cleanup stops at a failed
+  barrier, so it may leave a complete backup behind; no barrier when the manifest was never
+  created ([Amendments (Phase 30a)](#amendments-phase-30a-2026-11-27)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26b)
 - **Related:** ADR 0012 and 0036 (manifest), ADR 0018 (WAL retention), ADR 0023 (sealing the WAL),
