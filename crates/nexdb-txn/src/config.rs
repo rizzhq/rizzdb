@@ -101,6 +101,16 @@ impl EngineConfig {
         false
     }
 
+    /// Whether a commit drops the tombstone of an updated row's old ordered-index entry
+    /// (`TestHooks::skip_index_tombstones`; `false` in production).
+    #[inline]
+    pub fn test_skip_index_tombstones(&self) -> bool {
+        #[cfg(feature = "testing")]
+        return self.test.skip_index_tombstones;
+        #[cfg(not(feature = "testing"))]
+        false
+    }
+
     /// The representation panic to inject (`TestHooks::inject_rep_panic`; `None` in
     /// production).
     #[inline]
@@ -234,6 +244,12 @@ pub struct TestHooks {
     /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
     /// validator test, Phase 10 spec).
     pub break_uniqueness: bool,
+    /// **Test only** (Phase 30a item 15): a commit writes no tombstone for the old entry of a
+    /// row it updates in an ordered index (the delta keeps its new entry only), so the old
+    /// entry stays visible and names a row whose tuple moved: the engine bug that the
+    /// ordered reads' debug recheck catches. The reference authority's own delta check
+    /// refuses such a commit in debug builds; tests use an LSM table.
+    pub skip_index_tombstones: bool,
     /// **Test only:** panics inside that representation's synchronous apply of that commit,
     /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
     /// representation is disconnected and rebuilt, the commit succeeds. At a timestamp that
@@ -276,6 +292,7 @@ impl Default for TestHooks {
             conflict_prune_batch: conflict::PRUNE_BATCH,
             work_batch: locks::WORK_BOUND,
             break_uniqueness: false,
+            skip_index_tombstones: false,
             inject_rep_panic: None,
             inject_authority_panic: None,
             max_index_codes: u32::MAX - 1,
@@ -294,6 +311,7 @@ impl std::fmt::Debug for TestHooks {
             .field("conflict_prune_batch", &self.conflict_prune_batch)
             .field("work_batch", &self.work_batch)
             .field("break_uniqueness", &self.break_uniqueness)
+            .field("skip_index_tombstones", &self.skip_index_tombstones)
             .field("inject_rep_panic", &self.inject_rep_panic)
             .field("inject_authority_panic", &self.inject_authority_panic)
             .field("max_index_codes", &self.max_index_codes)

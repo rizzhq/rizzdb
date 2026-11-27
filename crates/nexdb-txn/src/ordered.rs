@@ -383,7 +383,7 @@ impl crate::Txn<'_> {
                     }
                 }
             };
-            self.index_rows(table, read)
+            self.index_rows(i, table, read)
         })
     }
 
@@ -407,7 +407,7 @@ impl crate::Txn<'_> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
             let (_, read) = self.index_read(i, range, limit)?;
-            self.index_rows(table, read)
+            self.index_rows(i, table, read)
         })
     }
 
@@ -590,10 +590,14 @@ impl crate::Txn<'_> {
         Ok((ix, all))
     }
 
-    /// The rows of an overlaid read, in its order: own images as they are, committed rows by
-    /// one sorted `multi_get` (Phase 21), conformed to the snapshot's definition.
+    /// The rows of an overlaid read of index `i`, in its order: own images as they are,
+    /// committed rows by one sorted `multi_get` (Phase 21), conformed to the snapshot's
+    /// definition. Debug builds recheck each committed row: its entry, recomputed from the
+    /// row, must be the entry read (Phase 30a item 15; an index that names a row whose tuple
+    /// moved is an engine bug). No cost in release builds.
     fn index_rows(
         &self,
+        i: IndexId,
         table: TableId,
         read: Vec<(Key, RowId, Option<Row>)>,
     ) -> nexdb_core::Result<Vec<(RowId, Row)>> {
@@ -611,6 +615,24 @@ impl crate::Txn<'_> {
             .into_iter()
             .map(|(id, _, row)| (id, conform.row(row)))
             .collect();
+        if cfg!(debug_assertions) {
+            let def = self
+                .catalog
+                .catalog
+                .index_def(self.snapshot.catalog_version, i)?;
+            let table_def = self.def_of(table)?;
+            let ix = OrderedIx::new(def, table_def);
+            for (key, id, _) in read.iter().filter(|(_, _, own)| own.is_none()) {
+                if let Some(row) = fetched.get(id) {
+                    assert!(
+                        ix.entry(table_def, row, *id) == *key,
+                        "engine bug: an entry of ordered index {i:?} names row {id:?}, whose \
+                         row at {} has another entry",
+                        self.snapshot.read_ts
+                    );
+                }
+            }
+        }
         read.into_iter()
             .map(|(_, id, own)| match own {
                 Some(row) => Ok((id, row)),

@@ -907,3 +907,46 @@ fn a_limited_read_asks_for_its_need_after_a_full_chunk() {
     let got: Vec<RowId> = got.into_iter().map(|(id, _)| id).collect();
     assert_eq!(got, ids[5..10].to_vec());
 }
+
+/// Phase 30a item 15: in a debug build an ordered-index read rechecks each committed row's
+/// entry against the entry it read. Under `TestHooks::skip_index_tombstones` an update leaves
+/// the row's old entry behind; a range read over the old tuple finds that entry and its row
+/// (now outside the range) and must panic as an engine bug instead of returning the row.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "engine bug")]
+fn an_ordered_read_rechecks_the_entry_of_each_row() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            test: nexdb_txn::TestHooks {
+                skip_index_tombstones: true,
+                ..nexdb_txn::TestHooks::default()
+            },
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(people()).unwrap();
+    let (i, _) = e
+        .create_ordered_index_empty("people_team", t, vec![TEAM], false)
+        .unwrap();
+    let id = insert(&e, t, row(1, None, 5)).unwrap();
+    let mut tx = e.begin();
+    tx.update(t, id, row(1, None, 9)).unwrap();
+    tx.commit().unwrap();
+    let col = nexdb_core::IndexColumn {
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let range = nexdb_core::KeyRange::index(
+        &[col],
+        &[],
+        std::ops::Bound::Included(&Value::Int64(0)),
+        std::ops::Bound::Excluded(&Value::Int64(7)),
+    )
+    .unwrap();
+    let rows = e.begin_read_only().index_range(i, &range, None).unwrap();
+    panic!("the read returned {rows:?}, a row whose team is 9");
+}

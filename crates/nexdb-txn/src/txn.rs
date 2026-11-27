@@ -1699,10 +1699,17 @@ impl<'e> Txn<'e> {
                 }
                 WriteOp::Delete(..) => None,
             };
-            deltas.push(
+            let mut row_deltas =
                 self.indexes
-                    .deltas(ixs, self.def_of(*t)?, *id, after, &mut tuples),
-            );
+                    .deltas(ixs, self.def_of(*t)?, *id, after, &mut tuples);
+            if self.engine.config.test_skip_index_tombstones() {
+                for d in &mut row_deltas {
+                    if d.new.is_some() {
+                        d.old = None;
+                    }
+                }
+            }
+            deltas.push(row_deltas);
         }
         Ok(Prepared {
             keys,
