@@ -913,6 +913,72 @@ EXTRA_BASES["ast_root_glob_widens"] = dict(AST_BASE, **{
     "crates/alpha/src/lib.rs": "//! Alpha.\n"})
 CASES += AST_CASES
 
+# The third code review's finding 1 (and 2): a third crate re-exports the AST, as the model does;
+# the caller is rewritten to it. Its import of `three` may be under a `cfg`, and its own macro
+# may make another `three`. The resolver enumerates every binding a name may have in some
+# configuration and fails closed where it cannot read a macro. `check_mir.py`'s self-test
+# builds the same trees (Q4_THIRD_CRATE).
+Q4T_TRAILER = ("Move-Rewrites: zeta::query::=crate::@crates/kappa/src/*, "
+               "zeta::query::=kappa::@crates/beta/**, zeta::query::=beta::@crates/alpha/**")
+Q4T_MINE = ("\nmacro_rules! mine {\n    ($n:ident) => {\n        /// Mine.\n        pub fn $n() -> u32 {"
+            "\n            99\n        }\n    };\n}\n\nmine!(three);\n")
+Q4T_ALPHA = ("//! Alpha.\n\nuse zeta::query::{Query, make};\n\npub fn a() -> Query {\n    make()\n}\n\n"
+             "pub fn b() -> u32 {\n    zeta::query::make().0 + zeta::query::three()\n}\n")
+
+
+def q4_third_crate(bind_old, bind_new, extra=""):
+    """(base, commit) of the AST move with a crate `beta` that re-exports it (binding `three`
+    by `bind_*`, plus `extra`) and a crate `alpha` that calls `three` through `beta` after."""
+    def beta(prefix, bind):
+        return ("//! Beta.\n\n" + bind + f"pub use {prefix}{{Query, make}};\n" + extra)
+    bcargo = CARGO.replace('"demo"', '"beta"') + ('\n[dependencies]\nkappa = { path = "../kappa" }'
+                                                  '\nzeta = { path = "../zeta" }\n')
+    acargo = CARGO.replace('"demo"', '"alpha"') + ('\n[dependencies]\nbeta = { path = "../beta" }\n'
+                                                   'kappa = { path = "../kappa" }\n'
+                                                   'zeta = { path = "../zeta" }\n')
+    base = dict(AST_BASE, **{"crates/beta/Cargo.toml": bcargo,
+                             "crates/beta/src/lib.rs": beta("zeta::query::", bind_old),
+                             "crates/alpha/Cargo.toml": acargo, "crates/alpha/src/lib.rs": Q4T_ALPHA})
+    commit = dict(AST_MOVE, **{"crates/beta/src/lib.rs": beta("kappa::", bind_new),
+                               "crates/alpha/src/lib.rs": Q4T_ALPHA.replace("zeta::query::", "beta::")})
+    return base, commit
+
+
+Q4_THIRD_CRATE = {
+    # control: `beta` re-exports `three` unconditionally (the real Q4 and model shape)
+    "q4t_honest_reexport": (0, q4_third_crate("pub use zeta::query::three;\n",
+                                              "pub use kappa::three;\n")),
+    # variant A: the import is dead (`cfg(any())`); `beta`'s own macro makes another `three`
+    "q4t_dead_cfg_import_beside_macro": (1, q4_third_crate(
+        "#[cfg(any())]\npub use zeta::query::three;\n", "#[cfg(any())]\npub use kappa::three;\n",
+        Q4T_MINE)),
+    # variant B: the import holds outside loom; under `cfg(loom)` the macro makes another one
+    "q4t_loom_import_beside_loom_macro": (1, q4_third_crate(
+        "#[cfg(not(loom))]\npub use zeta::query::three;\n",
+        "#[cfg(not(loom))]\npub use kappa::three;\n",
+        Q4T_MINE.replace("mine!(three);", "#[cfg(loom)]\nmine!(three);"))),
+    # finding 2: `beta` globs the AST and its own macro makes `three`, shadowing the glob
+    "q4t_glob_shadowed_by_macro": (1, q4_third_crate("pub use zeta::query::*;\n",
+                                                     "pub use kappa::*;\n", Q4T_MINE)),
+    # the same with the macro only under `cfg(loom)`
+    "q4t_glob_beside_loom_macro": (1, q4_third_crate(
+        "pub use zeta::query::*;\n", "pub use kappa::*;\n",
+        Q4T_MINE.replace("mine!(three);", "#[cfg(loom)]\nmine!(three);"))),
+    # an invocation of a macro the script cannot read beside the glob: unresolved
+    "q4t_glob_beside_unknown_macro": (1, q4_third_crate(
+        "pub use zeta::query::*;\n", "pub use kappa::*;\n",
+        "\nzeta_macros::make!(three);\n")),
+}
+Q4T_NEEDLES = {"q4t_honest_reexport": "check-move: MOVE",
+               "q4t_dead_cfg_import_beside_macro": "`beta::three` names `beta::three` (and 1 more)",
+               "q4t_loom_import_beside_loom_macro": "`beta::three` names `beta::three` (and 1 more)",
+               "q4t_glob_shadowed_by_macro": "`beta::three` names `beta::three`;",
+               "q4t_glob_beside_loom_macro": "`beta::three` names `beta::three` (and 1 more)",
+               "q4t_glob_beside_unknown_macro": "whose items the script cannot see"}
+for _n, (_code, (_base, _commit)) in Q4_THIRD_CRATE.items():
+    EXTRA_BASES[_n] = _base
+    CASES.append((_n, _code, _commit, Q4T_NEEDLES[_n], Q4T_TRAILER, ()))
+
 # Finding 4 of the second code review: a prefix rewrite is accepted per item. `v` moves from
 # `s1` to `s2`; `other` exists in both and does not move.
 S1_RW = "pub(crate) fn v() -> u32 {\n    1\n}\n\npub(crate) fn other() -> u32 {\n    10\n}\n"

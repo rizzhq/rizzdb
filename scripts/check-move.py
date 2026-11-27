@@ -111,9 +111,7 @@ Rules added after the second code review (batch 2) and for item 7's query AST mo
   `NEW::X` must name the item `OLD::X` named, where the commit moved it, and `OLD::X`, if it
   still resolves in the new tree, must name that item too: a prefix rewrite that redirects an
   item that did not move (`crate::s1::other` -> `crate::s2::other`) fails. A rewrite's NEW may
-  hold the moved items through a re-export. A macro-made item (no module the script reads
-  defines it) is the moved one when the new path reaches the module it moved to through a
-  glob (`nexdb_query::sum` and `nexdb_query::ast::sum`).
+  hold the moved items through a re-export.
 - A glob of a module that moved whole (`pub use ast::*` for `zeta::query` -> `kappa::ast`),
   written in the module that declares it now, passes; it re-exports no further than a `pub`
   item of the old module reached (wider fails unless `Move-Allow-Pub`). An old glob (`use
@@ -121,6 +119,22 @@ Rules added after the second code review (batch 2) and for item 7's query AST mo
 - A `mod` line removed from a crate whose file went to a declared module of another crate
   passes when the old parent keeps no name for it (otherwise the module "became a crate" and
   its file must be that crate's root).
+
+Rules added after the third code review (batch 3), shared with `check_mir.py`'s re-export
+resolution:
+- Names are resolved for every configuration, failing closed. A name a module defines or imports
+  unconditionally and explicitly is that binding. Otherwise it has every binding it may have in
+  some configuration: a definition or explicit `use` under a `cfg`, an item a module-level macro
+  invocation makes there, and (unless such an invocation makes it unconditionally) what the
+  module's globs supply, `cfg`-gated globs included. The items an invocation makes are read
+  from a `macro_rules!` of the same file (every identifier of the input and the item names its
+  body writes), `thread_local!` (its statics) and `proptest!` (its functions); any other
+  module-level invocation (`include!`, a path-qualified or foreign macro) makes the name
+  unresolved there. Old and new bindings must be the same set, after the commit's moves (an
+  unresolved place too: only a module that moved whole, or did not change, passes); a rewrite
+  must name exactly the moved item. So a `#[cfg(any())] pub use kappa::three` beside a macro that
+  makes another `three`, or a `cfg(loom)` macro beside the import, fails. The items a moved
+  invocation makes move with it (`thread_local!`'s statics).
 
 Limits (what the script cannot see; the reviewer reads these by eye):
 - It is not a compiler, and a move or split commit is accepted only if `scripts/check-mir.sh
@@ -521,6 +535,13 @@ class ParsedFile:
                 continue
             if t[k].kind == "ident" and nxt == "!":
                 return "macro", k
+            # A path-qualified invocation (`crate_macros::make!(x)`): named by its last segment.
+            j = k
+            while j + 2 < hi and t[j].kind == "ident" and t[j + 1].text == "::" and \
+                    t[j + 2].kind == "ident":
+                j += 2
+            if j > k and j + 1 < hi and t[j + 1].text == "!":
+                return "macro", j
             return "other", k
         return "other", k
 
@@ -1006,6 +1027,38 @@ def parse_use(u):
     return out
 
 
+MACRO_ITEM_KWS = ("fn", "struct", "enum", "union", "const", "static", "type", "trait", "mod")
+
+
+def _macro_made(pf, u):
+    """The names a module-level macro invocation may define, or None when the script cannot
+    tell: for a `macro_rules!` of the same file, every identifier of the input and the item
+    names written in its body; for `thread_local!` its `static` names; for `proptest!` its
+    `fn` names. `include!` and other macros are unknown."""
+    t = pf.toks
+    k = next((i for i in range(u.body, u.e) if t[i].text in "([{"), u.e)
+    inner = t[k + 1:pf.match.get(k, u.e)] if k < u.e else []
+    name = (u.name or "")[:-1]
+    if name in ("thread_local", "proptest"):
+        kw = "static" if name == "thread_local" else "fn"
+        return {inner[i + 1].text for i in range(len(inner) - 1)
+                if inner[i].text == kw and inner[i + 1].kind == "ident"} - {"mut"} | \
+            {inner[i + 2].text for i in range(len(inner) - 2)
+             if inner[i].text == "static" and inner[i + 1].text == "mut"}
+    bang = next((i for i in range(u.body, u.e) if t[i].text == "!"), u.e)
+    if bang - 2 >= u.body and t[bang - 2].text == "::":
+        return None  # path-qualified: not this file's `macro_rules!` of that name
+    rules = [x for x in pf.units if x.kind == "macro_rules" and x.name == name]
+    if len(rules) != 1:
+        return None
+    r = rules[0]
+    body = t[r.body:r.e]
+    made = {x.text for x in inner if x.kind == "ident"}
+    made |= {body[i + 1].text for i in range(len(body) - 1)
+             if body[i].text in MACRO_ITEM_KWS and body[i + 1].kind == "ident"}
+    return made
+
+
 def cfg_atoms(pf, s, e):
     """The `cfg` conjuncts of the outer attributes in tokens [s, e): `all(a, b)` flattened."""
     t, atoms, i = pf.toks, set(), s
@@ -1043,6 +1096,13 @@ class ModInfo:
         self.globs = []
         self.defs = set()
         self.decls = {}
+        # Fail closed (the third code review's finding 1): names bound under a `cfg` (a `use`,
+        # a definition, a `mod`), globs under a `cfg`, and the module-level macro invocations
+        # (`include!` among them): [(cfg atoms, identifiers of the input, `name!`, line)].
+        self.cond_defs = set()
+        self.cond_imports = set()  # id() of the `Import`s under a `cfg`
+        self.cond_globs = []
+        self.macros = []  # (gated, names it may make or None when unknown, `name!`, line)
 
 
 class ModuleDB:
@@ -1058,6 +1118,7 @@ class ModuleDB:
         self._info = {}
         self._defs = {}
         self._stack, self._cycle = set(), False
+        self.unresolved = {}  # path -> why the resolution stops there
 
     def parse(self, path):
         if path in self.parsed:
@@ -1127,18 +1188,29 @@ class ModuleDB:
         for u in pf.units:
             if u.inner != inner:
                 continue
+            gated = bool(cfg_atoms(pf, u.s, u.body))
             if u.kind == "use":
                 for imp in parse_use(u):
                     if imp.glob:
                         info.globs.append(imp)
+                        if gated:
+                            info.cond_globs.append(imp)
                     else:
                         info.imports.setdefault(imp.name, []).append(imp)
+                        if gated:
+                            info.cond_imports.add(id(imp))
             elif u.name and u.impl is None and u.kind in DEF_KINDS | {"union", "moddecl"}:
                 info.defs.add(u.name)
+                if gated:
+                    info.cond_defs.add(u.name)
+            elif u.kind == "macro" and u.impl is None:
+                info.macros.append((gated, _macro_made(pf, u), u.name, u.line))
         for d in pf.decls:
             if d.inner == inner:
                 info.decls[d.name] = d
                 info.defs.add(d.name)
+                if any(a.startswith("# [ cfg") for a in d.attrs):
+                    info.cond_defs.add(d.name)
         self._info[module] = info
         return info
 
@@ -1218,7 +1290,10 @@ class ModuleDB:
     def resolve_def(self, module, name, depth=0):
         """What `name` names in `module`, followed through workspace imports and globs:
         {(path, how)} with how "def" (a definite path), "glob" (path: an external glob's
-        module) or "none". Local definitions and explicit imports come before globs."""
+        module), "unresolved" (path: where the script cannot tell; the reason is in
+        `self.unresolved`) or "none". Unconditional definitions and explicit imports come
+        before globs; a name bound only under a `cfg` or by a macro invocation has every
+        binding it may have in some configuration."""
         key = (module, name)
         if key in self._defs:
             return self._defs[key]
@@ -1229,10 +1304,13 @@ class ModuleDB:
         self._stack.add(key)
         info = self.info(module) if depth < 12 else None
         out = set()
-        if info is None or name in info.defs:
-            out.add(("::".join(module + (name,)), "def"))
-        elif name in info.imports:
-            for imp in info.imports[name]:
+        here = "::".join(module + (name,))
+        imps = info.imports.get(name, []) if info is not None else []
+        certain = [i for i in imps if id(i) not in info.cond_imports]
+        if info is None or (name in info.defs and name not in info.cond_defs):
+            out.add((here, "def"))
+        elif certain or (imps and name not in info.defs and not self._open(info, name)):
+            for imp in (certain or imps):
                 target = tuple(abs_path(imp.segs, module, self).split("::"))
                 if len(target) > 1 and self.info(target[:-1]) is not None:
                     before = self._cycle
@@ -1245,19 +1323,54 @@ class ModuleDB:
                     out |= sub or (set() if cyc else {("::".join(target), "def")})
                 else:
                     out.add(("::".join(target), "def"))
+        elif any(m[1] is None for m in info.macros):
+            # Fail closed: a module-level macro invocation the script cannot read (`include!`,
+            # a macro defined elsewhere) may make any name.
+            m = next(m for m in info.macros if m[1] is None)
+            out.add((here, "unresolved"))
+            self.unresolved[here] = (f"`{'::'.join(module)}` has a module-level `{m[2]}` (line "
+                                     f"{m[3]}) whose items the script cannot see")
         else:
-            for g in info.globs:
-                tmod = tuple(abs_path(g.segs, module, self).split("::"))
-                if self.info(tmod) is not None:
-                    out |= {x for x in self.resolve_def(tmod, name, depth + 1) if x[1] != "none"}
+            # Every binding the name may have in some configuration (the third code review's
+            # finding 1): a definition or an explicit import under a `cfg`, an item a macro
+            # invocation makes (`agg_builders!(..., sum => Sum, ...)` makes `sum` here), and,
+            # unless a macro makes it unconditionally, whatever the globs supply.
+            if name in info.defs:
+                out.add((here, "def"))
+            made = [m for m in info.macros if name in m[1]]
+            if made:
+                out.add((here, "def"))
+            for imp in imps:
+                target = tuple(abs_path(imp.segs, module, self).split("::"))
+                if len(target) > 1 and self.info(target[:-1]) is not None:
+                    sub = {x for x in self.resolve_def(target[:-1], target[-1], depth + 1)
+                           if x[1] != "none"}
+                    out |= sub or {("::".join(target), "def")}
                 else:
-                    out.add(("::".join(tmod), "glob"))
+                    out.add(("::".join(target), "def"))
+            if not any(not m[0] for m in made):
+                out |= self._through_globs(info, module, name, depth)
         self._stack.discard(key)
         res = frozenset(out or {("", "none")})
         if not self._cycle:  # a result that met a cycle is partial: not cached
             self._defs[key] = res
         self._cycle = outer or self._cycle
         return res
+
+    def _open(self, info, name):
+        """Whether `name`, bound in the module `info` only under a `cfg`, may resolve to
+        something else in another configuration: a glob or a macro invocation there."""
+        return bool(info.globs) or any(m[1] is None or name in m[1] for m in info.macros)
+
+    def _through_globs(self, info, module, name, depth):
+        out = set()
+        for g in info.globs:
+            tmod = tuple(abs_path(g.segs, module, self).split("::"))
+            if self.info(tmod) is not None:
+                out |= {x for x in self.resolve_def(tmod, name, depth + 1) if x[1] != "none"}
+            else:
+                out.add(("::".join(tmod), "glob"))
+        return out
 
     def resolve_path(self, module, segs):
         """A path written in `module` (its first segment resolved in that scope, the rest
@@ -2257,6 +2370,12 @@ class Check:
                     if p is not None and u.impl is None and u.name and p.module != u.module:
                         out.setdefault("::".join(p.module + (p.name,)),
                                        "::".join(u.module + (u.name,)))
+                        # The items a moved macro invocation makes move with it
+                        # (`thread_local!`'s statics).
+                        if u.kind == "macro":
+                            for n in sorted(_macro_made(p.pf, p) or ()):
+                                out.setdefault("::".join(p.module + (n,)),
+                                               "::".join(u.module + (n,)))
             for o, n in self.pairs:
                 if o is not None and n is not None and self.old[o].module != self.new[n].module:
                     out.setdefault("::".join(self.old[o].module), "::".join(self.new[n].module))
@@ -2281,23 +2400,8 @@ class Check:
         a = abs_path(tuple(segs), module, db).split("::")
         if len(a) < 2 or db.info((a[0],)) is None:
             return set()
-        return {x for x, how in db.resolve_path((a[0],), tuple(a[1:])) if how == "def"}
-
-    def _via_glob(self, want, got):
-        """Whether `got`, a name no module of the new tree defines or imports (a macro-made
-        item: `agg_builders!` makes `sum` in `nexdb_query::ast`), is `want` reached through a
-        glob of its module (`nexdb_query::sum`, by the root's `pub use ast::*`)."""
-        w, g = tuple(want.split("::")), tuple(got.split("::"))
-        if len(w) < 2 or len(g) < 2 or w[-1] != g[-1]:
-            return False
-        info = self.newdb.info(g[:-1])
-        if info is None or g[-1] in info.defs or g[-1] in info.imports:
-            return False
-        winfo = self.newdb.info(w[:-1])
-        if winfo is None or w[-1] in winfo.defs:
-            return False
-        return any(tuple(abs_path(x.segs, g[:-1], self.newdb).split("::")) == w[:-1]
-                   for x in info.globs)
+        return {(x, how) for x, how in db.resolve_path((a[0],), tuple(a[1:]))
+                if how in ("def", "unresolved")}
 
     def check_rewrite_items(self):
         """Each application of a rewrite to a path in code (`OLD::X` -> `NEW::X`) is accepted
@@ -2314,33 +2418,37 @@ class Check:
                 if t[i].kind in COMMENT_KINDS:
                     continue
                 n = len(r.old_segs)
-                rest, j = [], i + 2 * n
-                while j < len(t) and t[j].kind == "ident":
-                    rest.append(t[j].text)
-                    if j + 2 < len(t) and t[j + 1].text == "::" and t[j + 2].kind == "ident":
-                        j += 2
-                    else:
-                        break
-                if not rest:
-                    continue
-                old = tuple(r.old_segs) + tuple(rest)
-                new = tuple(r.new_segs) + tuple(rest)
-                a = self._defs_at(self.olddb, old, u.module)
-                if not a:
-                    continue
-                want = {self.expect(x) for x in a}
-                b = self._defs_at(self.newdb, new, u.partner.module)
-                where = f"{u.partner.where()}: rewrite '{r.raw}' in {u.partner.label()}"
-                if b != want:
-                    now = "it did not move" if want == a else f"now `{_one(want)}`"
-                    self.r.fail(f"{where}: `{'::'.join(new)}` names "
-                                + (f"`{_one(b)}`" if b else "nothing")
-                                + f"; `{'::'.join(old)}` named `{_one(a)}` ({now})")
-                    continue
-                still = self._defs_at(self.newdb, old, u.partner.module)
-                if still and still != want:
-                    self.r.fail(f"{where}: `{'::'.join(old)}` still names `{_one(still)}`; the "
-                                f"rewrite redirects it to `{_one(b)}`")
+                for rest in _rewritten_rests(pf, i + 2 * n):
+                    self._check_rewrite_item(r, u, rest)
+
+    def _check_rewrite_item(self, r, u, rest):
+        old = tuple(r.old_segs) + tuple(rest)
+        new = tuple(r.new_segs) + tuple(rest)
+        a = self._defs_at(self.olddb, old, u.module)
+        if not a:
+            return
+        want = {(self.expect(x), how) for x, how in a}
+        b = self._defs_at(self.newdb, new, u.partner.module)
+        where = f"{u.partner.where()}: rewrite '{r.raw}' in {u.partner.label()}"
+
+        def show(xs):
+            x, how = min(xs)
+            if how == "unresolved":
+                why = self.newdb.unresolved.get(x) or self.olddb.unresolved.get(x, "?")
+                return f"`{x}` (unresolved: {why})"
+            return f"`{x}`" + (f" (and {len(xs) - 1} more)" if len(xs) > 1 else "")
+
+        if b != want or any(how == "unresolved" for _, how in b):
+            now = "it did not move" if want == a else f"now {show(want)}"
+            if b == want:
+                now = "the same place, but it cannot be resolved without a compiler"
+            self.r.fail(f"{where}: `{'::'.join(new)}` names " + (show(b) if b else "nothing")
+                        + f"; `{'::'.join(old)}` named {show(a)} ({now})")
+            return
+        still = self._defs_at(self.newdb, old, u.partner.module)
+        if still and still != want:
+            self.r.fail(f"{where}: `{'::'.join(old)}` still names {show(still)}; the "
+                        f"rewrite redirects it to {show(b)}")
 
     def moved_map(self):
         out = {}
@@ -2416,8 +2524,18 @@ class Check:
         ag = {self.expect(x) for x, how in a if how == "glob"}
         bd = {x for x, how in b if how == "def"}
         bg = {x for x, how in b if how == "glob"}
-        if len(ad) == 1 and len(bd) == 1 and ad != bd and self._via_glob(_one(ad), _one(bd)):
-            ad = bd
+        au = {self.expect(x) for x, how in a if how == "unresolved"}
+        bu = {x for x, how in b if how == "unresolved"}
+        if au or bu:
+            # Fail closed: a name that cannot be resolved without a compiler (a `cfg`-gated
+            # binding, a module-level macro invocation) passes only where the same place stops
+            # the resolution on both sides (a module that moved whole, an unchanged one).
+            if au == bu and ad == bd and ag == bg:
+                return None
+            if bu:
+                return (f"cannot be resolved in its new scope: {self.newdb.unresolved[_one(bu)]}"
+                        + (f" (it resolved to `{_one(ad | au)}`)" if ad or au else ""))
+            return f"cannot be resolved in its old scope: {self.olddb.unresolved[_one(au)]}"
         const = " (a constant pattern becomes a binding)" if \
             re.fullmatch(r"[A-Z][A-Z0-9_]*", segs[-1]) and len(segs) == 1 else ""
         if ad:
@@ -2472,6 +2590,43 @@ class _DeclUnit:
     def __init__(self, d):
         self.module = d.module[:-1]
         self.pf = d.pf
+
+
+def _rewritten_rests(pf, j):
+    """The path tails after a rewritten prefix at token `j`: `X::y` gives [(X, y)]; a brace
+    group (`{other, v}`, a block's own `use` in code) gives each of its leaves; a glob, `self`
+    and an alias's new name are not leaves."""
+    t = pf.toks
+    if j < len(t) and t[j].text == "{":
+        out, k, end = [], j + 1, pf.match.get(j, j)
+        while k < end:
+            seg, m = [], k
+            while m < end and t[m].kind == "ident" and t[m].text != "as":
+                seg.append(t[m].text)
+                if t[m + 1].text == "::" and m + 2 < end:
+                    if t[m + 2].text == "{":
+                        out += [tuple(seg) + x for x in _rewritten_rests(pf, m + 2)]
+                        m = pf.match.get(m + 2, m + 2) + 1
+                        seg = None
+                        break
+                    m += 2
+                else:
+                    m += 1
+                    break
+            if seg and seg != ["self"]:
+                out.append(tuple(seg))
+            while m < end and t[m].text != ",":
+                m = pf.match[m] + 1 if t[m].text in ("{", "(", "[") else m + 1
+            k = m + 1
+        return out
+    rest = []
+    while j < len(t) and t[j].kind == "ident":
+        rest.append(t[j].text)
+        if j + 2 < len(t) and t[j + 1].text == "::" and t[j + 2].kind == "ident":
+            j += 2
+        else:
+            break
+    return [tuple(rest)] if rest else []
 
 
 def _one(paths):

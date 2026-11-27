@@ -57,7 +57,8 @@ When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -
 For a move or split commit (Phase 29b, 29c) both `scripts/check-move.py REV` and
 `scripts/check-mir.sh REV` (MIR equality before and after, minutes and a few GB of scratch
 space) must pass. A move between crates is checked with `scripts/check-mir.sh REV
---no-mir-inline` (MIR inlining off in release; decision log row 100); a split inside a crate
-must be equal as built.
+--no-mir-inline --inlined-release-report` (MIR inlining off in release for the verdict,
+decision log row 100; the second, inlined release run prints its differences as "to be
+explained" and the log explains each); a split inside a crate must be equal as built.
 
 Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.
