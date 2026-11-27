@@ -419,6 +419,107 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     runs of the whole workspace, the 200-run load rule, a crash campaign; `check-scripts.sh`
     (no script changed); shellcheck not run.
 
+- **2026-11-27, batch D: items 14, 21–24 and the batch A finding 1 follow-up (implementer).**
+  Local checks only. Before each commit: `fmt`, both clippy lines, `check-disallowed.sh`,
+  `nextest --profile ci` (1 317 to 1 318 tests, all passed except
+  `eshop_paced_analytics_skips_above_its_capacity` once, in the run before item 22, which
+  passed alone). **The load rule:** no `stress-ng` on the host, so the equivalent loop is
+  `2 × nproc` (8 on 4 vCPUs) shell busy loops `while :; do :; done`, killed after each pass,
+  with the other agent's builds beside them (load average 10–15 throughout); the test runs
+  alone from its built binary (`--test-threads=1`, `--exact` or the module filter),
+  `NEXDB_SEED` unset, 200 times. "Before" is the parent's test in debug; "after" the new test
+  in debug and release.
+  - **Batch A finding 1, second half** (`9dbc373`, trailer item 3). `create_dir_durable`
+    removes the directories it created (`fs::remove_dir`, best effort, deepest first) before
+    returning a failed parent sync. `a_retry_after_a_failed_parent_sync_syncs_the_parent_again`
+    now creates two levels (`root/a/db`), fails the sync, and expects the retry to sync `a`
+    and `root`; then a retry of the existing directory syncs `a` only. It failed with `the
+    failed attempt removes the directories it created`, and with that assertion disabled with
+    `left: ["…/a"]`, `right: ["…/a", "…"]` (the retry synced the parent of `db` only). The
+    first test also checks that its failed `d` is removed. Lines: production +13 −4 code (+2
+    doc lines) against none estimated; tests +17 −4.
+  - **Item 21** (`d346d09`). The test waits on `lsm_stats().help_failures == n` instead of
+    `vfs.failed() == n` before each advance, and checks `vfs.failed() == 3` at the end. Where
+    the window is: `failed()` counts in the `Vfs`, `flush_failed` then sets `retry_at` from
+    the clock, `help` returns, `help_failures` counts; the first two advances come 100 ms after
+    the `Vfs` count (the `quiet` sleep), so the narrow one was the third (`help_failures` read
+    at once: 29a's "2, expected 3") and the final `advance(40)` (an advance before `retry_at`
+    moves the backoff's base, and the commit would wait for a clock that no longer moves).
+    Load: before 200 of 200 (and 400 of 400 with four copies in parallel beside 4 busy
+    loops): the window is microseconds wide and did not show; after 200 of 200 debug, 200 of
+    200 release. The race shown instead with a probe: a 20 ms sleep in `flush_failed` before
+    `retry_at` (temporary) failed the old test 3 of 3 with `left: 2`, `right: 3` and passed
+    the new one 20 of 20. Mutant: the committer ignores the help backoff
+    (`help_not_before.is_none_or(..) || true`) fails old and new with `no retry before the
+    first backoff (10 ms)`, `left: 10`. Lines: test +9 −4 against 4.
+  - **Item 22** (`c1413dd`). After item 17 the test still failed under load: before 190 of
+    200 debug, every failure `the writer committed during the build` (12 storage runs in the 10:
+    reference 7, column 3, lsm 2; e.g. `NEXDB_SEED=6284009006256710581` on reference, which
+    passes unloaded): the main thread built the index and ran its 30 requests before the writer
+    thread's first commit. Continued from it: a shared commit count; the build starts once
+    the writer committed (`commits_beyond(0)`), and the requests once it committed again after
+    `index_on` returned (the attach), each wait a `yield_now` loop that fails if the writer
+    stopped. After: 200 of 200 debug, 200 of 200 release (each run the three storages).
+    Mutant: `catch_up` skips every queued record (`writer.touches(record) && false`) fails the
+    old test (lsm: `q 0 online` counts differ) and the new one 10 of 10 runs (lsm). Lines:
+    test +13 against 0.
+  - **Item 23** (`07c0fa8`): **stopped, for the coordinator.** `next_slot(slot, elapsed,
+    interval) -> (next, skipped)` is the loop's arithmetic unchanged; the unit test
+    `the_paced_analytics_slots_skip_instead_of_bursting` pins five cases and sweeps 40 slots
+    × 80 end times at 50 µs (next after the end, at most one interval later unless it is
+    `slot + 1`, `skipped = next − slot − 1`). The integration test drops the latency assertion
+    and keeps the 5 % slot count and `analytics_skipped > 0`. Before: 0 of 200 debug (197 at
+    the latency assertion, 3 at the slot count). After: 196 of 200 debug; the four failures
+    are the slot count the spec keeps: `96 queries + 44925 skipped against 40077.8` (+12 %),
+    `175 + 37785 against 40025.8` (−5.2 %), `153 + 42847 against 40001.8`, `217 + 44268
+    against 40016.1`. Probable cause (not instrumented): a recorded query adds its skipped
+    slots when it ends, by the `measuring` flag at that moment, so a query that straddles the
+    window's start counts the slots before `t0`, and one that straddles its end drops its own;
+    under load a query (about 20 ms) is descheduled for hundreds of ms. Counting slots by their
+    scheduled time inside the window would change the harness's accounting, which the spec's
+    change does not include; release after not run. Mutants: a burst (`next = slot + 1`) fails
+    the unit test (`slot 1 starts now`) and the integration test's slot count (the same
+    assertion the old test had); `due` without `+ 1` (a passed slot scheduled) fails the unit
+    test only. Lines: production +11 −8 (the function and its doc, the loop) against 15; tests
+    +45 −8 against 30.
+  - **Item 24** (`67d7457`). `WorkloadConfig` gains `rebuild_after_index_reads` and
+    `checkpoint_after_commits` (`None` by default), each beside its time-based trigger in the
+    control loop; the test sets the time-based ones to `None`, a rebuild after 4 answered
+    index reads and a checkpoint every 500 commits, and `covered` also requires 2 rebuilds
+    (the old test's 3 s minimum at one per second gave 2 or more). Before: 200 of 200 debug
+    (the run extends to `max_duration` until `covered`, which absorbed this host's load). After:
+    200 of 200 debug (2 505 s), 200 of 200 release (918 s). Mutant: `catch_up` skips every queued record fails the old and the new test
+    (`automatic path Trace { path: Index, … } diverges from the row path`). Lines: production
+    +21 against 25; test +8 −2 against 5.
+  - **Item 14** (`5eba859`). Profile `differentials` (`.config/nextest.toml`): the
+    `nexdb-txn` lib's `lsm::tests::colscan_tests::*` and the two `*_authority_equals_the_reference`,
+    the binaries `column_scan`, `column_tables`, `columnar`, `differential`,
+    `index_differential`, `facet_cross_check` (`nexdb-txn`) and `differential`
+    (`nexdb-query`), and the model differentials of other binaries: `engine`
+    `histories_match_the_model`, `stress` `concurrent_transactions_match_the_model`,
+    `lsm_campaign` `mixed_databases_match_the_model_and_the_reference_engine`, `query`
+    `two_sided_ranges_match_the_model_on_every_path`, `nexdb-lsm` `tree` `*equal_the_model*`:
+    95 tests in release. `AGENTS.md`'s full checks and a hand-started CI job
+    `differentials` run `cargo nextest run --workspace --release --profile differentials`
+    (CI cannot start jobs: checked by reading, the workflow parsed with PyYAML; no script
+    changed, so no `check-scripts.sh`). Runs: 95 of 95 in 457 s (one test,
+    `engine_recovers_after_crash_to_a_model_state`, 421 s with little CPU: the whole run used
+    2 min 36 s user; the same test takes 4.1 s in debug, and 95 of 95 took 46 s in the
+    second run, so one of its 300 random seeds probably waits on real time in release;
+    reported, not chased), then 95 of 95 in 46 s (3 min 9 s with the rebuild). Evidence that
+    it can fail: a scan mutation present only in release (`try_skip` skips a boundary group
+    whatever the filter: `cfg!(debug_assertions) && !self.excludes(meta)`) fails 33 of 95
+    there (colscan unit tests, `column_scan`, `column_tables`, the query differential,
+    `column_authority_equals_the_reference`, `scan_equals_merge_all`); the same tree passes
+    the colscan, `column_scan` and `column_tables` tests in debug (51 of 51). Lines: config
+    +26, workflow +20, `AGENTS.md` +1, against 30.
+  - **After the last code commit:** `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+    clean (at `67d7457`); the release differentials 95 of 95 (at `5eba859`, above). Not run:
+    the rest of the full checks (whole-workspace default profile, doctests, release clippy,
+    loom, tiny and column runs, `--all-features` docs, bench build, each crate alone), the 3
+    full workspace runs of the load rule, "before" counts in release, item 23's release
+    "after", a crash campaign; `check-scripts.sh` (no script changed); shellcheck not run.
+
 ## Review log
 
 **Spec review, round 1 (coordinator, 2026-11-27).** Items 2 and 4 read against the code.
@@ -460,7 +561,7 @@ every fix's test fails on a revert. 26 reverts and mutants, 5 survive (one equiv
 
 | # | Sev | Commit | Finding | Resolution |
 | --- | --- | --- | --- | --- |
-| 1 | Major | 03d7648 | `create_dir_durable`: a failed or interrupted first attempt leaves the directory; the retry finds it existing and syncs nothing, so the entry may never be durable | Fix: `StdVfs::new` always syncs the parent of `dir`; failing test first (reviewer's `review_retry_after_a_failed_sync_syncs_nothing` shape). Fixed in `86e5e70` |
+| 1 | Major | 03d7648 | `create_dir_durable`: a failed or interrupted first attempt leaves the directory; the retry finds it existing and syncs nothing, so the entry may never be durable | Fix: `StdVfs::new` always syncs the parent of `dir`; failing test first (reviewer's `review_retry_after_a_failed_sync_syncs_nothing` shape). Fixed in `86e5e70`; the ancestors a failed attempt created are removed so the retry syncs them, in `9dbc373` |
 | 2 | Minor | c268f22 | The create allow-list trusts names: a foreign file under an exact engine name in a data-less directory is removed | Not a defect: an exact engine name in a database directory is the engine's (spec item 2 wording). Decision row 109 |
 | 3 | Minor | b145cf2 | `remove_created`: manifest `create` failed, then `sync_dir` (or `exists`) fails → early return leaves seven data files without a manifest and without a crash; two mutants survive | Fix: the synced barrier is required only when a manifest may exist (its `remove` was needed); tests for both paths. Fixed in `56bf01a` (the manifest joins `created` only after its `create` succeeded) |
 | 4 | Minor | fc3a26a | Test gap: dropping `is_durable()` from the `finish` check survives | Add the reviewer's test. Added in `9a7a1d4` |
