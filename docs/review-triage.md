@@ -10,7 +10,7 @@
 - **Rule used:** P3 takes what protects data, what lets the engine run unattended, and deletions.
   Performance and anything in code that P4 rewrites (planner, executor) goes to P4.
 
-Counts (108 rows, by first place named): P3 Phase 28: 10, Phase 29: 14, Phase 30a: 18,
+Counts (109 rows, by first place named): P3 Phase 28: 10, Phase 29: 14, Phase 30a: 19,
 Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 
 ## Defects that can lose data, return a wrong result or panic
