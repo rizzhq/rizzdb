@@ -466,17 +466,12 @@ impl IndexDef {
         }
     }
 
-    /// A bitmap index's positions.
-    ///
-    /// # Panics
-    ///
-    /// Panics for an ordered index (as [`IndexDef::bitmap_column`]).
+    /// A bitmap index's positions, borrowed (empty for an ordered index, as
+    /// [`IndexDef::ordered_columns`] is for a bitmap index).
     pub fn bitmap_positions(&self) -> &[BitmapColumn] {
         match &self.kind {
             IndexKind::Bitmap { columns } => columns,
-            IndexKind::Ordered { .. } => {
-                panic!("engine bug: index {} is not a bitmap index", self.id)
-            }
+            IndexKind::Ordered { .. } => &[],
         }
     }
 
@@ -495,14 +490,11 @@ impl IndexDef {
         matches!(self.kind, IndexKind::Ordered { unique: true, .. })
     }
 
-    /// A bitmap index's first position's column (the column of a one-position index).
-    ///
-    /// # Panics
-    ///
-    /// Panics for an ordered index: bitmap code paths receive bitmap indexes only (the
-    /// engine's entry points refuse an ordered index before they reach them).
-    pub fn bitmap_column(&self) -> ColumnId {
-        self.bitmap_positions()[0].column
+    /// A bitmap index's first position (the position of a one-position index); `None` for an
+    /// ordered index. Bitmap code paths receive bitmap indexes only (the engine's entry points
+    /// refuse an ordered index before they reach them).
+    pub fn bitmap_column(&self) -> Option<&BitmapColumn> {
+        self.bitmap_positions().first()
     }
 
     /// Checks the index against its table.
@@ -1114,9 +1106,16 @@ mod tests {
         assert_eq!(def.columns(), [ColumnId::new(1), ColumnId::ZERO]);
         assert!(def.is_ordered() && def.is_unique());
         assert_eq!(def.ordered_columns(), [ColumnId::new(1), ColumnId::ZERO]);
+        // Phase 30a item 8: an ordered index has no bitmap positions (as a bitmap index has no
+        // ordered columns), not a panic.
+        assert!(def.bitmap_positions().is_empty());
+        assert_eq!(def.bitmap_column(), None);
         let bitmap = IndexDef::bitmap(IndexId::ZERO, "b", TableId::ZERO, ColumnId::ZERO);
         assert_eq!(bitmap.columns(), [ColumnId::ZERO]);
-        assert_eq!(bitmap.bitmap_column(), ColumnId::ZERO);
+        assert_eq!(
+            bitmap.bitmap_column().map(|p| p.column),
+            Some(ColumnId::ZERO)
+        );
         assert!(!bitmap.is_ordered());
         assert!(bitmap.is_plain_bitmap());
     }

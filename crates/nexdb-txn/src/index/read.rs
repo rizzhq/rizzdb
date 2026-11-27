@@ -101,6 +101,10 @@ pub(crate) fn merge_batch(
     }
 }
 
+/// Why an index of these reads has a first bitmap position: every read resolves it through
+/// `Txn::index_query`, which refuses an ordered index.
+const BITMAP: &str = "a bitmap index: index_query refuses an ordered index";
+
 /// Index read paths of [`Txn`] (Phase 11 item 4; item 7: one root per query).
 impl Txn<'_> {
     /// Resolves and validates an index query: index in the snapshot's catalog, then the value
@@ -128,13 +132,13 @@ impl Txn<'_> {
             let admitted = match &def.bitmap_positions()[0].bands {
                 Some(b) => matches!(value, Value::Int64(n)
                     if usize::try_from(*n).is_ok_and(|n| n <= b.len())),
-                None => table.columns[def.bitmap_column().index()]
+                None => table.columns[def.bitmap_column().expect(BITMAP).column.index()]
                     .data_type
                     .admits(value),
             };
             if !admitted {
                 return Err(Error::TypeMismatch {
-                    column: def.bitmap_column(),
+                    column: def.bitmap_column().expect(BITMAP).column,
                 });
             }
         }
@@ -242,7 +246,7 @@ impl Txn<'_> {
             ids,
             Projection::Columns {
                 def: &table,
-                columns: &[def.bitmap_column()],
+                columns: &[def.bitmap_column().expect(BITMAP).column],
             },
         )?;
         let batch = fetched.into_batch().expect("a projected read");
@@ -424,7 +428,7 @@ impl Txn<'_> {
                 &own_ids,
                 Projection::Columns {
                     def: &table,
-                    columns: &[def.bitmap_column()],
+                    columns: &[def.bitmap_column().expect(BITMAP).column],
                 },
             )?
             .into_batch()
@@ -439,7 +443,7 @@ impl Txn<'_> {
         for (_, op) in own {
             if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op {
                 // slot: own rows have the snapshot's slot count
-                let value = position.code_of(&row.values()[def.bitmap_column().index()]);
+                let value = position.code_of(&row.values()[position.column.index()]);
                 *counts.entry(value).or_default() += 1;
             }
         }
