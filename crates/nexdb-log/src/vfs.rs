@@ -263,7 +263,8 @@ fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Pat
 /// its parent is synced. The parent of `path` is synced also when `path` exists, so a retry
 /// after a failed or interrupted first attempt still makes its entry durable (batch A review,
 /// finding 1). The first failure is returned: `create_dir` on `path`, or `sync_dir` on the
-/// parent whose sync failed.
+/// parent whose sync failed; after a failed sync the directories this call created are
+/// removed first (best effort, deepest first), so a retry creates and syncs each again.
 #[cfg(unix)]
 fn create_dir_durable(path: &Path, sync: &dyn Fn(&Path) -> std::io::Result<()>) -> Result<()> {
     let created = |e| io_error("create_dir", &path.display().to_string(), e);
@@ -278,16 +279,25 @@ fn create_dir_durable(path: &Path, sync: &dyn Fn(&Path) -> std::io::Result<()>) 
         }
     }
     fs::create_dir_all(path).map_err(created)?;
-    if missing.is_empty() {
-        missing.push(path);
-    }
-    for dir in missing {
+    let to_sync = if missing.is_empty() {
+        &[path][..]
+    } else {
+        &missing[..]
+    };
+    for dir in to_sync {
         let parent = match dir.parent() {
             Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
             Some(parent) => parent,
             None => continue,
         };
-        sync(parent).map_err(|e| io_error("sync_dir", &parent.display().to_string(), e))?;
+        if let Err(e) = sync(parent) {
+            // Best effort, deepest first: a retry then creates and syncs every level again
+            // (an existing level would only have its own parent synced).
+            for dir in &missing {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(io_error("sync_dir", &parent.display().to_string(), e));
+        }
     }
     Ok(())
 }
@@ -650,12 +660,14 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        assert!(!root.join("d").exists(), "the failed creation is removed");
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Phase 30a batch A review, finding 1: a first attempt whose parent sync failed leaves
-    /// the directory behind; the retry finds it and must still sync its parent, or the entry
-    /// may never be durable.
+    /// Phase 30a batch A review, finding 1: a first attempt that created two levels and whose
+    /// parent sync failed removes what it created, so the retry creates both again and syncs
+    /// each created level's parent; the retry of an existing directory still syncs its parent
+    /// (an interrupted first attempt leaves the directory), or the entry may never be durable.
     #[test]
     fn a_retry_after_a_failed_parent_sync_syncs_the_parent_again() {
         let root = std::env::temp_dir().join(format!("nexdb-dir-retry-{}", std::process::id()));
@@ -664,12 +676,22 @@ mod tests {
         let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
         let dir = root.join("a").join("db");
         assert!(create_dir_durable(&dir, &failing).is_err());
-        assert!(dir.is_dir(), "the failed attempt leaves the directory");
+        assert!(
+            !root.join("a").exists(),
+            "the failed attempt removes the directories it created"
+        );
         let synced = std::sync::Mutex::new(Vec::new());
         let record = |p: &Path| {
             synced.lock().unwrap().push(p.to_path_buf());
             Ok(())
         };
+        create_dir_durable(&dir, &record).unwrap();
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![root.join("a"), root.clone()],
+            "the retry syncs the parent of every level it created"
+        );
+        synced.lock().unwrap().clear();
         create_dir_durable(&dir, &record).unwrap();
         assert_eq!(*synced.lock().unwrap(), vec![root.join("a")]);
         fs::remove_dir_all(&root).unwrap();
