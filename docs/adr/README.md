@@ -58,9 +58,9 @@ seeded deterministic executor).
 | [0035](0035-resident-projections-retired.md) | Resident column projections retired: column-primary tables and secondary indexes instead | Accepted (Phase 25b); amended in Phase 29a (another format is `UnsupportedFormat`); amended in Phase 29b (`nexdb-column` is `nexdb_lsm::memtable`) |
 | [0036](0036-manifest-edit-log.md) | The manifest as an edit log | Accepted (Phase 26a); amended in Phase 29a (a manifest of format 1–7 or above 8 is `UnsupportedFormat`, never a fallback; byte 0 keeps the CRC-first rule) |
 | [0037](0037-change-driven-storage-policy.md) | A storage policy driven by change volume | Accepted (Phase 26a); amended by its implementation notes |
-| [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Accepted (Phase 26a/26b); superseded in part: the hard-link export was cut; amended in Phase 29a (export vestiges removed) |
+| [0038](0038-vfs-directory-lock-and-export.md) | A directory lock and a link-or-copy export in the `Vfs` | Accepted (Phase 26a/26b); superseded in part: the hard-link export was cut; amended in Phase 29a (export vestiges removed); amended in Phase 30a (`create` removes only its own leftovers) |
 | [0039](0039-owned-sessions-and-engine-close.md) | Owned sessions and the engine's close | Accepted (Phase 26b); superseded in part: `Session::read_at`, `Session::sync` and `sealed` were cut |
-| [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Accepted (Phase 26b); amended: the export always copies; amended in Phase 29a (`BackupOptions.mode`, `linked_bytes` removed) |
+| [0040](0040-online-backup.md) | Online backup: a held manifest, exported immutable files and a sealed WAL tail | Accepted (Phase 26b); amended: the export always copies; amended in Phase 29a (`BackupOptions.mode`, `linked_bytes` removed); amended in Phase 30a (a failed cleanup may leave a complete backup) |
 | [0041](0041-foundation-crate-and-index-crate.md) | A foundation crate below the engine, and indexes in their own crate | Accepted (Phase 29c; implementation pending) |
 
 ## Reviews

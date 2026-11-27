@@ -6,6 +6,9 @@
 - **Amended:** 2026-11-26, Phase 29a: the export vestiges (`ExportMode`, `Exported`,
   `Vfs::local_dir`) are removed; `Vfs::export` returns the bytes copied ([Amendments (Phase
   29a)](#amendments-phase-29a-2026-11-26)).
+- **Amended:** 2026-11-27, Phase 30a item 2: bootstrap removes only the names an interrupted
+  `create` writes; any other name fails `create` with `DirectoryNotEmpty` ([Amendments (Phase
+  30a)](#amendments-phase-30a-2026-11-27)).
 - **Date:** 2026-11-22
 - **Phase / spec:** [phase-26-operations-base](../specs/phase-26-operations-base.md) (Phase 26a for
   the lock, 26b for export)
