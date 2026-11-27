@@ -793,3 +793,14 @@ needed (reverted one at a time). All builds, both clippy runs, both documentatio
 | 1 | review, `ultra`, 11, 15 (nit) | A new `pub mod` that replaces nothing has no ceiling check; the self-test runs whatever rustfmt is on the path | To fix |
 | 2, 3 | review, `ultra`, 12–14 (nit) | A wrong phrase in a commit message; two ADR notes redirect line citations that were already stale; a stray banner comment in `manifest.rs` | Recorded; the banner goes with the next commit that touches the file |
 | — | the skill's pass, outside the range, not verified by the reviewer | `FaultyTable`'s `ApplySink` impl (`nexdb-txn/src/testing.rs`) does not forward the ordered-index methods; `gce-startup.sh` runs `recovery` only from the `verify` binary | The first is placed in Phase 30a for verification (row 98); the second is by 29a's design for the ratio, and Phase 30b's harness work decides how the loaded arm's absolute time is taken from the plain binary |
+
+- **2026-11-27, incident (coordinator).** A container restart stopped both running agents;
+  what was on disk survived. Both tasks were resumed in the one checkout at the same time.
+  The tools agent's commit `a75db17` then carried the column-scan agent's staged move
+  (twelve files) besides its own two scripts, and was pushed: a move on `main` before its
+  pins, inside another commit, without its `Move-Rewrites:` trailer. Repair: `93316fc`
+  reverts `a75db17` and `fd2836e` re-commits the two script files alone, both made with
+  `git commit-tree` so that the working tree and the staged move stayed as they were. The
+  move is then committed on its own by its author. Lesson recorded as decision-log row 99:
+  agents sharing a checkout commit through a private index (`GIT_INDEX_FILE`), since a
+  path-limited commit still takes what another agent staged.
