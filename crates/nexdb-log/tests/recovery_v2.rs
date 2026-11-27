@@ -2060,3 +2060,45 @@ fn crash_during_the_runtime_orphan_scan() {
     }
     assert!(crashes > 0);
 }
+
+/// Phase 30a item 25: `open` removes only the engine's own leftovers. A P0 checkpoint's
+/// temporary name (`checkpoint-<ts>.ckpt.tmp`, the only `.tmp` name an engine wrote) and a
+/// spare (`wal-spare-<n:020>.spare`) are removed; a foreign `notes.tmp`, `wal-spare-mine.txt`
+/// and near misses of both shapes survive the open byte for byte.
+#[test]
+fn open_removes_only_the_engine_s_own_leftovers() {
+    let vfs = fixture(&FixtureBuilder::new(history().records).system_at(10), 1);
+    let engine = [
+        "checkpoint-00000000000000000003.ckpt.tmp",
+        "wal-spare-00000000000000000007.spare",
+    ];
+    let foreign = [
+        "notes.tmp",
+        "wal-spare-mine.txt",
+        "checkpoint-3.ckpt.tmp",
+        "00000000000000000001.sys.tmp",
+        "wal-spare-7.spare",
+        "wal-spare-00000000000000000007.spare.tmp",
+    ];
+    for name in engine.iter().chain(&foreign) {
+        let mut file = vfs.create(name).unwrap();
+        file.append(name.as_bytes()).unwrap();
+        file.sync().unwrap();
+    }
+    vfs.sync_dir().unwrap();
+    let db = open(&vfs).unwrap();
+    assert!(db.recovery_report().checkpointed, "the recovery installs");
+    drop(db);
+    let names = vfs.list().unwrap();
+    for name in engine {
+        assert!(!names.iter().any(|n| n == name), "{name} is removed");
+    }
+    for name in foreign {
+        let kept = vfs.open(name).map(|f| f.read_all().unwrap());
+        assert_eq!(
+            kept.ok().as_deref(),
+            Some(name.as_bytes()),
+            "{name} survives"
+        );
+    }
+}

@@ -869,7 +869,8 @@ fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
     let orphan = c.allocate().unwrap();
     synth_file(&vfs, FileKind::Table, orphan, 0).unwrap();
     vfs.create(&manifest_name(1)).unwrap();
-    vfs.create("x.tmp").unwrap();
+    vfs.create("checkpoint-00000000000000000001.ckpt.tmp")
+        .unwrap();
     vfs.sync_dir().unwrap();
     let names = vfs.list().unwrap();
     let mut r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names);

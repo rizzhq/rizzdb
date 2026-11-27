@@ -927,11 +927,12 @@ impl WalWriter {
         preallocate: bool,
     ) -> Result<Self> {
         let preallocate = preallocate.then_some(segment_size);
-        // Leftover spares of an earlier writer are never log data.
+        // Leftover spares of an earlier writer are never log data; a name of another shape
+        // is not the engine's and stays (Phase 30a item 25).
         let spares: Vec<String> = vfs
             .list()?
             .into_iter()
-            .filter(|n| n.starts_with(SPARE_PREFIX))
+            .filter(|n| is_spare_name(n))
             .collect();
         // Tolerantly: a junk spare never fails open or recovery (finding 4).
         for name in &spares {
@@ -1225,8 +1226,15 @@ fn fresh_header(
 }
 
 /// Prefix of the names of spare segments ([`SpareMaker`]): not segment names, so readers never
-/// see them; a writer's creation removes leftovers.
+/// see them; a writer's creation removes leftovers (names of [`is_spare_name`]'s shape only).
 pub const SPARE_PREFIX: &str = "wal-spare-";
+
+/// Whether `name` has the shape of a [`SpareMaker`] spare's name, `wal-spare-<n:020>.spare`.
+pub(crate) fn is_spare_name(name: &str) -> bool {
+    name.strip_prefix(SPARE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".spare"))
+        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// A preallocated, synced, unused file waiting to become the next segment.
 struct Spare {
