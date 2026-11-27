@@ -13,14 +13,30 @@ use nexdb_lsm::{Levels, MergeCursor, RunValue, Tree, multi_point_read_projected,
 
 use crate::authority::assert_outside_commit_section;
 use crate::sync::Ordering;
-use crate::table::{ChunkedRead, Fetched, Projection, RowIdRange, TableReader};
+use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange, TableReader};
 
+use super::colscan::ColumnChunks;
 use super::{LsmAuthority, LsmRoot, colscan, std_lock};
 
 /// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
 #[cfg(feature = "testing")]
 pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     colscan::with_merge_all(f)
+}
+
+/// A column scan as the engine's table-read contract (Phase 29b, cut C3): its batch as
+/// `Fetched::Columns`.
+struct ColumnRead<S: ColumnChunks>(S);
+
+impl<S: ColumnChunks> ChunkedRead for ColumnRead<S> {
+    fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
+        let chunk = self.0.next_chunk(max)?;
+        Ok(ReadChunk {
+            fetched: Fetched::Columns(chunk.batch),
+            examined_through: chunk.examined_through,
+            more: chunk.more,
+        })
+    }
 }
 
 /// The row tree's block format of `def` (Phase 15): columns for a column-primary table.
@@ -491,7 +507,7 @@ impl TableReader for LsmAuthority {
         #[cfg(feature = "testing")]
         if colscan::merge_all_forced() {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
-            return Ok(Box::new(colscan::LsmColumnScan::merge_all(
+            return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
                 LsmRoot::column_scan_input(self.load()),
                 ts,
                 &self.schema().format,
@@ -499,9 +515,9 @@ impl TableReader for LsmAuthority {
                 &positions,
                 filter,
                 sink,
-            )?));
+            )?)));
         }
-        Ok(Box::new(colscan::LsmColumnScan::new(
+        Ok(Box::new(ColumnRead(colscan::LsmColumnScan::new(
             LsmRoot::column_scan_input(self.load()),
             ts,
             &self.schema().format,
@@ -509,7 +525,7 @@ impl TableReader for LsmAuthority {
             &positions,
             filter,
             sink,
-        )?))
+        )?)))
     }
 
     fn key_range<'a>(
