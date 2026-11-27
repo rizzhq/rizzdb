@@ -14,7 +14,8 @@
 //! - **excluded slice** (step 4): a slice `[p, q)` of `S`'s group below every other head, whose
 //!   zone excludes the filter: nothing emitted, no further chunk read.
 //! - **bulk** (step 4): such a slice of a clean group with `max_ts ≤ T`: every entry is its
-//!   row's only version, a visible put; emitted by `select` / `decode_range` / `gather`.
+//!   row's only version, a visible put; emitted by `select` / `select_i64` / `decode_range` /
+//!   `gather`.
 //! - **local** (step 4): such a slice otherwise: per sequence its newest entry `≤ T` decides.
 //!
 //! Step 2's argument (no other source holds a sequence in `[s, b)`, `b` the other heads'
@@ -26,8 +27,8 @@
 //! **Checks** (item A6b; the spec's "Checks on the scan's chunks"). A chunk read from the file is
 //! structurally checked (`chunks_checked_structural`, `crc_bytes`); every value handed out is
 //! checked as it is decoded. Each slot chunk of a loaded group carries a `Fold`: a
-//! structurally checked chunk's `FusedCheck`, folded by every contiguous `decode_range` or
-//! `select` of it across `next_chunk` calls and finished, with the directory's zone, at the slice
+//! structurally checked chunk's `FusedCheck`, folded by every contiguous `decode_range`,
+//! `select` or `select_i64` of it across `next_chunk` calls and finished, with the directory's zone, at the slice
 //! that ends the chunk (`values_checked_fused`); a cached (fully checked) chunk's next put,
 //! counted in `values_checked_cached` once decoded contiguously to its end. A gather, a local
 //! selection or an excluded slice leaves a gap: the next contiguous slice meets it
@@ -752,9 +753,10 @@ impl LsmColumnScan {
     /// range `R` (from the first candidate to the last) and `k` kept rows:
     /// 1. the filter slot: if `8n ≥ R`, its values are decoded over `R` (folded into its check)
     ///    and tested, then intersected with the candidates (`F = R`); otherwise the candidates'
-    ///    values are gathered and tested (`F = n`). A bulk slice (`n = R`) of a FOR slot without
-    ///    NULLs is tested in its unpack loop instead, only the kept values decoded out
-    ///    (`ValueChunk::select_i64`; item 27a/2, lever L1);
+    ///    values are gathered and tested (`F = n`). A slice whose candidates are its whole put
+    ///    range (`n = R`: a bulk slice, or a local one such as the puts after a tombstone) of a
+    ///    FOR slot without NULLs is tested in its unpack loop instead, only the kept values
+    ///    decoded out (`ValueChunk::select_i64`; item 27a/2, lever L1);
     /// 2. each other output slot: if `8k ≥ R`, decoded over `R` (folded) and the kept rows taken
     ///    from it (`R` values); otherwise gathered at the kept rows (`k` values; the coordinator,
     ///    review of A7: `8k ≥ n` decoded `R ≫ n` values for a local slice of many versions);
@@ -799,7 +801,8 @@ impl LsmColumnScan {
                         && let Some(lo_hi) = bounds
                         && vc.selects_i64()
                     {
-                        // A bulk slice of a FOR slot without NULLs (item 27a/2, lever L1): the
+                        // Candidates that are the whole put range (`n = R`: a bulk slice or a
+                        // local one) of a FOR slot without NULLs (item 27a/2, lever L1): the
                         // bounds tested in the unpack loop, only the kept values decoded out
                         // (folded as `decode_over`; every value decoded and tested).
                         let mut col = Column::empty(vc.spec().data_type);
@@ -955,10 +958,10 @@ impl LsmColumnScan {
         Ok(col)
     }
 
-    /// Runs `read` (a `decode_range` or `select` of the contiguous puts `r` of scan slot `k`'s
-    /// chunk `vc` in source `i`'s loaded group) with the slot's fused check, and completes the
-    /// check at the chunk's end: `finish` with the directory's zone (`values_checked_fused`), or
-    /// for a cached chunk `values_checked_cached` (item A6b).
+    /// Runs `read` (a `decode_range`, `select` or `select_i64` of the contiguous puts `r` of scan
+    /// slot `k`'s chunk `vc` in source `i`'s loaded group) with the slot's fused check, and
+    /// completes the check at the chunk's end: `finish` with the directory's zone
+    /// (`values_checked_fused`), or for a cached chunk `values_checked_cached` (item A6b).
     fn folded<T>(
         &mut self,
         i: usize,

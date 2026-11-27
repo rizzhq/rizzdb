@@ -100,7 +100,7 @@ fn materialize(t: DataType, seeds: &[Option<u32>], wide: bool) -> Vec<Value> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig { cases: 256, ..nexdb_seed::proptest_config() })]
 
     /// Every encoding round-trips through a full check, per physical type, with NULL patterns
     /// and `q = 0`.
@@ -606,7 +606,7 @@ fn check_modes() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig { cases: 256, ..nexdb_seed::proptest_config() })]
 
     /// Review of A3–A4 (L3): `PackedU64::gallop` from any start equals `partition_point` on
     /// the decoded values, for any non-decreasing array (repeats, one value, wide gaps).
@@ -1050,6 +1050,8 @@ fn select_oracle(c: &ValueChunk, (lo, hi): (i64, i64)) -> (Vec<usize>, Vec<Value
 }
 
 proptest! {
+    #![proptest_config(nexdb_seed::proptest_config())]
+
     /// Item 27a/2 (lever L1): `select_i64` over slices equals decoding the slot and testing
     /// the bounds, for values anywhere in `i64` (the bias), bounds at, next to and beyond the
     /// values, and every width; its fused check completes and finishes as `decode_range`'s.
@@ -1170,4 +1172,254 @@ fn select_i64_bounds_and_checks() {
         assert_eq!(kept, (at(-10)..=at(10)).collect::<Vec<_>>());
         assert!(f.finish(&c, zone.as_ref()).unwrap_err().starts_with("G7"));
     }
+}
+
+/// A structural FOR chunk of type `t` built by hand: `base`, `width` and the deltas `ds` as
+/// given (canonical or not: no minimum base, no minimal width), CRC sealed.
+fn for_chunk(t: DataType, base: u64, width: u8, ds: &[u64]) -> Result<ValueChunk, String> {
+    let mut body = vec![Encoding::For as u8, 0];
+    body.extend_from_slice(&base.to_le_bytes());
+    body.push(width);
+    pack(ds.iter().copied(), width, &mut body);
+    let crc = crc32c::crc32c(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    ValueChunk::structural(
+        body.into(),
+        spec(t, false),
+        u32::try_from(ds.len()).unwrap(),
+    )
+}
+
+/// `select_i64` against `decode_range` then the bounds over the slices `cuts` of `c`, each
+/// with its own fused check: the same result or error, the same kept offsets and values
+/// appended after what `kept` and `out` already held, all valid, and the same check state
+/// after every slice and at the end.
+fn select_equals_decode(c: &ValueChunk, cuts: &[usize], (lo, hi): (i64, i64)) {
+    let t = c.spec.data_type;
+    let (mut fa, mut fb) = (FusedCheck::new(c), FusedCheck::new(c));
+    let first = Value::from_physical(t, Physical::I64(0));
+    let (mut out, mut want) = (Column::empty(t), Column::empty(t));
+    out.push(&first);
+    want.push(&first);
+    for w in cuts.windows(2) {
+        let r = w[0]..w[1];
+        let mut kept = vec![usize::MAX];
+        let got = c.select_i64(r.clone(), (lo, hi), Some(&mut fa), &mut kept, &mut out);
+        let mut dec = Column::empty(t);
+        let expected = c.decode_range(r.clone(), &mut dec, Some(&mut fb));
+        assert_eq!(got, expected, "{r:?} {lo} {hi}");
+        let ColumnVec::Int64(v) = dec.data() else {
+            panic!("an I64 column")
+        };
+        let mut want_kept = vec![usize::MAX];
+        for (j, x) in v.iter().enumerate() {
+            if (lo..=hi).contains(x) {
+                want_kept.push(j);
+                want.push(&Value::from_physical(t, Physical::I64(*x)));
+            }
+        }
+        assert_eq!(kept, want_kept, "{r:?} {lo} {hi}");
+        assert_eq!(decoded_of(&out), decoded_of(&want), "{r:?} {lo} {hi}");
+        assert_eq!(out.validity(), want.validity(), "{r:?} {lo} {hi}");
+        assert_eq!(format!("{fa:?}"), format!("{fb:?}"), "{r:?} {lo} {hi}");
+        if got.is_err() {
+            break;
+        }
+    }
+    assert_eq!(fa.complete(c), fb.complete(c));
+    assert_eq!(fa.finish(c, None), fb.finish(c, None));
+}
+
+/// Phase 30a item 1 (review of `0766432`, finding 6; kills M21): `select_i64` equals
+/// `decode_range` then the bounds on hand-built structural chunks of every width 0–64, with
+/// bases at 0, around the bias point and up to `u64::MAX`, canonical and corrupt (a G7
+/// overflow), random and extreme deltas, bounds at the extremes and around the base and the
+/// values, over two slices, appending to a non-empty `kept` and `out`.
+#[test]
+fn select_i64_equals_decode_on_structural_chunks_of_every_width() {
+    use rand::{Rng, SeedableRng};
+    let seed = nexdb_seed::env_seed().unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let (mut chunks, mut corrupt) = (0u64, 0u64);
+    for width in 0u8..=64 {
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let bases = [
+            0,
+            1,
+            BIAS - 1,
+            BIAS,
+            BIAS + 1,
+            u64::MAX - 1,
+            u64::MAX,
+            u64::MAX - mask,
+            (u64::MAX - mask).wrapping_add(1),
+            BIAS.wrapping_sub(mask),
+            BIAS.wrapping_sub(mask / 2),
+            rng.random(),
+        ];
+        for base in bases {
+            for n in [1usize, 2, 9, 65] {
+                for kind in 0..4 {
+                    let ds: Vec<u64> = (0..n)
+                        .map(|j| match kind {
+                            0 => rng.random::<u64>() & mask,
+                            1 => [0, mask, mask.saturating_sub(1), 1 & mask][j % 4],
+                            2 => (j as u64) & mask,
+                            _ => mask - ((j as u64) & mask),
+                        })
+                        .collect();
+                    let c = for_chunk(DataType::Int64, base, width, &ds).unwrap();
+                    chunks += 1;
+                    let mut bounds = vec![i64::MIN, -1, 0, 1, i64::MAX];
+                    for b in [base, base.wrapping_add(mask), base.wrapping_add(ds[n / 2])] {
+                        let x = unbias(b);
+                        bounds.extend([x.wrapping_sub(1), x, x.wrapping_add(1)]);
+                    }
+                    let cut = if n == 1 { 1 } else { rng.random_range(1..n) };
+                    let mut pairs = vec![(i64::MIN, i64::MAX), (1, 0)];
+                    for _ in 0..6 {
+                        let lo = bounds[rng.random_range(0..bounds.len())];
+                        let hi = bounds[rng.random_range(0..bounds.len())];
+                        pairs.push((lo, hi));
+                    }
+                    for pair in pairs {
+                        select_equals_decode(&c, &[0, cut, n], pair);
+                    }
+                    let mut all = Column::empty(DataType::Int64);
+                    if c.decode_range(0..n, &mut all, None).is_err() {
+                        corrupt += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        corrupt > 100 && corrupt < chunks,
+        "seed {seed}: {corrupt} of {chunks}"
+    );
+}
+
+/// Phase 30a item 1 (review of `0766432`, findings 1 and 6; kills M16): a G7 overflow and a G12
+/// value at a slot the bounds drop are still errors, the values kept before them are the
+/// checked ones, and the F rules of the completed check (padding, a non-minimal width) hold
+/// on the arm where no value passes.
+#[test]
+fn select_i64_checks_the_values_it_drops() {
+    // G7 at the slots 3 and 4: bounds that keep, exclude or reverse.
+    let c = for_chunk(DataType::Int64, u64::MAX - 5, 3, &[0, 1, 5, 6, 0]).unwrap();
+    let bounds = [
+        (i64::MAX - 5, i64::MAX - 5),
+        (0, 1),
+        (1, 0),
+        (i64::MIN, i64::MAX),
+        (i64::MAX, i64::MAX),
+    ];
+    for b in bounds {
+        let mut f = FusedCheck::new(&c);
+        let (mut kept, mut out) = (Vec::new(), Column::empty(DataType::Int64));
+        let e = c
+            .select_i64(0..5, b, Some(&mut f), &mut kept, &mut out)
+            .unwrap_err();
+        assert!(e.starts_with("G7"), "{b:?}: {e}");
+        assert!(!f.alive(), "{b:?}");
+        assert!(kept.iter().all(|k| *k < 3), "{b:?}: {kept:?}");
+        assert_eq!(kept.len(), out.len());
+        let e = c
+            .select_i64(3..5, b, None, &mut kept, &mut out)
+            .unwrap_err();
+        assert!(e.starts_with("G7"), "{b:?}: {e}");
+    }
+    // G12 at a Date slot's values, with bounds that exclude every value.
+    let (dlo, dhi) = DataType::Date.i64_range().unwrap();
+    for (base, ds) in [
+        (bias(dhi) - 1, [0u64, 1, 2, 0]),
+        (bias(dlo) - 1, [1, 2, 0, 3]),
+    ] {
+        let c = for_chunk(DataType::Date, base, 2, &ds).unwrap();
+        for b in [
+            (1, 0),
+            (i64::MIN, dlo - 10),
+            (dhi + 10, i64::MAX),
+            (dlo, dhi),
+        ] {
+            let e = c
+                .select_i64(
+                    0..4,
+                    b,
+                    None,
+                    &mut Vec::new(),
+                    &mut Column::empty(DataType::Date),
+                )
+                .unwrap_err();
+            assert!(e.starts_with("G12"), "{b:?}: {e}");
+        }
+    }
+    // Padding bits and a non-minimal width: F violations of the completed check, nothing kept
+    // or some kept.
+    let s = spec(DataType::Int64, false);
+    let mut body = vec![Encoding::For as u8, 0];
+    body.extend_from_slice(&bias(10).to_le_bytes());
+    body.push(3);
+    pack([0u64, 7, 3], 3, &mut body);
+    *body.last_mut().unwrap() |= 0x80;
+    let crc = crc32c::crc32c(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    let padded = ValueChunk::structural(body.into(), s, 3).unwrap();
+    let wide = for_chunk(DataType::Int64, bias(10), 5, &[0, 7, 3]).unwrap();
+    for (c, rule) in [(&padded, "padding"), (&wide, "not minimal")] {
+        for b in [(1, 0), (100, 200), (-5, 3), (10, 17)] {
+            let mut f = FusedCheck::new(c);
+            c.select_i64(
+                0..3,
+                b,
+                Some(&mut f),
+                &mut Vec::new(),
+                &mut Column::empty(DataType::Int64),
+            )
+            .unwrap();
+            let e = f.finish(c, None).unwrap_err();
+            assert!(e.contains(rule), "{b:?}: {e}");
+        }
+    }
+}
+
+/// Phase 30a item 1 (review of `0766432`, finding 1; kills M13): a slice that does not start at
+/// the check's next slot abandons the fused check (a first slice after a gap, a later one), as
+/// `decode_range` does; empty slices at the start, in the middle and at the end do not.
+#[test]
+fn select_i64_abandons_the_fused_check_after_a_gap() {
+    let c = for_chunk(DataType::Int64, bias(10), 3, &[0, 7, 3]).unwrap();
+    let select = |r: Range<usize>, f: &mut FusedCheck, kept: &mut Vec<usize>| {
+        c.select_i64(
+            r,
+            (0, 100),
+            Some(f),
+            kept,
+            &mut Column::empty(DataType::Int64),
+        )
+        .unwrap();
+    };
+    for gap in [[1..3, 3..3], [0..1, 2..3]] {
+        let mut f = FusedCheck::new(&c);
+        let mut g = FusedCheck::new(&c);
+        for r in gap {
+            select(r.clone(), &mut f, &mut Vec::new());
+            c.decode_range(r, &mut Column::empty(DataType::Int64), Some(&mut g))
+                .unwrap();
+        }
+        assert!(!f.alive() && !f.complete(&c), "{f:?}");
+        assert_eq!(format!("{f:?}"), format!("{g:?}"));
+        assert_eq!(f.finish(&c, None).unwrap_err(), "fused check incomplete");
+    }
+    let mut f = FusedCheck::new(&c);
+    let mut kept = Vec::new();
+    for r in [0..0, 0..2, 2..2, 2..3, 3..3] {
+        select(r, &mut f, &mut kept);
+    }
+    assert_eq!(kept, vec![0, 1, 0]);
+    f.finish(&c, None).unwrap();
 }

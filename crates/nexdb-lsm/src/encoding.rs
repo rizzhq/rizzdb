@@ -25,9 +25,9 @@
 //! (G1, G6, G7 and G8 widths and lengths, G9 ends, G11, G14: every access is in bounds) or
 //! [`Checked::Full`] (every rule G6–G12). Every value handed out is checked (G8 code, G9
 //! offsets, G12, and G16: `base + delta` with checked addition). A [`FusedCheck`] folds a
-//! scan's contiguous slices of one chunk inside [`ValueChunk::decode_range`] and
-//! [`ValueChunk::select`] and completes the per-chunk rules (G7, G8, G9, G13) at the last
-//! slice. What a structural chunk does not check is trusted under its CRC until then: the
+//! scan's contiguous slices of one chunk inside [`ValueChunk::decode_range`],
+//! [`ValueChunk::select`] and [`ValueChunk::select_i64`] and completes the per-chunk rules (G7,
+//! G8, G9, G13) at the last slice. What a structural chunk does not check is trusted under its CRC until then: the
 //! minimum as the base, every dictionary entry used, sorted entries, the zone's tightness.
 
 use std::ops::Range;
@@ -446,7 +446,8 @@ pub struct ValueChunk {
 
 /// The fused check of one chunk across a scan's contiguous slices (findings R2-H1, R3-M1),
 /// held by the scan per (source, group, slot), never by the chunk. It is folded inside
-/// [`ValueChunk::decode_range`] and [`ValueChunk::select`], in their decode loops, from the raw
+/// [`ValueChunk::decode_range`], [`ValueChunk::select`] and [`ValueChunk::select_i64`], in
+/// their decode loops, from the raw
 /// encoded values (R4-M4): FOR deltas, FLOAT values, BOOL values, DICT codes (with the minimum
 /// and maximum from the used entries), PLAIN offsets, and the NULL count. PLAIN Text and Json
 /// are exempt from the fused G13 (their zone is left to the full check).
@@ -1306,9 +1307,11 @@ impl ValueChunk {
         let f = if folding { fused.as_deref_mut() } else { None };
         // The bounds in the code domain: `blo ≤ base + d ≤ bhi` on the biased values.
         let (blo, bhi) = (bias(lo), bias(hi));
+        let dlo = blo.saturating_sub(h.base);
         let result = match bhi.checked_sub(h.base) {
-            Some(dhi) if lo <= hi && blo.saturating_sub(h.base) <= dhi => {
-                let dlo = blo.saturating_sub(h.base);
+            // `dlo ≤ dhi` iff `lo ≤ hi` (the bias keeps the order; Phase 30a item 1: the one
+            // guard of the two equivalent ones).
+            Some(dhi) if dlo <= dhi => {
                 let span = dhi - dlo;
                 self.unpack_for(h, r, f, |i, d, x| {
                     if d.wrapping_sub(dlo) <= span {
