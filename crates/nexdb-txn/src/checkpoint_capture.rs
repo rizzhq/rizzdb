@@ -140,7 +140,7 @@ impl EngineInner {
     }
 
     /// [`Self::checkpoint`] with the checkpoint-run mutex held.
-    fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
+    pub(crate) fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
         let capture = self.capture_checkpoint(kind)?;
         {
             let (mut manifest, _rank) = lock_manifest(&self.manifest);
@@ -392,6 +392,32 @@ impl EngineInner {
             .checkpoint_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+}
+
+#[cfg(feature = "testing")]
+impl EngineInner {
+    /// **Test only** (Phase 30a item 11): sets a probe that the checkpoint task's step runs
+    /// after its due and backoff checks, before it takes the checkpoint-run mutex, with no
+    /// engine lock held (the probe may checkpoint and commit).
+    #[doc(hidden)]
+    pub fn set_checkpoint_step_probe(&self, probe: Option<CheckpointHook>) {
+        *self
+            .checkpoint_step_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+
+    /// Runs the checkpoint step's probe, if set, without holding its mutex.
+    pub(crate) fn run_checkpoint_step_probe(&self) {
+        let probe = self
+            .checkpoint_step_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(probe) = probe {
+            probe(self);
+        }
     }
 }
 

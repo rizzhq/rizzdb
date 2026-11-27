@@ -1095,6 +1095,58 @@ fn a_failing_checkpoint_task_backs_off() {
     assert!(e.lsm_status(z).unwrap().has_entry);
 }
 
+/// Phase 30a item 11: an explicit checkpoint that runs between the checkpoint task's due
+/// check and its run, followed by a failed run of the task, is not undone: after the backoff
+/// the task runs no checkpoint while the WAL appended since the explicit one is below the
+/// threshold (the task restored a WAL mark it had loaded before the explicit checkpoint).
+#[test]
+fn a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark() {
+    let clock = SimClock::new();
+    let vfs = Arc::new(FailRuns::failing(SimVfs::new(28), ".sys"));
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    cfg.rebuild_backoff = Duration::from_millis(10);
+    cfg.lsm.checkpoint_wal_bytes = 4_096;
+    let e = Engine::create(vfs.clone(), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    let start = e.wal_appended_bytes();
+    let mut k = 0;
+    while e.wal_appended_bytes() - start <= 4_096 {
+        insert(&e, t, k..k + 10); // the volume rule becomes due
+        k += 10;
+    }
+    let probed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (p, fail) = (probed.clone(), vfs.clone());
+    e.set_checkpoint_step_probe(Some(Arc::new(move |e: &EngineInner| {
+        if !p.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            e.checkpoint().unwrap();
+            insert(e, t, 100_000..100_001); // the task's run is no no-op
+            fail.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    e.maintain();
+    assert!(probed.load(std::sync::atomic::Ordering::SeqCst));
+    let stats = e.lsm_stats();
+    assert_eq!(
+        (stats.task_checkpoints, stats.task_checkpoint_failures),
+        (0, 1),
+        "the task's run failed"
+    );
+    assert!(vfs.failed() > 0);
+    vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::from_secs(1));
+    for _ in 0..3 {
+        e.maintain();
+    }
+    let stats = e.lsm_stats();
+    assert_eq!(
+        (stats.task_checkpoints, stats.task_checkpoint_failures),
+        (0, 1),
+        "no checkpoint below the threshold after the backoff"
+    );
+}
+
 /// Missing test of the review: the budget rule's help is cross-table: a commit to a small
 /// table stalled by another table's memtable (all memtables above the write buffer) freezes
 /// and flushes that other table, then commits.
@@ -1116,17 +1168,24 @@ fn budget_help_flushes_the_largest_other_table() {
     assert_eq!(keys_of(&e, u).len(), 400);
 }
 
-/// A `Vfs` whose run-file creations fail while armed (a flush's I/O error), counting them.
+/// A `Vfs` whose run-file creations (or those of another suffix) fail while armed (a flush's
+/// I/O error), counting them.
 struct FailRuns {
     inner: SimVfs,
+    suffix: &'static str,
     armed: std::sync::atomic::AtomicBool,
     failed: std::sync::atomic::AtomicUsize,
 }
 
 impl FailRuns {
     fn new(inner: SimVfs) -> Self {
+        Self::failing(inner, ".run")
+    }
+
+    fn failing(inner: SimVfs, suffix: &'static str) -> Self {
         Self {
             inner,
+            suffix,
             armed: std::sync::atomic::AtomicBool::new(false),
             failed: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1139,7 +1198,7 @@ impl FailRuns {
 
 impl Vfs for FailRuns {
     fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
-        if name.ends_with(".run") && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+        if name.ends_with(self.suffix) && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             self.failed
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(Error::Io {
