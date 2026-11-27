@@ -71,3 +71,29 @@ not (
     test(=storage_bytes_ignore_the_clock)
 )
 """
+
+# Phase 30a item 14 (P3 criterion 4): the differentials in `release`. The column scan's
+# cross-checks (`check_skipped`, `check_excluded`, the shape assertions) and the commit's conflict
+# cross-check are debug-only, so a release build is compared only by the oracles of these tests:
+# `cargo nextest run --workspace --release --profile differentials` (`AGENTS.md`, full checks; the
+# CI matrix's `differentials` job). The selection: the colscan unit differentials and the LSM
+# authorities against the reference, `column_scan`, `column_tables`, `columnar`, `differential`,
+# `index_differential`, `facet_cross_check`, the query differential, and the model differentials
+# of the other binaries (Phase 30a log, item 14).
+[profile.differentials]
+fail-fast = false
+default-filter = """
+    (binary_id(nexdb-txn) & test(/^lsm::tests::(colscan_tests::|lsm_authority_equals_the_reference$|column_authority_equals_the_reference$)/))
+  | binary_id(nexdb-txn::column_scan)
+  | binary_id(nexdb-txn::column_tables)
+  | binary_id(nexdb-txn::columnar)
+  | binary_id(nexdb-txn::differential)
+  | binary_id(nexdb-txn::index_differential)
+  | binary_id(nexdb-txn::facet_cross_check)
+  | binary_id(nexdb-query::differential)
+  | (binary_id(nexdb-txn::engine) & test(=histories_match_the_model))
+  | (binary_id(nexdb-txn::stress) & test(=concurrent_transactions_match_the_model))
+  | (binary_id(nexdb-txn::lsm_campaign) & test(=mixed_databases_match_the_model_and_the_reference_engine))
+  | (binary_id(nexdb-query::query) & test(=two_sided_ranges_match_the_model_on_every_path))
+  | (binary_id(nexdb-lsm::tree) & test(/equal_the_model/))
+"""
