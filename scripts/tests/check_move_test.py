@@ -979,6 +979,88 @@ for _n, (_code, (_base, _commit)) in Q4_THIRD_CRATE.items():
     EXTRA_BASES[_n] = _base
     CASES.append((_n, _code, _commit, Q4T_NEEDLES[_n], Q4T_TRAILER, ()))
 
+# The third code review's finding 4 (a-e) and 5, after the reviewer's reproducers.
+GD = "crates/demo/src/"
+
+
+def gaps_base(lib, **files):
+    out = {"Cargo.toml": WS, "crates/demo/Cargo.toml": CARGO, GD + "lib.rs": "//! Demo.\n\n" + lib}
+    out.update({GD + k + ".rs": v for k, v in files.items()})
+    return out
+
+
+# (a) a body path whose head also starts the `impl` header's path
+G_M1 = "//! M1.\n\npub trait Tr {\n    fn t(&self) -> u32;\n}\n\npub fn helper() -> u32 {\n    1\n}\n"
+G_M2 = "//! M2.\n\npub use crate::m1::Tr;\n\npub fn helper() -> u32 {\n    2\n}\n"
+G_IMPL = "impl m::Tr for Guard {\n    fn t(&self) -> u32 {\n        m::helper()\n    }\n}\n"
+G_A2 = "//! A.\n\nuse crate::m1 as m;\n\npub struct Guard;\n\n" + G_IMPL
+G_B2 = "//! B.\n\nuse crate::a::Guard;\nuse crate::m2 as m;\n\npub fn keep() -> u32 {\n    m::helper()\n}\n"
+# (b) a brace-group `use` in a function body, rewritten
+G_S1 = "//! S1.\n\npub fn other() -> u32 {\n    10\n}\n\npub fn v() -> u32 {\n    1\n}\n"
+G_S2 = "//! S2.\n\npub fn other() -> u32 {\n    20\n}\n"
+G_A4 = "//! A.\n\npub fn use_both() -> u32 {\n    use crate::s1::{other, v};\n    v() + other()\n}\n"
+G_V = "\npub fn v() -> u32 {\n    1\n}\n"
+# (c) `&'a mut Guard`
+G_BUMP = ("pub fn bump<'a>(g: &'a mut Guard) -> u64 {\n    g.0 += 1;\n"
+          "    u64::from(g.0) + (size_of_val(&g.0) as u64)\n}\n")
+G_A5 = "//! A.\n\npub struct Guard(pub u32);\n\n" + G_BUMP
+G_B5 = "//! B.\n\npub struct Guard(pub u32, pub u64);\n"
+# (d) a method between two `impl super::Guard` blocks of different types
+G_ONE = "        pub fn one(&self) -> u32 {\n            self.0 as u32 + 1\n        }\n"
+G_A6 = ("//! A.\n\npub struct Guard(pub u32);\n\nmod inner {\n    impl super::Guard {\n" + G_ONE
+        + "        pub fn two(&self) -> u32 {\n            2\n        }\n    }\n}\n")
+G_B6 = ("//! B.\n\npub struct Guard(pub u64);\n\nmod inner {\n    impl super::Guard {\n"
+        "        pub fn three(&self) -> u32 {\n            3\n        }\n    }\n}\n")
+# (e) a trailing comma in a `macro_rules!` matcher, changed in place
+G_PICK = ("macro_rules! pick {\n    ($a:expr, $b:expr,) => {\n        $a\n    };\n"
+          "    ($($x:expr),* $(,)?) => {\n        0\n    };\n}\n")
+G_B7 = "//! B.\n\n" + G_PICK + "\npub fn p() -> u32 {\n    pick!(1, 2)\n}\n"
+# (5) the AST move plus an item moved between two files of another crate
+G_ALPHA1 = AST_ALPHA + "\nmod m1;\nmod m2;\n"
+G_M1F = "//! M1.\n\npub fn helper() -> u32 {\n    1\n}\n\npub fn user() -> u32 {\n    helper()\n}\n"
+GAPS = {
+    "gap_impl_body_path_with_header_head": (
+        1, gaps_base("pub mod a;\npub mod b;\npub mod m1;\npub mod m2;\n", a=G_A2, b=G_B2, m1=G_M1,
+                     m2=G_M2),
+        {GD + "a.rs": G_A2.replace("\n" + G_IMPL, ""), GD + "b.rs": G_B2 + "\n" + G_IMPL},
+        "`m::helper` in fn t in `impl m::Tr for Guard` resolved to `demo::m1::helper`", None),
+    "gap_block_use_group_rewritten": (
+        1, gaps_base("pub mod a;\npub mod s1;\npub mod s2;\n", a=G_A4, s1=G_S1, s2=G_S2),
+        {GD + "s1.rs": G_S1.replace(G_V, ""), GD + "s2.rs": G_S2 + G_V,
+         GD + "a.rs": G_A4.replace("crate::s1::", "crate::s2::")},
+        "`crate::s2::other` names `demo::s2::other`", "crate::s1::=crate::s2::"),
+    "gap_block_use_group_moved_only": (
+        0, gaps_base("pub mod a;\npub mod s1;\npub mod s2;\n",
+                     a=G_A4.replace("{other, v}", "{v}").replace(" + other()", ""), s1=G_S1, s2=G_S2),
+        {GD + "s1.rs": G_S1.replace(G_V, ""), GD + "s2.rs": G_S2 + G_V,
+         GD + "a.rs": G_A4.replace("{other, v}", "{v}").replace(" + other()", "")
+         .replace("crate::s1::", "crate::s2::")},
+        "check-move: MOVE", "crate::s1::=crate::s2::"),
+    "gap_lifetime_mut_type": (
+        1, gaps_base("pub mod a;\npub mod b;\n", a=G_A5, b=G_B5),
+        {GD + "a.rs": G_A5.replace("\n" + G_BUMP, ""), GD + "b.rs": G_B5 + "\n" + G_BUMP},
+        "`Guard` in fn bump resolved to `demo::a::Guard` and now to `demo::b::Guard`", None),
+    "gap_impl_super_guard_other_type": (
+        1, gaps_base("pub mod a;\npub mod b;\n", a=G_A6, b=G_B6),
+        {GD + "a.rs": G_A6.replace(G_ONE, ""),
+         GD + "b.rs": G_B6.replace("    impl super::Guard {\n", "    impl super::Guard {\n" + G_ONE)},
+        "`super::Guard` in the header `impl super::Guard` of fn one", None),
+    "gap_macro_rules_matcher_comma": (
+        1, gaps_base("pub mod b;\n", b=G_B7),
+        {GD + "b.rs": G_B7.replace("($a:expr, $b:expr,)", "($a:expr, $b:expr)")},
+        "removed macro_rules pick", None),
+    "rewrite_plus_item_move_in_other_crate": (
+        0, dict(AST_BASE, **{"crates/alpha/src/lib.rs": G_ALPHA1, "crates/alpha/src/m1.rs": G_M1F,
+                             "crates/alpha/src/m2.rs": "//! M2.\n"}),
+        dict(AST_MOVE, **{"crates/alpha/src/lib.rs": G_ALPHA1.replace("zeta::query::", "kappa::"),
+                          "crates/alpha/src/m1.rs": "//! M1.\n",
+                          "crates/alpha/src/m2.rs": G_M1F.replace("//! M1.", "//! M2.")}),
+        "check-move: MOVE", AST_TRAILER),
+}
+for _n, (_code, _base, _commit, _needle, _trailer) in GAPS.items():
+    EXTRA_BASES[_n] = _base
+    CASES.append((_n, _code, _commit, _needle, _trailer, ()))
+
 # Finding 4 of the second code review: a prefix rewrite is accepted per item. `v` moves from
 # `s1` to `s2`; `other` exists in both and does not move.
 S1_RW = "pub(crate) fn v() -> u32 {\n    1\n}\n\npub(crate) fn other() -> u32 {\n    10\n}\n"

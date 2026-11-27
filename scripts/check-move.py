@@ -135,8 +135,17 @@ resolution:
   must name exactly the moved item. So a `#[cfg(any())] pub use kappa::three` beside a macro that
   makes another `three`, or a `cfg(loom)` macro beside the import, fails. The items a moved
   invocation makes move with it (`thread_local!`'s statics).
+- A path in a moved `impl` member is compared even when its head also starts a path of the
+  block's header (`m::helper()` in `impl m::Tr`); a header path from `self`, `super` or `crate`
+  (`impl super::Guard`) must name the same type at the new place; `&'a mut T` is a type, not
+  a binding; a brace group after a rewritten prefix in code (`use crate::s1::{other, v};` in a
+  body) is checked item by item; the commas of a `macro_rules!` definition are kept (a matcher's
+  trailing comma is part of its pattern); the rewrites are checked after the items are matched.
 
 Limits (what the script cannot see; the reviewer reads these by eye):
+- Editions are compared only where a file is renamed into another package (and for a package
+  the commit creates); an item moved by editing two files of packages with different editions
+  in place is not compared (`check-mir` does not see it either when the item's MIR is the same).
 - It is not a compiler, and a move or split commit is accepted only if `scripts/check-mir.sh
   REV` (MIR equality) passes too. Name resolution is approximate: globs are followed through
   modules of the workspace only (a glob of another crate is a name "through the glob of
@@ -780,9 +789,10 @@ def norm_commas(strs):
     out, stack = [], []  # stack: for each open bracket, whether it is (in) a macro's input
     for k, x in enumerate(strs):
         if x in ("(", "[", "{"):
-            mac = k >= 2 and strs[k - 1] == "!" and \
-                re.match(r"^(?:r#)?[^\W\d]\w*$", strs[k - 2]) is not None and \
-                strs[k - 2] not in KEYWORDS
+            mac = (k >= 2 and strs[k - 1] == "!" and
+                   re.match(r"^(?:r#)?[^\W\d]\w*$", strs[k - 2]) is not None and
+                   strs[k - 2] not in KEYWORDS) or \
+                (k >= 3 and strs[k - 2] == "!" and strs[k - 3] == "macro_rules")
             stack.append(mac or (bool(stack) and stack[-1]))
         elif x in (")", "]", "}") and stack:
             stack.pop()
@@ -2487,7 +2497,7 @@ class Check:
                                                              "inner_attr"):
                     continue
                 files = (p.pf.path, path)
-                done = set()
+                done, in_header = set(), set()
                 f = p.impl
                 if f is not None and u.impl is not None:
                     # The names of the `impl` block's header (its type and trait): a member moved
@@ -2502,11 +2512,21 @@ class Check:
                             if msg:
                                 self.r.fail(f"{u.where()}: `{'::'.join(segs)}` in the header "
                                             f"`{p.pf.header_text(f)}` of {u.label()} {msg}")
-                    for segs in _heads_in(p.pf, f.s, f.b, bound=_generics(p.pf, f.s, f.b)):
-                        done.add(segs[0])
+                        # `impl super::Guard`: a header path from `self`, `super` or `crate`
+                        # must name the same type at the new place.
+                        for segs in _rel_paths(p.pf, f.s, f.b):
+                            a = self.expect(abs_path(segs, p.module, self.olddb))
+                            b = abs_path(segs, u.module, self.newdb)
+                            if a != b:
+                                self.r.fail(f"{u.where()}: `{'::'.join(segs)}` in the header "
+                                            f"`{p.pf.header_text(f)}` of {u.label()} named "
+                                            f"`{a}` and now names `{b}`")
+                    # Paths the header check compared already; a body path with the same head
+                    # (`m::helper()` beside `impl m::Tr`) is compared on its own.
+                    in_header = set(_heads_in(p.pf, f.s, f.b, bound=_generics(p.pf, f.s, f.b)))
                 bound = _generics(p.pf, p.s, p.e) if p.kind == "impl" else ()
                 for segs in _heads_in(p.pf, p.s, p.e, p.kind == "enum", bound):
-                    if segs[0] in done:
+                    if segs[0] in done or segs in in_header:
                         continue
                     a = self.olddb.resolve_path(p.module, segs)
                     b = self.newdb.resolve_path(u.module, segs)
@@ -2563,10 +2583,12 @@ class Check:
 
     def run(self, fmt):
         self.load()
-        self.check_rewrites()
         self.align()
         self.match()
         self.fallback(fmt)
+        # After matching: it maps old items by the commit's moves, which need the partners.
+        self._moves = None
+        self.check_rewrites()
         self.split_roots()
         self.check_units()
         self.check_order()
@@ -2629,6 +2651,26 @@ def _rewritten_rests(pf, j):
     return [tuple(rest)] if rest else []
 
 
+def _rel_paths(pf, s, e):
+    """The paths starting with `self`, `super` or `crate` in the tokens [s, e)."""
+    t, out, k = pf.toks, [], s
+    while k < e:
+        if t[k].text in ("self", "super", "crate") and k + 1 < e and t[k + 1].text == "::" and \
+                (k == s or t[k - 1].text != "::"):
+            segs, j = [], k
+            while j < e and t[j].kind == "ident":
+                segs.append(t[j].text)
+                if j + 1 < e and t[j + 1].text == "::":
+                    j += 2
+                else:
+                    break
+            out.append(tuple(segs))
+            k = j + 1
+            continue
+        k += 1
+    return out
+
+
 def _one(paths):
     paths = sorted(paths)
     return paths[0] + (f" (and {len(paths) - 1} more)" if len(paths) > 1 else "")
@@ -2675,6 +2717,8 @@ def _binds(t, k, e):
     prev = t[k - 1].text if k > 0 else ""
     if x in ("mut", "ref", "const", "static") and prev in ("&", "*", "&&"):
         return False
+    if x == "mut" and k > 1 and t[k - 1].kind == "lifetime" and t[k - 2].text in ("&", "&&"):
+        return False  # `&'a mut T`
     if x in ("let", "mut", "ref") and k + 2 < e and t[k + 2].text in ("(", "{", "::"):
         return False
     if x == "for":
