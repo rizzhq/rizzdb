@@ -82,6 +82,14 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       # Phase 29a (criterion 5): the bench's measurement build (no `verify`) runs.
       - run: scripts/check-bench-plain.sh
+      # Phase 29b (M4): single-crate test builds mix feature settings no workspace build has
+      # (`nexdb-log` with `testing`, the engine above it without); a compile check, warnings
+      # accepted.
+      - name: single-crate checks
+        run: |
+          for p in nexdb-log nexdb-lsm nexdb-txn nexdb-model; do
+            cargo check -p "$p" --all-targets
+          done
 
   # Phase 13b exit criterion 10: the whole workspace with tiny LSM settings (every
   # `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2), threaded

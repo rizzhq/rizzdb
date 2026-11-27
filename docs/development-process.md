@@ -174,7 +174,10 @@ Two tiers. The commands are in `AGENTS.md`.
 - **Full, at a work item's done gate and at phase close:** the whole suite in the default,
   tiny-LSM and column-primary configurations, doctests, loom (warning-free), clippy on the
   release profile, warning-free docs without features and with all features, and the
-  measurement build of the bench (`scripts/check-bench-plain.sh`). In CI this is the
+  measurement build of the bench (`scripts/check-bench-plain.sh`), and a compile check of
+  `nexdb-log`, `nexdb-lsm`, `nexdb-txn` and `nexdb-model` each alone (`cargo check -p <crate>
+  --all-targets`; a single-crate test build mixes feature settings that no workspace build
+  has; warnings are accepted there). In CI this is the
   hand-started matrix.
 - **When `scripts/` changes:** the script lint (`scripts/check-scripts.sh`); in CI its own
   workflow (P2 decision log row 79).
