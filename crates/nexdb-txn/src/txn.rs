@@ -1730,16 +1730,16 @@ impl<'e> Txn<'e> {
     ) -> Result<Record> {
         let engine = &*self.engine;
         // Steps 2–3: prune the recent-change table up to the published conflict horizon
-        // (budget: at least as many items as this commit can record, so the table stays
-        // bounded at any commit size, Phase 8 review finding 1), then liveness: an expired or
+        // (budget: at least every entry the table owes, so it stays bounded at any commit
+        // size, Phase 8 review finding 1, Phase 30a item 9), then liveness: an expired or
         // excluded transaction fails with `SnapshotTooOld`, not counted as a conflict.
+        let budget = section
+            .conflicts
+            .prune_budget(engine.config.test_conflict_prune_batch());
         prune_then_check_liveness(
             &mut section.conflicts,
             &engine.conflict_horizon,
-            crate::conflict::prune_budget(
-                engine.config.test_conflict_prune_batch(),
-                self.writes.len(),
-            ),
+            budget,
             || self.enter(),
         )?;
         // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,

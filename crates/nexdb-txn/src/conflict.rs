@@ -6,16 +6,9 @@ use std::collections::{HashMap, VecDeque};
 
 use nexdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 
-/// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
-/// as many as it records ([`prune_budget`]).
+/// Items a commit prunes at least per call (ADR 0019); a table that owes more prunes up to as
+/// many as it owes ([`ConflictTable::prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
-
-/// The prune budget of a commit of `writes` writes: `max(batch, 2 × writes)`, so a commit
-/// may remove as many items as it records (one row and one key entry per write) and the
-/// table stays bounded behind the horizon at any commit size (bulk loads included).
-pub(crate) fn prune_budget(batch: usize, writes: usize) -> usize {
-    batch.max(writes.saturating_mul(2))
-}
 
 /// Which keys of a table a recorded key belongs to (Phase 23: the primary key, or the tuples
 /// of a unique ordered index, ADR 0029 decision 4).
@@ -46,6 +39,9 @@ pub(crate) struct ConflictTable {
     keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
+    /// Entries recorded and not yet pruned (Phase 30a item 9): `record` adds what it pushed,
+    /// `prune` subtracts what it removed.
+    owed: usize,
 }
 
 impl ConflictTable {
@@ -82,8 +78,17 @@ impl ConflictTable {
             entries.push(Entry::Key(space, key));
         }
         if !entries.is_empty() {
+            self.owed += entries.len();
             self.by_ts.push_back((commit_ts, entries));
         }
+    }
+
+    /// The prune budget of a commit: `max(batch, owed)`, so a commit may remove every entry
+    /// recorded so far, whatever each write recorded (a row and a key, plus the unique-index
+    /// tuples it took or freed), and the table stays bounded behind the horizon at any commit
+    /// size (bulk loads included).
+    pub fn prune_budget(&self, batch: usize) -> usize {
+        batch.max(self.owed)
     }
 
     /// Whether row `row` changed after `read_ts` (an update or delete of it conflicts). A
@@ -168,6 +173,7 @@ impl ConflictTable {
                 self.by_ts.pop_front();
             }
         }
+        self.owed -= popped;
         popped
     }
 
@@ -269,9 +275,8 @@ mod tests {
         let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let per_commit: u64 = 5_000;
-        let budget = prune_budget(PRUNE_BATCH, 5_000);
         for i in 0..20u64 {
-            c.prune(ts(i), budget);
+            c.prune(ts(i), c.prune_budget(PRUNE_BATCH));
             c.record(
                 ts(i + 1),
                 (0..per_commit).map(|j| {
@@ -283,8 +288,8 @@ mod tests {
             let (rows, keys) = c.len();
             assert!(rows <= 10_000 && keys <= 10_000, "{rows} {keys}");
         }
-        c.prune(ts(20), budget);
+        c.prune(ts(20), c.prune_budget(PRUNE_BATCH));
         assert_eq!(c.len(), (0, 0));
-        assert_eq!(prune_budget(PRUNE_BATCH, 3), PRUNE_BATCH);
+        assert_eq!(c.prune_budget(PRUNE_BATCH), PRUNE_BATCH);
     }
 }
