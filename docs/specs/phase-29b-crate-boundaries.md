@@ -255,7 +255,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Implemented | `f09c316`, `0c2c729` (script fix `b650b14`) |
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Implemented | `83f3d95`, `7d351ec` |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Implemented | `ee4f204` (`count-lines.sh` fixes `a205156`) |
-| 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Implemented | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR check pending the tool) |
+| 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Implemented | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR equal in dev, test and `testing`, in release with inlining off, row 100) |
 | 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Implemented | `29ab08f` (production), `ff2c632` (test modules); MIR equal for both |
 | 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Implemented | `03c08b9` (Q1), `1ce790d` (Q2, a cut: `macro_rules!` in the source), `be79935` (Q3), `18936b3` (the schema-test cut), `c402add`, `68dc1a2` (cuts), `e59ccf2` (Q4 with Q5's import sites), `af87405` (the single-crate checks); script fix `deaed48`; MIR verdicts of Q1 and Q4 pending the tool fix (log) |
 | 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Pending | |

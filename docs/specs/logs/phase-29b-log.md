@@ -1244,6 +1244,13 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `check-scripts.sh` passes on `deaed48` and `be79935`. **Not run:** `NEXDB_LSM_TINY=1` and
     `NEXDB_STORAGE=column` full runs, and the crash campaign (batch gate).
 
+- **2026-11-27, note on cut C4 (code review of batch 2, finding 14; the approved spec text is
+  not rewritten).** The spec's C4 row names three types made `pub` (`LsmColumnScan`,
+  `MergeAllScan`, `ColumnScanStats`). `27800a4` made six items `pub`: those three and the three
+  their public signatures name, `ColumnScanInput`, `ScanChunk` (structs) and `ColumnChunks` (a
+  trait), as its commit message says. `ColumnScanInput`'s fields became private again in
+  finding 11's fix (`ColumnScanInput::new`).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26, code at `503c3b3`): not approvable; 3
