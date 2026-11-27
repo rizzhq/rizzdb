@@ -726,8 +726,6 @@ fn stop_before_repersists_a_lagging_table_before_the_quarantine() {
     assert_eq!(db.state(), &model(&records, 18));
 }
 
-/// A failing record older than a durable component's replay point cannot be dropped: `StopBefore`
-/// fails as `Fail` does.
 /// Phase 30a item 4: a torn tail driven through `plan` → `replay` → `finish` without the
 /// re-persist is refused (`Unsupported`) before `finish` creates the next segment. Without the
 /// check, `finish` returned `Ok` and the next open failed with `WalCorrupted`: the torn
@@ -803,6 +801,34 @@ fn a_full_state_recovery_of_a_torn_tail_with_nothing_replayed_makes_its_manifest
     }
 }
 
+/// Batch A review, finding 4: a torn tail with nothing replayed and every component at the
+/// recovered point, with no install by this process: `finish` must refuse, as the loaded
+/// manifest is not known durable (decision-log row 108), although it covers the replay.
+#[test]
+fn finish_refuses_a_torn_tail_covered_only_by_the_loaded_manifest() {
+    let b = FixtureBuilder::new(history().records)
+        .system_at(17)
+        .torn_tail(5);
+    let vfs = fixture(&b, 1);
+    let fs = shared(&vfs);
+    let mut plan = recovery::plan(&fs).unwrap();
+    let mut checkpointer = plan.checkpointer(fs.clone());
+    let mut target = FullStateTarget::open(&mut plan, &vfs).unwrap();
+    let replayed =
+        recovery::replay(&vfs, &mut plan, &mut target, InvalidRecordPolicy::Fail).unwrap();
+    assert!(replayed.torn_tail && replayed.replayed == 0, "{replayed:?}");
+    assert!(!checkpointer.is_durable());
+    assert!(checkpointer.current().min_replay_from() >= replayed.visible_ts);
+    let r = recovery::finish(&fs, plan, &replayed, &mut checkpointer, 512, false, false);
+    assert!(
+        matches!(r, Err(Error::Unsupported { .. })),
+        "{:?}",
+        r.map(|_| ())
+    );
+}
+
+/// A failing record older than a durable component's replay point cannot be dropped: `StopBefore`
+/// fails as `Fail` does.
 #[test]
 fn stop_before_cannot_drop_a_record_a_component_holds() {
     let valid = with_record_19(vec![put(1, 9, 9, 0)]);
