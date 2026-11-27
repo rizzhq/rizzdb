@@ -513,3 +513,39 @@ if [ -n "$cfg_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: testing feature ok (cargo tree no-dev, all targets: none; fixture: $tree_hits flagged; testing gates: ${#gate_files[@]} files, fixture: $gate_hits/$gate_expected flagged; test-and-feature cfgs: fixture: $fixture_hits/$fixture_expected flagged)"
+
+# Phase 29b (M4, step Q3): `nexdb_model` is not named under `crates/*/src` outside
+# `nexdb-bench`, test code included. The model depends on `nexdb-query` (from Q5), so a unit test
+# that used the model's query types would see two instances of `nexdb-query` (the model's and
+# the test build's own); unit tests take their seeds from `nexdb-seed`. Integration tests
+# (`crates/*/tests`) link one instance and may use the model. A use is the word `nexdb_model` in
+# code (comments and string literals are not code). The fixture proves that the check fires: it
+# must report exactly its lines marked `// VIOLATION:`.
+model_uses() {
+  awk '
+    {
+      code = $0
+      gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
+      sub(/\/\/.*/, "", code)
+      if (code ~ /(^|[^A-Za-z0-9_])nexdb_model([^A-Za-z0-9_]|$)/) print FILENAME ":" FNR ": " $0
+    }
+  ' "$@"
+}
+model_fixture="$root/tests/fixtures/model/uses.rs"
+fixture_expected=$(fixture_count model-use "$model_fixture") || exit 1
+fixture_report=$(model_uses "$model_fixture")
+fixture_verify model-use "$fixture_expected" "$fixture_report" || exit 1
+mapfile -d '' model_files < <(
+  find "$root"/crates/*/src -name '*.rs' ! -path "$root/crates/nexdb-bench/src/*" -print0
+)
+if [ "${#model_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the model-use check" >&2
+  exit 1
+fi
+model_violations=$(model_uses "${model_files[@]}")
+if [ -n "$model_violations" ]; then
+  echo "check-disallowed: nexdb_model named under crates/*/src outside nexdb-bench (unit tests use nexdb_seed):" >&2
+  echo "$model_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: model uses ok (${#model_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
