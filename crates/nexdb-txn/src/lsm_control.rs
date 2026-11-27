@@ -3,7 +3,7 @@
 
 use nexdb_core::{Error, Result, TableId};
 
-use crate::lsm::LsmAuthority;
+use crate::table::{LsmHooks, LsmStorage};
 use crate::{EngineInner, LsmStatus};
 
 /// `Unsupported` for a table that is not an LSM table.
@@ -18,14 +18,14 @@ fn not_lsm(table: TableId) -> Error {
 /// before the WAL is sealed.
 impl EngineInner {
     /// The background storage of `table`, if it is an LSM table.
-    fn lsm_storage(&self, table: TableId) -> Result<std::sync::Arc<LsmAuthority>> {
+    fn lsm_storage(&self, table: TableId) -> Result<LsmStorage> {
         self.storage_of(table).ok_or_else(|| not_lsm(table))
     }
 
     /// Runs `f` on the LSM hooks of `table`, if it is an LSM table.
-    fn with_lsm_probe<R>(&self, table: TableId, f: impl FnOnce(&LsmAuthority) -> R) -> Result<R> {
+    fn with_lsm_probe<R>(&self, table: TableId, f: impl FnOnce(LsmHooks<'_>) -> R) -> Result<R> {
         let t = self.table(table).ok_or_else(|| not_lsm(table))?;
-        let probe = t.probe.lsm().ok_or_else(|| not_lsm(table))?; // probe: test and measurement hooks
+        let probe = t.lsm().ok_or_else(|| not_lsm(table))?;
         Ok(f(probe))
     }
 

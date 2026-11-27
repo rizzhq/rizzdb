@@ -44,7 +44,7 @@ seeded deterministic executor).
 | [0021](0021-columnar-query-results.md) | Columnar query results | Accepted |
 | [0022](0022-persisted-representations.md) | Persisted secondary representations | Accepted (Phase 14); superseded in part by 0035; amended by 0033 |
 | [0023](0023-group-commit-and-watermarks.md) | Group commit, three watermarks and an ordered publish stage | Accepted (Phase 20); amended by 0024, 0035, 0039 |
-| [0024](0024-narrow-table-storage-traits.md) | Narrow table-storage traits; commits apply only to the tables they touch | Accepted (Phase 21); amended by 0025, 0029, 0030, 0035; amended in Phase 29a (`TableStorage`, `LsmProbe` retired) |
+| [0024](0024-narrow-table-storage-traits.md) | Narrow table-storage traits; commits apply only to the tables they touch | Accepted (Phase 21); amended by 0025, 0029, 0030, 0035; amended in Phase 29a (`TableStorage`, `LsmProbe` retired) and Phase 29b (visibility replaces the probe lint) |
 | [0025](0025-encoded-keys-and-composite-primary-keys.md) | Encoded keys, composite primary keys and a `RowId` without a partition | Accepted (Phase 22); amended by 0029; amended in Phase 29a (another format is `UnsupportedFormat`) |
 | [0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) | Decimal, date and timestamp types, and one type-dispatch point | Accepted (Phase 22); amended by 0029, 0033, 0035 |
 | [0027](0027-partial-column-update-records.md) | Partial-column update records | Accepted (Phase 22); amended by 0029, 0031, 0033, 0035 |

@@ -100,7 +100,7 @@ if [ -n "$slot_violations" ]; then
 fi
 echo "check-disallowed: slot reads ok (${#slot_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
-# The test-item exemption of the probe and dispatch checks (awk rules, prepended to each
+# The test-item exemption of the dispatch and raw-parts checks (awk rules, prepended to each
 # program; they consume the lines of test items). An item whose attribute is `#[cfg(test)]` or
 # `#[cfg(all(test, …))]` (the word `test`, not `testing`), at any indentation and after other
 # attributes, is exempt: an item with a brace up to the brace that closes it (brace depth,
@@ -140,43 +140,6 @@ test_items='
     cfg { cfg = 0; item($0); next }
     /^[ \t]*#\[cfg\((all\()?test[),]/ { item(substr($0, index($0, ")]") + 2)); next }
 '
-# Phase 21 (exit 2, ADR 0024 decision 1): engine code uses `TableProbe` only on a line marked
-# `// probe: <why>` or the line after such a marker. A use is any `.probe` not followed by an
-# identifier character (a call, a split chain, `&t.probe`, a move) and a `probe` field
-# shorthand in a struct pattern or literal (`{ probe, .. }`). Test code is exempt
-# (`test_items`: test items keep their braces balanced). The fixture proves that the check
-# fires: it must report exactly its lines marked `// VIOLATION:`.
-probe_calls() {
-  awk "$test_items"'
-    FNR == 1 { marked = 0 }
-    {
-      use = ($0 ~ /\.probe([^A-Za-z0-9_]|$)/ || $0 ~ /[{,][ \t]*probe[ \t]*[,}]/ ||
-             $0 ~ /^[ \t]*probe[ \t]*,/)
-      line_marked = ($0 ~ /\/\/ probe:/)
-      if (use && !marked && !line_marked) print FILENAME ":" FNR ": " $0
-      marked = line_marked && !use
-    }
-  ' "$@"
-}
-probe_fixture="$root/tests/fixtures/probe/calls.rs"
-fixture_expected=$(fixture_count probe "$probe_fixture") || exit 1
-fixture_report=$(probe_calls "$probe_fixture")
-fixture_verify probe "$fixture_expected" "$fixture_report" || exit 1
-mapfile -d '' probe_files < <(
-  find "$root/crates/nexdb-txn/src" -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' -print0
-)
-if [ "${#probe_files[@]}" -eq 0 ]; then
-  echo "check-disallowed: no source files found for the probe check" >&2
-  exit 1
-fi
-probe_violations=$(probe_calls "${probe_files[@]}")
-if [ -n "$probe_violations" ]; then
-  echo "check-disallowed: TableProbe uses in engine code without a '// probe:' marker:" >&2
-  echo "$probe_violations" >&2
-  exit 1
-fi
-echo "check-disallowed: probe uses ok (fixture: $fixture_hits/$fixture_expected flagged)"
-
 # Phase 22 (exit 4, ADR 0026 decision 3): one type-dispatch point. Outside
 # `nexdb-core/src/types.rs` and `nexdb-core/src/value.rs` (the definitions) and the codec's
 # value and data-type tag functions (`put_value`, `get_value`, `skip_value`, `value_len`,
@@ -186,10 +149,10 @@ echo "check-disallowed: probe uses ok (fixture: $fixture_hits/$fixture_expected 
 # `Type::Variant` or `Self::Variant` form, through a glob import of those enums or a braced
 # import naming the variant; an import renaming one of the enums (`DataType as T`) or a type
 # alias of one (`type T = DataType;`) is flagged itself, since `T::Date` could not be told apart
-# from another type's variant. Comments are not code. Test code is exempt as in the probe check
-# (`test_items`; a brace inside a string or char literal of a test item would end or extend the
-# exemption early or late; none does). The fixture proves that the check fires: it must report
-# exactly its lines marked `// VIOLATION:`.
+# from another type's variant. Comments are not code. Test code is exempt (`test_items`; a
+# brace inside a string or char literal of a test item would end or extend the exemption early
+# or late; none does). The fixture proves that the check fires: it must report exactly its lines
+# marked `// VIOLATION:`.
 dispatch_uses() {
   awk -v exempt_fns="$1" "$test_items"'
     FNR == 1 { inbrace = 0 }
@@ -373,8 +336,8 @@ echo "check-disallowed: loom names ok (${#loom_files[@]} files; fixture: $fixtur
 # named only in `nexdb-core/src/batch.rs` (its definition) and in `nexdb-lsm/src/encoding.rs`
 # (the column decoders, which call `debug_assert_parts` before returning: a check in debug
 # builds only, empty in release builds). A use is the word
-# `raw_parts_mut` in code (comments are not code). Test code is exempt as in the probe check
-# (`test_items`; test files and directories are not scanned). The fixture proves that the
+# `raw_parts_mut` in code (comments are not code). Test code is exempt as in the dispatch
+# check (`test_items`; test files and directories are not scanned). The fixture proves that the
 # check fires: it must report exactly its lines marked `// VIOLATION:`.
 raw_parts_uses() {
   awk "$test_items"'

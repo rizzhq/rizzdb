@@ -80,7 +80,7 @@ impl EngineInner {
 
     /// Number of keys in a table's key index (tests and measurements).
     pub fn key_index_len(&self, table: TableId) -> usize {
-        self.table(table).map_or(0, |t| t.probe.key_count()) // probe: tests and measurements
+        self.table(table).map_or(0, |t| t.key_count())
     }
 
     /// The latest committed version of every live row with its commit timestamp, at
@@ -126,11 +126,11 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sink_calls(&self, table: TableId) -> Option<crate::SinkCalls> {
-        self.table(table)?.probe.sink_calls() // probe: tests of the touched-only apply
+        self.table(table)?.sink_calls()
     }
 
     /// Number of versions held for a table (tests and measurements).
     pub fn version_count(&self, table: TableId) -> usize {
-        self.table(table).map_or(0, |t| t.probe.version_count()) // probe: tests and measurements
+        self.table(table).map_or(0, |t| t.version_count())
     }
 }

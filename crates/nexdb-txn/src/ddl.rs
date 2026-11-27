@@ -148,8 +148,8 @@ impl EngineInner {
             None,
         )
         .expect("the configuration chose the table's storage kind");
-        let is_lsm = table.storage.is_some();
-        if let Some(storage) = &table.storage {
+        let is_lsm = table.storage().is_some();
+        if let Some(storage) = table.storage() {
             storage.start_storage();
         }
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);

@@ -1429,8 +1429,8 @@ impl<'e> Txn<'e> {
                 {
                     verdict.reclaimed = Some(*id);
                 }
-                // probe: the debug cross-check against P0 (Phase 8 spec)
-                match authorities[t].probe.changed_after(*id, read_ts) {
+                // The debug cross-check against P0 (Phase 8 spec).
+                match authorities[t].changed_after(*id, read_ts) {
                     None => {
                         verdict.p0 = None;
                         return verdict;
@@ -1451,8 +1451,8 @@ impl<'e> Txn<'e> {
             .map(|(((t, _), _), key)| (*t, key))
             .collect();
         for (t, key) in inserted {
-            // probe: the debug cross-check against P0 (Phase 8 spec)
-            match authorities[&t].probe.key_changed_after(key, read_ts) {
+            // The debug cross-check against P0 (Phase 8 spec).
+            match authorities[&t].key_changed_after(key, read_ts) {
                 None => {
                     verdict.p0 = None;
                     return verdict;
