@@ -1354,6 +1354,18 @@ fn pick(rng: &mut impl Rng) -> Op {
     Op::History
 }
 
+/// The paced analytics thread's slot arithmetic (Phase 25 item A0; a pure function since
+/// Phase 30a item 23): slot `k` starts at `k × interval` after the first. When the query of
+/// `slot` ends `elapsed` after the first slot's start, the next query runs at the first slot
+/// that starts after `elapsed` (`due`; skip, not burst) and never before `slot + 1`. Returns
+/// that slot and the number of slots skipped on the way.
+fn next_slot(slot: u32, elapsed: Duration, interval: Duration) -> (u32, u32) {
+    let due =
+        u32::try_from((elapsed.as_nanos() / interval.as_nanos().max(1)) + 1).unwrap_or(u32::MAX);
+    let next = due.max(slot + 1);
+    (next, next - slot - 1)
+}
+
 /// Runs the mix (Phase 18 spec, "Driver").
 ///
 /// # Panics
@@ -1560,14 +1572,9 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                         break;
                     }
                     if let Some((first, interval)) = paced {
-                        // Skip, not burst: the next slot after now.
-                        let due = u32::try_from(
-                            (first.elapsed().as_nanos() / interval.as_nanos().max(1)) + 1,
-                        )
-                        .unwrap_or(u32::MAX);
-                        let next = due.max(slot + 1);
+                        let (next, skipped) = next_slot(slot, first.elapsed(), interval);
                         if recorded {
-                            samples.analytics_skipped += u64::from(next - slot - 1);
+                            samples.analytics_skipped += u64::from(skipped);
                         }
                         slot = next;
                     }
@@ -2455,6 +2462,48 @@ mod tests {
             op,
         };
         commit(vec![m]) - commit(vec![])
+    }
+
+    /// Phase 30a item 23: the pacing's slot arithmetic on synthetic durations (what
+    /// `eshop_paced_analytics_skips_above_its_capacity` measured through the host's wake-up
+    /// latency). A query that ends inside its own slot runs the next slot; one that overran
+    /// skips every slot that started before it ended, so the next query starts after the
+    /// previous one ended and at most one interval later (skip, not burst; latency from the
+    /// scheduled start is the service time); a slot never repeats.
+    #[test]
+    fn the_paced_analytics_slots_skip_instead_of_bursting() {
+        let ms = Duration::from_millis;
+        let interval = ms(100);
+        assert_eq!(next_slot(0, ms(30), interval), (1, 0), "inside its slot");
+        assert_eq!(next_slot(0, ms(100), interval), (2, 1), "slot 1 starts now");
+        assert_eq!(
+            next_slot(0, ms(350), interval),
+            (4, 3),
+            "overran three slots"
+        );
+        assert_eq!(next_slot(7, ms(720), interval), (8, 0));
+        assert_eq!(
+            next_slot(5, ms(450), interval),
+            (6, 0),
+            "never back to a slot"
+        );
+        assert_eq!(next_slot(0, ms(1), Duration::ZERO), (1_000_001, 1_000_000));
+        let interval = Duration::from_micros(50);
+        for slot in 0..40_u32 {
+            let start = interval * slot;
+            for step in 0..80_u32 {
+                let elapsed = start + interval * step / 7;
+                let (next, skipped) = next_slot(slot, elapsed, interval);
+                assert_eq!(skipped, next - slot - 1);
+                assert!(next > slot);
+                let at = interval * next;
+                assert!(at > elapsed, "slot {next} at {at:?} ≤ the end {elapsed:?}");
+                assert!(
+                    next == slot + 1 || at - elapsed <= interval,
+                    "slot {next} at {at:?} skips one too many after {elapsed:?}"
+                );
+            }
+        }
     }
 
     /// Phase 22 exit 5 (deterministic size): the stock decrement of a product row is a patch
