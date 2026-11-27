@@ -348,8 +348,10 @@ impl Engine {
     ///
     /// `DatabaseLocked` while another engine holds the directory (in this process or
     /// another); `DatabaseExists` (a directory that holds a database, a manifest of an older
-    /// format among them); `UnsupportedFormat` for a manifest of a newer format and
-    /// `Unsupported` for a newer binary's manifest; the bootstrap's I/O errors.
+    /// format among them); `DirectoryNotEmpty` naming a file that is not a leftover of an
+    /// interrupted `create` (Phase 30a item 2: nothing is removed then); `UnsupportedFormat`
+    /// for a manifest of a newer format and `Unsupported` for a newer binary's manifest; the
+    /// bootstrap's I/O errors.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
         let dir_lock = vfs.lock()?;
         config.lsm.validate()?;

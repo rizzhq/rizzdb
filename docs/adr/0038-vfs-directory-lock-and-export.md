@@ -107,3 +107,16 @@ spec](../specs/phase-29a-deletion.md), "Vestiges"; work item 4): `ExportMode`, `
 (`len`); `copy_export` likewise. Decision 3's link-or-copy choice and decision 4's
 `local_dir` no longer exist in the code; a link returns, if ever, with its own decision (P5
 replication, P2 decision log row 63).
+
+## Amendments (Phase 30a, 2026-11-27)
+
+### 2026-11-27, Phase 30a item 2: bootstrap removes only the names `create` writes
+
+Decision 1's "bootstrap's leftover removal" (and ADR 0012's "`create` removes" the leftovers of
+an interrupted bootstrap) removed every name but `LOCK` from a directory without data, a user's
+file included. It now removes only an allow-list of the names an interrupted `create` can leave
+([Phase 30a spec](../specs/phase-30a-review-defects.md), item 2): `LOCK` (kept), a `.sys` file
+with id 0 or 1, a manifest name, a P0 checkpoint at timestamp 0, a WAL segment name without
+data, and a spare (`wal-spare-<n>.spare`); no writer on the create path uses a temporary name.
+Any other name fails `create` with `Error::DirectoryNotEmpty { name }` before anything is
+removed. `LOCK` is still never deleted.

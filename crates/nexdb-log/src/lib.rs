@@ -88,8 +88,9 @@ pub struct Durable {
 
 impl Durable {
     /// Creates a database in an empty directory (or one holding only leftovers of an
-    /// interrupted `create`): `<1>.sys` and `MANIFEST-1` in format 2 (Phase 13a exit criterion
-    /// 1) and the first WAL segment.
+    /// interrupted `create`; any other file fails it with `DirectoryNotEmpty`, Phase 30a item
+    /// 2): `<1>.sys` and `MANIFEST-1` in format 2 (Phase 13a exit criterion 1) and the first
+    /// WAL segment.
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
         #[cfg(feature = "testing")]
         probe::mark(config.phase_probe.as_ref(), Phase::Create);

@@ -370,6 +370,124 @@ fn bootstrap_removes_leftovers_but_not_data() {
     }
 }
 
+/// Phase 30a item 2: a name no interrupted `create` writes is not a leftover. Bootstrap refuses
+/// the directory with `DirectoryNotEmpty` naming it, before anything is removed: the foreign
+/// file and the leftovers beside it remain, byte for byte.
+#[test]
+fn bootstrap_refuses_a_foreign_file_and_deletes_nothing() {
+    let foreign = [
+        "notes.txt",
+        // Near misses of the allow-list's shapes.
+        "00000000000000000001.tbl",
+        "00000000000000000002.sys.tmp",
+        "MANIFEST-1",
+        "wal-spare-1.spare",
+        "wal-00000000000000000001.log.tmp",
+    ];
+    for name in foreign {
+        let vfs = SimVfs::new(1);
+        vfs.create(crate::LOCK_FILE).unwrap();
+        synth_file(&vfs, FileKind::System, FileId(1), 0).unwrap();
+        let mut file = vfs.create(name).unwrap();
+        file.append(b"the user's notes").unwrap();
+        file.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        let before: Vec<(String, Vec<u8>)> = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|n| {
+                let data = vfs.open(&n).unwrap().read_all().unwrap();
+                (n, data)
+            })
+            .collect();
+        match bootstrap(shared(&vfs)) {
+            Err(Error::DirectoryNotEmpty { name: found }) => assert_eq!(found, name),
+            Err(e) => panic!("{name}: expected DirectoryNotEmpty, got {e:?}"),
+            Ok(_) => panic!("{name}: bootstrap succeeded"),
+        }
+        let after: Vec<(String, Vec<u8>)> = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|n| {
+                let data = vfs.open(&n).unwrap().read_all().unwrap();
+                (n, data)
+            })
+            .collect();
+        assert_eq!(after, before, "{name}: a file changed");
+    }
+}
+
+/// Phase 30a item 2: every name an interrupted `create` can leave is a leftover, one case per
+/// shape of the writers on the create path (none of them writes a temporary name): `LOCK`
+/// (kept), `<0>.sys` and `<1>.sys`, a torn manifest, a P0 checkpoint at timestamp 0, a WAL
+/// segment without data (torn header, header only), and a spare.
+#[test]
+fn bootstrap_removes_each_leftover_shape_of_an_interrupted_create() {
+    let empty_segment = {
+        let vfs = SimVfs::new(1);
+        drop(WalWriter::create(shared(&vfs), ts(1), 4096).unwrap());
+        vfs.open(&crate::wal::segment_name(ts(1)))
+            .unwrap()
+            .read_all()
+            .unwrap()
+    };
+    let spare = format!("{}{:020}.spare", crate::wal::SPARE_PREFIX, 3);
+    let cases: Vec<(&str, String, Vec<u8>)> = vec![
+        ("the lock file", crate::LOCK_FILE.to_owned(), Vec::new()),
+        (
+            "system file 0",
+            file_name(FileId(0), FileKind::System),
+            b"torn".to_vec(),
+        ),
+        (
+            "system file 1",
+            file_name(FileId(1), FileKind::System),
+            b"torn".to_vec(),
+        ),
+        ("a torn manifest", manifest_name(1), b"torn".to_vec()),
+        ("a torn later manifest", manifest_name(7), b"torn".to_vec()),
+        (
+            "a P0 checkpoint at 0",
+            checkpoint_name(Timestamp::ZERO),
+            Vec::new(),
+        ),
+        (
+            "a torn segment header",
+            crate::wal::segment_name(ts(1)),
+            empty_segment[..20].to_vec(),
+        ),
+        (
+            "a header-only segment",
+            crate::wal::segment_name(ts(1)),
+            empty_segment.clone(),
+        ),
+        ("a spare", spare, vec![0; 4096]),
+    ];
+    for (case, name, bytes) in cases {
+        let vfs = SimVfs::new(1);
+        let mut file = vfs.create(&name).unwrap();
+        file.append(&bytes).unwrap();
+        file.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap(), "{case}");
+        bootstrap(shared(&vfs)).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let mut expected = vec![file_name(FileId(1), FileKind::System), manifest_name(1)];
+        if name == crate::LOCK_FILE {
+            expected.insert(1, name.clone());
+        }
+        assert_eq!(vfs.list().unwrap(), expected, "{case}");
+        if name == manifest_name(1) || name == file_name(FileId(1), FileKind::System) {
+            assert_ne!(
+                vfs.open(&name).unwrap().read_all().unwrap(),
+                bytes,
+                "{case}: rewritten"
+            );
+        }
+    }
+}
+
 /// Phase 26 (exit 5, ADR 0038): the lock file is not data, and neither the bootstrap's leftover
 /// removal nor a cleanup deletes it.
 #[test]

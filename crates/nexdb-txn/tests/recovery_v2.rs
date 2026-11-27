@@ -1875,6 +1875,29 @@ fn a_manifestless_header_followed_by_zeros_is_no_database_through_the_engine() {
     drop(Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap());
 }
 
+/// Phase 30a item 2 through the engine: `create` in a directory with a file no interrupted
+/// `create` writes, beside an interrupted create's leftovers, fails with `DirectoryNotEmpty`
+/// naming it, and every file remains byte for byte.
+#[test]
+fn create_refuses_a_foreign_file_and_deletes_nothing() {
+    let vfs = empty_database(7);
+    // An interrupted create: no manifest, the system file and the frameless segment remain.
+    for name in vfs.list().unwrap() {
+        if name.starts_with("MANIFEST-") {
+            vfs.remove(&name).unwrap();
+        }
+    }
+    put_file(&vfs, "notes.txt", b"the user's notes");
+    assert!(matches!(open(&vfs), Err(Error::NotADatabase)));
+    let files = snapshot(&vfs);
+    match Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])) {
+        Err(Error::DirectoryNotEmpty { name }) => assert_eq!(name, "notes.txt"),
+        Err(e) => panic!("expected DirectoryNotEmpty, got {e:?}"),
+        Ok(_) => panic!("create succeeded"),
+    }
+    assert!(snapshot(&vfs) == files, "create changed a file");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reopen equivalence against the model
 // ---------------------------------------------------------------------------------------------
