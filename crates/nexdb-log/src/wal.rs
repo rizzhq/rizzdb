@@ -1293,8 +1293,7 @@ impl SpareMaker {
         if failures >= MAX_SPARE_FAILURES {
             return Ok(false);
         }
-        if self.shared.spare_skip.load(Ordering::Relaxed) > 0 {
-            self.shared.spare_skip.fetch_sub(1, Ordering::Relaxed);
+        if take_skip(&self.shared.spare_skip) {
             return Ok(false);
         }
         let n = self.shared.spare_seq.fetch_add(1, Ordering::Relaxed);
@@ -1341,6 +1340,14 @@ impl SpareMaker {
     pub fn failures(&self) -> u64 {
         self.shared.spare_failures.load(Ordering::Relaxed)
     }
+}
+
+/// Takes one skipped call off `skip` if any is left; returns whether one was taken. One
+/// atomic update (Phase 30a item 10): two callers that both saw one skip left wrapped a
+/// separate load and decrement to `u64::MAX`, which stopped preallocation for good.
+fn take_skip(skip: &AtomicU64) -> bool {
+    skip.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 /// Consecutive failed spare creations after which no spare is made any more.
@@ -2896,6 +2903,54 @@ mod tests {
         assert!(!segment_holds_data(&zeros));
         zeros[50] = 1;
         assert!(segment_holds_data(&zeros));
+    }
+
+    /// Phase 30a item 10: `take_skip` takes a skip only while one is left.
+    #[test]
+    fn take_skip_takes_only_what_is_left() {
+        let skip = AtomicU64::new(0);
+        assert!(!take_skip(&skip));
+        assert_eq!(skip.load(Ordering::Relaxed), 0);
+        skip.store(1, Ordering::Relaxed);
+        assert!(take_skip(&skip));
+        assert_eq!(skip.load(Ordering::Relaxed), 0);
+        assert!(!take_skip(&skip));
+        assert_eq!(skip.load(Ordering::Relaxed), 0);
+    }
+
+    /// Phase 30a item 10: two callers that both see one skip left take it once; the counter
+    /// never wraps (a wrap to `u64::MAX` stopped preallocation for good).
+    #[test]
+    fn take_skip_never_underflows_under_two_callers() {
+        const START: u64 = 1;
+        let skip = Arc::new(AtomicU64::new(START));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let other = {
+            let (skip, barrier) = (Arc::clone(&skip), Arc::clone(&barrier));
+            #[allow(clippy::disallowed_methods)] // ADR 0011: real threads race on the counter
+            std::thread::spawn(move || {
+                let mut taken = 0u64;
+                for _ in 0..10_000 {
+                    barrier.wait();
+                    taken += u64::from(take_skip(&skip));
+                    barrier.wait();
+                    barrier.wait();
+                }
+                taken
+            })
+        };
+        let mut taken = 0u64;
+        for round in 0..10_000 {
+            barrier.wait();
+            taken += u64::from(take_skip(&skip));
+            barrier.wait();
+            let left = skip.load(Ordering::Relaxed);
+            assert!(left <= START, "round {round}: {left} skips left");
+            skip.store(START, Ordering::Relaxed);
+            barrier.wait();
+        }
+        let taken = taken + other.join().expect("the other caller");
+        assert_eq!(taken, 10_000 * START, "one skip taken per round");
     }
 }
 
