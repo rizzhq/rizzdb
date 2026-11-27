@@ -5,7 +5,8 @@
 # every normalisation and the limits.
 #
 # Usage: scripts/check-mir.sh REV [--configs dev,test,release,testing] [--crates a,b]
-#                                 [--work DIR] [--keep] [--no-mir-inline] [--self-test]
+#                                 [--work DIR] [--keep] [--no-mir-inline [--inlined-release-report]]
+#                                 [--self-test]
 # Exit status: 0 EQUAL, 1 a difference (or a side that does not build), 2 a usage or tool error.
 set -euo pipefail
 exec python3 "$(cd "$(dirname "$0")" && pwd)/check_mir.py" "$@"

@@ -4,7 +4,8 @@
 
 Usage:
     scripts/check-mir.sh REV [--configs dev,test,release,testing] [--crates a,b]
-                             [--work DIR] [--keep] [--no-mir-inline] [--self-test]
+                             [--work DIR] [--keep] [--no-mir-inline [--inlined-release-report]]
+                             [--self-test]
 
 Exit status: 0 EQUAL, 1 a difference (or a side that does not build), 2 a usage or tool error.
 
@@ -82,20 +83,25 @@ Normalisations (each is a difference of location only):
   A module whose file the commit renamed maps to the renamed file's module when the old
   module is gone and the new one did not exist before (`nexdb_core::query` ->
   `nexdb_query::ast`; a module that became a crate's root, `nexdb_model::seed` ->
-  `nexdb_seed`), before the rules above. A path printed through a glob re-export of a
-  function a macro makes (`nexdb_query::sum` for `nexdb_query::ast::sum`, made by
-  `agg_builders!`, which the source walk does not see) is resolved to that module only when
-  the printed module neither defines nor imports the name, has exactly one glob of a
-  workspace module, and that module's file defines a `macro_rules!` and passes the name to a
-  macro invocation. The map is printed. Strings are not rewritten (a `module_path!()` that
+  `nexdb_seed`), before the rules above. A path printed through a re-export is followed to
+  its definition by `check-move.py`'s resolver, which knows the items a module-level macro
+  invocation makes (`nexdb_query::sum` is `agg_builders!`'s `nexdb_query::ast::sum`) and fails
+  closed: where a name has more than one binding in some configuration (a `use` under a `cfg`
+  beside a macro that makes the same name) or cannot be resolved (a macro it cannot read), the
+  path is compared as printed and listed under "paths whose re-exports were not followed". The
+  map is printed. Strings are not rewritten (a `module_path!()` that
   changes is a difference), apart from test names.
 
 A move between crates changes what the MIR inliner may inline in `release` (a callee that was
 in another crate is now local, or the reverse): on the column-scan move `252808e` the bodies
 of 14 moved methods differ in `release` only, by inlined scopes, and are equal with
-`--no-mir-inline` (adds `-Zinline-mir=no`). The flag is printed in the `rustc:` line; whether
-such a commit is accepted with `release` compared that way is the coordinator's decision, not
-this script's.
+`--no-mir-inline` (adds `-Zinline-mir=no`). The flag is printed in the `rustc:` line. A move
+between crates is checked that way (decision log row 100) and run as
+`scripts/check-mir.sh REV --no-mir-inline --inlined-release-report`: after the verdict a second
+run builds `release` with inlining (fresh worktrees under `WORK/inlined`) and prints each of
+its differences as "to be explained", ending with `check-mir: release with MIR inlining: N
+differences to be explained (the verdict above stands)`. That part never changes the exit
+status; the log explains each difference (an inlined scope, a callee that became local).
 
 Verdict: `check-mir: EQUAL (N items in M crates x K configurations)` when every MIR body of
 one side has an identical body under the same key on the other in every configuration;
@@ -129,9 +135,12 @@ inline test module made a file, a crate folded into a module of another, a gener
 still built, a module that becomes the root of a new crate, a `&str` and a format template
 with non-ASCII text beside `file!()` moved to another file, a macro-made function called
 through a new glob re-export, a closure of another crate, a test using `CARGO_BIN_EXE_x`, and a
-module renamed into another crate under another name. And that these are not: their twins (the
-macro's output changed, a call to another function with another closure, changed text beside
-the `CARGO_BIN_EXE_x` path, a module renamed onto one that existed), the
+module renamed into another crate under another name, and the AST moved to another crate with
+a third crate that re-exports it (`check-move.py`'s fixture `q4t_honest_reexport`). And that
+these are not: their twins (the macro's output changed, a call to another function with
+another closure, changed text beside the `CARGO_BIN_EXE_x` path, a module renamed onto one that
+existed), the third crate's re-export under a `cfg` beside a macro that makes another item of
+that name (`cfg(any())`; `cfg(not(loom))` with the macro under `cfg(loom)`), the
 rebinding probes of the review (an import removed so that a glob supplies the name, one added
 over a glob, an item moved beside a private fn of the same name or into a file whose `use`
 differs, a test module's import replaced by `use super::*`), an orphan destination, a
@@ -765,10 +774,15 @@ class Canon:
     """A path printed through a re-export (rustc prints an item of another crate by its
     shortest visible path, `nexdb_column::DeltaRoot`) becomes its definition path
     (`nexdb_column::view::DeltaRoot`): its module segments are resolved in the side's source
-    tree, explicit imports before globs, as `check-move.py` resolves them."""
+    tree by `check-move.py`'s resolver (unconditional definitions and explicit imports
+    before globs; a name a module-level macro invocation makes, `agg_builders!`'s `sum`, is
+    defined there). It stops where a name has more than one binding (a `use` under a `cfg`
+    beside another binding) or cannot be resolved (a macro invocation the resolver cannot
+    read): the path is then compared as printed, and the place is listed in the output."""
 
     def __init__(self, db, crates):
         self.db, self.crates, self.cache = db, crates, {}
+        self.stops = {}  # printed path -> why its resolution stopped
 
     def __call__(self, segs):
         if segs[0] not in self.crates:
@@ -778,50 +792,20 @@ class Canon:
             return hit
         cur, i = (segs[0],), 1
         while i < len(segs) and segs[i][:1].isidentifier() and self.db.info(cur) is not None:
-            defs = {p for p, how in self.db.resolve_def(cur, segs[i]) if how == "def"}
-            if not defs or defs == {"::".join(cur + (segs[i],))}:
-                defs = self._macro_made(cur, segs[i]) or defs
-            elif len(defs) == 1:
-                # Reached through an import (`nexdb_model::count`, the model's `pub use
-                # nexdb_query::{count}`) at a name its module does not define.
-                d = tuple(next(iter(defs)).split("::"))
-                if len(d) > 1:
-                    defs = self._macro_made(d[:-1], d[-1]) or defs
-            if len(defs) != 1:
+            res = self.db.resolve_def(cur, segs[i])
+            defs = {p for p, how in res if how == "def"}
+            unsure = sorted(p for p, how in res if how == "unresolved")
+            if unsure or len(defs) > 1:
+                why = self.db.unresolved.get(unsure[0]) if unsure else \
+                    "it has more than one binding: " + ", ".join(sorted(defs))
+                self.stops["::".join(segs)] = why
+            if unsure or len(defs) != 1:
                 break
             cur = tuple(next(iter(defs)).split("::"))
             i += 1
         out = cur + segs[i:]
         self.cache[segs] = out
         return out
-
-    def _macro_made(self, module, name):
-        """An item a macro makes in a module that `module` globs (`agg_builders!` makes `sum`
-        in `nexdb_query::ast`; rustc prints it `nexdb_query::sum`, through the root's `pub use
-        ast::*`): `module` neither defines nor imports `name`, has exactly one glob of a
-        workspace module, and that module's file defines a `macro_rules!`, does not define or
-        import `name` either, and passes `name` to a macro invocation. Otherwise nothing."""
-        info = self.db.info(module)
-        if info is None or name in info.defs or name in info.imports:
-            return set()
-        globs = [tuple(cm.abs_path(g.segs, module, self.db).split("::")) for g in info.globs]
-        globs = [g for g in globs if self.db.info(g) is not None]
-        if len(globs) != 1:
-            return set()
-        g = globs[0]
-        ginfo, gfile = self.db.info(g), self.db.file_of(g)
-        pf = self.db.parse(gfile) if gfile else None
-        if pf is None or not pf.has_macros or name in ginfo.defs or name in ginfo.imports:
-            return set()
-        # The name is an argument of a macro invocation in that file (`made!(sum, 3)`).
-        t = pf.toks
-        for k in range(len(t) - 2):
-            if t[k].kind == "ident" and t[k + 1].text == "!" and t[k + 2].text in "([{" and \
-                    t[k].text != "macro_rules":
-                end = pf.match.get(k + 2, k + 2)
-                if any(x.kind == "ident" and x.text == name for x in t[k + 3:end]):
-                    return {"::".join(g + (name,))}
-        return set()
 
 
 RSFILE_RE = re.compile(rb"([\w./-]+\.rs)(?::\d+){0,2}")
@@ -1271,6 +1255,15 @@ class Run:
         counts = before.counts + after.counts
         counts["location strings"] += self.located
         self.out("== normalised: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        stops = [(s, p, why) for s, side in (("before", before), ("after", after))
+                 for p, why in sorted(side.canon.stops.items())]
+        if stops:
+            # Fail closed: such a path is compared as rustc printed it, so a re-export that is
+            # not the same place on both sides is a difference.
+            self.out(f"== paths whose re-exports were not followed ({len(stops)}; compared as "
+                     "printed)")
+            for s, p, why in stops[:20]:
+                self.out(f"  {s}: {p}: {why}")
         return len(total_keys), len(crates), diffs
 
     def key_map(self, items, oldsrc, newsrc, mapper_old, impl_moves):
@@ -1808,13 +1801,30 @@ def _cli_checks(tmp):
     return out
 
 
+def _third_crate_cases():
+    """The third code review's finding 1, as `check-move.py`'s fixtures build it (a third
+    crate re-exports the moved AST; its import of `three` under a `cfg` beside a macro that
+    makes another `three`): the control is EQUAL, both variants are not."""
+    spec = importlib.util.spec_from_file_location("check_move_test",
+                                                  HERE / "tests" / "check_move_test.py")
+    t = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(t)
+    out = []
+    for name in ("q4t_honest_reexport", "q4t_dead_cfg_import_beside_macro",
+                 "q4t_loom_import_beside_loom_macro"):
+        code, (base, commit) = t.Q4_THIRD_CRATE[name]
+        out.append((name, code, base, commit, t.Q4T_TRAILER + "\n"))
+    return out
+
+
 def self_test(verbose=False):
     t0 = time.monotonic()
     tmp = tempfile.mkdtemp(prefix="check-mir-self-")
     failed = 0
     try:
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
-            results = list(pool.map(lambda c: _self_case(tmp, c), SELF_CASES))
+            results = list(pool.map(lambda c: _self_case(tmp, c),
+                                    SELF_CASES + _third_crate_cases()))
         results += _cli_checks(tmp)
         for name, code, rc, out in results:
             ok = rc == code
@@ -1838,6 +1848,28 @@ def self_test(verbose=False):
 # ------------------------------------------------------------------------------------------
 
 
+def _inlined_release_report(root, rev, only, work, keep):
+    """A move between crates changes what the MIR inliner may inline in `release` (decision log
+    row 100), so the verdict is taken with `--no-mir-inline`; this second run builds `release`
+    with inlining and lists each difference for the log to explain. It never changes the exit
+    status."""
+    print("== release with MIR inlining: differences to be explained (not part of the verdict)")
+    lines = []
+    try:
+        run = Run(root, rev, ["release"], only, work, keep, out=lines.append)
+        run.run()
+    except UsageError as e:
+        print(f"  to be explained: the run did not complete: {e}")
+        return
+    for line in lines:
+        if line.startswith(("time:", "== normalised", "== paths whose")):
+            print(f"  [inlined release] {line}")
+    for f in run.failures:
+        print("  to be explained: " + f.replace("\n", "\n  "))
+    print(f"check-mir: release with MIR inlining: {len(run.failures)} differences to be explained "
+          "(the verdict above stands)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="MIR equality before and after a commit "
                                  "(Phase 29b spec, 'Move discipline').")
@@ -1849,6 +1881,9 @@ def main(argv=None):
     ap.add_argument("--no-mir-inline", action="store_true",
                     help="add -Zinline-mir=no (a move between crates changes what the MIR "
                     "inliner may inline in release)")
+    ap.add_argument("--inlined-release-report", action="store_true",
+                    help="with --no-mir-inline: then build release again with MIR inlining and "
+                    "print its differences as 'to be explained' (not part of the verdict)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
@@ -1856,6 +1891,8 @@ def main(argv=None):
         return self_test(args.verbose)
     if not args.rev:
         ap.error("REV is required")
+    if args.inlined_release_report and not args.no_mir_inline:
+        ap.error("--inlined-release-report goes with --no-mir-inline")
     configs = [c for c in args.configs.split(",") if c]
     bad = [c for c in configs if c not in CONFIGS]
     if bad or not configs:
@@ -1885,7 +1922,10 @@ def main(argv=None):
         run = Run(root, args.rev, configs, only, work, args.keep,
                   extra=["-Zinline-mir=no"] if args.no_mir_inline else [])
         sys.stdout.flush()
-        return run.run()
+        rc = run.run()
+        if args.inlined_release_report:
+            _inlined_release_report(root, args.rev, only, Path(work) / "inlined", args.keep)
+        return rc
     except UsageError as e:
         print(f"check-mir: {e}", file=sys.stderr)
         return 2
