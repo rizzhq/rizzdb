@@ -53,6 +53,8 @@
 //! # }
 //! ```
 
+use nexdb_core::query::Query;
+
 mod exec;
 mod facets;
 mod kernels;
@@ -68,6 +70,6 @@ pub use plan::{BITMAP_MAX_FRACTION_COLUMN, BITMAP_MAX_FRACTION_ROW, BitmapCond, 
 pub use reader::{Batches, Reader};
 
 /// The plan a query would run with (the `EXPLAIN` form is its `Display`).
-pub fn explain(reader: &impl Reader, query: &nexdb_core::query::Query) -> nexdb_core::Result<Plan> {
+pub fn explain(reader: &impl Reader, query: &Query) -> nexdb_core::Result<Plan> {
     plan(reader, query)
 }
