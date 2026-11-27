@@ -2433,3 +2433,47 @@ fn prune_installs_under_saturation() {
         );
     }
 }
+
+/// Phase 30a batch B review, finding 2: since item 8 an ordered definition has no bitmap
+/// positions, so bitmap-only code given one would build an index of no position; debug builds
+/// refuse it loudly in `IndexShared::new`, `IndexShared::of` and
+/// `IndexFileHeader::positions_of` (`IndexWriter::new` takes an `IndexShared`, so it checks
+/// what these built).
+#[test]
+#[cfg(debug_assertions)]
+fn bitmap_only_constructors_refuse_an_ordered_definition() {
+    use nexdb_core::{IndexDef, IndexId, IndexKind, TableDef, TableId};
+    let def = IndexDef {
+        id: IndexId::ZERO,
+        name: "o".to_owned(),
+        table: TableId::ZERO,
+        kind: IndexKind::Ordered {
+            columns: vec![ColumnId::ZERO],
+            unique: false,
+        },
+    };
+    let table = TableDef {
+        id: TableId::ZERO,
+        name: "t".to_owned(),
+        columns: vec![ColumnDef {
+            name: "k".to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        }],
+        primary_key: vec![ColumnId::ZERO],
+        storage: nexdb_core::TableStorage::default(),
+        evolution: nexdb_core::Evolution::default(),
+    };
+    let refused = |f: &dyn Fn()| {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        let message = panic.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(message.contains("a bitmap index"), "{message:?}");
+    };
+    refused(&|| drop(IndexShared::new(def.clone(), Vec::new())));
+    refused(&|| drop(IndexShared::of(def.clone(), &table)));
+    refused(&|| {
+        drop(crate::index_file::IndexFileHeader::positions_of(
+            &def, &table,
+        ))
+    });
+}

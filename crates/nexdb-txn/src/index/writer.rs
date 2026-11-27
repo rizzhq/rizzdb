@@ -72,6 +72,10 @@ impl IndexWriter {
         limit: u32,
         lower: Timestamp,
     ) -> Self {
+        debug_assert!(
+            !shared.def.is_ordered(),
+            "a bitmap index (`bitmap_positions` is empty for an ordered one)"
+        );
         let positions: Vec<PositionState> = shared
             .def
             .bitmap_positions()
