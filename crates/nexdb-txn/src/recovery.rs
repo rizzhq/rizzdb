@@ -585,7 +585,7 @@ impl ReplayTarget for EngineReplay<'_> {
             // Phase 13b, "Replay": a memtable apply froze at `memtable_bytes` is spilled to runs
             // installed in memory only (named by the re-persist; no manifest mid-replay), while
             // the pre-replay lease has ids for it (two runs).
-            if let Some(lsm) = &t.table.storage {
+            if let Some(lsm) = t.table.storage() {
                 let allowed = || {
                     let (c, _rank) = lock_manifest(self.checkpointer);
                     c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
@@ -631,7 +631,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     // their WAL bytes; decided by agent judgment (delegated 2026-11-02)). A spill the lease
     // cannot cover is skipped (the memtable stays frozen; `LsmStatus::spills_skipped`).
     let spilling =
-        config.row_storage.is_lsm() || target.tables.values().any(|t| t.table.storage.is_some());
+        config.row_storage.is_lsm() || target.tables.values().any(|t| t.table.storage().is_some());
     // Replay reads one segment at a time: with LSM tables new segments are capped so a
     // reopen's memory stays within the budget (review 13b-14; older, larger segments are read
     // as written).

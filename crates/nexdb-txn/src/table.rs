@@ -23,21 +23,31 @@
 //! guard's leave check, so an excluded pin still reports `SnapshotTooOld` first), count it as a
 //! failed build attempt, end an index prune pass at it, or fail the checkpoint with it.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nexdb_core::{
     Batch, ColumnId, Error, IndexDef, IndexId, Key, KeyRange, Result, Row, RowChunk, RowId,
     TableDef, TableId, Timestamp, Value, ValueRange,
 };
+use nexdb_log::Checkpointer;
+use nexdb_log::files::FileId;
+use nexdb_log::manifest::RunRef;
+use nexdb_lsm::Tree;
 
 use crate::authority::{
     Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
 };
 
 use crate::catalog::PruneStep;
+use crate::clock::MonoTime;
 #[cfg(feature = "testing")]
 use crate::locks::WORK_BOUND;
-use crate::lsm::LsmAuthority;
+#[cfg(feature = "testing")]
+use crate::lsm::InstallHook;
+use crate::lsm::{
+    CompactStep, FlushStep, LsmAuthority, LsmConfig, LsmStatus, MemMerge, StorageView,
+};
 
 /// Which columns a read returns (ADR 0024 decision 1).
 #[derive(Clone, Copy, Debug)]
@@ -658,11 +668,13 @@ pub(crate) struct Table {
     pub durable: Arc<dyn DurableComponent>,
     /// Version GC.
     pub gc: Arc<dyn Gc>,
-    /// Test and measurement probes.
-    pub probe: Arc<dyn TableProbe>,
-    /// The background storage of an LSM table: the LSM table itself (ADR 0024 decision 1, as
-    /// amended in Phase 29a).
-    pub storage: Option<Arc<LsmAuthority>>,
+    /// Test and measurement probes, private to this module (Phase 29b; ADR 0024 decision 1 as
+    /// amended): reached only through the named delegates of [`Table`].
+    probe: Arc<dyn TableProbe>,
+    /// The background storage of an LSM table (ADR 0024 decision 1, as amended in Phase 29a),
+    /// private to this module (Phase 29b): reached only through [`Table::storage`], whose
+    /// [`LsmStorage`] names the background storage calls the engine makes.
+    storage: Option<LsmStorage>,
     /// Phase 14's last-mutation timestamp: raised (`fetch_max`, Relaxed) by the publish step
     /// for each table a commit mutates and by the engine start after recovery; read by the
     /// checkpoint capture in a drained section, so exact there. A checkpoint raises a persisted
@@ -692,9 +704,74 @@ impl Table {
             durable: a.clone(),
             gc: a.clone(),
             probe: a,
-            storage,
+            storage: storage.map(LsmStorage),
             last_mutation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The read-fault test wrapper's table ([`Table::with_faults`]): `wrap` takes the
+    /// reader, sink, durable component and GC and returns the one implementation that
+    /// replaces all four; the probe (it reads no faults) and the storage are not wrapped.
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_wrapped<W>(
+        self,
+        wrap: impl FnOnce(
+            Arc<dyn TableReader>,
+            Arc<dyn ApplySink>,
+            Arc<dyn DurableComponent>,
+            Arc<dyn Gc>,
+        ) -> Arc<W>,
+    ) -> Self
+    where
+        W: TableReader + ApplySink + DurableComponent + Gc + 'static,
+    {
+        let wrapped = wrap(self.reader, self.sink, self.durable, self.gc);
+        Self {
+            id: self.id,
+            reader: wrapped.clone(),
+            sink: wrapped.clone(),
+            durable: wrapped.clone(),
+            gc: wrapped,
+            probe: self.probe,
+            storage: self.storage,
+            last_mutation: self.last_mutation,
+        }
+    }
+
+    /// The table's background storage, if it is an LSM table.
+    pub fn storage(&self) -> Option<&LsmStorage> {
+        self.storage.as_ref()
+    }
+
+    /// [`TableProbe::version_count`] (tests and measurements).
+    pub fn version_count(&self) -> usize {
+        self.probe.version_count()
+    }
+
+    /// [`TableProbe::key_count`] (tests and measurements).
+    pub fn key_count(&self) -> usize {
+        self.probe.key_count()
+    }
+
+    /// [`TableProbe::changed_after`]: the debug cross-check against P0 (Phase 8 spec).
+    pub fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
+        self.probe.changed_after(id, ts)
+    }
+
+    /// [`TableProbe::key_changed_after`]: the debug cross-check against P0 (Phase 8 spec).
+    pub fn key_changed_after(&self, key: &Key, ts: Timestamp) -> Option<bool> {
+        self.probe.key_changed_after(key, ts)
+    }
+
+    /// [`TableProbe::lsm`]: the LSM test and measurement hooks, LSM tables only.
+    pub fn lsm(&self) -> Option<LsmHooks<'_>> {
+        self.probe.lsm().map(LsmHooks)
+    }
+
+    /// [`TableProbe::sink_calls`] (tests of the touched-only apply).
+    #[cfg(feature = "testing")]
+    pub fn sink_calls(&self) -> Option<SinkCalls> {
+        self.probe.sink_calls()
     }
 
     /// The timestamp of the last commit that mutated the table (0: none since the engine
@@ -712,6 +789,285 @@ impl Table {
     pub fn note_mutation(&self, ts: Timestamp) {
         self.last_mutation
             .fetch_max(ts.get(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The background storage of an LSM table, as the engine holds it ([`Table::storage`]; Phase
+/// 29b): the storage task, the stall rules, the checkpoint capture, recovery's spill, the
+/// index build's backfill and the `lsm_*` wrappers. Each method forwards to the LSM table's
+/// method of the same name; nothing else of the LSM table is reachable through it.
+#[derive(Clone)]
+pub(crate) struct LsmStorage(Arc<LsmAuthority>);
+
+impl LsmStorage {
+    /// The table.
+    pub fn table(&self) -> TableId {
+        self.0.table()
+    }
+
+    /// The table's LSM configuration.
+    pub fn config(&self) -> &LsmConfig {
+        self.0.config()
+    }
+
+    /// The table's trees in list order.
+    pub fn trees(&self) -> Vec<Tree> {
+        self.0.trees()
+    }
+
+    /// Level-0 runs of `tree` in the published root.
+    pub fn level0_runs(&self, tree: Tree) -> usize {
+        self.0.level0_runs(tree)
+    }
+
+    /// What the storage rules read from the published root.
+    pub fn storage_view(&self) -> StorageView {
+        self.0.storage_view()
+    }
+
+    /// Allows durable flush installs (after recovery's re-persist).
+    pub fn start_storage(&self) {
+        self.0.start_storage();
+    }
+
+    /// Whether durable flush installs are allowed.
+    pub fn storage_started(&self) -> bool {
+        self.0.storage_started()
+    }
+
+    /// Marks the table's storage task dead (a panicking step).
+    pub fn mark_task_dead(&self) {
+        self.0.mark_task_dead();
+    }
+
+    /// Whether the table's storage task panicked.
+    pub fn task_dead(&self) -> bool {
+        self.0.task_dead()
+    }
+
+    /// Freezes the active memtable at `at` if it is non-empty; returns whether it froze.
+    pub fn freeze_at(&self, at: Timestamp) -> bool {
+        self.0.freeze_at(at)
+    }
+
+    /// The idle marks of an explicit checkpoint.
+    pub fn mark_explicit_idle(&self) {
+        self.0.mark_explicit_idle();
+    }
+
+    /// One flush step.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `flush_step`.
+    pub fn flush_step(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<FlushStep> {
+        self.0.flush_step(manifest, task)
+    }
+
+    /// Flushes the oldest frozen memtable to completion; returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `flush_oldest`.
+    pub fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        self.0.flush_oldest(manifest)
+    }
+
+    /// When the failed flush may be retried.
+    pub fn flush_retry_at(&self) -> Option<MonoTime> {
+        self.0.flush_retry_at()
+    }
+
+    /// Recovery's spill of the frozen memtables, if `allowed`.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `spill`.
+    pub fn spill(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        self.0.spill(manifest, allowed)
+    }
+
+    /// The memtable merge computed from the published root.
+    pub fn memtable_merge(&self) -> Option<MemMerge> {
+        self.0.memtable_merge()
+    }
+
+    /// Installs `merged`; returns whether it was installed.
+    pub fn install_memtable_merge(&self, merged: MemMerge) -> bool {
+        self.0.install_memtable_merge(merged)
+    }
+
+    /// One compaction step of `tree`.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `compact_step`.
+    pub fn compact_step(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<CompactStep> {
+        self.0.compact_step(tree, manifest, task)
+    }
+
+    /// When the failed compaction of `tree` may be retried.
+    pub fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
+        self.0.compaction_retry_at(tree)
+    }
+
+    /// Rewrites every run of the row tree once.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `compact_all`.
+    pub fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
+        self.0.compact_all(manifest)
+    }
+
+    /// The first corruption a read of the table found.
+    pub fn corruption(&self) -> Option<Error> {
+        self.0.corruption()
+    }
+
+    /// Retires `ids` (an index build's runs).
+    pub fn retire_files(&self, ids: &[FileId]) {
+        self.0.retire_files(ids);
+    }
+
+    /// The upper bound of the bytes of `index`'s tree.
+    pub fn index_upper_bytes(&self, index: IndexId) -> Option<u64> {
+        self.0.index_upper_bytes(index)
+    }
+
+    /// Writes a backfill's entries to runs of `index`'s tree.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `backfill_write`.
+    pub fn backfill_write(
+        &self,
+        index: IndexId,
+        t0: Timestamp,
+        entries: &mut dyn Iterator<Item = Result<(Box<[u8]>, u64)>>,
+        split: bool,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        files: &mut Vec<FileId>,
+    ) -> Result<Vec<RunRef>> {
+        self.0
+            .backfill_write(index, t0, entries, split, manifest, files)
+    }
+
+    /// Merges a backfill's spilled runs.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `backfill_merge`.
+    pub fn backfill_merge(&self, index: IndexId, spills: &[RunRef]) -> Result<BackfillEntries> {
+        self.0.backfill_merge(index, spills)
+    }
+
+    /// Installs a backfill's runs as `index`'s tree.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `install_backfill`.
+    pub fn install_backfill(
+        &self,
+        index: IndexId,
+        t0: Timestamp,
+        runs: &[RunRef],
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        self.0.install_backfill(index, t0, runs, manifest)
+    }
+}
+
+/// The LSM test and measurement hooks of a table ([`Table::lsm`]; Phase 29b), as the engine's
+/// `lsm_*` wrappers call them. Each method forwards to the LSM table's method of the same
+/// name; nothing else of the LSM table is reachable through it.
+#[derive(Clone, Copy)]
+pub(crate) struct LsmHooks<'a>(&'a LsmAuthority);
+
+impl LsmHooks<'_> {
+    /// The table's trees in list order.
+    pub fn trees(&self) -> Vec<Tree> {
+        self.0.trees()
+    }
+
+    /// Flushes the oldest frozen memtable to completion; returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `flush_oldest`.
+    pub fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        self.0.flush_oldest(manifest)
+    }
+
+    /// Runs one compaction of `tree` to completion; returns whether one was installed.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `compact`.
+    pub fn compact(&self, tree: Tree, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        self.0.compact(tree, manifest)
+    }
+
+    /// Compacts level 0 of `tree` into level 1.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `compact_level0`.
+    pub fn compact_level0(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        self.0.compact_level0(tree, manifest)
+    }
+
+    /// The group-size histogram of the row tree.
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `group_histogram`.
+    pub fn group_histogram(&self) -> Result<Vec<u64>> {
+        self.0.group_histogram()
+    }
+
+    /// The row tree's runs in the published root, level 0 first.
+    pub fn row_runs(&self) -> Vec<Arc<nexdb_lsm::RunHandle>> {
+        self.0.row_runs()
+    }
+
+    /// The table's LSM counters.
+    pub fn status(&self) -> LsmStatus {
+        self.0.status()
+    }
+
+    /// The run files the published root names.
+    pub fn run_ids(&self) -> BTreeSet<FileId> {
+        self.0.run_ids()
+    }
+
+    /// Sets the hook run inside `installed` between the `Version` build and the root swap.
+    #[cfg(feature = "testing")]
+    pub fn set_install_hook(&self, hook: Option<InstallHook>) {
+        self.0.set_install_hook(hook);
+    }
+
+    /// Sets the hook run by every flush after its job finished.
+    #[cfg(feature = "testing")]
+    pub fn set_flush_hook(&self, hook: Option<InstallHook>) {
+        self.0.set_flush_hook(hook);
     }
 }
 

@@ -419,23 +419,15 @@ impl crate::Table {
     /// fire in the reads, in `retained_values` (index prunes) and in a full-state
     /// `write_checkpoint`; the admission fault in `admit_write`.
     pub(crate) fn with_faults(self, faults: std::sync::Arc<ReadFaults>) -> Self {
-        let faulty = std::sync::Arc::new(FaultyTable {
-            reader: self.reader,
-            sink: self.sink,
-            durable: self.durable,
-            gc: self.gc,
-            faults,
-        });
-        Self {
-            id: self.id,
-            reader: faulty.clone(),
-            sink: faulty.clone(),
-            durable: faulty.clone(),
-            gc: faulty,
-            probe: self.probe, // probe: the probe is not wrapped (it reads no faults)
-            storage: self.storage,
-            last_mutation: self.last_mutation,
-        }
+        self.with_wrapped(|reader, sink, durable, gc| {
+            std::sync::Arc::new(FaultyTable {
+                reader,
+                sink,
+                durable,
+                gc,
+                faults,
+            })
+        })
     }
 }
 

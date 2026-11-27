@@ -35,10 +35,10 @@ use nexdb_lsm::Tree;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
-use crate::lsm::{CompactStep, FlushStep, LsmAuthority, StorageView, retry_after};
+use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::sync::{Condvar, Mutex};
 use crate::synchronous::WaitHistogram;
-use crate::table::Table;
+use crate::table::{LsmStorage, Table};
 use crate::{EngineInner, locks};
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
@@ -393,20 +393,20 @@ fn nanos(d: Duration) -> u64 {
 impl EngineInner {
     /// The background storage of every table that has one (one store read hold, released on
     /// return).
-    pub(crate) fn storage_tables(&self) -> Vec<std::sync::Arc<LsmAuthority>> {
+    pub(crate) fn storage_tables(&self) -> Vec<LsmStorage> {
         self.catalog_snapshot()
             .tables
             .values()
-            .filter_map(|t| t.storage.clone())
+            .filter_map(|t| t.storage().cloned())
             .collect()
     }
 
     /// The background storage of `table`, if it has one.
-    pub(crate) fn storage_of(&self, table: TableId) -> Option<std::sync::Arc<LsmAuthority>> {
+    pub(crate) fn storage_of(&self, table: TableId) -> Option<LsmStorage> {
         self.catalog_snapshot()
             .tables
             .get(&table)
-            .and_then(|t| t.storage.clone())
+            .and_then(|t| t.storage().cloned())
     }
 
     /// Engine-wide LSM storage counters.
@@ -423,7 +423,7 @@ impl EngineInner {
     /// work. Errors are counted by the step (flush and compaction backoff, corrupt trees) and
     /// report no progress. A storage entry point (Phase 26, `crate::close`): `Done` after the
     /// close, and a step in flight at the close finishes before the WAL is sealed.
-    pub(crate) fn storage_step(&self, lsm: &LsmAuthority) -> Step {
+    pub(crate) fn storage_step(&self, lsm: &LsmStorage) -> Step {
         assert!(
             lsm.storage_started(),
             "engine bug: a storage step before recovery's re-persist"
@@ -437,7 +437,7 @@ impl EngineInner {
         }
     }
 
-    fn storage_step_inner(&self, lsm: &LsmAuthority) -> Result<bool> {
+    fn storage_step_inner(&self, lsm: &LsmStorage) -> Result<bool> {
         let config = *lsm.config();
         // (1) One step of the oldest frozen memtable's flush.
         if lsm.flush_step(&self.manifest, true)? != FlushStep::Nothing {
@@ -551,7 +551,7 @@ impl EngineInner {
     }
 
     /// A commit-section freeze of `lsm`'s active memtable (maintenance priority).
-    fn freeze_step(&self, lsm: &LsmAuthority) -> bool {
+    fn freeze_step(&self, lsm: &LsmStorage) -> bool {
         let Some(section) = self.maintenance_section() else {
             return false;
         };
@@ -684,12 +684,12 @@ impl EngineInner {
         self.catalog_snapshot()
             .tables
             .values()
-            .any(|t| t.storage.is_some())
+            .any(|t| t.storage().is_some())
     }
 
     /// The stall rule for a commit writing `lsm` (spec "Write stall"); corrupt tables are
     /// excluded from the global rule (review 13b-11).
-    fn stall_of(&self, lsm: &LsmAuthority) -> Option<Stall> {
+    fn stall_of(&self, lsm: &LsmStorage) -> Option<Stall> {
         let config = lsm.config();
         let view = lsm.storage_view();
         if view.corrupt {
@@ -750,10 +750,9 @@ impl EngineInner {
     /// the engine is poisoned, `Closed` once the engine is closed (Phase 26: checked before
     /// every help step and every wait, so no help runs after the close); nothing is written.
     pub(crate) fn admit_storage(&self, table: &Table) -> Result<()> {
-        let Some(lsm) = &table.storage else {
+        let Some(lsm) = table.storage() else {
             return Ok(());
         };
-        let lsm = &**lsm;
         let table = table.id;
         if self.stall_of(lsm).is_none() {
             return Ok(());

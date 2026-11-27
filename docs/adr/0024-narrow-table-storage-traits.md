@@ -6,6 +6,8 @@
   delegation, P2 decision log row 11)
 - **Amended:** 2026-11-26, Phase 29a: `TableStorage` and `LsmProbe` are retired; the LSM
   table is held and called as `LsmAuthority` ([Amendments (Phase 29a)](#amendments-phase-29a-2026-11-26)).
+- **Amended:** 2026-11-27, Phase 29b: visibility replaces decision 1's `// probe:` lint
+  ([Amendments (Phase 29b)](#amendments-phase-29b-2026-11-27)).
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-21-narrow-authority](../specs/phase-21-narrow-authority.md)
 - **Related:** supersedes two rules of ADR 0013 (the single trait's shape, and "every commit
@@ -155,3 +157,26 @@ steps are reachable without `.probe` on a `// probe:` line, and the same handle 
 four production traits of the unwrapped authority (a way around the read-fault wrapper). No
 call site does either today. Phase 29b closes it with visibility (its item 8: `Table.storage`
 becomes private to `table.rs` behind named delegates, as `Table.probe` does).
+
+## Amendments (Phase 29b, 2026-11-27)
+
+### 2026-11-27, Phase 29b: visibility replaces the probe lint
+
+Decision 1's rule "engine code calls `TableProbe` only on lines marked `// probe:`, and
+`scripts/check-disallowed.sh` enforces this" is replaced by visibility ([Phase 29b
+spec](../specs/phase-29b-crate-boundaries.md), "Probe lint → visibility"; work item 8).
+`Table.probe` and `Table.storage` are private fields of `Table`, so only `table.rs` reaches
+them. Engine code calls the probe through six named delegates of `Table` (`version_count`,
+`key_count`, `changed_after`, `key_changed_after`, `lsm` and, under `testing`, `sink_calls`),
+and the background storage through `Table::storage`. Neither hands out the LSM table itself:
+`Table::lsm` returns `LsmHooks`, which forwards the ten test and measurement methods the
+`lsm_*` wrappers call, and `Table::storage` returns `LsmStorage`, which forwards the 26
+background storage calls the engine makes (the storage task and stall rules, the checkpoint
+capture, recovery's spill, the index build's backfill and the `lsm_*` wrappers). The hooks,
+the other inspection methods and the four production traits of the unwrapped authority (the
+way around the read-fault wrapper that the Phase 29a amendment names) are not reachable
+through a `Table`. Every delegate forwards with the same arguments; no call changes. The awk
+probe rule, its fixture (`tests/fixtures/probe/`) and every `// probe:` marker are deleted.
+`TableProbe` itself is unchanged. Decision 2's "the engine never names `LsmAuthority`" holds
+again outside the registry: besides its own module, only `table.rs` (`Table::new` and the two
+handles) and its constructors in `open.rs` name it.

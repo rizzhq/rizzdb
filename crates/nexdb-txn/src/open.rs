@@ -150,7 +150,7 @@ impl EngineInner {
         }
         // Recovery's re-persist is done (or the database was just created): durable flush
         // installs may start (Phase 13b, review 13b-3.2).
-        for storage in store.tables.values().filter_map(|t| t.storage.as_ref()) {
+        for storage in store.tables.values().filter_map(|t| t.storage()) {
             storage.start_storage();
         }
         // The first catalog snapshot: the engine's cell and the commit section share it.
