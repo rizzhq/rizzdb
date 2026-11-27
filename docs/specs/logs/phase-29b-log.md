@@ -1404,3 +1404,66 @@ the crash campaign, `check-mir` on the cut commits.
 | 1 | batch 2, 15 (minor) | `count-lines.sh`: `#[cfg(test)]` followed by a multi-line attribute counts as production; an unlisted file under a listed test directory is silently production; an `awk` failure exits 1 silently | To fix after item 7 (which edits the script's lists) |
 | 4 | batch 2, 16 (nit) | Four `pub(super)` are needed only by `lsm/tests.rs` | Accepted: a `cfg`-dependent visibility would be worse than a `pub(super)` inside one module |
 | 5 | batch 2, 17 (nit) | The slot and probe lints of `check-disallowed.sh` scan `crates/nexdb-txn/src`; `colscan` left that scope | Slot lint's scope extended after item 7; the probe lint goes in item 8 |
+
+Tool fixes for the second code review's findings 1–10 (2026-11-27; delegated agent, tools only,
+local checks). Commits: `a935340` (check-mir, finding 6), `c78c10a` (check-move follows
+re-exports of moved items, for item 7's Q4, with finding 4), `28a1687` (check-move, findings 1, 3,
+5, 7, 9), `72f5527` (check-mir, findings 2, 8, 10 and the Q1 and Q4
+location-only differences; committed locally with this note, pushed when the coordinator opens
+pushing). The push of `c78c10a` carried the item-7 agent's Q1–Q3 commits to origin before Q1
+had a MIR verdict, and the push of `28a1687` carried Q4 (`e59ccf2`) and `af87405` before Q4
+was cleared: both followed the instruction to push HEAD (decision 101; the hold on pushing
+arrived after the second); nothing was undone.
+
+| Finding | Fix | Fixtures (self-test) |
+| --- | --- | --- |
+| 1 | `_heads`: a binder (`let`, `mut`, `ref`, `const`, `static`, `for`) binds the next name only in pattern position: not after `&`, `*`, `&&`; not `let Guard(x)` (a path pattern); `for` only when an `in` follows before `{` (not an `impl … for T` header). Names after `as` are resolved | must fail `heads_mut_param_other_type`, `heads_const_ptr_other_type`, `heads_as_other_type`, `heads_let_pattern_other_type`, `heads_impl_for_other_type`; must pass `heads_mut_param_same_type` |
+| 2 | `Mapper._located` masks piece headers only in a byte-string constant or allocation dump that is not UTF-8 (a compiled template); a `&str` is compared as is | NOT EQUAL `utf8_text_beside_a_location_changed`; EQUAL `utf8_text_beside_a_location_moved` (a `&str` and a format template with non-ASCII text beside `file!()`) |
+| 3 | The names of a moved member's `impl` header (type, trait; the block's own generics bound) are resolved in old and new scope | must fail `impl_member_to_other_types_block`, `impl_trait_block_to_other_type`; must pass `impl_trait_block_to_same_type` |
+| 4 | A rewrite never moves an item: old definitions are expected where the commit moved them (else at the old path), new names followed through re-exports; each application of a rewrite in code is checked per item (`NEW::X` names the moved item; `OLD::X`, if it still resolves, names it too) | must fail `rewrite_redirects_unmoved_item`, `integration_test_rewrite_to_unmoved_copy`; must pass `rewrite_per_item_moved`. `integration_test_import_reordered` and `bin_import_reordered` kept `zeta` beside its folded copy and rewrote only the import site (finding 4's shape): they now fold in the same commit; the old shape is the new must-fail fixture |
+| 5 | `norm_commas` keeps every comma inside a macro invocation (`name!(…)`, `[…]`, `{…}`) | must fail `macro_comma_dropped`; must pass `macro_comma_kept` |
+| 6 | (a) each side qualifies local paths by its own tree's root-level names; `TestFn` joins the test-crate types made `::test::` (the one difference left on `0bab2ae`); (b) a call into a generic inherent `impl` outside its type's module gets the turbofish | EQUAL `generic_impl_to_child`, `root_module_to_other_built_crate` (with tests) |
+| 7 | A name that resolved only through a glob of an outside module may now resolve to nothing the script reads when it is a primitive, a lower-case path head (extern crate) or a prelude name; not `Result` beside a glob of a module with a `Result` of its own | must pass `extern_glob_pure_move`; must fail `extern_glob_result_becomes_prelude` |
+| 8 | Header: statement drop order is seen; a reordered field only where a built body constructs the value, not where it is only dropped (drop glue is not printed), not in dependents (not built) | documentation |
+| 9 | `package.edition`, `rust-version`, `build`, `[lints]`, `[profile.*]`, `[workspace.package]` `edition`/`rust-version`, `[workspace.lints]` changes fail (inherited values by what they inherit); a file moved across packages needs the same effective `edition`, into a created package also the same `rust-version`, `build`, `[lints]` | must fail `cargo_edition_changed`, `cargo_rust_version_added`, `cargo_build_script_named`, `cargo_profile_added`, `cargo_lints_added`, `cargo_workspace_lints_added` |
+| 10 | `--configs` with no configuration exits 2; `--work` is resolved against the caller's directory and refused inside the checkout | `cli_empty_configs`, `cli_work_inside_checkout` (the caller's `target/` stays), `cli_relative_work_from_subdir` (no worktree left) |
+| Q4 | Re-exports of moved items (coordinator): a rewrite's target may hold the items through a re-export; a glob of a module that moved whole, in the module that declares it now, no wider than a `pub` item of the old module reached; an old glob followed by the moves; a `mod` line removed whose file went to a declared module of another crate passes when the old parent keeps no name for it; a macro-made item is the moved one when reached through a glob of the module it moved to. In passing: a `mod` declaration's visibility was stored `pub ( crate )`, which `reach` read as public | must pass `ast_module_to_crate_root_glob` (moved tests' `use super::*`, a macro-made item); must fail `ast_reexport_shadowed_by_other_item`, `ast_root_glob_of_unmoved_module`, `ast_moved_file_new_glob`, `ast_root_glob_widens` |
+| Q1 | check-mir: a module that becomes a new crate's root is mapped to it (by the `Move-Rewrites` seed); an item at a crate root is qualified in its own header (`const SEED_VAR:`) | EQUAL `module_becomes_crate_root`; NOT EQUAL `module_becomes_crate_root_const_changed` |
+| Q4 | check-mir, four location-only kinds the move's author reported: a renamed file's module maps to the renamed file's module (old gone, new new); a macro-made function printed through a glob re-export (`nexdb_query::sum`) is resolved to the macro's module only when the printed module has no such name and exactly one workspace glob whose file defines a macro and passes the name to an invocation; `{closure@PATH::{closure#N}}` of a workspace crate is `{closure}`; the run's own target directory in a string (`CARGO_BIN_EXE_x`) is `<target>` | EQUAL `module_renamed_into_other_crate`, `macro_made_fn_through_glob`, `closure_of_other_crate`, `bin_exe_path_in_test`; NOT EQUAL twins `module_renamed_onto_existing_module`, `macro_made_fn_through_glob_body_changed`, `closure_of_other_crate_changed`, `bin_exe_path_beside_changed_text` |
+
+Run against the tool before each fix, every new must-pass (EQUAL) fixture failed and every
+must-fail (NOT EQUAL) fixture of a new rule passed, except three kept as regression guards that
+the old tool already rejected for another reason (`extern_glob_result_becomes_prelude`, the
+three `ast_` must-fail cases other than `ast_root_glob_widens`) and the check-mir reexport pair,
+which does not make rustc print the re-export path (that step was verified on `e59ccf2`: its
+`query` test prints `nexdb_model::count`). All earlier fixtures pass: check-move 120 cases,
+check-mir 40 (both run by `scripts/check-scripts.sh`, which passes, shellcheck included).
+Finding 8's text was checked against the reviewer's probes: a field reorder is NOT EQUAL where
+the crate constructs the value (`m3a`) and EQUAL where only a dependent constructs it or the
+value is only dropped (`m3b`, `m3c`).
+
+Verdicts re-run with the final tools:
+
+| Commit | `check-move.py` | `check-mir.sh` |
+| --- | --- | --- |
+| `f09c316` | NOT A MOVE, the one accepted `pub mod memtable` line (unchanged) | not re-run |
+| `83f3d95`, `7d351ec`, `29ab08f` | MOVE (.rs only) | not re-run |
+| `ee4f204` | MOVE (.rs only, 2 files) | EQUAL (14 533 items, 1 crate × 4) |
+| `ff2c632` | MOVE (.rs only, 1) | EQUAL (13 771 items, 1 crate × 4) |
+| `252808e` | MOVE (.rs only, 4) | EQUAL with `--no-mir-inline` (20 843 items, 2 crates × 4) |
+| `0bab2ae` (C1, a cut) | NOT A MOVE, 7 differences (unchanged) | EQUAL (20 809 items, 2 crates × 4); 337 differences before finding 6a, 1 (`TestFn`) after it |
+| `03c08b9` (Q1) | MOVE (.rs only, 9) | EQUAL with `--no-mir-inline` (35 961 items, 10 crates × 4); 5 differences before |
+| `e59ccf2` (Q4) | MOVE (.rs only, 5) | EQUAL with `--no-mir-inline` (13 191 items, 12 crates × 4); 52 differences before |
+
+Adversarial cases: both sets of the first review (`rev13/adv.py`, `adv2.py`, with the cargo
+probes stubbed) give the same verdicts as before (23 and 49 cases). Of the second review's
+75 `check-move` cases (`r45/att`), every case it expected to be rejected is rejected, now including
+accepted findings 1 (`n5c`, `n5d`), 3 (`n5`, `n5b`, `n5e`), 4 (`n9`), 5 (`n6c`) and 9
+(`n11a`–`n11d`; `n11d`, a `[lints]` table, was marked "accept" by the reviewer and now fails by
+finding 9), except `n4b` (a method call resolved through a trait in the destination scope,
+which `check-move.py` documents as not resolved; `check-mir` covers it) and `n8` (a broad
+`Move-Allow-Pub`, finding 11, with item 8). The pure move out of an extern-glob file (`c0g`)
+is now MOVE. `f09c316` keeps its accepted verdict (NOT A MOVE, the one `pub mod memtable`
+line); `n3b` (a `cfg` moved from an item to its new `mod` line, marked "accept") stays NOT A
+MOVE, as before. Not run: `check-mir` on `f09c316`, `83f3d95`, `7d351ec`, `29ab08f` with the
+final tool, the reviewer's `check-mir` probe set beyond `m3` and `x16`.
