@@ -309,7 +309,7 @@ commit holds its test; the log shows the test failing on the parent.
 | 20 | Two-sided pushdown | 36 | 20 / 25 | — | Implemented | `03d9a29` |
 | 21 | Help-flush test | 123 | 0 / 4 | — | Implemented | `d346d09` |
 | 22 | Online-index facet test | 122 | 0 / 0 | 17 | Implemented | `c1413dd` |
-| 23 | Paced-analytics test | 121 | 15 / 30 | — | Implemented in part: the pure slot function and its test are in; the 5 % slot count still fails 4 of 200 under load, and its cause (slots counted when a query ends, not by their scheduled time in the window) is harness accounting, moved to Phase 30b by row 110 | `07c0fa8` |
+| 23 | Paced-analytics test | 121 | 15 / 30 | — | Pending: the pure slot function is in (`07c0fa8`); the slot count is fixed here, not in 30b (row 111) | `07c0fa8` |
 | 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Implemented | `67d7457` |
 | 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Implemented | `241666d`, `3bba67d` |
 | 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Implemented | `5f9a417` |

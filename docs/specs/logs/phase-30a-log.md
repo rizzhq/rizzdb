@@ -708,3 +708,22 @@ mutant does panic). 8 reverts, 23 mutants; 11 survive (3 equivalent).
 | 9 | Minor | 66bb2f5 | Five forwarded `ApplySink` methods unpinned | A fault test that drops and builds an ordered index: `c718bc5` |
 | 10 | Nit | 867af74 | The assertion in `consume_group` has no firing test | Add one (a format-2 run offered twice): `6a16fd4` |
 | — | Obs | — | `async_and_sync_histories_recover_to_a_prefix` took 486 s once (a 60 s `stall_timeout` after a halted device, seed 10646864465736333409) | Line in suggestions (`0c66d69`) |
+
+### Batch D review (items 14, 21–24 and the item 3 follow-up), `high`, at 67d7457
+
+Independent reviewer, own copy. Verdict: no blocking finding, accept with follow-ups.
+`next_slot` equals the old arithmetic on 21.4 million inputs; the release profile passes 95 of
+95 in 86 s; 12 production mutants, old against new test.
+
+| # | Sev | Commit | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| 1 | Minor | 9dbc373 | The cleanup removes a directory a concurrent creator made (`missing` is what the probe found missing, not what this call created): the other opener returns `Ok` on a deleted directory in 1 744 of 2 000 rounds | Fix: create level by level with `create_dir`, remove only levels whose mkdir returned `Ok`; failing test first |
+| 2 | Minor | 9dbc373 | A retry still leaves an ancestor unsynced when the cleanup did not happen (a foreign file appeared, `remove_dir` failed, `create_dir_all` failed midway) | Fix: clean up on the creation error path too; the doc states what a retry guarantees after a failed cleanup (the parent of `dir`). Residual accepted (row 111) |
+| 3 | Nit | pre-existing | `root/a/db/.` on a fresh path fails and leaves `a` unsynced | Fix: normalize the path first |
+| 4 | Minor | 07c0fa8 | With the latency assertion gone nothing checks that paced latency is measured from the scheduled slot (mutant survives) | Fix: a test that the recorded latency starts at the slot's scheduled time |
+| 5 | Minor | 07c0fa8 | Item 23's residual confirmed: a query's skipped slots are all counted on the flag read when the query ends (±10 % when a query straddles a window edge) | Fixed in this phase after all (row 111 withdraws row 110(f)): a skipped slot counts when its scheduled time lies in the window; failing test first; then the 200-run load rule |
+| 6 | Minor | c1413dd | The facet test does not deterministically prove a build under commits (catch-up and attach-tail mutants survive 3–9 runs of 10; a final assertion that cannot fail) | Fix: assert from engine stats that catch-up or the attach tail applied a record, rebuilding until it did; wait for a commit begun after the attach; repair or drop the dead assertion |
+| 7 | Minor | 5eba859 | `nexdb-txn::conflicts` (the model differential of the commit's cross-check) is not in the `differentials` profile; a list of column-storage oracle tests outside it | Add `conflicts` and the listed oracle tests |
+| 8 | Nit | c1413dd | `commits_beyond` has no deadline | Fix |
+| 9 | Nit | pre-existing | `next_slot(u32::MAX, …)` overflows | Fix: saturating arithmetic and a case |
+| 10 | Nit | 67d7457 | `rebuild_after_index_reads` never fires without `cross_check` (undocumented); `commits >= 100` dead in `covered` | Fix both |
