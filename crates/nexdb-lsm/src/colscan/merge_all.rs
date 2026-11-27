@@ -9,11 +9,11 @@
 //! decision 8; since item A5 the cache holds chunks, not groups); a 13b entries run (an LSM
 //! table's) is read through its cached row-form block.
 
+use crate::RunHandle;
+use crate::colblock::{BlockFormat, BlockKeys, ColumnSpec};
+use crate::group::RawGroup;
+use crate::memtable::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
-use nexdb_lsm::RunHandle;
-use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec};
-use nexdb_lsm::group::RawGroup;
-use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
 
 use super::{
     ColumnChunks, ColumnScanInput, ColumnScanStats, Handle, ScanChunk, check_chunk_max, corrupt,
@@ -53,11 +53,11 @@ struct RunBlock {
     raw: Option<RawGroup>,
     columns: Option<Vec<Column>>,
     /// A 13b entries block (an LSM table): values come from its rows.
-    rows: Option<std::sync::Arc<nexdb_lsm::Block>>,
+    rows: Option<std::sync::Arc<crate::Block>>,
     /// The filter's zone excludes this block: no value decoded, candidates filtered.
     excluded: bool,
     /// The block's zones (column runs), checked against each decoded slot.
-    zones: Option<Vec<nexdb_lsm::colblock::Zone>>,
+    zones: Option<Vec<crate::colblock::Zone>>,
 }
 
 /// A sequence's newest version at or below the scan's timestamp.
@@ -153,7 +153,7 @@ impl MergeAllScan {
                 pos: 0,
             });
         }
-        for l in 1..nexdb_lsm::LEVELS {
+        for l in 1..crate::LEVELS {
             if !levels.level(l).is_empty() {
                 sources.push(Source::Runs {
                     runs: levels.level(l).to_vec(),
@@ -240,7 +240,7 @@ impl MergeAllScan {
             };
             for i in 0..n {
                 keys.sequences
-                    .push(nexdb_lsm::key::row_sequence(block.key(i)).expect("row keys"));
+                    .push(crate::key::row_sequence(block.key(i)).expect("row keys"));
                 keys.ts.push(block.ts(i));
                 keys.puts.push(block.is_put(i));
             }
