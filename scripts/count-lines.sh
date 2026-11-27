@@ -7,8 +7,10 @@
 #   are reachable only through a `mod` under `cfg(test)` or `cfg(loom)`; and inline test
 #   modules, a column-0 `#[cfg(...)]` attribute that names `test` or `loom` as a word outside
 #   `not(...)` and outside string literals (so not `feature = "testing"`, not `not(test)`;
-#   further column-0 attributes may follow, also over several lines, `[` and `]` counted) then
-#   a column-0 `mod name {`, through the next column-0 `}`.
+#   further column-0 attributes may follow) then a column-0 `mod name {`, through the next
+#   column-0 `}`. Any attribute, the `cfg` included, may span several lines: its lines are
+#   joined until its `[` and `]` balance, counted with string literals and `//` comments
+#   stripped (so a bracket inside a string is not counted).
 # - support: the files in `support_files`, which Phase 29a gates behind the `testing` feature.
 #   They are listed from the start, so gating them moves nothing between classes.
 # - production: everything else.
@@ -20,9 +22,9 @@
 # - a listed test or support file that git does not track, or a tracked file missing from the
 #   working tree;
 # - a file under `crates/*/src` that looks like a test file (named `*tests.rs` or `*_loom.rs`,
-#   under a `loom_*/` directory, or under the module directory of a file in `test_files`, such
-#   as `x_tests/y.rs` for `x_tests.rs`: a child module of a test module) and is not in
-#   `test_files`;
+#   under a `loom_*/` or a `tests/` directory, or under the module directory of a file in
+#   `test_files`, such as `x_tests/y.rs` for `x_tests.rs`: a child module of a test module)
+#   and is not in `test_files`;
 # - a file where the number of test-gated inline modules (a `#[cfg(...)]` attribute as above at
 #   any indentation, then only attributes, comments or blank lines, then `mod name {`, outside a
 #   counted test module) differs from the number counted as test (an indented or
@@ -76,11 +78,10 @@ count_file() {
   awk '
     function code(line) { return line !~ /^[ \t]*$/ && line !~ /^[ \t]*\/\// }
     function skippable(line) { return line ~ /^[ \t]*$/ || line ~ /^[ \t]*\/\// || line ~ /^[ \t]*#\[/ }
-    # The `[` minus `]` of a line, at least 0 (an attribute over several lines is open while
-    # it is positive; brackets inside string literals are counted too).
-    function brackets(line,   o, c) {
-      o = gsub(/\[/, "[", line); c = gsub(/\]/, "]", line); return o > c ? o - c : 0
-    }
+    # The line with each string literal replaced by `""` (escapes inside it honoured), so a
+    # bracket or a `//` inside a string is not seen.
+    function strip(line) { gsub(/"([^"\\]|\\.)*"/, "\"\"", line); return line }
+    # The `[` minus `]` of a line.
     function bdelta(line,   o, c) {
       o = gsub(/\[/, "[", line); c = gsub(/\]/, "]", line); return o - c
     }
@@ -110,24 +111,35 @@ count_file() {
         if ($0 ~ /^\}/) in_mod = 0
         next
       }
+      # A logical line: an attribute whose brackets do not balance on its line is joined with
+      # the lines that follow until they do (strings stripped first, then `//` comments;
+      # blank and comment-only lines are left out). `w` is its number of code lines.
+      line = $0
+      w = code($0)
+      if (line ~ /^[ \t]*#\[/) {
+        line = strip(line)
+        sub(/\/\/.*$/, "", line)
+        d = bdelta(line)
+        while (d > 0 && (getline nxt) > 0) {
+          if (!code(nxt)) continue
+          w++
+          nxt = strip(nxt)
+          sub(/\/\/.*$/, "", nxt)
+          d += bdelta(nxt)
+          line = line " " nxt
+        }
+      }
       # The self-check: every test-gated inline module outside a counted one.
-      if (test_cfg($0)) { cand = 1; copen = 0 }
-      else if (cand && copen > 0) { copen += bdelta($0); if (copen < 0) copen = 0 }
-      else if (cand && $0 ~ /^[ \t]*#\[/) copen = brackets($0)
-      else if (cand && !skippable($0)) {
-        if ($0 ~ /^[ \t]*(pub(\([^)]*\))? )?mod [A-Za-z_][A-Za-z0-9_]* *\{/) found++
+      if (test_cfg(line)) cand = 1
+      else if (cand && !skippable(line)) {
+        if (line ~ /^[ \t]*(pub(\([^)]*\))? )?mod [A-Za-z_][A-Za-z0-9_]* *\{/) found++
         cand = 0
       }
       if (pending) {
-        if (open > 0) {
-          if (code($0)) held++
-          open += bdelta($0); if (open < 0) open = 0
-          next
-        }
-        if ($0 ~ /^#\[/) { held++; open = brackets($0); next }
-        if ($0 ~ /^(pub(\([a-z]+\))? )?mod [A-Za-z_][A-Za-z0-9_]* *\{/) {
-          inner += held + 1
-          in_mod = ($0 !~ /\}[ \t]*$/)
+        if (line ~ /^#\[/) { held += w; next }
+        if (line ~ /^(pub(\([a-z]+\))? )?mod [A-Za-z_][A-Za-z0-9_]* *\{/) {
+          inner += held + w
+          in_mod = (line !~ /\}[ \t]*$/)
           pending = 0
           entered++
           next
@@ -135,8 +147,8 @@ count_file() {
         outer += held
         pending = 0
       }
-      if ($0 ~ /^#\[cfg\(/ && test_cfg($0)) { pending = 1; held = 1; open = 0; next }
-      if (code($0)) outer++
+      if (line ~ /^#\[cfg\(/ && test_cfg(line)) { pending = 1; held = w; next }
+      outer += w
     }
     END {
       if (pending) outer += held
@@ -187,7 +199,8 @@ count_tree() {
     if [[ "$file" == crates/*/src/* ]]; then
       base="${file##*/}"
       rel="/${file#crates/*/src/}"
-      if [[ "$base" == *tests.rs || "$base" == *_loom.rs || "$rel" == */loom_*/* ]] &&
+      if [[ "$base" == *tests.rs || "$base" == *_loom.rs || "$rel" == */loom_*/* ||
+        "$rel" == */tests/* ]] &&
         [ -z "${listed_test[$file]+x}" ]; then
         errors+=("test file not in test_files: $file")
       elif [ -z "${listed_test[$file]+x}" ]; then
@@ -348,6 +361,26 @@ EOF
   printf 'mod outer {\n    #[cfg(test)]\n    #[allow(\n        dead_code,\n    )]\n    mod tests {}\n}\n' >"$tmp/crates/a/src/attr.rs"
   check "an indented test module after a multi-line attribute" 1 "crates/a/src/attr.rs: 1 test-gated inline module(s), 0 counted"
   git -C "$tmp" rm -q -f crates/a/src/attr.rs
+
+  # Phase 29b, the review of item 8: a bracket inside an attribute's string, a `cfg` over
+  # several lines, and a file under a `tests/` directory.
+  printf '#[cfg(test)]\n#[doc = "a [ b"]\nmod t {\n    fn t() {}\n}\n' >"$tmp/crates/a/src/attr.rs"
+  git -C "$tmp" add crates/a/src/attr.rs
+  check "an unbalanced [ in an attribute string" 0 "$(printf '%-14s %10d %10d %10d' total 14 1 20)"
+  printf '#[cfg(test)]\n#[expect(\n    dead_code,\n    reason = "x ] y"\n)]\nmod t {\n    fn t() {}\n}\n' >"$tmp/crates/a/src/attr.rs"
+  check "a ] in a string of a multi-line attribute" 0 "$(printf '%-14s %10d %10d %10d' total 14 1 23)"
+  printf '#[cfg(all(\n    test,\n    not(loom)\n))]\nmod t {\n    fn t() {}\n}\n' >"$tmp/crates/a/src/attr.rs"
+  check "a multi-line cfg before a test module" 0 "$(printf '%-14s %10d %10d %10d' total 14 1 22)"
+  printf 'mod outer {\n    #[cfg(all(\n        test,\n    ))]\n    mod tests {}\n}\n' >"$tmp/crates/a/src/attr.rs"
+  check "an indented test module after a multi-line cfg" 1 "crates/a/src/attr.rs: 1 test-gated inline module(s), 0 counted"
+  git -C "$tmp" rm -q -f crates/a/src/attr.rs
+  for name in x/tests/mod.rs tests/helper.rs; do
+    mkdir -p "$(dirname "$tmp/crates/a/src/$name")"
+    printf 'fn x() {}\n' >"$tmp/crates/a/src/$name"
+    git -C "$tmp" add "crates/a/src/$name"
+    check "unlisted file $name under a tests directory" 1 "test file not in test_files: crates/a/src/$name"
+    git -C "$tmp" rm -q -f "crates/a/src/$name"
+  done
 
   for name in listed_tests/child.rs listed_tests/deep/grandchild.rs; do
     mkdir -p "$(dirname "$tmp/crates/a/src/$name")"
