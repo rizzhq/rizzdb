@@ -116,9 +116,14 @@ and is placed in Phase 30a (row 88).
 [log](specs/logs/phase-29a-log.md)): one format check with a typed error; the export,
 shadow, `Representation` and `Reader` vestiges and the two single-implementor traits gone;
 test machinery behind a `testing` feature and benchmarks built without it; validated
-constructors. Local checks only. **29b** (moves and splits,
-[spec](specs/phase-29b-crate-boundaries.md)) is in progress; **29c** (the foundation and
-index crates, [spec](specs/phase-29c-index-crate.md), ADR 0041) follows.
+constructors. Local checks only. **29b (moves and splits) closed on 2026-11-27** (row 106;
+[spec](specs/phase-29b-crate-boundaries.md), [log](specs/logs/phase-29b-log.md)):
+`nexdb-column` folded into `nexdb-lsm`, the column scan in `nexdb-lsm`, the query AST in
+`nexdb-query`, four files split, the probe lint replaced by visibility; every move checked by
+`check-move.py` and `check-mir.sh`. Production lines 57 913 (+540 against the P3 baseline).
+Local checks only. **29c** (the foundation and index crates,
+[spec](specs/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about
+58 620, above the baseline, so it waits for the user before item 1 (the spec's stop rule).
 
 Phase 30 is split in two (row 77): the defects are small, independent fixes that each come with
 a failing test; the maintenance driver is one design with an ADR. Separating them keeps both

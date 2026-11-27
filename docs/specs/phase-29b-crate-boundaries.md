@@ -251,14 +251,14 @@ blocks, repeated `impl` headers and re-export globs count as production).
 
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `scripts/check-move.py` and its fixtures; `scripts/check-mir.sh`; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases; the review's adversarial cases fail; MIR equality on the moves already made | 0 / 650 (Python) / 300 | — | Implemented | `b3624c2` |
-| 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Implemented | `f09c316`, `0c2c729` (script fix `b650b14`) |
-| 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Implemented | `83f3d95`, `7d351ec` |
-| 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Implemented | `ee4f204` (`count-lines.sh` fixes `a205156`) |
-| 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Implemented | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR equal in dev, test and `testing`, in release with inlining off, row 100) |
-| 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Implemented | `29ab08f` (production), `ff2c632` (test modules); MIR equal for both |
-| 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Implemented | `03c08b9` (Q1), `1ce790d` (Q2, a cut: `macro_rules!` in the source), `be79935` (Q3), `18936b3` (the schema-test cut), `c402add`, `68dc1a2` (cuts), `e59ccf2` (Q4 with Q5's import sites), `af87405` (the single-crate checks); script fix `deaed48`; verdicts: Q1 `03c08b9` and Q4 `e59ccf2` MOVE, MIR equal with `--no-mir-inline` (tool at `72f5527`, confirmed by the batch 3 review; re-run with the final tools at `90459db`: equal, release with MIR inlining 0 and 4 differences, explained in the log) |
-| 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Implemented | `ce96619`; review fixes `2a153ad` (13), `0babbbb` (11), `6934bff` (12), `9a2d29c` (17), `24e3bf9` (15), `4350e73` (14) |
+| 1 | `scripts/check-move.py` and its fixtures; `scripts/check-mir.sh`; `check-scripts.sh` lints `scripts/*.py` and runs the self-test | The thirteen fixture cases; the review's adversarial cases fail; MIR equality on the moves already made | 0 / 650 (Python) / 300 | — | Reviewed | `b3624c2` |
+| 2 | M1: the fold; visibility; ADR 0035 | Criterion 1 | 2 300 / +10 / 0 | 1 | Reviewed | `f09c316`, `0c2c729` (script fix `b650b14`) |
+| 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Reviewed | `83f3d95`, `7d351ec` |
+| 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Reviewed | `ee4f204` (`count-lines.sh` fixes `a205156`) |
+| 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Reviewed | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR equal in dev, test and `testing`, in release with inlining off, row 100) |
+| 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Reviewed | `29ab08f` (production), `ff2c632` (test modules); MIR equal for both |
+| 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Reviewed | `03c08b9` (Q1), `1ce790d` (Q2, a cut: `macro_rules!` in the source), `be79935` (Q3), `18936b3` (the schema-test cut), `c402add`, `68dc1a2` (cuts), `e59ccf2` (Q4 with Q5's import sites), `af87405` (the single-crate checks); script fix `deaed48`; verdicts: Q1 `03c08b9` and Q4 `e59ccf2` MOVE, MIR equal with `--no-mir-inline` (tool at `72f5527`, confirmed by the batch 3 review; re-run with the final tools at `90459db`: equal, release with MIR inlining 0 and 4 differences, explained in the log) |
+| 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Reviewed | `ce96619`; review fixes `2a153ad` (13), `0babbbb` (11), `6934bff` (12), `9a2d29c` (17), `24e3bf9` (15), `4350e73` (14) |
 
 Expected net: about +800 production lines, nearly all import blocks of the 31 new files.
 
@@ -280,4 +280,60 @@ contract change) or asks the user.
 
 ## Outcome and retro
 
-Filled in at phase close.
+Closed on 2026-11-27 (decision-log row 106). **Every claim rests on local checks only**
+(GitHub Actions still refuses jobs for billing; run `45972435628` on `4ad5649`).
+
+| Criterion | Verdict | Verified by |
+| --- | --- | --- |
+| 1 `nexdb-column` is gone | Met | `f09c316`; no `nexdb_column` in `crates/` or `tests/`; batch 1 review |
+| 2 The column scan lives in `nexdb-lsm` | Met | Cuts C1–C4 and the move `252808e`; the differentials in the default, tiny and column runs; batch 2 review (its mutations of the scan input each fail a test) |
+| 3 The query AST lives in `nexdb-query` | Met | `e59ccf2`; no `nexdb_core::query`; the loom build holds no model or query crate (43 tests); the four single-crate checks; batch 3 review |
+| 4 Four files split by ownership | Met | `83f3d95`, `7d351ec`, `ee4f204`, `29ab08f`, `ff2c632`; reviews of batches 1–3 with a token-level comparison of their own |
+| 5 The probe lint is replaced by visibility | Met | `ce96619`: `Table.probe` and `Table.storage` are private, no path leads from a `Table` to `&LsmAuthority`; the awk rule is gone; ADR 0024 amended; item 8 review |
+| 6 Every move passes both tools; suite, loom and campaign unchanged | **Met, with one accepted verdict and one qualified one** | Table below. `f09c316` is NOT A MOVE by one line, the `pub mod memtable` the fold needs (accepted in batch 1). The two moves between crates and `252808e` are equal with MIR inlining off (rows 100, 103) |
+
+**Verdicts with the final tools (`90459db`).** MOVE and EQUAL as built: `83f3d95`, `7d351ec`,
+`ee4f204`, `29ab08f`, `ff2c632`. MOVE and EQUAL with `--no-mir-inline`: `252808e`, `03c08b9`
+(inlined release: 0 differences), `e59ccf2` (inlined release: 4 bodies, inliner scopes and
+renumbered locals). `f09c316`: one accepted line, EQUAL. The cuts `0bab2ae` and `1ce790d` are
+not moves and are EQUAL in MIR.
+
+**Full checks on `4ad5649`** (one run in a separate worktree, `--no-fail-fast`): format, both
+clippy runs, the lint script, the whole suite (1 336 of 1 336), doctest, release clippy, loom
+(43), both documentation builds, `check-bench-plain.sh`, the tiny-LSM run (1 336 of 1 336),
+the column-primary run (1 336 of 1 336), the four single-crate checks, the script lint
+(shellcheck run) and a crash campaign (seeds 3400–3449, 300 of 300) passed.
+
+**What differed from the design.**
+
+- **The tools were the phase's largest item.** `check-move.py` and `check-mir.sh` were
+  estimated at 650 lines of Python and one review; they took three review rounds, each of
+  which built commits that change behaviour and pass. After the third, both tools resolve a
+  name to every binding some configuration may give it (row 103); 133 and 44 self-test cases.
+- **Release MIR is not comparable across a crate move as built.** The inliner sees other
+  callees after the move. The verdict uses inlining off; a second, inlined run is read and
+  explained (rows 100, 103).
+- **Item 8 cost +206 production lines, not +80:** private fields need 36 forwarding methods
+  on two wrapper types.
+- **Two sets of commits reached `main` before their MIR verdict** through another agent's
+  push of the shared checkout (rows 101, 102); both were later verified and stay (row 104).
+  From then on the coordinator alone pushes.
+- **One finding left the phase:** the column scans' tie on an equal `(sequence, ts)` goes to
+  Phase 30a (row 105).
+
+**Retro.**
+
+- **Did CI run?** No.
+- **Did any required review not happen?** No. Batches 1–3 at `ultra`, item 8 at `high`. As
+  in 29a, the `code-review` skill at `max` made one pass each time; the depth came from the
+  reviewers' own comparisons, mutations and adversarial commits. No review found a behaviour
+  change in Rust code; all blocking and major findings were in the tools and lints.
+- **Estimates against actuals.** Production: estimated about +800, actual +671 (57 242 →
+  57 913 by `count-lines.sh`; P3 baseline 57 373, so +540 against it). Tests: +50 (68 776 →
+  68 826). Python: about 650 estimated, several times that built.
+- **Suggestion box:** 16 entries from this phase; see the phase-close report. The costliest:
+  two committing agents in one checkout (a private-index recipe, a push owner); a cross-crate
+  MIR run needs about 26 GB of scratch and ran the disk to 98 %; an estimate for "make a field
+  private" must count the methods reached through it.
+- **Process change made already:** `AGENTS.md` names both tools and the cross-crate flags;
+  the coordinator owns every push while agents share a checkout.
