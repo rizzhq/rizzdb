@@ -178,5 +178,13 @@ way around the read-fault wrapper that the Phase 29a amendment names) are not re
 through a `Table`. Every delegate forwards with the same arguments; no call changes. The awk
 probe rule, its fixture (`tests/fixtures/probe/`) and every `// probe:` marker are deleted.
 `TableProbe` itself is unchanged. Decision 2's "the engine never names `LsmAuthority`" holds
-again outside the registry: besides its own module, only `table.rs` (`Table::new` and the two
-handles) and its constructors in `open.rs` name it.
+again outside the registry: besides its own module, only `table.rs` (`Table::new`, the two
+handles and `TableProbe::lsm`'s signature, which returns `Option<&LsmAuthority>`) and its
+constructors in `open.rs` name it. `TableProbe` is a `pub` trait re-exported from the crate
+root, so the type in its signature must be `pub` too: that is why `LsmAuthority` is
+`#[doc(hidden)] pub` (in a private module, so not nameable outside the crate).
+
+A consequence: decision 1's per-use justification is no longer demanded. Any engine module may
+call the `Table` delegates and `Table::lsm()` (and `Table::storage`) without a marker; what
+they reach is bounded by what the delegates and the two handles forward, and review, not a
+lint, guards new uses.
