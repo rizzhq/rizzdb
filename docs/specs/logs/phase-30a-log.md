@@ -122,6 +122,102 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     300 passed, 0 failed, 626 s. Not run: the rest of the full checks (whole-workspace default
     profile, doctests, release clippy, loom, tiny and column runs, bench build, each crate
     alone), `check-scripts.sh` (no script changed).
+- **2026-11-27, items 6, 7, 8, 13, 16, 20 (implementer).** Local checks only. Before each
+  commit: `fmt`, both clippy lines, `check-disallowed.sh`, `nextest --profile ci` (1 293 to
+  1 300 tests; all passed except `eshop_paced_analytics_skips_above_its_capacity`, which
+  failed in the runs before items 13 and 20 and passed alone each time). Pre-fix failures were
+  taken on the working tree with the test in place and the fix absent.
+  - **Item 6** (`853f29f`). `run_counted` compares `reader.table_def(plan.table)?` with
+    `plan.def` first and returns `SchemaChanged { table }` on a difference; a dropped table
+    returns the reader's own error. `run` is the only public entry point that executes a
+    retained `Plan` (`execute`/`execute_traced` plan afresh and pass the same check; the
+    streamed and one-batch inputs both start in `run_counted`; facets plan internally; there
+    is no explain-analyze). Test: `a_retained_plan_is_refused_after_a_schema_change` (plans
+    on the automatic, row and table-columns paths, drop and re-add `payload` with a default,
+    each old plan in a new transaction; then a rename) failed with `left: Ok([[Null]]) right:
+    Err(SchemaChanged { table: TableId(0) })`. Lines: production +3 code (+8 −2 with docs)
+    against 6; test +61 against 30.
+  - **Item 7** (`51e81c4`). `max_units(precision, scale) -> Option<i64>` is total (`None`
+    for an invalid type) and `MAX_UNITS` names the 18-digit bound its other callers used;
+    `admits` is `false` and `i64_range` `None` for an invalid type, so `Key::encode_typed`
+    returns `TypeMismatch`. The other public pure functions that reached `POW10` out of
+    bounds, found by following `admits` and `i64_range`: `Bands::new` (and `Bands::admits`,
+    `IndexDef::validate`) and `ValueRange::validate` now return their errors through
+    `admits`; `Value::try_from_physical` returns `None`; `ValueRange::i64_bounds` returned
+    a sample `Value` of the type it built with `from_physical` (a debug assertion, and an
+    invalid decimal value in release), so it is now `None` for an invalid type, as for a
+    non-`I64` type; `avg_finish` indexed `POW10[scale]` and divides in `f64` above scale 18.
+    Differs from the spec: `Column::push` keeps its documented debug check (`value is not a
+    type`): it never reached `POW10` in release, and in debug it now panics with that
+    message instead of the index error; the test pins both. Not fixed, reported: the
+    `nexdb-lsm` chunk functions (`ValueChunk::structural` and the FOR decode through
+    `unpack_for`) take a `ColumnSpec` whose type the caller gives; with an invalid `Decimal`
+    the decode now stops at `i64_range().expect("a FOR slot is of an I64 type")` instead of
+    the index error (a type from a validated definition never does). Test:
+    `an_invalid_decimal_type_panics_nowhere` (four invalid types: 19/0, 255/255, 0/0, 4/5)
+    failed with `index out of bounds: the len is 19 but the index is 19`. Lines: production
+    +32 −17 (about 15 code lines) against 5; test +50 against 10.
+  - **Item 8** (`17cfd08`). `bitmap_positions()` is `&[]` for an ordered index;
+    `bitmap_column() -> Option<&BitmapColumn>`. Its callers: five in `nexdb-txn`
+    `index/read.rs`, all behind `index_query` (which refuses an ordered index), `expect` a
+    named reason (`BITMAP`); one became `position.column` (the same position, so the slot
+    marker stays on its line); a test helper `expect`s. The other `bitmap_positions()[i]`
+    sites are unchanged (guarded the same way). A hand-built `nexdb_query::BitmapCond` is
+    consumed by `run` (through `Scan::Bitmap`: the engine's existing `InvalidQuery`, "… is an
+    ordered index, not a bitmap index"; no panic before either) and by the plan's `Display`,
+    which panicked: `position_name` now prints `name[p]` for a position the index does not
+    hold. Differs from the spec: planning never takes a `BitmapCond`, so "fails planning"
+    became "fails where a plan consumes it". Left as is, reported: `BitmapCond::column()`
+    (public) still panics for such a condition (now documented under `# Panics`): a
+    non-panicking form would change its signature, which "Contract changes" does not list;
+    the planner calls it only on conditions it built. Tests: `ordered_index_rules`
+    (nexdb-core: `bitmap_positions()` empty, `bitmap_column()` `None`) failed with `engine
+    bug: index 0 is not a bitmap index` (run with the `bitmap_positions` line only, as the
+    `Option` assertions do not compile on the parent);
+    `a_bitmap_condition_over_an_ordered_index_is_an_error` failed with `engine bug: index 1
+    is not a bitmap index`. Lines: production +27 −23 (about 10 code lines) against 10; tests
+    +40 against 10.
+  - **Item 13** (`5d0480a`). `unique_check(m, table, None, &row)` in `insert_as` (an insert:
+    no current row). Test: `insert_as_checks_unique_indexes` (a tuple taken by an own insert,
+    then by a committed row) failed with `left: Ok(()) right: Err(UniqueViolation { table:
+    TableId(0), index: IndexId(0) })`. The only other user of `insert_as` is `nexdb-txn`
+    `tests/stress.rs` (4 tests, default profile, all passed); the model's suite 64 of 64.
+    Lines: production 1 against 1; test +20 against 15.
+  - **Item 16** (`3df3f45`). No new defect. `float_equality_and_order_agree_across_paths`
+    (twelve `value` predicates: `= -0.0` and `= 0.0` find the stored 0.0 rows, `= NaN` and
+    `>= NaN` the NaN row, `> +inf` the NaN row, `< NaN`, `<= -0.0`, `> -0.0`, `>= -inf`,
+    `< +inf`, `= NULL` none, `<> NaN`) runs `check_all_paths` (auto, row, table-columns and,
+    for the ten usable conjuncts, the ordered index on `value`, whose use explain confirms)
+    against the model's evaluator, with the expected ids, on the reference, LSM and
+    column-primary storages; every case agrees. Comments: the bitmap rule's and the
+    residual's exclusions hold because a bitmap index holds index types only (the key types,
+    ADR 0025 decision 3; `IndexDef::validate`); the ordered `keep` pushdown's is a
+    conservative Phase 23 rule whose stated reason does not hold (canonical `F64` equality
+    is the index's order, ADR 0010, ADR 0029 decision 2). No code change. Lines: production 0
+    (+13 −8 comments) against 0; test +73 against 40.
+  - **Item 20** (`03d9a29`). `pushdown_of` keeps the first usable conjunct's column and folds
+    every usable conjunct on it with the existing `tighter`; when the fold is empty (lower
+    above upper, or equal with a side `Excluded`) it keeps the first conjunct's range. The
+    residual is unchanged (the whole filter). Tests:
+    `a_two_sided_range_pushes_down_both_bounds` (ten filters including three contradictory
+    sets, and the explain golden `TableColumnsScan items pushdown=value in (1.0, 5.0)` under
+    the whole filter) failed with `left: Some(ValueRange { column: ColumnId(2), lower:
+    Excluded(Float64(1.0)), upper: Unbounded })`;
+    `a_two_sided_range_skips_groups_above_its_upper_bound` (column-primary, 16-entry groups,
+    102 rows compacted) failed with `groups_total: 7, groups_skipped: 0` (expected 6);
+    `two_sided_ranges_match_the_model_on_every_path` (1 458 ranges: nine points with −0.0,
+    ±∞ and NaN, three lower and three upper operators, both conjunct orders, so equal,
+    inverted and mixed bounds; plus a NULL literal and another column between; through
+    `check_all_paths` on LSM, column-primary and the grouped engine) passed on the parent's
+    planner and passes after. Lines: production +38 −20 (one function) against 20; tests +196
+    against 25.
+  - **After the last code commit (`03d9a29`):** `RUSTDOCFLAGS="-D warnings" cargo doc
+    --workspace --no-deps` clean; `cargo test --doc --workspace` 1 passed, 0 failed (8
+    crates); `cargo nextest run -p nexdb-core -p nexdb-query -p nexdb-model` (default
+    profile) 226 of 226; `NEXDB_STORAGE=column cargo nextest run -p nexdb-query` 75 of 75.
+    Not run: the rest of the full checks (whole-workspace default profile, release clippy,
+    loom, tiny run, the whole-workspace column run, bench build, each crate alone),
+    `check-scripts.sh` (no script changed).
 
 ## Review log
 

@@ -292,21 +292,21 @@ commit holds its test; the log shows the test failing on the parent.
 | 3 | Parent-directory fsync | 29 | 15 / 25 | — | Implemented | `03d7648` |
 | 4 | Torn tail checked in `finish` | 30 | 5 / 30 | — | Implemented | `fc3a26a` |
 | 5 | Backup cleanup barrier | 22 | 8 / 100 | — | Implemented | `b145cf2` |
-| 6 | Stale `Plan` | 21 | 6 / 30 | — | Pending | |
-| 7 | `Decimal` precision | 27 | 5 / 10 | — | Pending | |
-| 8 | `bitmap_positions` | 28 | 10 / 10 | — | Pending | |
+| 6 | Stale `Plan` | 21 | 6 / 30 | — | Implemented | `853f29f` |
+| 7 | `Decimal` precision | 27 | 5 / 10 | — | Implemented | `51e81c4` |
+| 8 | `bitmap_positions` | 28 | 10 / 10 | — | Implemented | `17cfd08` |
 | 9 | Conflict-table budget | 24 | 10 / 30 | — | Pending | |
 | 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Pending | |
 | 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Pending | |
 | 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Pending | |
-| 13 | Model `insert_as` | 31 | 1 / 15 | — | Pending | |
+| 13 | Model `insert_as` | 31 | 1 / 15 | — | Implemented | `5d0480a` |
 | 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Pending | |
 | 15 | Ordered-read recheck | 33 | 25 / 30 | — | Pending | |
-| 16 | Float equality cases | 35 | 0 / 40 | — | Pending | |
+| 16 | Float equality cases | 35 | 0 / 40 | — | Implemented | `3df3f45` |
 | 17 | `backing_off` after overflow | (new, row 122's cause) | 3 / 40 | — | Pending | |
 | 18 | `FaultyTable` forwarding | 124 | 35 / 40 | — | Pending | |
 | 19 | Scan source order pinned | 125 | 2 / 20 | — | Pending | |
-| 20 | Two-sided pushdown | 36 | 20 / 25 | — | Pending | |
+| 20 | Two-sided pushdown | 36 | 20 / 25 | — | Implemented | `03d9a29` |
 | 21 | Help-flush test | 123 | 0 / 4 | — | Pending | |
 | 22 | Online-index facet test | 122 | 0 / 0 | 17 | Pending | |
 | 23 | Paced-analytics test | 121 | 15 / 30 | — | Pending | |
