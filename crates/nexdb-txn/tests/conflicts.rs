@@ -15,7 +15,7 @@ mod common;
 
 use std::sync::Arc;
 
-use nexdb_core::{ConflictTarget, Error, Row, RowId, TableDefInput, TableId, Value};
+use nexdb_core::{ColumnId, ConflictTarget, Error, Row, RowId, TableDefInput, TableId, Value};
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryTarget, RowSpec, items_table};
 use nexdb_model::{Model, ModelTxn, seed};
@@ -344,6 +344,51 @@ fn bulk_load_keeps_conflict_table_bounded() {
         for i in 0..PER_COMMIT {
             txn.insert(ITEMS, row(&mut rng, commit * PER_COMMIT + i))
                 .unwrap();
+        }
+        txn.commit().unwrap();
+        engine.gc();
+        let (rows, keys) = engine.conflict_table_len().unwrap();
+        let bound = 2 * usize::try_from(PER_COMMIT).unwrap();
+        assert!(
+            rows <= bound && keys <= bound,
+            "commit {commit}: {rows} rows, {keys} keys"
+        );
+    }
+}
+
+/// Phase 30a item 9: with a unique ordered index a commit records one more entry per write
+/// (the tuple it takes), so a budget of two per write fell behind; the table prunes what it
+/// owes and stays under the same bound.
+#[test]
+fn bulk_load_with_a_unique_index_keeps_conflict_table_bounded() {
+    const PER_COMMIT: i64 = 2_000;
+    let engine = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            durable: DurableConfig {
+                segment_size: 1 << 22,
+                phase_probe: None,
+                ..DurableConfig::default()
+            },
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    engine.create_table(items_table()).unwrap();
+    engine
+        .create_ordered_index_empty("items_value", ITEMS, vec![ColumnId::new(2)], true)
+        .unwrap();
+    for commit in 0..10 {
+        let mut txn = engine.begin();
+        for i in 0..PER_COMMIT {
+            let key = commit * PER_COMMIT + i;
+            let spec = RowSpec {
+                category: Arc::from("a"),
+                // A distinct value per row: each insert takes one tuple of the index.
+                value: Some(f64::from(i32::try_from(key).unwrap())),
+                payload: None,
+            };
+            txn.insert(ITEMS, spec.to_row(key)).unwrap();
         }
         txn.commit().unwrap();
         engine.gc();
