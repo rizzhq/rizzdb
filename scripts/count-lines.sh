@@ -61,9 +61,9 @@ support_files=(
   crates/nexdb-log/src/state.rs
   crates/nexdb-log/src/testing.rs
   crates/nexdb-log/src/testing/full_state.rs
-  crates/nexdb-lsm/src/colscan/merge_all.rs
   crates/nexdb-txn/src/columnar.rs
   crates/nexdb-txn/src/testing.rs
+  crates/nexdb-txn/src/lsm/colscan/merge_all.rs
 )
 
 # Prints "<code lines outside inline test modules> <code lines inside them>" for one file, or

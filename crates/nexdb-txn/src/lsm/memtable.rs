@@ -2,7 +2,6 @@
 //! published and frozen memtables, freezes and the memtable run merge.
 
 use nexdb_core::Timestamp;
-use nexdb_lsm::colscan::ColumnScanInput;
 use nexdb_lsm::memtable::{DeltaRoot, DeltaWriter};
 use nexdb_lsm::{KeyLogRoot, KeyLogWriter, Mem, Tree, Version};
 
@@ -11,6 +10,7 @@ use crate::sync::Ordering;
 
 #[cfg(doc)]
 use super::LsmEnv;
+use super::colscan::ColumnScanInput;
 use super::{LsmAuthority, SchemaSnapshot, Sources, Tokened};
 
 /// The active memtable's writers (commit section only): the row tree's delta log and one key

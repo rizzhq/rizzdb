@@ -39,14 +39,14 @@ mod merge_all;
 
 use std::sync::Arc;
 
-#[cfg(feature = "testing")]
-use crate::colblock::Zone;
-use crate::colblock::{BlockFormat, ColumnSpec};
-use crate::encoding::{Checked, FusedCheck, ValueChunk};
-use crate::group::{CheckedChunk, ChunkId, GroupMeta};
-use crate::memtable::{DeltaCursor, DeltaRoot};
-use crate::{RunHandle, Version};
 use nexdb_core::{Batch, Column, ColumnVec, DataType, Result, RowId, Timestamp, Value, ValueRange};
+#[cfg(feature = "testing")]
+use nexdb_lsm::colblock::Zone;
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
+use nexdb_lsm::encoding::{Checked, FusedCheck, ValueChunk};
+use nexdb_lsm::group::{CheckedChunk, ChunkId, GroupMeta};
+use nexdb_lsm::memtable::{DeltaCursor, DeltaRoot};
+use nexdb_lsm::{RunHandle, Version};
 
 #[cfg(feature = "testing")]
 pub use merge_all::MergeAllScan;
@@ -72,8 +72,8 @@ pub struct ColumnScanStats {
     /// Value slots not decoded because the filter excluded their block, group or slice (zone
     /// maps or a constant slot).
     pub values_skipped: u64,
-    /// Phase 25: the spec's scan counters (`crate::scan_stats`).
-    pub scan: crate::scan_stats::ScanStats,
+    /// Phase 25: the spec's scan counters (`nexdb_lsm::scan_stats`).
+    pub scan: nexdb_lsm::scan_stats::ScanStats,
 }
 
 /// The zone of table column `c` among a block's zones (every slot but Json is zoned).
@@ -84,12 +84,12 @@ pub(super) fn zone_of<'z>(
     c: usize,
 ) -> Option<&'z Zone> {
     let zones = zones?;
-    if !crate::colblock::zoned(specs[c].data_type) {
+    if !nexdb_lsm::colblock::zoned(specs[c].data_type) {
         return None;
     }
     let k = specs[..c]
         .iter()
-        .filter(|s| crate::colblock::zoned(s.data_type))
+        .filter(|s| nexdb_lsm::colblock::zoned(s.data_type))
         .count();
     zones.get(k)
 }
@@ -177,7 +177,7 @@ struct EntriesSource {
     run: usize,
     /// The next block to load.
     block: usize,
-    current: Option<(Vec<u64>, Arc<crate::Block>)>,
+    current: Option<(Vec<u64>, Arc<nexdb_lsm::Block>)>,
     pos: usize,
 }
 
@@ -401,7 +401,7 @@ impl LsmColumnScan {
         let levels = version.rows();
         let mut run_sources: Vec<Vec<Handle>> =
             levels.level(0).iter().map(|r| vec![r.clone()]).collect();
-        for l in 1..crate::LEVELS {
+        for l in 1..nexdb_lsm::LEVELS {
             if !levels.level(l).is_empty() {
                 run_sources.push(levels.level(l).to_vec());
             }
@@ -495,7 +495,7 @@ impl LsmColumnScan {
             e.block += 1;
             let block = handle.block(b)?;
             let seqs = (0..block.len())
-                .map(|k| crate::key::row_sequence(block.key(k)).expect("row keys"))
+                .map(|k| nexdb_lsm::key::row_sequence(block.key(k)).expect("row keys"))
                 .collect();
             self.stats.blocks_read += 1;
             self.stats.scan.chunks_read += 1;
