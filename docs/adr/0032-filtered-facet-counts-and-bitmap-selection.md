@@ -97,3 +97,7 @@ The body above is unchanged. What it says that is no longer true:
 - `BITMAP_MAX_FRACTION_COLUMN` is 0.35, not 0.002 (0.002 → 0.02 → 0.35 in Phase 25a, P2 decision log rows 33(c) and 59); `BITMAP_MAX_FRACTION_ROW` stays 0.7. The 50 % column lookup misses its 1.25 × gate (rows 34(b), 40(c), 59); a cost-based choice is a P4 item.
 - There is no projection fetch source or projection scan; the column fraction applies only against `Scan::TableColumns` (ADR 0035 decision 6).
 - "Single-column bitmap indexes" in decisions 2–4 now reads `(index, position)` of a multi-column index (ADR 0033).
+
+### 2026-11-27, Phase 29b
+
+- `nexdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/nexdb-txn/src/index/read.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
