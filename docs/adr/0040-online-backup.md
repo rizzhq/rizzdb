@@ -97,3 +97,15 @@ With ADR 0038's amendment of the same date ([Phase 29a spec](../specs/phase-29a-
 `Engine::backup(dest, options)` keeps its signature), and `BackupReport.linked_bytes` is gone:
 `copied_bytes` counts every byte the backup wrote. The bench's `backup` subcommand loses its
 `--copy` flag and its "linked" figures (`gce-startup.sh` drops the flag in the same commit).
+
+## Amendments (Phase 30a, 2026-11-27)
+
+### 2026-11-27, Phase 30a item 5: the cleanup stops at a failed barrier
+
+Decision 4's "on an error without a crash, the backup drops the hold and removes what it
+created" holds only while the manifest's removal is durable. The cleanup removes the manifest
+first and syncs `dest`; if that removal or that `sync_dir` fails, it removes nothing else
+([Phase 30a spec](../specs/phase-30a-review-defects.md), item 5): the manifest may survive, so
+its files stay. A failed backup may then leave a complete backup behind, which `open` recovers
+to its `T`; after a crash the directory may instead hold no manifest (an interrupted backup).
+A manifest that was never created (its `create` failed) counts as removed.
