@@ -60,10 +60,13 @@ Normalisations (each is a difference of location only):
   path of its side's tree (with the `:LINE:COL` after it) has that path made `<file>`; one
   that is a module path of its side (`module_path!()`, proptest's test names) is mapped by the
   path map. These are the strings `file!()`, `line!()` inside `assert!`-style messages and
-  `module_path!()` expand to. In a compiled format template (`b"\\xc0\\' at FILE:LINE"`, the
-  `fmt::Arguments` encoding) the bytes >= 0x80 with the byte after them (its piece lengths)
-  and the template's lengths `[u8; N]` and `::<N, ` in the same body are masked too: they
-  follow the length of the path.
+  `module_path!()` expand to. A compiled format template (`b"\\x06gr\\xc3\\xbcn \\xc0\\x08 at
+  FILE\\x00"`, the `fmt::Arguments` encoding: a length byte below 0x80 and that many bytes of
+  text, `\\xc0` an argument, `\\x00` the end) is read piece by piece: each piece's text is
+  normalised as above and its length byte masked, and so are the template's lengths `[u8; N]`
+  and `::<N, ` in the same body; they follow the length of the path. The text itself is
+  compared (non-ASCII included); from a header byte other than `\\xc0` on, the rest of the
+  template is compared as it is.
 - Allocation ids (`allocN`, numbered in compilation order) are renamed per item by first use,
   and the item's allocation dumps sorted by the new names; a dump that holds only a string
   removed by the test-descriptor rule is dropped.
@@ -838,6 +841,36 @@ def _lit_bytes(body, is_bytes):
     return bytes(out)
 
 
+def _template_pieces(data):
+    """A compiled format template (`b"\\x06gr\\xc3\\xbcn \\xc0\\x08 at t.rs\\x00"`) as
+    [("text", piece), ("raw", bytes)]: a byte below 0x80 is the length of the literal piece
+    after it, `\\xc0` a plain argument, `\\x00` the end; from any other header byte on the
+    rest is one raw chunk (compared as it is). None if it is not such a template."""
+    out, i = [], 0
+    while i < len(data):
+        b = data[i]
+        if b == 0:
+            out.append(("raw", data[i:]))
+            return out
+        if b < 0x80:
+            if i + 1 + b > len(data):
+                return None
+            out.append(("text", data[i + 1:i + 1 + b]))
+            i += 1 + b
+        elif b == 0xC0:
+            out.append(("raw", b"\xc0"))
+            i += 1
+        else:
+            out.append(("raw", data[i:]))
+            return out
+    return out
+
+
+def _escaped(out):
+    text = out.decode("utf-8", "backslashreplace").replace("\\", "\\\\").replace('"', '\\"')
+    return re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", text)
+
+
 def _utf8(data):
     try:
         data.decode("utf-8")
@@ -863,7 +896,29 @@ class Mapper:
     def _located(self, data, template=False):
         """`data` with every source file path of the side made `<file>` and a module path
         (`module_path!()`) mapped to the new tree, or None when it holds neither: the
-        strings `file!()`, `module_path!()` and the assertion macros put in the code."""
+        strings `file!()`, `module_path!()` and the assertion macros put in the code. A
+        compiled format template (a byte string or allocation dump that is not UTF-8 text) is
+        read piece by piece: each literal piece is normalised so, its length byte (which
+        follows the path's length) becomes `<n>`, a plain argument header `\\xc0` stays; at a
+        header byte it cannot read it stops, and the rest is compared as it is."""
+        if template and not _utf8(data):
+            pieces = _template_pieces(data)
+            if pieces is not None:
+                out, hit = [], False
+                for kind, chunk in pieces:
+                    if kind == "text":
+                        loc = self._located_bytes(chunk)
+                        hit = hit or loc is not None
+                        out.append(b"<n>" + (loc if loc is not None else chunk))
+                    else:
+                        out.append(chunk)
+                return _escaped(b"".join(out)) if hit else None
+        out = self._located_bytes(data)
+        return _escaped(out) if out is not None else None
+
+    def _located_bytes(self, data):
+        """`data` with the side's files and target directory made `<file>` and `<target>` and
+        its module paths mapped, or None when it holds none of them."""
         hit = False
 
         def file(m):
@@ -892,16 +947,7 @@ class Mapper:
             out = module(re.fullmatch(rb".*", out))  # `module_path!()` at a crate root
         else:
             out = re.sub(rb"(?<![\w:])[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+", module, out)
-        if not hit:
-            return None
-        # A compiled format template's piece headers: a byte >= 0x80 and the length byte after
-        # it (they follow the path's length). Only in a template: a byte string or an
-        # allocation dump that is not UTF-8 text (a header byte before a length byte below
-        # 0x80 never is); a `&str` (`concat!("grün ", file!())`) is compared as it is.
-        if template and not _utf8(data):
-            out = re.sub(rb"[\x80-\xff].", b"<tag>", out, flags=re.DOTALL)
-        text = out.decode("utf-8", "backslashreplace").replace("\\", "\\\\").replace('"', '\\"')
-        return re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group(0)):02x}", text)
+        return out if hit else None
 
     def locations(self, text):
         """Location strings normalised: a string or byte-string constant, or an allocation
@@ -1701,6 +1747,9 @@ SELF_CASES = [
     # Finding 2 of the second code review: non-ASCII text beside a location in a `&str`.
     ("utf8_text_beside_a_location_changed", 1, UTF8_BASE,
      {D + "b.rs": UTF8_B.replace("grün", "grän")}, ""),
+    # The third code review's finding 6: changed text inside a format template with a path.
+    ("template_text_beside_a_location_changed", 1, dict(BASE, **{D + "b.rs": B + UTF8_FMT}),
+     {D + "b.rs": B + UTF8_FMT.replace("grün", "grän")}, ""),
     ("utf8_text_beside_a_location_moved", 0, UTF8_MOVE_BASE,
      {D + "b.rs": B, D + "s1.rs": S1 + UTF8_B[len(B):] + UTF8_FMT}, ""),
     ("method_resolves_through_other_trait", 1, TRAIT_BASE,
