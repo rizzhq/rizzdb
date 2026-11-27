@@ -1251,6 +1251,129 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   trait), as its commit message says. `ColumnScanInput`'s fields became private again in
   finding 11's fix (`ColumnScanInput::new`).
 
+- **2026-11-27, item 8 (`ce96619`): probe lint → visibility; `Table.storage` private.**
+  `Table.probe` and `Table.storage` are private fields in `table.rs`. **Delegate form
+  (interpretation):** the spec asks for named delegates on `Table` and for nothing else of
+  `LsmAuthority` to be reachable through a `Table`. The storage callers hold the authority past
+  the catalog snapshot (`storage_of`, `storage_tables` return an owned `Arc` and the storage
+  task, the stall rules and the build call it later), and the `lsm` probe use hands its closure
+  `&LsmAuthority`. Delegates returning `&LsmAuthority` would keep everything reachable, and
+  delegates directly on `Table` would make callers hold an `Arc<Table>` instead of the
+  authority's `Arc` (a lifetime change). So `Table::storage()` returns `Option<&LsmStorage>`
+  and `Table::lsm()` returns `Option<LsmHooks<'_>>`: two handles in `table.rs` with private
+  fields (`LsmStorage(Arc<LsmAuthority>)`, `Clone`; `LsmHooks<'a>(&'a LsmAuthority)`, `Copy`)
+  whose methods forward to the authority's method of the same name, same arguments, nothing
+  else. Cloning an `LsmStorage` is the `Arc` clone `t.storage.clone()` was.
+  - **Uses found** (`grep -rn "\.storage\b\|\.probe\b" crates/nexdb-txn`, then each
+    `storage_of`/`storage_tables` result followed; `def.storage`, `lsm::tests`' `storage`
+    flag and `synchronous.rs`' `probe` are other fields). Probe, six: `stats.rs`
+    `key_index_len` → `Table::key_count`; `sink_calls` → `Table::sink_calls` (`testing`);
+    `version_count` → `Table::version_count`; `txn.rs` P0 cross-checks →
+    `Table::changed_after`, `Table::key_changed_after`; `lsm_control.rs` `with_lsm_probe` →
+    `Table::lsm` (its closure takes `LsmHooks`). The literal in `testing.rs`'s `with_faults`
+    → `Table::with_wrapped(wrap)` in `table.rs` (`wrap` takes the four production `Arc`s in
+    the order the literal moved them and returns the wrapper; `with_faults` stays in
+    `testing.rs`, so `FaultyTable` stays private there). Storage field, eight: `storage.rs`
+    `storage_tables`, `storage_of`, `has_storage_tables`, `admit_storage` (its `let lsm =
+    &**lsm;` line goes: `table.storage()` is already the reference the rules take);
+    `open.rs`'s and `ddl.rs`'s `start_storage`; `recovery.rs`'s `spill` and its spill check
+    → `Table::storage()`. The four `&LsmAuthority` parameters of `storage.rs`
+    (`storage_step`, `storage_step_inner`, `freeze_step`, `stall_of`) take `&LsmStorage`.
+  - **`LsmStorage`'s 26 delegates** (callers): `table`, `config`, `trees`, `level0_runs`,
+    `storage_view`, `storage_started`, `task_dead`, `flush_step`, `memtable_merge`,
+    `install_memtable_merge`, `compact_step`, `corruption`, `flush_retry_at`,
+    `compaction_retry_at`, `flush_oldest` (`storage.rs`: the task, the stall rules and the
+    help steps); `freeze_at`, `mark_explicit_idle` (`checkpoint_capture.rs`; `freeze_at` also
+    `storage.rs` and `lsm_freeze`); `mark_task_dead` (`maintenance.rs`); `start_storage`
+    (`open.rs`, `ddl.rs`); `spill` (`recovery.rs`); `retire_files`, `index_upper_bytes`,
+    `backfill_write`, `backfill_merge`, `install_backfill` (`build.rs`); `compact_all`
+    (`lsm_compact_all`). **`LsmHooks`' ten:** `flush_oldest`, `trees`, `compact`,
+    `compact_level0`, `group_histogram`, `row_runs`, `status`, `run_ids`, and under `testing`
+    `set_install_hook`, `set_flush_hook` (the `lsm_*` wrappers). Outside its own module,
+    `LsmAuthority` is now named only in `table.rs` and `open.rs`.
+  - **Lint, fixture, markers, docs:** the awk probe rule of `check-disallowed.sh`,
+    `tests/fixtures/probe/calls.rs` and the seven `// probe:` markers are deleted; the comments
+    of `test_items` (now shared by the dispatch and raw-parts rules) no longer refer to it.
+    ADR 0024 gets the dated amendment "Phase 29b" and its header line; the ADR index row
+    follows. The README, the process document, `AGENTS.md` and the other ADRs do not mention
+    the lint or the marker (searched), so no other prose changed. Criterion 5:
+    `grep -n probe scripts/check-disallowed.sh` is empty.
+  - **Test names** (`cargo nextest list --workspace`): 1 336 before and after, identical.
+  - **Line count** (`count-lines.sh`): before 57 700 / 2 827 / 68 793, after 57 906 / 2 819 /
+    68 793: **production +206 (estimate +80), support −8 (`testing.rs`), test 0 (estimate
+    −60).** The production lines are the two handles' 36 forwarding methods and the six
+    probe delegates; the estimate counted six delegates and the fixture, which
+    `count-lines.sh` does not count (it counts `crates/` only).
+  - **Checks on `ce96619`'s tree, local only:** the per-push set passed (fmt, both clippy
+    runs, `check-disallowed.sh`, nextest `ci` 1 280 of 1 280).
+- **2026-11-27, the batch-2 review findings handed to item 8's batch (11–15, 17).**
+  - **11 (`0babbbb`).** `ColumnScanInput`'s fields are private; its one constructor
+    `ColumnScanInput::new(root, sources)` takes the root it will hold and a closure that reads
+    the memtables and the version from it, which `LsmRoot::column_scan_input` passes (the same
+    clones in the same order, then the box). `corrupt` and `zone_of` were `pub(super)` in a
+    crate-root module (all of `nexdb_lsm`) and are private; the child `merge_all` still sees
+    them. Considered and left: the `pub` fields of `ColumnScanStats` and `ScanChunk`,
+    `ColumnChunks`, `LsmColumnScan::new`/`merge_all` (all named by `nexdb-txn`), and
+    `MergeAllScan::new` (only `colscan.rs` calls it, but the public `merge_all`'s doc links to
+    it, and a private target would fail the documentation build). Line count: `nexdb-lsm`
+    +9 production, `nexdb-txn` −2.
+  - **12 (`6934bff`).** `scan`'s oracle branch in `colscan_tests.rs` no longer goes through
+    the engine's merge-all switch: `merge_all_oracle` opens `LsmColumnScan::merge_all` on an
+    input built in the test from `LsmAuthority::load()`: the active memtable's rows, the
+    frozen ones sorted newest first by `freeze_ts` (not in the root's stored order), the
+    version. `assert_scans_equal` compares the scan with the oracle first, then the oracle
+    with the reference (the dropped `rows == want` follows from the two). Both differentials
+    using the oracle go through it: `scan_equals_merge_all` and
+    `typed_filter_never_passes_a_null`. The engine's switch stays covered by
+    `tests/column_scan.rs` and `tests/column_tables.rs`. **Mutations** (each restored from a
+    saved copy, diff empty after): (1) `column_scan_input` skips the newest frozen memtable
+    (`.skip(1)`): `scan_equals_merge_all` fails at "the scan against merge_all, [ColumnId(0),
+    ColumnId(1)] None max 1 at 2". (2) The frozen memtables oldest first (`.rev()`): passes;
+    the scan decides a sequence by the newest entry at or below the snapshot across holders,
+    so the memtable order is not visible in its rows (an equivalent mutant as far as the
+    result goes). Test lines +33.
+  - **13 (`2a153ad`).** `lsm/read.rs`'s module doc says what it holds: the readers read the
+    published root, a column scan takes the `schema` lock once when it opens, `schema()`
+    takes the `schema` mutex and `storage_view` the `durability` mutex. Documentation only.
+  - **14 (`4350e73`).** `AGENTS.md`: a move between crates is checked with
+    `scripts/check-mir.sh REV --no-mir-inline` (row 100). The spec's item 5 row records C5's
+    MIR verdict. C4's six `pub` items: the dated note above.
+  - **15 (`24e3bf9`).** `count-lines.sh`: (a) an attribute after `#[cfg(test)]` stays open
+    while its `[` outnumber its `]`, in the classification and in the module self-check; (b)
+    a file under the module directory of a listed test file (`x_tests/…` for `x_tests.rs`,
+    `d/…` for `d/mod.rs`) that is not listed is an **error** naming it: the header classifies
+    test files by the fixed list and makes an unlisted test-like file an error, and a child
+    module of a test module is reachable only through it, so the error follows that intent
+    (counting it with its parent's class would let the list go stale silently); (c) an `awk`
+    failure prints "awk failed (status N) counting FILE". Self-test: eight new checks (a
+    test module after a multi-line attribute; a multi-line attribute before a non-module item,
+    still production; an indented test module after one, an error; an unlisted child and
+    grandchild of a test file, errors; the same listed, test; a silent `awk` failure). The
+    HEAD script with these checks added fails exactly the five that expect the new behaviour.
+    **Totals on the tree before and after the fix: 57 913 / 2 819 / 68 826, unchanged; no
+    line changed class.**
+  - **17 (`9a2d29c`).** The slot lint also scans `crates/nexdb-lsm/src/colscan.rs` and
+    `colscan/` (79 files, was 77), and a scope check fails, naming the file, if either moved
+    file is not scanned. The fixture is unchanged (interpretation): the rule's awk program is
+    path-independent and its fixture already proves it fires, so what was missing was scope;
+    the scope check is that guard. Shown: a temporary `.values()[0]` line in each of the two
+    files was reported; with `merge_all.rs` moved away the scope check failed; both restored.
+  - **Line count at the end** (`4350e73`): 57 913 / 2 819 / 68 826 (from 57 700 / 2 827 /
+    68 793 before item 8: production +213, support −8, test +33).
+  - **Checks, local only.** Per code commit: `ce96619`, `0babbbb`, `6934bff` the per-push set
+    (fmt, both clippy runs, `check-disallowed.sh`, nextest `ci`; on `0babbbb` and `6934bff`
+    only `eshop_paced_analytics_skips_above_its_capacity` failed, passing alone); `2a153ad`
+    (documentation comment) fmt only; `9a2d29c`, `24e3bf9` `check-disallowed.sh` and
+    `check-scripts.sh` with shellcheck (installed here). **On `4350e73`** (the other agent's
+    uncommitted `scripts/check_mir.py` in the working tree, no Rust): fmt; clippy
+    `--all-targets` and `--lib --bins`; `check-disallowed.sh`; nextest `ci` 1 280 of 1 280;
+    nextest full 1 335 of 1 336 (`eshop_paced_analytics_skips_above_its_capacity` failed,
+    passed alone with the other two load-sensitive tests); `NEXDB_LSM_TINY=1` and
+    `NEXDB_STORAGE=column` full 1 336 of 1 336 each; doctests; release clippy; loom 43 (3 +
+    40); both `cargo doc` builds with `-D warnings`; `check-bench-plain.sh`; the four
+    single-crate checks with 0 warnings; `check-scripts.sh`. Not run: the crash campaign, the
+    MIR check (no move commit in this batch).
+
 ## Review log
 
 Spec review, round 1 (fresh agent, 2026-11-26, code at `503c3b3`): not approvable; 3

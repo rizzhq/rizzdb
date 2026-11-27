@@ -258,7 +258,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Implemented | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR equal in dev, test and `testing`, in release with inlining off, row 100) |
 | 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Implemented | `29ab08f` (production), `ff2c632` (test modules); MIR equal for both |
 | 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Implemented | `03c08b9` (Q1), `1ce790d` (Q2, a cut: `macro_rules!` in the source), `be79935` (Q3), `18936b3` (the schema-test cut), `c402add`, `68dc1a2` (cuts), `e59ccf2` (Q4 with Q5's import sites), `af87405` (the single-crate checks); script fix `deaed48`; MIR verdicts of Q1 and Q4 pending the tool fix (log) |
-| 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Pending | |
+| 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Implemented | `ce96619`; review fixes `2a153ad` (13), `0babbbb` (11), `6934bff` (12), `9a2d29c` (17), `24e3bf9` (15), `4350e73` (14) |
 
 Expected net: about +800 production lines, nearly all import blocks of the 31 new files.
 
