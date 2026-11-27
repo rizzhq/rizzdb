@@ -1131,9 +1131,11 @@ impl Checkpointer {
         Ok(())
     }
 
-    /// Recovery's removal of P0 checkpoints and `.tmp` files in its listing `names` (Phase 26:
-    /// no runtime cleanup lists the directory, so only recovery finds them), then `sync_dir`.
-    /// Nothing happens unless the current manifest is durable and deletions are not suspended.
+    /// Recovery's removal of P0 checkpoints and their temporary files
+    /// (`checkpoint-<ts:020>.ckpt.tmp`) in its listing `names` (Phase 26: no runtime cleanup
+    /// lists the directory, so only recovery finds them), then `sync_dir`. Any other `.tmp`
+    /// name is not the engine's and stays (Phase 30a item 25). Nothing happens unless the
+    /// current manifest is durable and deletions are not suspended.
     ///
     /// # Errors
     ///
@@ -1144,7 +1146,7 @@ impl Checkpointer {
         }
         let leftovers: Vec<&String> = names
             .iter()
-            .filter(|n| parse_checkpoint_name(n).is_some() || n.ends_with(".tmp"))
+            .filter(|n| parse_checkpoint_name(n).is_some() || is_p0_temporary(n))
             .collect();
         if leftovers.is_empty() {
             return Ok(());
@@ -1249,14 +1251,14 @@ fn is_create_leftover(name: &str) -> bool {
         || parse_manifest_name(name).is_some()
         || parse_checkpoint_name(name) == Some(Timestamp::ZERO)
         || crate::wal::parse_segment_name(name).is_some()
-        || is_spare_name(name)
+        || crate::wal::is_spare_name(name)
 }
 
-/// Whether `name` has the shape of a [`crate::wal::SpareMaker`] spare's name.
-fn is_spare_name(name: &str) -> bool {
-    name.strip_prefix(crate::wal::SPARE_PREFIX)
-        .and_then(|rest| rest.strip_suffix(".spare"))
-        .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+/// Whether `name` is the temporary name of a P0 checkpoint (`checkpoint-<ts:020>.ckpt.tmp`,
+/// the Phase 1 checkpointer's): the only `.tmp` name an engine writes (Phase 30a item 25).
+fn is_p0_temporary(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .is_some_and(|base| parse_checkpoint_name(base).is_some())
 }
 
 /// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database

@@ -488,6 +488,8 @@ fn missing_first_segment_is_detected() {
     assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
 }
 
+/// The P0 checkpointer's temporary file is removed; another `.tmp` name is not the engine's
+/// and stays (Phase 30a item 25).
 #[test]
 fn recovery_cleanup_removes_temporary_files() {
     let vfs = SimVfs::new(1);
@@ -497,7 +499,13 @@ fn recovery_cleanup_removes_temporary_files() {
     vfs.create("x.tmp").unwrap();
     let db = open(&vfs).unwrap();
     assert!(db.recovery_report().checkpointed);
-    assert!(!vfs.list().unwrap().iter().any(|n| n.ends_with(".tmp")));
+    let tmp: Vec<String> = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert_eq!(tmp, ["x.tmp"]);
 }
 
 /// `insert(ts)` with its single mutation replaced by `op` on row `seq`.
