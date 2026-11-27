@@ -1355,8 +1355,19 @@ impl SpareMaker {
 /// atomic update (Phase 30a item 10): two callers that both saw one skip left wrapped a
 /// separate load and decrement to `u64::MAX`, which stopped preallocation for good.
 fn take_skip(skip: &AtomicU64) -> bool {
-    skip.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_ok()
+    let taken = skip
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok();
+    #[cfg(test)]
+    SKIPS_TAKEN.with(|n| n.set(n.get() + u64::from(taken)));
+    taken
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Skips this thread took through [`take_skip`] (batch C review, finding 7: a test pins
+    /// that `SpareMaker::make` skips through its one atomic update).
+    static SKIPS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Consecutive failed spare creations after which no spare is made any more.
@@ -2925,6 +2936,44 @@ mod tests {
         assert_eq!(skip.load(Ordering::Relaxed), 0);
         assert!(!take_skip(&skip));
         assert_eq!(skip.load(Ordering::Relaxed), 0);
+    }
+
+    /// Phase 30a item 10 (batch C review, finding 7): after a failed creation `make` skips
+    /// `2^k − 1` calls, each through `take_skip`'s one atomic update (not a separate load and
+    /// decrement), and then makes the spare.
+    #[test]
+    fn make_skips_its_backoff_calls_through_take_skip() {
+        let size = 800;
+        let vfs = SimVfs::new(37);
+        let w =
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, true).unwrap();
+        let maker = w.spare_maker().unwrap();
+        let taken = || SKIPS_TAKEN.with(std::cell::Cell::get);
+        let attempts = |vfs: &SimVfs| vfs.appended_bytes(SPARE_PREFIX) / size;
+        let first = attempts(&vfs);
+        vfs.fail_syncs(1.0);
+        let before = taken();
+        assert!(maker.make().is_err());
+        assert!(
+            !maker.make().unwrap(),
+            "one call skipped after the first failure"
+        );
+        assert_eq!(taken() - before, 1, "the skip taken by take_skip");
+        assert!(maker.make().is_err());
+        assert_eq!(attempts(&vfs) - first, 2);
+        assert_eq!(maker.failures(), 2);
+        vfs.clear_faults();
+        let before = taken();
+        for call in 0..3 {
+            assert!(
+                !maker.make().unwrap(),
+                "call {call} skipped after the second failure"
+            );
+        }
+        assert_eq!(taken() - before, 3, "each skip taken by take_skip");
+        assert_eq!(attempts(&vfs) - first, 2, "no creation while skipping");
+        assert!(maker.make().unwrap(), "the spare after the skips");
+        assert_eq!(taken() - before, 3);
     }
 
     /// Phase 30a item 10: two callers that both see one skip left take it once; the counter
