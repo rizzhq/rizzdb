@@ -696,9 +696,10 @@ impl ValueRange {
     /// own type and scale converts to its integer (`Excluded` one step inwards); any other
     /// bound (another type, another decimal scale, NULL, a value outside `t`'s range)
     /// compares to every value of `t` the same way in the total `Value` order, so it is
-    /// decided once. `None` for other types.
+    /// decided once. `None` for other types and for an invalid `Decimal` type, which has no
+    /// value to compare with (Phase 30a item 7).
     pub fn i64_bounds(&self, t: DataType) -> Option<(i64, i64)> {
-        if t.physical() != PhysicalType::I64 {
+        if t.physical() != PhysicalType::I64 || t.i64_range().is_none() {
             return None;
         }
         let sample = Value::from_physical(t, Physical::I64(0));
