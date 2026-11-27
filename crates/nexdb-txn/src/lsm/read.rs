@@ -21,7 +21,34 @@ use super::{LsmAuthority, LsmRoot, colscan, std_lock};
 /// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
 #[cfg(feature = "testing")]
 pub(crate) fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
-    colscan::with_merge_all(f)
+    with_merge_all(f)
+}
+
+#[cfg(feature = "testing")]
+thread_local! {
+    /// Test hook: this thread's table-columns scans use the Phase 15 merge
+    /// ([`colscan::MergeAllScan`]).
+    static MERGE_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// **Test only:** runs `f` with this thread's table-columns scans on the Phase 15 merge (the
+/// oracle of exit 2).
+#[cfg(feature = "testing")]
+fn with_merge_all<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MERGE_ALL.with(|m| m.set(self.0));
+        }
+    }
+    let _reset = Reset(MERGE_ALL.with(|m| m.replace(true)));
+    f()
+}
+
+/// Whether this thread's scans use the oracle.
+#[cfg(feature = "testing")]
+fn merge_all_forced() -> bool {
+    MERGE_ALL.with(std::cell::Cell::get)
 }
 
 /// A column scan as the engine's table-read contract (Phase 29b, cut C3): its batch as
@@ -505,7 +532,7 @@ impl TableReader for LsmAuthority {
         });
         let filter = filter.map(|f| (f.column.index(), f.clone()));
         #[cfg(feature = "testing")]
-        if colscan::merge_all_forced() {
+        if merge_all_forced() {
             // The Phase 15 merge, the oracle of Phase 25a's scan (tests only).
             return Ok(Box::new(ColumnRead(colscan::LsmColumnScan::merge_all(
                 LsmRoot::column_scan_input(self.load()),
