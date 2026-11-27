@@ -32,7 +32,8 @@ criterion 5: **each defect has a test that fails without the fix.**
 
 ## Scope
 
-In: the 22 triage rows placed in 30a (lines 20–36 without 34, 120–125), the `0766432`
+In: `open`'s removal of foreign `*.tmp` and `wal-spare-*` files (item 25, added by decision
+row 109 after the batch A review; first listed here as out of scope), the 22 triage rows placed in 30a (lines 20–36 without 34, 120–125), the `0766432`
 review and its findings, and one engine defect found while locating row 122 (item 17).
 
 Out:
@@ -41,8 +42,6 @@ Out:
   planner).
 - Private fields for `DataType::Decimal` (30 pattern sites and a lint's premise; P4's facade).
 - The maintenance driver and the benchmark harness (30b).
-- Recovery's removal of any `*.tmp` file in an opened database directory: noted while
-  locating item 2, not a review finding; logged as a suggestion.
 
 ## Design
 
@@ -257,6 +256,7 @@ the measured runs; the test uses the counted ones.
 | 5 | A failed backup can leave its files behind when the manifest could not be removed durably |
 | 6 | `run` of a plan made before a schema change returns `SchemaChanged` |
 | 7, 8 | Three public functions stop panicking; `bitmap_column` returns an `Option` |
+| 25 | `open` leaves a `*.tmp` or `wal-spare-*` file alone unless its name is exactly one the engine writes |
 | 12 | A commit above `4 × N` mutations delays an index attach to outside the commit section |
 
 ### Concurrency
