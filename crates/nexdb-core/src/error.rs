@@ -85,7 +85,7 @@ pub enum Error {
     #[error("access path {path:?} is not applicable")]
     AccessPathUnavailable {
         /// The forced path.
-        path: crate::query::AccessPath,
+        path: crate::error::AccessPath,
     },
     /// A table with this name already exists.
     #[error("table {name:?} already exists")]
@@ -292,6 +292,19 @@ pub enum Error {
         /// The column.
         column: ColumnId,
     },
+}
+
+/// A physical access path (Phase 6 spec, "Execution").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AccessPath {
+    /// The row store.
+    Row,
+    /// A secondary index (bitmap or ordered).
+    Index,
+    /// Phase 15: the table authority's columnar scan (`Txn::scan_table_columns`); what the
+    /// planner uses for column-primary tables, and forceable on every table. Phase 25b (ADR
+    /// 0035): the projection path `Column` is deleted; this is the one columnar path.
+    TableColumns,
 }
 
 /// The kind of format an [`Error::UnsupportedFormat`] names.
