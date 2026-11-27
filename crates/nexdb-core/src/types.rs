@@ -26,9 +26,18 @@ const POW10: [i64; 19] = {
     t
 };
 
-/// The largest magnitude of a decimal of `precision` digits: `10^precision − 1`.
-const fn max_units(precision: u8) -> i64 {
-    POW10[precision as usize] - 1
+/// The largest magnitude of a decimal of 18 digits: `10^18 − 1`.
+const MAX_UNITS: i64 = POW10[MAX_DECIMAL_PRECISION as usize] - 1;
+
+/// The largest magnitude of a value of `Decimal(precision, scale)`: `10^precision − 1`;
+/// `None` for an invalid type (`precision` outside `1..=18` or `scale > precision`), which
+/// the variant's public fields let a caller build (Phase 30a item 7). Total.
+const fn max_units(precision: u8, scale: u8) -> Option<i64> {
+    if precision >= 1 && precision <= MAX_DECIMAL_PRECISION && scale <= precision {
+        Some(POW10[precision as usize] - 1)
+    } else {
+        None
+    }
 }
 
 /// Column data types (ADR 0010; ADR 0026 adds `Decimal`, `Date` and `Timestamp`).
@@ -192,7 +201,7 @@ impl Decimal {
         if scale > MAX_DECIMAL_PRECISION {
             return Err(invalid_value(format!("decimal scale {scale} above 18")));
         }
-        if units.unsigned_abs() > max_units(MAX_DECIMAL_PRECISION).unsigned_abs() {
+        if units.unsigned_abs() > MAX_UNITS.unsigned_abs() {
             return Err(invalid_value(format!(
                 "decimal units {units} above 18 digits"
             )));
@@ -246,7 +255,7 @@ impl Decimal {
             units = units
                 .checked_mul(10)
                 .and_then(|u| u.checked_add(i64::from(b - b'0')))
-                .filter(|u| *u <= max_units(MAX_DECIMAL_PRECISION))
+                .filter(|u| *u <= MAX_UNITS)
                 .ok_or_else(bad)?;
         }
         Decimal::new(if negative { -units } else { units }, scale)
@@ -452,14 +461,15 @@ impl DataType {
     /// Phase 25a item A10b: for an `I64` type, the integers that are values of it, inclusive
     /// (`Value::try_from_physical(self, Physical::I64(v))` is `Some` exactly inside): all of
     /// `i64` for `Int64`, `±(10^p − 1)` units for `Decimal(p, s)`, the day and microsecond
-    /// numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for other types.
+    /// numbers of 0001-01-01..=9999-12-31 for `Date` and `Timestamp`. `None` for other types
+    /// and for an invalid `Decimal` ([`DataType::is_valid`]).
     pub const fn i64_range(self) -> Option<(i64, i64)> {
         match self {
             DataType::Int64 => Some((i64::MIN, i64::MAX)),
-            DataType::Decimal { precision, .. } => {
-                let m = max_units(precision);
-                Some((-m, m))
-            }
+            DataType::Decimal { precision, scale } => match max_units(precision, scale) {
+                Some(m) => Some((-m, m)),
+                None => None,
+            },
             DataType::Date => Some((Date::MIN.0 as i64, Date::MAX.0 as i64)),
             DataType::Timestamp => Some((TimestampMicros::MIN.0, TimestampMicros::MAX.0)),
             _ => None,
@@ -505,7 +515,8 @@ impl DataType {
 
     /// Whether a non-NULL `v` is a value of this type: same kind, for decimals the column's
     /// scale and at most its precision in digits (dates and timestamps are range-checked at
-    /// construction). NULL: `false` (nullability is the column's rule).
+    /// construction). NULL: `false` (nullability is the column's rule); an invalid `Decimal`
+    /// type ([`DataType::is_valid`]) admits nothing.
     #[inline]
     pub fn admits(self, v: &Value) -> bool {
         match (self, v) {
@@ -517,7 +528,8 @@ impl DataType {
             | (DataType::Date, Value::Date(_))
             | (DataType::Timestamp, Value::Timestamp(_)) => true,
             (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
-                d.scale == scale && d.units.unsigned_abs() <= max_units(precision).unsigned_abs()
+                max_units(precision, scale)
+                    .is_some_and(|m| d.scale == scale && d.units.unsigned_abs() <= m.unsigned_abs())
             }
             _ => false,
         }
@@ -635,9 +647,12 @@ impl DataType {
     /// exactly in `u128`, then converted).
     pub fn avg_finish(self, sum: i128, count: u64) -> f64 {
         let divisor = match self {
-            DataType::Decimal { scale, .. } => {
-                u128::from(count) * u128::from(POW10[usize::from(scale)].unsigned_abs())
-            }
+            DataType::Decimal { scale, .. } => match POW10.get(usize::from(scale)) {
+                Some(p) => u128::from(count) * u128::from(p.unsigned_abs()),
+                // The scale of an invalid type (above 18): the same quotient in `f64`.
+                #[allow(clippy::cast_precision_loss)]
+                None => return sum as f64 / (count as f64 * 10f64.powi(i32::from(scale))),
+            },
             _ => u128::from(count),
         };
         #[allow(clippy::cast_precision_loss)]
@@ -847,6 +862,54 @@ mod tests {
         assert!(DataType::Date.is_valid() && dec(1, 0).is_valid());
     }
 
+    /// Phase 30a item 7: a `Decimal` type built by hand outside `1 ≤ p ≤ 18`, `s ≤ p` (the
+    /// variant's fields are public) admits no value and has no integer range, and the public
+    /// functions over it return their errors instead of indexing `POW10` out of bounds.
+    #[test]
+    fn an_invalid_decimal_type_panics_nowhere() {
+        use crate::{Bands, Column, ColumnId, Key, ValueRange};
+        use std::ops::Bound;
+        let invalid = |precision, scale| DataType::Decimal { precision, scale };
+        for t in [
+            invalid(19, 0),
+            invalid(255, 255),
+            invalid(0, 0),
+            invalid(4, 5),
+        ] {
+            let DataType::Decimal { scale, .. } = t else {
+                unreachable!()
+            };
+            let v = Value::decimal(0, scale.min(18)).unwrap();
+            assert!(!t.is_valid() && !t.admits(&v), "{t:?}");
+            assert_eq!(t.i64_range(), None, "{t:?}");
+            assert_eq!(Value::try_from_physical(t, Physical::I64(0)), None);
+            assert!(matches!(
+                Key::encode_typed(&[t], std::slice::from_ref(&v)),
+                Err(Error::TypeMismatch { .. })
+            ));
+            assert!(Bands::new(t, vec![v.clone()]).is_err(), "{t:?}");
+            let range = ValueRange {
+                column: ColumnId::ZERO,
+                lower: Bound::Included(v.clone()),
+                upper: Bound::Unbounded,
+            };
+            assert!(range.validate(t).is_err(), "{t:?}");
+            assert_eq!(range.i64_bounds(t), None, "{t:?}");
+            assert!(t.avg_finish(10, 2).is_finite(), "{t:?}");
+            // `Column::push` keeps its documented debug check of the value against the type.
+            let mut column = Column::empty(t);
+            column.push(&Value::Null);
+            let push = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| column.push(&v)));
+            if cfg!(debug_assertions) {
+                let message = push.unwrap_err();
+                let message = message.downcast_ref::<String>().unwrap();
+                assert!(message.contains("is not a Decimal"), "{message}");
+            } else {
+                assert!(push.is_ok());
+            }
+        }
+    }
+
     #[test]
     fn admits_boundaries() {
         let t = dec(4, 2);
@@ -857,7 +920,7 @@ mod tests {
         assert!(!t.admits(&Value::decimal(1, 3).unwrap()), "scale mismatch");
         assert!(!t.admits(&Value::Int64(1)));
         assert!(!t.admits(&Value::Null));
-        let max = max_units(18);
+        let max = MAX_UNITS;
         assert!(dec(18, 0).admits(&Value::decimal(max, 0).unwrap()));
         assert!(Value::decimal(max + 1, 0).is_err());
         assert!(Value::decimal(-max - 1, 0).is_err());
@@ -1029,7 +1092,7 @@ mod tests {
             Ok(Value::decimal(1_250, 2).unwrap())
         );
         assert_eq!(
-            dec(4, 2).sum_finish(i128::from(max_units(18)) + 1),
+            dec(4, 2).sum_finish(i128::from(MAX_UNITS) + 1),
             Err(Error::NumericOverflow)
         );
         assert_eq!(
@@ -1042,7 +1105,7 @@ mod tests {
         let a = Decimal::new(5, 2).unwrap();
         assert_eq!(a.checked_add(a), Decimal::new(10, 2).ok());
         assert_eq!(a.checked_add(Decimal::new(5, 1).unwrap()), None);
-        let max = Decimal::new(max_units(18), 2).unwrap();
+        let max = Decimal::new(MAX_UNITS, 2).unwrap();
         assert_eq!(max.checked_add(a), None);
     }
 
