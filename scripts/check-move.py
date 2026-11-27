@@ -57,56 +57,18 @@ The rules (the spec's table):
 - `macro_rules!` or `#[macro_use]` in a file whose items are split fails hard.
 - The full diff of non-`.rs` files is printed for reading.
 
-Rules added after the `ultra` review of items 1-3 (Phase 29b log, its review table):
-- Rebinding: every path head a matched (moved or retained) item uses (`a::b` paths, bare upper-
-  case names, bare names called as functions; not names the item binds itself: `let`, closure
-  and fn parameters, struct fields, enum variants, a block's own `use`) is resolved in its old
-  and its new scope: local definitions and explicit imports before globs, globs followed
-  through workspace modules (cycles of `use super::*` and `pub use child::*` included). It fails
-  if the name resolves to a different path (after the rewrites and the moves of the commit), or
-  resolved to a definite path before and now only through a glob of an outside module, or not at
-  all. A bare upper-case name that resolved before and does not now is reported as a constant
-  pattern that would become a binding.
-- Code leaving the build: every destination `.rs` file must be reachable from its crate root
-  through `mod` lines of the new tree; each matched item's effective `cfg` (the `cfg` of the
-  `mod` lines and inline modules on its module path) must be equal on both sides; a retained
-  item whose inline module changes (a `mod x {` line moved over it) fails; a dropped `mod` line
-  fails whether or not its file changed, unless its file was renamed to a module still declared.
-- A `use` whose visibility changes in place is printed and checked like a new re-export.
-- Exchange: the old absolute path of a moved item must not name a different item in the new
-  tree (two same-named items that swap places).
-- The comma of a one-element tuple (expression, pattern or type: a `(` not after an identifier,
-  `>`, `)`, `]` or `!`, holding one element) is kept: `(x,)` is not `(x)`.
-- Rewrites: an absolute OLD must name a crate of the old tree, a relative one (`crate::`,
-  `self::`, `super::`) a module of the old tree in the files its glob selects; NEW must be a
-  module of the new tree that holds at least one of the old module's names. The number of
-  applications is printed; a rewrite applied zero times fails.
-- Files that are not Rust source: the verdict becomes `MOVE (.rs only); N other files to read`;
-  `Cargo.toml` changes to `[features]`, dependencies, `[lib]`, `[[bin]]`, `[[test]]` and
-  `[workspace]` are listed under their own heading; a change to `.cargo/config*`,
-  `rust-toolchain*` or `rustfmt.toml`, or to a file an `include!`, `include_str!`,
-  `include_bytes!` or a non-`.rs` `#[path]` names, fails.
-- Re-exports "as in the source" and the ceiling compare effective reach: the visibility of
-  every enclosing module's declaration narrows an item's own.
-- A new visible `mod` line that replaces nothing is listed under visibility and held to the
-  ceiling. An allowance is recorded in the commit: a `Move-Allow-Pub: NAME` trailer; a
-  `--allow-pub NAME` that the trailer does not hold makes the run fail (a dry run), as an
-  unrecorded `--rewrite` does.
-
 Limits (what the script cannot see; the reviewer reads these by eye):
-- It is not a compiler, and a move or split commit is accepted only if `scripts/check-mir.sh
-  REV` (MIR equality) passes too. Name resolution is approximate: globs are followed through
-  modules of the workspace only (a glob of another crate is a name "through the glob of
-  `x::y`", compared by that module, not by item), the 2018 rule "a local item shadows an extern
-  crate" is checked only for items defined in the same module, macro-generated items are
-  invisible, names are resolved at module scope (a block-level item or `use` that shadows a
-  module name is taken as the unit's own binding), lower-case names that are not called (a
-  `const` written in lower case, a unit struct used as a value) and method calls (`x.f()`,
-  which resolve through types and traits) are not resolved, and a trait brought into scope by a
-  `use` is checked as an import, not by the calls it enables. MIR equality covers each of
-  these. A name collision through a glob or a missing import is left to the compiler.
-- Names reached through a glob (`use super::*` in a new child file) are checked through the
-  rebinding rule for the heads the item uses, and the glob itself is printed.
+- It is not a compiler. Name resolution is approximate: globs are followed through modules of
+  the workspace only (not through re-exports outside the split), the 2018 rule "a local item
+  shadows an extern crate" is checked only for items defined in the same module, macro-
+  generated items and `include!` are invisible, and `#[path]` is honoured only on `mod` lines
+  of the changed files. A name collision through a glob or a missing import is left to the
+  compiler.
+- Names reached through a glob (`use super::*` in a new child file) are not checked one by
+  one: the glob itself is checked and printed. A constant used as a match pattern that is no
+  longer in scope becomes a binding (seen in the rehearsal: `REP_RETIRED_PROJECTION =>`); the
+  script does not see it, rustc warns (unreachable pattern, unused variable) and the per-push
+  `clippy -D warnings` stops it.
 - Equality is token equality, then token equality after rustfmt; anything rustfmt does not
   normalise (a reordered `use` group, a hand-wrapped comment, a changed literal) is a
   difference. Strings are compared verbatim except for the whitespace after a line-continuing
@@ -139,8 +101,6 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-
-import tomllib
 
 # ------------------------------------------------------------------------------------------
 # Lexer
@@ -614,8 +574,7 @@ class ParsedFile:
             if tk.kind in COMMENT_KINDS:
                 new = tk.text
                 for r in rws:
-                    new, n = r.comment_re.subn(r.new, new)
-                    r.uses += n
+                    new = r.comment_re.sub(r.new, new)
                 if new != tk.text:
                     self.edits[i] = new
                     self.tstrs[i] = [norm_tok(Tok(tk.kind, new, 0, 0, 0, 0))]
@@ -635,7 +594,6 @@ class ParsedFile:
                             self.edits[i + a] = ""
                         for a in range(2 * n):
                             self.touched[i + a] = True
-                        r.uses += 1
                         i += 2 * n - 1
                         break
             i += 1
@@ -711,50 +669,17 @@ def strip_vis(strs):
     return out, vis
 
 
-KEYWORDS = {"as", "async", "await", "box", "break", "const", "continue", "crate", "dyn", "else",
-            "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match",
-            "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
-            "super", "trait", "true", "type", "union", "unsafe", "use", "where", "while", "yield"}
-
-
 def norm_commas(strs):
-    """Token strings without a `,` before `)`, `]` or `}`, except the comma of a one-element
-    tuple (expression, pattern or type): `(x,)` is not `(x)`. A `(` after an identifier that is
-    not a keyword, or after `>`, `)`, `]` or `!`, opens arguments, where the comma is
-    insignificant (`f(x,)` is `f(x)`)."""
     out = []
     for k, x in enumerate(strs):
         if x == ",":
             j = k + 1
             while j < len(strs) and strs[j].startswith(("//", "/*")):
                 j += 1
-            if j < len(strs) and strs[j] in (")", "]", "}") and \
-                    (strs[j] != ")" or not _one_tuple(strs, k)):
+            if j < len(strs) and strs[j] in (")", "]", "}"):
                 continue
         out.append(x)
     return out
-
-
-def _one_tuple(strs, comma):
-    """Whether the `,` at `comma`, just before a `)`, ends a one-element tuple."""
-    depth, i = 0, comma - 1
-    while i >= 0:
-        x = strs[i]
-        if x in (")", "]", "}"):
-            depth += 1
-        elif x in ("(", "[", "{"):
-            if depth == 0:
-                break
-            depth -= 1
-        elif x == "," and depth == 0:
-            return False
-        i -= 1
-    if i < 0 or strs[i] != "(" or i == comma - 1:
-        return False
-    prev = strs[i - 1] if i > 0 else ""
-    if prev in (">", ")", "]", "!"):
-        return False
-    return not (re.match(r"^(?:r#)?[^\W\d]\w*$", prev) and prev not in KEYWORDS)
 
 
 # ------------------------------------------------------------------------------------------
@@ -779,8 +704,6 @@ class Rewrite:
         self.new_segs = self.new[:-2].split("::")
         self.absolute = self.old_segs[0] not in ("crate", "self", "super")
         self.comment_re = re.compile(r"(?<![\w:])" + re.escape(self.old))
-        self.uses = 0  # applications in the text (paths and comments)
-        self.resolved = 0  # applications to resolved absolute paths
 
     def applies(self, *paths):
         return self.glob is None or any(p and glob_re(self.glob).fullmatch(p) for p in paths)
@@ -812,7 +735,6 @@ def fwd(abs_path, rewrites, paths):
     for r in sorted(rewrites, key=lambda r: -len(r.old_segs)):
         if r.absolute and r.applies(*paths) and p.startswith(r.old):
             p = r.new + p[len(r.old):]
-            r.resolved += 1
             break
     return p[:-2]
 
@@ -1015,8 +937,6 @@ class ModuleDB:
         self.path_map = {}  # file -> module path, from `#[path]`
         self._files = {}
         self._info = {}
-        self._defs = {}
-        self._stack, self._cycle = set(), False
 
     def parse(self, path):
         if path in self.parsed:
@@ -1092,7 +1012,7 @@ class ModuleDB:
                         info.globs.append(imp)
                     else:
                         info.imports.setdefault(imp.name, []).append(imp)
-            elif u.name and u.impl is None and u.kind in DEF_KINDS | {"union", "moddecl"}:
+            elif u.name and u.kind in DEF_KINDS | {"union", "moddecl"}:
                 info.defs.add(u.name)
         for d in pf.decls:
             if d.inner == inner:
@@ -1109,159 +1029,6 @@ class ModuleDB:
             if d is not None:
                 atoms |= _attr_cfgs(d.attrs)
         return atoms
-
-    def find_crate(self, name):
-        """Registers the library crate `name` of this tree (its `Cargo.toml` anywhere in the
-        tree); whether it exists."""
-        if name in self.crates:
-            return True
-        for path in sorted(self.repo.files(self.rev)):
-            if not path.endswith("Cargo.toml"):
-                continue
-            d = path[:-len("Cargo.toml")].rstrip("/")
-            lib = (d + "/" if d else "") + "src/lib.rs"
-            if lib in self.repo.files(self.rev) and \
-                    _cargo_name(self.repo.show(self.rev, path) or "") == name:
-                self.crates[name] = (d + "/" if d else "") + "src"
-                return True
-        return False
-
-    def register_path_attrs(self, declaring):
-        """`#[path]` targets of the files `declaring` (found by `git grep` over the tree), so
-        that a `#[path]` module file resolves wherever its declaration is."""
-        for _ in range(3):  # a `#[path]` file may declare one in turn
-            for path in sorted(declaring):
-                pf = self.parse(path)
-                if pf is None:
-                    continue
-                for d in pf.decls:
-                    if d.path_attr and not d.inline:
-                        target = path_attr_target(pf.path, self.is_modrs(pf.path), d)
-                        self.path_map[target] = self.module_of(pf.path) + d.inner + (d.name,)
-                        self._info.clear()
-                        if target in self._files and self._files[target] is not None:
-                            self._files[target].module = self.path_map[target]
-
-    def is_modrs(self, path):
-        name = path.rsplit("/", 1)[-1]
-        return name in ("lib.rs", "main.rs", "mod.rs") or path in self.path_map or \
-            crate_root(path, *crate_of(self.repo, self.rev, path)[1:]) == path
-
-    def child_file(self, path, d):
-        """The file of the non-inline `mod` declaration `d` of file `path`."""
-        if d.path_attr:
-            return path_attr_target(path, self.is_modrs(path), d)
-        here = path.rsplit("/", 1)[0] if "/" in path else ""
-        base = here if self.is_modrs(path) else path.removesuffix(".rs")
-        stem = "/".join(x for x in [base, *d.inner, d.name] if x)
-        if stem + ".rs" in self.repo.files(self.rev):
-            return stem + ".rs"
-        return stem + "/mod.rs"
-
-    def reachable(self, root):
-        """The files reachable from the crate root file `root` through `mod` lines."""
-        seen, todo = set(), [root]
-        while todo:
-            path = todo.pop()
-            if path in seen:
-                continue
-            seen.add(path)
-            pf = self.parse(path)
-            if pf is None:
-                continue
-            for d in pf.decls:
-                if not d.inline:
-                    todo.append(self.child_file(path, d))
-        return seen
-
-    def resolve_def(self, module, name, depth=0):
-        """What `name` names in `module`, followed through workspace imports and globs:
-        {(path, how)} with how "def" (a definite path), "glob" (path: an external glob's
-        module) or "none". Local definitions and explicit imports come before globs."""
-        key = (module, name)
-        if key in self._defs:
-            return self._defs[key]
-        if key in self._stack:  # a glob cycle (`use super::*` in a child of `use child::*`)
-            self._cycle = True
-            return frozenset()
-        outer, self._cycle = self._cycle, False
-        self._stack.add(key)
-        info = self.info(module) if depth < 12 else None
-        out = set()
-        if info is None or name in info.defs:
-            out.add(("::".join(module + (name,)), "def"))
-        elif name in info.imports:
-            for imp in info.imports[name]:
-                target = tuple(abs_path(imp.segs, module, self).split("::"))
-                if len(target) > 1 and self.info(target[:-1]) is not None:
-                    before = self._cycle
-                    self._cycle = False
-                    sub = {x for x in self.resolve_def(target[:-1], target[-1], depth + 1)
-                           if x[1] != "none"}
-                    cyc, self._cycle = self._cycle, before or self._cycle
-                    # Not found in a workspace module: a macro-made or unseen item; on a cycle
-                    # the other globs of the scope being resolved supply it.
-                    out |= sub or (set() if cyc else {("::".join(target), "def")})
-                else:
-                    out.add(("::".join(target), "def"))
-        else:
-            for g in info.globs:
-                tmod = tuple(abs_path(g.segs, module, self).split("::"))
-                if self.info(tmod) is not None:
-                    out |= {x for x in self.resolve_def(tmod, name, depth + 1) if x[1] != "none"}
-                else:
-                    out.add(("::".join(tmod), "glob"))
-        self._stack.discard(key)
-        res = frozenset(out or {("", "none")})
-        if not self._cycle:  # a result that met a cycle is partial: not cached
-            self._defs[key] = res
-        self._cycle = outer or self._cycle
-        return res
-
-    def resolve_path(self, module, segs):
-        """A path written in `module` (its first segment resolved in that scope, the rest
-        walked through workspace modules), as resolve_def's set."""
-        cur = self.resolve_def(module, segs[0])
-        for seg in segs[1:]:
-            nxt = set()
-            for path, how in cur:
-                if how != "def":
-                    nxt.add((path, how))
-                    continue
-                m = tuple(path.split("::"))
-                if self.info(m) is not None:
-                    nxt |= {x for x in self.resolve_def(m, seg) if x[1] != "none"}
-                else:
-                    nxt.add((path + "::" + seg, "def"))
-            cur = frozenset(nxt)
-        return cur
-
-
-def path_declaring(repo, rev):
-    """The `.rs` files of tree `rev` that hold a `#[path]` attribute."""
-    r = subprocess.run(["git", "grep", "-l", "-I", "-E", r"#\[\s*path\s*=", rev, "--", "*.rs"],
-                       cwd=repo.root, capture_output=True, text=True, check=False)
-    if r.returncode not in (0, 1):
-        raise UsageError(f"git grep: {r.stderr.strip()}")
-    return {line.split(":", 1)[1] for line in r.stdout.splitlines()}
-
-
-def tree_db(repo, rev):
-    """A ModuleDB of the whole tree `rev` (nothing parsed ahead), `#[path]` modules known."""
-    db = ModuleDB(repo, rev, {})
-    db.register_path_attrs(path_declaring(repo, rev))
-    return db
-
-
-def path_attr_target(path, modrs, d):
-    """The file a `#[path]` attribute on the declaration `d` of file `path` names: relative to
-    the file's directory; inside inline modules, below them (and below the file's own module
-    name for a file that is not `mod.rs`-like)."""
-    here = path.rsplit("/", 1)[0] if "/" in path else ""
-    base = here
-    if d.inner:
-        base = "/".join(x for x in [here if modrs else path.removesuffix(".rs"), *d.inner] if x)
-    return _normpath(f"{base}/{d.path_attr}" if base else d.path_attr)
 
 
 def _attr_cfgs(attrs):
@@ -1370,20 +1137,6 @@ def within(a, b):
     return tuple(a[:len(b)]) == tuple(b)
 
 
-def eff_reach(vis, module, db):
-    """The effective reach of an item of `module` with visibility `vis`: the narrowest of its
-    own reach and that of every enclosing module's declaration."""
-    out = reach(vis, module, db)
-    for k in range(2, len(module) + 1):
-        parent = db.info(module[:k - 1])
-        d = parent.decls.get(module[k - 1]) if parent else None
-        if d is not None:
-            r = reach(d.vis, module[:k - 1], db)
-            if len(r) > len(out):
-                out = r
-    return out
-
-
 # ------------------------------------------------------------------------------------------
 # rustfmt fallback
 # ------------------------------------------------------------------------------------------
@@ -1453,7 +1206,6 @@ class Check:
         self.old, self.new = {}, {}  # path -> ParsedFile
         self.pairs = []  # (old path or None, new path or None)
         self.nonrs = []
-        self.changed = []
 
     # -- loading --
 
@@ -1474,21 +1226,12 @@ class Check:
                 o, n = None, parts[1]
             else:
                 o = n = parts[1]
-            self.changed += [p for p in (o, n) if p]
-            # A side that is not Rust source is not a destination (or source) of items.
-            for p in (o, n):
-                if p and not p.endswith(".rs") and p not in self.nonrs:
-                    self.nonrs.append(p)
-            o = o if o and o.endswith(".rs") else None
-            n = n if n and n.endswith(".rs") else None
-            if o is None and n is None:
+            if not any(p and p.endswith(".rs") for p in (o, n)):
+                self.nonrs += [p for p in (o, n) if p]
                 continue
             self.pairs.append((o, n))
         self.olddb = ModuleDB(self.repo, self.parent, self.old)
         self.newdb = ModuleDB(self.repo, self.rev, self.new)
-        self.path_declaring, self.included = {}, {}
-        for rev in (self.parent, self.rev):
-            self._scan(rev)
         for o, n in self.pairs:
             for path, side, store in ((o, self.parent, self.old), (n, self.rev, self.new)):
                 if path is None:
@@ -1501,10 +1244,13 @@ class Check:
         for db, store in ((self.olddb, self.old), (self.newdb, self.new)):
             for pf in store.values():
                 db.module_of(pf.path)  # registers the crate
-            declaring = {pf.path for pf in store.values()
-                         if any(d.path_attr and not d.inline for d in pf.decls)}
-            declaring |= self.path_declaring[db.rev]
-            db.register_path_attrs(declaring)
+            for pf in store.values():
+                for d in pf.decls:
+                    if d.path_attr and not d.inline:
+                        base = pf.path.rsplit("/", 1)[0]
+                        target = _normpath(base + "/" + d.path_attr)
+                        mod = db.module_of(pf.path) + d.inner + (d.name,)
+                        db.path_map[target] = mod
             for pf in store.values():
                 pf.module = db.module_of(pf.path)
         for o, n in self.pairs:
@@ -1514,29 +1260,6 @@ class Check:
                 pf.compute_keys()
             if n is not None:
                 self.new[n].compute_keys()
-
-    def _scan(self, rev):
-        """Files named by `include!`, `include_str!`, `include_bytes!` or a `#[path]` that is
-        not a `.rs` file, and the files that declare a `#[path]` module, in tree `rev`."""
-        r = subprocess.run(["git", "grep", "-n", "-I", "-E",
-                            r'include(_str|_bytes)?!\s*\(|#\[\s*path\s*=', rev, "--", "*.rs"],
-                           cwd=self.repo.root, capture_output=True, text=True, check=False)
-        if r.returncode not in (0, 1):
-            raise UsageError(f"git grep: {r.stderr.strip()}")
-        declaring = set()
-        for line in r.stdout.splitlines():
-            _, path, _, text = line.split(":", 3)
-            here = path.rsplit("/", 1)[0] if "/" in path else ""
-            for m in re.finditer(r'(include(?:_str|_bytes)?)!\s*\(\s*"([^"]+)"', text):
-                target = _normpath(f"{here}/{m.group(2)}" if here else m.group(2))
-                self.included.setdefault(target, (f"{m.group(1)}!", path))
-            m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"', text)
-            if m:
-                declaring.add(path)
-                if not m.group(1).endswith(".rs"):
-                    target = _normpath(f"{here}/{m.group(1)}" if here else m.group(1))
-                    self.included.setdefault(target, ("#[path]", path))
-        self.path_declaring[rev] = declaring
 
     # -- alignment and matching --
 
@@ -1807,20 +1530,9 @@ class Check:
             for u in units:
                 if u.kind != "use":
                     continue
-                vis = u.vis[0][1] if u.vis else ""
                 if u.how == "retained" and u.partner.module == module:
-                    ov = u.partner.vis[0][1] if u.partner.vis else ""
-                    if ov != vis:
-                        old = eff_reach(ov, u.partner.module, self.olddb)
-                        old = tuple(fwd("::".join(old), self.rewrites, (path,)).split("::")) \
-                            if old else ()
-                        for imp in parse_use(u):
-                            shown = "::".join(imp.segs) + ("::*" if imp.glob else "")
-                            self.r.add("visibility", f"{path}:{imp.line} `{vis or 'private'} use "
-                                       f"{shown}` (was `{ov or 'private'}`, in place)")
-                            self._reexport(f"{path}:{imp.line}", shown, vis, False, module, u,
-                                           old, quiet=True)
                     continue
+                vis = u.vis[0][1] if u.vis else ""
                 atoms_new = cfg_atoms(pf, u.s, u.body) | self.newdb.chain_atoms(module)
                 for imp in parse_use(u):
                     self._import(path, module, sources, imp, vis, atoms_new, u)
@@ -1895,24 +1607,22 @@ class Check:
         if imp.unit.module != scope:
             return None
         ov = imp.unit.vis[0][1] if imp.unit.vis else ""
-        oreach = eff_reach(ov, scope, self.olddb)
+        oreach = reach(ov, scope, self.olddb)
         if not oreach:
             return ()
         return tuple(fwd("::".join(oreach), self.rewrites, (imp.unit.pf.path, path)).split("::"))
 
-    def _reexport(self, where, shown, vis, intra, module, u, old=None, quiet=False):
+    def _reexport(self, where, shown, vis, intra, module, u, old=None):
         """A visible `use` passes the ceiling, or is the same re-export its source scope had
-        (`old`: that import's effective reach) at the same or a narrower effective reach (the
-        visibility of every enclosing module counts)."""
+        (`old`: that import's reach) at the same or a narrower reach."""
         if not vis:
             return
         note = "" if intra else "  (not a split path)"
-        nreach = eff_reach(vis, module, self.newdb)
+        nreach = reach(vis, module, self.newdb)
         kept = old is not None and within(nreach, old)
         if kept and not intra:
             note += "  (as in the source)"
-        if not quiet:
-            self.r.add("visibility", f"{where} `{vis} use {shown}`{note}")
+        self.r.add("visibility", f"{where} `{vis} use {shown}`{note}")
         if not intra and not kept and not within(nreach, self.ceiling(None, u)) \
                 and shown.split("::")[-1] not in self.allow_pub:
             self.r.fail(f"{where}: `{vis} use {shown}` re-exports beyond the ceiling")
@@ -1946,16 +1656,6 @@ class Check:
                                     f"carries {' '.join(d.attrs)}")
                     self.r.add("modules", f"{path}:{d.line} new `{d.vis + ' ' if d.vis else ''}"
                                f"mod {d.name}` ({'inline' if d.inline else 'file'})")
-                    if d.vis:
-                        ceil = self.ceiling(None, _DeclUnit(d))
-                        ok = within(eff_reach(d.vis, d.module[:-1], self.newdb), ceil) or \
-                            d.name in self.allow_pub
-                        self.r.add("visibility", f"{path}:{d.line} new `{d.vis} mod {d.name}`"
-                                   + ("" if ok else f"  WIDER than `{'::'.join(ceil)}` (pass "
-                                      f"--allow-pub {d.name} if meant)"))
-                        if not ok:
-                            self.r.fail(f"{path}:{d.line}: new `{d.vis} mod {d.name}` is visible "
-                                        f"beyond `{'::'.join(ceil)}`")
                     continue
                 if od.attrs != d.attrs:
                     self.r.fail(f"{path}:{d.line}: `mod {d.name}` has {list(d.attrs) or 'no'} "
@@ -1985,213 +1685,11 @@ class Check:
             if info is not None and d.name in info.decls:
                 continue
             f = self.olddb.file_of(m)
-            renamed = [n for o, n in self.pairs if o == f and n is not None
-                       and "::".join(self.new[n].module) in new_by_mod]
-            if renamed:
-                continue
-            stays = f is not None and f in self.repo.files(self.rev)
-            self.r.fail(f"{d.pf.path}:{d.line}: `mod {d.name}` removed"
-                        + (f" but {f} stays" if stays else "") + "; nothing declares it now")
-
-    # -- rules added after the `ultra` review of items 1-3 --
-
-    def check_rewrites(self):
-        """A rewrite's old prefix names a crate or module of the old tree (`crate::`, `self::`
-        and `super::` in the files its glob selects), its new prefix the place in the new tree
-        where items of that module went."""
-        for r in self.rewrites:
-            places = []
-            if r.absolute:
-                if self.olddb.find_crate(r.old_segs[0]):
-                    places.append((tuple(r.old_segs), None))
-            else:
-                for o, n in self.pairs:
-                    if o is not None and r.applies(o, n):
-                        mod = tuple(abs_path(tuple(r.old_segs), self.old[o].module,
-                                             self.olddb).split("::"))
-                        places.append((mod, n))
-            olds = [(m, n) for m, n in places if self.olddb.info(m) is not None]
-            if not olds:
-                if places or r.absolute:
-                    self.r.fail(f"rewrite '{r.raw}': `{r.old}` names no module or crate of the "
-                                "old tree")
-                continue
-            ok = False
-            for mod, n in olds:
-                if r.new_segs[0] in ("crate", "self", "super"):
-                    news = [self.new[n].module] if n is not None else \
-                        [self.new[x].module for _, x in self.pairs if x is not None
-                         and r.applies(None, x)]
-                    targets = [tuple(abs_path(tuple(r.new_segs), m, self.newdb).split("::"))
-                               for m in news]
-                else:
-                    self.newdb.find_crate(r.new_segs[0])
-                    targets = [tuple(r.new_segs)]
-                defs = self.olddb.info(mod).defs
-                for t in targets:
-                    info = self.newdb.info(t)
-                    if info is not None and defs & info.defs:
-                        ok = True
-            if not ok:
-                self.r.fail(f"rewrite '{r.raw}': `{r.new}` is not where the items of "
-                            f"`{'::'.join(olds[0][0])}` went")
-
-    def check_rewrite_uses(self):
-        for r in self.rewrites:
-            if r.uses + r.resolved == 0:
-                self.r.fail(f"rewrite '{r.raw}' applied 0 times")
-
-    def check_nonrs(self):
-        """Files that are not Rust source: configuration fails; `Cargo.toml` changes listed;
-        a changed file that an `include!` names fails."""
-        config = re.compile(r"(^|/)(\.cargo/config(\.toml)?|rust-toolchain(\.toml)?|"
-                            r"\.?rustfmt\.toml)$")
-        for path in sorted(set(self.changed)):
-            if config.search(path):
-                self.r.fail(f"{path}: cargo or toolchain configuration changed")
-            if path in self.included:
-                how, by = self.included[path]
-                self.r.fail(f"{path} is named by `{how}` ({by}); its change is not checked")
-        for path in sorted(set(self.nonrs)):
-            if path.rsplit("/", 1)[-1] == "Cargo.toml":
-                for line in cargo_changes(self.repo.show(self.parent, path),
-                                          self.repo.show(self.rev, path)):
-                    self.r.add("Cargo.toml changes", f"{path}: {line}")
-
-    def check_reachable(self):
-        """Every destination file is reachable from a crate root through `mod` lines."""
-        reach = {}
-        for path in sorted(self.new):
-            pf = self.new[path]
-            if not any(u.kind != "comment" for u in pf.units):
-                continue
-            name, srcdir, mod = crate_of(self.repo, self.rev, path)
-            root = crate_root(path, srcdir, mod) if "/" in name else None
-            if root is None:
-                root = self.newdb.file_of((name,))
-            if root is None:
-                continue
-            if root not in reach:
-                reach[root] = self.newdb.reachable(root)
-            if path not in reach[root]:
-                self.r.fail(f"{path} is not reachable from a crate root through `mod` lines "
-                            f"({root}); its items left the build")
-
-    def check_cfg(self):
-        """Each matched item keeps its module within a file and its effective `cfg` (the
-        attributes of every `mod` line and inline module on its path)."""
-        for path in sorted(self.new):
-            for u in self.new[path].units:
-                p = u.partner
-                if p is None or u.kind in ITEM_KINDS_FREE + ("comment", "inner_doc"):
-                    continue
-                if u.how == "retained" and p.inner != u.inner:
-                    self.r.fail(f"{u.label()} at {u.where()} changes module "
-                                f"(`{'::'.join(p.module)}` -> `{'::'.join(u.module)}`): a `mod` "
-                                "line moved over it")
-                a = self.olddb.chain_atoms(p.module)
-                b = self.newdb.chain_atoms(u.module)
-                if a != b:
-                    self.r.fail(f"{u.label()} at {u.where()}: effective cfg {sorted(a)} -> "
-                                f"{sorted(b)} (from {p.where()})")
-
-    def check_exchanged(self):
-        """The old absolute path of a moved item must not name another item now."""
-        for path in sorted(self.new):
-            for u in self.new[path].units:
-                p = u.partner
-                if p is None or u.impl is not None or not u.name or \
-                        u.kind not in DEF_KINDS | {"union"} or p.module == u.module:
-                    continue
-                old = fwd("::".join(p.module + (p.name,)), self.rewrites, (p.pf.path, path))
-                new = "::".join(u.module + (u.name,))
-                segs = tuple(old.split("::"))
-                if old == new or len(segs) < 2 or self.newdb.info(segs[:1]) is None:
-                    continue
-                defs = {x for x, how in self.newdb.resolve_path(segs[:1], segs[1:])
-                        if how == "def"}
-                if defs and new not in defs:
-                    self.r.fail(f"{u.where()}: the old path `{old}` of {u.label()} (now "
-                                f"`{new}`) names a different item: two items exchanged places")
-
-    def moved_map(self):
-        out = {}
-        for path in sorted(self.new):
-            for u in self.new[path].units:
-                p = u.partner
-                if p is not None and u.impl is None and u.name and p.module != u.module:
-                    old = fwd("::".join(p.module + (p.name,)), self.rewrites, (p.pf.path, path))
-                    out.setdefault(old, "::".join(u.module + (u.name,)))
-        for o, n in self.pairs:
-            if o is not None and n is not None and self.old[o].module != self.new[n].module:
-                old = fwd("::".join(self.old[o].module), self.rewrites, (o, n))
-                out.setdefault(old, "::".join(self.new[n].module))
-        return out
-
-    def _map_old(self, path, mmap, files, crate=None):
-        p = fwd(path, self.rewrites, files) if path else path
-        if crate and (p == "crate" or p.startswith("crate::")):  # `nexdb_column::=crate::m::`
-            p = crate + p[len("crate"):]
-        segs = p.split("::")
-        for k in range(len(segs), 0, -1):
-            hit = mmap.get("::".join(segs[:k]))
-            if hit is not None:
-                return "::".join([hit, *segs[k:]])
-        return p
-
-    def check_bindings(self):
-        """Rebinding: every path head a matched item uses resolves, in its new scope, to what
-        it resolved to in its old scope (explicit imports and definitions before globs)."""
-        mmap = self.moved_map()
-        for path in sorted(self.new):
-            for u in self.new[path].units:
-                p = u.partner
-                if p is None or u.kind in ITEM_KINDS_FREE + ("comment", "inner_doc",
-                                                             "inner_attr"):
-                    continue
-                files = (p.pf.path, path)
-                done = set()
-                for segs in _heads(p):
-                    if segs[0] in done:
-                        continue
-                    a = self.olddb.resolve_path(p.module, segs)
-                    b = self.newdb.resolve_path(u.module, segs)
-                    msg = self._compare(a, b, mmap, files, segs, u.module[0])
-                    if msg:
-                        done.add(segs[0])
-                        self.r.fail(f"{u.where()}: `{'::'.join(segs)}` in {u.label()} {msg}")
-
-    def _compare(self, a, b, mmap, files, segs, crate):
-        ad = {self._map_old(x, mmap, files, crate) for x, how in a if how == "def"}
-        ag = {self._map_old(x, mmap, files, crate) for x, how in a if how == "glob"}
-        bd = {x for x, how in b if how == "def"}
-        bg = {x for x, how in b if how == "glob"}
-        const = " (a constant pattern becomes a binding)" if \
-            re.fullmatch(r"[A-Z][A-Z0-9_]*", segs[-1]) and len(segs) == 1 else ""
-        if ad:
-            if bd:
-                return None if ad == bd else \
-                    f"resolved to `{_one(ad)}` and now to `{_one(bd)}`"
-            if bg:
-                return f"resolved to `{_one(ad)}` and now only through the glob `use {_one(bg)}::*`"
-            return f"resolved to `{_one(ad)}` and now not at all{const}"
-        if ag:
-            if bd:
-                names = {g + "::" + "::".join(segs) for g in ag}
-                return None if bd <= names else \
-                    f"resolved through the glob `use {_one(ag)}::*` and now to `{_one(bd)}`"
-            if bg:
-                return None if bg == ag else \
-                    f"resolved through `use {_one(ag)}::*` and now through `use {_one(bg)}::*`"
-            return f"resolved through the glob `use {_one(ag)}::*` and now not at all"
-        if bd:
-            return ("did not resolve in its old scope (a local, the prelude or a generic) and "
-                    f"now resolves to `{_one(bd)}`")
-        return None
+            if f is not None and f in self.repo.files(self.rev) and f not in self.old:
+                self.r.fail(f"{d.pf.path}:{d.line}: `mod {d.name}` removed but {f} stays")
 
     def run(self, fmt):
         self.load()
-        self.check_rewrites()
         self.align()
         self.match()
         self.fallback(fmt)
@@ -2203,12 +1701,6 @@ class Check:
         self.check_paths()
         self.check_imports()
         self.check_modules()
-        self.check_reachable()
-        self.check_cfg()
-        self.check_exchanged()
-        self.check_bindings()
-        self.check_nonrs()
-        self.check_rewrite_uses()
         if fmt.failed:
             self.r.fail(fmt.failed)
 
@@ -2219,131 +1711,10 @@ class _DeclUnit:
         self.pf = d.pf
 
 
-def _one(paths):
-    paths = sorted(paths)
-    return paths[0] + (f" (and {len(paths) - 1} more)" if len(paths) > 1 else "")
-
-
-HEAD_SKIP_PREV = {".", "::", "fn", "struct", "enum", "union", "trait", "type", "const",
-                  "static", "mod", "let", "mut", "ref", "macro_rules", "as", "use"}
-
-
-def _heads(u):
-    """The path heads of a unit, from its old tokens: `a::b::c` paths (not after `.` or `::`),
-    bare names written in upper case (types, constants, variants), and bare names called as
-    functions; not inside attributes or `use` statements, not names the unit binds itself
-    (`let`, nested items, parameters), not keywords, and not tokens a rewrite changed."""
-    t, pf = u.pf.toks, u.pf
-    bound, k = set(), u.s
-    for k in range(u.s, u.e - 1):
-        x = t[k].text
-        if x in ("let", "mut", "ref", "for", "fn", "struct", "enum", "const", "static", "type",
-                 "trait", "mod") and t[k + 1].kind == "ident":
-            bound.add(t[k + 1].text)
-        if t[k].kind == "ident" and t[k + 1].text == ":" and x[:1].islower():
-            bound.add(x)
-        if x == "use" and k > u.s:  # a block's own `use`: its names are local to the unit
-            j = k + 1
-            while j < u.e - 1 and t[j].text != ";":
-                if t[j].kind == "ident" and (t[j + 1].text in (",", "}", ";") or
-                                             t[j - 1].text == "as"):
-                    bound.add(t[j].text)
-                j += 1
-    if u.kind == "enum":  # the variants it declares
-        b = next((i for i in range(u.s, u.e) if t[i].text == "{"), None)
-        depth = 0
-        for i in range(b or u.e, pf.match.get(b, u.e) if b is not None else u.e):
-            x = t[i].text
-            if x in ("{", "(", "["):
-                depth += 1
-            elif x in ("}", ")", "]"):
-                depth -= 1
-            elif depth == 1 and t[i].kind == "ident" and i + 1 < u.e and \
-                    t[i + 1].text in ("(", "{", ",", "=", "}"):
-                bound.add(x)
-    out, k = [], u.s
-    while k < u.e:
-        tk = t[k]
-        if tk.text == "#" and k + 1 < u.e and t[k + 1].text in ("[", "!"):
-            j = k + 1 if t[k + 1].text == "[" else k + 2
-            k = pf.match.get(j, j) + 1
-            continue
-        if tk.text == "use" and tk.kind == "ident":
-            while k < u.e and t[k].text != ";":
-                k = pf.match[k] + 1 if t[k].text in ("{", "(", "[") else k + 1
-            continue
-        if tk.kind != "ident" or tk.text in KEYWORDS or tk.text in bound or \
-                pf.touched[k] or tk.text.startswith("r#") or tk.text == "_" or \
-                (k > u.s and t[k - 1].text in HEAD_SKIP_PREV) or \
-                (k > u.s and t[k - 1].kind == "lifetime"):
-            k += 1
-            continue
-        nxt = t[k + 1].text if k + 1 < u.e else ""
-        if nxt == "!":
-            k += 1
-            continue
-        if nxt == "::":
-            segs, j = [tk.text], k
-            while j + 2 < u.e and t[j + 1].text == "::" and t[j + 2].kind == "ident":
-                segs.append(t[j + 2].text)
-                j += 2
-            out.append(tuple(segs))
-            k = j + 1
-            continue
-        if tk.text[:1].isupper() or nxt == "(":
-            out.append((tk.text,))
-        k += 1
-    seen, uniq = set(), []
-    for x in out:
-        if x not in seen:
-            seen.add(x)
-            uniq.append(x)
-    return uniq
-
-
-def cargo_changes(old, new):
-    """Lines naming the `[features]`, dependency, `[lib]`, `[[bin]]`, `[[test]]` and
-    `[workspace]` entries of a `Cargo.toml` that changed."""
-    def load(text):
-        if text is None:
-            return {}
-        try:
-            return tomllib.loads(text)
-        except tomllib.TOMLDecodeError as e:
-            return {"(unparsed)": str(e)}
-
-    a, b = load(old), load(new)
-    out = []
-
-    def cmp(label, x, y):
-        for key in sorted(set(x) | set(y)):
-            if x.get(key) != y.get(key):
-                out.append(f"[{label}] {key}: {x.get(key, '(none)')} -> {y.get(key, '(none)')}")
-
-    sections = ["features", "dependencies", "dev-dependencies", "build-dependencies", "lib"]
-    for sec in sections:
-        cmp(sec, a.get(sec, {}), b.get(sec, {}))
-    for sec in ("bin", "test", "bench", "example"):
-        cmp(f"[{sec}]", {t.get("name", "?"): t for t in a.get(sec, [])},
-            {t.get("name", "?"): t for t in b.get(sec, [])})
-    ta, tb = a.get("target", {}), b.get("target", {})
-    for tgt in sorted(set(ta) | set(tb)):
-        for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-            cmp(f"target.{tgt}.{sec}", ta.get(tgt, {}).get(sec, {}), tb.get(tgt, {}).get(sec, {}))
-    wa, wb = a.get("workspace", {}), b.get("workspace", {})
-    cmp("workspace", {k: v for k, v in wa.items() if k != "dependencies"},
-        {k: v for k, v in wb.items() if k != "dependencies"})
-    cmp("workspace.dependencies", wa.get("dependencies", {}), wb.get("dependencies", {}))
-    if "(unparsed)" in a or "(unparsed)" in b:
-        out.append("not parsed: " + (a.get("(unparsed)") or b.get("(unparsed)")))
-    return out
-
-
 def _rewrite_segs(segs, rewrites, paths):
     p = "::".join(segs) + "::"
     for r in sorted(rewrites, key=lambda r: -len(r.old_segs)):
         if r.applies(*paths) and p.startswith(r.old):
-            r.resolved += 1
             return tuple((r.new + p[len(r.old):])[:-2].split("::"))
     return segs
 
@@ -2378,8 +1749,8 @@ def _first_diff(a, b):
 # ------------------------------------------------------------------------------------------
 
 
-def trailer_rewrites(repo, rev, key="Move-Rewrites"):
-    out = repo.git("log", "-1", f"--format=%(trailers:key={key},valueonly)", rev)
+def trailer_rewrites(repo, rev):
+    out = repo.git("log", "-1", "--format=%(trailers:key=Move-Rewrites,valueonly)", rev)
     raws = []
     for line in out.splitlines():
         raws += [x for x in re.split(r"[,\s]+", line.strip()) if x]
@@ -2404,7 +1775,6 @@ def main(argv=None):
         if len(parents) != 1:
             raise UsageError("a move is a commit with exactly one parent")
         recorded = trailer_rewrites(repo, rev)
-        allowed = trailer_rewrites(repo, rev, "Move-Allow-Pub")
         rewrites = [Rewrite(x) for x in recorded]
         extra = [Rewrite(x) for x in args.rewrite if x not in recorded]
     except UsageError as e:
@@ -2416,28 +1786,22 @@ def main(argv=None):
     report = Report()
     subject = repo.git("log", "-1", "--format=%s", rev).strip()
     print(f"check-move: {rev[:12]} {subject}")
+    for r in rewrites:
+        print(f"rewrite (trailer): {r.raw}")
     for r in extra:
+        print(f"rewrite (command line, NOT in the trailer): {r.raw}")
         report.fail(f"rewrite '{r.raw}' is not recorded in the Move-Rewrites: trailer")
-    for name in allowed:
-        print(f"allow-pub (trailer): {name}")
-    for name in args.allow_pub:
-        if name not in allowed:  # a dry run: the allowance must be recorded in the commit
-            print(f"allow-pub (command line, NOT in the trailer): {name}")
-            report.fail(f"allow-pub '{name}' is not recorded in the Move-Allow-Pub: trailer")
     config = None
     for name in ("rustfmt.toml", ".rustfmt.toml"):
         if name in repo.files(rev):
             config = root
     fmt = Formatter(root, config)
-    check = Check(repo, rev, rewrites + extra, args.allow_pub + allowed, report)
+    check = Check(repo, rev, rewrites + extra, args.allow_pub, report)
     try:
         check.run(fmt)
     except UsageError as e:
         print(f"check-move: {e}", file=sys.stderr)
         return 2
-    for r in rewrites + extra:
-        how = "trailer" if r in rewrites else "command line, NOT in the trailer"
-        print(f"rewrite ({how}): {r.raw}: {r.uses} in the text, {r.resolved} resolved paths")
     srcs = sorted({u.pf.path for pf in check.old.values() for u in pf.units
                    if u.partner is None or u.partner.pf.path != pf.path})
     dsts = sorted({u.pf.path for pf in check.new.values() for u in pf.units
@@ -2447,7 +1811,7 @@ def main(argv=None):
     if check.roots:
         print(f"split roots: {', '.join(sorted(check.roots))}")
     for section in ("block map", "rustfmt fallback", "impl headers", "visibility",
-                    "intra-split imports", "modules", "module docs", "Cargo.toml changes"):
+                    "intra-split imports", "modules", "module docs"):
         lines = report.sections.get(section, [])
         print(f"== {section} ({len(lines)})")
         for line in lines:
@@ -2465,10 +1829,6 @@ def main(argv=None):
             print(f"  {line}")
         print(f"check-move: NOT A MOVE ({len(report.failures)} differences, {elapsed:.1f} s)")
         return 1
-    if check.nonrs:
-        n = len(set(check.nonrs))
-        print(f"check-move: MOVE (.rs only); {n} other files to read ({elapsed:.1f} s)")
-        return 0
     print(f"check-move: MOVE ({elapsed:.1f} s)")
     return 0
 

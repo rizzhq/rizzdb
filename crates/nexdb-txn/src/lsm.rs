@@ -59,6 +59,7 @@ use crate::sync::{AtomicBool, AtomicU64, Mutex};
 #[cfg(all(test, not(loom)))]
 use crate::table::{ApplySink, DurableComponent, Gc, Projection, TableProbe, TableReader};
 
+mod colscan;
 pub(crate) mod publish;
 use publish::{Publisher, Sources, Tokened};
 

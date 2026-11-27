@@ -6,13 +6,11 @@
 //! publication and horizons.
 //!
 //! [`memtable`] is the delta log (ADR 0016), the row tree's memtable of every LSM table; until
-//! Phase 29b it was the crate `nexdb-column`. [`colscan`] is the table-columns scan of an LSM
-//! table (until Phase 29b in `nexdb-txn`).
+//! Phase 29b it was the crate `nexdb-column`.
 
 pub mod bloom;
 pub mod cache;
 pub mod colblock;
-pub mod colscan;
 pub mod compact;
 pub mod encoding;
 pub mod flush;

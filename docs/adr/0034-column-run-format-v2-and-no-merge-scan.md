@@ -226,7 +226,3 @@ The body above is unchanged. What it says that is no longer true:
 - **Cut:** RLE (decision 4) is not written and is refused on read; `Encoding::Rle` is a reserved tag only (P2 decision log rows 30(a), 58; a P4 item if a query needs it).
 - **Cut:** filters do not evaluate once per dictionary entry or once per run (decision 7); `ValueChunk::select` decodes and tests per value (rows 30(a), 58).
 - **Added:** a code-domain filter for FOR slots without NULLs, `ValueChunk::select_i64` (Phase 27a/2, rows 45, 51).
-
-### 2026-11-27, Phase 29b
-
-- The columnar scan (the Context's `crates/nexdb-txn/src/lsm/colscan.rs`) is `nexdb_lsm::colscan`, in `crates/nexdb-lsm/src/colscan.rs`, its decisions unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M2).

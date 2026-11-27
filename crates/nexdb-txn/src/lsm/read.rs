@@ -7,8 +7,6 @@ use nexdb_core::{
     ColumnId, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
-use nexdb_lsm::colscan;
-use nexdb_lsm::colscan::ColumnChunks;
 use nexdb_lsm::key::row_key;
 use nexdb_lsm::memtable::MemSchema;
 use nexdb_lsm::{Levels, MergeCursor, RunValue, Tree, multi_point_read_projected, point_read};
@@ -17,7 +15,8 @@ use crate::authority::assert_outside_commit_section;
 use crate::sync::Ordering;
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange, TableReader};
 
-use super::{LsmAuthority, LsmRoot, std_lock};
+use super::colscan::ColumnChunks;
+use super::{LsmAuthority, LsmRoot, colscan, std_lock};
 
 /// Runs `f` with this thread's table-columns scans on the Phase 15 merge (tests).
 #[cfg(feature = "testing")]
