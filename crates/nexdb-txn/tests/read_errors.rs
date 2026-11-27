@@ -594,3 +594,59 @@ fn a_batch_stream_of_an_excluded_pin_reports_snapshot_too_old() {
     assert_too_old(stream.next().unwrap(), read_ts);
     assert!(stream.next().is_none(), "the stream ended");
 }
+
+/// Phase 30a item 18: an ordered index on the faulted table (the wrapper forwards the
+/// ordered-index methods of `ApplySink` and `TableReader`). With faults on, `index_range`,
+/// `index_entries` and `get_by_unique` return the injected error and nothing is poisoned;
+/// with faults off they answer, and the uniqueness probe refuses a taken tuple.
+#[test]
+fn ordered_index_reads_surface_the_read_error() {
+    let faults = ReadFaults::new(FAULTY);
+    let clock = SimClock::new();
+    let e = Engine::create(Arc::new(SimVfs::new(14)), config(&faults, &clock)).unwrap();
+    let (f, _) = e.create_table(kv(FAULTY)).unwrap();
+    let (i, _) = e
+        .create_ordered_index_empty("faulty_v", f, vec![ColumnId::new(1)], true)
+        .unwrap();
+    let mut tx = e.begin();
+    for k in 0..3 {
+        tx.insert(f, row(k, k)).unwrap();
+    }
+    tx.commit().unwrap();
+    let col = nexdb_core::IndexColumn {
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let all = nexdb_core::KeyRange::index(
+        &[col],
+        &[],
+        std::ops::Bound::Unbounded,
+        std::ops::Bound::Unbounded,
+    )
+    .unwrap();
+    faults.fail_reads(true);
+    for ro in [false, true] {
+        let tx = if ro { e.begin_read_only() } else { e.begin() };
+        assert!(is_injected(&tx.index_range(i, &all, None).unwrap_err()));
+        assert!(is_injected(&tx.index_entries(i, &all, None).unwrap_err()));
+        assert!(is_injected(
+            &tx.get_by_unique(i, &[Value::Int64(1)]).unwrap_err()
+        ));
+    }
+    assert!(faults.failures() >= 6);
+    assert!(!e.poisoned());
+    faults.fail_reads(false);
+    let tx = e.begin();
+    assert_eq!(tx.index_range(i, &all, None).unwrap().len(), 3);
+    assert_eq!(
+        tx.get_by_unique(i, &[Value::Int64(1)])
+            .unwrap()
+            .map(|(_, r)| r),
+        Some(row(1, 1))
+    );
+    let mut tx = e.begin();
+    assert!(matches!(
+        tx.insert(f, row(9, 1)),
+        Err(Error::UniqueViolation { index, .. }) if index == i
+    ));
+}

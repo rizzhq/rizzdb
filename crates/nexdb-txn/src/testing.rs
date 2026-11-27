@@ -432,7 +432,7 @@ impl crate::Table {
 }
 
 mod faulty {
-    use nexdb_core::{ColumnId, Result, Row, RowId, Timestamp, Value};
+    use nexdb_core::{ColumnId, IndexId, Result, Row, RowId, Timestamp, Value};
 
     use super::FaultyTable;
     use crate::authority::{
@@ -440,8 +440,8 @@ mod faulty {
     };
     use crate::catalog::PruneStep;
     use crate::table::{
-        ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
-        TableReader,
+        ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, IndexChunk, Projection, ReadChunk,
+        RowIdRange, TableReader,
     };
 
     /// A chunked read whose every chunk checks the read fault (Phase 15; Phase 21 note 12:
@@ -473,6 +473,26 @@ mod faulty {
         fn key_owner(&self, ts: Timestamp, key: &nexdb_core::Key) -> Result<Option<RowId>> {
             self.faults.check_read()?;
             self.reader.key_owner(ts, key)
+        }
+        fn index_probe(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            prefix: &nexdb_core::Key,
+        ) -> Result<Option<RowId>> {
+            self.faults.check_read()?;
+            self.reader.index_probe(ts, index, prefix)
+        }
+        fn index_entries(
+            &self,
+            ts: Timestamp,
+            index: IndexId,
+            range: &nexdb_core::KeyRange,
+            after: Option<&nexdb_core::Key>,
+            max: usize,
+        ) -> Result<IndexChunk> {
+            self.faults.check_read()?;
+            self.reader.index_entries(ts, index, range, after, max)
         }
         fn multi_get(
             &self,
@@ -554,6 +574,34 @@ mod faulty {
         }
         fn schema_changed(&self, def: &nexdb_core::TableDef, ts: Timestamp) {
             self.sink.schema_changed(def, ts);
+        }
+        // Phase 30a item 18: the ordered-index methods forward (the trait defaults refused
+        // an ordered index on a faulted table).
+        fn supports_ordered_indexes(&self) -> bool {
+            self.sink.supports_ordered_indexes()
+        }
+        fn index_added(
+            &self,
+            def: &nexdb_core::IndexDef,
+            table: &nexdb_core::TableDef,
+            ts: Timestamp,
+        ) -> Result<()> {
+            self.sink.index_added(def, table, ts)
+        }
+        fn index_dropped(&self, index: IndexId, ts: Timestamp) {
+            self.sink.index_dropped(index, ts);
+        }
+        fn index_backfilled(&self, index: IndexId) {
+            self.sink.index_backfilled(index);
+        }
+        fn index_is_backfilled(&self, index: IndexId) -> bool {
+            self.sink.index_is_backfilled(index)
+        }
+        fn set_index_complete(&self, index: IndexId) {
+            self.sink.set_index_complete(index);
+        }
+        fn index_complete(&self, index: IndexId) -> bool {
+            self.sink.index_complete(index)
         }
     }
 
@@ -1024,4 +1072,67 @@ pub fn persisted_derived(
 /// tables on the Phase 15 merge (`merge_all`, the oracle of exit 2).
 pub fn with_merge_all_scan<R>(f: impl FnOnce() -> R) -> R {
     crate::lsm::with_merge_all_scan(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use nexdb_core::{ColumnDef, ColumnId, DataType, Key, Row, TableDefInput, Value};
+
+    use super::ReadFaults;
+    use crate::{Engine, EngineConfig, TestHooks};
+
+    /// Phase 30a item 18: the faulted table's uniqueness probe (`TableReader::index_probe`)
+    /// forwards and checks the read fault. No `Txn` write reaches the probe with faults
+    /// armed (each reads the row or its key first), so the reader is called directly.
+    #[test]
+    fn the_faulted_uniqueness_probe_checks_the_fault() {
+        let faults = ReadFaults::new("t");
+        let e = Engine::create(
+            std::sync::Arc::new(nexdb_log::SimVfs::new(1)),
+            EngineConfig {
+                test: TestHooks {
+                    read_faults: Some(faults.clone()),
+                    ..TestHooks::default()
+                },
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![col("k"), col("v")],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let (i, _) = e
+            .create_ordered_index_empty("t_v", t, vec![ColumnId::new(1)], true)
+            .unwrap();
+        let mut tx = e.begin();
+        let id = tx
+            .insert(t, Row::new(vec![Value::Int64(1), Value::Int64(7)]))
+            .unwrap();
+        tx.commit().unwrap();
+        let prefix = Key::encode_index_prefix(
+            &[nexdb_core::IndexColumn {
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            &[Value::Int64(7)],
+        )
+        .unwrap();
+        let reader = e.table(t).unwrap().reader.clone();
+        let ts = e.visible_ts();
+        assert_eq!(reader.index_probe(ts, i, &prefix).unwrap(), Some(id));
+        faults.fail_reads(true);
+        assert_eq!(
+            reader.index_probe(ts, i, &prefix).unwrap_err(),
+            ReadFaults::read_error("t")
+        );
+    }
 }
