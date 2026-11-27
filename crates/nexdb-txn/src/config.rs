@@ -81,8 +81,9 @@ impl EngineConfig {
         locks::WORK_BOUND
     }
 
-    /// The recent-change table's minimum prune budget per commit (ADR 0019; tests lower it
-    /// through `TestHooks::conflict_prune_batch`).
+    /// The recent-change table's minimum prune budget per commit (ADR 0019; a commit prunes up
+    /// to `max(batch, 2 × the entries it records)`, Phase 30a item 9; tests lower it through
+    /// `TestHooks::conflict_prune_batch`).
     #[inline]
     pub fn test_conflict_prune_batch(&self) -> usize {
         #[cfg(feature = "testing")]
@@ -235,7 +236,8 @@ pub struct TestHooks {
     /// must pass the same list.
     pub columnar_tables: Vec<String>,
     /// **Test only:** the recent-change table's minimum prune budget per commit (default
-    /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
+    /// 1 024, ADR 0019; a commit prunes up to `max(batch, 2 × the entries it records)`, Phase
+    /// 30a item 9); tests lower it so prunes stop inside a commit's entries.
     pub conflict_prune_batch: usize,
     /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
     /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
