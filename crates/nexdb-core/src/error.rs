@@ -284,8 +284,11 @@ pub enum Error {
     #[error("write in a read-only transaction")]
     ReadOnlyTransaction,
     /// Phase 16 (ADR 0020): the commit of a writer whose snapshot predates an `ADD COLUMN` or
-    /// `DROP COLUMN` of a table it wrote; the application retries.
-    #[error("table {table} changed shape since the snapshot")]
+    /// `DROP COLUMN` of a table it wrote; the application retries. Phase 30a item 6: also
+    /// `nexdb_query::run` of a retained plan, in a read or a write, made under another
+    /// definition of its table than the one at the reader's snapshot (a column added, dropped
+    /// or renamed since); the application plans again.
+    #[error("table {table} changed shape since the snapshot or the plan")]
     SchemaChanged {
         /// The table.
         table: TableId,
