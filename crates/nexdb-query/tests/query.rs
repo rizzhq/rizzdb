@@ -875,6 +875,202 @@ fn float_equality_and_order_agree_across_paths() {
     }
 }
 
+/// The forced table-columns plan's pushdown of `filter` on `items`.
+fn pushdown(e: &Engine, filter: nexdb_query::Expr) -> Option<nexdb_core::ValueRange> {
+    let q = Query::table("items")
+        .filter(filter)
+        .force_access_path(AccessPath::TableColumns);
+    match explain(&e.begin(), &q).unwrap().scan {
+        nexdb_query::Scan::TableColumns { pushdown } => pushdown,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Phase 30a item 20: the pushdown folds every usable conjunct on its column into one range
+/// (the tighter bound wins, `Excluded` at equal values); a contradictory pair keeps the
+/// first conjunct only. The whole filter stays residual.
+#[test]
+fn a_two_sided_range_pushes_down_both_bounds() {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let e = row_engine();
+    let value = ColumnId::new(2);
+    let f = |x: f64| Value::float(x);
+    let range = |column, lower, upper| {
+        Some(nexdb_core::ValueRange {
+            column,
+            lower,
+            upper,
+        })
+    };
+    let v = || col("value");
+    for (filter, expected) in [
+        (
+            v().gt(lit(1.0)).and(v().lt(lit(5.0))),
+            range(value, Excluded(f(1.0)), Excluded(f(5.0))),
+        ),
+        (
+            v().lt(lit(5.0)).and(v().ge(lit(1.0))).and(v().le(lit(5.0))),
+            range(value, Included(f(1.0)), Excluded(f(5.0))),
+        ),
+        (
+            v().ge(lit(1.0)).and(v().gt(lit(1.0))).and(v().gt(lit(0.5))),
+            range(value, Excluded(f(1.0)), Unbounded),
+        ),
+        (
+            v().eq(lit(3.0)).and(v().lt(lit(5.0))),
+            range(value, Included(f(3.0)), Included(f(3.0))),
+        ),
+        (
+            v().ge(lit(5.0)).and(v().le(lit(5.0))),
+            range(value, Included(f(5.0)), Included(f(5.0))),
+        ),
+        // The first usable conjunct chooses the column; the others on it fold in.
+        (
+            col("id")
+                .gt(lit(2))
+                .and(v().lt(lit(5.0)))
+                .and(col("id").le(lit(4))),
+            range(
+                ColumnId::ZERO,
+                Excluded(Value::Int64(2)),
+                Included(Value::Int64(4)),
+            ),
+        ),
+        // A NULL literal is not usable; the range comes from the rest.
+        (
+            v().lt(lit(Value::Null))
+                .and(v().gt(lit(1.0)))
+                .and(v().le(lit(9.0))),
+            range(value, Excluded(f(1.0)), Included(f(9.0))),
+        ),
+        // Contradictory pairs: the first conjunct only (an empty range has no form).
+        (
+            v().gt(lit(5.0)).and(v().lt(lit(1.0))),
+            range(value, Excluded(f(5.0)), Unbounded),
+        ),
+        (
+            v().gt(lit(5.0)).and(v().le(lit(5.0))),
+            range(value, Excluded(f(5.0)), Unbounded),
+        ),
+        (
+            v().eq(lit(1.0)).and(v().eq(lit(2.0))),
+            range(value, Included(f(1.0)), Included(f(1.0))),
+        ),
+    ] {
+        assert_eq!(pushdown(&e, filter.clone()), expected, "{filter:?}");
+    }
+    // The explain golden: both bounds, and the whole filter residual.
+    let q = Query::table("items")
+        .filter(v().gt(lit(1.0)).and(v().lt(lit(5.0))))
+        .select(["id"])
+        .force_access_path(AccessPath::TableColumns);
+    assert_eq!(
+        plan_text(&e, &q),
+        "Project [id]\n  Filter ((value > 1.0) AND (value < 5.0))\n    TableColumnsScan items pushdown=value in (1.0, 5.0) (forced)\n"
+    );
+}
+
+/// [`engine`]'s rows and ids 10..106 (`value` = id) in a compacted column-primary `items` of
+/// 16-entry groups.
+fn grouped_engine() -> Engine {
+    let mut lsm = nexdb_txn::LsmConfig::tiny();
+    lsm.group_entries = [16, 16];
+    let e = engine_with(EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Column,
+        lsm,
+        ..EngineConfig::default()
+    });
+    let mut tx = e.begin();
+    for id in 10..106 {
+        tx.insert(T, row(id, "toys", Some(id as f64))).unwrap();
+    }
+    tx.commit().unwrap();
+    e.checkpoint_flushing().unwrap();
+    e.lsm_compact_all(T).unwrap();
+    e
+}
+
+/// Phase 30a item 20: with both bounds pushed down, the column scan skips the groups wholly
+/// above the upper bound (before, only the lower bound reached it and no group was skipped).
+#[test]
+fn a_two_sided_range_skips_groups_above_its_upper_bound() {
+    let e = grouped_engine();
+    let q = Query::table("items")
+        .filter(col("value").gt(lit(1.0)).and(col("value").lt(lit(5.0))))
+        .select(["id"])
+        .force_access_path(AccessPath::TableColumns);
+    let tx = e.begin_read_only();
+    let (result, s) = nexdb_txn::capture_scan_stats(|| execute(&tx, &q).unwrap());
+    assert!(result.is_empty(), "{:?}", result.to_rows());
+    // Group 0 holds keys 1..=19 (NaN and values below 5.0 among them); every later group's
+    // values are at least 20.
+    assert!(s.groups_total > 1, "{s:?}");
+    assert_eq!(s.groups_skipped + 1, s.groups_total, "{s:?}");
+}
+
+/// Phase 30a item 20: results are unchanged on every path (against the model) for two-sided
+/// ranges: equal bounds, inverted bounds, mixed inclusive and exclusive sides, a NULL literal,
+/// and the stored NULL, NaN and 0.0 rows; on the row and column-primary storages, and over
+/// compacted column groups.
+#[test]
+fn two_sided_ranges_match_the_model_on_every_path() {
+    let points = [
+        -f64::INFINITY,
+        -1.0,
+        -0.0,
+        5.0,
+        10.0,
+        30.0,
+        50.0,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    type Side = fn(nexdb_query::Expr, nexdb_query::Expr) -> nexdb_query::Expr;
+    let lows: [Side; 3] = [|c, v| c.gt(v), |c, v| c.ge(v), |c, v| c.eq(v)];
+    let highs: [Side; 3] = [|c, v| c.lt(v), |c, v| c.le(v), |c, v| c.eq(v)];
+    let storage = |row_storage| {
+        engine_with(EngineConfig {
+            row_storage,
+            ..EngineConfig::default()
+        })
+    };
+    for e in [
+        storage(nexdb_txn::RowStorage::Lsm),
+        storage(nexdb_txn::RowStorage::Column),
+        grouped_engine(),
+    ] {
+        let tx = e.begin();
+        let mut checked = 0;
+        for a in points {
+            for b in points {
+                for low in lows {
+                    for high in highs {
+                        let (x, y) = (low(col("value"), lit(a)), high(col("value"), lit(b)));
+                        for filter in [x.clone().and(y.clone()), y.and(x)] {
+                            let q = Query::table("items").filter(filter).select(["id"]);
+                            assert!(check_all_paths(&tx, &q) >= 3, "{q:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for filter in [
+            col("value")
+                .gt(lit(Value::Null))
+                .and(col("value").lt(lit(30.0))),
+            col("value")
+                .ge(lit(5.0))
+                .and(col("id").gt(lit(1)))
+                .and(col("value").lt(lit(5.0))),
+        ] {
+            let q = Query::table("items").filter(filter).select(["id"]);
+            assert!(check_all_paths(&tx, &q) >= 3, "{q:?}");
+        }
+        assert_eq!(checked, 9 * 9 * 9 * 2);
+    }
+}
+
 /// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
 /// Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
 fn typed_engine() -> (Engine, TableId) {
