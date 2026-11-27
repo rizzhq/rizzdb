@@ -218,6 +218,119 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     Not run: the rest of the full checks (whole-workspace default profile, release clippy,
     loom, tiny run, the whole-workspace column run, bench build, each crate alone),
     `check-scripts.sh` (no script changed).
+- **2026-11-27, items 9, 10, 11, 15, 17, 18, 19 (implementer).** Local checks only. Before
+  each commit: `fmt`, both clippy lines, `check-disallowed.sh`, `nextest --profile ci` (1 303
+  to 1 309 tests; all passed except `eshop_paced_analytics_skips_above_its_capacity` once, in
+  the run before item 17, which passed alone and in a full re-run, 1 305 of 1 305). Item 9's
+  run had item 10's unfixed seam and tests in the working tree (a superset; item 9's files were
+  committed alone). The loom command after items 9, 11 and 17 and after the last commit: 43 of
+  43 each time (3 `nexdb-lsm`, 40 `nexdb-txn`); item 10's code (`nexdb-log`) has no loom model.
+  Pre-fix failures were taken on the working tree with the test in place and the fix absent.
+  - **Item 9** (`62ca9c6`). `ConflictTable::owed` counts entries recorded and not yet pruned
+    (`record` adds what it pushed, `prune` subtracts what it popped);
+    `ConflictTable::prune_budget(batch)` is `max(batch, owed)` and replaces the free function
+    `prune_budget(batch, writes)`; the commit computes it before `prune_then_check_liveness`,
+    whose order and loom model (budget passed directly) are unchanged. Test:
+    `bulk_load_with_a_unique_index_keeps_conflict_table_bounded` (`tests/conflicts.rs`: 2 000
+    inserts per commit with distinct `value`s under a unique ordered index on `value`, 10
+    commits, the existing bound `2 × PER_COMMIT` on rows and keys) failed with `commit 1: 3000
+    rows, 5000 keys`. The spec's "with one unique ordered index" became a second test beside
+    `bulk_load_keeps_conflict_table_bounded` (which stays as is): `items_table`'s key is `id`
+    and a unique index on it (or including it) is refused, so the new test writes distinct
+    `value`s. For the coordinator: `owed` is the table's whole size, so (a) one commit after a
+    long-held horizon prunes the whole backlog below it in the commit section (bounded by the
+    table, no longer by the commit), and (b) `TestHooks::conflict_prune_batch` no longer lowers
+    the engine's budget below what the table owes:
+    `conflict_table_decides_like_p0_with_two_tables_and_small_prunes` still passes but no
+    longer stops a prune inside a commit's entries (the unit tests `prune_is_bounded` and the
+    loom model still do). Lines: production +18 −13 and +6 −6 (about 10 code lines, the unit
+    test's 4 lines included) against 10; test +46 against 30.
+  - **Item 10** (`5376a22`). `take_skip(&AtomicU64) -> bool` is one
+    `try_update(Relaxed, Relaxed, |n| n.checked_sub(1))`: the pinned toolchain deprecates
+    `fetch_update` under that name (`-D warnings` refuses it), a rename only. The seam was
+    added first with the old load-then-`fetch_sub` inside it. Tests (`wal.rs` unit tests):
+    `take_skip_takes_only_what_is_left` (0 and 1) passes before and after;
+    `take_skip_never_underflows_under_two_callers` (two threads behind a `Barrier`, 10 000
+    rounds, the counter never above its start, one skip per round) failed in 4 of 30 runs
+    before the fix (the machine shared with another agent's build), with `round 3783:
+    18446744073709551615 skips left` and three times `round 0: …`; after it 50 of 50. Lines:
+    production +7 −2 against 5; tests +48 against 25.
+  - **Item 11** (`dd1b570`). `checkpoint_step` takes the rank and `checkpoint_run` after the
+    close gate, the due and backoff checks and the request's swap, then loads the mark, runs
+    `checkpoint_holding_run(Plain)` (now `pub(crate)`) and restores the mark under it; the
+    counters are updated under it too. A `testing` probe (`set_checkpoint_step_probe`, a
+    `CheckpointHook` in a leaf mutex, run without it held) sits right before the mutex is
+    taken, which on the parent's code is between the load and `checkpoint()`. Test:
+    `a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark` (`tests/lsm_storage.rs`,
+    `SimClock`, threshold 4 KiB, WAL above it; the probe runs `checkpoint()`, commits one row
+    so the task's run is no no-op, and arms a `Vfs` that fails `.sys` creations, the existing
+    `FailRuns` given a suffix; after the failure, the backoff and three `maintain()` calls no
+    task checkpoint may have run) failed with `no checkpoint below the threshold after the
+    backoff`, `left: (1, 1)`, `right: (0, 1)`. Lines: production +11 −1 code in the step (+38
+    with the `testing` seam and docs) against 15; test +61 −2 against 40.
+  - **Item 17** (`a210ca6`). `backing_off` drops `rebuilds() > 0`: a registered
+    representation whose `retry_at` is in the future backs off. Test:
+    `wait_for_index_waits_out_the_backoff_of_an_attach_overflow` (`handover.rs` unit tests,
+    `work_batch: 3`, `rebuild_backoff` 10 s on a `SimClock` that a ticker thread advances 1 ms
+    per yield, a timeout of a simulated day) failed with `Index(IndexId(0)) cannot cover 7
+    although maintenance is idle`; after the fix it covers and attaches (50 of 50 runs under
+    the shared machine's load). Differs from the spec: the overflow is not forced through
+    commits. The real index build (`SyncBuild` of a bitmap index) has no `before_attach` hook,
+    so no public path queues commits between its attach attempts; the test calls
+    `restart_after_overflow` on the index's control (the state an overflow leaves: Registered,
+    `retry_at` set, no rebuild counted), and `LogBuild`, which has the hook, is not reached by
+    `wait_for_index`. Lines: production 1 code line (+4 −4 with docs) against 3; test +47
+    against 40.
+  - **Item 15** (`2f3f082`). `index_rows` takes the index and, under
+    `cfg!(debug_assertions)`, rebuilds the `OrderedIx` at the snapshot and asserts that each
+    committed row's recomputed entry equals the entry read ("engine bug: an entry of ordered
+    index … names row …, whose row at … has another entry"); own rows are not rechecked (their
+    entries are computed from the images). `TestHooks::skip_index_tombstones` (with
+    `EngineConfig::test_skip_index_tombstones`, `false` without `testing`) drops `old` from
+    each delta that has a `new` in the commit's `prepare`; the reference authority's own delta
+    check refuses such a commit in debug builds, so the test is on an LSM table. Test:
+    `an_ordered_read_rechecks_the_entry_of_each_row` (`tests/ordered_indexes.rs`, debug only,
+    `should_panic(expected = "engine bug")`; an update moves a row from team 5 to 9, a range
+    over [0, 7)) failed with `panic did not contain expected string`, `panic message: "the read
+    returned [(RowId(0), Row([Int64(1), Null, Int64(9), Null]))], a row whose team is 9"`.
+    Besides the per-push set: `ordered_indexes`, `index_differential`, `differential` and
+    `nexdb-query`'s `query` under `NEXDB_STORAGE=column` (91 of 91) and the first three under
+    `NEXDB_LSM_TINY=1` (62 of 62). Lines: production +18 −4 in `ordered.rs` and `txn.rs` (about
+    15 code lines) plus the `testing` hook (+18) against 25; test +43 against 30.
+  - **Item 18** (`66bb2f5`). `FaultyTable` forwards `supports_ordered_indexes`,
+    `index_added`, `index_dropped`, `index_backfilled`, `index_is_backfilled`,
+    `set_index_complete`, `index_complete`, and `index_probe` and `index_entries` with
+    `check_read()` first. Tests: `ordered_index_reads_surface_the_read_error`
+    (`tests/read_errors.rs`: a unique ordered index created empty on the faulted table, three
+    rows; with faults on, `index_range`, `index_entries` and `get_by_unique` return the
+    injected error on a read-write and a read-only transaction and nothing is poisoned; with
+    faults off they answer and a taken tuple is a `UniqueViolation`, which also shows the
+    probe forwards); `the_faulted_uniqueness_probe_checks_the_fault` (`testing.rs` unit test:
+    `index_probe` on the table's reader, with and without faults). The second exists because
+    every `Txn` write reads the row or its key (`get`, `key_owner`) before the uniqueness probe,
+    so with faults armed no public call reaches `index_probe`. Both failed creating the index
+    with `Unsupported { message: "ordered index \"faulty_v\" on this table's storage" }` (and
+    `"t_v"`). Follow-up `c236459`: the unit test's module is `cfg(all(test, not(loom)))`, as
+    the crate's other engine-building modules (the loom build had compiled it, 8 filtered
+    instead of 7). Lines: production (test-support code under `testing`) +53 −3 against 35;
+    tests +56 and +58 against 40.
+  - **Item 19** (`867af74`). `debug_assert_no_tie(s, t, ts, chosen)` in `consume` (inside
+    `better`, so on the memtable and entries sources' newest entries `≤ T`) and in
+    `consume_group` (before its winner test): no source offers `s` at the timestamp an earlier
+    source won with. Docs: `ColumnScanInput` and the 29b spec's cut C2 say the order is free and
+    why (this also answers the 29b suggestion that reversing the memtable order passes
+    `scan_equals_merge_all`: the order is not a requirement). Tests: `scan_equals_merge_all`
+    passes in the default, `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column` runs (one test each,
+    about 24 s); `two_sources_offering_one_entry_are_an_engine_bug` (`colscan_tests.rs`, debug
+    only: `ColumnScanInput::new` given the active memtable twice) failed without the assertion
+    with `panic did not contain expected string`, `panic message: "the scan chose a source on a
+    tie and returned 3 rows"`; besides, `column_scan` and `column_tables` 17 of 17. Lines:
+    production +10 code (+24 −1 with docs) against 2; test +35 against 20.
+  - **After the last code commits (`867af74`, `c236459`):** `RUSTDOCFLAGS="-D warnings" cargo
+    doc --workspace --no-deps` clean (at `867af74`); loom 43 of 43 (at `c236459`, 7 filtered). Not run: the rest of the full checks
+    (whole-workspace default profile, doctests, release clippy, tiny and column runs of the
+    whole workspace, bench build, each crate alone, the 200-run load rule, a crash campaign),
+    `check-scripts.sh` (no script changed); shellcheck not run.
 
 ## Review log
 
