@@ -752,6 +752,7 @@ impl ModelTxn {
         if self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
+        self.unique_check(m, table, None, &row)?;
         let state = m.tables.get_mut(&table).unwrap();
         assert!(
             !state.rows.contains_key(&id) && !self.writes.contains_key(&(table, id)),
@@ -1334,6 +1335,26 @@ mod tests {
             Err(Error::DuplicateKey { table: t })
         );
         assert_eq!(tx.insert(&mut m, t, row(2, 2)).unwrap().sequence, 8);
+        m.commit(tx).unwrap();
+        m.check_invariants();
+    }
+
+    /// Phase 30a item 13: `insert_as` checks the unique indexes as `insert` does, against an
+    /// own insert and a committed row.
+    #[test]
+    fn insert_as_checks_unique_indexes() {
+        let (mut m, t) = setup();
+        let index = m
+            .create_ordered_index(t, vec![ColumnId::new(1)], true)
+            .unwrap();
+        let violation = Err(Error::UniqueViolation { table: t, index });
+        let mut tx = m.begin();
+        tx.insert(&mut m, t, row(1, 5)).unwrap();
+        assert_eq!(tx.insert_as(&mut m, t, RowId::new(9), row(2, 5)), violation);
+        m.commit(tx).unwrap();
+        let mut tx = m.begin();
+        assert_eq!(tx.insert_as(&mut m, t, RowId::new(9), row(3, 5)), violation);
+        tx.insert_as(&mut m, t, RowId::new(9), row(3, 6)).unwrap();
         m.commit(tx).unwrap();
         m.check_invariants();
     }
