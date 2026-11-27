@@ -607,6 +607,11 @@ impl EngineInner {
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Batch C review, finding 5: a checkpoint that ran before this step took the mutex
+        // moved the WAL mark; the volume rule is evaluated again under it.
+        if !requested && !self.checkpoint_due() {
+            return Step::Idle;
+        }
         let mark = self.checkpoint_wal_mark.load(RELAXED);
         match self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain) {
             Ok(()) => {

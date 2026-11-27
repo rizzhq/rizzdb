@@ -139,8 +139,16 @@ impl EngineInner {
         result
     }
 
-    /// [`Self::checkpoint`] with the checkpoint-run mutex held.
+    /// [`Self::checkpoint`] with the checkpoint-run mutex held (asserted in debug builds:
+    /// the mutex is held, by this caller since it is not reentrant).
     pub(crate) fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
+        debug_assert!(
+            matches!(
+                self.checkpoint_run.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "a checkpoint runs with the checkpoint-run mutex held"
+        );
         let capture = self.capture_checkpoint(kind)?;
         {
             let (mut manifest, _rank) = lock_manifest(&self.manifest);

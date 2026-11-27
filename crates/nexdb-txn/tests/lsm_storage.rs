@@ -1096,9 +1096,11 @@ fn a_failing_checkpoint_task_backs_off() {
 }
 
 /// Phase 30a item 11: an explicit checkpoint that runs between the checkpoint task's due
-/// check and its run, followed by a failed run of the task, is not undone: after the backoff
-/// the task runs no checkpoint while the WAL appended since the explicit one is below the
-/// threshold (the task restored a WAL mark it had loaded before the explicit checkpoint).
+/// check and its run is not undone: the task, whose run would fail, runs nothing (it evaluates
+/// the due check again under the checkpoint-run mutex, batch C review, finding 5), and after
+/// the backoff it runs no checkpoint while the WAL appended since the explicit one is below
+/// the threshold (before item 11 the task restored, after a failed run, a WAL mark it had
+/// loaded before the explicit checkpoint).
 #[test]
 fn a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark() {
     let clock = SimClock::new();
@@ -1130,10 +1132,10 @@ fn a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark() {
     let stats = e.lsm_stats();
     assert_eq!(
         (stats.task_checkpoints, stats.task_checkpoint_failures),
-        (0, 1),
-        "the task's run failed"
+        (0, 0),
+        "the task saw the explicit checkpoint and ran nothing"
     );
-    assert!(vfs.failed() > 0);
+    assert_eq!(vfs.failed(), 0);
     vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
     clock.advance(Duration::from_secs(1));
     for _ in 0..3 {
@@ -1142,8 +1144,45 @@ fn a_checkpoint_before_a_failed_task_run_keeps_its_wal_mark() {
     let stats = e.lsm_stats();
     assert_eq!(
         (stats.task_checkpoints, stats.task_checkpoint_failures),
-        (0, 1),
+        (0, 0),
         "no checkpoint below the threshold after the backoff"
+    );
+}
+
+/// Phase 30a item 11 (batch C review, finding 5): the checkpoint task re-evaluates its due
+/// check under the checkpoint-run mutex. An explicit checkpoint that runs between the task's
+/// first due check and its taking the mutex leaves less WAL than the threshold since, so the
+/// task runs no checkpoint.
+#[test]
+fn an_explicit_checkpoint_before_the_task_takes_the_mutex_makes_it_undue() {
+    let clock = SimClock::new();
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    cfg.lsm.checkpoint_wal_bytes = 4_096;
+    let e = Engine::create(Arc::new(SimVfs::new(28)), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    let start = e.wal_appended_bytes();
+    let mut k = 0;
+    while e.wal_appended_bytes() - start <= 4_096 {
+        insert(&e, t, k..k + 10); // the volume rule becomes due
+        k += 10;
+    }
+    let probed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let p = probed.clone();
+    e.set_checkpoint_step_probe(Some(Arc::new(move |e: &EngineInner| {
+        if !p.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            e.checkpoint().unwrap();
+            insert(e, t, 100_000..100_001); // a task checkpoint would be no no-op
+        }
+    })));
+    e.maintain();
+    assert!(probed.load(std::sync::atomic::Ordering::SeqCst));
+    let stats = e.lsm_stats();
+    assert_eq!(
+        (stats.task_checkpoints, stats.task_checkpoint_failures),
+        (0, 0),
+        "no task checkpoint below the threshold"
     );
 }
 
