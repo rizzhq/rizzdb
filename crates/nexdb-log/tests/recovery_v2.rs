@@ -728,6 +728,81 @@ fn stop_before_repersists_a_lagging_table_before_the_quarantine() {
 
 /// A failing record older than a durable component's replay point cannot be dropped: `StopBefore`
 /// fails as `Fail` does.
+/// Phase 30a item 4: a torn tail driven through `plan` → `replay` → `finish` without the
+/// re-persist is refused (`Unsupported`) before `finish` creates the next segment. Without the
+/// check, `finish` returned `Ok` and the next open failed with `WalCorrupted`: the torn
+/// segment the replay still needs was then followed by the fresh one.
+#[test]
+fn finish_refuses_a_torn_tail_its_manifest_does_not_cover() {
+    let b = FixtureBuilder::new(history().records)
+        .system_at(10)
+        .torn_tail(5);
+    let vfs = fixture(&b, 1);
+    let fs = shared(&vfs);
+    let segments = list_segments(&vfs).unwrap();
+    let mut plan = recovery::plan(&fs).unwrap();
+    let mut checkpointer = plan.checkpointer(fs.clone());
+    let mut target = FullStateTarget::open(&mut plan, &vfs).unwrap();
+    let leased = recovery::extend_lease_before_replay(&plan, &mut checkpointer, None).unwrap();
+    let replayed =
+        recovery::replay(&vfs, &mut plan, &mut target, InvalidRecordPolicy::Fail).unwrap();
+    assert!(replayed.torn_tail && replayed.replayed > 0, "{replayed:?}");
+    match recovery::finish(&fs, plan, &replayed, &mut checkpointer, 512, false, leased) {
+        Err(Error::Unsupported { message }) => assert!(message.contains("torn"), "{message}"),
+        Err(e) => panic!("expected Unsupported, got {e:?}"),
+        Ok(_) => {
+            let next = open(&vfs).map(|_| ());
+            panic!("finish returned Ok; the next open: {next:?}");
+        }
+    }
+    assert_eq!(list_segments(&vfs).unwrap(), segments, "no segment created");
+}
+
+/// Phase 30a item 4: a torn tail with nothing replayed, where the full-state driver's write is
+/// a no-op (every component already at the recovered point): the recovery succeeds and leaves
+/// a manifest this process made durable (a loaded one is not known durable).
+#[test]
+fn a_full_state_recovery_of_a_torn_tail_with_nothing_replayed_makes_its_manifest_durable() {
+    let fixture_case = fixture(
+        &FixtureBuilder::new(history().records)
+            .system_at(17)
+            .torn_tail(5),
+        1,
+    );
+    let empty = empty_database();
+    let first = list_segments(&empty).unwrap()[0].1.clone();
+    rewrite(&empty, &first, |data| {
+        nexdb_log::testing::patch_segment_format(data, 0);
+    });
+    for (case, vfs) in [("fixture at 17", fixture_case), ("empty database", empty)] {
+        let before = manifest_state(&shared(&vfs)).unwrap().1;
+        let r = nexdb_log::testing::recover_full_state(
+            &shared(&vfs),
+            512,
+            InvalidRecordPolicy::Fail,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(
+            r.report.torn_tail && r.report.replayed == 0,
+            "{case}: {:?}",
+            r.report
+        );
+        assert!(
+            r.checkpointer.is_durable(),
+            "{case}: the manifest is not durable"
+        );
+        assert_eq!(r.state, before, "{case}: the same state");
+        assert_eq!(
+            manifest_state(&shared(&vfs)).unwrap().1,
+            before,
+            "{case}: the newest manifest's state"
+        );
+        drop(r);
+        open(&vfs).unwrap_or_else(|e| panic!("{case}: reopen: {e:?}"));
+    }
+}
+
 #[test]
 fn stop_before_cannot_drop_a_record_a_component_holds() {
     let valid = with_record_19(vec![put(1, 9, 9, 0)]);
