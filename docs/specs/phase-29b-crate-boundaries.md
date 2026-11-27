@@ -256,7 +256,7 @@ blocks, repeated `impl` headers and re-export globs count as production).
 | 3 | Splits of `run.rs` and `manifest.rs` | Criterion 4 | 4 900 / +200 / 0 | 1 | Implemented | `83f3d95`, `7d351ec` |
 | 4 | Split of `lsm.rs` | Criterion 4 | 4 100 / +250 / 0 | 1 | Implemented | `ee4f204` (`count-lines.sh` fixes `a205156`) |
 | 5 | M2: cuts C1–C4, move C5 | Criterion 2 | 2 400 / +80 / +10 | 2, 4 | Implemented | `0bab2ae` (C1), `76cf20b`, `9aa3724` (C2), `929b74d` (C3), `27800a4` (C4), `b08ed1a` (doc cut), `252808e` (C5; MIR check pending the tool) |
-| 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Pending | |
+| 6 | Split of `index.rs` | Criterion 4 | 5 750 / +200 / 0 | 1 | Implemented | `29ab08f` (production), `ff2c632` (test modules); MIR equal for both |
 | 7 | M4: Q1–Q5; the single-crate checks | Criterion 3 | 900 / +50 / +30 | 1 | Pending | |
 | 8 | Probe lint → visibility; `Table.storage` private; ADR 0024 | Criterion 5 | 0 / +80 / −60 | 4 | Pending | |
 
