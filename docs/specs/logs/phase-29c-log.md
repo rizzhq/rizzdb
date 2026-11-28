@@ -11,6 +11,57 @@ checks only** until GitHub Actions starts jobs again (row 81).
   produced the foundation's contents, the cuts with their pins and the residue. It had not
   read ADRs 0008, 0016, 0022, 0029–0033; the review below did.
 
+### Item 1 (the "before" binary; B1; B2; B3), 2026-11-28
+
+- **The "before" binary (criterion 9).** Built at `79c9479` (the commit before B1), clean
+  tree, `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, with `cargo build --release -p nexdb-bench
+  --bin nexdb-experiment` (no features: no `verify`, so no `testing`; the runs print
+  `testing: off`), in the workspace's `target/release`, then copied out of the repository to
+  the session scratch directory as `29c-before/nexdb-experiment-79c9479` (sha256
+  `57e24175…f1db563f`). The scratch directory is not durable: at the phase close the binary
+  is rebuilt the same way from `79c9479` if it is gone (a `git worktree` is not needed:
+  `cargo build` at that commit). Runs: on the session host (4 CPUs, ext4 on `/dev/vda`, load
+  average below 1, nothing else running), five rounds, each round one of each in this order
+  (interleaved): `commit-disk --dir D --seconds 1 --paced-seconds 1` (D a fresh empty
+  directory per run), `latency --seconds 1 --rows 1000` (reference storage),
+  `latency --seconds 1 --rows 1000 --storage lsm --representations index`: the smoke scales
+  of `scripts/check-bench-plain.sh`. Figures (µs, or ns per mutation), min / median / max of
+  the five runs:
+
+  | Figure | min | median | max |
+  | --- | --- | --- | --- |
+  | commit-disk A W=1 `commit()` p50 | 143.0 | 166.0 | 190.1 |
+  | commit-disk A W=1 `commit()` p99 | 287.9 | 367.3 | 436.3 |
+  | commit-disk A W=1 section hold mean | 3.9 | 4.1 | 4.9 |
+  | commit-disk A W=16 `commit()` p50 | 682.2 | 709.4 | 791.7 |
+  | commit-disk A W=16 `commit()` p99 | 1 503.8 | 1 942.7 | 2 087.8 |
+  | commit-disk A W=16 section hold mean | 14.3 | 14.7 | 20.8 |
+  | commit-disk B (paced) `commit()` p50 | 225.4 | 255.0 | 281.1 |
+  | latency reference, single-row `commit()` p50 | 14.3 | 19.9 | 25.8 |
+  | latency reference, single-row `commit()` p99 | 47.5 | 63.2 | 89.4 |
+  | latency reference, `Commit` hold mean | 7.0 | 9.5 | 10.3 |
+  | latency reference, sync apply (ns per mutation) | 3 291.5 | 4 260.1 | 5 401.9 |
+  | latency lsm+index, single-row `commit()` p50 | 21.9 | 22.8 | 30.0 |
+  | latency lsm+index, single-row `commit()` p99 | 54.0 | 83.1 | 101.9 |
+  | latency lsm+index, `Commit` hold mean | 9.1 | 9.5 | 13.1 |
+  | latency lsm+index, sync apply (ns per mutation) | 3 918.6 | 4 240.2 | 5 890.4 |
+
+  The commit-disk figures are dominated by `fdatasync` on a virtual disk (the section hold
+  is the part the cross-crate calls can move); the after-run at the close uses the same
+  commands and the same extraction (A rows' `commit` p50/p99 and `section` mean, B's
+  `commit` p50; the latency run's `"single-row commit() call"` p50/p99, the `Commit` lock
+  line's `hold_mean` and `apply_ns_per_mutation`).
+- **B1, the new tests, written and run before the cut** (in `checked_vfs::tests`, debug,
+  `cargo nextest run -p nexdb-txn --lib`): (i)
+  `a_cross_check_inside_a_section_resets_the_rollover_state`: a WAL segment created and
+  header-synced in a section (armed), `enter_cross_check` entered and dropped, then
+  `sync_dir` in the same section: **flagged** today (debug: the violation panic; the counter
+  is 1). Entering and leaving the cross-check each reset the state. (ii)
+  `a_panic_after_arming_leaves_no_rollover_state`: a panic after arming, caught; no
+  violation counted; the next section's `sync_dir`: **flagged** (the unwind dropped the
+  guard, which reset the state). Both passed at `79c9479` plus the tests. Both assert the
+  release outcome too (counter 1, no panic); release was not run for them.
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
