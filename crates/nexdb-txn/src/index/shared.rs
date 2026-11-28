@@ -12,8 +12,6 @@ use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::{Arc, RwLock};
 
 use super::IndexRoot;
-#[cfg(doc)]
-use super::IndexWriter;
 
 impl HasLower for IndexRoot {
     fn lower(&self) -> Timestamp {
@@ -25,7 +23,7 @@ impl HasLower for IndexRoot {
 pub type BatchHook = Box<dyn FnMut(&[u64]) + Send>;
 
 /// What readers, the index task, GC and the writer share for one index.
-pub(crate) struct IndexShared {
+pub struct IndexShared {
     /// The index definition.
     pub def: IndexDef,
     /// Phase 24b: the definition's positions (columns and bands).
@@ -42,7 +40,7 @@ pub(crate) struct IndexShared {
     /// its `PruneHook`).
     #[cfg(feature = "testing")]
     pub prune_hook: std::sync::Mutex<Option<BatchHook>>,
-    /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
+    /// `IndexWriter::tables_bytes` at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
     pub tables_bytes: std::sync::atomic::AtomicU64,
     /// Per position: rows that entered its dirty set `D_p` since the index was registered or
@@ -116,7 +114,7 @@ impl IndexShared {
 
     /// Phase 24b (M5): the code a value of position `p`'s column has at `p`, its band if `p`
     /// is banded (borrowed when unbanded).
-    pub(crate) fn code_of<'v>(&self, p: usize, v: &'v Value) -> Cow<'v, Value> {
+    pub fn code_of<'v>(&self, p: usize, v: &'v Value) -> Cow<'v, Value> {
         match &self.positions[p].bands {
             None => Cow::Borrowed(v),
             Some(b) => Cow::Owned(b.band_value(v)),
@@ -125,7 +123,7 @@ impl IndexShared {
 
     /// Phase 24b (M5): the code of a stored row at position `p`: its column's value or band,
     /// the default's code for a row too short to hold the column (Phase 16).
-    pub(crate) fn row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
+    pub fn row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
         match row.values().get(self.positions[p].column.index()) {
             Some(v) => self.code_of(p, v),
             None => Cow::Borrowed(&self.default_codes[p]),
@@ -140,7 +138,7 @@ impl IndexShared {
     }
 
     /// The sum of per-position counters.
-    pub(crate) fn sum(counters: &[std::sync::atomic::AtomicU64]) -> u64 {
+    pub fn sum(counters: &[std::sync::atomic::AtomicU64]) -> u64 {
         counters
             .iter()
             .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))

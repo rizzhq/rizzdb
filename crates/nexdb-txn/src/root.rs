@@ -88,7 +88,7 @@ impl Lifecycle {
 /// Every published root. `Empty` (after a disconnect or a reset, and before the first attach)
 /// is never covered, so a failed generation's memory is released once its last reader drops
 /// it (ADR 0016 amendment 11).
-pub(crate) enum Root<T> {
+pub enum Root<T> {
     /// No data.
     Empty,
     /// A published state.
@@ -96,14 +96,14 @@ pub(crate) enum Root<T> {
 }
 
 /// The lower coverage bound a root answers from.
-pub(crate) trait HasLower {
+pub trait HasLower {
     /// Lowest answerable read timestamp of this root.
     fn lower(&self) -> Timestamp;
 }
 
 /// A covered root: a `Live` root, dereferencing to its state. Readers keep it for one `Txn`
 /// call only (an old generation lives at most as long as one query).
-pub(crate) struct LiveRoot<T>(Arc<Root<T>>);
+pub struct LiveRoot<T>(Arc<Root<T>>);
 
 impl<T> std::ops::Deref for LiveRoot<T> {
     type Target = T;
@@ -126,7 +126,7 @@ impl<T> LiveRoot<T> {
 
 /// The part of a representation's shared state that does not depend on its root type: what
 /// the commit section, the handover and forced queries coordinate on.
-pub(crate) struct RepControl {
+pub struct RepControl {
     /// Coverage upper bound; stored (Release) after the root it covers is published.
     pub applied: AtomicU64,
     /// [`Lifecycle`], Release/Acquire; stored through [`RepControl::set_lifecycle`] only.
@@ -216,7 +216,7 @@ impl RepControl {
 
 /// What readers, tasks and the writer share for one synchronous representation. Derefs to its
 /// [`RepControl`] (`applied`, `lifecycle`, `epoch`, `rebuilds`).
-pub(crate) struct RepShared<T> {
+pub struct RepShared<T> {
     /// The published root; [`Root::Empty`] until the first attach.
     pub root: RootCell<Root<T>>,
     ctl: RepControl,

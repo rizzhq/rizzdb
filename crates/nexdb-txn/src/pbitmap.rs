@@ -18,7 +18,7 @@ fn split(v: u64) -> (u64, u32) {
 
 /// Nodes and containers copied on write, cumulative (see [`PBitmap::copies`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CopyCounts {
+pub struct CopyCounts {
     /// `PMap` nodes copied.
     pub nodes: u64,
     /// Roaring containers (one-chunk `RoaringBitmap`s) copied.
@@ -27,7 +27,7 @@ pub(crate) struct CopyCounts {
 
 /// A persistent set of `u64`. Invariant: no chunk is empty.
 #[derive(Clone, Default)]
-pub(crate) struct PBitmap {
+pub struct PBitmap {
     chunks: PMap<u64, Arc<RoaringBitmap>>,
     len: u64,
     containers_copied: u64,
@@ -230,7 +230,7 @@ impl fmt::Debug for PBitmap {
 /// request's conditions, the set `X` of rows to recheck, and their differences. Invariant: no
 /// chunk is empty.
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct Candidates {
+pub struct Candidates {
     chunks: std::collections::BTreeMap<u64, RoaringBitmap>,
 }
 
