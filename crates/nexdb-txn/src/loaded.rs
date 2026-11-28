@@ -33,6 +33,7 @@ use nexdb_base::sync::Arc;
 /// start creates the states of representations created in the replayed tail.
 #[derive(Default)]
 pub struct RepStates {
+    /// Per index of the recovered catalog, its shared state.
     pub indexes: BTreeMap<IndexId, Arc<IndexShared>>,
     /// The engine's `SyncStats`.
     pub sync_stats: std::sync::Arc<SyncStats>,
@@ -43,6 +44,7 @@ pub struct RepStates {
 /// What the engine start receives from recovery (Phase 14 recovery step 7).
 #[derive(Default)]
 pub struct Recovered {
+    /// The representations' shared states, handed to the engine.
     pub states: RepStates,
     /// Loaded writers to attach (root → `Attached` → `applied = visible_ts`), each with its
     /// entry in the manifest now current (`replay_wal = 0`; the epoch is set at the attach).
@@ -74,6 +76,7 @@ enum Writer {
 
 /// One representation loaded from its kind 5 entry (recovery step 2).
 pub struct LoadedRep {
+    /// The representation's table.
     pub table: TableId,
     /// The entry's `replay_from`: only records above it are applied.
     pub replay_from: Timestamp,
@@ -86,20 +89,30 @@ pub struct LoadedRep {
 
 /// A loaded writer after the end of replay, ready for the re-persist and the attach.
 pub struct Ready {
+    /// The representation's manifest key.
     pub key: RepKey,
+    /// Its table.
     pub table: TableId,
+    /// The loaded entry's `replay_from`.
     pub replay_from: Timestamp,
+    /// Replayed a mutation of its table (re-persist: `Write`, else `Raise`).
     pub replayed: bool,
+    /// The settled writer, to attach.
     pub writer: Box<dyn SyncWriter>,
 }
 
 /// What the derived steps record for the report.
 #[derive(Default)]
 pub struct DerivedReport {
+    /// The representations rebuilt instead of loaded, each with its reason.
     pub rebuilt: Vec<(RepKey, String)>,
+    /// Bytes of the representation files read.
     pub bytes_read: u64,
+    /// Rows the end-of-replay settles read.
     pub settle_rows: u64,
+    /// Time spent loading the files (measurement).
     pub load_nanos: u64,
+    /// Time spent in the settles (measurement).
     pub settle_nanos: u64,
 }
 

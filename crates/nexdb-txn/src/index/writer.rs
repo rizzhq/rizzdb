@@ -170,7 +170,7 @@ impl IndexWriter {
             let chunk = cursor.next_rows(work_batch)?;
             for (id, _, row) in &chunk.rows {
                 // Phase 24b: one row read for every position (M5: their codes or bands).
-                writer.load(id.sequence, row);
+                writer.load_inner(id.sequence, row);
                 bump(&writer.stats.build_rows_read, 1);
             }
             if !chunk.more {
@@ -225,7 +225,7 @@ impl IndexWriter {
 
     /// The build's row `seq` (Phase 24b: one row read for every position) at `Tb`: an exact
     /// bit per position, not dirty.
-    pub fn load(&mut self, seq: u64, row: &Row) {
+    fn load_inner(&mut self, seq: u64, row: &Row) {
         let shared = Arc::clone(&self.shared);
         for p in 0..self.positions.len() {
             let before = self.row_expected(p, seq);
@@ -413,7 +413,7 @@ impl IndexWriter {
     /// below and above its timestamp; a row in D is applied as before, so the prune's keep-set
     /// rules are unchanged (Invariant 1: index reads stay exact at every covered snapshot). A
     /// skip of the second kind counts one [`IndexShared::unchanged_skips`] (attached writer only). Only the live
-    /// writer applies it: [`Self::replay_exact`] uses step 1 only (a loaded writer's D is the
+    /// writer applies it: [`Self::replay_exact_inner`] uses step 1 only (a loaded writer's D is the
     /// file's, and its unresolved latest values never equal).
     ///
     /// Phase 24b: per position `p` (its code, its D, its counter `unchanged_skips[p]`); a
@@ -474,7 +474,7 @@ impl IndexWriter {
     ///
     /// Phase 24b: per position, each first testing whether the mutation names its column
     /// (review round 1 H2: a patch of another column leaves the position untouched).
-    pub fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
+    fn replay_exact_inner(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let table = self.table;
         let mut first = true;
@@ -499,7 +499,7 @@ impl IndexWriter {
         Ok(())
     }
 
-    /// [`Self::replay_exact`] of mutation `m` (which names `p`'s column) at position `p`.
+    /// [`Self::replay_exact_inner`] of mutation `m` (which names `p`'s column) at position `p`.
     fn replay_position(
         &mut self,
         p: usize,
@@ -564,7 +564,7 @@ impl IndexWriter {
     ///
     /// Phase 24b: per position ([`Self::settle_position`]), then the index-wide `lower` and
     /// `rows`; the report sums the positions'.
-    pub fn settle_loaded<R: RowSource + ?Sized>(
+    fn settle_loaded_inner<R: RowSource + ?Sized>(
         &mut self,
         authority: &R,
         visible_ts: Timestamp,
@@ -584,7 +584,7 @@ impl IndexWriter {
         Ok(total)
     }
 
-    /// [`Self::settle_loaded`] at position `p` (its D, codes and latest values).
+    /// [`Self::settle_loaded_inner`] at position `p` (its D, codes and latest values).
     fn settle_position<R: RowSource + ?Sized>(
         &mut self,
         p: usize,
@@ -736,6 +736,42 @@ impl IndexWriter {
         lower: Timestamp,
     ) -> Self {
         Self::new(shared, stats, table, limit, lower)
+    }
+
+    /// The build's row `seq` at `Tb` (the build's own load, for the tests and the loom
+    /// models that build a writer by hand; review of items 4-5, finding 8: production calls
+    /// it only inside this module).
+    #[cfg_attr(not(loom), allow(dead_code))] // the loom models
+    pub fn load(&mut self, seq: u64, row: &Row) {
+        self.load_inner(seq, row);
+    }
+
+    /// A replay-exact apply of commit `c` (the loaded writer's apply, for the tests that
+    /// replay into a writer directly).
+    ///
+    /// # Errors
+    ///
+    /// As the loaded writer's replay: the code limit.
+    #[cfg(not(loom))]
+    pub fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
+        self.replay_exact_inner(c, images)
+    }
+
+    /// The end-of-replay settle (the loaded writer's, for the tests that settle a writer
+    /// directly).
+    ///
+    /// # Errors
+    ///
+    /// The authority's read errors.
+    #[cfg(not(loom))]
+    pub fn settle_loaded<R: RowSource + ?Sized>(
+        &mut self,
+        authority: &R,
+        visible_ts: Timestamp,
+        work_batch: usize,
+        path: SettlePath,
+    ) -> Result<Settled> {
+        self.settle_loaded_inner(authority, visible_ts, work_batch, path)
     }
 
     /// The writer's state per position, in the definition's order.
@@ -910,7 +946,9 @@ impl LoadedIndexWriter {
     #[cfg_attr(not(test), allow(dead_code))] // tests
     pub fn apply_replay(&mut self, record: &Record) -> Result<()> {
         match record {
-            Record::Commit(c) => self.writer.replay_exact(c, &vec![None; c.mutations.len()]),
+            Record::Commit(c) => self
+                .writer
+                .replay_exact_inner(c, &vec![None; c.mutations.len()]),
             Record::Catalog(_) => Ok(()),
         }
     }
@@ -926,7 +964,7 @@ impl LoadedIndexWriter {
         record: &CommitRecord,
         images: &[Option<Row>],
     ) -> Result<()> {
-        self.writer.replay_exact(record, images)
+        self.writer.replay_exact_inner(record, images)
     }
 
     /// The end-of-replay step of a loaded index (Phase 14 recovery step 4, decision 9): the
@@ -953,7 +991,7 @@ impl LoadedIndexWriter {
     ) -> Result<(IndexWriter, Settled)> {
         let settled = self
             .writer
-            .settle_loaded(authority, visible_ts, work_batch, path)?;
+            .settle_loaded_inner(authority, visible_ts, work_batch, path)?;
         Ok((self.writer, settled))
     }
 }
