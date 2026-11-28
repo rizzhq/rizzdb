@@ -16,6 +16,7 @@ mod backup;
 mod batch_stream;
 mod build;
 mod catalog;
+mod cell;
 mod checked_vfs;
 mod checkpoint_capture;
 mod chunked;
@@ -81,6 +82,7 @@ pub use config::{EngineConfig, PinPolicy, RetentionBudget, WalPreallocation};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use facets::{BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
 pub use index::IndexStats;
+pub use locks::WaitHistogram;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
 pub use nexdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
@@ -99,7 +101,7 @@ pub use root::Lifecycle;
 pub use root::Lifecycle as SyncLifecycle;
 pub use storage::LsmStats;
 pub use stream::{Published, Subscription};
-pub use synchronous::{SyncStats, WaitHistogram};
+pub use synchronous::SyncStats;
 #[cfg(feature = "testing")]
 pub use table::SinkCalls;
 pub(crate) use table::Table;
@@ -119,6 +121,7 @@ pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 
 use crate::catalog::CatalogSnapshot;
+use crate::stream::publish_to;
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
 pub(crate) struct CommitSection {
@@ -167,21 +170,17 @@ impl CommitSection {
     }
 }
 
-/// Pushes `record` to every subscription, dropping the disconnected and cancelled ones (the
-/// commit section's publication; also driven by the handover loom model).
-pub(crate) fn publish_to(
-    subscriptions: &mut Vec<std::sync::Arc<Subscription>>,
-    record: &Record,
-    images: &[Option<nexdb_core::Row>],
-) {
-    if subscriptions.is_empty() {
-        return;
+/// Sets the engine's poisoned flag if dropped while unwinding: wraps the authority apply and
+/// the publication (ADR 0016: only an authority failure poisons; the std commit mutex is
+/// poisoned by the same unwind).
+pub(crate) struct PoisonOnUnwind<'a>(pub &'a AtomicBool);
+
+impl Drop for PoisonOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
     }
-    let record = std::sync::Arc::new(stream::Published {
-        record: record.clone(),
-        images: images.to_vec(),
-    });
-    subscriptions.retain(|s| s.push(record.clone()));
 }
 
 /// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag

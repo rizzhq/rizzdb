@@ -13,6 +13,7 @@
 //! (debug builds) that the commit section never calls them (Phase 10 spec, "Key uniqueness
 //! outside the commit section").
 
+use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -307,6 +308,25 @@ pub(crate) fn bucket(d: Duration) -> usize {
     let micros = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let b = 64 - micros.leading_zeros() as usize;
     b.min(BUCKETS - 1)
+}
+
+/// A log2 histogram of durations (bucket `i > 0` counts `[2^(i-1), 2^i)` µs, as the lock
+/// statistics).
+#[derive(Debug, Default)]
+pub struct WaitHistogram {
+    buckets: [StdAtomicU64; crate::locks::BUCKETS],
+}
+
+impl WaitHistogram {
+    /// Records one duration.
+    pub(crate) fn record(&self, d: std::time::Duration) {
+        self.buckets[crate::locks::bucket(d)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The counts per bucket.
+    pub fn counts(&self) -> [u64; crate::locks::BUCKETS] {
+        std::array::from_fn(|i| self.buckets[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// Counters of one class and stripe, on their own cache lines. `repr(C)` keeps the totals,

@@ -35,9 +35,9 @@ use nexdb_lsm::Tree;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
+use crate::locks::WaitHistogram;
 use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::sync::{Condvar, Mutex};
-use crate::synchronous::WaitHistogram;
 use crate::table::{LsmStorage, Table};
 use crate::{EngineInner, locks};
 
