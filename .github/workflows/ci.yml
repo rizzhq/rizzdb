@@ -87,7 +87,7 @@ jobs:
       # accepted.
       - name: single-crate checks
         run: |
-          for p in nexdb-log nexdb-lsm nexdb-txn nexdb-model; do
+          for p in nexdb-base nexdb-log nexdb-lsm nexdb-txn nexdb-model; do
             cargo check -p "$p" --all-targets
           done
 
