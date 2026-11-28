@@ -313,6 +313,82 @@ fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
     );
 }
 
+/// Review of 29c item 3, finding 1 (B13's fixed point): the facet and bitmap-scan reads
+/// (`facet_counts_filtered`, `bitmap_scan` with a failing recheck and with a failing fetch from
+/// the store, `facet_candidates`) return the injected error and leave the index scan counters
+/// (`index_scans`, `candidates`, `rechecked`, `false_positives`) unchanged: the transaction
+/// counts after the read. Once the fault is gone the same four calls answer and count.
+#[test]
+fn failed_facet_reads_count_no_index_scan() {
+    use nexdb_txn::{BitmapScan, FacetRequest, FacetSelect};
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = setup();
+    let (e, f) = (&s.engine, s.faulty);
+    let (i, _) = e.create_index("i", f, ColumnId::new(1)).unwrap();
+    for _ in 0..16 {
+        if e.index_lifecycle(i) == Some(Lifecycle::Attached) {
+            break;
+        }
+        e.maintain();
+    }
+    assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
+    // Row 0 moves from v = 0 to v = 5: dirty, a candidate of both values (rechecked).
+    let mut tx = e.begin();
+    tx.update(f, s.faulty_ids[0], row(0, 5)).unwrap();
+    tx.commit().unwrap();
+    let counts = FacetRequest {
+        table: f,
+        filters: vec![],
+        selections: vec![],
+        counts: vec![i.into()],
+    };
+    let scan = |v: i64| BitmapScan {
+        table: f,
+        conds: vec![FacetSelect::new(i, 0, vec![Value::Int64(v)])],
+    };
+    let stats = || {
+        let st = e.index_stats();
+        [
+            st.index_scans.load(Relaxed),
+            st.candidates.load(Relaxed),
+            st.rechecked.load(Relaxed),
+            st.false_positives.load(Relaxed),
+        ]
+    };
+    let calls = |tx: &nexdb_txn::Txn<'_>| {
+        [
+            tx.facet_counts_filtered(&counts).map(drop),
+            // v = 0: only the dirty row 0, whose recheck reads.
+            tx.bitmap_scan(&scan(0), &[ColumnId::ZERO]).map(drop),
+            // v = 2: the clean row 2 only, no recheck; the fetch of its values reads.
+            tx.bitmap_scan(&scan(2), &[ColumnId::ZERO]).map(drop),
+            tx.facet_candidates(&counts, &[ColumnId::new(1)]).map(drop),
+        ]
+    };
+    s.faults.fail_reads(true);
+    let tx = e.begin_read_only();
+    let (before, failures) = (stats(), s.faults.failures());
+    let fetches = e.index_stats().store_fetches.load(Relaxed);
+    for (n, got) in calls(&tx).into_iter().enumerate() {
+        assert!(is_injected(&got.unwrap_err()), "call {n}");
+    }
+    assert_eq!(s.faults.failures(), failures + 4, "one failing read each");
+    assert_eq!(
+        e.index_stats().store_fetches.load(Relaxed),
+        fetches + 1,
+        "the v = 2 scan failed in the fetch from the store"
+    );
+    assert_eq!(stats(), before, "a failed read counts no index scan");
+    assert!(!e.poisoned());
+    drop(tx);
+    s.faults.fail_reads(false);
+    let tx = e.begin_read_only();
+    for (n, got) in calls(&tx).into_iter().enumerate() {
+        got.unwrap_or_else(|err| panic!("call {n}: {err:?}"));
+    }
+    assert_eq!(stats()[0], before[0] + 4, "each read counts one index scan");
+}
+
 /// `Txn::commit`'s `prepare` fails before the commit mutex: nothing is written (no
 /// timestamp is used, no row of either table is visible, the WAL holds nothing after a reopen),
 /// nothing is poisoned, and the same transaction succeeds when retried.
