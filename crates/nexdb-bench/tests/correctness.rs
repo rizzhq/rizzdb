@@ -11,10 +11,11 @@ use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, ThreadExecutor};
 
 /// The coverage a run must reach. The run lasts until it does (capped), because how much a
-/// 3 s debug run gets done depends on the machine and on the tests running beside it.
+/// 3 s debug run gets done depends on the machine and on the tests running beside it. A
+/// checkpoint follows 500 commits (`checkpoint_after_commits`), so `checkpoints >= 1` also
+/// bounds the commits.
 fn covered(c: &Counters) -> bool {
-    c.commits.load(Relaxed) >= 100
-        && c.observations.load(Relaxed) >= 150
+    c.observations.load(Relaxed) >= 150
         && c.columns_answered.load(Relaxed) >= 10
         && c.index_answered.load(Relaxed) >= 10
         && c.historical.load(Relaxed) >= 10
