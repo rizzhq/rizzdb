@@ -41,7 +41,7 @@ pub(crate) struct IndexShared {
     /// the batch's row sequences (Phase 29c, B9: it names no engine type; the engine wraps
     /// its `PruneHook`).
     #[cfg(feature = "testing")]
-    pub(super) prune_hook: std::sync::Mutex<Option<BatchHook>>,
+    pub prune_hook: std::sync::Mutex<Option<BatchHook>>,
     /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
     pub tables_bytes: std::sync::atomic::AtomicU64,
@@ -130,6 +130,13 @@ impl IndexShared {
             Some(v) => self.code_of(p, v),
             None => Cow::Borrowed(&self.default_codes[p]),
         }
+    }
+
+    /// **Test support** (Phase 29c, B16): [`Self::row_code`].
+    #[cfg(feature = "testing")]
+    #[cfg_attr(not(test), allow(dead_code))] // tests and loom models
+    pub fn test_row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
+        self.row_code(p, row)
     }
 
     /// The sum of per-position counters.

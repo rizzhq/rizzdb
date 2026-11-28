@@ -161,7 +161,7 @@ impl Model {
             .reader
             .get(ts, RowId::new(0))
             .expect("the reference authority never fails a read")
-            .map(|row| self.shared.row_code(p, &row).into_owned())
+            .map(|row| self.shared.test_row_code(p, &row).into_owned())
     }
 }
 
@@ -243,7 +243,7 @@ pub(crate) fn setup_with(
     let shared = Arc::new(IndexShared::new(def, defaults));
     let locks = LockStats::default();
     let index_stats = std::sync::Arc::<IndexStats>::default();
-    let mut writer = IndexWriter::new(
+    let mut writer = IndexWriter::for_tests(
         shared.clone(),
         index_stats.clone(),
         T,

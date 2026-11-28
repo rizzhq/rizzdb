@@ -140,7 +140,7 @@ const NONE: u32 = u32::MAX;
 /// [`IndexWriter::settle`]; [`ValueCodes`] never hands it out.
 const UNKNOWN: u32 = u32::MAX - 1;
 /// Rows per page of [`LatestValues`].
-pub(super) const PAGE: usize = 4_096;
+const PAGE: usize = 4_096;
 
 /// `RowId.sequence` → code of the row's latest value, in fixed pages of 4 096 (4 B per row;
 /// the commit section never reallocates row data: a new page adds one entry to the page map).
@@ -152,7 +152,7 @@ pub(super) const PAGE: usize = 4_096;
 /// item 4, L2).
 #[derive(Default)]
 pub(crate) struct LatestValues {
-    pub(super) pages: BTreeMap<u64, Box<[u32]>>,
+    pages: BTreeMap<u64, Box<[u32]>>,
     /// Rows with a known latest value (neither `NONE` nor `UNKNOWN`).
     rows: u64,
 }
@@ -216,5 +216,15 @@ impl LatestValues {
     /// Heap bytes: the pages and the page map (about 32 bytes per entry).
     pub fn heap_bytes(&self) -> usize {
         self.pages.len() * (PAGE * 4 + 32)
+    }
+
+    /// **Test support** (Phase 29c, B16): one past the last row of the highest page (0 with no
+    /// page), a bound for walking every row the table may hold.
+    #[cfg(feature = "testing")]
+    pub fn page_bound(&self) -> u64 {
+        self.pages
+            .keys()
+            .next_back()
+            .map_or(0, |page| (page + 1) * PAGE as u64)
     }
 }

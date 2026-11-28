@@ -78,7 +78,7 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
     let shared = shared(e);
     for p in 0..shared.positions.len() {
         for (id, row) in &committed {
-            let value = &*shared.row_code(p, row);
+            let value = &*shared.test_row_code(p, row);
             assert!(
                 root.position(p)
                     .bitmaps
@@ -92,7 +92,7 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
             for seq in bits.iter().filter(|s| !root.position(p).dirty.contains(*s)) {
                 let row = committed.get(&RowId::new(seq));
                 assert!(
-                    row.is_some_and(|r| *shared.row_code(p, r) == *value),
+                    row.is_some_and(|r| *shared.test_row_code(p, r) == *value),
                     "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
                 );
             }
@@ -126,40 +126,43 @@ fn check_writer(e: &Engine) {
     for p in 0..positions {
         let rows: BTreeMap<u64, Value> = all
             .iter()
-            .map(|(id, row)| (id.sequence, shared(e).row_code(p, row).into_owned()))
+            .map(|(id, row)| (id.sequence, shared(e).test_row_code(p, row).into_owned()))
             .collect();
         with_writer(e, |w| {
             let max = rows.keys().max().copied().unwrap_or(0) + 64;
             for seq in 0..max {
                 assert_eq!(
-                    w.positions[p]
-                        .latest
+                    w.positions()[p]
+                        .latest()
                         .get(seq)
-                        .map(|c| w.positions[p].codes.value(c).clone()),
+                        .map(|c| w.positions()[p].codes().value(c).clone()),
                     rows.get(&seq).cloned(),
                     "latest of {seq}"
                 );
             }
-            assert_eq!(w.positions[p].latest.rows(), rows.len() as u64);
-            assert_eq!(w.root.rows, rows.len() as u64);
-            let dirty: Vec<u64> = w.positions[p].dirty_since.keys().copied().collect();
+            assert_eq!(w.positions()[p].latest().rows(), rows.len() as u64);
+            assert_eq!(w.root().rows, rows.len() as u64);
+            let dirty: Vec<u64> = w.positions()[p].dirty_since().keys().copied().collect();
             assert_eq!(
                 dirty,
-                w.positions[p]
-                    .dirty_values
+                w.positions()[p]
+                    .dirty_values()
                     .keys()
                     .copied()
                     .collect::<Vec<_>>()
             );
-            assert_eq!(dirty, w.root.positions[p].dirty.iter().collect::<Vec<_>>());
-            let by_ts: BTreeSet<(Timestamp, u64)> = w.positions[p]
-                .dirty_since
+            assert_eq!(
+                dirty,
+                w.root().positions[p].dirty.iter().collect::<Vec<_>>()
+            );
+            let by_ts: BTreeSet<(Timestamp, u64)> = w.positions()[p]
+                .dirty_since()
                 .iter()
                 .map(|(s, t)| (*t, *s))
                 .collect();
             assert_eq!(
                 by_ts,
-                w.root.positions[p]
+                w.root().positions[p]
                     .dirty_by_ts
                     .iter()
                     .map(|(k, ())| *k)
@@ -282,7 +285,7 @@ fn per_row_prune_matches_p0_dirty_set() {
                 _ => {
                     let horizon = e.horizons().version;
                     let before: BTreeMap<u64, Timestamp> =
-                        with_writer(&e, |w| w.positions[0].dirty_since.clone());
+                        with_writer(&e, |w| w.positions()[0].dirty_since().clone());
                     let visible = e.visible_ts();
                     prune_pass(&e, horizon, || {
                         for pin in &pins {
@@ -309,7 +312,7 @@ fn per_row_prune_matches_p0_dirty_set() {
                         })
                         .collect();
                     assert_eq!(
-                        with_writer(&e, |w| w.positions[0].dirty_since.clone()),
+                        with_writer(&e, |w| w.positions()[0].dirty_since().clone()),
                         expected,
                         "seed {seed}"
                     );
@@ -362,10 +365,10 @@ fn a_row_changed_after_its_keep_set_is_skipped() {
     assert_eq!(done.codes, 0, "skipped: no code handled");
     assert_eq!(e.index_stats.prune_rows_skipped.load(StdRelaxed), 1);
     with_writer(&e, |w| {
-        assert!(w.root.positions[0].dirty.contains(seqs[0]), "still dirty");
+        assert!(w.root().positions[0].dirty.contains(seqs[0]), "still dirty");
         for cat in 0..3 {
             assert!(
-                w.root
+                w.root()
                     .position(0)
                     .bitmaps
                     .get(&Value::Int64(cat))
@@ -415,7 +418,7 @@ fn a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code() {
         w.install_prune(0, horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
     });
     assert_eq!(done.codes, 1, "code 0 (11) kept");
-    assert!(cursor.in_row.is_some(), "split inside the row");
+    assert!(cursor.in_row(), "split inside the row");
     let reclaimed = Keeps {
         captured: keeps.captured,
         pruned_at: keeps.pruned_at,
@@ -428,17 +431,22 @@ fn a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code() {
     assert_eq!(done.codes, 1, "code 1 (10) removed");
     with_writer(&e, |w| {
         assert!(
-            w.root.positions[0].dirty.contains(seq),
+            w.root().positions[0].dirty.contains(seq),
             "11 is not in the last keep-set"
         );
         assert!(
-            w.root
+            w.root()
                 .position(0)
                 .bitmaps
                 .get(&Value::Int64(11))
                 .is_some_and(|b| b.contains(seq))
         );
-        assert!(w.root.positions[0].bitmaps.get(&Value::Int64(10)).is_none());
+        assert!(
+            w.root().positions[0]
+                .bitmaps
+                .get(&Value::Int64(10))
+                .is_none()
+        );
     });
     // The next pass, with the real keep-sets, settles the row.
     prune_pass(&e, e.visible_ts(), || {});
@@ -485,7 +493,7 @@ fn hot_row(work_batch: usize, values: i64, companions: bool) -> u64 {
         installs += 1;
         let root = s.rep.covered(&e.locks, e.visible_ts()).unwrap();
         let left = with_writer(&e, |w| {
-            w.positions[0].dirty_values.get(&0).map(BTreeSet::len)
+            w.positions()[0].dirty_values().get(&0).map(BTreeSet::len)
         });
         assert_eq!(
             root.position(0).dirty.contains(0),
@@ -841,7 +849,7 @@ fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) 
                 .unwrap_or_else(|| e.visible_ts());
             prune_pass(&e, horizon, || {});
             let after: BTreeSet<u64> = with_writer(&e, |w| {
-                w.positions[0].dirty_values.keys().copied().collect()
+                w.positions()[0].dirty_values().keys().copied().collect()
             });
             assert!(
                 after.iter().all(|seq| d.contains_key(seq)),
@@ -859,7 +867,7 @@ fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) 
             d.retain(|seq, _| after.contains(seq));
         }
         let dirty: BTreeSet<u64> = with_writer(&e, |w| {
-            w.positions[0].dirty_values.keys().copied().collect()
+            w.positions()[0].dirty_values().keys().copied().collect()
         });
         assert_eq!(
             dirty,
@@ -1074,7 +1082,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
             // Item 4c: every position is pruned, each by its own batch and keep-sets.
             for p in 0..2 {
                 let after: BTreeSet<u64> = with_writer(&e, |w| {
-                    w.positions[p].dirty_values.keys().copied().collect()
+                    w.positions()[p].dirty_values().keys().copied().collect()
                 });
                 assert!(
                     after.iter().all(|seq| d[p].contains_key(seq)),
@@ -1095,7 +1103,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
         }
         for p in 0..2 {
             let dirty: BTreeSet<u64> = with_writer(&e, |w| {
-                w.positions[p].dirty_values.keys().copied().collect()
+                w.positions()[p].dirty_values().keys().copied().collect()
             });
             assert_eq!(
                 dirty,
@@ -1104,7 +1112,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
             );
             // D_p's order: each row at its newest applied change.
             let since: BTreeMap<u64, Timestamp> =
-                with_writer(&e, |w| w.positions[p].dirty_since.clone());
+                with_writer(&e, |w| w.positions()[p].dirty_since().clone());
             assert_eq!(since, d[p], "{storage:?} seed {seed}: dirty_since of D_{p}");
         }
         let (ins, sk) = by_position(&e);
@@ -1197,9 +1205,9 @@ fn prunes_run_per_position_with_their_own_trigger() {
     }
     let lens = |e: &Engine| {
         with_writer(e, |w| {
-            w.positions
+            w.positions()
                 .iter()
-                .map(|p| p.dirty_values.len())
+                .map(|p| p.dirty_values().len())
                 .collect::<Vec<_>>()
         })
     };
@@ -1324,21 +1332,21 @@ fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
     let at_price = |e: &Engine| {
         with_writer(e, |w| {
             (
-                w.positions[price].dirty_since.get(&seq).copied(),
-                w.root.positions[price]
+                w.positions()[price].dirty_since().get(&seq).copied(),
+                w.root().positions[price]
                     .dirty_by_ts
                     .iter()
                     .map(|(k, ())| *k)
                     .collect::<Vec<_>>(),
-                w.positions[price].dirty_values.get(&seq).cloned(),
+                w.positions()[price].dirty_values().get(&seq).cloned(),
             )
         })
     };
     let dirty_lens = |e: &Engine| {
         with_writer(e, |w| {
-            w.positions
+            w.positions()
                 .iter()
-                .map(|p| p.dirty_values.len())
+                .map(|p| p.dirty_values().len())
                 .collect::<Vec<_>>()
         })
     };
@@ -1394,7 +1402,7 @@ fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
         let price_state = |w: &IndexWriter| {
             (
                 w.image_at(price, 64),
-                w.positions[price].dirty_since.clone(),
+                w.positions()[price].dirty_since().clone(),
             )
         };
         let before = price_state(w);
@@ -1464,7 +1472,7 @@ fn two_positions_replay_and_settle_equal_a_fresh_build() {
         let w: &mut IndexWriter = w.index_writer().unwrap();
         std::mem::replace(
             w,
-            IndexWriter::new(shared(e), e.index_stats.clone(), T, 1, at),
+            IndexWriter::for_tests(shared(e), e.index_stats.clone(), T, 1, at),
         )
     };
     let tb = e.visible_ts();
@@ -1632,7 +1640,7 @@ fn a_handover_build_equals_a_replay_of_the_whole_log() {
             rows_read + live,
             "{storage:?}: one row read per live row"
         );
-        let mut replayed = IndexWriter::new(
+        let mut replayed = IndexWriter::for_tests(
             shared(&e),
             e.index_stats.clone(),
             T,
@@ -1743,9 +1751,9 @@ fn multi_column_and_banded_index_files_load_at_open() {
     let m = persisted(&e, "flushing");
     assert!(
         with_writer(&e, |w| w
-            .positions
+            .positions()
             .iter()
-            .all(|p| !p.dirty_values.is_empty())),
+            .all(|p| !p.dirty_values().is_empty())),
         "rows of D at both positions in the file"
     );
     drop(pin);
@@ -2120,8 +2128,8 @@ fn unchanged_puts_leave_the_dirty_set_alone() {
     assert_eq!(counts(&e), (1, i0 + 1, s0 + 1));
     let since = |e: &Engine| {
         with_writer(e, |w| {
-            w.positions[0]
-                .dirty_since
+            w.positions()[0]
+                .dirty_since()
                 .values()
                 .copied()
                 .collect::<Vec<_>>()
@@ -2553,15 +2561,10 @@ fn the_global_bit_count_catches_an_extra_bit_in_a_large_index() {
     }
     let ts = put(&e, 1, 1_000);
     with_writer(&e, |w| {
-        assert!(w.root.positions[0].bitmaps.len() > ROW_CHECK_VALUES);
-        assert_eq!(w.positions[0].bits, w.positions[0].expected_bits);
-        // Row 0 (clean, value 0) gains a bit for value 5 behind the writer's back.
-        insert_bit(
-            &mut position_mut(&mut w.root.positions, 0).bitmaps,
-            &Value::Int64(5),
-            0,
-        );
-        w.positions[0].bits += 1;
+        assert!(w.root().positions[0].bitmaps.len() > ROW_CHECK_VALUES);
+        assert_eq!(w.positions()[0].bits(), w.positions()[0].expected_bits());
+        // Row 0 (clean, value 0) gains a bit for value 5 behind the writer's back, counted.
+        w.insert_stray_bit(0, &Value::Int64(5), 0, true);
         // Touching row 1 (its row check alone cannot see row 0) trips the global count.
         let m = RowMutation {
             table: T,
@@ -2584,13 +2587,7 @@ fn the_freshness_check_reports_a_flipped_bit() {
     }
     attach(&e);
     assert_eq!(e.check_bitmap_index_fresh(I), Ok(()));
-    with_writer(&e, |w| {
-        insert_bit(
-            &mut position_mut(&mut w.root.positions, 0).bitmaps,
-            &Value::Int64(2),
-            0,
-        );
-    });
+    with_writer(&e, |w| w.insert_stray_bit(0, &Value::Int64(2), 0, false));
     let err = e.check_bitmap_index_fresh(I).unwrap_err();
     assert!(err.contains("index 0 position 0"), "{err}");
     assert!(err.contains("differs from a fresh build"), "{err}");

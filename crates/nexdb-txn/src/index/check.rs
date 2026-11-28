@@ -16,41 +16,14 @@ use crate::repr::RepId;
 #[cfg(feature = "testing")]
 use super::IndexRoot;
 use super::IndexWriter;
-#[cfg(all(test, not(loom)))]
-use super::LoadedIndexWriter;
 #[cfg(feature = "testing")]
-use super::{IndexBuild, PAGE, insert_bit, position_mut};
-
-#[cfg(all(test, not(loom)))]
-impl LoadedIndexWriter {
-    /// [`IndexWriter::image`].
-    pub(crate) fn image(&self, upto: u64) -> WriterImage {
-        self.writer.image(upto)
-    }
-
-    /// [`IndexWriter::check_rules`].
-    pub(crate) fn check_rules(&self, upto: u64) {
-        self.writer.check_rules(upto);
-    }
-
-    /// [`IndexWriter::image_at`].
-    pub(crate) fn writer_image_at(&self, p: usize, upto: u64) -> WriterImage {
-        self.writer.image_at(p, upto)
-    }
-
-    /// Lowers the code limit (L3 tests: the settle's first new value exceeds it).
-    pub(crate) fn set_code_limit(&mut self, limit: u32) {
-        for p in &mut self.writer.positions {
-            p.codes.limit = limit;
-        }
-    }
-}
+use super::{IndexBuild, insert_bit, position_mut};
 
 /// A writer's state by value, comparable across writers whose codes differ (tests, and the
 /// crash loop's loaded-equals-fresh-build check, Phase 24b item 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(feature = "testing")]
-pub(crate) struct WriterImage {
+pub struct WriterImage {
     /// Value → row sequences with its bit.
     pub bitmaps: BTreeMap<Value, Vec<u64>>,
     /// D.
@@ -67,10 +40,11 @@ pub(crate) struct WriterImage {
     pub rows: u64,
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(feature = "testing", not(loom)))]
+#[cfg_attr(not(test), allow(dead_code))] // tests
 impl IndexWriter {
     /// The writer's state by value at position 0, for rows below `upto`.
-    pub(crate) fn image(&self, upto: u64) -> WriterImage {
+    pub fn image(&self, upto: u64) -> WriterImage {
         self.image_at(0, upto)
     }
 }
@@ -78,23 +52,21 @@ impl IndexWriter {
 impl IndexWriter {
     /// The writer's state by value at position `p` (Phase 24b), for rows below `upto`.
     #[cfg(feature = "testing")]
-    pub(crate) fn image_at(&self, p: usize, upto: u64) -> WriterImage {
+    pub fn image_at(&self, p: usize, upto: u64) -> WriterImage {
+        let (root, position) = (self.root(), &self.positions()[p]);
         WriterImage {
-            bitmaps: self
-                .root
+            bitmaps: root
                 .position(p)
                 .bitmaps
                 .iter()
                 .map(|(v, b)| (v.clone(), b.iter().collect()))
                 .collect(),
-            dirty: self.root.positions[p].dirty.iter().collect(),
-            dirty_values: self.positions[p]
-                .dirty_values
+            dirty: root.positions[p].dirty.iter().collect(),
+            dirty_values: position
+                .dirty_values()
                 .iter()
                 .map(|(seq, codes)| {
-                    let values = codes
-                        .iter()
-                        .map(|c| self.positions[p].codes.value(*c).clone());
+                    let values = codes.iter().map(|c| position.codes().value(*c).clone());
                     (*seq, values.collect())
                 })
                 .collect(),
@@ -102,43 +74,42 @@ impl IndexWriter {
                 .filter_map(|seq| {
                     Some((
                         seq,
-                        self.positions[p]
-                            .codes
-                            .value(self.positions[p].latest.get(seq)?)
-                            .clone(),
+                        position.codes().value(position.latest().get(seq)?).clone(),
                     ))
                 })
                 .collect(),
             unknown: (0..upto)
-                .filter(|s| self.positions[p].latest.is_unknown(*s))
+                .filter(|s| position.latest().is_unknown(*s))
                 .collect(),
-            lower: self.root.lower,
-            rows: self.root.rows,
+            lower: root.lower,
+            rows: root.rows,
         }
     }
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(all(feature = "testing", not(loom)))]
+#[cfg_attr(not(test), allow(dead_code))] // tests
 impl IndexWriter {
     /// The writer's row rules (`debug_check_row`, the full form) for every row below `upto`,
     /// plus: D = `dirty_values`' keys, `dirty_since` empty or equal to D, a dirty row's known
     /// latest value among its codes, no unresolved latest value outside D.
-    pub(crate) fn check_rules(&self, upto: u64) {
-        for p in 0..self.positions.len() {
+    pub fn check_rules(&self, upto: u64) {
+        for p in 0..self.positions().len() {
             self.check_rules_at(p, upto);
         }
     }
 
     /// [`Self::check_rules`] at position `p` (Phase 24b).
-    pub(crate) fn check_rules_at(&self, p: usize, upto: u64) {
+    pub fn check_rules_at(&self, p: usize, upto: u64) {
+        let position = &self.positions()[p];
         // Every value-map key is the interned value: one string per value (code review of
         // item 6, L7).
-        for (v, _) in self.root.positions[p].bitmaps.iter() {
-            let code = self.positions[p]
-                .codes
+        for (v, _) in self.root().positions[p].bitmaps.iter() {
+            let code = position
+                .codes()
                 .code_of(v)
                 .expect("a value with bits is interned");
-            let interned = self.positions[p].codes.value(code);
+            let interned = position.codes().value(code);
             let text = |v: &Value| match v {
                 Value::Text(s) => Some(s.as_ptr()),
                 Value::Json(j) => Some(j.as_str().as_ptr()),
@@ -150,41 +121,31 @@ impl IndexWriter {
                 "{v:?}: the key is the interned string"
             );
         }
-        let dirty: Vec<u64> = self.root.positions[p].dirty.iter().collect();
+        let dirty: Vec<u64> = self.root().positions[p].dirty.iter().collect();
         assert_eq!(
             dirty,
-            self.positions[p]
-                .dirty_values
-                .keys()
-                .copied()
-                .collect::<Vec<_>>()
+            position.dirty_values().keys().copied().collect::<Vec<_>>()
         );
         assert!(
-            self.positions[p].dirty_since.is_empty()
-                || dirty
-                    == self.positions[p]
-                        .dirty_since
-                        .keys()
-                        .copied()
-                        .collect::<Vec<_>>(),
+            position.dirty_since().is_empty()
+                || dirty == position.dirty_since().keys().copied().collect::<Vec<_>>(),
             "dirty_since"
         );
         for seq in 0..upto {
             let bits = self.codes_with_bits(p, seq);
-            match self.positions[p].dirty_values.get(&seq) {
+            match position.dirty_values().get(&seq) {
                 Some(codes) => {
                     assert_eq!(&bits, codes, "row {seq} of D: bits = dirty codes");
-                    if let Some(code) = self.positions[p].latest.get(seq) {
+                    if let Some(code) = position.latest().get(seq) {
                         assert!(codes.contains(&code), "row {seq}: latest not in codes");
                     }
                 }
                 None => {
                     assert!(
-                        !self.positions[p].latest.is_unknown(seq),
+                        !position.latest().is_unknown(seq),
                         "row {seq} unresolved outside D"
                     );
-                    let latest: BTreeSet<u32> =
-                        self.positions[p].latest.get(seq).into_iter().collect();
+                    let latest: BTreeSet<u32> = position.latest().get(seq).into_iter().collect();
                     assert_eq!(bits, latest, "clean row {seq}: bits = latest value");
                 }
             }
@@ -194,8 +155,9 @@ impl IndexWriter {
 
 /// The root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the indexed value
 /// of every live row): exact bits, D empty (test fixtures and oracles).
-#[cfg(all(test, not(loom)))]
-pub(crate) fn exact_root<'a>(
+#[cfg(all(feature = "testing", not(loom)))]
+#[cfg_attr(not(test), allow(dead_code))] // tests
+pub fn exact_root<'a>(
     lower: Timestamp,
     rows: impl IntoIterator<Item = (u64, &'a Value)>,
 ) -> IndexRoot {
@@ -209,7 +171,8 @@ pub(crate) fn exact_root<'a>(
 /// [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live row's code at
 /// every position (test fixtures and oracles).
 #[cfg(feature = "testing")]
-pub(crate) fn exact_root_codes(
+#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
+pub fn exact_root_codes(
     lower: Timestamp,
     positions: usize,
     rows: impl IntoIterator<Item = (u64, Vec<Value>)>,
@@ -275,33 +238,34 @@ impl EngineInner {
 ///
 /// What differs.
 #[cfg(feature = "testing")]
-pub(crate) fn compare_with_fresh(
+pub fn compare_with_fresh(
     writer: &IndexWriter,
     fresh: &IndexWriter,
     index: IndexId,
     ts: Timestamp,
 ) -> std::result::Result<(), String> {
     let upto = writer
-        .positions
+        .positions()
         .iter()
-        .chain(&fresh.positions)
-        .flat_map(|p| p.latest.pages.keys().copied())
+        .chain(fresh.positions())
+        .map(|p| p.latest().page_bound())
         .max()
-        .map_or(0, |page| (page + 1) * PAGE as u64);
-    if writer.positions.len() != fresh.positions.len()
-        || writer.root.positions.len() != fresh.root.positions.len()
+        .unwrap_or(0);
+    if writer.positions().len() != fresh.positions().len()
+        || writer.root().positions.len() != fresh.root().positions.len()
     {
         return Err(format!(
             "index {index}: the writer has {} positions, a fresh build {}",
-            writer.positions.len(),
-            fresh.positions.len()
+            writer.positions().len(),
+            fresh.positions().len()
         ));
     }
-    for p in 0..fresh.positions.len() {
+    for p in 0..fresh.positions().len() {
         let (mut got, mut want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
         // `lower` is the only part that may differ: the build covers from `ts`.
         (got.lower, want.lower) = (Timestamp::default(), Timestamp::default());
-        let counters = |w: &IndexWriter| (w.positions[p].bits, w.positions[p].expected_bits);
+        let counters =
+            |w: &IndexWriter| (w.positions()[p].bits(), w.positions()[p].expected_bits());
         if got != want || counters(writer) != counters(fresh) {
             return Err(format!(
                 "index {index} position {p} at {ts}: the writer {got:?} (bits {:?}) differs \

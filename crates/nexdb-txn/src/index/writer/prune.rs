@@ -25,13 +25,23 @@ pub(crate) const PRUNE_TRIGGER_MIN: u64 = 4_096;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PruneCursor {
     after: Option<(Timestamp, u64)>,
-    pub(in crate::index) in_row: Option<InRow>,
+    in_row: Option<InRow>,
+}
+
+impl PruneCursor {
+    /// **Test support** (Phase 29c, B16): whether the cursor stops inside a row (an install
+    /// handled only some of its codes).
+    #[cfg(all(feature = "testing", not(loom)))]
+    #[cfg_attr(not(test), allow(dead_code))] // tests
+    pub fn in_row(&self) -> bool {
+        self.in_row.is_some()
+    }
 }
 
 /// An in-row cursor (Phase 11 spec, step 3): the row's `dirty_by_ts` key, its `dirty_since` at
 /// its first install in this pass, and the last code handled (`None`: none yet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::index) struct InRow {
+struct InRow {
     key: (Timestamp, u64),
     since: Timestamp,
     last: Option<u32>,
