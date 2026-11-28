@@ -1,11 +1,15 @@
 //! Synchronization primitives: `std` normally, `loom` under `--cfg loom` (Phase 2 spec, Q3).
 
+// `doc(hidden)`: the switch re-exports `std`'s and `loom`'s types under their own names; hidden,
+// rustc and rustdoc keep naming them by their own paths once this module is another crate's.
 #[cfg(loom)]
+#[doc(hidden)]
 pub use loom::sync::{
     Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
     atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 #[cfg(not(loom))]
+#[doc(hidden)]
 pub use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
     atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
