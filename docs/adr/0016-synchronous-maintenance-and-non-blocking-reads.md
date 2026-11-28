@@ -132,3 +132,26 @@ The body above is unchanged. What it says that is no longer true:
 - The commit section no longer spans the WAL sync: a sequence step and a publish step, with the sync outside (ADR 0023).
 - Not every expensive index is an asynchronous representation: ordered indexes are authority trees with an online backfill (ADR 0029 decision 1, ADR 0030).
 - Still holds: `catch_unwind` per apply, the lifecycle states, the handover, the work bound of 1 024.
+
+## Amendments (Phase 29c, 2026-11-28)
+
+### 2026-11-28, Phase 29c: the prune install step, and the framework names the index writer
+
+The prune install of amendment 1 ("background work installs through commit-section steps of at
+most N items") is one function, `install_step`, beside the index writer's prune code; it moves
+with it to `nexdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041
+decision 4). The engine's prune pass (root load, batch, hook, retained values, keep-sets, the
+maintenance section) calls it under the section, and the four index loom models and the
+index read-guard model call the same function on a synchronous set (`SyncReps`) behind a loom
+mutex, with their commits through `SyncReps::apply`, instead of a hand-written copy of the
+install. Its order is the one the pass had: the retired list is taken out of the set; under
+`catch_unwind`, the epoch check, the writer, the install and the publication; the list is put
+back on every path, so amendment 6 still holds (retired roots are freed by the commit guard
+after the mutex); a panic disconnects and retires the writer and counts the disconnect, and
+never unwinds into the section (only an authority failure poisons).
+
+The framework trait no longer offers `as_any_mut` (a downcast through `Any`). It names the one
+concrete writer it serves through a provided, `#[doc(hidden)]` method `SyncWriter::index_writer`
+(`None` by default; the bitmap index writer returns itself; the test writer keeps the default),
+used by the install step and by the engine's gated test support. The apply, publish, attach
+and disconnect paths stay generic over the trait.

@@ -1,13 +1,16 @@
-//! The per-row prune's install (commit section) and its batch selection.
+//! The per-row prune's install (commit section), its install step and its batch selection.
 
 use std::ops::Bound;
 
 use nexdb_core::Timestamp;
 
 use crate::authority::RetainedValues;
+use crate::locks::LockStats;
+use crate::repr::RepId;
+use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
 
 use super::IndexWriter;
-use crate::index::{IndexRoot, Keeps, bump, position_mut};
+use crate::index::{IndexRoot, IndexShared, Keeps, bump, position_mut};
 
 /// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
 /// prune at `H`").
@@ -72,6 +75,97 @@ pub(crate) struct Installed {
     pub pruned: bool,
     /// Rows that left D.
     pub rows_cleaned: u64,
+}
+
+/// What one [`install_step`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstallOutcome {
+    /// The install ran (and published if it changed the root): the cursor after it and its
+    /// figures.
+    Installed {
+        /// The pass's cursor after the install.
+        next: PruneCursor,
+        /// What the install did.
+        done: Installed,
+    },
+    /// No writer of the index, or another epoch (rebuilt or disconnected since the pass
+    /// started): nothing was installed; the rebuild starts clean.
+    Skipped,
+    /// The install panicked (an engine bug): the index was disconnected and its writer retired.
+    Disconnected,
+}
+
+/// Step 3 of the per-row prune of position `position` (Phase 29c, B8; ADR 0041 decision 4):
+/// everything a prune pass does between taking the maintenance section and leaving it, on the
+/// section's synchronous set `sync`. Takes the retired list out of the set; under
+/// `catch_unwind`, the writer of `rep` if the index's epoch is still `epoch`
+/// ([`SyncWriter::index_writer`]), its [`IndexWriter::install_prune`] of the examined `rows`
+/// against `keeps` from `cursor` (at most `max` codes and [`PRUNE_INSTALL_CONTAINERS`]
+/// containers), and a publication if the install changed the root; then puts the retired list
+/// back. On success it records the install in `sync_stats`. A panic disconnects the writer,
+/// retires it and counts the disconnect, as a failed apply does, instead of unwinding into the
+/// commit section (ADR 0016: only an authority failure poisons).
+///
+/// It never drops a retired root, the keep-sets or the section guard: `keeps` and `rows` are
+/// borrowed, and old roots go back into `sync.retired`, which the commit guard frees after the
+/// mutex (ADR 0016, amendment 6). The caller keeps its own counters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_step(
+    sync: &mut SyncReps,
+    rep: RepId,
+    epoch: u64,
+    shared: &IndexShared,
+    position: usize,
+    horizon: Timestamp,
+    rows: &[(Timestamp, u64)],
+    keeps: &Keeps,
+    cursor: PruneCursor,
+    max: usize,
+    locks: &LockStats,
+    sync_stats: &SyncStats,
+) -> InstallOutcome {
+    let mut retired = sync.take_retired();
+    let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let writer = (shared.rep.epoch() == epoch)
+            .then(|| sync.get_mut(rep))
+            .flatten()
+            .and_then(|w| w.index_writer())?;
+        let (next, done) = writer.install_prune(
+            position,
+            horizon,
+            rows,
+            keeps,
+            cursor,
+            max,
+            PRUNE_INSTALL_CONTAINERS,
+        );
+        if done.changed {
+            writer.publish(locks, &mut retired);
+        }
+        Some((next, done))
+    }));
+    match installed {
+        Ok(Some((next, done))) => {
+            sync.retired = retired;
+            sync_stats.record_prune_install(done.codes, done.containers, done.nodes);
+            InstallOutcome::Installed { next, done }
+        }
+        Ok(None) => {
+            sync.retired = retired;
+            InstallOutcome::Skipped
+        }
+        Err(_) => {
+            if let Some(writer) = sync.get_mut(rep) {
+                writer.disconnect(locks, &mut retired);
+            }
+            sync.retired = retired;
+            sync.retire(rep);
+            sync_stats
+                .disconnects
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            InstallOutcome::Disconnected
+        }
+    }
 }
 
 impl IndexWriter {

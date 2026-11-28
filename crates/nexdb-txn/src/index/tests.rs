@@ -58,8 +58,7 @@ fn with_writer<R>(e: &Engine, f: impl FnOnce(&mut IndexWriter) -> R) -> R {
         .sync
         .get_mut(RepId::Index(I))
         .unwrap()
-        .as_any_mut()
-        .downcast_mut::<IndexWriter>()
+        .index_writer()
         .unwrap();
     f(writer)
 }
@@ -1462,7 +1461,7 @@ fn two_positions_replay_and_settle_equal_a_fresh_build() {
         }
         .build(e, at)
         .unwrap();
-        let w: &mut IndexWriter = w.as_any_mut().downcast_mut().unwrap();
+        let w: &mut IndexWriter = w.index_writer().unwrap();
         std::mem::replace(
             w,
             IndexWriter::new(shared(e), e.index_stats.clone(), T, 1, at),
@@ -1622,7 +1621,7 @@ fn a_handover_build_equals_a_replay_of_the_whole_log() {
         }
         .build(&e, tb)
         .unwrap();
-        let built: &mut IndexWriter = built.as_any_mut().downcast_mut().unwrap();
+        let built: &mut IndexWriter = built.index_writer().unwrap();
         assert_eq!(
             e.index_stats.builds.load(Ordering::Relaxed),
             builds + 1,

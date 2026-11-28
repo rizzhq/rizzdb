@@ -206,6 +206,75 @@ checks only** until GitHub Actions starts jobs again (row 81).
   what an ADR describes: B6's commit (`5bd1870`) should have carried it and did not. A
   separate docs commit after B7 adds the dated amendment (`RowSource`, its adapter, and a
   pointer to the B4 types, whose change of crate is amended at the move).
+- **B8.** `install_step(sync, rep, epoch, shared, position, horizon, rows, keeps, cursor, max,
+  locks, sync_stats) -> InstallOutcome` and `enum InstallOutcome { Installed { next, done },
+  Skipped, Disconnected }` (`Clone, Copy, Debug, PartialEq, Eq`) in `index/writer/prune.rs`,
+  beside `install_prune`. The statements are the ones `prune_position` ran between taking and
+  leaving the maintenance section, in their order: `take_retired`; `catch_unwind` over {epoch
+  equals the captured one → `get_mut(rep)` → `index_writer()` → `install_prune(…,
+  PRUNE_INSTALL_CONTAINERS)` → `publish` if `done.changed`}; on success the retired list back,
+  then `record_prune_install` (`Installed`); no writer or another epoch: the list back
+  (`Skipped`); a panic: `disconnect` of the writer if present, the list back, `retire(rep)`,
+  `disconnects += 1` (`Disconnected`). The pass keeps root load → `select_batch` → the hook →
+  `retained_values` → `keeps_of` → the episode on the first install → `maintenance_section` →
+  the step → its own counters (`prunes_skipped` while the guard is held on `Skipped`;
+  `pruned |=`, `prune_installs[p]`, `rows_cleaned[p]` on `Installed`) → `drop(guard)` →
+  `cursor = next` → `between()`; on `Disconnected` it returns (the guard is dropped by the
+  return, as before). One reordering inside the section: `record_prune_install` (the step)
+  now runs before `pruned |= done.pruned` (the pass), which was its predecessor; `pruned` is
+  a local, so nothing observable changes. The step drops no `Retired`, `Keeps`, batch or
+  guard (`keeps` and `rows` are borrowed; old roots go back into `sync.retired`), and the
+  only statements outside its `catch_unwind` are those that were outside it before.
+  **Difference from the spec's signature:** `rows: &[(Timestamp, u64)]`, not `&[u64]`:
+  `install_prune` takes the batch's `(dirty timestamp, sequence)` keys (it keeps the cursor
+  by key and removes `(since, seq)` from `dirty_by_ts`), as the pass passed them before.
+  **`as_any_mut` is gone:** `SyncWriter::index_writer(&mut self) -> Option<&mut IndexWriter>`,
+  `#[doc(hidden)]`, default `None`, overridden by `IndexWriter` only (`Some(self)`); `LogWriter`
+  keeps the default. Its users: the step, `check_bitmap_index_fresh` (two sites), the
+  `with_writer` helpers of `index/tests.rs` and `index_file_tests.rs`, and three test sites
+  that took a freshly built writer out of its box (`two_positions_replay_and_settle_equal_a_fresh_build`,
+  B7's new test, and one in `index_file_tests.rs`). `grep -rn as_any_mut crates/`: empty. The
+  module doc of `synchronous.rs` is rewritten (the framework names the index writer in one
+  place, `index_writer`); `SyncReps::get_mut`'s doc follows. ADR 0016 and ADR 0035 gain dated
+  amendments in this commit.
+  **The loom models.** `Model.section` is a `Mutex<SyncReps>` holding the writer (built by
+  `IndexWriter::new` and `load`, attached into the set's retired list, which is dropped);
+  `commit` and `commit_row` call `SyncReps::apply` (which applies and raises `applied`
+  through `advance`, as the model did by hand) and, after unlocking, drop what
+  `take_retired` returned; `prune_position` captures the epoch first, as the pass does, and
+  calls `install_step` under the lock (the model's own `&batch[..keeps.examined]` and cursor
+  as before), drops the retired list after unlocking, and asserts the outcome is `Installed`
+  (a panic inside the step would otherwise be turned into a disconnect and could hide). The
+  model keeps `sync_stats` and its own `index_stats` handle (the two-position model reads
+  `prune_rows_skipped` from it instead of from the writer). This rewires the four models of
+  `index::loom_tests` (`loom_index_root_capture_is_atomic` commits only) and, through
+  `Model::prune`, `loom_excluded_index_reader_never_sees_a_pruned_root`. `preemption_bound`
+  stays 3 in all four that set it. **Not as the spec says:** `IndexWriter::for_tests` does not
+  exist yet (it is B16's testing surface), and `IndexWriter::new` and `load` are ungated
+  production items, so there was nothing to gate for loom; `index.rs`'s loom-only import of
+  `Retired` went. Hand check that the models run the real step: with `install_prune`'s
+  `since > keeps.captured` skip disabled (a temporary edit, undone),
+  `loom_per_row_prune_skips_rows_changed_after_capture` fails in `assert_exact_or_dirty`.
+  **Loom run time** (release, the session host; the test binary run directly, five runs each,
+  ms, before at `044d56c` / after):
+
+  | Model | before | after |
+  | --- | --- | --- |
+  | `loom_index_root_capture_is_atomic` | 15 16 16 8 8 | 8 8 9 9 10 |
+  | `loom_per_row_prune_skips_rows_changed_after_capture` | 5 5 5 5 5 | 5 6 6 5 5 |
+  | `loom_per_row_prune_with_a_same_value_commit` | 5 5 5 5 5 | 5 5 5 5 5 |
+  | `loom_two_positions_prune_one_while_a_commit_changes_the_other` | 70 71 76 78 71 | 72 75 72 95 80 |
+  | `loom_excluded_index_reader_never_sees_a_pruned_root` | 5 5 5 5 5 | 5 5 5 5 5 |
+  | the 40 `nexdb-txn` loom tests, one thread | 3 592 | 3 482 |
+
+  The loom command as in `AGENTS.md` (parallel test threads): 43 passed (3 + 40),
+  warning-free, `nexdb-txn` part 4.39 s before, 7.22 s and 8.05 s in two runs after (its
+  slowest tests are not these models; the single-thread totals above agree, so the parallel
+  figure is host noise). Pins: `a_panic_in_a_prune_install_disconnects_the_index`,
+  `per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`,
+  `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`,
+  `banded_reads_and_prunes_take_the_band` (5 passed); the five models in the loom command; the
+  ci profile (1 344 passed).
 
 ## Review log
 

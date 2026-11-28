@@ -974,8 +974,8 @@ impl SyncWriter for IndexWriter {
         retired.push(self.shared.rep.attach(locks, self.live_root(), applied));
     }
 
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
+    fn index_writer(&mut self) -> Option<&mut IndexWriter> {
+        Some(self)
     }
 
     fn persists(&self) -> bool {
