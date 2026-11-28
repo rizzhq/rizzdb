@@ -118,3 +118,13 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   `sleep` (refused in the session) and a `Monitor` expires after 5 minutes; blocking on
   `tail --pid` worked. Recording that in `AGENTS.md`'s commands section would save the next
   agent the detour.
+- 2026-11-28 (29c item 4): `check-disallowed.sh` rule (c) forbids every cfg naming both `test`
+  and the `testing` feature except `all(feature = "testing", not(loom))`, so a test helper
+  that loom models also use (the `LogWriter` family) has no gate between `cfg(test)` and the
+  feature alone, which compiles it into the plain library under loom. Allowing
+  `any(test, all(feature = "testing", not(loom)))` explicitly would let such helpers join the
+  testing surface before their move.
+- 2026-11-28 (29c item 4): splitting a test file by hand is error-prone; a small script that
+  compares each item before and after (normalising whitespace and the intended
+  substitutions) caught nothing here but made the claim checkable. It could live beside
+  `scripts/check-move.py` for test-only splits.

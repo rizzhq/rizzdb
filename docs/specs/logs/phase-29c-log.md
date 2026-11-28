@@ -435,6 +435,114 @@ checks only** until GitHub Actions starts jobs again (row 81).
   release, the tiny and column configurations of the whole workspace), which belong to the
   batch's done gate (items 3–4); B13's own pins ran in all six combinations (above).
 
+### Item 4 (B16, B17, B18), 2026-11-28
+
+- **B16 (`6c904b4`), test-only.** Gates: the `cfg(all(test, not(loom)))` items of the
+  testing surface became `cfg(all(feature = "testing", not(loom)))` (with
+  `cfg_attr(not(test), allow(dead_code))` for the plain library built with the feature):
+  `IndexWriter::{image, check_rules, check_rules_at}`, `exact_root`, `LiveRoot::arc`, and
+  the loaded writer's test methods. `IndexWriter::{heap_bytes, root}` and
+  `LoadedIndexWriter::{apply_replay, heap_bytes, root}` were ungated test-only methods (an
+  `allow(dead_code)` with "tests"); they are now gated too (`root` on `feature = "testing"`,
+  since the gated `image_at` and `compare_with_fresh` use it under loom as well). Behind the
+  gate and `pub`: those, `WriterImage`, `exact_root_codes`, `compare_with_fresh`,
+  `set_install_panic`, `IndexShared::prune_hook`. **Fields private again:** `IndexWriter`'s
+  `stats`, `root`, `positions`; all of `PositionState`'s; `LoadedIndexWriter::writer`;
+  `PruneCursor::in_row` and `InRow`; `LatestValues::pages` (and `PAGE`); `IndexWriter::new`
+  is private. **Accessors added (all gated):** `PositionState::{codes, latest, dirty_since,
+  dirty_values, bits, expected_bits}`, `IndexWriter::positions`, `LatestValues::page_bound`
+  (for `compare_with_fresh`'s row bound), `PruneCursor::in_row` (a `bool`); the constructor
+  `IndexWriter::for_tests` (gated on `feature = "testing"` without `not(loom)`: the loom
+  models call it, B8's bullet); one mutator `IndexWriter::insert_stray_bit(p, value, seq,
+  counted)` serving both `the_global_bit_count_catches_an_extra_bit_in_a_large_index`
+  (counted) and `the_freshness_check_reports_a_flipped_bit` (not counted), so the spec's
+  "bit mutator (`insert_bit` with `position_mut`)" needs no access to the root from a test;
+  `IndexShared::test_row_code`, the gated wrapper of `row_code`. The loaded writer's
+  `image`, `check_rules`, `writer_image_at` and `set_code_limit` moved from `check.rs` into
+  `writer.rs` beside the type (its field is private). Test sites edited: about 40 in
+  `index/tests.rs`, two in `index/loom_tests.rs`; `index_file_tests.rs` needed none (it
+  already used `root()`, `image` and the plain data types). **Not as the spec's list says:**
+  (a) `PositionRoot`'s fields and those of `LoadedIndex` and `LoadedPosition` get no
+  accessors: they are `pub` fields of plain data types that the engine's production code
+  reads (`read.rs`, `facets.rs`, recovery), so an accessor would have to be ungated, which
+  the rule "none outside the gate" excludes; they cross the crate as `pub` fields. (b) The
+  `LogWriter` family keeps its `#[cfg(test)]` until I3, where it moves into the index crate's
+  `testing`: its loom models need it, and the only gate rule (c) of `check-disallowed.sh`
+  allows besides `cfg(test)` is the feature alone, which would compile it into the plain
+  library under loom now, before anything outside the crate needs it. (c) No accessor for
+  the writer's statistics handle: no staying test reads it (the loom models keep their own,
+  B8). (d) `IndexBuild::for_tests` (engine glue, stays in `nexdb-txn`) and the invariant
+  checks of `pmap` and `pbitmap` and `Candidates::contains` (used only by their own unit
+  tests, which move with them) keep their `cfg(all(test, not(loom)))`. (e) `ValueCodes::limit`
+  stays `pub(super)`: the writer's production code reads it (the code-limit errors, X6), not
+  only the tests. Pins: the index test modules (`index::tests`, `index_file::tests`) in the
+  ci profile (1 353 passed); the loom command, 43 (3 + 40), warning-free.
+- **B17 (`f8d633d`).** `pub`, each with a doc comment (80 lines checked by a script: every
+  new `pub` item has one), on what the engine's glue or the staying tests will call across
+  the coming boundaries, all in private modules: the prune install step
+  (`PRUNE_INSTALL_CONTAINERS`, `PRUNE_TRIGGER_MIN`, `PruneCursor`, `select_batch`,
+  `Installed`, `InstallOutcome`, `install_step`), keep sets (`RowKeeps`, `Keeps`,
+  `keeps_of`), roots (`PositionRoot`, `IndexRoot` and their methods, `position_mut`,
+  `insert_bit`), the index file (`READ_SLICE`, `FIXED_LEN`, the header, position header,
+  expectation and loaded types, `positions_of`, `read_index_file`, `write_index_file`,
+  `write_index_file_buffered`, `LoadedIndexWriter::from_file`), the writer (`IndexWriter`,
+  `PositionState`, `build_from`, `load`, `apply_mutation`, `replay_exact`, `settle_loaded`,
+  `ROW_CHECK_VALUES`, `SettlePath`, `Settled`) and loaded writer (`LoadedIndexWriter`,
+  `from_loaded`, `apply_replay_commit`, `settle`), the loading of representations
+  (`loaded.rs`: `RepStates`, `Recovered`, `LoadOptions`, `LoadedRep`, `Ready`,
+  `DerivedReport`, `load`, `derived_replay_from`, `rep_id`, `apply`, `end_replay`,
+  `finish_report`), B13's facet algebra (`FacetPlan` with `new`,
+  `debug_assert_fetches_conditions`, `of_estimate`; `FacetSets` with `new`; `FacetRoots`,
+  `OwnRow`, `images`, `facet_counts`, `ScanRows`, `bitmap_scan`, `facet_candidates`,
+  `bitmap_estimate`, `facet_candidates_estimate`), `RootCell` and `publish_to`.
+  **Criterion 5:** every one is in a private module and `lib.rs` and the public modules
+  re-export by name, so no public path is added (`authority`'s and `repr`'s re-exports are
+  unchanged); `crates/nexdb-query` and `crates/nexdb-bench` are unchanged. **Kept
+  `pub(crate)`, logged:** items of the public modules `locks` and `stream`'s methods of the
+  publicly re-exported `Subscription` and `Published`: `Rollover`, `rollover`,
+  `set_rollover`, `enter_commit_section`, `enter_cross_check`, `in_commit_section`,
+  `ranked`, `Subscription::{new, with_locks, push, cancel, queued_mutations}`,
+  `Published::without_patches` (they become `pub` and `#[doc(hidden)]` in the foundation at
+  item 5, "The foundation move", row 117); `ordered_of_table` (B14) and `IndexBuild` (engine
+  glue, stay); `install_prune`, `tables_bytes`, `codes_with_bits` (called inside the index
+  code only). The rest of the crossing set (codes, shared and persist items the engine
+  names) is found by the compiler at I2 and I3. `#[inline]` on the spec's list: `ranked`,
+  `RankGuard::drop`, `LockClass::rank`, `LockStats::enabled`, `in_commit_section`, `enter`,
+  `SectionGuard::drop`, `reports_work`, `MonoTime::{saturating_since, saturating_add}`,
+  `IndexRoot::position`, the `RepControl` getters (`lifecycle`, `applied`, `epoch`,
+  `rebuilds`, `retry_at`), `Subscription::disconnected`, `PBitmap::{contains, len}`. Pins:
+  the no-feature clippy (`--lib --bins`), both documentation builds (`-D warnings`, with and
+  without `--all-features`); the ci profile (1 353 passed); the loom command.
+- **B18 (`acd330d`), test-only.** `index_file_tests.rs` keeps the tests that used an engine
+  only for an index's shared state, header and expectation, now built directly:
+  `shared(i)` (`IndexShared::new` with the definition the engine registers and a `Null`
+  default), `header`, `expect`, `load`, `load_craft`. `let e = test_engine();` and the `&e`
+  arguments are gone; nothing else in them changed (a script compared every moved and
+  converted item, whitespace aside, with the version before). The tests that need an engine
+  moved unchanged to `index_file_engine_tests.rs` (a second `#[path]` module of
+  `index_file.rs`), which imports `Craft`, `valid`, `bitmap`, `names`, `T`, `INDEXES` and
+  `SLOTS` from the decode module (`pub(super)`); **at I2** those crafting helpers must become
+  reachable from `nexdb-txn` (the engine file stays there): the index crate's `testing`
+  module or a copy, decided then. **Added:** one engine test,
+  `the_decode_fixture_is_the_engines_index_state` (the fixture's definition, defaults and
+  positions equal the engine's for the three indexes), so the engine-free fixture cannot
+  drift from what the decode tests replaced. Counts (nextest list):
+
+  | File | before | after |
+  | --- | --- | --- |
+  | `index_file_tests.rs` | 32 | 20 (the decode rules X1–X11, truncations and bit flips, crafted files, the large file) |
+  | `index_file_engine_tests.rs` | — | 13 (12 moved: the history proptest's two, replay and settle tests, the fixture files, the banded and seven-position round trips; 1 new) |
+
+  The decode file names no engine type (`grep -n "Engine\|maintain\|begin(" ` is empty).
+  Pins: the 33 tests; the ci profile (1 354 passed, 57 skipped).
+- **Item 4 status.** Commits `6c904b4` (B16), `f8d633d` (B17), `acd330d` (B18), local only
+  (not pushed). Before each: `cargo fmt --all --check`, both clippy runs,
+  `check-disallowed.sh`, `cargo doc -D warnings`, the ci profile (1 353, 1 353, 1 354
+  passed; 57 skipped each time), the loom command after B16 and B17. At the end: the loom
+  command, 43 tests (3 + 40), warning-free; `cargo doc --all-features -D warnings` passes;
+  `scripts/check-bench-plain.sh` passes (11 commands, `testing: off`). Not run: the full
+  checks of the done gate (the batch of items 3–4).
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
