@@ -1,0 +1,20 @@
+Fixture of `scripts/check-disallowed.sh` (Phase 29c, ADR 0041 decision 2): direct dependency
+edges of workspace members, as the script prints them from `cargo metadata` (`FROM -> TO
+(KIND)`). Only `nexdb-txn` depends on `nexdb-index`, and only `nexdb-index` and `nexdb-txn` on
+`nexdb-base`; a crate's dev edge to itself is excepted. The script expects exactly the lines
+that end with a VIOLATION comment to be reported.
+nexdb-txn -> nexdb-base (normal)
+nexdb-txn -> nexdb-index (normal)
+nexdb-txn -> nexdb-txn (dev)
+nexdb-index -> nexdb-base (normal)
+nexdb-index -> nexdb-index (dev)
+nexdb-base -> nexdb-core (normal)
+nexdb-base -> nexdb-log (normal)
+nexdb-query -> nexdb-txn (normal)
+nexdb-query -> nexdb-base (normal) // VIOLATION: a crate above the engine
+nexdb-bench -> nexdb-index (dev) // VIOLATION: a dev edge counts
+nexdb-lsm -> nexdb-base (build) // VIOLATION: a build edge counts
+nexdb-base -> nexdb-index (normal) // VIOLATION: the foundation names the index crate
+nexdb-base -> nexdb-base (normal) // VIOLATION: a normal edge to itself is not the excepted dev edge
+nexdb-model -> nexdb-index (dev) // VIOLATION: the model
+nexdb-index -> nexdb-txn (normal)
