@@ -369,3 +369,16 @@ sum to about 191 min (wa-eq-100 102, the 12 commit-disk runs 34, wa-lsm-100 30, 
 13, wa-eq 10, fio 2). Estimates for the loads, the analytics comparison with two DuckDB
 versions, and setup with the build add about 20 min. Each extra e-shop second that item 14
 sets adds 6 s. The table is in [bench-gcp.md](../../bench-gcp.md#suite-p3-close-phase-30b-close-measurement).
+
+## Gate for items 9–12 (2026-11-28, local checks only)
+
+Full checks on `9d49cd4`: default, tiny and column runs 1 397/1 397 each (1 skipped),
+release differentials 114/114, 43 loom tests, doctests, release clippy, the measurement
+build, the four single-crate checks, the script lint with shellcheck, and the crash campaign
+with seeds 3600–3649 (300/300 runs).
+
+One step failed: both `cargo doc` runs with `-D warnings`, on two intra-doc links from public
+items of `nexdb-bench` to the private `prior_reads` and `unit_rows` (added in the review
+fixes). The following commit turns them into plain code spans; both doc runs and the per-push
+checks (1 341/1 341) pass on it. The change is comment-only, so the other gate steps were not
+repeated.

@@ -2300,14 +2300,14 @@ pub struct AnalyticsReport {
     /// the compaction (`LsmStatus::row_run_bytes`), and every tree's (`run_bytes`).
     pub run_bytes: [u64; 2],
     /// Phase 30b item 9: the block reads the engine had served when each cold query started
-    /// ([`prior_reads`]); 0 when the engine was opened for that query.
+    /// (`prior_reads`); 0 when the engine was opened for that query.
     pub cold_prior_reads: [u64; 3],
     /// Phase 30b item 9: Q1–Q3's full results (of the cold passes; with `--only-query`, of
     /// the selected query's first pass), written as CSV by [`write_results`].
     pub results: QueryResults,
 }
 
-/// Q1–Q3's full results as `(category or -1, sum in cents)`, sorted ([`unit_rows`]). Its
+/// Q1–Q3's full results as `(category or -1, sum in cents)`, sorted (`unit_rows`). Its
 /// `Debug` prints the row counts only (the report is printed with `{:#?}`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct QueryResults(pub [Vec<(i64, i64)>; 3]);
