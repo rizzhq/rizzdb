@@ -2600,6 +2600,34 @@ fn the_freshness_check_reports_a_flipped_bit() {
     assert!(err.contains("differs from a fresh build"), "{err}");
 }
 
+/// Review of 29c item 3, finding 3: `compare_with_fresh`'s counter branch. Row 0's bit of
+/// value 0 is set already, so the stray insert changes no bitmap (the writer's image is
+/// unchanged) and raises only the writer's bit count: the check reports the counts.
+#[test]
+fn the_freshness_check_reports_a_bit_count_that_differs() {
+    let e = engine(64);
+    for key in 0..8 {
+        put(&e, key, key % 3);
+    }
+    attach(&e);
+    assert_eq!(e.check_bitmap_index_fresh(I), Ok(()));
+    let image = with_writer(&e, |w| w.image(8));
+    let bits = with_writer(&e, |w| w.positions()[0].bits());
+    with_writer(&e, |w| w.insert_stray_bit(0, &Value::Int64(0), 0, true));
+    assert_eq!(with_writer(&e, |w| w.image(8)), image, "no bitmap changed");
+    assert_eq!(with_writer(&e, |w| w.positions()[0].bits()), bits + 1);
+    let err = e.check_bitmap_index_fresh(I).unwrap_err();
+    assert!(err.contains("index 0 position 0"), "{err}");
+    assert!(
+        err.contains(&format!("(bits ({}, ", bits + 1)),
+        "the writer's count: {err}"
+    );
+    assert!(
+        err.contains(&format!("(bits ({bits}, ")),
+        "the fresh build's count: {err}"
+    );
+}
+
 /// Phase 25b exit 12 (decision-log rows 26 and 35(d)): the index half of the deleted
 /// projection test `swaps_install_under_saturation`. W = 16 unpaced writers commit 100-row
 /// updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
