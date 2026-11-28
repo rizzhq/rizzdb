@@ -4,13 +4,31 @@
 # command, deletes itself.
 #
 # Dry run (no VM, no setup): NEXDB_SUITE_DRY=1 bash gce-startup.sh <suite>
+#
+# Phase 30b item 12: a failure of the DuckDB side (download, SHA-256 check, load, a query), of
+# `fio` or of the upload fails the run at once
+# (`die`: failures.txt, status `failed`, uploaded, the VM deleted), as `set -e` would; a
+# measured command that exits non-zero is still recorded and the suite goes on (status
+# `partial`). The self-test of these paths, with stubbed tools, is
+# `scripts/tests/gce_startup_test.sh` (it sources this file with NEXDB_STARTUP_LIB=1, which
+# defines the functions and returns).
 set -uo pipefail
 export HOME=/root
-BIN=/opt/nexdb/target/release
+REPO=/opt/nexdb
+BIN=$REPO/target/release
 # Phase 29a (criterion 5): the `verify` build (shadow validator, test hooks) for `correctness`,
 # `recovery`'s ratio and `scan-costs`; every timed step runs the measurement build in $BIN.
-VBIN=/opt/nexdb/target/verify/release
+VBIN=$REPO/target/verify/release
+# P2's pinned DuckDB and the SHA-256 of its release zip (duckdb_cli-linux-amd64.zip; the hash
+# P2's runs recorded in duckdb-install.txt). A new version needs its zip's hash here.
 DUCKDB_VERSION=v1.1.3
+DUCKDB_SHA256=efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43
+DUCKDB_DIR=/opt
+# The analytics disk, the page-cache knob and the timing tool (variables so the self-test can
+# point them elsewhere).
+NVME=/mnt/nvme
+DROP_CACHES=/proc/sys/vm/drop_caches
+TIME=/usr/bin/time
 
 # ---- suites (functions, so a dry run can list them) -------------------------------------
 
@@ -26,9 +44,8 @@ suite_baseline() {
   fio_disk nvme
   fio_disk pd
   for d in nvme pd; do
-    # shellcheck disable=SC2046 # fio_flag prints zero or more flags that must split into words; Phase 30b reviews this
     run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
-      $(fio_flag "$d")
+      --fio-p50-us "$(fio_p50_us "$d")"
   done
   run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
   run_cmd eshop-pd "$BIN/nexdb-experiment" eshop --dir /mnt/pd/eshop
@@ -61,12 +78,10 @@ commit_disks() {
   fio_disk nvme overwrite
   fio_disk pd overwrite
   for d in nvme pd; do
-    # shellcheck disable=SC2046 # fio_flag prints zero or more flags that must split into words; Phase 30b reviews this
     run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
-      $(fio_flag "$d")
-    # shellcheck disable=SC2046 # fio_flag prints zero or more flags that must split into words; Phase 30b reviews this
+      --fio-p50-us "$(fio_p50_us "$d")"
     run_cmd "commit-disk-prealloc-$d" "$BIN/nexdb-experiment" commit-disk \
-      --dir "/mnt/$d/commit-disk" --preallocate $(fio_flag "$d" overwrite)
+      --dir "/mnt/$d/commit-disk" --preallocate --fio-p50-us "$(fio_p50_us "$d" overwrite)"
   done
 }
 
@@ -310,8 +325,8 @@ suite_p2-wa() {
 # it and duckdb_side write carries SUFFIX (default none).
 suite_analytics() {
   local sfx=${1:-}
-  run_cmd "eshop-analytics$sfx" "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
-    --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
+  run_cmd "eshop-analytics$sfx" "$BIN/nexdb-experiment" eshop-analytics --dir "$NVME/analytics" \
+    --lines "${NEXDB_LINES:-10000000}" --csv "$NVME/lines.csv"
   # Phase 25a (exit 3, bytes per row on disk): the database directory's bytes after the run.
   if [ -n "$DRY" ]; then echo "analytics-du$sfx: du -sb /mnt/nvme/analytics";
   else du -sb /mnt/nvme/analytics > "$OUT/analytics-du$sfx.txt" 2>&1; upload; fi
@@ -352,28 +367,29 @@ fio_disk() {
   if [ -n "$DRY" ]; then
     echo "fio-$tag: fio 4 KiB write + fdatasync 30 s on /mnt/$d ${extra[*]}"; return 0
   fi
+  # Phase 30b item 12: a failing fio, or an output without the p50, fails the run (before, the
+  # gate was dropped and the run went on).
+  local rc=0
   fio --name="fsync-$tag" --directory="/mnt/$d" --rw=write --bs=4k --size=256m --fdatasync=1 \
       --ioengine=sync --runtime=30 --time_based ${extra[@]+"${extra[@]}"} --output-format=json \
-      > "$OUT/fio-$tag.json" || true
-  # shellcheck disable=SC2140 # the quoting is intended: two quoted parts, the glob outside quotes; Phase 30b reviews this
-  rm -f "/mnt/$d"/fsync-"$tag"*
+      > "$OUT/fio-$tag.json" || rc=$?
+  rm -f "/mnt/$d/fsync-$tag"*
+  [ "$rc" -eq 0 ] || die "fio-$tag exit $rc (fio-$tag.json)"
   local p50
   p50=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$tag.json" 2>/dev/null)
-  if [ -n "$p50" ]; then
-    echo "$tag fio fdatasync p50 ns: $p50" >> "$OUT/fio-gate.txt"
-  else
-    echo "$tag fio unavailable" >> "$OUT/fio-gate.txt"
-  fi
+  [ -n "$p50" ] || die "fio-$tag: no fdatasync p50 in fio-$tag.json"
+  echo "$tag fio fdatasync p50 ns: $p50" >> "$OUT/fio-gate.txt"
   upload
 }
 
-# fio_flag DISK [overwrite]: "--fio-p50-us X" from that fio run, or nothing (Phase 10 gate).
-fio_flag() {
+# fio_p50_us DISK [overwrite]: that fio run's fdatasync p50 in µs (Phase 10 gate); fio_disk
+# made sure it is there.
+fio_p50_us() {
   local tag=$1${2:+-$2}
-  [ -n "$DRY" ] && { echo "--fio-p50-us <fio p50 of $tag>"; return 0; }
+  [ -n "$DRY" ] && { echo "<fio p50 of $tag>"; return 0; }
   local ns
-  ns=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$tag.json" 2>/dev/null)
-  [ -n "$ns" ] && echo "--fio-p50-us $((ns / 1000))"
+  ns=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"]' "$OUT/fio-$tag.json")
+  echo "$((ns / 1000))"
 }
 
 # half_rate NAME: 50 % of the closed-loop ops/s of an eshop run (Phase 18 spec). Phase 27: no
@@ -401,52 +417,108 @@ eshop_half() {
   run_cmd "$name" "$BIN/nexdb-experiment" eshop --dir "$dir" --rate "$rate"
 }
 
+# duckdb_install VERSION SHA256 [SUFFIX]: downloads DuckDB VERSION's CLI to $DUCKDB_DIR and
+# checks the zip's SHA-256 before unpacking it (Phase 30b item 12); any failure fails the run.
+duckdb_install() {
+  local version=$1 sha=$2 sfx=${3:-} zip=$DUCKDB_DIR/duckdb.zip
+  if ! {
+    curl -sSfL -o "$zip" \
+      "https://github.com/duckdb/duckdb/releases/download/$version/duckdb_cli-linux-amd64.zip" \
+      && echo "$sha  $zip" | sha256sum -c - \
+      && unzip -o -q "$zip" -d "$DUCKDB_DIR" && sha256sum "$zip" "$DUCKDB_DIR/duckdb"
+  } > "$OUT/duckdb-install$sfx.txt" 2>&1; then
+    die "duckdb-install$sfx: download, SHA-256 check (expected $sha) or unzip of $version failed (duckdb-install$sfx.txt)"
+  fi
+}
+
+# drop_page_cache: sync and drop the page cache before a cold query; a failure fails the run.
+drop_page_cache() {
+  if ! { sync && echo 3 > "$DROP_CACHES"; }; then die "cannot drop the page cache ($DROP_CACHES)"; fi
+}
+
 # duckdb_side [SUFFIX]: DuckDB's load and queries over lines.csv, and the cross-check against
-# eshop-analytics.txt; every file carries SUFFIX (default none).
+# eshop-analytics.txt; every file carries SUFFIX (default none). Phase 30b item 12: a failure
+# of any step fails the run.
 duckdb_side() {
   local sfx=${1:-}
   if [ -n "$DRY" ]; then
-    echo "duckdb$sfx: $DUCKDB_VERSION (duckdb-install$sfx), load lines.csv, Q1-Q3 cold and warm at threads 4 and 1, 5 extra warm rounds at threads 1"
+    echo "duckdb$sfx: $DUCKDB_VERSION (duckdb-install$sfx, SHA-256 checked), load lines.csv, Q1-Q3 cold and warm at threads 4 and 1, 5 extra warm rounds at threads 1"
     echo "crosscheck$sfx: eshop-analytics$sfx against duckdb$sfx"
     return 0
   fi
-  (
-    cd /opt && curl -sSfL -o duckdb.zip \
-      "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip" \
-      && unzip -o -q duckdb.zip && sha256sum duckdb.zip duckdb
-  ) > "$OUT/duckdb-install$sfx.txt" 2>&1
-  local db=/mnt/nvme/duck.db sql=/mnt/nvme/analytics/duckdb-load.sql q=/mnt/nvme/analytics/duckdb-queries.sql
+  duckdb_install "$DUCKDB_VERSION" "$DUCKDB_SHA256" "$sfx"
+  local db=$NVME/duck.db sql=$NVME/analytics/duckdb-load.sql q=$NVME/analytics/duckdb-queries.sql
+  local duck=$DUCKDB_DIR/duckdb log=$OUT/duckdb$sfx.txt threads
+  echo "== load" > "$log"
+  "$TIME" -v "$duck" "$db" < "$sql" >> "$log" 2>&1 || die "duckdb$sfx: load exit $? (duckdb$sfx.txt)"
+  for threads in 4 1; do
+    drop_page_cache
+    echo "== cold threads=$threads" >> "$log"
+    { echo "SET threads = $threads;"; echo ".timer on"; cat "$q"; } \
+      | "$duck" "$db" >> "$log" 2>&1 || die "duckdb$sfx: cold threads=$threads exit $?"
+    echo "== warm threads=$threads (3 rounds)" >> "$log"
+    { echo "SET threads = $threads;"; echo ".timer on"; cat "$q" "$q" "$q"; } \
+      | "$duck" "$db" >> "$log" 2>&1 || die "duckdb$sfx: warm threads=$threads exit $?"
+  done
+  # Decision 6 (reported only, not the gated reading above): five more warm rounds at
+  # threads=1 and each query's mean real time over them.
+  echo "== extra warm threads=1 (5 rounds, reported only)" >> "$log"
+  { echo "SET threads = 1;"; echo ".timer on"; cat "$q" "$q" "$q" "$q" "$q"; } \
+    | "$duck" "$db" > "$OUT/duckdb-extra$sfx.tmp" 2>&1 || die "duckdb$sfx: extra warm exit $?"
   {
-    echo "== load"
-    /usr/bin/time -v /opt/duckdb "$db" < "$sql" 2>&1
-    for threads in 4 1; do
-      sync; echo 3 > /proc/sys/vm/drop_caches
-      echo "== cold threads=$threads"
-      { echo "SET threads = $threads;"; echo ".timer on"; cat "$q"; } | /opt/duckdb "$db" 2>&1
-      echo "== warm threads=$threads (3 rounds)"
-      { echo "SET threads = $threads;"; echo ".timer on"; cat "$q" "$q" "$q"; } | /opt/duckdb "$db" 2>&1
-    done
-    # Decision 6 (reported only, not the gated reading above): five more warm rounds at
-    # threads=1 and each query's mean real time over them.
-    echo "== extra warm threads=1 (5 rounds, reported only)"
-    { echo "SET threads = 1;"; echo ".timer on"; cat "$q" "$q" "$q" "$q" "$q"; } \
-      | /opt/duckdb "$db" 2>&1 | tee "$OUT/duckdb-extra$sfx.tmp"
+    cat "$OUT/duckdb-extra$sfx.tmp"
     echo "== extra warm threads=1 mean of 5 rounds (real s)"
     grep -oP 'Run Time \(s\): real \K[0-9.]+' "$OUT/duckdb-extra$sfx.tmp" \
       | awk '{ s[(NR - 1) % 3] += $1; n[(NR - 1) % 3]++ }
              END { for (i = 0; i < 3; i++) if (n[i]) printf "q%d: %.4f (%d rounds)\n", i + 1, s[i] / n[i], n[i] }'
-    rm -f "$OUT/duckdb-extra$sfx.tmp"
-  } > "$OUT/duckdb$sfx.txt"
+  } >> "$log"
+  rm -f "$OUT/duckdb-extra$sfx.tmp"
   # Cross-check: DuckDB's q1..q3 values against NexDB's report (checks: [q1, q2, q3]).
   {
     echo "nexdb: $(grep -A4 'checks' "$OUT/eshop-analytics$sfx.txt" | tr -d ' \n')"
     # The first three result cells of the load script's query pass (box-drawn tables).
-    echo "duckdb: $(grep -oE '│ +[0-9]{6,} +│' "$OUT/duckdb$sfx.txt" | grep -oE '[0-9]+' | head -3 | tr '\n' ' ')"
+    echo "duckdb: $(grep -oE '│ +[0-9]{6,} +│' "$log" | grep -oE '[0-9]+' | head -3 | tr '\n' ' ')"
   } > "$OUT/crosscheck$sfx.txt"
   upload
 }
 
 suite_list() { declare -F | awk '{print $3}' | grep '^suite_' | sed 's/^suite_//' | grep -v '^list$'; }
+
+# upload: copies the run directory to the bucket; tried twice, then the run fails (Phase 30b
+# item 12: before, a failed upload was ignored).
+upload() {
+  [ -n "$DRY" ] && return 0
+  local err k
+  for k in 1 2; do
+    if err=$(gcloud storage cp -r "$OUT"/* "gs://$BUCKET/runs/$RUN/" 2>&1 > /dev/null); then
+      return 0
+    fi
+    echo "upload attempt $k failed: $err"
+  done
+  die "upload: gcloud storage cp failed twice: $(echo "$err" | tail -1)"
+}
+
+# finish STATUS: writes the status, uploads (best effort: an upload failure has already been
+# recorded, and finishing must not recurse into die) and deletes the VM.
+finish() {
+  echo "finished: $(date -Is) status=$1"; echo "$1" > "$OUT/status"
+  gcloud storage cp -r "$OUT"/* "gs://$BUCKET/runs/$RUN/" > /dev/null 2>&1 \
+    || echo "final upload failed: status $1 is not in the bucket"
+  gcloud compute instances delete "$NAME" --zone="$ZONE" --project="$PROJECT" --quiet
+}
+
+# die MESSAGE: fails the run now: MESSAGE to failures.txt, status `failed`, upload, delete.
+die() {
+  echo "fatal: $*"
+  echo "$*" >> "$OUT/failures.txt"
+  finish failed
+  exit 1
+}
+
+if [ -n "${NEXDB_STARTUP_LIB:-}" ]; then
+  # shellcheck disable=SC2317 # reached only when the file is executed, not sourced
+  return 0 2> /dev/null || exit 0
+fi
 
 if [ -n "$DRY" ]; then
   OUT=/tmp/dry; "suite_${1:-smoke}"; exit 0
@@ -465,12 +537,6 @@ ZONE=$(md instance/zone | awk -F/ '{print $NF}')
 NAME=$(md instance/name)
 OUT=/var/nexdb-run; mkdir -p "$OUT"
 exec > >(tee -a "$OUT/run.log") 2>&1
-upload() { gcloud storage cp -r "$OUT"/* "gs://$BUCKET/runs/$RUN/" > /dev/null 2>&1 || true; }
-finish() {
-  echo "finished: $(date -Is) status=$1"; echo "$1" > "$OUT/status"
-  upload
-  gcloud compute instances delete "$NAME" --zone="$ZONE" --project="$PROJECT" --quiet
-}
 trap 'finish failed; exit 1' ERR
 set -eE
 echo "run=$RUN commit=$COMMIT suite=$SUITE start=$(date -Is)"
@@ -482,7 +548,7 @@ declare -F "suite_$SUITE" > /dev/null || { echo "unknown suite $SUITE"; false; }
 ulimit -n 1048576 || ulimit -n "$(ulimit -Hn)" || true
 
 # Disks: the local NVMe SSD and the pd-balanced comparison disk.
-apt-get update -qq && apt-get install -y -qq build-essential git fio jq pkg-config time unzip >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential git fio jq pkg-config python3 time unzip >/dev/null
 mount_disk() { mkfs.ext4 -q -F "$1"; mkdir -p "$2"; mount -o noatime "$1" "$2"; }
 mount_disk /dev/disk/by-id/google-local-nvme-ssd-0 /mnt/nvme
 mount_disk /dev/disk/by-id/google-nexdb-pd /mnt/pd
@@ -495,17 +561,21 @@ mount_disk /dev/disk/by-id/google-nexdb-pd /mnt/pd
 
 # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM started
 # with this script directly clones it here, with a read-only token from Secret Manager.
-if [ ! -d /opt/nexdb/.git ]; then
+# Phase 30b item 12 (as the gateway's bootstrap, item 11): neither token is a command-line
+# argument; curl reads the header from a file descriptor, git from its environment.
+if [ ! -d "$REPO/.git" ]; then
   TOKEN=$(md instance/service-accounts/default/token | jq -r .access_token)
-  GH=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+  GH=$(curl -sf -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
     "https://secretmanager.googleapis.com/v1/projects/$PROJECT/secrets/github-nexdb-read/versions/latest:access" \
     | jq -r .payload.data | base64 -d)
-  git clone -q "https://x-access-token:$GH@github.com/jsedlacek/nexdb.git" /opt/nexdb
-  unset GH; git -C /opt/nexdb checkout -q "$COMMIT"
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+    GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH" | base64 -w0)" \
+    git clone -q https://github.com/jsedlacek/nexdb.git "$REPO"
+  unset GH TOKEN; git -C "$REPO" checkout -q "$COMMIT"
 fi
-cd /opt/nexdb
+cd "$REPO"
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null
-# shellcheck disable=SC1091 # rustup writes this file on the VM at run time; Phase 30b reviews this
+# shellcheck disable=SC1091 # rustup writes this file on the VM at run time (not in the repository)
 . "$HOME/.cargo/env"
 rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null
 T0=$(date +%s); cargo build --release -q -p nexdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
