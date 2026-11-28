@@ -2402,6 +2402,30 @@ fn the_global_bit_count_catches_an_extra_bit_in_a_large_index() {
     });
 }
 
+/// Phase 29c (B15): the crash loop's freshness check can fail. An index attached by a build
+/// over existing rows (D empty, as the check requires) equals a fresh build and passes; after
+/// one bit of its root is flipped behind the writer's back (row 0, clean with value 0, gains
+/// the bit of value 2), the check reports the position.
+#[test]
+fn the_freshness_check_reports_a_flipped_bit() {
+    let e = engine(64);
+    for key in 0..8 {
+        put(&e, key, key % 3);
+    }
+    attach(&e);
+    assert_eq!(e.check_bitmap_index_fresh(I), Ok(()));
+    with_writer(&e, |w| {
+        insert_bit(
+            &mut position_mut(&mut w.root.positions, 0).bitmaps,
+            &Value::Int64(2),
+            0,
+        );
+    });
+    let err = e.check_bitmap_index_fresh(I).unwrap_err();
+    assert!(err.contains("index 0 position 0"), "{err}");
+    assert!(err.contains("differs from a fresh build"), "{err}");
+}
+
 /// Phase 25b exit 12 (decision-log rows 26 and 35(d)): the index half of the deleted
 /// projection test `swaps_install_under_saturation`. W = 16 unpaced writers commit 100-row
 /// updates of `t` and one writer 300-row updates (more than `work_batch` = 64 entries per
