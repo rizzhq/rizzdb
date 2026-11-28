@@ -261,7 +261,7 @@ impl IndexWriter {
                 bump(&stats.bits_pruned, 1);
                 done.changed = true;
                 done.pruned = true;
-                #[cfg(test)]
+                #[cfg(feature = "testing")]
                 assert!(
                     !self.install_panic,
                     "{}",
