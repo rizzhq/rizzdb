@@ -3,8 +3,8 @@
 
 use nexdb_core::{IndexId, TableId, Timestamp};
 
-use crate::locks::ranked;
 use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, root};
+use nexdb_base::locks::ranked;
 use nexdb_base::sync::Ordering;
 
 impl EngineInner {

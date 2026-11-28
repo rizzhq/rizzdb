@@ -293,6 +293,8 @@ name = "nexdb-base"
 version = "0.0.0"
 dependencies = [
  "loom",
+ "nexdb-core",
+ "nexdb-log",
 ]
 
 [[package]]

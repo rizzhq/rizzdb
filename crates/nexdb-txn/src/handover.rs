@@ -17,11 +17,11 @@ use nexdb_log::Record;
 
 use crate::EngineInner;
 use crate::executor::Step;
-use crate::locks::LockStats;
 use crate::repr::RepId;
 use crate::root::{HasLower, Lifecycle, RepControl, RepShared};
-use crate::stream::Subscription;
 use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
+use nexdb_base::locks::LockStats;
+use nexdb_base::stream::Subscription;
 
 /// How a synchronous representation is built for the handover (Phase 11 spec, item 5b).
 pub(crate) trait SyncBuild: Send + Sync {
@@ -47,7 +47,7 @@ pub(crate) trait SyncBuild: Send + Sync {
 pub(crate) fn catch_up(
     writer: &mut dyn SyncWriter,
     applied: &mut Timestamp,
-    records: &[std::sync::Arc<crate::stream::Published>],
+    records: &[std::sync::Arc<nexdb_base::stream::Published>],
 ) {
     for record in records {
         let ts = record.commit_ts();
@@ -1169,9 +1169,9 @@ mod loom_tests {
     use nexdb_log::{CommitRecord, MutationOp, RowMutation};
 
     use super::*;
-    use crate::locks::LockStats;
     use crate::root::Root;
     use crate::synchronous::testing::{Log, LogShared, LogWriter, shared};
+    use nexdb_base::locks::LockStats;
     use nexdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
     const T: TableId = TableId::ZERO;
@@ -1224,7 +1224,7 @@ mod loom_tests {
                 &LockStats::default(),
                 &SyncStats::default(),
             );
-            crate::stream::publish_to(&mut section.subscriptions, &record, &images);
+            nexdb_base::stream::publish_to(&mut section.subscriptions, &record, &images);
             self.visible.store(ts, Ordering::Release);
         }
     }
@@ -1333,7 +1333,7 @@ mod loom_tests {
         let mut w = LogWriter::new(rep(), T, shared(), Timestamp::ZERO);
         let mut applied = Timestamp::ZERO;
         let records: Vec<_> = (1..=last)
-            .map(|t| std::sync::Arc::new(crate::stream::Published::without_patches(record(t))))
+            .map(|t| std::sync::Arc::new(nexdb_base::stream::Published::without_patches(record(t))))
             .collect();
         catch_up(&mut w, &mut applied, &records);
         Arc::new(Root::Live(Log {
@@ -1364,7 +1364,7 @@ mod loom_tests {
             &mut w,
             &mut applied,
             &[std::sync::Arc::new(
-                crate::stream::Published::without_patches(record(3)),
+                nexdb_base::stream::Published::without_patches(record(3)),
             )],
         );
         Arc::new(Root::Live(Log {

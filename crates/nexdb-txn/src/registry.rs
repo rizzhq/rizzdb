@@ -14,7 +14,7 @@ use std::time::Duration;
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
-use crate::locks::{LockClass, LockStats, WORK_BOUND};
+use nexdb_base::locks::{LockClass, LockStats, WORK_BOUND};
 use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// Why the engine pins a snapshot for itself (ADR 0017: maintenance pins).
@@ -272,7 +272,7 @@ impl SnapshotRegistry {
         })
     }
 
-    fn pins(&self) -> crate::locks::Timed<'_, MutexGuard<'_, Pins>> {
+    fn pins(&self) -> nexdb_base::locks::Timed<'_, MutexGuard<'_, Pins>> {
         self.locks.lock(&self.pins, LockClass::Registry)
     }
 

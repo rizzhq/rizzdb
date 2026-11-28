@@ -22,10 +22,10 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
-/// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
-use crate::locks::{LockStats, WaitHistogram};
 use crate::repr::RepId;
 use crate::root::RepControl;
+/// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
+use nexdb_base::locks::{LockStats, WaitHistogram};
 #[cfg(test)]
 use nexdb_base::sync::Ordering;
 
@@ -401,9 +401,9 @@ pub(crate) mod testing {
     use nexdb_log::{MutationOp, Record};
 
     use super::{Retired, SyncWriter, injection_point};
-    use crate::locks::{LockClass, LockStats};
     use crate::repr::RepId;
     use crate::root::{HasLower, RepControl, RepShared, Root};
+    use nexdb_base::locks::{LockClass, LockStats};
     use nexdb_base::sync::Arc;
 
     /// A published log root: the table's rows (column 0) at `lower`, then every mutation
@@ -605,9 +605,9 @@ mod tests {
 
     use super::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use super::*;
-    use crate::locks::in_commit_section;
     use crate::root::Lifecycle;
     use crate::{Engine, EngineConfig, EngineInner};
+    use nexdb_base::locks::in_commit_section;
 
     const A: TableId = TableId::ZERO;
     const B: TableId = TableId::new(1);

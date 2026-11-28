@@ -69,11 +69,14 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
     let Ok(root) = shared(e).rep.covered(&e.locks, ts) else {
         return false;
     };
-    let committed: BTreeMap<_, _> =
-        crate::table::read_all(&*e.table(T).unwrap().reader, ts, crate::locks::WORK_BOUND)
-            .unwrap()
-            .into_iter()
-            .collect();
+    let committed: BTreeMap<_, _> = crate::table::read_all(
+        &*e.table(T).unwrap().reader,
+        ts,
+        nexdb_base::locks::WORK_BOUND,
+    )
+    .unwrap()
+    .into_iter()
+    .collect();
     // Phase 24b: by code (band) at every position of the index.
     let shared = shared(e);
     for p in 0..shared.positions.len() {
@@ -120,8 +123,12 @@ fn check_superset(e: &Engine, ts: Timestamp) -> bool {
 /// bits are exactly its latest value (Phase 14 item 4: equality, was ⊆).
 fn check_writer(e: &Engine) {
     let ts = e.visible_ts();
-    let all =
-        crate::table::read_all(&*e.table(T).unwrap().reader, ts, crate::locks::WORK_BOUND).unwrap();
+    let all = crate::table::read_all(
+        &*e.table(T).unwrap().reader,
+        ts,
+        nexdb_base::locks::WORK_BOUND,
+    )
+    .unwrap();
     let positions = shared(e).positions.len();
     for p in 0..positions {
         let rows: BTreeMap<u64, Value> = all

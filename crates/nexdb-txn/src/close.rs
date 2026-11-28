@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use nexdb_core::{Error, Result};
 
 use crate::locks;
-use crate::locks::{RankGuard, ranked};
+use nexdb_base::locks::{RankGuard, ranked};
 use nexdb_base::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
 
 /// Per engine whose gate this thread holds (its `CloseState`'s address), how many of its entry

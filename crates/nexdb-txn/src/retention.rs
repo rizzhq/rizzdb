@@ -1,8 +1,8 @@
 //! Version GC and retention (Phase 19 split of `lib.rs`; ADR 0017): GC passes, live and
 //! retained bytes, the retention metrics and their counters.
 
-use crate::locks::ranked;
 use crate::{EngineInner, GcStats, Horizons, PinAges, Revocation, locks};
+use nexdb_base::locks::ranked;
 
 /// Retention metrics (ADR 0017; the engine has no logger, so over-budget is a flag and a
 /// counter).

@@ -340,7 +340,7 @@ pub(crate) fn collect_key_range(
     let mut cursor = reader.key_range(ts, range, Projection::Rows)?;
     let mut rows = Vec::new();
     loop {
-        let chunk = cursor.next_chunk(crate::locks::WORK_BOUND)?;
+        let chunk = cursor.next_chunk(nexdb_base::locks::WORK_BOUND)?;
         rows.extend(
             chunk
                 .fetched

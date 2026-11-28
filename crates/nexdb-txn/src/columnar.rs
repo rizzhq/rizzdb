@@ -26,11 +26,11 @@ use nexdb_log::MutationOp;
 
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
-use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
     TableReader, latest_rows,
 };
+use nexdb_base::locks::{LockClass, LockStats, WORK_BOUND};
 use nexdb_base::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Debug)]

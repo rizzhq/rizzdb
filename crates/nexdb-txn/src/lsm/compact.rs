@@ -9,7 +9,7 @@ use nexdb_lsm::{Compaction, CompactionConfig, CompactionKind, LEVELS, Origin, Pi
 
 use crate::authority::{ComponentEdit, TableComponent, lock_manifest};
 use crate::clock::MonoTime;
-use crate::locks::rank;
+use nexdb_base::locks::rank;
 use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, entry_tree, retry_after, std_lock};
@@ -95,7 +95,7 @@ impl LsmAuthority {
 
     /// When `tree`'s failed compaction may be retried (clock seam), or `None` after a success.
     pub(crate) fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
-        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
         let slot = self.compaction_state(tree);
         let state = std_lock(&slot);
         (state.failures > 0).then_some(state.retry_at)
@@ -164,7 +164,7 @@ impl LsmAuthority {
                     });
                 }
                 {
-                    let _rank = crate::locks::ranked(rank::MAINTENANCE);
+                    let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
                     let slot = self.compaction_state(tree);
                     let mut state = std_lock(&slot);
                     // A job in progress (a storage task's) runs to its install first: never
@@ -224,7 +224,7 @@ impl LsmAuthority {
         let mut installed = false;
         for _ in 0..64 {
             {
-                let _rank = crate::locks::ranked(rank::MAINTENANCE);
+                let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
                 let slot = self.compaction_state(tree);
                 let mut state = std_lock(&slot);
                 if state.job.is_none() {
@@ -268,7 +268,7 @@ impl LsmAuthority {
         manifest: &std::sync::Mutex<Checkpointer>,
         task: bool,
     ) -> Result<CompactStep> {
-        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
         let slot = self.compaction_state(tree);
         let mut state = if task {
             match slot.try_lock() {

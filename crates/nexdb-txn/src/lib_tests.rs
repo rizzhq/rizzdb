@@ -7,9 +7,9 @@ use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDef, TableDefIn
 use nexdb_log::manifest::{FullStateEntry, TableComponent};
 
 use crate::checkpoint_capture::check_full_state_file;
-use crate::locks::in_commit_section;
+use nexdb_base::locks::in_commit_section;
 #[cfg(debug_assertions)]
-use crate::locks::{rank, ranked};
+use nexdb_base::locks::{rank, ranked};
 
 fn engine_with_table(config: EngineConfig) -> Engine {
     let e = Engine::create(std::sync::Arc::new(nexdb_log::SimVfs::new(1)), config).unwrap();
@@ -105,7 +105,7 @@ fn the_commit_section_flag_ends_with_its_guard() {
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     {
         let _section = e.commit_section().unwrap();
-        let _check = crate::locks::enter_cross_check();
+        let _check = nexdb_base::locks::enter_cross_check();
         assert!(!in_commit_section());
         assert_eq!(
             authority

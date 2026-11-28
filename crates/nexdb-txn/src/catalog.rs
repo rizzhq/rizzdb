@@ -26,9 +26,9 @@ use nexdb_log::RowMutation;
 use nexdb_log::recovery::OwnedPrev;
 
 use crate::authority::{Applied, Prev};
-use crate::cell::RootCell;
-use crate::locks::LockStats;
 use crate::table::Table;
+use nexdb_base::cell::RootCell;
+use nexdb_base::locks::LockStats;
 use nexdb_base::sync::{AtomicU64, Ordering};
 
 /// One DDL step.
@@ -577,8 +577,8 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::*;
-    use crate::locks::LockClass;
     use crate::reference::RefAuthority;
+    use nexdb_base::locks::LockClass;
     use nexdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, TxnId, Value};
     use nexdb_log::{MutationOp, Record};
 
@@ -692,7 +692,7 @@ mod loom_tests {
     /// runs on the loaded snapshot, holding no catalog lock.
     fn rows_at(snapshot: &CatalogSnapshot, table: u32, ts: Timestamp) -> usize {
         let table = snapshot.table(TableId::new(table)).clone();
-        crate::table::read_all(&*table.reader, ts, crate::locks::WORK_BOUND)
+        crate::table::read_all(&*table.reader, ts, nexdb_base::locks::WORK_BOUND)
             .expect("the reference authority never fails a read")
             .len()
     }
@@ -902,7 +902,7 @@ mod loom_tests {
         builder.preemption_bound = Some(3);
         builder.check(|| {
             let visible = nexdb_base::sync::Arc::new(AtomicU64::new(1));
-            let sub = std::sync::Arc::new(crate::stream::Subscription::new(4));
+            let sub = std::sync::Arc::new(nexdb_base::stream::Subscription::new(4));
             let (v1, sub1) = (visible.clone(), sub.clone());
             let writer = loom::thread::spawn(move || {
                 let record = Record::Commit(CommitRecord {
@@ -917,7 +917,7 @@ mod loom_tests {
                     || (),
                     || {
                         sub1.push(std::sync::Arc::new(
-                            crate::stream::Published::without_patches(record),
+                            nexdb_base::stream::Published::without_patches(record),
                         ));
                     },
                 );

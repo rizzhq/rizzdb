@@ -43,12 +43,12 @@ use nexdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
 use crate::loaded::{self, DerivedReport, LoadOptions, LoadedRep, RepStates};
-use crate::locks::LockStats;
 use crate::lsm::LsmEnv;
 use crate::persist::{CapturedRep, PersistState, RepCapture};
 use crate::{
     CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table, write_and_install,
 };
+use nexdb_base::locks::LockStats;
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
 /// for a table created in the replayed tail) and its storage (`Table::storage` spills).

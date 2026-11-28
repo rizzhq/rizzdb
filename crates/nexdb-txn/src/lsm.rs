@@ -48,13 +48,13 @@ use nexdb_lsm::{RunHandle, Tree, Version};
 
 #[cfg(all(test, not(loom)))]
 use crate::authority::{Applied, ComponentEdit, ComponentFiles, TableComponent, lock_manifest};
-#[cfg(doc)]
-use crate::locks::LockClass;
-use crate::locks::LockStats;
-#[cfg(all(test, not(loom)))]
-use crate::locks::WORK_BOUND;
 #[cfg(all(test, not(loom)))]
 use crate::table::{ApplySink, DurableComponent, Gc, Projection, TableProbe, TableReader};
+#[cfg(doc)]
+use nexdb_base::locks::LockClass;
+use nexdb_base::locks::LockStats;
+#[cfg(all(test, not(loom)))]
+use nexdb_base::locks::WORK_BOUND;
 #[cfg(all(test, not(loom)))]
 use nexdb_base::sync::Ordering;
 use nexdb_base::sync::{AtomicBool, AtomicU64, Mutex};

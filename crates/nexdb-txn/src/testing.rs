@@ -8,8 +8,8 @@ use nexdb_log::manifest::{LsmEntry, ManifestV2, TableComponent};
 use nexdb_log::{DurableState, MutationOp, Record, Vfs};
 
 use crate::registry::MaintenancePurpose;
-use crate::stream::Subscription;
 use crate::{EngineInner, EngineSource};
+use nexdb_base::stream::Subscription;
 
 /// The shadow validator (ADR 0017 amendment 8): a full [`DurableState`] fed from a
 /// commit-stream subscription, which checks every committed record with

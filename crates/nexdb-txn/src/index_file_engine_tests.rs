@@ -176,8 +176,12 @@ fn expect(e: &Engine, i: IndexId, data_type: DataType, replay_from: Timestamp) -
 
 /// The image a fresh build at `ts` from the authority holds (bits exact, D empty).
 fn fresh_image(e: &Engine, column: usize, ts: Timestamp, upto: u64) -> WriterImage {
-    let rows =
-        crate::table::read_all(&*e.table(T).unwrap().reader, ts, crate::locks::WORK_BOUND).unwrap();
+    let rows = crate::table::read_all(
+        &*e.table(T).unwrap().reader,
+        ts,
+        nexdb_base::locks::WORK_BOUND,
+    )
+    .unwrap();
     let root = exact_root(
         ts,
         rows.iter()
@@ -1005,7 +1009,7 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
         .collect();
     let authority = e.table(T).unwrap().reader.clone();
     // The fresh build by band (the test's own bound search).
-    let rows = crate::table::read_all(&*authority, ts, crate::locks::WORK_BOUND).unwrap();
+    let rows = crate::table::read_all(&*authority, ts, nexdb_base::locks::WORK_BOUND).unwrap();
     let mut bitmaps: BTreeMap<Value, Vec<u64>> = BTreeMap::new();
     let mut latest = BTreeMap::new();
     for (id, r) in &rows {

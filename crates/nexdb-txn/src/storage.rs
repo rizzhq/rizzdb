@@ -35,11 +35,11 @@ use nexdb_lsm::Tree;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
-use crate::locks::WaitHistogram;
-use crate::locks::ranked;
 use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::table::{LsmStorage, Table};
 use crate::{EngineInner, locks};
+use nexdb_base::locks::WaitHistogram;
+use nexdb_base::locks::ranked;
 use nexdb_base::sync::{Condvar, Mutex};
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;

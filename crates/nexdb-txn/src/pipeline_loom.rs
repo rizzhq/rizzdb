@@ -12,7 +12,7 @@ use super::{
     Durability, DurabilityLeader, NO_PENDING_SYNC, Queued, Watermarks, await_visible,
     next_publishable, refresh_pending_sync,
 };
-use crate::locks::LockStats;
+use nexdb_base::locks::LockStats;
 use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
 
 /// A queued commit of the model.

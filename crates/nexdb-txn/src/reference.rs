@@ -23,13 +23,13 @@ use crate::authority::{
 };
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
-use crate::locks::{LockClass, LockStats, WORK_BOUND};
 #[cfg(feature = "testing")]
 use crate::table::latest_rows;
 use crate::table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
     TableReader,
 };
+use nexdb_base::locks::{LockClass, LockStats, WORK_BOUND};
 use nexdb_base::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

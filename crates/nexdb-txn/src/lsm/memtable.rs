@@ -6,7 +6,7 @@ use nexdb_lsm::colscan::ColumnScanInput;
 use nexdb_lsm::memtable::{DeltaRoot, DeltaWriter};
 use nexdb_lsm::{KeyLogRoot, KeyLogWriter, Mem, Tree, Version};
 
-use crate::locks::LockClass;
+use nexdb_base::locks::LockClass;
 use nexdb_base::sync::Ordering;
 
 #[cfg(doc)]

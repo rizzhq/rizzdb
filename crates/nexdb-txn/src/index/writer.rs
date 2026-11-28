@@ -7,12 +7,12 @@ use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value}
 use nexdb_log::{CommitRecord, MutationOp, Record};
 
 use crate::authority::put_row;
-use crate::locks::LockStats;
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 use crate::repr::RepId;
 use crate::root::{Lifecycle, RepControl, Root};
 use crate::synchronous::{Retired, SyncWriter, injection_point};
+use nexdb_base::locks::LockStats;
 use nexdb_base::sync::Arc;
 
 use super::{
