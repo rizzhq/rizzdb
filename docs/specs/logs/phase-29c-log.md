@@ -153,6 +153,31 @@ checks only** until GitHub Actions starts jobs again (row 81).
   steps inline (B8 rewires the model again). Pins: the five named lib tests and all 13 of
   `tests/index.rs` (the hook tests among them); the loom library build (`-D warnings`); the
   ci profile (1 343 passed).
+- **B6.** `RowSource`, `RowChunks` and `RowChunk` in a new `index/source.rs` (which moves as
+  `source`), the spec's shape with doc comments; `index.rs` has `pub use source::*`. The
+  adapter is in `table.rs`: `impl RowSource for dyn TableReader + '_`, `row` = `get`, `rows` =
+  `scan(ts, RowIdRange::all(), Projection::Rows, None)` wrapped in `ReaderRows<'a>(Box<dyn
+  ChunkedRead + 'a>)`, whose `next_rows(max)` is one `next_chunk(max)` with
+  `fetched.into_rows()` and `more` (`examined_through` dropped), `columns` = `multi_get(ts,
+  ids, Projection::Columns { def, columns })` with `.into_batch().expect("a projected read")`.
+  `settle_loaded`, `settle_position` and `LoadedIndexWriter::settle` are generic over `R:
+  RowSource + ?Sized` (callers unchanged: `&*authority` is `&dyn TableReader`); the build's row
+  loop in `IndexBuild::build` reads through `RowSource::rows` / `next_rows` (B7 moves the loop
+  into the writer). The same reader calls at the same points; `writer.rs` no longer names
+  `TableReader`. **Differences from the spec's text:** `ReaderRows` is `pub` (an associated
+  type of an impl of a `pub` trait cannot name a `pub(crate)` type, E0446; `table` is a
+  private module, so it is not reachable from outside); `nexdb_core` has its own `RowChunk`
+  (imported by `table.rs`), so the adapter names the index's by path; `RowSource::columns`
+  has no caller until B13 and carries `#[allow(dead_code)]` with that reason (B13 removes
+  it). Pins: `two_positions_replay_and_settle_equal_a_fresh_build`,
+  `multi_column_and_banded_index_files_load_at_open`, all 32 tests of `index_file::tests` (the
+  settle tests among them), `tests/persisted_recovery.rs` and `tests/read_errors.rs` (26
+  passed); the loom library build. The ci profile: the first run failed one test of
+  `nexdb-log`, `sim::tests::a_waiters_hold_excludes_its_wait` (a real-time test: a 200 ms
+  hold must show as a wait of at least 150 ms and the append's own hold below 50 ms; the run
+  took 172 s against about 105 s before, a loaded host), which this cut cannot reach
+  (`nexdb-log` is below `nexdb-txn`); it passed five times alone, and the ci profile's rerun
+  passed (1 343).
 
 ## Review log
 

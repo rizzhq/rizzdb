@@ -1082,3 +1082,51 @@ pub(crate) fn coverage_of<T: TableReader + ApplySink + ?Sized>(
         upper,
     }
 }
+
+/// Phase 29c (B6): the index code reads a table through [`crate::index::RowSource`], one call
+/// of the same reader method each.
+impl crate::index::RowSource for dyn TableReader + '_ {
+    type Chunks<'a>
+        = ReaderRows<'a>
+    where
+        Self: 'a;
+
+    fn row(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
+        self.get(ts, id)
+    }
+
+    fn rows(&self, ts: Timestamp) -> Result<ReaderRows<'_>> {
+        Ok(ReaderRows(self.scan(
+            ts,
+            RowIdRange::all(),
+            Projection::Rows,
+            None,
+        )?))
+    }
+
+    fn columns(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        def: &TableDef,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        Ok(self
+            .multi_get(ts, ids, Projection::Columns { def, columns })?
+            .into_batch()
+            .expect("a projected read"))
+    }
+}
+
+/// The reader's full row scan as [`crate::index::RowChunks`].
+pub struct ReaderRows<'a>(Box<dyn ChunkedRead + 'a>);
+
+impl crate::index::RowChunks for ReaderRows<'_> {
+    fn next_rows(&mut self, max: usize) -> Result<crate::index::RowChunk> {
+        let chunk = self.0.next_chunk(max)?;
+        Ok(crate::index::RowChunk {
+            rows: chunk.fetched.into_rows(),
+            more: chunk.more,
+        })
+    }
+}
