@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value};
-use nexdb_log::{CommitRecord, MutationOp, Record};
+use nexdb_log::files::{FileKind, FileRef, corrupted};
+use nexdb_log::{CommitRecord, MutationOp, Record, Vfs};
 
 use crate::authority::put_row;
+use crate::index_file::{IndexFileExpect, IndexFileHeader, read_index_file};
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 use crate::repr::RepId;
@@ -1140,5 +1142,37 @@ impl SyncWriter for IndexWriter {
         Some(crate::persist::RepRoot::Index(std::sync::Arc::new(
             self.root.clone(),
         )))
+    }
+}
+
+impl LoadedIndexWriter {
+    /// `IndexWriter::from_file` of the spec (Phase 14 item 4): reads index file `file` (rules
+    /// X1–X8, [`read_index_file`]) and reconstructs the writer from it (inversion, X9, X10;
+    /// [`LoadedIndexWriter::from_loaded`]). The writer is private (not attached, nothing
+    /// published) and of its own type, so it can only be replayed into
+    /// ([`LoadedIndexWriter::apply_replay`]) and settled ([`LoadedIndexWriter::settle`], which
+    /// returns the [`IndexWriter`](crate::index::IndexWriter) to attach; code review of item
+    /// 4, L1). Returns the file's
+    /// fixed fields with it (the caller checks `next_sequence` against the recovered table
+    /// after replay, X8).
+    ///
+    /// # Errors
+    ///
+    /// `CheckpointCorrupted` naming the file and the rule; I/O errors. Both make the index
+    /// rebuild instead (Phase 14 invariant P3).
+    pub fn from_file(
+        shared: Arc<IndexShared>,
+        stats: std::sync::Arc<IndexStats>,
+        vfs: &dyn Vfs,
+        names: &[String],
+        file: &FileRef,
+        expect: &IndexFileExpect,
+    ) -> Result<(Self, IndexFileHeader)> {
+        let loaded = read_index_file(vfs, names, file, expect)?;
+        let header = loaded.header.clone();
+        let name = nexdb_log::files::file_name(file.id, FileKind::Index);
+        let writer = Self::from_loaded(shared, stats, expect.max_codes, loaded)
+            .map_err(|reason| corrupted(&name, reason))?;
+        Ok((writer, header))
     }
 }

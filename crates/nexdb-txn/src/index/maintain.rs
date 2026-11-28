@@ -1,5 +1,7 @@
-//! Engine glue: the handover build, the index task's step, GC's prune and
-//! the index map's accessors.
+//! Engine glue: the handover build, the index task's step, GC's prune, and
+//! the index map with its accessors.
+
+use std::collections::BTreeMap;
 
 use nexdb_core::{IndexId, Result, RowId, Timestamp};
 
@@ -8,7 +10,7 @@ use crate::handover::SyncBuild;
 use crate::repr::RepId;
 use crate::root::{Lifecycle, RepControl, Root};
 use crate::synchronous::{Episode, SyncWriter};
-use nexdb_base::sync::{Arc, Ordering, read};
+use nexdb_base::sync::{Arc, Ordering, RwLock, read};
 
 #[cfg(feature = "testing")]
 use super::BatchHook;
@@ -22,6 +24,9 @@ use super::{
 /// wraps it in the engine-free closure the index's shared state holds).
 #[cfg(feature = "testing")]
 pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
+
+/// The index map: a leaf lock; callers clone the `Arc`s they need and release it.
+pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<IndexShared>>>;
 
 /// The handover build of an index: bitmaps and the latest-value table from the authority at
 /// `Tb`, read in chunks; D empty.

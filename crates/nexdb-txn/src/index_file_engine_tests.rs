@@ -16,7 +16,7 @@ use rand_chacha::ChaCha8Rng;
 
 use super::tests::{Craft, INDEXES, SLOTS, T, bitmap, names, valid};
 use super::*;
-use crate::index::{IndexWriter, SettlePath, WriterImage, exact_root};
+use crate::index::{IndexWriter, LoadedIndexWriter, SettlePath, WriterImage, exact_root};
 use crate::repr::RepId;
 use crate::{Engine, EngineConfig, ReadTxn};
 

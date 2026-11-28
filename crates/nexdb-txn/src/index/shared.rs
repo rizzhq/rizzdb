@@ -1,15 +1,13 @@
-//! What readers, the index task, GC and the writer share for one index; the
-//! run-wide statistics and the engine's index map.
+//! What readers, the index task, GC and the writer share for one index, and the
+//! run-wide statistics.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
-use nexdb_core::{IndexDef, IndexId, Row, SnapshotInterval, Timestamp, Value};
+use nexdb_core::{IndexDef, Row, SnapshotInterval, Timestamp, Value};
 
 use crate::root::{HasLower, Lifecycle, RepShared, Root};
 use nexdb_base::locks::{LockClass, LockStats};
-use nexdb_base::sync::{Arc, RwLock};
 
 use super::IndexRoot;
 
@@ -225,6 +223,3 @@ pub struct IndexStats {
     /// reads, the sum of every chunk's `max` (a work counter).
     pub ordered_entries_asked: AtomicUsize,
 }
-
-/// The index map: a leaf lock; callers clone the `Arc`s they need and release it.
-pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<IndexShared>>>;
