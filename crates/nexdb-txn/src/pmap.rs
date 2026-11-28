@@ -242,7 +242,7 @@ fn get_mut_rec<'a, K: Ord + Clone, V: Clone>(
 
 /// A persistent ordered map: cheap to clone, path-copying on mutation.
 #[derive(Clone)]
-pub(crate) struct PMap<K, V> {
+pub struct PMap<K, V> {
     root: Option<Arc<Node<K, V>>>,
     len: usize,
     /// Nodes copied on write by mutations of this map and of the maps it was cloned from.

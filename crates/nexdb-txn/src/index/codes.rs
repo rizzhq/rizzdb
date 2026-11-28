@@ -5,9 +5,6 @@ use std::collections::BTreeMap;
 
 use nexdb_core::Value;
 
-#[cfg(doc)]
-use super::IndexWriter;
-
 /// Values per page of [`ValueCodes`].
 const VALUE_PAGE: usize = 1_024;
 
@@ -19,11 +16,12 @@ const VALUE_PAGE: usize = 1_024;
 /// reallocates value data, only the page table); the reverse map is a `BTreeMap` from the
 /// value's hash to its code(s), which grows by one node at a time instead of rehashing the
 /// whole map inside the commit section (code review of items 6 and 7, finding 3).
-pub(crate) struct ValueCodes {
+pub struct ValueCodes {
     pages: Vec<Vec<Value>>,
     len: u32,
     by_hash: BTreeMap<u64, Codes>,
-    pub(super) limit: u32,
+    /// The most distinct values the index may intern (the code limit; X6).
+    pub limit: u32,
     /// Heap bytes of the interned values' strings (Text and Json).
     string_bytes: usize,
 }
@@ -137,7 +135,7 @@ impl ValueCodes {
 const NONE: u32 = u32::MAX;
 /// The "not resolved yet" code (Phase 14, "Index file"): the latest value of a row of a loaded
 /// D before the end-of-replay settle. Only a writer loaded from a file holds it, and only until
-/// [`IndexWriter::settle`]; [`ValueCodes`] never hands it out.
+/// `IndexWriter::settle`; [`ValueCodes`] never hands it out.
 const UNKNOWN: u32 = u32::MAX - 1;
 /// Rows per page of [`LatestValues`].
 const PAGE: usize = 4_096;
@@ -151,7 +149,7 @@ const PAGE: usize = 4_096;
 /// that passes X8 with one row at `2^40` therefore costs one page, not `2^28` (code review of
 /// item 4, L2).
 #[derive(Default)]
-pub(crate) struct LatestValues {
+pub struct LatestValues {
     pages: BTreeMap<u64, Box<[u32]>>,
     /// Rows with a known latest value (neither `NONE` nor `UNKNOWN`).
     rows: u64,

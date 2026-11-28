@@ -6,9 +6,6 @@ use nexdb_core::{Timestamp, Value};
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 
-#[cfg(doc)]
-use super::IndexWriter;
-
 /// One position's state in a root (Phase 24b, ADR 0033 decision 2): its bitmaps, D and D's
 /// timestamp order, as one index's were before.
 #[derive(Clone, Default)]
@@ -29,7 +26,7 @@ impl PositionRoot {
     /// inline), per value its bitmap ([`PBitmap::heap_bytes`]); D and its timestamp map's
     /// nodes. One pass over the value map, the chunk maps and the nodes: O(values + chunks),
     /// no lock. A value's string is not counted here: the key shares its `Arc` with the
-    /// writer's interned value, which [`IndexWriter::tables_bytes`] counts (code review of
+    /// writer's interned value, which `IndexWriter::tables_bytes` counts (code review of
     /// item 5b, L3: it was counted twice). A string the index shares with rows held in memory
     /// (the reference authority's) is still counted, so the figure is an upper bound there.
     pub fn heap_bytes(&self) -> usize {
@@ -119,7 +116,7 @@ pub fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u
 
 /// Clears `seq`'s bit for `v`; an emptied bitmap leaves the map. Returns the containers
 /// copied and whether the bit was present.
-pub(super) fn remove_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
+pub fn remove_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
     if !bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
         return (0, false);
     }

@@ -3,7 +3,7 @@
 //! order, D as row sequences, `lower` and `rows` — in the 13a small-file envelope (magic
 //! `NXIDX\0\0\x02` since Phase 24b, footer `count` = number of values over the positions,
 //! `body_crc` over header and body). The writer's tables are not in the file:
-//! [`LoadedIndexWriter::from_file`] reconstructs them (inversion, `UNKNOWN` latest values for the
+//! `LoadedIndexWriter::from_file` reconstructs them (inversion, `UNKNOWN` latest values for the
 //! rows of D).
 //!
 //! Body version 2 (Phase 24b, ADR 0033; little-endian, `nexdb_log::codec` primitives):
@@ -437,7 +437,7 @@ impl Body {
 }
 
 /// Reads and checks index file `file` of the entry `expect` describes (rules X1–X8 in order,
-/// streaming 1 MiB slices; X9 and X10 are checked by [`LoadedIndexWriter::from_loaded`]).
+/// streaming 1 MiB slices; X9 and X10 are checked by `LoadedIndexWriter::from_loaded`).
 ///
 /// # Errors
 ///

@@ -23,7 +23,7 @@ use crate::repr::RepId;
 /// recovery), read by the checkpoint capture. Shared per representation beside its root
 /// ([`crate::root::RepControl::persist`]), all atomics, no lock.
 #[derive(Debug, Default)]
-pub(crate) struct RepPersist {
+pub struct RepPersist {
     /// The persisted entry's `replay_from` (0: none, i.e. kind 4 or never written).
     replay_from: AtomicU64,
     /// Its file's length (`F` of decision 4).
@@ -39,10 +39,14 @@ pub(crate) struct RepPersist {
 /// A read of [`RepPersist`]. Its writers (installs, under the manifest mutex) and its reader
 /// (the capture) are serialized by the checkpoint-run mutex, so a read is never torn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PersistState {
+pub struct PersistState {
+    /// The persisted entry's `replay_from` (0: none).
     pub replay_from: Timestamp,
+    /// Its file's length.
     pub file_bytes: u64,
+    /// The WAL appended-bytes position at which `replay_from` was set.
     pub replay_wal: u64,
+    /// The representation's epoch at the capture that wrote or raised the entry.
     pub epoch: u64,
 }
 
@@ -76,13 +80,13 @@ impl RepPersist {
 /// An attached representation's root at the capture (the writer's state as it last
 /// published it, at `applied = visible_ts = C`); keeps that generation alive until the
 /// checkpoint's write ends.
-pub(crate) enum RepRoot {
+pub enum RepRoot {
     /// An index's root.
     Index(std::sync::Arc<IndexRoot>),
 }
 
 /// What the checkpoint capture decided for one representation (Phase 14 spec, decision table).
-pub(crate) enum RepCapture {
+pub enum RepCapture {
     /// Write a file at `C` from this root.
     Write(RepRoot),
     /// Unchanged since the entry's `replay_from`: raise it to `C`, keep the file.
@@ -105,8 +109,10 @@ impl std::fmt::Debug for RepCapture {
 }
 
 /// One representation of the capture: its decision with what the capture read.
-pub(crate) struct CapturedRep {
+pub struct CapturedRep {
+    /// The representation's manifest key.
     pub key: RepKey,
+    /// What the capture decided.
     pub decision: RepCapture,
     /// `RepControl::epoch` at the capture (stored by the install for `Write` and `Raise`).
     pub epoch: u64,
@@ -118,14 +124,14 @@ pub(crate) struct CapturedRep {
 }
 
 /// The manifest key of a representation.
-pub(crate) fn rep_key(rep: RepId) -> RepKey {
+pub fn rep_key(rep: RepId) -> RepKey {
     let RepId::Index(i) = rep;
     RepKey::Index(i)
 }
 
 /// What the capture read for one attached representation.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Inputs {
+pub struct Inputs {
     /// `RepControl::epoch` now.
     pub epoch: u64,
     /// Its [`RepPersist`].
@@ -145,9 +151,12 @@ pub(crate) struct Inputs {
 
 /// The decision for an attached representation (the rows of the decision table after "not
 /// attached").
-pub(crate) enum Decided {
+pub enum Decided {
+    /// Write a file at `C`.
     Write,
+    /// Raise the entry's `replay_from` to `C`.
     Raise,
+    /// Keep the entry.
     Keep,
     /// A help checkpoint's `Write` without a persisted entry of this incarnation.
     RebuildRequired,
@@ -155,7 +164,7 @@ pub(crate) enum Decided {
 
 /// The decision for an attached representation (Phase 14 decision 4; review finding 14-1: the
 /// raise reads the **table's** last mutation and the epoch, never a writer-side mark).
-pub(crate) fn decide(i: &Inputs) -> Decided {
+pub fn decide(i: &Inputs) -> Decided {
     let p = &i.persisted;
     // In the table's order: no persisted entry; rebuilt since the entry (its file is not this
     // incarnation's).
@@ -192,7 +201,7 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
 ///   holds back at least `2 × max(cwb / 2, F)` of WAL since its `replay_wal`, the help checkpoint
 ///   installs `RebuildRequired` instead: the writer stays attached, the install releases the WAL,
 ///   and the next regular checkpoint writes a file.
-pub(crate) fn decide_capture(i: &Inputs) -> Decided {
+pub fn decide_capture(i: &Inputs) -> Decided {
     match decide(i) {
         Decided::Write if i.help => {
             let p = &i.persisted;
@@ -232,7 +241,7 @@ fn help_keep_cap(checkpoint_wal_bytes: u64, file_bytes: u64) -> u64 {
 /// # Panics
 ///
 /// If `header` lacks the representation or its table (capture bugs).
-pub(crate) fn write_rep_file(
+pub fn write_rep_file(
     vfs: &dyn Vfs,
     id: FileId,
     key: RepKey,
