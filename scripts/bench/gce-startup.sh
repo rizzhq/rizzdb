@@ -322,6 +322,39 @@ suite_p2-wa() {
   wa_runs
 }
 
+# Phase 30b item 10 (spec "Close measurement protocol", step 1): the close launch's three runs
+# take seeds 1, 2 and 3 (P2's three launches all ran the CLI's default seed 1). Each run: the
+# commands of P2's criteria 1-3 (commit-disk on both disks with and without preallocation,
+# the e-shop closed loop and at half its rate, which report the commit rate, the checkout
+# and facet percentiles and the largest commit) and criterion 6's run at 100 commits/s with
+# checkpoints (wa-lsm-100); every file carries the suffix -s<seed>. The fio gates run once,
+# the analytics comparison once, after the three runs (step 3). The e-shop's measured
+# seconds are set by item 14 from a local run before the launch (at least three checkpoints
+# per run) and recorded in the phase log; until then P2's 120.
+suite_p3-close() {
+  local eshop_seconds=120 seed d
+  fio_disk nvme
+  fio_disk pd
+  fio_disk nvme overwrite
+  fio_disk pd overwrite
+  for seed in 1 2 3; do
+    for d in nvme pd; do
+      run_cmd "commit-disk-$d-s$seed" "$BIN/nexdb-experiment" commit-disk \
+        --dir "/mnt/$d/commit-disk" --fio-p50-us "$(fio_p50_us "$d")"
+      run_cmd "commit-disk-prealloc-$d-s$seed" "$BIN/nexdb-experiment" commit-disk \
+        --dir "/mnt/$d/commit-disk" --preallocate --fio-p50-us "$(fio_p50_us "$d" overwrite)"
+    done
+    run_cmd "eshop-nvme-s$seed" "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop \
+      --seed "$seed" --seconds "$eshop_seconds"
+    eshop_half "eshop-half-nvme-s$seed" /mnt/nvme/eshop-half "eshop-nvme-s$seed" \
+      "eshop-half-rate-s$seed" --seed "$seed" --seconds "$eshop_seconds"
+    run_cmd "wa-lsm-100-s$seed" "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+      --commit-rate 100 --seed "$seed"
+  done
+  local NEXDB_LINES=10000000
+  suite_analytics
+}
+
 # suite_analytics [SUFFIX]: the analytics comparison at NEXDB_LINES (default 10 M); every file
 # it and duckdb_side write carries SUFFIX (default none).
 suite_analytics() {
@@ -408,11 +441,13 @@ half_rate() {
   awk -v o="$ops" 'BEGIN { r = int(o / 2); if (r < 1) exit 1; printf "%d", r }'
 }
 
-# eshop_half NAME DIR SRC [RATEFILE]: the e-shop paced at half_rate SRC in DIR (Phase 18's
-# protocol). Without a figure the run is skipped and written to failures.txt; with RATEFILE
-# the rate used is written to RATEFILE.txt.
+# eshop_half NAME DIR SRC [RATEFILE [ARGS...]]: the e-shop paced at half_rate SRC in DIR
+# (Phase 18's protocol), with ARGS added (Phase 30b item 10: the seed and the seconds; RATEFILE
+# may be empty). Without a figure the run is skipped and written to failures.txt; with
+# RATEFILE the rate used is written to RATEFILE.txt.
 eshop_half() {
   local name=$1 dir=$2 src=$3 ratefile=${4:-} rate
+  shift $(($# < 4 ? $# : 4))
   if ! rate=$(half_rate "$src"); then
     echo "$name skipped: no ops/s figure of at least 2 in $src.txt" >> "$OUT/failures.txt"; upload; return 0
   fi
@@ -420,7 +455,7 @@ eshop_half() {
     if [ -n "$DRY" ]; then echo "$ratefile: the rate used ($rate)";
     else echo "rate: $rate ops/s (half of $src)" > "$OUT/$ratefile.txt"; fi
   fi
-  run_cmd "$name" "$BIN/nexdb-experiment" eshop --dir "$dir" --rate "$rate"
+  run_cmd "$name" "$BIN/nexdb-experiment" eshop --dir "$dir" --rate "$rate" "$@"
 }
 
 # duckdb_install VERSION SHA256 [SUFFIX]: downloads DuckDB VERSION's CLI to $DUCKDB_DIR and

@@ -1252,6 +1252,71 @@ pub struct EshopReport {
     /// Phase 25 (item A0, exit 4): `order_lines`' group-size histogram after the run
     /// (`Engine::lsm_group_histogram`; empty if it is not an LSM table).
     pub lines_histogram: Vec<u64>,
+    /// Phase 30b item 10: the run's seed (`EshopOpts::seed`; the three runs of a launch take
+    /// 1, 2 and 3).
+    pub seed: u64,
+    /// Phase 30b item 10: the measuring window's maintenance counts and version counts.
+    pub window: WindowCounts,
+}
+
+/// Phase 30b item 10 (spec "Harness and protocol", "Steady state"): what maintenance did in a
+/// measuring window, read from the engine's statistics at the window's ends (in `--ops` mode
+/// the window is the whole run). The spec's GC passes and WAL bytes retained are not here:
+/// the engine exposes neither count ([`WindowCounts::NOT_EXPOSED`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowCounts {
+    /// Flushes installed (`LsmStats::flushes`).
+    pub flushes: u64,
+    /// Compactions installed (`LsmStats::compactions`).
+    pub compactions: u64,
+    /// Checkpoints run by the checkpoint task or by stalled helpers
+    /// (`LsmStats::task_checkpoints + help_checkpoints`; an explicit `Engine::checkpoint` call
+    /// is not counted, and the measured run makes none).
+    pub checkpoints: u64,
+    /// Versions held by the e-shop's tables (`Engine::version_count`) at the window's start
+    /// and end.
+    pub versions: [u64; 2],
+}
+
+impl WindowCounts {
+    /// The spec's window fields the engine's statistics do not expose (left out, item 10).
+    pub const NOT_EXPOSED: &'static str =
+        "gc passes and wal bytes retained: not exposed by the engine's statistics";
+
+    /// Whether the window counts for a criterion: it holds a checkpoint and a compaction.
+    pub fn steady(&self) -> bool {
+        self.checkpoints > 0 && self.compactions > 0
+    }
+
+    /// `steady`, or `not steady` with what the window lacks.
+    pub fn verdict(&self) -> String {
+        let missing: Vec<&str> = [
+            (self.checkpoints == 0, "no checkpoint"),
+            (self.compactions == 0, "no compaction"),
+        ]
+        .iter()
+        .filter_map(|&(lacks, what)| lacks.then_some(what))
+        .collect();
+        if missing.is_empty() {
+            "steady".to_owned()
+        } else {
+            format!("not steady ({})", missing.join(", "))
+        }
+    }
+
+    /// The report's line.
+    pub fn line(&self) -> String {
+        format!(
+            "measuring window: {}; flushes {}, compactions {}, checkpoints {}, versions at start {}, at end {} ({})",
+            self.verdict(),
+            self.flushes,
+            self.compactions,
+            self.checkpoints,
+            self.versions[0],
+            self.versions[1],
+            Self::NOT_EXPOSED
+        )
+    }
 }
 
 /// The run's cumulative counters, sampled at the measured window's ends.
@@ -1268,6 +1333,24 @@ struct Counters {
     /// Price changes, stock-changing commits.
     changes: [u64; 2],
     captures: u64,
+    /// Phase 30b item 10: flushes, compactions, checkpoints ([`WindowCounts`]), versions.
+    maintenance: [u64; 4],
+}
+
+/// Phase 30b item 10: the engine-wide counts behind [`WindowCounts`] and the versions held by
+/// the e-shop's tables: `[flushes, compactions, checkpoints, versions]`.
+fn maintenance_counts(engine: &Engine, s: &Eshop) -> [u64; 4] {
+    let st = engine.lsm_stats();
+    let versions = [s.products, s.customers, s.carts, s.orders, s.lines]
+        .iter()
+        .map(|t| engine.version_count(*t) as u64)
+        .sum();
+    [
+        st.flushes,
+        st.compactions,
+        st.task_checkpoints + st.help_checkpoints,
+        versions,
+    ]
 }
 
 fn write_bytes() -> u64 {
@@ -1453,6 +1536,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         apply: apply_work(),
         changes: [&price_changes, &stock_commits].map(|c| c.load(Ordering::Relaxed)),
         captures: roots(),
+        maintenance: maintenance_counts(engine, s),
     };
     // The counters at the window's ends. Phase 24b review of item 0: in `--ops` mode the
     // window is the whole run, from before the clients start to after they are joined.
@@ -1678,6 +1762,13 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         analytics_skipped: all.analytics_skipped,
         analytics_scan: all.analytics_scan,
         lines_histogram: engine.lsm_group_histogram(s.lines).unwrap_or_default(),
+        seed: opts.seed,
+        window: WindowCounts {
+            flushes: e1.maintenance[0].saturating_sub(e0.maintenance[0]),
+            compactions: e1.maintenance[1].saturating_sub(e0.maintenance[1]),
+            checkpoints: e1.maintenance[2].saturating_sub(e0.maintenance[2]),
+            versions: [e0.maintenance[3], e1.maintenance[3]],
+        },
         ..EshopReport::default()
     };
     let mut total = 0;
@@ -1906,6 +1997,9 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         report.commits_per_s,
         report.bytes_written_per_commit
     );
+    // Phase 30b item 10: the seed and the window's maintenance, after the headline.
+    let _ = writeln!(out, "seed: {}", report.seed);
+    let _ = writeln!(out, "{}", report.window.line());
     let _ = writeln!(
         out,
         "facet dirty max (brand, category, color, size, material, price_band, stock_band): {:?}",
@@ -2649,6 +2743,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Phase 30b item 10: a window without a checkpoint or without a compaction is "not
+    /// steady", and the line says which is missing; flushes and GC count for nothing here.
+    #[test]
+    fn a_window_without_a_checkpoint_or_a_compaction_is_not_steady() {
+        let w = |compactions, checkpoints| WindowCounts {
+            flushes: 9,
+            compactions,
+            checkpoints,
+            versions: [10, 12],
+        };
+        assert!(w(1, 1).steady());
+        assert_eq!(w(3, 2).verdict(), "steady");
+        assert!(!w(1, 0).steady() && !w(0, 1).steady() && !w(0, 0).steady());
+        assert_eq!(w(1, 0).verdict(), "not steady (no checkpoint)");
+        assert_eq!(w(0, 4).verdict(), "not steady (no compaction)");
+        assert_eq!(
+            w(0, 0).verdict(),
+            "not steady (no checkpoint, no compaction)"
+        );
+        assert_eq!(
+            w(2, 0).line(),
+            "measuring window: not steady (no checkpoint); flushes 9, compactions 2, checkpoints 0, versions at start 10, at end 12 (gc passes and wal bytes retained: not exposed by the engine's statistics)"
+        );
+        let report = EshopReport {
+            seed: 3,
+            window: w(1, 1),
+            ..EshopReport::default()
+        };
+        let text = render(&report, Duration::ZERO);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "seed: 3", "{text}");
+        assert!(
+            lines[2].starts_with("measuring window: steady; flushes 9"),
+            "{text}"
+        );
     }
 
     /// Phase 30a item 23 (batch D review, finding 5): a skipped slot counts in the window its

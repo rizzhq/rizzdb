@@ -155,7 +155,7 @@ check() {
   if ! eval "$2"; then
     echo "gce_startup_test: FAIL $1: $2" >&2
     echo "--- stdout" >&2; cat "$case_dir/stdout" >&2
-    echo "--- failures.txt" >&2; cat "$case_dir/out/failures.txt" 2>/dev/null >&2
+    echo "--- failures.txt" >&2; cat "$case_dir/out/failures.txt" >&2 2>/dev/null
     failed=1
   fi
 }
@@ -273,6 +273,18 @@ for s in "${suites[@]}"; do
     echo "gce_startup_test: FAIL dry run of suite $s" >&2; cat "$scratch/dry-$s.txt" >&2; failed=1
   fi
 done
+
+# Item 10: the close suite's three runs take seeds 1, 2 and 3, with distinct output names; the
+# half-load run without extra arguments is unchanged.
+# shellcheck disable=SC2034 # read by the checks
+dry="$scratch/dry-p3-close.txt"
+for seed in 1 2 3; do
+  for name in eshop-nvme eshop-half-nvme wa-lsm-100; do
+    check "seed-$seed" "grep -qE '^$name-s$seed: .* --seed $seed( |\$)' \"\$dry\""
+  done
+done
+check seeds-distinct '[ "$(cut -d: -f1 "$dry" | sort | uniq -d | wc -l)" -eq 0 ]'
+check half-unchanged 'grep -qE "^eshop-half-nvme: .*eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme ops/s>$" "$scratch/dry-p2.txt"'
 
 if [ "$failed" -ne 0 ]; then
   echo "gce_startup_test: failed" >&2

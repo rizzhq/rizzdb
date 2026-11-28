@@ -985,3 +985,90 @@ fn analytics_writes_each_query_s_full_result_as_csv() {
     }
     let _ = std::fs::remove_file(&csv);
 }
+
+/// The versions held by the e-shop's tables.
+fn shop_versions(engine: &Engine, shop: &eshop::Eshop) -> u64 {
+    [
+        shop.products,
+        shop.customers,
+        shop.carts,
+        shop.orders,
+        shop.lines,
+    ]
+    .iter()
+    .map(|t| engine.version_count(*t) as u64)
+    .sum()
+}
+
+/// Phase 30b item 10 (spec "Harness and protocol", "Steady state"): the report holds the
+/// measuring window's flushes, compactions and checkpoints and the version counts at its ends,
+/// read from the engine's statistics; in `--ops` mode the window is the whole run, so they
+/// equal the statistics' change around `run`. One client and no executor: the run is
+/// deterministic. With the tiny LSM settings it flushes and compacts on the committers' path
+/// but no checkpoint runs (no checkpoint task, no helper stalled at `l0_stop`): "not steady
+/// (no checkpoint)", the test plan's case; with the standard settings at this size nothing is
+/// flushed: "not steady (no checkpoint, no compaction)". A steady window is the unit test's
+/// (`a_window_without_a_checkpoint_or_a_compaction_is_not_steady`): a checkpoint inside an
+/// `--ops` window needs the checkpoint task, which items 1–8 and 13 bring.
+#[test]
+fn the_report_counts_the_window_s_maintenance() {
+    let counts = |engine: &Engine, shop: &eshop::Eshop| {
+        let st = engine.lsm_stats();
+        (
+            st.flushes,
+            st.compactions,
+            st.task_checkpoints + st.help_checkpoints,
+            shop_versions(engine, shop),
+        )
+    };
+    for tiny in [true, false] {
+        let mut cfg = eshop::config(nexdb_txn::EngineConfig::default());
+        if tiny {
+            cfg.lsm = nexdb_txn::LsmConfig::tiny();
+        }
+        let engine = Engine::create(Arc::new(nexdb_log::SimVfs::new(23)), cfg).expect("create");
+        let shop = eshop::setup(&engine, 1_000, 23);
+        let opts = eshop::EshopOpts {
+            products: 1_000,
+            clients: 1,
+            ops: Some(3_000),
+            seed: 2,
+            analytics: false,
+            ..eshop::EshopOpts::default()
+        };
+        let before = counts(&engine, &shop);
+        let report = eshop::run(&engine, &shop, &opts);
+        let after = counts(&engine, &shop);
+        let w = report.window;
+        eprintln!("tiny {tiny}: {}", w.line());
+        assert_eq!(
+            (w.flushes, w.compactions, w.checkpoints),
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+            "tiny {tiny}"
+        );
+        assert_eq!(w.versions, [before.3, after.3], "tiny {tiny}");
+        assert!(w.versions[1] > w.versions[0], "the run wrote: {w:?}");
+        assert_eq!(report.seed, 2);
+        let text = eshop::render(&report, std::time::Duration::ZERO);
+        assert!(text.contains(&w.line()), "{text}");
+        assert!(text.contains("seed: 2\n"), "{text}");
+        if tiny {
+            assert!(w.flushes > 0 && w.compactions > 0, "{w:?}");
+            assert_eq!(w.checkpoints, 0, "{w:?}");
+            assert!(
+                text.contains("measuring window: not steady (no checkpoint); flushes "),
+                "{text}"
+            );
+        } else {
+            assert_eq!(
+                (w.flushes, w.compactions, w.checkpoints),
+                (0, 0, 0),
+                "{w:?}"
+            );
+            assert!(
+                text.contains("measuring window: not steady (no checkpoint, no compaction);"),
+                "{text}"
+            );
+        }
+    }
+}
