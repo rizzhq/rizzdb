@@ -1,6 +1,6 @@
 //! Loom models of the commit pipeline (Phase 20 spec, "Loom"; ADR 0023 decision 2), driving the
 //! real [`DurabilityLeader`], [`await_visible`] and publish-queue helpers through the
-//! `crate::sync` shims. The WAL is modelled by its sync point (the appended-through timestamp;
+//! `nexdb_base::sync` shims. The WAL is modelled by its sync point (the appended-through timestamp;
 //! a sync makes everything up to it durable), the commit section by a loom mutex around the
 //! queue.
 

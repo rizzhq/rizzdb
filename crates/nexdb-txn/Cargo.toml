@@ -14,7 +14,7 @@ nexdb-lsm.workspace = true
 roaring.workspace = true
 crc32c.workspace = true
 
-# Phase 29a (criterion 4): the loom models drive the library's own `crate::sync`, and the
+# Phase 29a (criterion 4): the loom models drive the loom switch (`nexdb_base::sync`), and the
 # dev-dependency on itself below builds the plain library under `--cfg loom` too.
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true
