@@ -79,7 +79,10 @@ not (
 # CI matrix's `differentials` job). The selection: the colscan unit differentials and the LSM
 # authorities against the reference, `column_scan`, `column_tables`, `columnar`, `differential`,
 # `index_differential`, `facet_cross_check`, the query differential, and the model differentials
-# of the other binaries (Phase 30a log, item 14).
+# of the other binaries (Phase 30a log, item 14). Batch D review, finding 7: also the model
+# differential of the commit's conflict cross-check (`conflicts`), the LSM tree's long history
+# against the reference, and the column-storage oracle tests of the facet, band, bitmap-planner,
+# ordered-index, schema-evolution, chunk-read and gather paths, and the bench's shadow oracle.
 [profile.differentials]
 fail-fast = false
 default-filter = """
@@ -96,4 +99,16 @@ default-filter = """
   | (binary_id(nexdb-txn::lsm_campaign) & test(=mixed_databases_match_the_model_and_the_reference_engine))
   | (binary_id(nexdb-query::query) & test(=two_sided_ranges_match_the_model_on_every_path))
   | (binary_id(nexdb-lsm::tree) & test(/equal_the_model/))
+  | binary_id(nexdb-txn::conflicts)
+  | (binary_id(nexdb-txn) & test(=lsm::tests::a_long_history_compacts_and_stays_equal))
+  | (binary_id(nexdb-txn::facets) & test(/_equal_a_.*oracle::column$/))
+  | (binary_id(nexdb-txn::facet_positions) & test(/_equal_a_.*oracle::column$/))
+  | (binary_id(nexdb-txn::ordered_indexes) & test(=index_reads_equal_a_filtered_scan::column))
+  | (binary_id(nexdb-txn::schema_evolution) & test(=lsm_and_column_tables_evolve_like_the_reference))
+  | (binary_id(nexdb-query::facet_paths) & test(/::column$/))
+  | (binary_id(nexdb-query::facet_bands) & test(/::column$/))
+  | (binary_id(nexdb-query::bitmap_planner) & test(/::column$/))
+  | (binary_id(nexdb-lsm::chunk_reads) & test(=fetch_equals_the_scan_oracle))
+  | binary_id(nexdb-lsm::column_gather_equals_per_key)
+  | binary_id(nexdb-bench::correctness)
 """
