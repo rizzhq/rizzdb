@@ -47,6 +47,14 @@ against, something that can be operated.
    re-measured once at the close on the P2 host, with maintenance on, and reported beside the P2
    figures (the new figures become P4's baseline input).
 
+**Amendment (2026-11-28, the user's decision, row 116).** The last clause of criterion 3,
+"the production line count of the workspace goes down", is no longer a criterion. Asked
+whether the miss should be accepted (58 274 lines against the baseline of 57 373, about 700
+more after 29c), the user called the count a vanity metric and left the choice to the
+coordinator. The rest of criterion 3 stands: the Phase 29 items are deleted or moved, and no
+test hook is reachable without the `testing` feature. The count stays in each phase log and
+in the milestone close report as information.
+
 ## Phases
 
 | # | Phase | Size | Depends on |
@@ -123,7 +131,8 @@ constructors. Local checks only. **29b (moves and splits) closed on 2026-11-27**
 `check-move.py` and `check-mir.sh`. Production lines 57 913 (+540 against the P3 baseline).
 Local checks only. **29c** (the foundation and index crates,
 [spec](specs/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about
-58 620, above the baseline, so it waits for the user before item 1 (the spec's stop rule).
+58 620, above the baseline; the user answered on 2026-11-28 (row 116, amendment below), so
+item 1 starts.
 
 **30a: items 1–11 and 13–26 closed on 2026-11-28** (row 112;
 [spec](specs/phase-30a-review-defects.md), [log](specs/logs/phase-30a-log.md)); item 12 (the
