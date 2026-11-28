@@ -43,9 +43,10 @@ pub(crate) struct IndexWriter {
     pub(super) root: IndexRoot,
     /// Per position, in the definition's order.
     pub(super) positions: Vec<PositionState>,
-    /// **Test only:** panics in a prune install after its first bit removal.
-    #[cfg(test)]
-    pub(super) install_panic: bool,
+    /// **Test only:** panics in a prune install after its first bit removal
+    /// ([`IndexWriter::set_install_panic`]).
+    #[cfg(feature = "testing")]
+    install_panic: bool,
 }
 
 /// One position's writer state (Phase 24b): what one index's writer held before, beside the
@@ -102,7 +103,7 @@ impl IndexWriter {
             table,
             root: IndexRoot::empty(positions.len(), lower),
             positions,
-            #[cfg(test)]
+            #[cfg(feature = "testing")]
             install_panic: false,
         }
     }
@@ -670,6 +671,14 @@ impl IndexWriter {
     #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
     pub(crate) fn root(&self) -> &IndexRoot {
         &self.root
+    }
+
+    /// **Test only:** makes the next prune install panic after its first bit removal
+    /// (`a_panic_in_a_prune_install_disconnects_the_index`).
+    #[cfg(feature = "testing")]
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
+    pub(crate) fn set_install_panic(&mut self, on: bool) {
+        self.install_panic = on;
     }
 }
 

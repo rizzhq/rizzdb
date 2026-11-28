@@ -2186,7 +2186,7 @@ fn a_panic_in_a_prune_install_disconnects_the_index() {
     put(&e, 1, 0);
     attach(&e);
     put(&e, 1, 1); // dirty: bits 0 and 1
-    with_writer(&e, |w| w.install_panic = true);
+    with_writer(&e, |w| w.set_install_panic(true));
     e.gc();
     assert!(!e.poisoned());
     assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
