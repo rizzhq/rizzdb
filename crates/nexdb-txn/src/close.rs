@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use nexdb_core::{Error, Result};
 
 use crate::locks;
+use crate::locks::{RankGuard, ranked};
 use crate::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
 
 /// Per engine whose gate this thread holds (its `CloseState`'s address), how many of its entry
@@ -94,7 +95,7 @@ pub(crate) struct GateGuard<'a> {
     key: usize,
     /// `Some` at the outermost entry point; dropped before the rank.
     _read: Option<RwLockReadGuard<'a, ()>>,
-    _rank: Option<locks::RankGuard>,
+    _rank: Option<RankGuard>,
 }
 
 impl Drop for GateGuard<'_> {
@@ -159,7 +160,7 @@ impl CloseState {
                 _rank: None,
             });
         }
-        let rank = locks::ranked(locks::rank::GATE);
+        let rank = ranked(locks::rank::GATE);
         let shared = read(&self.gate);
         if self.is_closed() {
             // The close's barrier may be waiting for this read lock: leave at once.

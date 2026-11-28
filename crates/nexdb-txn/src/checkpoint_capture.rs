@@ -12,6 +12,7 @@ use nexdb_log::manifest::{DerivedState, EditOp, ManifestEdit, ManifestV2, RepKey
 use nexdb_log::{Checkpointer, Vfs};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
+use crate::locks::ranked;
 use crate::persist::{CapturedRep, RepCapture};
 use crate::sync::Ordering;
 use crate::{
@@ -66,7 +67,7 @@ impl EngineInner {
     /// [`Self::checkpoint`]; `flushing` forces a write of every changed attached
     /// representation ([`Self::checkpoint_flushing`]).
     fn checkpoint_run_with(&self, flushing: bool) -> Result<()> {
-        let _rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
+        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint_run
             .lock()
@@ -132,7 +133,7 @@ impl EngineInner {
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
         // Ranked once held: a thread holding the mutex already never gets here.
-        let rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
+        let rank = ranked(locks::rank::CHECKPOINT_RUN);
         let result = still_needed().then(|| self.checkpoint_holding_run(CheckpointKind::Help));
         drop(run);
         drop(rank);

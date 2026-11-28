@@ -3,6 +3,7 @@
 
 use nexdb_core::{IndexId, TableId, Timestamp};
 
+use crate::locks::ranked;
 use crate::sync::Ordering;
 use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, root};
 
@@ -44,7 +45,7 @@ impl EngineInner {
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done; // unknown representation
         };
-        let _rank = locks::ranked(locks::rank::MAINTENANCE);
+        let _rank = ranked(locks::rank::MAINTENANCE);
         let _guard = match mutex.try_lock() {
             Ok(guard) => guard,
             // A panicked step leaves every state consistent under its own lock; keep going.
@@ -63,7 +64,7 @@ impl EngineInner {
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done;
         };
-        let _rank = locks::ranked(locks::rank::MAINTENANCE);
+        let _rank = ranked(locks::rank::MAINTENANCE);
         let _guard = mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

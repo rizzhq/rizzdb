@@ -1,6 +1,7 @@
 //! Version GC and retention (Phase 19 split of `lib.rs`; ADR 0017): GC passes, live and
 //! retained bytes, the retention metrics and their counters.
 
+use crate::locks::ranked;
 use crate::{EngineInner, GcStats, Horizons, PinAges, Revocation, locks};
 
 /// Retention metrics (ADR 0017; the engine has no logger, so over-budget is a flag and a
@@ -39,7 +40,7 @@ impl EngineInner {
     /// reclaims versions below the version horizon (ADR 0017).
     pub fn gc(&self) -> GcStats {
         // Serialized: concurrent callers wait (Phase 10 spec, "GC, retention budget").
-        let _rank = locks::ranked(locks::rank::GC);
+        let _rank = ranked(locks::rank::GC);
         let _gc = self
             .gc
             .lock()

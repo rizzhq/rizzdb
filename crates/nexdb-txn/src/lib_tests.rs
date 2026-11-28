@@ -102,8 +102,8 @@ fn the_commit_section_flag_ends_with_its_guard() {
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     {
         let _section = e.commit_section().unwrap();
-        let _check = locks::enter_cross_check();
-        assert!(!locks::in_commit_section());
+        let _check = crate::locks::enter_cross_check();
+        assert!(!crate::locks::in_commit_section());
         assert_eq!(
             authority
                 .get(e.visible_ts(), nexdb_core::RowId::new(0))
@@ -111,7 +111,7 @@ fn the_commit_section_flag_ends_with_its_guard() {
             None
         );
     }
-    assert!(!locks::in_commit_section());
+    assert!(!crate::locks::in_commit_section());
     assert_eq!(
         authority
             .key_owner(
