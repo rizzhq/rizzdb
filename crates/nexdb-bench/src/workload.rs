@@ -42,7 +42,8 @@ pub struct WorkloadConfig {
     pub rebuild_every: Option<Duration>,
     /// Phase 30a item 24: a rebuild once the index answered this many forced reads since the
     /// last rebuild (counted, so a loaded host cannot rebuild the index faster than it
-    /// answers); beside `rebuild_every`. `None` is off.
+    /// answers); beside `rebuild_every`. `None` is off. The forced index reads run only with
+    /// `cross_check`, so without it this never fires.
     pub rebuild_after_index_reads: Option<usize>,
     /// Checkpoint period.
     pub checkpoint_every: Option<Duration>,
