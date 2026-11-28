@@ -773,3 +773,25 @@ Checks: the three commits' tests are test-only and independent; `cargo fmt --all
 clippy runs, `check-disallowed.sh`, `cargo doc -D warnings` and the ci profile (1 353 passed,
 57 skipped; 1 348 before) ran on the tree holding all three, before the first of them was
 committed; the loom command after the model edit: 43 (3 + 40), warning-free.
+
+Review of item 3 (`ultra`, an independent agent, 2026-11-28, at `e02ef21`): no blocking or
+major finding. **The reviewer's verification:** an old-versus-new trace harness over the B13
+reads gave 268 lines byte-identical before and after in debug (default, column and tiny
+configurations) and release (default and column); the pin matrix passed (142 tests in debug,
+141 in release, in each of the three configurations); 25 mutants were killed; the loom command
+43. Each fix below is a test checked against its named mutant by a temporary edit (source
+restored, confirmed by `git diff`); each fix commit was checked on its own (`cargo fmt --all
+--check`, both clippy runs, `check-disallowed.sh`, `cargo doc -D warnings`, the ci profile:
+1 355, 1 361 and 1 362 passed, 57 skipped each time). Notes 5–8 are accepted without a code
+change, to be confirmed by the coordinator's decision-log row 120.
+
+| Finding | Severity | Disposition | Fixing commit |
+| --- | --- | --- | --- |
+| 1. `tests/read_errors.rs` calls none of the B13 entry points; "a failed read counts nothing" (`count_index_scan` after the fetch) unpinned | Minor (tests) | Fixed: `read_errors::failed_facet_reads_count_no_index_scan` (the draft of a lost session, checked and kept): `facet_counts_filtered` (failing recheck), `bitmap_scan` with a failing recheck and with a failing fetch from the store, `facet_candidates` (failing read) each return the injected error, one failing read each, and `index_scans`, `candidates`, `rechecked`, `false_positives` stay unchanged; without the fault each answers and counts one scan. Mutants, all killed at "a failed read counts no index scan": the scan counting before the fetch; the candidates counting before their read; the counts and the scan counting before propagating the algebra's error | `5c5fd61` |
+| 2. `ScanRows::{committed, rechecked, passed}` → `count_index_scan`, and the counts' `count_index_scan(0, rows_fetched, 0)`, asserted by no test | Minor (tests) | Fixed: `facets::index_scans_count_candidates_rechecks_and_false_positives` (every storage): a scan with three committed candidates, two dirty ones rechecked, one of them failing, counts `[1, 3, 2, 1]` (scans, candidates, rechecked, false positives) and returns the right rows; the counts without a condition `[1, 0, 2, 0]`, `rows_fetched` 2; the candidates `[1, 6, 0, 0]`. Mutants, all killed: `passed` never incremented; `committed` from the exact set; `rechecked + 1`; the counts reporting 0 rechecked | `9821145` |
+| 3. `the_freshness_check_reports_a_flipped_bit` reaches only the image branch of `compare_with_fresh` | Minor (tests) | Fixed: `index::tests::the_freshness_check_reports_a_bit_count_that_differs` (a counted re-insert of a set bit: the image unchanged, asserted; only the writer's count differs; the error names both counts). Mutant (no counter comparison): killed (the check returns `Ok`). **Left unpinned:** the position-count branch (a writer and a fresh build of one definition cannot differ in positions without a second mutator) and the engine's recheck of `visible_ts` after taking the section (a race; pre-existing) | `94e96d7` |
+| 4. The debug assertions B13 moved (`FacetPlan::debug_assert_fetches_conditions`, `of_estimate`) and the `+ own` of the estimates' rows untested | Note (tests) | Fixed: three debug-only `should_panic` tests (`candidates_without_a_condition_column_panic_in_debug_builds`, `a_bitmap_estimate_of_an_invalid_scan_panics_in_debug_builds`, `a_candidates_estimate_of_an_invalid_request_panics_in_debug_builds`); the test of 2 asserts both estimates with a write set of three rows. Mutants, all killed: each assertion removed; either estimate's rows without the own rows | `9821145` |
+| 5. The scan filters the own rows before the fetch | Note | Accepted: unobservable (a pure step, no read, lock, counter or error between; row 120) | none |
+| 6. B10's field compiles in every `testing` build (the bench's `verify` too) | Note | Accepted: as the spec says (row 120) | none |
+| 7. (Forward) `FacetPlan.indexes` is a private field the `Txn` glue reads, which needs an accessor at I4; `check.rs` holds the engine half and `compare_with_fresh`, which I3 must split | Note | Accepted, for item 7 (row 120) | none |
+| 8. `facet_plan_only` black-boxes `(TableDef, FacetPlan)` | Note | Accepted: the same work as before (row 120) | none |

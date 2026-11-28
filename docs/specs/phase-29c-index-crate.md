@@ -327,7 +327,7 @@ counts production lines that change file or crate; "prod" is net production line
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | The "before" binary; B1 with its new tests; B2; B3 | Criterion 4 for these cuts | 120 / +40 / +80 | ADR 0041 accepted | Reviewed | `9459af1`, `9d8b863`, `37193cb`, `3bb2325`; review fixes `28b58bf`, `a51cf95`, `b3d24d3` |
 | 2 | B4–B9, B11 | Criterion 4; criterion 8 (B8) | 150 (in crate) / +200 / +60 | 1 | Reviewed | `4484504`, `b7ff2df`, `5bd1870`, `cbe3cab`, `044d56c`, `e8a4037`, `c54438a`, `13c6c99`, `9c6701b`; review fixes `1d27861`, `163e590`, `a37b3e9` |
-| 3 | B10, B13 (two commits), B14, B15 | Criterion 4 | 450 (in crate) / +120 / +40 | 2 | Implemented | `4811eee`, `d49add0`, `78154b6`, `bc995b8`, `415914d`, `e02ef21` |
+| 3 | B10, B13 (two commits), B14, B15 | Criterion 4 | 450 (in crate) / +120 / +40 | 2 | Reviewed | `4811eee`, `d49add0`, `78154b6`, `bc995b8`, `415914d`, `e02ef21`; review fixes `5c5fd61`, `9821145`, `94e96d7` |
 | 4 | B16, B17, B18 | The no-feature builds; the loom command | 0 / +150 / 400 changed | 3 | Implemented | `6c904b4`, `f8d633d`, `acd330d` |
 | 5 | `nexdb-base`: two move commits; the dependency lint | Criterion 1 | 770 / +40 / 0 | 4 | Implemented | `042f673`, `96b6779`, `c6efb74`, `c58d94a`, `c242ddd`, `ba829e8`, `472a290`, `186dce6`, `e2cd671` |
 | 6 | `nexdb-index`: I1, I2 | Criterion 2 in part; criterion 6 | 2 300 / +40 / 1 000 moved | 5 | Pending | |
