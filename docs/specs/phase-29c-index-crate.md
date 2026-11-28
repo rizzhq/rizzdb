@@ -326,7 +326,7 @@ counts production lines that change file or crate; "prod" is net production line
 | # | Item | Acceptance criteria | Est. moved / prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | The "before" binary; B1 with its new tests; B2; B3 | Criterion 4 for these cuts | 120 / +40 / +80 | ADR 0041 accepted | Implemented | `9459af1`, `9d8b863`, `37193cb`, `3bb2325` |
-| 2 | B4–B9, B11 | Criterion 4; criterion 8 (B8) | 150 (in crate) / +200 / +60 | 1 | Pending | |
+| 2 | B4–B9, B11 | Criterion 4; criterion 8 (B8) | 150 (in crate) / +200 / +60 | 1 | Implemented | `4484504`, `b7ff2df`, `5bd1870`, `cbe3cab`, `044d56c`, `e8a4037`, `c54438a`, `13c6c99`, `9c6701b` |
 | 3 | B10, B13 (two commits), B14, B15 | Criterion 4 | 450 (in crate) / +120 / +40 | 2 | Pending | |
 | 4 | B16, B17, B18 | The no-feature builds; the loom command | 0 / +150 / 400 changed | 3 | Pending | |
 | 5 | `nexdb-base`: two move commits; the dependency lint | Criterion 1 | 770 / +40 / 0 | 4 | Pending | |

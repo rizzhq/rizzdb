@@ -302,6 +302,16 @@ checks only** until GitHub Actions starts jobs again (row 81).
   text:** `load` and `load_one` take the options too (they read the other two fields).
   Pins: `tests/persisted_recovery.rs` and `tests/persisted_crash.rs` (18 passed); the loom
   library build; the ci profile (1 344 passed).
+- **Item 2 status.** Commits `4484504` (B4), `b7ff2df` (B5), `5bd1870` (B6), `cbe3cab` (B7
+  test), `044d56c` (B7), `e8a4037` (ADR 0024, late for B6), `c54438a` (B8, with ADR 0016 and
+  0035), `13c6c99` (B9), `9c6701b` (B11), local only (not pushed). Before each code commit:
+  `cargo fmt --check`, both clippy runs, `check-disallowed.sh`, `cargo doc -D warnings`, the
+  ci profile (1 343 passed before B7's test, 1 344 after; 57 skipped each time), and the
+  loom library build under `-D warnings`. After B8 and at the end: the loom command, 43
+  tests (3 + 40), warning-free. At the end: `cargo doc --all-features -D warnings` passes;
+  `grep -rn as_any_mut crates/` is empty (criterion 8). Not run for item 2: the full checks
+  of the done gate (the full nextest, the differentials in release, the tiny and column
+  configurations, the crash campaign), which belong to the batch's done gate.
 
 ## Review log
 

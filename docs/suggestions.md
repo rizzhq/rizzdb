@@ -87,3 +87,18 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   Also: `check-mir.sh` accepts a `git commit-tree` object, which lets a move be verified before
   it is committed on the branch (no amend needed when a check fails); worth one line in its
   usage text.
+- 2026-11-28 (29c item 2): the ci profile still holds real-time tests that fail on a loaded
+  host: `nexdb-log`'s `sim::tests::a_waiters_hold_excludes_its_wait` (a 200 ms hold must
+  appear as a wait of at least 150 ms, and the waiter's own hold must stay below 50 ms) failed
+  once while the run took 172 s instead of about 105 s, and then passed alone and on a rerun.
+  It could move to a profile that does not run in parallel with the suite, or allow a wider
+  margin for the waiter's own hold.
+- 2026-11-28 (29c item 2): the spec's rule "a cut that changes what an ADR describes amends it
+  in the cut's commit" was checked only for the ADRs the cut's row names. B6 (`RowSource`)
+  names none, although ADR 0041's header lists 0024 for it, so the amendment came one commit
+  late. A spec's cuts table could carry an "ADR amended" column, filled from the ADR's
+  header.
+- 2026-11-28 (29c item 2): the loom models of the index prune finish in about 5 ms each with
+  `preemption_bound` 3, so their run time tells nothing about coverage. Recording the
+  number of explored interleavings (loom's `LOOM_LOG` or a counter in the model's closure)
+  would show whether a rewiring like B8 changed what the models explore.
