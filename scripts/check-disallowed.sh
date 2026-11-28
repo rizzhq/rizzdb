@@ -525,36 +525,48 @@ echo "check-disallowed: model uses ok (${#model_files[@]} files; fixture: $fixtu
 # Phase 29c (ADR 0041 decisions 2 and 7): invariants that crate privacy enforced while the
 # foundation and the index code were modules of `nexdb-txn` (the single-writer rule of the
 # synchronous set, the commit-section flag, the publication protocol's entry points) are kept
-# by two rules.
+# by these rules (review of items 4-5, findings 1, 3, 4 and 5).
 # (a) Dependency direction: in the direct edges of every workspace member from `cargo
-#     metadata --no-deps` (normal, dev and build, every target), only `nexdb-txn` depends on
-#     `nexdb-index`, and only `nexdb-index` and `nexdb-txn` depend on `nexdb-base`; a crate's
-#     dev edge to itself (29a's `testing` pattern) is excepted. The edges are printed as
-#     `FROM -> TO (KIND)`, the form of the fixture.
+#     metadata --no-deps` (normal, dev and build, every target; path, registry and git
+#     dependencies alike, matched by name), only `nexdb-txn` depends on `nexdb-index`, and only
+#     `nexdb-index` and `nexdb-txn` depend on `nexdb-base`; a crate's dev edge to itself (29a's
+#     `testing` pattern) is excepted. The two crates' own edges are allow-listed: `nexdb-base`
+#     depends only on `nexdb-core`, `nexdb-log` and `loom`; `nexdb-index` only on those, on
+#     `nexdb-base`, `roaring` and `crc32c`, and in dev on `nexdb-seed`, `proptest`, `rand` and
+#     `rand_chacha` (so not on `nexdb-lsm`, criterion 2 of the phase). The edges are printed as
+#     `FROM -> TO (KIND)`, the form of the fixture. No `Cargo.toml` under the root outside the
+#     workspace's members (a nested workspace, an excluded package; `target/`, `.git/` and
+#     `refs/` are not looked at) names `nexdb-base` or `nexdb-index`, so no crate escapes (a)
+#     by not being a member; the root's `[workspace.dependencies]` declares them.
 # (b) Re-exported foundation types carry `#[doc(hidden)]` methods to the crates above (ADR
 #     0041 decision 7's residual): no code of `nexdb-query` or `nexdb-bench` (every `.rs` file,
-#     tests included; comments and string literals are not code) calls
-#     `Subscription::{new, push, cancel, with_locks, queued_mutations}`,
-#     `Published::without_patches` or `LockStats`'s lock functions (`read`, `write`, `lock`,
-#     `lock_ranked`, `lock_std`). Textual: the distinctive names (`cancel`, `with_locks`,
-#     `queued_mutations`, `without_patches`, `lock_ranked`, `lock_std`) are flagged after `.`
-#     or `::` on any receiver; the generic ones (`new`, `push`, `read`, `write`, `lock`) only
-#     in a path through the type (`Subscription::push(…)`, `<LockStats>::read(…)`). **Limit:**
-#     a generic-named method called on a value (`sub.push(r)`) cannot be told from `Vec::push`
-#     without types; neither crate names `Subscription`, `Published` or `LockStats` today.
-# The fixtures prove that the rules fire: each must report exactly its lines marked
+#     tests included) names `Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed`
+#     or `subscribe_at_current`, or calls a distinctive hidden method (`cancel`, `with_locks`,
+#     `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait`) on any
+#     receiver (`scripts/check_foundation_names.py hidden`: comments and literals are not code,
+#     paths may span lines). Neither crate names those types today; a value of them cannot be
+#     obtained from the engine's API without naming one of them or that function.
+# (c) `nexdb_txn::locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
+#     `LockStatsSnapshot`, `WORK_BOUND` and `rank`, and no other file of `nexdb-txn` re-exports
+#     from `nexdb_base::locks` but the crate root's `WaitHistogram`
+#     (`scripts/check_foundation_names.py reexports`; ADR 0041 decision 8).
+# The fixtures prove that rules (a) and (b) fire: each must report exactly its lines marked
 # `// VIOLATION:`.
 dep_edges() {
   python3 -c '
 import json, sys
 for pkg in json.load(sys.stdin)["packages"]:
     for dep in pkg["dependencies"]:
-        if dep.get("path"):
-            print(pkg["name"] + " -> " + dep["name"] + " (" + (dep["kind"] or "normal") + ")")
+        print(pkg["name"] + " -> " + dep["name"] + " (" + (dep["kind"] or "normal") + ")")
 '
 }
 dep_violations() {
   awk '
+    BEGIN {
+      split("nexdb-core nexdb-log loom", a, " "); for (k in a) base_out[a[k]] = 1
+      split("nexdb-core nexdb-log nexdb-base roaring crc32c loom", a, " "); for (k in a) index_out[a[k]] = 1
+      split("nexdb-seed proptest rand rand_chacha", a, " "); for (k in a) index_dev[a[k]] = 1
+    }
     {
       line = $0
       sub(/[ \t]*\/\/.*/, "", line)
@@ -564,21 +576,13 @@ dep_violations() {
       if (from == to && kind == "(dev)") next
       if (to == "nexdb-index" && from != "nexdb-txn") print $0
       else if (to == "nexdb-base" && from != "nexdb-txn" && from != "nexdb-index") print $0
+      else if (from == "nexdb-base" && !(to in base_out)) print $0
+      else if (from == "nexdb-index" && !(to in index_out) && !(kind == "(dev)" && to in index_dev)) print $0
     }
   ' "$@"
 }
 hidden_calls() {
-  awk '
-    {
-      code = $0
-      gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
-      sub(/\/\/.*/, "", code)
-      if (code ~ /(\.|::)[ \t]*(cancel|with_locks|without_patches|queued_mutations|lock_ranked|lock_std)([^A-Za-z0-9_]|$)/ ||
-          code ~ /(^|[^A-Za-z0-9_])Subscription[ \t]*>?[ \t]*::[ \t]*(new|push|cancel|with_locks|queued_mutations)([^A-Za-z0-9_]|$)/ ||
-          code ~ /(^|[^A-Za-z0-9_])LockStats[ \t]*>?[ \t]*::[ \t]*(read|write|lock|lock_ranked|lock_std)([^A-Za-z0-9_]|$)/)
-        print FILENAME ":" FNR ": " $0
-    }
-  ' "$@"
+  python3 "$root/scripts/check_foundation_names.py" hidden "$@"
 }
 edges_fixture="$root/tests/fixtures/deps/edges.txt"
 fixture_expected=$(fixture_count dependency-edge "$edges_fixture") || exit 1
@@ -594,8 +598,31 @@ if ! metadata=$(cd "$root" && cargo metadata --quiet --format-version 1 --no-dep
 fi
 edge_violations=$(dep_violations <<<"$edges")
 if [ -n "$edge_violations" ]; then
-  echo "check-disallowed: dependency edges against ADR 0041 decision 2 (only nexdb-txn depends on nexdb-index; only nexdb-index and nexdb-txn on nexdb-base):" >&2
+  echo "check-disallowed: dependency edges against ADR 0041 decision 2 (only nexdb-txn depends on nexdb-index; only nexdb-index and nexdb-txn on nexdb-base; the two crates' own edges allow-listed):" >&2
   echo "$edge_violations" >&2
+  exit 1
+fi
+if ! members=$(python3 -c '
+import json, sys
+for pkg in json.load(sys.stdin)["packages"]:
+    print(pkg["manifest_path"])
+' <<<"$metadata"); then
+  echo "check-disallowed: cannot list the workspace members' manifests" >&2
+  exit 1
+fi
+mapfile -d '' manifests < <(
+  find "$root" \( -name target -o -name .git -o -path "$root/refs" \) -prune -o -name Cargo.toml -type f -print0
+)
+outside=()
+for m in "${manifests[@]}"; do
+  if [ "$m" != "$root/Cargo.toml" ] && ! grep -qxF "$m" <<<"$members" &&
+    grep -Eq '(^|[^A-Za-z0-9_-])nexdb-(base|index)([^A-Za-z0-9_-]|$)' "$m"; then
+    outside+=("${m#"$root"/}")
+  fi
+done
+if [ "${#outside[@]}" -ne 0 ]; then
+  echo "check-disallowed: a manifest outside the workspace's members names nexdb-base or nexdb-index:" >&2
+  printf '  %s\n' "${outside[@]}" >&2
   exit 1
 fi
 hidden_fixture="$root/tests/fixtures/deps/hidden_calls.rs"
@@ -616,8 +643,14 @@ if [ "${#hidden_files[@]}" -eq 0 ]; then
 fi
 hidden_violations=$(hidden_calls "${hidden_files[@]}")
 if [ -n "$hidden_violations" ]; then
-  echo "check-disallowed: nexdb-query or nexdb-bench calls a #[doc(hidden)] foundation method (ADR 0041 decision 7):" >&2
+  echo "check-disallowed: nexdb-query or nexdb-bench names a re-exported foundation type or calls a #[doc(hidden)] method (ADR 0041 decision 7):" >&2
   echo "$hidden_violations" >&2
   exit 1
 fi
-echo "check-disallowed: dependency direction ok ($(grep -c . <<<"$edges") edges; fixture: $edge_hits/$edge_expected flagged); hidden calls ok (${#hidden_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
+mapfile -d '' txn_files < <(find "$root/crates/nexdb-txn/src" -name '*.rs' -print0)
+if ! reexport_violations=$(python3 "$root/scripts/check_foundation_names.py" reexports "${txn_files[@]}"); then
+  echo "check-disallowed: nexdb_txn::locks must re-export exactly BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND and rank, and nothing else of nexdb-txn but the root's WaitHistogram (ADR 0041 decision 8):" >&2
+  echo "$reexport_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: dependency direction ok ($(grep -c . <<<"$edges") edges; fixture: $edge_hits/$edge_expected flagged; ${#manifests[@]} manifests); hidden calls ok (${#hidden_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged); lock re-exports ok (${#txn_files[@]} files)"

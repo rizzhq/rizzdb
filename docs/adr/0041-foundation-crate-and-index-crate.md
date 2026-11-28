@@ -168,4 +168,24 @@ index code reads rows through a generic parameter.
 
 ## Amendments
 
-None.
+### 2026-11-28, Phase 29c items 4–5 review: the lint as built
+
+Review of items 4–5, findings 1, 4, 5 and 12 ([phase log](../specs/logs/phase-29c-log.md)).
+The body is unchanged; what it says differently from the lint as built:
+
+- **Decision 2 says `cargo tree`;** the lint reads the direct edges of every workspace member
+  from `cargo metadata --no-deps` (normal, dev and build, every target; path, registry and
+  git dependencies alike, by name), as the phase spec says. It also allow-lists the outgoing
+  edges of the two crates (`nexdb-base`: `nexdb-core`, `nexdb-log`, `loom`; `nexdb-index`:
+  those, `nexdb-base`, `roaring`, `crc32c`, and in dev `nexdb-seed`, `proptest`, `rand`,
+  `rand_chacha`), so "does not depend on `nexdb-lsm`" is checked, and fails if a manifest
+  outside the workspace's members names either crate.
+- **Decision 7's second rule** forbids more than calls: `nexdb-query` and `nexdb-bench` name
+  none of the re-exported types with hidden methods (`Subscription`, `Published`,
+  `LockStats`, `WaitHistogram`, `Timed`) nor `subscribe_at_current`, and call none of the
+  distinctive hidden methods on any receiver (`WaitHistogram`'s recorder is `record_wait` for
+  this); comments and literals are not code. A call by a generic name (`push`, `lock`) needs
+  a value of such a type, which those crates cannot obtain without naming one.
+- **Decision 8's explicit list** of `nexdb_txn::locks` is checked: that module re-exports
+  exactly its six items, and no other file of `nexdb-txn` re-exports from
+  `nexdb_base::locks` but the crate root's `WaitHistogram`.

@@ -1,8 +1,9 @@
 Fixture of `scripts/check-disallowed.sh` (Phase 29c, ADR 0041 decision 2): direct dependency
 edges of workspace members, as the script prints them from `cargo metadata` (`FROM -> TO
 (KIND)`). Only `nexdb-txn` depends on `nexdb-index`, and only `nexdb-index` and `nexdb-txn` on
-`nexdb-base`; a crate's dev edge to itself is excepted. The script expects exactly the lines
-that end with a VIOLATION comment to be reported.
+`nexdb-base`; a crate's dev edge to itself is excepted; the two crates' own edges are
+allow-listed (review of items 4-5, finding 4). The script expects exactly the lines that end
+with a VIOLATION comment to be reported.
 nexdb-txn -> nexdb-base (normal)
 nexdb-txn -> nexdb-index (normal)
 nexdb-txn -> nexdb-txn (dev)
@@ -17,4 +18,19 @@ nexdb-lsm -> nexdb-base (build) // VIOLATION: a build edge counts
 nexdb-base -> nexdb-index (normal) // VIOLATION: the foundation names the index crate
 nexdb-base -> nexdb-base (normal) // VIOLATION: a normal edge to itself is not the excepted dev edge
 nexdb-model -> nexdb-index (dev) // VIOLATION: the model
-nexdb-index -> nexdb-txn (normal)
+nexdb-index -> nexdb-txn (normal) // VIOLATION: the index crate depends on no engine crate
+nexdb-base -> loom (normal)
+nexdb-index -> nexdb-core (normal)
+nexdb-index -> nexdb-log (normal)
+nexdb-index -> roaring (normal)
+nexdb-index -> crc32c (normal)
+nexdb-index -> loom (normal)
+nexdb-index -> proptest (dev)
+nexdb-index -> nexdb-seed (dev)
+nexdb-index -> rand_chacha (dev)
+nexdb-index -> nexdb-lsm (normal) // VIOLATION: the index crate must not depend on the LSM
+nexdb-index -> nexdb-lsm (dev) // VIOLATION: nor in its tests
+nexdb-index -> proptest (normal) // VIOLATION: a test crate as a normal dependency
+nexdb-index -> serde_json (normal) // VIOLATION: a crate not on the list
+nexdb-base -> roaring (normal) // VIOLATION: the foundation's list is shorter
+nexdb-base -> proptest (dev) // VIOLATION: the foundation has no dev list
