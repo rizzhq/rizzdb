@@ -228,10 +228,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Trailer `Work-Item: phase-30
 | 6 | `EventSink`, `Event`, stderr default | events asserted in items 4, 5, 7 tests | 80 / 40 | 2 | Pending | |
 | 7 | `Engine::close`, `Drop`, compaction job finished; finished build tasks pruned | criterion 4, I4 | 90 / 150 | 5, 6 | Pending | |
 | 8 | `Busy`, `Engine::settle`, `wait_until_covered` waits | bench `settle_storage` deleted; no `yield_now` loop | 70 / 80 | 7 | Pending | |
-| 9 | Full-result cross-check: CSV output, `compare-results.py`, cold queries really cold | criterion 5's cross-check | 60 / 120 (+150 Python) | — | Implemented | `a49bc3f`, `10a03d2`, `78f05f2` |
-| 10 | Seeds varied; per-window report fields with "not steady" (counts read from existing statistics) | criterion 5 | 80 / 60 | — | Implemented | `f79b554` |
-| 11 | Gateway fixes | criterion 6 | 60 Python | — | Implemented | `75e8473` |
-| 12 | Startup-script fixes | criterion 6 | 80 shell | — | Implemented | `1be0fd4` |
+| 9 | Full-result cross-check: CSV output, `compare-results.py`, cold queries really cold | criterion 5's cross-check | 60 / 120 (+150 Python) | — | Reviewed | `a49bc3f`, `10a03d2`, `78f05f2` |
+| 10 | Seeds varied; per-window report fields with "not steady" (counts read from existing statistics) | criterion 5 | 80 / 60 | — | Reviewed | `f79b554` |
+| 11 | Gateway fixes | criterion 6 | 60 Python | — | Reviewed | `75e8473` |
+| 12 | Startup-script fixes | criterion 6 | 80 shell | — | Reviewed | `1be0fd4` |
 | 13 | E-shop on the default configuration, settle and close reported | criterion 5; `check-bench-plain.sh` | 40 / 30 | 8, 10 | Pending | |
 | 14 | Close measurement and results document | criterion 7 | 0 | 1–13 reviewed, gate | Pending | |
 
