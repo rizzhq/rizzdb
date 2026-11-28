@@ -164,3 +164,58 @@ pub(crate) fn publish_to(
     });
     subscriptions.retain(|s| s.push(record.clone()));
 }
+
+#[cfg(all(test, not(loom)))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use nexdb_core::{CatalogVersion, RowId, TableId, Timestamp, TxnId, Value};
+    use nexdb_log::{CommitRecord, MutationOp, RowMutation};
+
+    use super::*;
+
+    fn record(ts: u64) -> Record {
+        Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(ts),
+            txn_id: TxnId::new(ts),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: TableId::new(1),
+                row_id: RowId::new(ts),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(1)])),
+            }],
+        })
+    }
+
+    fn subscription(capacity: usize) -> Arc<Subscription> {
+        Arc::new(Subscription::with_locks(capacity, Arc::default()))
+    }
+
+    /// The publication keeps the live subscriptions, in order, and drops a cancelled one and
+    /// one that falls behind (its queue is full), each at the publish that finds it so.
+    #[test]
+    fn publish_drops_cancelled_and_full_subscriptions() {
+        let live = subscription(4);
+        let cancelled = subscription(4);
+        let full = subscription(1);
+        let later = subscription(4);
+        cancelled.cancel();
+        let mut subs = vec![live.clone(), cancelled.clone(), full.clone(), later.clone()];
+        publish_to(&mut subs, &record(1), &[None]);
+        assert_eq!(subs.len(), 3, "the cancelled subscription is dropped");
+        assert!(Arc::ptr_eq(&subs[0], &live));
+        assert!(Arc::ptr_eq(&subs[1], &full));
+        assert!(Arc::ptr_eq(&subs[2], &later));
+        assert!(cancelled.is_empty());
+        assert_eq!(full.len(), 1);
+
+        publish_to(&mut subs, &record(2), &[None]);
+        assert_eq!(subs.len(), 2, "the full subscription is dropped");
+        assert!(Arc::ptr_eq(&subs[0], &live));
+        assert!(Arc::ptr_eq(&subs[1], &later));
+        assert!(full.disconnected());
+        assert!(full.is_empty());
+        assert_eq!(live.len(), 2);
+        assert_eq!(later.len(), 2);
+        assert_eq!(live.take(2)[1].images, vec![None]);
+    }
+}
