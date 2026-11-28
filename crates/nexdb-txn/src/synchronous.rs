@@ -605,6 +605,7 @@ mod tests {
 
     use super::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use super::*;
+    use crate::locks::in_commit_section;
     use crate::root::Lifecycle;
     use crate::{Engine, EngineConfig, EngineInner};
 
@@ -810,7 +811,7 @@ mod tests {
                     ),
                     "a retired root dropped under the commit mutex"
                 );
-                assert!(!crate::locks::in_commit_section());
+                assert!(!in_commit_section());
                 d.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }));
         });
