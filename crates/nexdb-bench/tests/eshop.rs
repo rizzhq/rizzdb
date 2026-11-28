@@ -778,10 +778,12 @@ fn eshop_paced_analytics_runs_at_its_rate() {
 
 /// Phase 25 (item A0; review L2): far above the thread's capacity, a paced analytics thread
 /// skips slots instead of bursting: the queries and the skipped slots together are the window's
-/// slots (rate × window), and some are skipped. That a query starts at the next slot after the
-/// previous one ended (its latency from the scheduled start is its service time) is the slot
-/// arithmetic's unit test (`the_paced_analytics_slots_skip_instead_of_bursting`, Phase 30a
-/// item 23): measured here, it was the host's wake-up latency.
+/// slots (rate × window), and some are skipped. That a query runs at the first slot after the
+/// previous one ended is the slot arithmetic's unit test
+/// (`the_paced_analytics_slots_skip_instead_of_bursting`, Phase 30a item 23), and that its
+/// latency counts from that slot's scheduled start is `slot_start`'s
+/// (`a_paced_query_s_latency_counts_from_its_slot_s_start`); measured here, a bound on the
+/// latency was the host's wake-up latency.
 #[test]
 fn eshop_paced_analytics_skips_above_its_capacity() {
     let engine = engine();
