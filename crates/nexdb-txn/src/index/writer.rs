@@ -107,6 +107,42 @@ impl IndexWriter {
         }
     }
 
+    /// The handover build of an index at `tb` (Phase 29c, B7: the row loop of the engine's
+    /// `IndexBuild`): every row of `rows` at `tb`, read in chunks of `work_batch` rows, each
+    /// loaded once for every position ([`Self::load`]: an exact bit, not dirty); D empty.
+    /// Counts the rows read and the build.
+    ///
+    /// # Errors
+    ///
+    /// A read error of `rows`.
+    pub(crate) fn build_from<R: RowSource + ?Sized>(
+        shared: Arc<IndexShared>,
+        stats: std::sync::Arc<IndexStats>,
+        limit: u32,
+        tb: Timestamp,
+        rows: &R,
+        work_batch: usize,
+    ) -> Result<Self> {
+        let table = shared.def.table;
+        let mut writer = Self::new(shared, stats, table, limit, tb);
+        // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
+        // one chunk; no collected row set).
+        let mut cursor = rows.rows(tb)?;
+        loop {
+            let chunk = cursor.next_rows(work_batch)?;
+            for (id, _, row) in &chunk.rows {
+                // Phase 24b: one row read for every position (M5: their codes or bands).
+                writer.load(id.sequence, row);
+                bump(&writer.stats.build_rows_read, 1);
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        bump(&writer.stats.builds, 1);
+        Ok(writer)
+    }
+
     /// Sets `seq`'s bit for the value of `code`, counting it; returns the containers copied.
     /// A value whose bitmap is absent is inserted as the **interned** value
     /// ([`ValueCodes::value`]), never a caller's copy: a re-added value would otherwise keep a

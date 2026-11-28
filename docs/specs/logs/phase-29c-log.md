@@ -187,6 +187,20 @@ checks only** until GitHub Actions starts jobs again (row 81).
   no images) and settles at `visible_ts`; `builds` rises by 1 and `build_rows_read` by the
   number of live rows; `root().rows` is that number. Passed at `5bd1870` plus the test; checked
   to fail with the build loop stopping after its first chunk (a temporary edit, undone).
+- **B7, the cut.** `IndexWriter::build_from<R: RowSource + ?Sized>(shared, stats, limit, tb,
+  rows: &R, work_batch) -> Result<IndexWriter>` (`index/writer.rs`) holds the row loop: the
+  writer created with `shared.def.table`, `rows.rows(tb)`, `next_rows(work_batch)`, `load`
+  and `build_rows_read` per row, `builds` at the end (counted through the writer's own
+  statistics handle, so no extra `Arc` clone). `IndexBuild::build` keeps the table lookup,
+  calls `debug_assert_readable(tb)` and then `build_from(…, &*authority, engine.work_batch())`.
+  Differences: the spec's one (the assertion runs before the writer is created, debug only),
+  and `engine.work_batch()` is read once before the loop instead of once per chunk (it is
+  `config.test_work_batch().max(1)` of an immutable configuration: the same value). Pins:
+  `panic_injection_disconnects_and_rebuilds_the_index`,
+  `two_positions_replay_and_settle_equal_a_fresh_build`, the new test, `tests/index_differential.rs`
+  (4 passed, 146 s), `handover_builds_stream_within_two_chunks` (`nexdb-bench`'s
+  `tests/experiments.rs`, where it lives); the loom library build; the ci profile (1 344
+  passed).
 
 ## Review log
 
