@@ -179,3 +179,25 @@ end. Not run: the full checks (default profile, tiny and column runs of the whol
 loom, docs, release clippy); the new bench tests ran alone under `NEXDB_STORAGE=column` and
 `NEXDB_LSM_TINY=1`. A repository-wide grep printed one line of a file under `docs/reviews/`;
 it was not read further or used.
+
+## Review of items 9–12, `high`, at 67c8fb2
+
+Independent reviewer, own copy, no access to the notes above. Verdict: accept with changes;
+no blocking finding, two major (a spec field left out without an amendment; the suite
+against the close protocol). 59 mutants, 41 killed, 18 survive (2 equivalent). The token
+mechanism was run against a local server while sampling every process's arguments: no token.
+
+| # | Sev | Commit | Finding | Resolution |
+| --- | --- | --- | --- | --- |
+| 1 | Major | f79b554 | The window report lacks GC passes and WAL bytes retained (the engine exposes neither) and the spec was not amended | Spec amended (row 114): both fields come with items 4 and 13, where the engine gains the counts; item 10 is the rest |
+| 2 | Major | 78f05f2, f79b554 | `suite_p3-close` has no current DuckDB beside the pinned one and runs `wa-lsm-100` instead of P2's equal-work commands | Protocol amended before any data (row 114): the equal-work run once (seed 1), `wa-lsm-100` per seed. Fix: the suite follows it; a second DuckDB version pinned by hash |
+| 3 | Minor | f79b554 | Window counts untested in seconds mode; zeroed window-start counts survive | Fix: a seconds-mode test whose window excludes the load |
+| 4 | Minor | 1be0fd4, 78f05f2 | DuckDB failures rest on the CLI's exit status; warm paths untested; an empty cold step passes | Fix: `-bail`, one `Run Time` line asserted per query, stub cases |
+| 5 | Minor | 78f05f2 | `caches_dropped` guard untested; a crashed `eshop-analytics` is blamed on the page cache | Fix |
+| 6 | Minor | 10a03d2 | Type inferred from text (`007` = `7`, long decimals under float tolerance); two header-only files are equal | Fix: exact compare when both cells are plain decimals of equal text class; `--min-rows 1` from the startup script |
+| 7 | Minor | 10a03d2 | Unordered sort on exact floats can mis-pair (fails closed); overflow traceback; four untested paths | Fix: tests, overflow caught |
+| 8 | Minor | 75e8473, 1be0fd4 | Token-in-argv tests are text greps | Fix: run the clone block with stubs that record argv |
+| 9 | Minor | 1be0fd4 | Two immediate upload attempts, then the launch's data is lost | Fix: five attempts with backoff |
+| 10 | Minor | 75e8473 | The VM boot image floats | Record the resolved image name in `host.txt`; not pinned (security updates), row 114 |
+| 11 | Nit | — | Survivors r2, r4, r5; hard-coded `/mnt/nvme` and `/usr/bin/time` | Fix r4, r5 and the paths; r2 and a real checkpoint in a window wait for item 13 |
+

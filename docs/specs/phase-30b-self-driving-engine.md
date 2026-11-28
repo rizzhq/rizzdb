@@ -250,6 +250,19 @@ row: `SeededExecutor` (ADR 0011 then stays "differs from the code", amended); ev
 than failure and recovery; the current-DuckDB column of the measurement. Liveness or
 resource-bound defects found here are fixed here or go to the user.
 
+### Amendment (2026-11-28, decision row 114; before any measurement data)
+
+- **Window report:** GC passes and WAL bytes retained need counts the engine does not
+  expose. Item 4 adds the GC pass count, item 13 the WAL bytes retained and both report
+  fields; item 10 is the other fields.
+- **Protocol step 1:** P2's equal-work run for criterion 6 (`wa-eq-100`, 6 000 s) runs once,
+  with seed 1; `wa-lsm-100` runs for each of the three seeds. Three equal-work runs do not
+  fit the gateway's four-hour limit. If the whole suite's planned time still exceeds the
+  limit or the budget when item 14 sums it, the user decides what is dropped.
+- **Protocol step 3:** the current DuckDB release is the newest release on the day item 9's
+  fix is committed, pinned by SHA-256 like P2's.
+- **Boot image:** the VM's image family is not pinned; the resolved image name is recorded.
+
 ## Outcome and retro
 
 Filled in at phase close.
