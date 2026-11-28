@@ -8,6 +8,7 @@ use nexdb_core::Row;
 use nexdb_log::Record;
 
 use crate::locks::{LockClass, LockStats, Timed};
+use crate::stream;
 use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// A published commit as the commit stream carries it (Phase 22, "Patch after-images, live"):
@@ -145,4 +146,21 @@ fn mutations_of(record: &Record) -> u64 {
         Record::Commit(c) => u64::try_from(c.mutations.len()).unwrap_or(u64::MAX),
         Record::Catalog(_) => 0,
     }
+}
+
+/// Pushes `record` to every subscription, dropping the disconnected and cancelled ones (the
+/// commit section's publication; also driven by the handover loom model).
+pub(crate) fn publish_to(
+    subscriptions: &mut Vec<std::sync::Arc<Subscription>>,
+    record: &Record,
+    images: &[Option<nexdb_core::Row>],
+) {
+    if subscriptions.is_empty() {
+        return;
+    }
+    let record = std::sync::Arc::new(stream::Published {
+        record: record.clone(),
+        images: images.to_vec(),
+    });
+    subscriptions.retain(|s| s.push(record.clone()));
 }

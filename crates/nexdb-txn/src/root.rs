@@ -16,45 +16,22 @@
 //!
 //! An [`Root::Empty`] root is never covered, whatever `applied` and `lifecycle` say.
 
-use nexdb_core::{SnapshotInterval, Timestamp};
+use nexdb_core::{IndexId, SnapshotInterval, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
 use crate::locks::{LockClass, LockStats};
-use crate::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Mutex, Ordering};
+use crate::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-/// One published root: a mutex held only to clone or swap the `Arc` (ADR 0016 reclamation;
-/// RFC question 5). A leaf lock, timed as its class; it reports no work (O(1)).
-pub(crate) struct RootCell<T> {
-    cell: Mutex<Arc<T>>,
-    class: LockClass,
-    /// Ranked as root cells (`rank::ROOT`) whatever the class it is timed as.
-    rank: u8,
-}
+/// Phase 29c (B2): moved to `cell.rs`; the path is kept for the engine's callers.
+pub(crate) use crate::cell::RootCell;
 
-impl<T> RootCell<T> {
-    /// A cell publishing `root`, timed as `class`, ranked as a root cell.
-    pub fn new(class: LockClass, root: Arc<T>) -> Self {
-        Self {
-            cell: Mutex::new(root),
-            class,
-            rank: crate::locks::rank::ROOT,
-        }
-    }
-
-    /// The current root (one `Arc` clone under the cell's mutex).
-    pub fn load(&self, locks: &LockStats) -> Arc<T> {
-        locks.lock_ranked(&self.cell, self.class, self.rank).clone()
-    }
-
-    /// Publishes `root` (the mutex release orders every write the root covers before any
-    /// reader's load); returns the previous root, which the caller drops outside every lock.
-    #[must_use]
-    pub fn swap(&self, locks: &LockStats, root: Arc<T>) -> Arc<T> {
-        std::mem::replace(
-            &mut *locks.lock_ranked(&self.cell, self.class, self.rank),
-            root,
-        )
-    }
+/// An asynchronous representation, the unit of maintenance (Phase 10 spec, F4: one task per
+/// representation). Phase 25b (ADR 0035 decision 4): bitmap indexes are the only synchronous
+/// representations; the projection variant is deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RepId {
+    /// A bitmap index.
+    Index(IndexId),
 }
 
 /// Lifecycle of a synchronous representation (replaces Phase 4's `Registered → CatchingUp →

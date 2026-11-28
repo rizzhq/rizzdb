@@ -18,10 +18,13 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
-use crate::locks::LockStats;
+/// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
+pub(crate) use crate::PoisonOnUnwind;
+use crate::locks::{LockStats, WaitHistogram};
 use crate::repr::RepId;
 use crate::root::RepControl;
-use crate::sync::{AtomicBool, Ordering};
+#[cfg(test)]
+use crate::sync::Ordering;
 
 /// The single writer of one attached synchronous representation (Phase 11 spec, "Single-writer
 /// rule"): it changes the representation's published state only under the commit mutex.
@@ -209,25 +212,6 @@ pub struct SyncStats {
     pub maintenance_episodes: StdAtomicU64,
 }
 
-/// A log2 histogram of durations (bucket `i > 0` counts `[2^(i-1), 2^i)` µs, as the lock
-/// statistics).
-#[derive(Debug, Default)]
-pub struct WaitHistogram {
-    buckets: [StdAtomicU64; crate::locks::BUCKETS],
-}
-
-impl WaitHistogram {
-    /// Records one duration.
-    pub(crate) fn record(&self, d: std::time::Duration) {
-        self.buckets[crate::locks::bucket(d)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The counts per bucket.
-    pub fn counts(&self) -> [u64; crate::locks::BUCKETS] {
-        std::array::from_fn(|i| self.buckets[i].load(std::sync::atomic::Ordering::Relaxed))
-    }
-}
-
 /// Counts one maintenance episode while it lives (`SyncStats::maintenance_active`).
 pub(crate) struct Episode<'a>(&'a SyncStats);
 
@@ -387,19 +371,6 @@ impl SyncReps {
     /// Takes what was retired during the section (dropped after the commit mutex).
     pub fn take_retired(&mut self) -> Retired {
         std::mem::take(&mut self.retired)
-    }
-}
-
-/// Sets the engine's poisoned flag if dropped while unwinding: wraps the authority apply and
-/// the publication (ADR 0016: only an authority failure poisons; the std commit mutex is
-/// poisoned by the same unwind).
-pub(crate) struct PoisonOnUnwind<'a>(pub &'a AtomicBool);
-
-impl Drop for PoisonOnUnwind<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.store(true, Ordering::Release);
-        }
     }
 }
 
