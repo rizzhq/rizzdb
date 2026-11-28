@@ -78,3 +78,12 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   the review and failed only at the gate's `cargo doc -D warnings`. `cargo doc` for the
   workspace takes about 10 s warm; consider adding it to the per-push list. The local gate
   script also exits 0 when a step fails, so its summary must be read line by line.
+- 2026-11-28 (29c item 1): `check-move.py` rewrites only `crate::`/`self::`/`super::`-rooted
+  or crate-name prefixes, so a moved item named in code through an imported module
+  (`synchronous::PoisonOnUnwind(..)` in `ddl.rs`, `root::RootCell` at the crate root) cannot
+  follow the move and needs a temporary re-export at the old path. A rewrite whose OLD is a
+  module name imported in the scoped files (`synchronous::=crate::@crates/x/src/ddl.rs`),
+  resolved through that import, would let such moves update their callers in the same commit.
+  Also: `check-mir.sh` accepts a `git commit-tree` object, which lets a move be verified before
+  it is committed on the branch (no amend needed when a check fails); worth one line in its
+  usage text.

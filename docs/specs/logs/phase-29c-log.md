@@ -115,6 +115,12 @@ checks only** until GitHub Actions starts jobs again (row 81).
   profile (1 343 passed); the loom command (43, warning-free). Not in the spec: `recovery.rs`
   still computes an after-image as `Applied::new(m, image.as_ref(), None).row` for its own use
   (not the writer's); left as it is.
+- **Item 1 status.** Commits `9459af1` (B1 tests), `9d8b863` (B1), `37193cb` (B2), `3bb2325`
+  (B3), local only (not pushed). Before each code commit: `cargo fmt --check`, both clippy
+  runs, `check-disallowed.sh`, the ci profile (1 343 passed, 57 skipped each time), `cargo doc
+  -D warnings`, the loom command. Not run for item 1: the full checks of the done gate (the
+  full nextest, the differentials in release, the tiny and column configurations, the
+  `--all-features` docs), which belong to the batch's done gate; the B1 tests in release.
 
 ## Review log
 
