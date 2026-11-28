@@ -2,9 +2,13 @@
 //! "Commit section, Phase 11 order", "Failure semantics"; ADR 0016).
 //!
 //! Writers of attached synchronous representations live in the commit section
-//! ([`SyncReps`], `CommitSection::sync`) as trait objects, so this framework never names the
-//! index types (Phase 25b, ADR 0035 decision 4: bitmap indexes are its only representations;
-//! the generation swaps of projections are deleted with them). Every commit applies to each
+//! ([`SyncReps`], `CommitSection::sync`) as trait objects. Bitmap indexes are its only
+//! representations (Phase 25b, ADR 0035 decision 4; the generation swaps of projections are
+//! deleted with them), and the framework names their writer in one place: the provided method
+//! [`SyncWriter::index_writer`] (Phase 29c, ADR 0041), `None` for every other writer, through
+//! which the index's prune install step and the engine's gated test support reach the writer
+//! without a downcast. The apply, publish, attach and disconnect paths stay generic over the
+//! trait. Every commit applies to each
 //! writer whose table it touches, under `catch_unwind`: a panic disconnects only that
 //! representation (lifecycle `Disconnected`, empty root, rebuilt by its task); then every attached
 //! writer's coverage advances. Only a panic in the authority apply or the publication itself
@@ -62,8 +66,14 @@ pub(crate) trait SyncWriter: Send {
     fn disconnect(&self, locks: &LockStats, retired: &mut Retired);
     /// Attach (handover): publishes the private state, then `Attached`, then `applied`.
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp);
-    /// For installs: downcast to the concrete writer.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// The concrete bitmap-index writer, for the prune install step
+    /// ([`crate::index::install_step`]) and the engine's gated test support (Phase 29c, B8:
+    /// replaces a downcast through `Any`). `None` for every other writer; only the index
+    /// writer overrides it.
+    #[doc(hidden)]
+    fn index_writer(&mut self) -> Option<&mut crate::index::IndexWriter> {
+        None
+    }
     /// The root this writer last published (its state between commits, so the root at
     /// `applied = visible_ts` in the commit section), for a checkpoint's write (Phase 14
     /// spec, "Checkpoint decisions"); O(1). `None` for test writers.
@@ -363,7 +373,7 @@ impl SyncReps {
         self.writers.get(&rep).map(|w| &**w)
     }
 
-    /// The attached writer of `rep`, for an install (downcast with `as_any_mut`).
+    /// The attached writer of `rep`, for an install (through [`SyncWriter::index_writer`]).
     pub fn get_mut(&mut self, rep: RepId) -> Option<&mut (dyn SyncWriter + 'static)> {
         self.writers.get_mut(&rep).map(|w| &mut **w)
     }
@@ -556,10 +566,6 @@ pub(crate) mod testing {
         fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp) {
             retired.push(self.shared.attach(locks, self.root(), applied));
             assert!(!self.attach_panic, "{}", super::INJECTED_PANIC);
-        }
-
-        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-            self
         }
     }
 

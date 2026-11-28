@@ -13,8 +13,8 @@ use crate::synchronous::{Episode, SyncWriter};
 #[cfg(feature = "testing")]
 use super::PruneHook;
 use super::{
-    IndexShared, IndexStats, IndexWriter, PRUNE_INSTALL_CONTAINERS, PRUNE_TRIGGER_MIN, PruneCursor,
-    bump, keeps_of, select_batch,
+    IndexShared, IndexStats, IndexWriter, InstallOutcome, PRUNE_TRIGGER_MIN, PruneCursor, bump,
+    install_step, keeps_of, select_batch,
 };
 
 /// The handover build of an index: bitmaps and the latest-value table from the authority at
@@ -225,58 +225,35 @@ impl EngineInner {
                 return pruned; // poisoned
             };
             let section = &mut *guard;
-            let mut retired = section.sync.take_retired();
-            // A panic in the install (an engine bug) disconnects the index, as a failed apply
-            // does, instead of unwinding into the commit section, which would poison the
-            // engine (ADR 0016: only an authority failure poisons).
-            let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let writer = (shared.rep.epoch() == epoch)
-                    .then(|| section.sync.get_mut(rep))
-                    .flatten()
-                    .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>())?;
-                let (next, done) = writer.install_prune(
-                    p,
-                    horizon,
-                    rows,
-                    &keeps,
-                    cursor,
-                    max,
-                    PRUNE_INSTALL_CONTAINERS,
-                );
-                if done.changed {
-                    writer.publish(&self.locks, &mut retired);
+            match install_step(
+                &mut section.sync,
+                rep,
+                epoch,
+                shared,
+                p,
+                horizon,
+                rows,
+                &keeps,
+                cursor,
+                max,
+                &self.locks,
+                &self.sync_stats,
+            ) {
+                InstallOutcome::Installed { next, done } => {
+                    pruned |= done.pruned;
+                    shared.prune_installs[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    shared.rows_cleaned[p]
+                        .fetch_add(done.rows_cleaned, std::sync::atomic::Ordering::Relaxed);
+                    drop(guard); // retired roots are dropped here, outside the commit mutex
+                    cursor = next;
+                    between();
                 }
-                Some((next, done))
-            }));
-            let (next, done) = match installed {
-                Ok(Some(installed)) => installed,
-                Ok(None) => {
-                    section.sync.retired = retired;
+                InstallOutcome::Skipped => {
                     bump(&self.index_stats.prunes_skipped, 1);
                     return pruned; // rebuilt or disconnected meanwhile: the rebuild starts clean
                 }
-                Err(_) => {
-                    if let Some(writer) = section.sync.get_mut(rep) {
-                        writer.disconnect(&self.locks, &mut retired);
-                    }
-                    section.sync.retired = retired;
-                    section.sync.retire(rep);
-                    self.sync_stats
-                        .disconnects
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return pruned;
-                }
-            };
-            section.sync.retired = retired;
-            pruned |= done.pruned;
-            self.sync_stats
-                .record_prune_install(done.codes, done.containers, done.nodes);
-            shared.prune_installs[p].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            shared.rows_cleaned[p]
-                .fetch_add(done.rows_cleaned, std::sync::atomic::Ordering::Relaxed);
-            drop(guard); // retired roots are dropped here, outside the commit mutex
-            cursor = next;
-            between();
+                InstallOutcome::Disconnected => return pruned,
+            }
         }
     }
 

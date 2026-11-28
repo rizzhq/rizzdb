@@ -132,3 +132,15 @@ crate `nexdb-column` is folded into `nexdb-lsm` as the module `memtable`
 M1). The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the P0 delta
 store, the delta log's test oracle (`memtable::oracle`, the gated `mod delta`), is compiled only
 with `nexdb-lsm`'s `testing` feature, which `nexdb-txn`'s `testing` enables.
+
+### 2026-11-28, Phase 29c
+
+Decision 4's framework, which kept its writers as trait objects that never named a
+representation type, now names the bitmap index writer in one place: a provided,
+`#[doc(hidden)]` method `SyncWriter::index_writer` (`None` for every other writer) replaces the
+downcast `as_any_mut`, for the prune install step and the engine's gated test support ([Phase
+29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041 decision 3). Bitmap indexes stay
+the framework's only synchronous representation; the framework and the index writer move
+together to `nexdb-index` (ADR 0041), so the trait naming the writer creates no dependency
+between crates.
+

@@ -82,8 +82,7 @@ fn with_writer<R>(e: &Engine, i: IndexId, f: impl FnOnce(&mut IndexWriter) -> R)
         .sync
         .get_mut(RepId::Index(i))
         .unwrap()
-        .as_any_mut()
-        .downcast_mut::<IndexWriter>()
+        .index_writer()
         .unwrap();
     f(writer)
 }
@@ -2397,7 +2396,7 @@ fn a_seven_position_index_file_round_trips_replays_and_settles() {
         let mut w = crate::index::IndexBuild::for_tests(&e, i)
             .build(&e, ts)
             .unwrap();
-        let w: &mut IndexWriter = w.as_any_mut().downcast_mut().unwrap();
+        let w: &mut IndexWriter = w.index_writer().unwrap();
         (0..7).map(|p| w.image_at(p, upto)).collect::<Vec<_>>()
     };
     for path in [SettlePath::Auto, SettlePath::Points, SettlePath::Scan] {

@@ -251,8 +251,7 @@ impl EngineInner {
         .build(self, ts)
         .map_err(|e| format!("fresh build: {e}"))?;
         let fresh: &mut IndexWriter = fresh
-            .as_any_mut()
-            .downcast_mut()
+            .index_writer()
             .ok_or("an index build is an index writer")?;
         let mut guard = self.commit_section().ok_or("poisoned")?;
         if self.visible_ts() != ts {
@@ -261,7 +260,7 @@ impl EngineInner {
         let writer = guard
             .sync
             .get_mut(RepId::Index(i))
-            .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>())
+            .and_then(|w| w.index_writer())
             .ok_or("the index is not attached")?;
         let upto = writer
             .positions

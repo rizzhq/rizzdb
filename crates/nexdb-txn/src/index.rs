@@ -52,8 +52,6 @@ use crate::root::Lifecycle;
 use crate::root::Root;
 #[cfg(test)]
 use crate::sync::{Arc, Ordering};
-#[cfg(all(test, loom))]
-use crate::synchronous::Retired;
 #[cfg(any(doc, all(test, loom)))]
 use crate::synchronous::SyncWriter;
 #[cfg(doc)]

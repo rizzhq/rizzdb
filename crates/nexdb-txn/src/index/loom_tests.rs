@@ -1,7 +1,9 @@
 use super::*;
 use crate::catalog::{CatalogEntry, CatalogSnapshot};
 use crate::reference::RefAuthority;
+use crate::repr::RepId;
 use crate::sync::{AtomicU64, Mutex, lock};
+use crate::synchronous::{SyncReps, SyncStats};
 use nexdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, TableDef, TxnId};
 use nexdb_log::CommitRecord;
 
@@ -22,36 +24,39 @@ pub(crate) fn commit(ts: u64, cat: &str) -> CommitRecord {
 }
 
 /// A modelled engine around one index: the catalog snapshot (tables synchronize internally),
-/// the commit section holding the index writer (a loom mutex), `visible_ts`, and the
-/// index's shared state.
+/// the commit section's synchronous set holding the index writer (a loom mutex), `visible_ts`,
+/// the index's shared state, and the statistics handles of the framework and of the index
+/// writer (Phase 29c, B8: the set, so the prune runs the engine's install step).
 pub(crate) struct Model {
     pub store: CatalogSnapshot,
-    pub section: Mutex<IndexWriter>,
+    pub section: Mutex<SyncReps>,
     pub visible: AtomicU64,
     pub shared: Arc<IndexShared>,
     pub locks: LockStats,
+    pub sync_stats: SyncStats,
+    pub index_stats: std::sync::Arc<IndexStats>,
 }
 
 impl Model {
-    /// `Txn::publish`'s order under the section: authority apply, synchronous apply (root,
-    /// then `applied`), then `visible_ts`.
+    /// `Txn::publish`'s order under the section: authority apply, synchronous apply
+    /// (`SyncReps::apply`: root, then `applied`), then `visible_ts`; what the section retired is
+    /// dropped after the mutex, as the commit guard does.
     pub fn commit(&self, ts: u64, cat: &str) {
-        let mut writer = lock(&self.section);
+        let mut section = lock(&self.section);
         let record = commit(ts, cat);
         self.store.apply_test_commit(&record);
         let record = Record::Commit(record);
-        let mut retired = Retired::default();
         let images = vec![None; 1];
-        writer.apply(&record, &images, &self.locks, &mut retired);
-        writer.advance(Timestamp::new(ts));
+        section.apply(&record, &images, &self.locks, &self.sync_stats);
         self.visible.store(ts, Ordering::Release);
-        drop(writer);
+        let retired = section.take_retired();
+        drop(section);
         drop(retired);
     }
 
     /// Phase 24b: a commit of row 0 = `row` at `ts`, in [`Self::commit`]'s order.
     pub fn commit_row(&self, ts: u64, row: Row) {
-        let mut writer = lock(&self.section);
+        let mut section = lock(&self.section);
         let record = CommitRecord {
             commit_ts: Timestamp::new(ts),
             txn_id: TxnId::new(ts),
@@ -64,22 +69,23 @@ impl Model {
         };
         self.store.apply_test_commit(&record);
         let record = Record::Commit(record);
-        let mut retired = Retired::default();
-        writer.apply(&record, &[None], &self.locks, &mut retired);
-        writer.advance(Timestamp::new(ts));
+        section.apply(&record, &[None], &self.locks, &self.sync_stats);
         self.visible.store(ts, Ordering::Release);
-        drop(writer);
+        let retired = section.take_retired();
+        drop(section);
         drop(retired);
     }
 
     /// One prune install step at `horizon`: the batch from a root, the keep-sets from the
-    /// authority (no lock held), the install under the section.
+    /// authority (no lock held), the install under the section ([`install_step`], the
+    /// engine's).
     pub fn prune(&self, horizon: Timestamp) {
         let _selected = self.prune_position(0, horizon);
     }
 
     /// [`Self::prune`] of position `p` (Phase 24b). Returns the rows its batch selected.
     pub fn prune_position(&self, p: usize, horizon: Timestamp) -> usize {
+        let epoch = self.shared.rep.epoch();
         let batch = {
             let root = self.shared.rep.root.load(&self.locks);
             let Root::Live(root) = &*root else {
@@ -100,22 +106,28 @@ impl Model {
             .retained_values(horizon, position.column, &self.shared.defaults[p], &ids, 8)
             .unwrap();
         let keeps = keeps_of(retained, position);
-        let mut writer = lock(&self.section);
-        let mut retired = Retired::default();
-        let (_, done) = writer.install_prune(
+        let mut section = lock(&self.section);
+        let outcome = install_step(
+            &mut section,
+            RepId::Index(self.shared.def.id),
+            epoch,
+            &self.shared,
             p,
             horizon,
             &batch[..keeps.examined],
             &keeps,
             PruneCursor::default(),
             8,
-            PRUNE_INSTALL_CONTAINERS,
+            &self.locks,
+            &self.sync_stats,
         );
-        if done.changed {
-            writer.publish(&self.locks, &mut retired);
-        }
-        drop(writer);
+        let retired = section.take_retired();
+        drop(section);
         drop(retired);
+        assert!(
+            matches!(outcome, InstallOutcome::Installed { .. }),
+            "the model's install neither skips nor disconnects: {outcome:?}"
+        );
         batch.len()
     }
 
@@ -213,21 +225,27 @@ pub(crate) fn setup_with(
     };
     let shared = Arc::new(IndexShared::new(def, defaults));
     let locks = LockStats::default();
+    let index_stats = std::sync::Arc::<IndexStats>::default();
     let mut writer = IndexWriter::new(
         shared.clone(),
-        std::sync::Arc::default(),
+        index_stats.clone(),
         T,
         u32::MAX - 1,
         Timestamp::new(2),
     );
     writer.load(0, &first);
-    writer.attach(&locks, &mut Retired::default(), Timestamp::new(2));
+    let mut section = SyncReps::new(None);
+    writer.attach(&locks, &mut section.retired, Timestamp::new(2));
+    section.insert(Box::new(writer));
+    drop(section.take_retired());
     Arc::new(Model {
         store,
-        section: Mutex::new(writer),
+        section: Mutex::new(section),
         visible: AtomicU64::new(2),
         shared,
         locks,
+        sync_stats: SyncStats::default(),
+        index_stats,
     })
 }
 
@@ -453,8 +471,8 @@ fn loom_two_positions_prune_one_while_a_commit_changes_the_other() {
         // commit 4 moved row 0 in D_1's order before the batch selection (nothing
         // selected) or changed it after the keep-set capture (skipped); row 0 then stays
         // in D_1. Otherwise row 0 leaves D_1 or keeps only band 1.
-        let skipped = lock(&model.section)
-            .stats
+        let skipped = model
+            .index_stats
             .prune_rows_skipped
             .load(std::sync::atomic::Ordering::Relaxed)
             > 0;
