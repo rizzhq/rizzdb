@@ -2,11 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nexdb_core::{Result, RowId, Timestamp, Value};
+use nexdb_core::{BitmapColumn, RowId, Timestamp, Value};
 
+#[cfg(doc)]
 use crate::table::Gc;
-
-use super::IndexShared;
 
 /// The values one column takes among a row's retained versions at a horizon (an index
 /// keep-set, [`crate::Gc::retained_values`]).
@@ -56,20 +55,10 @@ pub(crate) struct Keeps {
     pub rows: RowKeeps,
 }
 
-/// The keep-sets of a prefix of `batch` at `horizon` (`Gc::retained_values`, at most `max`
-/// retained versions walked in one hold).
-pub(crate) fn row_keeps_bounded(
-    authority: &dyn Gc,
-    shared: &IndexShared,
-    p: usize,
-    horizon: Timestamp,
-    batch: &[u64],
-    max: usize,
-) -> Result<Keeps> {
-    let ids: Vec<RowId> = batch.iter().map(|seq| RowId::new(*seq)).collect();
-    let position = &shared.positions[p];
-    let retained =
-        authority.retained_values(horizon, position.column, &shared.defaults[p], &ids, max)?;
+/// The keep-sets of the prefix of a batch that [`Gc::retained_values`] examined, `retained`,
+/// mapped to `position`'s codes. Phase 29c (B5): the caller reads `retained` itself
+/// (formerly `row_keeps_bounded`, which took the authority).
+pub(crate) fn keeps_of(retained: RetainedBatch, position: &BitmapColumn) -> Keeps {
     // Phase 24b (M5): a banded position keeps the bands of the retained values, its codes.
     let to_codes = |keep: RetainedValues| match &position.bands {
         None => keep,
@@ -79,7 +68,7 @@ pub(crate) fn row_keeps_bounded(
             settled: keep.settled,
         },
     };
-    Ok(Keeps {
+    Keeps {
         captured: retained.applied_through,
         pruned_at: retained.pruned_at,
         examined: retained.examined,
@@ -88,5 +77,5 @@ pub(crate) fn row_keeps_bounded(
             .into_iter()
             .map(|(id, keep)| (id.sequence, keep.map(to_codes)))
             .collect(),
-    })
+    }
 }

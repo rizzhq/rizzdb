@@ -137,6 +137,22 @@ checks only** until GitHub Actions starts jobs again (row 81).
   "NOT A MOVE" only for the three new re-exports (`--allow-pub`, not in a trailer) and the
   imports they create, which a definition move with a kept path needs. The ci profile: 1 343
   passed, 57 skipped.
+- **B5.** `row_keeps_bounded(&dyn Gc, shared, p, horizon, batch, max)` became `keeps_of(retained:
+  RetainedBatch, position: &BitmapColumn) -> Keeps` in `index/keep.rs`, the same mapping (bands
+  of a banded position, `RowId.sequence` keys); `keep.rs` no longer names `Gc` (except in a
+  doc link) or the shared state. `prune_position` builds the `RowId`s and calls
+  `authority.gc.retained_values(horizon, position.column, &shared.defaults[p], &ids, max)`
+  itself, after the hook and before the section as before, with the same error path
+  (`prune_read_errors`, the pass ends), then `keeps_of`. **Edited pins and sites:** the three
+  unit tests of `index/tests.rs` that called `row_keeps_bounded`
+  (`per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`,
+  `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`) call a test helper
+  `retained_keeps` that does the same two steps; one doc line of
+  `banded_reads_and_prunes_take_the_band` names `keeps_of`. **Not in the spec's list:** the
+  loom model's `Model::prune_position` (`index/loom_tests.rs`) also called it and does the two
+  steps inline (B8 rewires the model again). Pins: the five named lib tests and all 13 of
+  `tests/index.rs` (the hook tests among them); the loom library build (`-D warnings`); the
+  ci profile (1 343 passed).
 
 ## Review log
 

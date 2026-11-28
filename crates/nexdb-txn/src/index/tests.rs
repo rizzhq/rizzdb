@@ -195,6 +195,26 @@ fn delete(e: &EngineInner, key: i64) {
     }
 }
 
+/// The keep-sets of `seqs` at position 0 of `shared` at `horizon`, as the prune pass reads
+/// them (`Gc::retained_values`, at most `max` versions walked) and maps them (`keeps_of`).
+fn retained_keeps(
+    e: &Engine,
+    shared: &IndexShared,
+    horizon: Timestamp,
+    seqs: &[u64],
+    max: usize,
+) -> Keeps {
+    let ids: Vec<RowId> = seqs.iter().map(|seq| RowId::new(*seq)).collect();
+    let position = &shared.positions[0];
+    let retained = e
+        .table(T)
+        .unwrap()
+        .gc
+        .retained_values(horizon, position.column, &shared.defaults[0], &ids, max)
+        .unwrap();
+    keeps_of(retained, position)
+}
+
 /// Prunes the authority completely at `horizon`, then runs one index prune pass, calling
 /// `after` after every install.
 fn prune_pass(e: &Engine, horizon: Timestamp, mut after: impl FnMut()) {
@@ -278,15 +298,7 @@ fn per_row_prune_matches_p0_dirty_set() {
                     }
                     // P0's rule over the whole dirty set, with keep-sets of every row.
                     let all: Vec<u64> = before.keys().copied().collect();
-                    let keeps = row_keeps_bounded(
-                        &*e.table(T).unwrap().gc,
-                        &shared(&e),
-                        0,
-                        horizon,
-                        &all,
-                        usize::MAX,
-                    )
-                    .unwrap();
+                    let keeps = retained_keeps(&e, &shared(&e), horizon, &all, usize::MAX);
                     let expected: BTreeMap<u64, Timestamp> = before
                         .into_iter()
                         .filter(|(seq, since)| {
@@ -335,7 +347,7 @@ fn a_row_changed_after_its_keep_set_is_skipped() {
     drop(root);
     assert_eq!(batch.len(), 1);
     let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
-    let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, 0, horizon, &seqs, 8).unwrap();
+    let keeps = retained_keeps(&e, &s, horizon, &seqs, 8);
     put(&e, 1, 2); // after C, applied before the install
     let (_, done) = with_writer(&e, |w| {
         w.install_prune(
@@ -399,7 +411,7 @@ fn a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code() {
     let batch = select_batch(&root, 0, horizon, &PruneCursor::default(), 8);
     drop(root);
     let seq = batch[0].1;
-    let keeps = row_keeps_bounded(&*e.table(T).unwrap().gc, &s, 0, horizon, &[seq], 8).unwrap();
+    let keeps = retained_keeps(&e, &s, horizon, &[seq], 8);
     let (cursor, done) = with_writer(&e, |w| {
         w.install_prune(0, horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
     });
@@ -1753,7 +1765,7 @@ fn banded_engine(storage: crate::RowStorage, bounds: &[i64]) -> Engine {
 /// (`dirty_matches`), an own image is matched by band (`own_matches`), the facet counts
 /// and the scan paths (`lookup_by_scan`, `facets_by_scan`) count bands; a value that is
 /// not a band number of the index is `TypeMismatch`; a prune keeps exactly the bits of
-/// the bands its keep-sets hold (`row_keeps_bounded`), on every storage.
+/// the bands its keep-sets hold (`keeps_of`), on every storage.
 #[test]
 fn banded_reads_and_prunes_take_the_band() {
     use crate::RowStorage;
