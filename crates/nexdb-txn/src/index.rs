@@ -72,6 +72,7 @@ pub(crate) use check::*;
 pub(crate) use codes::*;
 pub(crate) use keep::*;
 pub use keep::{RetainedBatch, RetainedValues};
+pub(crate) use maintain::Indexes;
 #[cfg(any(doc, feature = "testing"))]
 pub(crate) use maintain::*;
 pub(crate) use read::*;

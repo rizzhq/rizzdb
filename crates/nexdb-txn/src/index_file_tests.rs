@@ -16,7 +16,7 @@ use nexdb_log::files::{HEADER_LEN, file_name};
 use nexdb_core::{Row, RowId};
 
 use super::*;
-use crate::index::exact_root;
+use crate::index::{LoadedIndexWriter, exact_root};
 
 /// The one-byte codec tag of a P0 data type (the index file's column type).
 pub(super) fn p0_type_tag(t: DataType) -> u8 {
