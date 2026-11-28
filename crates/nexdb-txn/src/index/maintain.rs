@@ -1,7 +1,7 @@
 //! Engine glue: the handover build, the index task's step, GC's prune and
 //! the index map's accessors.
 
-use nexdb_core::{IndexId, Result, Timestamp};
+use nexdb_core::{IndexId, Result, RowId, Timestamp};
 
 use crate::EngineInner;
 use crate::handover::SyncBuild;
@@ -14,7 +14,7 @@ use crate::synchronous::{Episode, SyncWriter};
 use super::PruneHook;
 use super::{
     IndexShared, IndexStats, IndexWriter, PRUNE_INSTALL_CONTAINERS, PRUNE_TRIGGER_MIN, PruneCursor,
-    bump, row_keeps_bounded, select_batch,
+    bump, keeps_of, select_batch,
 };
 
 /// The handover build of an index: bitmaps and the latest-value table from the authority at
@@ -220,11 +220,19 @@ impl EngineInner {
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
             // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
             // of this batch was installed; the next pass selects it again.
-            let Ok(keeps) = row_keeps_bounded(&*authority.gc, shared, p, horizon, &seqs, max)
-            else {
+            let ids: Vec<RowId> = seqs.iter().map(|seq| RowId::new(*seq)).collect();
+            let position = &shared.positions[p];
+            let Ok(retained) = authority.gc.retained_values(
+                horizon,
+                position.column,
+                &shared.defaults[p],
+                &ids,
+                max,
+            ) else {
                 bump(&self.index_stats.prune_read_errors, 1);
                 return pruned;
             };
+            let keeps = keeps_of(retained, position);
             debug_assert!(keeps.examined >= 1, "a non-empty batch makes progress");
             let rows = &batch[..keeps.examined.clamp(1, batch.len())];
             // 3. The install.

@@ -91,8 +91,15 @@ impl Model {
             return 0;
         }
         let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
-        let keeps = row_keeps_bounded(&*self.store.table(T).gc, &self.shared, p, horizon, &seqs, 8)
+        let ids: Vec<RowId> = seqs.iter().map(|seq| RowId::new(*seq)).collect();
+        let position = &self.shared.positions[p];
+        let retained = self
+            .store
+            .table(T)
+            .gc
+            .retained_values(horizon, position.column, &self.shared.defaults[p], &ids, 8)
             .unwrap();
+        let keeps = keeps_of(retained, position);
         let mut writer = lock(&self.section);
         let mut retired = Retired::default();
         let (_, done) = writer.install_prune(
