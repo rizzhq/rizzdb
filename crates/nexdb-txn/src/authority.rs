@@ -1,12 +1,11 @@
 //! The types every table storage shares (ADR 0013, 0024): the applied mutation, the checkpoint
-//! ticket and files, the retained values of an index prune, and the full-state durability
+//! ticket and files, the retained values of an index prune (Phase 29c: defined with the index
+//! code, re-exported here), and the full-state durability
 //! helpers of the reference and columnar tables. The traits themselves are in `table.rs`
 //! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
 //! They replace `Authority`, the single trait of ADR 0013.
 
-use std::collections::BTreeSet;
-
-use nexdb_core::{ColumnId, Key, Result, Row, RowId, TableDef, Timestamp, Value};
+use nexdb_core::{ColumnId, Key, Result, Row, TableDef, Timestamp};
 
 use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
@@ -15,6 +14,11 @@ pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
 use nexdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
 use crate::locks::{WORK_BOUND, rank};
+
+/// Phase 29c (B4): defined beside the index code that consumes them (the keep-sets and the
+/// ordered deltas); the storage traits and the storages keep naming them here.
+pub use crate::index::{RetainedBatch, RetainedValues};
+pub use crate::ordered::IndexDelta;
 
 /// One mutation as applied, with what the engine knows about the version it supersedes
 /// (Phase 13a spec, "Authority trait") and, from Phase 22, its full after-image.
@@ -34,19 +38,6 @@ pub struct Applied<'a> {
     /// index-id order; empty for a table without ordered indexes and for a write that keeps
     /// every indexed tuple.
     pub index: &'a [IndexDelta],
-}
-
-/// One write's change to one ordered index (ADR 0029 decision 5): the entry key the
-/// superseded version held (`None` for an insert) and the one the after-image holds (`None`
-/// for a delete). Never both equal: an unchanged tuple has no delta.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexDelta {
-    /// The index.
-    pub index: nexdb_core::IndexId,
-    /// The superseded entry (a tombstone is written for it).
-    pub old: Option<Key>,
-    /// The new entry (a put is written for it).
-    pub new: Option<Key>,
 }
 
 impl<'a> Applied<'a> {
@@ -365,35 +356,6 @@ pub(crate) fn write_full_state(
             file: Some(file),
         },
     )))
-}
-
-/// The values one column takes among a row's retained versions at a horizon (an index
-/// keep-set, [`crate::Gc::retained_values`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RetainedValues {
-    /// The distinct values of the column among the retained versions that are rows.
-    pub values: BTreeSet<Value>,
-    /// The column's value in the latest version (`None`: a tombstone).
-    pub latest: Option<Value>,
-    /// The only retained version is the one visible at the horizon.
-    pub settled: bool,
-}
-
-/// What [`crate::Gc::retained_values`] found for a prefix of the requested rows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RetainedBatch {
-    /// The `applied_through` the values reflect.
-    pub applied_through: Timestamp,
-    /// The authority's prune point at the capture (its coverage lower bound): chains may be
-    /// shortened up to it, so the values are never interpreted below it (Phase 11 spec,
-    /// "Per-row prune at `H`").
-    pub pruned_at: Timestamp,
-    /// The length of the examined prefix of the requested rows (at least 1 if any were
-    /// requested); the caller continues after it.
-    pub examined: usize,
-    /// Per examined row the authority still holds: its values, or `None` if its retained chain
-    /// was too long to walk in the hold.
-    pub rows: Vec<(RowId, Option<RetainedValues>)>,
 }
 
 /// The cost of one row in [`crate::Gc::retained_values`]: `len` retained versions walked
