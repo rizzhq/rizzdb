@@ -53,7 +53,7 @@ echo "fio $*" >> "$STUB_LOG"
 if [ -e "$STUB_DIR/fio-no-p50" ]; then echo '{"jobs": [{"sync": {}}]}'; exit 0; fi
 echo '{"jobs": [{"sync": {"lat_ns": {"percentile": {"50.000000": 812000}}}}]}'
 EOF
-printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/sync"
+printf '#!/usr/bin/env bash\necho sync >> "$STUB_LOG"\n' > "$stubs/sync"
 # time -v CMD...: runs CMD.
 printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$stubs/time"
 chmod +x "$stubs"/*
@@ -109,10 +109,18 @@ setup_case() {
   : > "$case_dir/drop_caches"
   printf 'CREATE TABLE order_lines AS SELECT 1;\nCHECKPOINT;\n' > "$case_dir/nvme/analytics/duckdb-load.sql"
   printf 'SELECT 1 AS q1;\nSELECT 2 AS q2;\nSELECT 3 AS q3;\n' > "$case_dir/nvme/analytics/duckdb-queries.sql"
-  printf "COPY (SELECT 1) TO '%s/q1.duckdb.csv' (HEADER, DELIMITER ',');\n" \
-    "$case_dir/out/analytics-results" > "$case_dir/nvme/analytics/duckdb-results.sql"
+  local q
+  for q in 1 2 3; do
+    printf "COPY (SELECT %s) TO '%s/q%s.duckdb.csv' (HEADER, DELIMITER ',');\n" \
+      "$q" "$case_dir/out/analytics-results" "$q" >> "$case_dir/nvme/analytics/duckdb-results.sql"
+  done
   printf 'sum\n42\n' > "$case_dir/out/analytics-results/q1.nexdb.csv"
+  printf 'category,sum\n1,10\n2,20\n' > "$case_dir/out/analytics-results/q2.nexdb.csv"
+  printf 'category,sum\n2,5\n' > "$case_dir/out/analytics-results/q3.nexdb.csv"
   printf 'sum\n42\n' > "$case_dir/stub/duckdb-results/q1.duckdb.csv"
+  # DuckDB's group order differs; the comparison sorts (the queries have no ORDER BY).
+  printf 'category,sum\n2,20\n1,10\n' > "$case_dir/stub/duckdb-results/q2.duckdb.csv"
+  printf 'category,sum\n2,5\n' > "$case_dir/stub/duckdb-results/q3.duckdb.csv"
   printf 'checks: [\n    1,\n    2,\n    3,\n],\n' > "$case_dir/out/eshop-analytics.txt"
 }
 
@@ -219,6 +227,34 @@ check duckdb-ok '[ "$rc" -eq 0 ] && [ ! -e "$case_dir/out/status" ] && [ ! -e "$
 check duckdb-ok 'grep -q "duckdb.zip: OK" "$case_dir/out/duckdb-install.txt"'
 check duckdb-ok 'grep -q "q1: 0.0100 (5 rounds)" "$case_dir/out/duckdb.txt"'
 check duckdb-ok '! grep -q "instances delete" "$case_dir/stub/log"'
+# Item 9: each cold query in its own process after its own drop (2 thread counts x 3 queries),
+# and all three results equal.
+check duckdb-ok '[ "$(grep -c "^== cold threads=[41] q[123]$" "$case_dir/out/duckdb.txt")" -eq 6 ]'
+check duckdb-ok '[ "$(grep -c "^sync$" "$case_dir/stub/log")" -eq 6 ]'
+check duckdb-ok '[ "$(tr -d "\n" < "$case_dir/drop_caches")" = 3 ]'
+check duckdb-ok '[ "$(grep -c "^equal: " "$case_dir/out/crosscheck.txt")" -eq 3 ]'
+check duckdb-ok '[ -s "$case_dir/out/analytics-results/q2.duckdb.csv" ]'
+
+setup_case results-differ
+printf 'category,sum\n1,10\n2,21\n' > "$case_dir/stub/duckdb-results/q2.duckdb.csv"
+run_case results-differ duckdb_side
+expect_fatal results-differ "crosscheck: q2 differs from DuckDB's or is missing (exit 1"
+check results-differ 'grep -q "only right: 2,21" "$case_dir/out/crosscheck.txt"'
+
+setup_case row-missing
+printf 'category,sum\n1,10\n' > "$case_dir/stub/duckdb-results/q2.duckdb.csv"
+run_case row-missing duckdb_side
+expect_fatal row-missing "crosscheck: q2 differs"
+
+setup_case nexdb-missing
+rm "$case_dir/out/analytics-results/q3.nexdb.csv"
+run_case nexdb-missing duckdb_side
+expect_fatal nexdb-missing "crosscheck: q3 differs from DuckDB's or is missing (exit 2"
+
+setup_case export-fails
+touch "$case_dir/stub/duck-fails-results"
+run_case export-fails duckdb_side
+expect_fatal export-fails "duckdb: results export exit 1"
 
 # The fallback clone passes neither token as a command-line argument (the header comes from a
 # file descriptor and the environment).

@@ -5,8 +5,8 @@
 #
 # Dry run (no VM, no setup): NEXDB_SUITE_DRY=1 bash gce-startup.sh <suite>
 #
-# Phase 30b item 12: a failure of the DuckDB side (download, SHA-256 check, load, a query), of
-# `fio` or of the upload fails the run at once
+# Phase 30b item 12: a failure of the DuckDB side (download, SHA-256 check, load, a query, the
+# result export), of `fio`, of the upload or of the result cross-check fails the run at once
 # (`die`: failures.txt, status `failed`, uploaded, the VM deleted), as `set -e` would; a
 # measured command that exits non-zero is still recorded and the suite goes on (status
 # `partial`). The self-test of these paths, with stubbed tools, is
@@ -24,11 +24,12 @@ VBIN=$REPO/target/verify/release
 DUCKDB_VERSION=v1.1.3
 DUCKDB_SHA256=efd0fccdb1a28d9ec7a6ebfcde59900068b8ba43a846c9b553c0fd2bbe4acf43
 DUCKDB_DIR=/opt
-# The analytics disk, the page-cache knob and the timing tool (variables so the self-test can
-# point them elsewhere).
+# The analytics disk, the page-cache knob, the timing tool and the result comparison
+# (variables so the self-test can point them elsewhere).
 NVME=/mnt/nvme
 DROP_CACHES=/proc/sys/vm/drop_caches
 TIME=/usr/bin/time
+COMPARE=$REPO/scripts/bench/compare-results.py
 
 # ---- suites (functions, so a dry run can list them) -------------------------------------
 
@@ -325,8 +326,13 @@ suite_p2-wa() {
 # it and duckdb_side write carries SUFFIX (default none).
 suite_analytics() {
   local sfx=${1:-}
+  # Phase 30b item 9: each query's full result to analytics-results$sfx/ (the cross-check's
+  # input); each cold query after a page-cache drop on its own open, which must have worked.
   run_cmd "eshop-analytics$sfx" "$BIN/nexdb-experiment" eshop-analytics --dir "$NVME/analytics" \
-    --lines "${NEXDB_LINES:-10000000}" --csv "$NVME/lines.csv"
+    --lines "${NEXDB_LINES:-10000000}" --csv "$NVME/lines.csv" --results "$OUT/analytics-results$sfx"
+  if [ -z "$DRY" ] && ! grep -q 'caches_dropped: true' "$OUT/eshop-analytics$sfx.txt"; then
+    die "eshop-analytics$sfx: the page cache was not dropped before the cold queries"
+  fi
   # Phase 25a (exit 3, bytes per row on disk): the database directory's bytes after the run.
   if [ -n "$DRY" ]; then echo "analytics-du$sfx: du -sb /mnt/nvme/analytics";
   else du -sb /mnt/nvme/analytics > "$OUT/analytics-du$sfx.txt" 2>&1; upload; fi
@@ -436,26 +442,31 @@ drop_page_cache() {
   if ! { sync && echo 3 > "$DROP_CACHES"; }; then die "cannot drop the page cache ($DROP_CACHES)"; fi
 }
 
-# duckdb_side [SUFFIX]: DuckDB's load and queries over lines.csv, and the cross-check against
-# eshop-analytics.txt; every file carries SUFFIX (default none). Phase 30b item 12: a failure
-# of any step fails the run.
+# duckdb_side [SUFFIX]: DuckDB's load and queries over lines.csv, its full results as CSV, and
+# the cross-check against eshop-analytics' (scripts/bench/compare-results.py, every row of
+# every query); every file carries SUFFIX (default none). Phase 30b items 9 and 12: each cold
+# query runs in a fresh CLI process after a page-cache drop (before, one process ran Q1-Q3
+# after one drop); a failure of any step, or a difference, fails the run.
 duckdb_side() {
   local sfx=${1:-}
   if [ -n "$DRY" ]; then
-    echo "duckdb$sfx: $DUCKDB_VERSION (duckdb-install$sfx, SHA-256 checked), load lines.csv, Q1-Q3 cold and warm at threads 4 and 1, 5 extra warm rounds at threads 1"
-    echo "crosscheck$sfx: eshop-analytics$sfx against duckdb$sfx"
+    echo "duckdb$sfx: $DUCKDB_VERSION (duckdb-install$sfx, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results$sfx/q1-q3.duckdb.csv"
+    echo "crosscheck$sfx: compare-results.py analytics-results$sfx/qN.nexdb.csv against qN.duckdb.csv, N = 1..3 (a difference fails the run)"
     return 0
   fi
   duckdb_install "$DUCKDB_VERSION" "$DUCKDB_SHA256" "$sfx"
   local db=$NVME/duck.db sql=$NVME/analytics/duckdb-load.sql q=$NVME/analytics/duckdb-queries.sql
-  local duck=$DUCKDB_DIR/duckdb log=$OUT/duckdb$sfx.txt threads
+  local results_sql=$NVME/analytics/duckdb-results.sql duck=$DUCKDB_DIR/duckdb
+  local log=$OUT/duckdb$sfx.txt threads i rc
   echo "== load" > "$log"
   "$TIME" -v "$duck" "$db" < "$sql" >> "$log" 2>&1 || die "duckdb$sfx: load exit $? (duckdb$sfx.txt)"
   for threads in 4 1; do
-    drop_page_cache
-    echo "== cold threads=$threads" >> "$log"
-    { echo "SET threads = $threads;"; echo ".timer on"; cat "$q"; } \
-      | "$duck" "$db" >> "$log" 2>&1 || die "duckdb$sfx: cold threads=$threads exit $?"
+    for i in 1 2 3; do
+      drop_page_cache
+      echo "== cold threads=$threads q$i" >> "$log"
+      { echo "SET threads = $threads;"; echo ".timer on"; sed -n "${i}p" "$q"; } \
+        | "$duck" "$db" >> "$log" 2>&1 || die "duckdb$sfx: cold q$i threads=$threads exit $?"
+    done
     echo "== warm threads=$threads (3 rounds)" >> "$log"
     { echo "SET threads = $threads;"; echo ".timer on"; cat "$q" "$q" "$q"; } \
       | "$duck" "$db" >> "$log" 2>&1 || die "duckdb$sfx: warm threads=$threads exit $?"
@@ -473,12 +484,18 @@ duckdb_side() {
              END { for (i = 0; i < 3; i++) if (n[i]) printf "q%d: %.4f (%d rounds)\n", i + 1, s[i] / n[i], n[i] }'
   } >> "$log"
   rm -f "$OUT/duckdb-extra$sfx.tmp"
-  # Cross-check: DuckDB's q1..q3 values against NexDB's report (checks: [q1, q2, q3]).
-  {
-    echo "nexdb: $(grep -A4 'checks' "$OUT/eshop-analytics$sfx.txt" | tr -d ' \n')"
-    # The first three result cells of the load script's query pass (box-drawn tables).
-    echo "duckdb: $(grep -oE '│ +[0-9]{6,} +│' "$log" | grep -oE '[0-9]+' | head -3 | tr '\n' ' ')"
-  } > "$OUT/crosscheck$sfx.txt"
+  # The full results, once, outside the timed passes (eshop-analytics wrote the SQL with the
+  # results directory in it).
+  echo "== results" >> "$log"
+  "$duck" "$db" < "$results_sql" >> "$log" 2>&1 || die "duckdb$sfx: results export exit $?"
+  local res=$OUT/analytics-results$sfx
+  : > "$OUT/crosscheck$sfx.txt"
+  for i in 1 2 3; do
+    rc=0
+    python3 "$COMPARE" "$res/q$i.nexdb.csv" "$res/q$i.duckdb.csv" >> "$OUT/crosscheck$sfx.txt" 2>&1 \
+      || rc=$?
+    [ "$rc" -eq 0 ] || die "crosscheck$sfx: q$i differs from DuckDB's or is missing (exit $rc, crosscheck$sfx.txt)"
+  done
   upload
 }
 
