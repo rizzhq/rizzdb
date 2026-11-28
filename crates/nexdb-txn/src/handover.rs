@@ -226,7 +226,8 @@ impl EngineInner {
             .rebuild_backoff
             .saturating_mul(1u32 << k.saturating_sub(1).min(20));
         let at = self.clock().now().saturating_add(backoff);
-        ctl.retry_at.store(at.0, crate::sync::Ordering::Release);
+        ctl.retry_at
+            .store(at.0, nexdb_base::sync::Ordering::Release);
         ctl.set_lifecycle(Lifecycle::Registered);
     }
 
@@ -244,7 +245,8 @@ impl EngineInner {
                 .fetch_add(1, StdOrdering::Relaxed);
             return;
         }
-        ctl.rebuilds.fetch_add(1, crate::sync::Ordering::AcqRel);
+        ctl.rebuilds
+            .fetch_add(1, nexdb_base::sync::Ordering::AcqRel);
         self.sync_stats
             .build_failures
             .fetch_add(1, StdOrdering::Relaxed);
@@ -269,7 +271,8 @@ impl EngineInner {
                 .clock()
                 .now()
                 .saturating_add(self.config.rebuild_backoff);
-            ctl.retry_at.store(at.0, crate::sync::Ordering::Release);
+            ctl.retry_at
+                .store(at.0, nexdb_base::sync::Ordering::Release);
             ctl.set_lifecycle(Lifecycle::Registered);
         }
     }
@@ -454,7 +457,7 @@ pub(crate) mod testing {
     pub(crate) struct LogBuild {
         pub rep: RepId,
         pub table: TableId,
-        pub shared: crate::sync::Arc<LogShared>,
+        pub shared: nexdb_base::sync::Arc<LogShared>,
         /// Builds that panic before the next one succeeds (`u32::MAX`: every one).
         pub panics: AtomicU32,
         /// Runs inside every build, after the pin and the subscription exist.
@@ -1168,8 +1171,8 @@ mod loom_tests {
     use super::*;
     use crate::locks::LockStats;
     use crate::root::Root;
-    use crate::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
     use crate::synchronous::testing::{Log, LogShared, LogWriter, shared};
+    use nexdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
     const T: TableId = TableId::ZERO;
 

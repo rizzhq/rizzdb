@@ -25,8 +25,8 @@ use crate::index::{IndexShared, IndexStats, LoadedIndexWriter, RowSource, Settle
 use crate::index_file::IndexFileExpect;
 use crate::persist::PersistState;
 use crate::repr::RepId;
-use crate::sync::Arc;
 use crate::synchronous::{SyncStats, SyncWriter, with_injection};
+use nexdb_base::sync::Arc;
 
 /// The shared states of the representations recovery handles, created before the engine so the
 /// loaded writers (which hold them) and the engine's maps are the same objects; the engine

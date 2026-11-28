@@ -8,10 +8,10 @@ use nexdb_core::{Row, RowId};
 use nexdb_log::files::FileId;
 use nexdb_lsm::{LEVELS, Levels, Tree};
 
-use crate::sync::Ordering;
 #[cfg(feature = "testing")]
 use crate::table::ApplySink;
 use crate::table::TableProbe;
+use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, LsmConfig, LsmRoot, std_lock};
 

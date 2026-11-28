@@ -20,7 +20,7 @@ use nexdb_core::{IndexId, SnapshotInterval, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
 use crate::locks::{LockClass, LockStats};
-use crate::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use nexdb_base::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Phase 29c (B2): moved to `cell.rs`; the path is kept for the engine's callers.
 use crate::cell::RootCell;

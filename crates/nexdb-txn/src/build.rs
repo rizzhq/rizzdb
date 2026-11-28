@@ -34,8 +34,8 @@ use crate::executor::Step;
 use crate::locks::ranked;
 use crate::ordered::OrderedIx;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotPin, SnapshotRegistry};
-use crate::sync::Ordering;
 use crate::{EngineInner, locks};
+use nexdb_base::sync::Ordering;
 
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
 const ENTRY_OVERHEAD: usize = 24;
@@ -711,7 +711,7 @@ fn retryable(e: &Error) -> bool {
 /// the flag outside it, so a commit validated in between commits above `F` unchecked.
 #[cfg(all(test, loom))]
 mod loom_flag {
-    use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
+    use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
 
     fn model(flag_in_section: bool) {
         let mut builder = loom::model::Builder::new();

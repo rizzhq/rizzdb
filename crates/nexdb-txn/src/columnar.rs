@@ -27,11 +27,11 @@ use nexdb_log::MutationOp;
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::sync::{AtomicU64, Ordering, RwLock};
 use crate::table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
     TableReader, latest_rows,
 };
+use nexdb_base::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Debug)]
 struct Chunks {
@@ -152,7 +152,7 @@ impl AppendOnlyColumnar {
     /// coverage `[replay_from, replay_from]`.
     pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
         {
-            let mut c = crate::sync::write(&self.chunks);
+            let mut c = nexdb_base::sync::write(&self.chunks);
             c.lower = replay_from;
             c.applied_through = replay_from;
         }

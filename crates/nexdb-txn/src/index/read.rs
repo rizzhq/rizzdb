@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use nexdb_core::{Batch, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, Value};
 
 use crate::root::LiveRoot;
-use crate::sync::Ordering;
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp, overlay};
+use nexdb_base::sync::Ordering;
 
 use super::IndexRoot;
 

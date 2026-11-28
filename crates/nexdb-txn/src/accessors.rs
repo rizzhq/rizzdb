@@ -10,12 +10,12 @@ use nexdb_log::CheckpointSource;
 use crate::CheckpointHook;
 #[cfg(feature = "testing")]
 use crate::authority::lock_manifest;
-use crate::sync::Ordering;
 use crate::txn::{EngineRef, OwnedTxn};
 use crate::{
     EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges, PinKind, ReadTxn,
     SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
 };
+use nexdb_base::sync::Ordering;
 
 impl EngineInner {
     /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the

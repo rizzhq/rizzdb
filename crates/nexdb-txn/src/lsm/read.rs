@@ -17,8 +17,8 @@ use nexdb_lsm::memtable::MemSchema;
 use nexdb_lsm::{Levels, MergeCursor, RunValue, Tree, multi_point_read_projected, point_read};
 
 use crate::authority::assert_outside_commit_section;
-use crate::sync::Ordering;
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange, TableReader};
+use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, LsmRoot, std_lock};
 
@@ -609,7 +609,7 @@ fn walk_rows(
 /// cursor for the read's life, so a stream keeps its position (and the root's runs) between
 /// chunks instead of loading a root and seeking a new cursor per chunk.
 struct LsmRowScan<'a> {
-    _root: crate::sync::Arc<LsmRoot>,
+    _root: nexdb_base::sync::Arc<LsmRoot>,
     cursor: MergeCursor,
     /// The key read past the previous chunk's end.
     pending: Option<nexdb_lsm::KeyVersion>,

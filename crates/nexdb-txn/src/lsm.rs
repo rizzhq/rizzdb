@@ -54,10 +54,10 @@ use crate::locks::LockStats;
 #[cfg(all(test, not(loom)))]
 use crate::locks::WORK_BOUND;
 #[cfg(all(test, not(loom)))]
-use crate::sync::Ordering;
-use crate::sync::{AtomicBool, AtomicU64, Mutex};
-#[cfg(all(test, not(loom)))]
 use crate::table::{ApplySink, DurableComponent, Gc, Projection, TableProbe, TableReader};
+#[cfg(all(test, not(loom)))]
+use nexdb_base::sync::Ordering;
+use nexdb_base::sync::{AtomicBool, AtomicU64, Mutex};
 
 pub(crate) mod publish;
 use publish::{Publisher, Sources, Tokened};

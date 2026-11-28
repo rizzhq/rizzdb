@@ -13,7 +13,7 @@ use nexdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{MonoTime, SimClock};
 use crate::registry::{PinKind, SnapshotPin, SnapshotRegistry};
-use crate::sync::{Arc, AtomicU64, Ordering};
+use nexdb_base::sync::{Arc, AtomicU64, Ordering};
 
 /// A read-only pin and the registry and `visible_ts` it lives in.
 #[derive(Clone)]
@@ -90,7 +90,7 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
     use nexdb_core::{DataType, RowId, Value};
     use nexdb_lsm::memtable::oracle::DeltaStore;
 
-    use crate::sync::{RwLock, read, write};
+    use nexdb_base::sync::{RwLock, read, write};
 
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);

@@ -10,7 +10,7 @@ use nexdb_lsm::{Compaction, CompactionConfig, CompactionKind, LEVELS, Origin, Pi
 use crate::authority::{ComponentEdit, TableComponent, lock_manifest};
 use crate::clock::MonoTime;
 use crate::locks::rank;
-use crate::sync::Ordering;
+use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, entry_tree, retry_after, std_lock};
 

@@ -23,7 +23,7 @@ use nexdb_log::Record;
 use nexdb_log::recovery::OwnedPrev;
 
 use crate::locks::{LockClass, LockStats};
-use crate::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
+use nexdb_base::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 
 /// When `commit()` returns (ADR 0023 decision 4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -275,7 +275,7 @@ mod loom_tests;
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::sync::lock;
+    use nexdb_base::sync::lock;
 
     struct Entry(u64, Durability);
 

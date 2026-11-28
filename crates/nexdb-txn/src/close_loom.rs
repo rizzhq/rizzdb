@@ -17,7 +17,7 @@
 use nexdb_core::{Error, Result};
 
 use super::CloseState;
-use crate::sync::{Arc, AtomicBool, Mutex, Ordering, lock};
+use nexdb_base::sync::{Arc, AtomicBool, Mutex, Ordering, lock};
 
 /// What the modelled engine did, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
