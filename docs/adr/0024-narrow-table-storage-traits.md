@@ -188,3 +188,20 @@ A consequence: decision 1's per-use justification is no longer demanded. Any eng
 call the `Table` delegates and `Table::lsm()` (and `Table::storage`) without a marker; what
 they reach is bounded by what the delegates and the two handles forward, and review, not a
 lint, guards new uses.
+
+## Amendments (Phase 29c, 2026-11-28)
+
+### 2026-11-28, Phase 29c: a narrower read contract for the index code
+
+The index code (the end-of-replay settle of a loaded index and the handover build's row loop)
+no longer calls `TableReader` itself: it reads through `RowSource` (`row`, `rows`, `columns`,
+with a chunk cursor `RowChunks`), defined beside the index code and moving with it to
+`nexdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cuts B6 and B7; ADR 0041
+decision 5). The engine implements it for `dyn TableReader` in `table.rs`, one call of the
+same reader method each (`get`; a whole-table `scan` with `Projection::Rows`; a projected
+`multi_get`); the settle and the build are generic over it, so no call gains dynamic dispatch.
+The four production traits are unchanged; `RowSource` is not a storage trait (no storage
+implements it) but a view of `TableReader` for code that must not name the engine. The data
+types that `Gc::retained_values` and `ApplySink::apply` name (`RetainedValues`,
+`RetainedBatch`, `IndexDelta`) are defined beside the index code since cut B4 and re-exported
+from `authority`; the amendment for their change of crate follows with the move.
