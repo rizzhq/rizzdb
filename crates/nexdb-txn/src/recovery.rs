@@ -42,7 +42,7 @@ use nexdb_log::recovery::{
 use nexdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
-use crate::loaded::{self, DerivedReport, LoadedRep, RepStates};
+use crate::loaded::{self, DerivedReport, LoadOptions, LoadedRep, RepStates};
 use crate::locks::LockStats;
 use crate::lsm::LsmEnv;
 use crate::persist::{CapturedRep, PersistState, RepCapture};
@@ -265,7 +265,7 @@ impl<'a> EngineReplay<'a> {
         // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
         // representation rebuild, it never fails the open).
         let mut derived = DerivedReport::default();
-        let (states, loaded) = loaded::load(plan, config, vfs, &mut derived);
+        let (states, loaded) = loaded::load(plan, &load_options(config), vfs, &mut derived);
         Ok(Self {
             config,
             manifest,
@@ -605,6 +605,15 @@ impl ReplayTarget for EngineReplay<'_> {
     }
 }
 
+/// What loading the persisted representations takes from `config` (Phase 29c, B11).
+fn load_options(config: &EngineConfig) -> LoadOptions {
+    LoadOptions {
+        load: config.test_load_representations(),
+        max_codes: config.test_max_index_codes(),
+        work_batch: config.test_work_batch().max(1),
+    }
+}
+
 /// `Engine::open`'s recovery (the steps in the module documentation).
 pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<EngineInner> {
     let counters = Arc::<crate::storage::StorageCounters>::default();
@@ -662,7 +671,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             std::mem::take(&mut target.loaded),
             &replayed.meta,
             &authority,
-            &config,
+            &load_options(&config),
             &mut derived,
         )
     };

@@ -289,6 +289,19 @@ checks only** until GitHub Actions starts jobs again (row 81).
   reference cycle. Pins: the 13 tests of `tests/index.rs` (the hook tests among them) and
   `per_row_prune_matches_p0_dirty_set` (its racing seeds commit from the hook); the loom
   library build; the ci profile (1 344 passed).
+- **B11.** `LoadOptions { load: bool, max_codes: u32, work_batch: usize }` in `loaded.rs`
+  (which moves as `recovery`), built by a private `load_options(&EngineConfig)` in
+  `recovery.rs` from `test_load_representations()`, `test_max_index_codes()` and
+  `test_work_batch().max(1)`, the three accessors the module called. `load`, `load_one` and
+  `end_replay` take `&LoadOptions` instead of `&EngineConfig`; `end_replay<R: RowSource +
+  ?Sized>(…, authority: &dyn Fn(TableId) -> std::sync::Arc<R>, opts, …)` (`std`'s `Arc`);
+  recovery's call is unchanged apart from the options (`R` is inferred as `dyn
+  TableReader`). `loaded.rs` names neither `EngineConfig` nor `TableReader` (doc comments
+  aside). The same values at the same points: `max(1)` was applied per settled writer and is
+  now applied once (a pure function of an immutable configuration). **Not in the spec's
+  text:** `load` and `load_one` take the options too (they read the other two fields).
+  Pins: `tests/persisted_recovery.rs` and `tests/persisted_crash.rs` (18 passed); the loom
+  library build; the ci profile (1 344 passed).
 
 ## Review log
 

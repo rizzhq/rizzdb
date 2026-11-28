@@ -21,14 +21,12 @@ use nexdb_log::manifest::{DerivedState, RepKey};
 use nexdb_log::recovery::RecoveryPlan;
 use nexdb_log::{CommitRecord, DurableMeta, Vfs};
 
-use crate::EngineConfig;
-use crate::index::{IndexShared, IndexStats, LoadedIndexWriter, SettlePath};
+use crate::index::{IndexShared, IndexStats, LoadedIndexWriter, RowSource, SettlePath};
 use crate::index_file::IndexFileExpect;
 use crate::persist::PersistState;
 use crate::repr::RepId;
 use crate::sync::Arc;
 use crate::synchronous::{SyncStats, SyncWriter, with_injection};
-use crate::table::TableReader;
 
 /// The shared states of the representations recovery handles, created before the engine so the
 /// loaded writers (which hold them) and the engine's maps are the same objects; the engine
@@ -52,6 +50,21 @@ pub(crate) struct Recovered {
     /// Per table, the last replayed commit that mutated it (5a review M1: set when the first
     /// catalog snapshot is built, before any storage task or checkpoint can run).
     pub last_mutation: BTreeMap<TableId, Timestamp>,
+}
+
+/// What the loading of representations takes from the engine's configuration (Phase 29c,
+/// B11: built by recovery from `EngineConfig`'s accessors, so this module names no engine
+/// type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoadOptions {
+    /// Load kind 5 entries' files (`EngineConfig::test_load_representations`); off, every
+    /// persisted representation is rebuilt.
+    pub load: bool,
+    /// The index code limit (`EngineConfig::test_max_index_codes`): a file with more values
+    /// fails its checks (X6).
+    pub max_codes: u32,
+    /// The settle's chunk size (`EngineConfig::test_work_batch`, at least 1).
+    pub work_batch: usize,
 }
 
 /// A loaded writer before the end of replay.
@@ -107,7 +120,7 @@ fn nanos(start: std::time::Instant) -> u64 {
 /// failed load never fails the open).
 pub(crate) fn load(
     plan: &RecoveryPlan,
-    config: &EngineConfig,
+    opts: &LoadOptions,
     vfs: &dyn Vfs,
     report: &mut DerivedReport,
 ) -> (RepStates, BTreeMap<RepKey, LoadedRep>) {
@@ -127,7 +140,7 @@ pub(crate) fn load(
                 report.rebuilt.push((key, "rebuild-required".to_owned()));
                 continue;
             }
-            DerivedState::Persisted(_) if !config.test_load_representations() => {
+            DerivedState::Persisted(_) if !opts.load => {
                 report.rebuilt.push((
                     key,
                     "rebuild-required (load_representations off)".to_owned(),
@@ -139,7 +152,7 @@ pub(crate) fn load(
         match load_one(
             &catalog,
             &states,
-            config,
+            opts,
             vfs,
             plan.names(),
             key,
@@ -190,7 +203,7 @@ fn load_reason(e: &nexdb_core::Error) -> String {
 fn load_one(
     catalog: &DurableMeta,
     states: &RepStates,
-    config: &EngineConfig,
+    opts: &LoadOptions,
     vfs: &dyn Vfs,
     names: &[String],
     key: RepKey,
@@ -210,7 +223,7 @@ fn load_one(
                     .collect(),
                 column_slots: u32::try_from(table.columns.len()).unwrap_or(u32::MAX),
                 replay_from,
-                max_codes: config.test_max_index_codes(),
+                max_codes: opts.max_codes,
             };
             let (writer, header) = LoadedIndexWriter::from_file(
                 states.indexes[&i].clone(),
@@ -296,11 +309,11 @@ pub(crate) fn apply(
 /// table's is dropped (X8 after replay: reason "file check"); each index settles its
 /// loaded D against its table's authority (a read error or the code limit: reason "settle read
 /// error"). Returns the survivors.
-pub(crate) fn end_replay(
+pub(crate) fn end_replay<R: RowSource + ?Sized>(
     loaded: BTreeMap<RepKey, LoadedRep>,
     meta: &DurableMeta,
-    authority: &dyn Fn(TableId) -> std::sync::Arc<dyn TableReader>,
-    config: &EngineConfig,
+    authority: &dyn Fn(TableId) -> std::sync::Arc<R>,
+    opts: &LoadOptions,
     report: &mut DerivedReport,
 ) -> Vec<Ready> {
     let visible_ts = meta.visible_ts;
@@ -324,7 +337,7 @@ pub(crate) fn end_replay(
                 let settled = (*w).settle(
                     &*authority(l.table),
                     visible_ts,
-                    config.test_work_batch().max(1),
+                    opts.work_batch,
                     SettlePath::Auto,
                 );
                 report.settle_nanos += nanos(started);
