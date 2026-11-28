@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value};
 use nexdb_log::{CommitRecord, MutationOp, Record};
 
-use crate::authority::Applied;
+use crate::authority::put_row;
 use crate::locks::LockStats;
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
@@ -24,6 +24,13 @@ use super::{
 mod prune;
 
 pub(crate) use prune::*;
+
+/// The after-image a mutation gives its row: a put's row, else `image` (a patch's resolved
+/// image; `None` for a delete). Phase 29c (B3): what `Applied::new(m, image, _).row` was; the
+/// writer reads only the mutation and this row.
+fn after_image<'a>(m: &'a nexdb_log::RowMutation, image: Option<&'a Row>) -> Option<&'a Row> {
+    put_row(m).or(image)
+}
 
 /// The single writer of one index (commit section once attached; private during the
 /// handover). Phase 24b (ADR 0033 decision 2): one writer for every position, with one
@@ -161,8 +168,8 @@ impl IndexWriter {
     /// Applies one mutation of a commit at `ts` (Phase 11 spec, "Apply"): the row joins D with
     /// its old value's code, moves to `ts` in the dirty order, and a put sets its bit and adds
     /// the code.
-    /// Returns the containers copied. Phase 22: the row is the mutation's after-image
-    /// (`Applied::row`; a patch's resolved image).
+    /// Returns the containers copied. Phase 22: `row` is the mutation's after-image (a put's
+    /// row, or a patch's resolved image: [`after_image`]; `None` for a delete).
     ///
     /// Phase 24 (ADR 0031): a mutation that keeps the row's value ([`Self::unchanged`])
     /// changes nothing (not D, not the codes, not `dirty_inserts`).
@@ -171,14 +178,19 @@ impl IndexWriter {
     /// columns reads no image and changes nothing; otherwise each position is applied in
     /// turn by [`Self::apply_position`], a position whose column the patch does not name
     /// being skipped with no comparison.
-    pub(super) fn apply_mutation(&mut self, ts: Timestamp, a: &Applied<'_>) -> u64 {
-        if let MutationOp::Patch { slots, .. } = &a.mutation.op
+    pub(super) fn apply_mutation(
+        &mut self,
+        ts: Timestamp,
+        m: &nexdb_log::RowMutation,
+        row: Option<&Row>,
+    ) -> u64 {
+        if let MutationOp::Patch { slots, .. } = &m.op
             && !(0..self.positions.len()).any(|p| self.patch_names(p, slots))
         {
             return 0;
         }
         (0..self.positions.len())
-            .map(|p| self.apply_position(p, ts, a))
+            .map(|p| self.apply_position(p, ts, m, row))
             .sum()
     }
 
@@ -186,11 +198,17 @@ impl IndexWriter {
     /// to `ts` in `D_p`'s order, and a put sets its bit and adds the code; nothing if the
     /// mutation keeps the position's code ([`Self::unchanged`]). Returns the containers
     /// copied.
-    fn apply_position(&mut self, p: usize, ts: Timestamp, a: &Applied<'_>) -> u64 {
-        if self.unchanged(p, a) {
+    fn apply_position(
+        &mut self,
+        p: usize,
+        ts: Timestamp,
+        m: &nexdb_log::RowMutation,
+        row: Option<&Row>,
+    ) -> u64 {
+        if self.unchanged(p, m, row) {
             return 0;
         }
-        let seq = a.mutation.row_id.sequence;
+        let seq = m.row_id.sequence;
         let before = self.row_expected(p, seq);
         let mut containers = 0;
         if !self.positions[p].dirty_since.contains_key(&seq) {
@@ -209,7 +227,7 @@ impl IndexWriter {
         position_mut(&mut self.root.positions, p)
             .dirty_by_ts
             .insert((ts, seq), ());
-        match a.row {
+        match row {
             Some(row) => {
                 let shared = Arc::clone(&self.shared);
                 let code = self.positions[p].codes.intern(&shared.row_code(p, row));
@@ -328,15 +346,15 @@ impl IndexWriter {
     /// Phase 24b: per position `p` (its code, its D, its counter `unchanged_skips[p]`); a
     /// patch that does not name `p`'s column is unchanged at `p` with nothing counted (review
     /// round 1 H2).
-    fn unchanged(&self, p: usize, a: &Applied<'_>) -> bool {
-        if !self.names_column(p, a.mutation) {
+    fn unchanged(&self, p: usize, m: &nexdb_log::RowMutation, row: Option<&Row>) -> bool {
+        if !self.names_column(p, m) {
             return true;
         }
-        let seq = a.mutation.row_id.sequence;
+        let seq = m.row_id.sequence;
         if self.positions[p].dirty_values.contains_key(&seq) {
             return false;
         }
-        let (Some(latest), Some(row)) = (self.positions[p].latest.get(seq), a.row) else {
+        let (Some(latest), Some(row)) = (self.positions[p].latest.get(seq), row) else {
             return false;
         };
         let same = self.positions[p]
@@ -425,9 +443,7 @@ impl IndexWriter {
                     .iter()
                     .find(|(col, _)| col.index() == self.positions[p].column)
                     .map(|(_, v)| shared.code_of(p, v)),
-                _ => Applied::new(m, image, None)
-                    .row
-                    .map(|row| shared.row_code(p, row)),
+                _ => after_image(m, image).map(|row| shared.row_code(p, row)),
             };
             let new = match value {
                 Some(value) => Some(
@@ -897,7 +913,7 @@ impl SyncWriter for IndexWriter {
             .zip(images)
             .filter(|(m, _)| m.table == table)
         {
-            containers += self.apply_mutation(ts, &Applied::new(m, image.as_ref(), None));
+            containers += self.apply_mutation(ts, m, after_image(m, image.as_ref()));
             if first {
                 injection_point(); // after the first path copy (`inject_rep_panic`)
                 first = false;

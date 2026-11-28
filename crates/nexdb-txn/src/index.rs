@@ -37,7 +37,7 @@ use nexdb_log::{MutationOp, Record, RowMutation};
 #[cfg(all(test, not(loom)))]
 use crate::EngineInner;
 #[cfg(all(test, not(loom), debug_assertions))]
-use crate::authority::Applied;
+use crate::authority::put_row;
 #[cfg(all(test, not(loom)))]
 use crate::handover::SyncBuild;
 #[cfg(all(test, not(loom)))]

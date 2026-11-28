@@ -76,6 +76,45 @@ checks only** until GitHub Actions starts jobs again (row 81).
   named existing ones (all of `checked_vfs::tests`, 12 passed); the ci profile (1 343
   passed); the loom command (43 tests: 3 in `nexdb-lsm`, 40 in `nexdb-txn`, warning-free
   under `-D warnings`).
+- **B2, one move commit (`37193cb`).** `WaitHistogram` (`synchronous.rs` → `locks.rs`),
+  `publish_to` (`lib.rs` → `stream.rs`), `RootCell` (`root.rs` → a new `cell.rs`), `RepId`
+  (`repr.rs` → `root.rs`), `PoisonOnUnwind` (`synchronous.rs` → `lib.rs`). No call site was
+  rewritten: the engine's paths are kept by `pub(crate) use crate::cell::RootCell` in
+  `root.rs` and `pub(crate) use crate::PoisonOnUnwind` in `synchronous.rs` (six call sites in
+  `ddl.rs` and one in `lib.rs` name `synchronous::PoisonOnUnwind`, and `open.rs` and `lib.rs`
+  name `root::RootCell` in code, which `check-move.py` cannot rewrite: `synchronous::` and
+  `root::` are not `crate::`-rooted), by `repr.rs`'s `pub use crate::root::RepId` (`pub mod
+  repr` keeps its public path, as "The foundation move" asks) and by a private
+  `use crate::stream::publish_to` at the crate root (`crate::publish_to` of the handover loom
+  model resolves through it). `use` lines changed in `storage.rs`, `lib.rs` and
+  `synchronous.rs` (whose now test-only `Ordering` import is `#[cfg(test)]`); `locks.rs`
+  imports `AtomicU64 as StdAtomicU64` and `stream.rs` imports `crate::stream` so the moved
+  text is unchanged. These re-exports are temporary: the move into the new crates retires
+  them (the closing commit removes the unused ones). **Visible difference:** `WaitHistogram`
+  is now also reachable as `nexdb_txn::locks::WaitHistogram` (`locks` is a `pub` module);
+  `nexdb_txn::WaitHistogram` is unchanged. `check-move.py 37193cb`: **MOVE** (5 blocks, no
+  rustfmt fallback, no rewrite, no allowance needed). `check-mir.sh` on the same tree and
+  parent (a `git commit-tree` object, `c580864`, checked before the commit; the commit's
+  tree was compared equal to it): **EQUAL**, 14 109 items in 1 crate × 4 configurations,
+  144 s, 3.2 GB of target directories under the session scratch (removed). Pins:
+  `an_authority_panic_poisons`, `loom_handover_attach_misses_no_commit` (in the loom
+  command: 43, warning-free); the ci profile (1 343 passed).
+- **B3.** `IndexWriter::apply_mutation(&mut self, ts, m: &RowMutation, row: Option<&Row>)`,
+  `apply_position(p, ts, m, row)` and `unchanged(p, m, row)`; a private free function
+  `after_image(m, image) = put_row(m).or(image)` in `index/writer.rs`, called where the
+  writer built an `Applied` (the live apply in `apply_private`, and `replay_position`, which
+  read only `.row` of one): the same expression, so the same row. `index/writer.rs` no longer
+  names `Applied`. **Pin edited:** none of the four named pins calls the changed methods;
+  `the_global_bit_count_catches_an_extra_bit_in_a_large_index` (`index/tests.rs`, debug
+  only) called `apply_mutation(ts, &Applied::insert(&m))` and now calls
+  `apply_mutation(ts, &m, put_row(&m))` (the row `Applied::insert` set); `index.rs`'s test
+  import follows. Pins: `dirty_on_change_matches_a_model_on_every_storage`,
+  `seven_positions_one_scan_one_apply_and_the_patch_rule`,
+  `unchanged_puts_leave_the_dirty_set_alone`,
+  `two_positions_replay_and_settle_equal_a_fresh_build` and the edited test (5 passed); the ci
+  profile (1 343 passed); the loom command (43, warning-free). Not in the spec: `recovery.rs`
+  still computes an after-image as `Applied::new(m, image.as_ref(), None).row` for its own use
+  (not the writer's); left as it is.
 
 ## Review log
 

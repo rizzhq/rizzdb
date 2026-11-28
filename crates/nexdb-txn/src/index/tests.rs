@@ -2243,7 +2243,7 @@ fn the_global_bit_count_catches_an_extra_bit_in_a_large_index() {
             row_id: RowId::new(1),
             op: MutationOp::Put(Row::new(vec![Value::Int64(1), Value::Int64(7)])),
         };
-        w.apply_mutation(ts.next(), &Applied::insert(&m));
+        w.apply_mutation(ts.next(), &m, put_row(&m));
     });
 }
 
