@@ -23,8 +23,8 @@ pub struct Published {
 
 impl Published {
     /// A record without patches (every image `None`; loom models).
-    #[cfg(all(test, loom))]
-    pub(crate) fn without_patches(record: Record) -> Self {
+    #[doc(hidden)]
+    pub fn without_patches(record: Record) -> Self {
         let n = match &record {
             Record::Commit(c) => c.mutations.len(),
             Record::Catalog(_) => 0,
@@ -60,13 +60,14 @@ pub struct Subscription {
 
 impl Subscription {
     /// A subscription without lock statistics (loom models).
-    #[cfg(all(test, loom))]
-    pub(crate) fn new(capacity: usize) -> Self {
+    #[doc(hidden)]
+    pub fn new(capacity: usize) -> Self {
         Self::with_locks(capacity, std::sync::Arc::default())
     }
 
     /// A subscription recording its queue lock holds in `locks`.
-    pub(crate) fn with_locks(capacity: usize, locks: std::sync::Arc<LockStats>) -> Self {
+    #[doc(hidden)]
+    pub fn with_locks(capacity: usize, locks: std::sync::Arc<LockStats>) -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
             capacity,
@@ -81,7 +82,8 @@ impl Subscription {
     }
 
     /// Pushes a record; returns `false` (and disconnects) if the queue is full.
-    pub(crate) fn push(&self, record: Arc<Published>) -> bool {
+    #[doc(hidden)]
+    pub fn push(&self, record: Arc<Published>) -> bool {
         if self.disconnected() {
             return false; // cancelled by its consumer
         }
@@ -110,13 +112,15 @@ impl Subscription {
     }
 
     /// Mutations of the queued records (the forced handover attach's cap).
-    pub(crate) fn queued_mutations(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn queued_mutations(&self) -> u64 {
         let _queue = self.queue();
         self.mutations.load(Ordering::Relaxed)
     }
 
     /// Cancels the subscription: the next publish drops it (Phase 5, `rebuild_index`).
-    pub(crate) fn cancel(&self) {
+    #[doc(hidden)]
+    pub fn cancel(&self) {
         self.disconnected.store(true, Ordering::Release);
         let mut queue = self.queue();
         queue.clear();
