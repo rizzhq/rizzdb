@@ -1,6 +1,6 @@
 //! Loom models 1–4, 6 and 7 of the LSM publication protocols (Phase 13b, "Concurrency"),
 //! driving the real [`Publisher`] (the root cell and the `install` mutex through the
-//! `crate::sync` shim) with abstract sources: a memtable is the list of commit timestamps it
+//! `nexdb_base::sync` shim) with abstract sources: a memtable is the list of commit timestamps it
 //! holds, a frozen memtable that list plus its token, a version a list of runs. Each model has
 //! a `should_panic` twin with the protocol broken the way the spec names (the must-fail
 //! checks, run with every loom pass).

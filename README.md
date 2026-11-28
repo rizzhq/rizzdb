@@ -49,17 +49,19 @@ consequences leave the covering index open.
 
 ## Architecture as built
 
-The workspace ([Cargo.toml](Cargo.toml)) has six crates under `crates/` plus the reference
+The workspace ([Cargo.toml](Cargo.toml)) has seven crates under `crates/` plus the reference
 model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves these
 boundaries (in 29b `nexdb-column` folded into `nexdb-lsm` as `nexdb_lsm::memtable`, and the
-query AST moved from `nexdb-core` to `nexdb-query`; in 29c indexes and facets leave
-`nexdb-txn` as `nexdb-index`; [P3 plan](docs/p3-plan.md)).
+query AST moved from `nexdb-core` to `nexdb-query`; in 29c the engine's concurrency foundation
+left `nexdb-txn` as `nexdb-base`, and indexes and facets leave it as `nexdb-index`;
+[P3 plan](docs/p3-plan.md)).
 
 | Crate | What it holds |
 | --- | --- |
 | `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, query results (`ResultSet`), errors |
 | `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
 | `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
+| `nexdb-base` | The concurrency foundation below the engine and its indexes (ADR 0041): the loom switch (`sync`), lock classes, statistics, rank checks and the commit-section flag with the WAL-rollover state it resets (`locks`), the clock seam (`clock`), the published-root cell (`RootCell`) and the commit stream (`Subscription`, `Published`, `publish_to`). Only `nexdb-txn` (and `nexdb-index`) depend on it |
 | `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, secondary indexes and their builds, checkpoints, backup |
 | `nexdb-query` | The query core: the logical query AST and its binder (`Query`, `Expr`, `BoundQuery`), rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
 | `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |
