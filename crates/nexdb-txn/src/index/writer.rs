@@ -36,13 +36,13 @@ fn after_image<'a>(m: &'a nexdb_log::RowMutation, image: Option<&'a Row>) -> Opt
 /// [`PositionState`] per position and the one root.
 pub(crate) struct IndexWriter {
     shared: Arc<IndexShared>,
-    pub(super) stats: std::sync::Arc<IndexStats>,
+    stats: std::sync::Arc<IndexStats>,
     /// The table.
     table: TableId,
     /// The next root; `Arc::new(Root::Live(root.clone()))` publishes it (O(1)).
-    pub(super) root: IndexRoot,
+    root: IndexRoot,
     /// Per position, in the definition's order.
-    pub(super) positions: Vec<PositionState>,
+    positions: Vec<PositionState>,
     /// **Test only:** panics in a prune install after its first bit removal
     /// ([`IndexWriter::set_install_panic`]).
     #[cfg(feature = "testing")]
@@ -54,25 +54,62 @@ pub(crate) struct IndexWriter {
 pub(crate) struct PositionState {
     /// The position's column slot.
     column: usize,
-    pub(super) codes: ValueCodes,
-    pub(super) latest: LatestValues,
+    /// The position's value codes.
+    codes: ValueCodes,
+    /// Per row, the code of its latest value.
+    latest: LatestValues,
     /// D with the last commit that touched each row.
-    pub(super) dirty_since: BTreeMap<u64, Timestamp>,
+    dirty_since: BTreeMap<u64, Timestamp>,
     /// Per dirty row, the codes it may have bits for: its value when it became dirty plus every
     /// value put since (bits of a clean row are exactly its latest value).
-    pub(super) dirty_values: BTreeMap<u64, BTreeSet<u32>>,
+    dirty_values: BTreeMap<u64, BTreeSet<u32>>,
     /// Bits set in `root.position(0).bitmaps`, maintained by every bit change ([`IndexWriter::set_bit`],
     /// [`IndexWriter::clear_bit`]).
-    pub(super) bits: u64,
+    bits: u64,
     /// The bits the row rules require: per row of D its dirty codes, per other row one if it
     /// has a known latest value; maintained per touched row ([`IndexWriter::touched`]). Debug
     /// builds assert `bits == expected_bits` after every touched row: the global form of the
     /// row rules, cheap for any number of values (code review of item 4, L4).
-    pub(super) expected_bits: u64,
+    expected_bits: u64,
+}
+
+/// **Test support** (Phase 29c, B16): read accessors of a position's writer state.
+#[cfg(feature = "testing")]
+#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests and the gated checks
+impl PositionState {
+    /// The position's value codes.
+    pub fn codes(&self) -> &ValueCodes {
+        &self.codes
+    }
+
+    /// Per row, the code of its latest value.
+    pub fn latest(&self) -> &LatestValues {
+        &self.latest
+    }
+
+    /// D with the last commit that touched each row.
+    pub fn dirty_since(&self) -> &BTreeMap<u64, Timestamp> {
+        &self.dirty_since
+    }
+
+    /// Per dirty row, the codes it may have bits for.
+    pub fn dirty_values(&self) -> &BTreeMap<u64, BTreeSet<u32>> {
+        &self.dirty_values
+    }
+
+    /// Bits set in the position's bitmaps.
+    pub fn bits(&self) -> u64 {
+        self.bits
+    }
+
+    /// The bits the row rules require.
+    pub fn expected_bits(&self) -> u64 {
+        self.expected_bits
+    }
 }
 
 impl IndexWriter {
-    pub(super) fn new(
+    fn new(
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,
         table: TableId,
@@ -646,8 +683,9 @@ impl IndexWriter {
 
     /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
     /// [`IndexRoot::heap_bytes`] plus [`Self::tables_bytes`]. O(values + chunks).
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
-    pub(crate) fn heap_bytes(&self) -> usize {
+    #[cfg(all(feature = "testing", not(loom)))]
+    #[cfg_attr(not(test), allow(dead_code))] // tests
+    pub fn heap_bytes(&self) -> usize {
         self.root.heap_bytes() + self.tables_bytes()
     }
 
@@ -668,8 +706,9 @@ impl IndexWriter {
     }
 
     /// The root the writer would publish (the checkpoint's index file source).
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
-    pub(crate) fn root(&self) -> &IndexRoot {
+    #[cfg(feature = "testing")]
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests and the gated checks
+    pub fn root(&self) -> &IndexRoot {
         &self.root
     }
 
@@ -677,8 +716,46 @@ impl IndexWriter {
     /// (`a_panic_in_a_prune_install_disconnects_the_index`).
     #[cfg(feature = "testing")]
     #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
-    pub(crate) fn set_install_panic(&mut self, on: bool) {
+    pub fn set_install_panic(&mut self, on: bool) {
         self.install_panic = on;
+    }
+}
+
+/// **Test support** (Phase 29c, B16): a constructor, read accessors and one mutator for the
+/// tests and loom models, which reach the writer from outside its module.
+#[cfg(feature = "testing")]
+#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests, loom models, the gated checks
+impl IndexWriter {
+    /// An empty private writer of `shared` at `lower` with the code limit `limit` (what a
+    /// build starts from; [`Self::load`] adds rows).
+    pub fn for_tests(
+        shared: Arc<IndexShared>,
+        stats: std::sync::Arc<IndexStats>,
+        table: TableId,
+        limit: u32,
+        lower: Timestamp,
+    ) -> Self {
+        Self::new(shared, stats, table, limit, lower)
+    }
+
+    /// The writer's state per position, in the definition's order.
+    pub fn positions(&self) -> &[PositionState] {
+        &self.positions
+    }
+
+    /// Sets the bit of `value` for row `seq` at position `p` behind the writer's back (its
+    /// private state unchanged; `counted` also raises the position's bit counter): the tests
+    /// that show a check catches a stray bit.
+    #[cfg(not(loom))]
+    pub fn insert_stray_bit(&mut self, p: usize, value: &Value, seq: u64, counted: bool) {
+        insert_bit(
+            &mut position_mut(&mut self.root.positions, p).bitmaps,
+            value,
+            seq,
+        );
+        if counted {
+            self.positions[p].bits += 1;
+        }
     }
 }
 
@@ -692,10 +769,9 @@ impl IndexWriter {
 /// that recovery attaches. It does not implement [`SyncWriter`] (no publish, attach, commit
 /// apply or prune install), and an [`IndexWriter`] has no replay-exact apply or settle.
 pub(crate) struct LoadedIndexWriter {
-    pub(super) writer: IndexWriter,
+    writer: IndexWriter,
 }
 
-#[cfg_attr(any(not(test), loom), allow(dead_code))] // `apply_replay`, `heap_bytes`, `root`: tests
 impl LoadedIndexWriter {
     /// A writer reconstructed from a decoded index file (Phase 14, "Index file", load): codes
     /// interned in value order, the bitmaps and D taken over, then the **inversion**: a row
@@ -830,7 +906,9 @@ impl LoadedIndexWriter {
     /// of item 6, L3: no panic); the writer must then be dropped (recovery rebuilds the index,
     /// reason "replay error"). Other panics (engine bugs, the `inject_rep_panic` hook) are
     /// caught by recovery's `catch_unwind` (reason "replay panic").
-    pub(crate) fn apply_replay(&mut self, record: &Record) -> Result<()> {
+    #[cfg(all(feature = "testing", not(loom)))]
+    #[cfg_attr(not(test), allow(dead_code))] // tests
+    pub fn apply_replay(&mut self, record: &Record) -> Result<()> {
         match record {
             Record::Commit(c) => self.writer.replay_exact(c, &vec![None; c.mutations.len()]),
             Record::Catalog(_) => Ok(()),
@@ -878,15 +956,43 @@ impl LoadedIndexWriter {
             .settle_loaded(authority, visible_ts, work_batch, path)?;
         Ok((self.writer, settled))
     }
+}
 
+/// **Test support** (Phase 29c, B16; `image`, `check_rules`, `writer_image_at` and
+/// `set_code_limit` were in `check.rs`, beside the writer's own images).
+#[cfg(all(feature = "testing", not(loom)))]
+#[cfg_attr(not(test), allow(dead_code))] // tests
+impl LoadedIndexWriter {
     /// Heap bytes ([`IndexWriter::heap_bytes`]).
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
         self.writer.heap_bytes()
     }
 
     /// The loaded root (the file's, plus replayed bits).
-    pub(crate) fn root(&self) -> &IndexRoot {
+    pub fn root(&self) -> &IndexRoot {
         self.writer.root()
+    }
+
+    /// [`IndexWriter::image`].
+    pub fn image(&self, upto: u64) -> super::WriterImage {
+        self.writer.image(upto)
+    }
+
+    /// [`IndexWriter::check_rules`].
+    pub fn check_rules(&self, upto: u64) {
+        self.writer.check_rules(upto);
+    }
+
+    /// [`IndexWriter::image_at`].
+    pub fn writer_image_at(&self, p: usize, upto: u64) -> super::WriterImage {
+        self.writer.image_at(p, upto)
+    }
+
+    /// Lowers the code limit (L3 tests: the settle's first new value exceeds it).
+    pub fn set_code_limit(&mut self, limit: u32) {
+        for p in &mut self.writer.positions {
+            p.codes.limit = limit;
+        }
     }
 }
 
