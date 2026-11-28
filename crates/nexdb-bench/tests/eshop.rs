@@ -986,6 +986,49 @@ fn analytics_writes_each_query_s_full_result_as_csv() {
     let _ = std::fs::remove_file(&csv);
 }
 
+/// Phase 30b review of items 9–12, row 3 (mutant r7): in seconds mode the window starts after
+/// the warm-up, so its counts leave out the load's maintenance and are at most the change
+/// around `run`. With the tiny LSM settings the load itself flushes (7 times), so counts
+/// taken from the engine's start would exceed that change. Timing does not decide the
+/// outcome: the window lies inside the run whatever its length, and the counters only grow.
+#[test]
+fn a_seconds_window_counts_only_its_own_maintenance() {
+    let counts = |engine: &Engine| {
+        let st = engine.lsm_stats();
+        [
+            st.flushes,
+            st.compactions,
+            st.task_checkpoints + st.help_checkpoints,
+        ]
+    };
+    let mut cfg = eshop::config(nexdb_txn::EngineConfig::default());
+    cfg.lsm = nexdb_txn::LsmConfig::tiny();
+    let engine = Engine::create(Arc::new(nexdb_log::SimVfs::new(29)), cfg).expect("create");
+    let shop = eshop::setup(&engine, 1_000, 29);
+    let before = counts(&engine);
+    assert!(before[0] > 0, "the load flushed: {before:?}");
+    let opts = eshop::EshopOpts {
+        products: 1_000,
+        clients: 1,
+        seconds: 0.3,
+        warmup: 0.1,
+        seed: 3,
+        analytics: false,
+        ..eshop::EshopOpts::default()
+    };
+    let report = eshop::run(&engine, &shop, &opts);
+    let after = counts(&engine);
+    let w = report.window;
+    let window = [w.flushes, w.compactions, w.checkpoints];
+    for k in 0..3 {
+        assert!(
+            window[k] <= after[k] - before[k],
+            "count {k}: window {window:?}, before {before:?}, after {after:?}"
+        );
+    }
+    assert!(report.seconds >= 0.3, "{}", report.seconds);
+}
+
 /// The versions held by the e-shop's tables.
 fn shop_versions(engine: &Engine, shop: &eshop::Eshop) -> u64 {
     [

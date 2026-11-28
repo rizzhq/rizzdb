@@ -1340,16 +1340,21 @@ struct Counters {
 /// Phase 30b item 10: the engine-wide counts behind [`WindowCounts`] and the versions held by
 /// the e-shop's tables: `[flushes, compactions, checkpoints, versions]`.
 fn maintenance_counts(engine: &Engine, s: &Eshop) -> [u64; 4] {
-    let st = engine.lsm_stats();
     let versions = [s.products, s.customers, s.carts, s.orders, s.lines]
         .iter()
         .map(|t| engine.version_count(*t) as u64)
         .sum();
+    let [flushes, compactions, checkpoints] = lsm_maintenance(&engine.lsm_stats());
+    [flushes, compactions, checkpoints, versions]
+}
+
+/// [`WindowCounts`]' engine-wide counters from the LSM statistics: `[flushes, compactions,
+/// checkpoints]`, a checkpoint being the checkpoint task's or a stalled helper's.
+fn lsm_maintenance(st: &nexdb_txn::LsmStats) -> [u64; 3] {
     [
         st.flushes,
         st.compactions,
         st.task_checkpoints + st.help_checkpoints,
-        versions,
     ]
 }
 
@@ -2780,6 +2785,52 @@ mod tests {
             lines[2].starts_with("measuring window: steady; flushes 9"),
             "{text}"
         );
+    }
+
+    /// Phase 30b review of items 9–12, row 11 (mutant r5): the window's checkpoints are the
+    /// checkpoint task's and the stalled helpers' together; flushes and compactions are their
+    /// own counters.
+    #[test]
+    fn the_window_counts_helper_checkpoints_with_the_task_s() {
+        let st = nexdb_txn::LsmStats {
+            flushes: 7,
+            compactions: 5,
+            task_checkpoints: 2,
+            help_checkpoints: 3,
+            ..nexdb_txn::LsmStats::default()
+        };
+        assert_eq!(lsm_maintenance(&st), [7, 5, 5]);
+    }
+
+    /// Phase 30b review of items 9–12, row 11 (mutant r4): the exported results are the
+    /// queries P2's timed DuckDB passes run (`duckdb_queries`' inner group-bys, `amount`
+    /// summed), each to its own file in the comparison's shape.
+    #[test]
+    fn the_duckdb_results_sql_exports_the_compared_queries() {
+        let sql = duckdb_results_sql("/r", 19_994);
+        assert_eq!(
+            sql,
+            "COPY (SELECT SUM(amount) AS sum FROM order_lines) TO '/r/q1.duckdb.csv' (HEADER, DELIMITER ',');\n\
+             COPY (SELECT category, SUM(amount) AS sum FROM order_lines GROUP BY category) TO '/r/q2.duckdb.csv' (HEADER, DELIMITER ',');\n\
+             COPY (SELECT category, SUM(amount) AS sum FROM order_lines WHERE day >= 19994 GROUP BY category) TO '/r/q3.duckdb.csv' (HEADER, DELIMITER ',');\n"
+        );
+        let timed = duckdb_queries(19_994);
+        let q1 = timed.lines().next().expect("q1");
+        assert!(
+            q1.starts_with("SELECT SUM(amount) AS q1 FROM order_lines;"),
+            "{q1}"
+        );
+        for (line, q) in sql.lines().zip(1..).skip(1) {
+            let inner = line
+                .strip_prefix("COPY (")
+                .and_then(|l| l.split(") TO '").next())
+                .expect("COPY (…) TO");
+            let as_timed = inner.replace("AS sum", "AS s");
+            assert!(
+                timed.contains(&format!("({as_timed})")),
+                "q{q}: {inner}\n{timed}"
+            );
+        }
     }
 
     /// Phase 30a item 23 (batch D review, finding 5): a skipped slot counts in the window its
