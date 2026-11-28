@@ -140,3 +140,12 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   not define its procedure (reviewer's note, 29c item 3).
 - 2026-11-28 (29c item 5): target/debug grew to 51 GB of stale incremental artifacts during
   the phase; a `cargo clean -p`/periodic removal step would keep the disk within bounds.
+- 2026-11-28 (29c review fixes): `differential::representations_load_after_crash` fails for
+  some seeds (`NEXDB_SEED=11835445646767657356`, also at `4a93d69`): `TypeMismatch` from
+  `index_lookup(ITEMS_INDEX, Text)`; probably the test's assumption that the category index
+  is `IndexId::ZERO`, which a history that creates `items_id` first breaks (not checked).
+- 2026-11-28 (29c item 6): two worktrees sharing one `CARGO_TARGET_DIR` overwrite each
+  other's workspace artifacts (cargo hashes path packages relative to the workspace root), and
+  the older sources then look up to date: a build at another commit left `nexdb-base`
+  stale in the main checkout until `cargo clean -p`. Never share a target directory across
+  worktrees.
