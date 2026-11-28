@@ -331,8 +331,11 @@ pub struct WaitHistogram {
 }
 
 impl WaitHistogram {
-    /// Records one duration.
-    pub fn record(&self, d: Duration) {
+    /// Records one duration (the engine's side; `#[doc(hidden)]`, and named apart from any
+    /// common method so that the dependency lint can forbid it to the crates above, ADR 0041
+    /// decision 7).
+    #[doc(hidden)]
+    pub fn record_wait(&self, d: Duration) {
         self.buckets[bucket(d)].fetch_add(1, Relaxed);
     }
 
