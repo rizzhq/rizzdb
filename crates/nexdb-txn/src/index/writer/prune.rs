@@ -5,9 +5,9 @@ use std::ops::Bound;
 use nexdb_core::Timestamp;
 
 use crate::authority::RetainedValues;
-use crate::locks::LockStats;
 use crate::repr::RepId;
 use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
+use nexdb_base::locks::LockStats;
 
 use super::IndexWriter;
 use crate::index::{IndexRoot, IndexShared, Keeps, bump, position_mut};

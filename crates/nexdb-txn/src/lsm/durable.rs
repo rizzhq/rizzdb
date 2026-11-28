@@ -13,8 +13,8 @@ use nexdb_lsm::{FlushOutput, KeyLogWriter, LEVELS, Levels, Tree, Version};
 use crate::authority::{
     CheckpointTicket, ComponentEdit, ComponentFiles, TableComponent, lock_manifest,
 };
-use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
 use crate::table::DurableComponent;
+use nexdb_base::locks::{LockClass, LockStats, WORK_BOUND, rank};
 use nexdb_base::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
 use super::{
@@ -577,7 +577,7 @@ impl DurableComponent for LsmAuthority {
         files.before_read();
         let manifest = files.manifest();
         let c = ticket.ts;
-        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
         let mut state = std_lock(&self.flush);
         // Frozen memtables at or below `C`, oldest first, each with its own install.
         loop {

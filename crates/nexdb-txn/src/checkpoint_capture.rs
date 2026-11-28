@@ -12,13 +12,13 @@ use nexdb_log::manifest::{DerivedState, EditOp, ManifestEdit, ManifestV2, RepKey
 use nexdb_log::{Checkpointer, Vfs};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
-use crate::locks::ranked;
 use crate::persist::{CapturedRep, RepCapture};
 use crate::{
     EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotRegistry, anatomy, locks, persist,
 };
 #[cfg(feature = "testing")]
 use crate::{SnapshotPin, Subscription};
+use nexdb_base::locks::ranked;
 use nexdb_base::sync::Ordering;
 
 /// Which checkpoint a capture belongs to (Phase 14 decision table, code review of item 5b,

@@ -237,7 +237,7 @@ impl EngineInner {
             wal_spare,
             conflict_horizon: AtomicU64::new(0),
             version_horizon: AtomicU64::new(0),
-            catalog: crate::cell::RootCell::new(locks::LockClass::Catalog, catalog),
+            catalog: nexdb_base::cell::RootCell::new(locks::LockClass::Catalog, catalog),
             registry: SnapshotRegistry::with_locks(locks.clone()),
             gc: std::sync::Mutex::new(()),
             retention: RetentionCounters::default(),

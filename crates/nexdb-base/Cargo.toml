@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+nexdb-core.workspace = true
+nexdb-log.workspace = true
+
 # Phase 29c (ADR 0041 decision 1): the loom switch (`sync`) selects `loom`'s types under
 # `--cfg loom`, for the loom models of the crates above.
 [target.'cfg(loom)'.dependencies]

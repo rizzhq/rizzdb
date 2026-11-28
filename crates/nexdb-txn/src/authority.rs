@@ -13,7 +13,7 @@ use nexdb_log::files::{FileId, FileKind};
 pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
 use nexdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
-use crate::locks::{WORK_BOUND, rank};
+use nexdb_base::locks::{WORK_BOUND, rank};
 
 /// Phase 29c (B4): defined beside the index code that consumes them (the keep-sets and the
 /// ordered deltas); the storage traits and the storages keep naming them here.
@@ -141,10 +141,10 @@ pub(crate) fn lock_manifest(
     manifest: &std::sync::Mutex<Checkpointer>,
 ) -> (
     std::sync::MutexGuard<'_, Checkpointer>,
-    crate::locks::RankGuard,
+    nexdb_base::locks::RankGuard,
 ) {
-    crate::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
-    let rank = crate::locks::ranked(rank::MANIFEST);
+    nexdb_base::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
+    let rank = nexdb_base::locks::ranked(rank::MANIFEST);
     let guard = manifest
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -245,9 +245,9 @@ impl FullStateDurability {
         &self,
     ) -> (
         std::sync::MutexGuard<'_, Option<TableComponent>>,
-        crate::locks::RankGuard,
+        nexdb_base::locks::RankGuard,
     ) {
-        let rank = crate::locks::ranked(rank::AUTHORITY);
+        let rank = nexdb_base::locks::ranked(rank::AUTHORITY);
         let guard = self
             .component
             .lock()
@@ -375,7 +375,7 @@ pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize
 /// Asserts (debug builds) that the commit section does not read an authority (Phase 10 spec).
 pub(crate) fn assert_outside_commit_section() {
     debug_assert!(
-        !crate::locks::in_commit_section(),
+        !nexdb_base::locks::in_commit_section(),
         "engine bug: the commit section read an authority"
     );
 }

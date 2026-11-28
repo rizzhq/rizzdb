@@ -10,8 +10,8 @@ use crate::authority::{
     RetainedBatch, RetainedValues, assert_outside_commit_section, retained_cost,
 };
 use crate::catalog::{GcStats, PruneStep};
-use crate::locks::{LockClass, WORK_BOUND};
 use crate::table::Gc;
+use nexdb_base::locks::{LockClass, WORK_BOUND};
 use nexdb_base::sync::Ordering;
 
 use super::LsmAuthority;

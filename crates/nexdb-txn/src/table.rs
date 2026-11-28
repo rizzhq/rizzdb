@@ -42,12 +42,12 @@ use crate::authority::{
 use crate::catalog::PruneStep;
 use crate::clock::MonoTime;
 #[cfg(feature = "testing")]
-use crate::locks::WORK_BOUND;
-#[cfg(feature = "testing")]
 use crate::lsm::InstallHook;
 use crate::lsm::{
     CompactStep, FlushStep, LsmAuthority, LsmConfig, LsmStatus, MemMerge, StorageView,
 };
+#[cfg(feature = "testing")]
+use nexdb_base::locks::WORK_BOUND;
 
 /// Which columns a read returns (ADR 0024 decision 1).
 #[derive(Clone, Copy, Debug)]
@@ -544,7 +544,7 @@ pub trait Gc: Send + Sync {
     /// representation prunes"). Work: the versions walked, at least 1 per row; the prefix
     /// ends before the row that would take the work above `max`, but always contains the
     /// first row. A row whose retained chain is longer than
-    /// [`WORK_BOUND`](crate::locks::WORK_BOUND) is not walked (`None`, 1 item): the caller
+    /// [`WORK_BOUND`](nexdb_base::locks::WORK_BOUND) is not walked (`None`, 1 item): the caller
     /// leaves it alone. Rows the table no longer holds are
     /// omitted from [`RetainedBatch::rows`] (1 item each). No row is cloned (review of items
     /// 6b–10, finding 5).
@@ -632,7 +632,7 @@ pub struct SinkCalls {
 pub(crate) type BackfillEntries = Box<dyn Iterator<Item = Result<(Box<[u8]>, u64)>> + Send>;
 
 /// [`TableProbe::latest`] of a table whose reads are `reader`: every live row's latest version
-/// at `applied_through`, in chunks of [`WORK_BOUND`](crate::locks::WORK_BOUND).
+/// at `applied_through`, in chunks of [`WORK_BOUND`](nexdb_base::locks::WORK_BOUND).
 ///
 /// # Errors
 ///

@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{IndexDef, IndexId, Row, SnapshotInterval, Timestamp, Value};
 
-use crate::locks::{LockClass, LockStats};
 use crate::root::{HasLower, Lifecycle, RepShared, Root};
+use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::{Arc, RwLock};
 
 use super::IndexRoot;

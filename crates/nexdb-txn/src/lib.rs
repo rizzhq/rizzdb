@@ -16,7 +16,6 @@ mod backup;
 mod batch_stream;
 mod build;
 mod catalog;
-mod cell;
 mod checked_vfs;
 mod checkpoint_capture;
 mod chunked;
@@ -53,15 +52,12 @@ mod retention;
 mod root;
 mod stats;
 mod storage;
-mod stream;
 mod synchronous;
 mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod txn;
 
-pub use crate::locks::WaitHistogram;
-pub use crate::stream::{Published, Subscription};
 #[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
@@ -85,6 +81,8 @@ pub use facets::{BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, I
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
+pub use nexdb_base::locks::WaitHistogram;
+pub use nexdb_base::stream::{Published, Subscription};
 pub use nexdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use ordered::IndexKeep;
 pub use pipeline::Durability;
@@ -164,7 +162,7 @@ impl CommitSection {
 impl CommitSection {
     /// Pushes a published record to every subscription; a full queue disconnects it.
     pub fn publish(&mut self, record: &Record, images: &[Option<nexdb_core::Row>]) {
-        crate::stream::publish_to(&mut self.subscriptions, record, images);
+        nexdb_base::stream::publish_to(&mut self.subscriptions, record, images);
     }
 }
 
@@ -186,8 +184,8 @@ impl Drop for PoisonOnUnwind<'_> {
 /// dropped, outside the commit mutex (Phase 11 spec, `SyncReps::retired`).
 pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
-    timed: Option<crate::locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>>,
-    flag: Option<crate::locks::SectionGuard>,
+    timed: Option<nexdb_base::locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>>,
+    flag: Option<nexdb_base::locks::SectionGuard>,
     /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
     /// again before the mutex is released.
     maintenance: Option<&'a std::sync::atomic::AtomicU64>,
@@ -497,7 +495,7 @@ pub struct EngineInner {
     pub(crate) version_horizon: AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
-    pub(crate) catalog: crate::cell::RootCell<CatalogSnapshot>,
+    pub(crate) catalog: nexdb_base::cell::RootCell<CatalogSnapshot>,
     /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
@@ -598,7 +596,7 @@ impl EngineInner {
     /// While the guard lives, this thread is inside the commit section: its holds report no
     /// work and authority reads are engine bugs (ADR 0019 amendment 2).
     fn lock_section(&self) -> Option<CommitGuard<'_>> {
-        let flag = crate::locks::enter_commit_section();
+        let flag = nexdb_base::locks::enter_commit_section();
         let timed = self.locks.lock_std(&self.commit, LockClass::Commit)?;
         let anatomy = self
             .locks

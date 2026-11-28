@@ -10,8 +10,8 @@
 use nexdb_core::Timestamp;
 
 use super::{Publisher, Sources, Tokened};
-use crate::locks::LockStats;
 use crate::loom_read_guard::{Guarded, exact_or_too_old};
+use nexdb_base::locks::LockStats;
 use nexdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
 #[derive(Clone, Debug, Default)]
@@ -155,7 +155,7 @@ fn install_never_loses_a_commit(stale: bool) {
             })]);
             if stale {
                 let cur = kp.root.load(&kl);
-                let guard = kl.lock(&kp.install, crate::locks::LockClass::Lsm);
+                let guard = kl.lock(&kp.install, nexdb_base::locks::LockClass::Lsm);
                 let next = Sources {
                     mem: cur.mem.clone(),
                     frozen: cur.frozen.clone(),

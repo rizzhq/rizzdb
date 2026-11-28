@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use nexdb_log::Record;
 use nexdb_log::recovery::OwnedPrev;
 
-use crate::locks::{LockClass, LockStats};
+use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::{AtomicBool, AtomicU64, Condvar, Mutex, Ordering};
 
 /// When `commit()` returns (ADR 0023 decision 4).

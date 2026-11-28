@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nexdb_core::Result;
 use nexdb_log::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
-use crate::locks::{Rollover, rollover, set_rollover};
+use nexdb_base::locks::{Rollover, rollover, set_rollover};
 
 /// Records (release) or panics on (debug) a non-WAL operation inside the commit section.
 #[derive(Clone, Debug)]
@@ -36,7 +36,7 @@ pub(crate) struct VfsCounters {
 impl Check {
     /// `name` is the file operated on; `None` is the directory sync.
     fn op(&self, op: &str, name: Option<&str>) {
-        if !crate::locks::in_commit_section() {
+        if !nexdb_base::locks::in_commit_section() {
             return;
         }
         let state = rollover();
@@ -65,7 +65,7 @@ impl Check {
     /// operation, whatever its file (`export`, a bulk copy): flagged inside the section, and
     /// the rollover state is left as it is.
     fn never_in_section(&self, op: &str, name: &str) {
-        if crate::locks::in_commit_section() {
+        if nexdb_base::locks::in_commit_section() {
             self.violation(op, Some(name));
         }
     }
@@ -380,7 +380,7 @@ mod tests {
         f.append(b"data").unwrap();
         f.sync().unwrap();
         {
-            let _section = crate::locks::enter_commit_section();
+            let _section = nexdb_base::locks::enter_commit_section();
             let mut w = vfs.create("wal-00000000000000000001.log").unwrap();
             w.append(b"frame").unwrap();
             w.sync_data().unwrap();
@@ -403,7 +403,7 @@ mod tests {
         let mut f = vfs.create("1.run").unwrap();
         f.append(b"data").unwrap();
         let handle = vfs.open_read("1.run").unwrap();
-        let _section = crate::locks::enter_commit_section();
+        let _section = nexdb_base::locks::enter_commit_section();
         let _ = handle.read_at(0, 4);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
@@ -417,7 +417,7 @@ mod tests {
     fn an_export_in_the_commit_section_is_an_engine_bug() {
         let (vfs, counter) = vfs();
         let dest = SimVfs::new(3);
-        let _section = crate::locks::enter_commit_section();
+        let _section = nexdb_base::locks::enter_commit_section();
         let mut w = vfs.create("wal-00000000000000000001.log").unwrap();
         w.append(b"header").unwrap();
         w.sync().unwrap();
@@ -456,7 +456,7 @@ mod tests {
         let mut f = vfs.create("1.run").unwrap();
         f.append(b"data").unwrap();
         let handle = vfs.open_read("1.run").unwrap();
-        let _section = crate::locks::enter_commit_section();
+        let _section = nexdb_base::locks::enter_commit_section();
         let _ = handle.read_into(0, &mut [0u8; 4]);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
@@ -469,7 +469,7 @@ mod tests {
     )]
     fn listing_the_directory_in_the_commit_section_is_an_engine_bug() {
         let (vfs, counter) = vfs();
-        let _section = crate::locks::enter_commit_section();
+        let _section = nexdb_base::locks::enter_commit_section();
         let _ = vfs.list();
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
@@ -485,7 +485,7 @@ mod tests {
     fn a_directory_sync_not_after_a_new_wal_segment_is_an_engine_bug() {
         let (vfs, counter) = vfs();
         let mut old = vfs.create("wal-00000000000000000001.log").unwrap();
-        let _section = crate::locks::enter_commit_section();
+        let _section = nexdb_base::locks::enter_commit_section();
         let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
         w.append(b"header").unwrap();
         w.sync().unwrap();
@@ -503,12 +503,12 @@ mod tests {
     fn the_rollover_state_is_reset_between_sections() {
         let (vfs, counter) = vfs();
         {
-            let _section = crate::locks::enter_commit_section();
+            let _section = nexdb_base::locks::enter_commit_section();
             let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
             w.sync().unwrap();
         }
         let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _section = crate::locks::enter_commit_section();
+            let _section = nexdb_base::locks::enter_commit_section();
             vfs.sync_dir().unwrap();
         }))
         .is_err();
@@ -526,11 +526,11 @@ mod tests {
     fn a_cross_check_inside_a_section_resets_the_rollover_state() {
         let (vfs, counter) = vfs();
         let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _section = crate::locks::enter_commit_section();
+            let _section = nexdb_base::locks::enter_commit_section();
             let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
             w.append(b"header").unwrap();
             w.sync().unwrap(); // armed
-            drop(crate::locks::enter_cross_check());
+            drop(nexdb_base::locks::enter_cross_check());
             vfs.sync_dir().unwrap();
         }))
         .is_err();
@@ -552,7 +552,7 @@ mod tests {
     fn a_panic_after_arming_leaves_no_rollover_state() {
         let (vfs, counter) = vfs();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _section = crate::locks::enter_commit_section();
+            let _section = nexdb_base::locks::enter_commit_section();
             let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
             w.append(b"header").unwrap();
             w.sync().unwrap(); // armed
@@ -561,7 +561,7 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(counter.load(Ordering::Relaxed), 0);
         let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _section = crate::locks::enter_commit_section();
+            let _section = nexdb_base::locks::enter_commit_section();
             vfs.sync_dir().unwrap();
         }))
         .is_err();

@@ -7,8 +7,8 @@
 //! returned to the caller only after `install` is released, so dropping it (possibly the last
 //! reference to a frozen memtable or to run handles) never happens under the mutex.
 
-use crate::cell::RootCell;
-use crate::locks::{LockClass, LockStats, WORK_BOUND};
+use nexdb_base::cell::RootCell;
+use nexdb_base::locks::{LockClass, LockStats, WORK_BOUND};
 use nexdb_base::sync::Mutex;
 
 /// A frozen memtable's identity (the flush install's check).

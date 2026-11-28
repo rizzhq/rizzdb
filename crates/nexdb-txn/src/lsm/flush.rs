@@ -9,7 +9,7 @@ use nexdb_lsm::colblock::BlockFormat;
 use nexdb_lsm::{FlushJob, KeyLogRoot, Origin, RunOptions, Tree, TreeActivity};
 
 use crate::clock::MonoTime;
-use crate::locks::rank;
+use nexdb_base::locks::rank;
 use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, LsmRoot, std_lock};
@@ -119,7 +119,7 @@ impl LsmAuthority {
     /// The flush's I/O errors and install errors; the outputs are retired and the memtable
     /// stays frozen (step 5).
     pub(crate) fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
-        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
         let mut state = std_lock(&self.flush);
         self.flush_locked(&mut state, manifest)
     }
@@ -139,7 +139,7 @@ impl LsmAuthority {
         manifest: &std::sync::Mutex<Checkpointer>,
         task: bool,
     ) -> Result<FlushStep> {
-        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
         let mut state = if task {
             match self.flush.try_lock() {
                 Ok(g) => g,
@@ -157,7 +157,7 @@ impl LsmAuthority {
 
     /// When the failed flush may be retried (clock seam), or `None` after a success.
     pub(crate) fn flush_retry_at(&self) -> Option<MonoTime> {
-        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
         let state = std_lock(&self.flush);
         (state.failures > 0).then_some(state.retry_at)
     }

@@ -5,8 +5,8 @@ use nexdb_log::manifest::IndexTreeState;
 use nexdb_lsm::{KeyLogWriter, Levels, Tree};
 
 use crate::authority::Applied;
-use crate::locks::LockClass;
 use crate::table::ApplySink;
+use nexdb_base::locks::LockClass;
 use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, MemWriter, SchemaSnapshot, std_lock};

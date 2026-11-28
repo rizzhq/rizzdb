@@ -89,7 +89,7 @@ impl LsmEnv {
             retire,
             cache: std::sync::Arc::new(
                 BlockCache::new(config.lsm.cache_bytes())
-                    .with_guard(crate::locks::in_commit_section),
+                    .with_guard(nexdb_base::locks::in_commit_section),
             ),
             clock: config.clock.clone(),
             backoff: config.rebuild_backoff,

@@ -1409,7 +1409,7 @@ impl<'e> Txn<'e> {
     /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
     fn cross_check(&self, keys: &[Key]) -> CrossCheck {
         // Authority reads are allowed here, and report no work (Phase 10 spec).
-        let _cross_check = crate::locks::enter_cross_check();
+        let _cross_check = nexdb_base::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
         let authorities: BTreeMap<TableId, Arc<Table>> = self
             .writes
@@ -2091,7 +2091,7 @@ mod loom_tests {
             });
             let outcome = {
                 let mut table = section.lock().unwrap();
-                let _flag = crate::locks::enter_commit_section();
+                let _flag = nexdb_base::locks::enter_commit_section();
                 prune_then_check_liveness(&mut table, &conflict_horizon, 1_024, || pin.check_live())
                     .and_then(|()| {
                         if table.row_changed_after(T, id(0), Timestamp::new(1)) {

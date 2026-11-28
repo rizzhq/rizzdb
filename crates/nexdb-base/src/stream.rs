@@ -8,7 +8,7 @@ use nexdb_core::Row;
 use nexdb_log::Record;
 
 use crate::locks::{LockClass, LockStats, Timed};
-use nexdb_base::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
+use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// A published commit as the commit stream carries it (Phase 22, "Patch after-images, live"):
 /// the record and, per mutation, a patch's after-image (`None` otherwise; empty for a catalog

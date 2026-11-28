@@ -41,10 +41,6 @@ use crate::authority::put_row;
 #[cfg(all(test, not(loom)))]
 use crate::handover::SyncBuild;
 #[cfg(all(test, not(loom)))]
-use crate::locks::LockClass;
-#[cfg(all(test, loom))]
-use crate::locks::LockStats;
-#[cfg(all(test, not(loom)))]
 use crate::repr::RepId;
 #[cfg(all(test, not(loom)))]
 use crate::root::Lifecycle;
@@ -54,6 +50,10 @@ use crate::root::Root;
 use crate::synchronous::SyncWriter;
 #[cfg(doc)]
 use crate::txn::Txn;
+#[cfg(all(test, not(loom)))]
+use nexdb_base::locks::LockClass;
+#[cfg(all(test, loom))]
+use nexdb_base::locks::LockStats;
 #[cfg(test)]
 use nexdb_base::sync::{Arc, Ordering};
 
