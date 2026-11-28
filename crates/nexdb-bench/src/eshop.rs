@@ -1358,12 +1358,19 @@ fn pick(rng: &mut impl Rng) -> Op {
 /// Phase 30a item 23): slot `k` starts at `k × interval` after the first. When the query of
 /// `slot` ends `elapsed` after the first slot's start, the next query runs at the first slot
 /// that starts after `elapsed` (`due`; skip, not burst) and never before `slot + 1`. Returns
-/// that slot and the number of slots skipped on the way.
+/// that slot and the number of slots skipped on the way. Saturates at slot `u32::MAX`.
 fn next_slot(slot: u32, elapsed: Duration, interval: Duration) -> (u32, u32) {
     let due =
         u32::try_from((elapsed.as_nanos() / interval.as_nanos().max(1)) + 1).unwrap_or(u32::MAX);
-    let next = due.max(slot + 1);
-    (next, next - slot - 1)
+    let next = due.max(slot.saturating_add(1));
+    (next, (next - slot).saturating_sub(1))
+}
+
+/// The scheduled start of paced slot `slot` (Phase 25 item A0): `first + slot × interval`. The
+/// analytics thread sleeps until it and records a query's latency from it (open loop), not
+/// from the query's own start nor from the first slot's.
+fn slot_start(first: Instant, interval: Duration, slot: u32) -> Instant {
+    first + interval * slot
 }
 
 /// Runs the mix (Phase 18 spec, "Driver").
@@ -1544,7 +1551,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                 loop {
                     let scheduled = match paced {
                         Some((first, interval)) => {
-                            let at = first + interval * slot;
+                            let at = slot_start(first, interval, slot);
                             let now = Instant::now();
                             if at > now {
                                 std::thread::sleep(at - now);
@@ -2467,9 +2474,11 @@ mod tests {
     /// Phase 30a item 23: the pacing's slot arithmetic on synthetic durations (what
     /// `eshop_paced_analytics_skips_above_its_capacity` measured through the host's wake-up
     /// latency). A query that ends inside its own slot runs the next slot; one that overran
-    /// skips every slot that started before it ended, so the next query starts after the
-    /// previous one ended and at most one interval later (skip, not burst; latency from the
-    /// scheduled start is the service time); a slot never repeats.
+    /// skips every slot that started before it ended, so the next query's slot starts after the
+    /// previous query ended and at most one interval later (skip, not burst); a slot never
+    /// repeats, and the last one saturates. What a query's latency counts from is
+    /// `slot_start`'s test; that it then equals the service time plus the host's wake-up is
+    /// not tested.
     #[test]
     fn the_paced_analytics_slots_skip_instead_of_bursting() {
         let ms = Duration::from_millis;
@@ -2488,6 +2497,12 @@ mod tests {
             "never back to a slot"
         );
         assert_eq!(next_slot(0, ms(1), Duration::ZERO), (1_000_001, 1_000_000));
+        // Batch D review, finding 9: the last slot saturates instead of overflowing.
+        assert_eq!(next_slot(u32::MAX, ms(30), interval), (u32::MAX, 0));
+        assert_eq!(
+            next_slot(u32::MAX - 1, Duration::MAX, interval),
+            (u32::MAX, 0)
+        );
         let interval = Duration::from_micros(50);
         for slot in 0..40_u32 {
             let start = interval * slot;
@@ -2504,6 +2519,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Phase 30a batch D review, finding 4: a paced query's latency counts from its slot's
+    /// scheduled start, `first + slot × interval` (the time the thread sleeps until), not from
+    /// the first slot's.
+    #[test]
+    fn a_paced_query_s_latency_counts_from_its_slot_s_start() {
+        let first = Instant::now();
+        let interval = Duration::from_millis(100);
+        assert_eq!(slot_start(first, interval, 0), first);
+        assert_eq!(
+            slot_start(first, interval, 7) - first,
+            Duration::from_millis(700)
+        );
+        let (next, _) = next_slot(7, Duration::from_millis(1_234), interval);
+        assert_eq!(
+            slot_start(first, interval, next) - first,
+            Duration::from_millis(1_300),
+            "the slot after an overrun starts at its own time"
+        );
     }
 
     /// Phase 22 exit 5 (deterministic size): the stock decrement of a product row is a patch
