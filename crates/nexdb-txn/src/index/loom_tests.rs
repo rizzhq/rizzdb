@@ -2,6 +2,7 @@ use super::*;
 use crate::catalog::{CatalogEntry, CatalogSnapshot};
 use crate::reference::RefAuthority;
 use crate::repr::RepId;
+use crate::root::Lifecycle;
 use crate::sync::{AtomicU64, Mutex, lock};
 use crate::synchronous::{SyncReps, SyncStats};
 use nexdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, TableDef, TxnId};
@@ -48,6 +49,7 @@ impl Model {
         let record = Record::Commit(record);
         let images = vec![None; 1];
         section.apply(&record, &images, &self.locks, &self.sync_stats);
+        self.assert_attached();
         self.visible.store(ts, Ordering::Release);
         let retired = section.take_retired();
         drop(section);
@@ -70,10 +72,25 @@ impl Model {
         self.store.apply_test_commit(&record);
         let record = Record::Commit(record);
         section.apply(&record, &[None], &self.locks, &self.sync_stats);
+        self.assert_attached();
         self.visible.store(ts, Ordering::Release);
         let retired = section.take_retired();
         drop(section);
         drop(retired);
+    }
+
+    /// Review of item 2, finding 1: `SyncReps::apply` catches a panic in the writer's apply and
+    /// disconnects the index instead of unwinding, so the model checks after every apply that
+    /// no disconnect happened (a panicking apply would otherwise pass as a quiet disconnect).
+    fn assert_attached(&self) {
+        assert_eq!(
+            self.sync_stats
+                .disconnects
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the model's apply disconnected the index"
+        );
+        assert_eq!(self.shared.rep.lifecycle(), Lifecycle::Attached);
     }
 
     /// One prune install step at `horizon`: the batch from a root, the keep-sets from the
