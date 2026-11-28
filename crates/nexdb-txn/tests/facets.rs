@@ -819,7 +819,10 @@ fn estimates_are_none_for_an_uncovered_index() {
 
 /// Review of items 6a–6c (L1): one involved index is built online over existing data while a
 /// writer commits; once it attaches, requests over all four indexes at fresh snapshots (the
-/// writer still running) equal the oracle.
+/// writer still running) equal the oracle. Phase 30a batch D review, finding 6: the index is
+/// rebuilt until its attach tail applied at least one of the writer's records, each of which
+/// inserts a key no write deletes (so a catch-up or tail that drops records fails the oracle on
+/// `d`'s counts), and the requests start after a commit that began after the attach.
 #[allow(clippy::disallowed_methods)] // ADR 0011: a real writer thread in a test
 fn filtered_counts_over_an_index_built_online() {
     nexdb_model::seed::for_each_seed(2, |seed| {
@@ -845,7 +848,14 @@ fn filtered_counts_over_an_index_built_online() {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 1);
                 let mut commits = 0;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    commit_random(&e, t, &mut rng, 80);
+                    // Each commit also inserts a key no write deletes, so every record the
+                    // build's catch-up or tail drops leaves `d`'s counts wrong for good.
+                    let mut tx = e.begin();
+                    let k = rng.random_range(0..80);
+                    own_write(&mut tx, t, &mut rng, k);
+                    let fresh = 1_000 + i64::try_from(commits).unwrap();
+                    tx.insert(t, random_row(&mut rng, fresh)).unwrap();
+                    tx.commit().unwrap();
                     commits += 1;
                     committed.store(commits, std::sync::atomic::Ordering::Release);
                 }
@@ -855,25 +865,65 @@ fn filtered_counts_over_an_index_built_online() {
             // (under load the build and every query could end before its first commit), and
             // the requests start once it committed after the attach.
             let commits_beyond = |n: usize| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(120);
                 while committed.load(std::sync::atomic::Ordering::Acquire) <= n {
                     assert!(!writer.is_finished(), "the writer stopped");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no commit beyond {n} within 120 s"
+                    );
                     std::thread::yield_now();
                 }
             };
             commits_beyond(0);
+            // Batch D review, finding 6: the build ran under commits only if its attach tail
+            // applied a record (the tail and the catch-up both apply through `catch_up`); the
+            // most records an attach applied, reset before each build, shows it. Otherwise the
+            // index is rebuilt once the writer committed again (a starved writer lets a build
+            // attach between two of its commits: under 8 busy loops on 4 cores up to about 100
+            // builds were needed), at most 1 000 builds.
+            let stats = e.sync_stats();
+            let tail = || {
+                let load =
+                    |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+                load(&stats.max_attach_records).max(load(&stats.max_forced_attach_records))
+            };
+            stats.reset_maxima();
             let d = index_on(&e, t, 4);
-            commits_beyond(committed.load(std::sync::atomic::Ordering::Acquire));
+            let mut builds = 1;
+            while tail() == 0 {
+                assert!(
+                    builds < 1_000,
+                    "no attach tail applied a record in {builds} builds"
+                );
+                commits_beyond(committed.load(std::sync::atomic::Ordering::Acquire));
+                stats.reset_maxima();
+                e.rebuild_index(d);
+                assert!((0..10).any(|_| e.wait_for_index(
+                    d,
+                    e.visible_ts(),
+                    Duration::from_secs(60)
+                )));
+                builds += 1;
+            }
+            // A commit that began after the attach: the one in flight at the attach may have
+            // begun before it, the next one began after that one ended.
+            commits_beyond(committed.load(std::sync::atomic::Ordering::Acquire) + 1);
             let indexes = [first[0], first[1], first[2], d];
+            let all_of_d = Req {
+                filters: Vec::new(),
+                selections: Vec::new(),
+                counts: vec![4],
+            };
+            let what = format!("seed {seed} d's counts after {builds} builds");
+            check(&e.begin_read_only(), t, &indexes, &all_of_d, &what);
             for q in 0..30 {
                 let tx = e.begin_read_only();
                 let r = Req::random(&mut rng);
                 check(&tx, t, &indexes, &r, &format!("seed {seed} q {q} online"));
             }
             drop(guard);
-            assert!(
-                writer.join().unwrap() > 0,
-                "the writer committed during the build"
-            );
+            writer.join().unwrap();
         });
     });
 }
