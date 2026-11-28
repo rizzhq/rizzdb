@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    Bands, Batch, BitmapColumn, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, TableId,
-    Value,
+    Bands, Batch, BitmapColumn, ColumnId, Error, IndexDef, IndexId, Result, Row, RowId, TableDef,
+    TableId, Value,
 };
 
 use crate::index::{IndexRoot, merge_batch};
@@ -162,8 +162,8 @@ fn and_set(a: Set, b: &Candidates) -> Set {
 }
 
 /// A validated request: per involved index its definition, per involved position its column
-/// and bands.
-struct Plan {
+/// and bands (Phase 29c, B13: built without the transaction).
+pub(crate) struct FacetPlan {
     /// Every involved index (filters, selections, counts), once: one capture each.
     indexes: BTreeMap<IndexId, IndexDef>,
     /// Every involved position, once.
@@ -172,73 +172,23 @@ struct Plan {
     columns: Vec<ColumnId>,
 }
 
-impl Plan {
-    fn column(&self, c: IndexColumn) -> ColumnId {
-        self.positions[&c].column
-    }
-
-    /// A row's code at `c` from its value `v` of `c`'s column: the value, or its band.
-    fn code(&self, c: IndexColumn, v: &Value) -> Value {
-        self.positions[&c].code_of(v)
-    }
-}
-
-impl Txn<'_> {
-    /// Phase 24 (ADR 0032): the facet counts of `r` in one call: per counted index its values'
-    /// rows under every filter and every selection on another column, `matched` under all,
-    /// exact at the snapshot with this transaction's writes overlaid (Invariant 1: equal to
-    /// counting a scan of the snapshot), and `rows_fetched` (spec "Filtered counts").
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidQuery` for an ordered index, an index of another table, a position the index
-    /// does not have, a value its column's type does not admit (at a banded position: a band
-    /// number outside `0..=len`), two selections on one position, one column through two
-    /// positions (of two indexes), or a request naming no index; `NotCovered` for a dropped index or one that does not cover
-    /// the snapshot after `EngineConfig::reattach_wait`; the catalog's and the read's errors.
-    pub fn facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts> {
-        self.guarded(Some(r.table), || {
-            self.facet_counts_filtered_unguarded(r, true)
-        })
-    }
-
-    /// **Measurement and test only** (Phase 25a item A2, decision log row 27(a)): validates
-    /// `r` as a facet request does (`facet_plan`, the checks of spec "Errors") and drops the
-    /// plan, so its cost is timed apart from the read. It skips the read guard (the plan reads
-    /// only the snapshot's catalog): not an API for anything but that measurement.
-    ///
-    /// # Errors
-    ///
-    /// As [`Txn::facet_counts_filtered`]'s validation.
-    #[doc(hidden)]
-    pub fn facet_plan_only(&self, r: &FacetRequest) -> Result<()> {
-        self.facet_plan(r)
-            .map(|plan| drop(std::hint::black_box(plan)))
-    }
-
-    /// [`Txn::facet_counts_filtered`] without the re-attach wait: `NotCovered` at once (the
-    /// automatic `Bitmap` path of `nexdb_query::facets`, which then falls back to a scan).
-    ///
-    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
-    ///
-    /// # Errors
-    ///
-    /// As [`Txn::facet_counts_filtered`], `NotCovered` without waiting.
-    pub fn try_facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts> {
-        self.guarded(Some(r.table), || {
-            self.facet_counts_filtered_unguarded(r, false)
-        })
-    }
-
+impl FacetPlan {
     /// The checks of spec "Errors": every index is a bitmap index of the request's table at
     /// the snapshot with the addressed position, every value admitted by its column's type
     /// (Phase 24b: a band number of `0..=len` at a banded position, M5), at most one selection
     /// per position, at most one position per column, and at least one index.
-    fn facet_plan(&self, r: &FacetRequest) -> Result<Plan> {
-        let version = self.snapshot.catalog_version;
-        let table = self.table_def_unguarded(r.table)?;
+    ///
+    /// `table` is the request's table at the snapshot; `index_def` looks an index up in the
+    /// same catalog (its errors are returned as they are).
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_counts_filtered`]'s validation, and `index_def`'s.
+    pub(crate) fn new(
+        table: &TableDef,
+        r: &FacetRequest,
+        index_def: &dyn Fn(IndexId) -> Result<IndexDef>,
+    ) -> Result<Self> {
         let mut indexes: BTreeMap<IndexId, IndexDef> = BTreeMap::new();
         let mut positions: BTreeMap<IndexColumn, BitmapColumn> = BTreeMap::new();
         let mut by_column: BTreeMap<ColumnId, IndexColumn> = BTreeMap::new();
@@ -250,7 +200,7 @@ impl Txn<'_> {
             .chain(r.counts.iter().map(|c| (*c, None)));
         for (at, values) in all {
             let i = at.index;
-            let def = self.catalog.catalog.index_def(version, i)?.clone();
+            let def = index_def(i)?;
             if def.is_ordered() {
                 return Err(invalid(format!(
                     "index {:?} is an ordered index, not a bitmap index",
@@ -325,11 +275,81 @@ impl Txn<'_> {
         if indexes.is_empty() {
             return Err(invalid("a facet request names no index".to_owned()));
         }
-        Ok(Plan {
+        Ok(Self {
             indexes,
             positions,
             columns: by_column.into_keys().collect(),
         })
+    }
+
+    fn column(&self, c: IndexColumn) -> ColumnId {
+        self.positions[&c].column
+    }
+
+    /// A row's code at `c` from its value `v` of `c`'s column: the value, or its band.
+    fn code(&self, c: IndexColumn, v: &Value) -> Value {
+        self.positions[&c].code_of(v)
+    }
+}
+
+impl Txn<'_> {
+    /// Phase 24 (ADR 0032): the facet counts of `r` in one call: per counted index its values'
+    /// rows under every filter and every selection on another column, `matched` under all,
+    /// exact at the snapshot with this transaction's writes overlaid (Invariant 1: equal to
+    /// counting a scan of the snapshot), and `rows_fetched` (spec "Filtered counts").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidQuery` for an ordered index, an index of another table, a position the index
+    /// does not have, a value its column's type does not admit (at a banded position: a band
+    /// number outside `0..=len`), two selections on one position, one column through two
+    /// positions (of two indexes), or a request naming no index; `NotCovered` for a dropped index or one that does not cover
+    /// the snapshot after `EngineConfig::reattach_wait`; the catalog's and the read's errors.
+    pub fn facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts> {
+        self.guarded(Some(r.table), || {
+            self.facet_counts_filtered_unguarded(r, true)
+        })
+    }
+
+    /// **Measurement and test only** (Phase 25a item A2, decision log row 27(a)): validates
+    /// `r` as a facet request does (`facet_plan`, the checks of spec "Errors") and drops the
+    /// plan, so its cost is timed apart from the read. It skips the read guard (the plan reads
+    /// only the snapshot's catalog): not an API for anything but that measurement.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_counts_filtered`]'s validation.
+    #[doc(hidden)]
+    pub fn facet_plan_only(&self, r: &FacetRequest) -> Result<()> {
+        self.facet_plan(r)
+            .map(|plan| drop(std::hint::black_box(plan)))
+    }
+
+    /// [`Txn::facet_counts_filtered`] without the re-attach wait: `NotCovered` at once (the
+    /// automatic `Bitmap` path of `nexdb_query::facets`, which then falls back to a scan).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::facet_counts_filtered`], `NotCovered` without waiting.
+    pub fn try_facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts> {
+        self.guarded(Some(r.table), || {
+            self.facet_counts_filtered_unguarded(r, false)
+        })
+    }
+
+    /// The table's definition and the plan of `r` (`FacetPlan::new` with the snapshot's
+    /// catalog): the table is looked up first, as before any index.
+    fn facet_plan(&self, r: &FacetRequest) -> Result<(TableDef, FacetPlan)> {
+        let version = self.snapshot.catalog_version;
+        let table = self.table_def_unguarded(r.table)?;
+        let plan = FacetPlan::new(&table, r, &|i| {
+            self.catalog.catalog.index_def(version, i).cloned()
+        })?;
+        Ok((table, plan))
     }
 
     /// [`Txn::facet_counts_filtered`]; `wait`: the forced form waits for a re-attach after a
@@ -339,7 +359,7 @@ impl Txn<'_> {
         r: &FacetRequest,
         wait: bool,
     ) -> Result<FacetCounts> {
-        let plan = self.facet_plan(r)?;
+        let (table, plan) = self.facet_plan(r)?;
         // One root per involved index, each covering `read_ts` (ADR 0032 decision 3: no common
         // commit needed); `F` and each selection's set.
         let sets = self.facet_sets(&plan, r, wait)?;
@@ -397,7 +417,6 @@ impl Txn<'_> {
             None => x_committed,
         };
         let ids: Vec<RowId> = recheck.iter().map(RowId::new).collect();
-        let table = self.table_def_unguarded(r.table)?;
         let fetched = if recheck.is_empty() {
             None
         } else {
@@ -484,8 +503,8 @@ impl Txn<'_> {
 
 /// The sets of a validated request (spec "Filtered counts" steps 1–3), shared by the counts,
 /// the candidates and their estimates.
-struct Sets<'p> {
-    plan: &'p Plan,
+pub(crate) struct FacetSets<'p> {
+    plan: &'p FacetPlan,
     /// One root per involved index (Phase 24b: one capture for all its positions).
     roots: BTreeMap<IndexId, LiveRoot<IndexRoot>>,
     /// `F`, `None`: every row.
@@ -494,7 +513,36 @@ struct Sets<'p> {
     selections: Vec<(ColumnId, Candidates)>,
 }
 
-impl Sets<'_> {
+impl<'p> FacetSets<'p> {
+    /// `F` and the selections' sets of `plan`'s request `r` from `roots`, one captured root per
+    /// involved index (Phase 29c, B13: the transaction captures, the sets are built here).
+    pub(crate) fn new(
+        plan: &'p FacetPlan,
+        r: &FacetRequest,
+        roots: BTreeMap<IndexId, LiveRoot<IndexRoot>>,
+    ) -> Self {
+        let cond = |s: &FacetSelect| {
+            let root: &LiveRoot<IndexRoot> = &roots[&s.index];
+            let position = root.position(usize::from(s.position));
+            Candidates::or_of(s.values.iter().filter_map(|v| position.bitmaps.get(v)))
+        };
+        let mut f: Set = None;
+        for s in &r.filters {
+            f = and_set(f, &cond(s));
+        }
+        let selections = r
+            .selections
+            .iter()
+            .map(|s| (plan.column(s.at()), cond(s)))
+            .collect();
+        Self {
+            plan,
+            roots,
+            f,
+            selections,
+        }
+    }
+
     /// The captured state of position `c`.
     fn position(&self, c: IndexColumn) -> &crate::index::PositionRoot {
         self.roots[&c.index].position(usize::from(c.position))
@@ -531,7 +579,12 @@ impl Sets<'_> {
 impl Txn<'_> {
     /// Captures every involved root of `plan` (`wait`: the forced reads' re-attach wait) and
     /// builds `F` and the selections' sets.
-    fn facet_sets<'p>(&self, plan: &'p Plan, r: &FacetRequest, wait: bool) -> Result<Sets<'p>> {
+    fn facet_sets<'p>(
+        &self,
+        plan: &'p FacetPlan,
+        r: &FacetRequest,
+        wait: bool,
+    ) -> Result<FacetSets<'p>> {
         let mut roots = BTreeMap::new();
         #[cfg(feature = "testing")]
         let hook = self.engine.config.test.facet_capture.as_ref();
@@ -550,26 +603,7 @@ impl Txn<'_> {
                 hook.run(*i, crate::testing::FacetCapture::After);
             }
         }
-        let cond = |s: &FacetSelect| {
-            let root: &LiveRoot<IndexRoot> = &roots[&s.index];
-            let position = root.position(usize::from(s.position));
-            Candidates::or_of(s.values.iter().filter_map(|v| position.bitmaps.get(v)))
-        };
-        let mut f: Set = None;
-        for s in &r.filters {
-            f = and_set(f, &cond(s));
-        }
-        let selections = r
-            .selections
-            .iter()
-            .map(|s| (plan.column(s.at()), cond(s)))
-            .collect();
-        Ok(Sets {
-            plan,
-            roots,
-            f,
-            selections,
-        })
+        Ok(FacetSets::new(plan, r, roots))
     }
 
     /// The write set's rows of `t`, ascending, with their operations.
@@ -621,7 +655,7 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<Batch> {
         let r = s.as_request();
-        let plan = self.facet_plan(&r)?;
+        let (table, plan) = self.facet_plan(&r)?;
         let sets = self.facet_sets(&plan, &r, wait)?;
         let c = sets.f.clone().expect("a bitmap scan has a condition");
         let own = self.own_of(s.table);
@@ -632,7 +666,6 @@ impl Txn<'_> {
         let d = sets.dirty(Candidates::new());
         let committed = c.and_not(&w);
         let dirty = committed.and(&d);
-        let table = self.table_def_unguarded(s.table)?;
         // Phase 24b (M5): each condition compared by code (band) at its position.
         let meets = |get: &dyn Fn(ColumnId) -> Value| {
             s.conds.iter().all(|c| {
@@ -691,7 +724,7 @@ impl Txn<'_> {
 
     /// The captured roots of `plan` without waiting, each counted in
     /// `IndexStats::estimate_captures`; `None` if one does not cover the snapshot now.
-    fn estimate_roots(&self, plan: &Plan) -> Option<BTreeMap<IndexId, LiveRoot<IndexRoot>>> {
+    fn estimate_roots(&self, plan: &FacetPlan) -> Option<BTreeMap<IndexId, LiveRoot<IndexRoot>>> {
         let mut roots = BTreeMap::new();
         for (i, def) in &plan.indexes {
             let root = self.index_capture(def, false).ok()?;
@@ -710,7 +743,7 @@ impl Txn<'_> {
     /// selectivity rule's denominator); `None` if an index does not cover the snapshot now (no
     /// wait) or the scan is invalid. O(conditions × values).
     pub fn bitmap_estimate(&self, s: &BitmapScan) -> Option<Estimate> {
-        let plan = self.facet_plan(&s.as_request());
+        let plan = self.facet_plan(&s.as_request()).map(|(_, plan)| plan);
         // Review of items 6a–6c, L3: the planner asks only valid scans.
         debug_assert!(
             plan.is_ok(),
@@ -768,7 +801,7 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<Batch> {
         {
-            let plan = self.facet_plan(r)?;
+            let (table, plan) = self.facet_plan(r)?;
             // Review of items 6a–6c, L2: the caller evaluates the conditions on the fetched
             // columns, so they must be among them.
             debug_assert!(
@@ -793,7 +826,6 @@ impl Txn<'_> {
                 w.insert(id.sequence);
             }
             let ids: Vec<RowId> = reach.and_not(&w).iter().map(RowId::new).collect();
-            let table = self.table_def_unguarded(r.table)?;
             // Bits are a superset: a candidate not visible at `read_ts` is skipped.
             let committed = self
                 .reader_of(r.table)
@@ -836,7 +868,7 @@ impl Txn<'_> {
     /// candidates can exceed this estimate. It is a plan-time figure for the selectivity
     /// rule, never a hard cap or a buffer size.
     pub fn facet_candidates_estimate(&self, r: &FacetRequest) -> Option<Estimate> {
-        let plan = self.facet_plan(r);
+        let plan = self.facet_plan(r).map(|(_, plan)| plan);
         // Review of items 6a–6c, L3: the planner asks only valid requests.
         debug_assert!(
             plan.is_ok(),
