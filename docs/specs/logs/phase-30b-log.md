@@ -190,14 +190,182 @@ mechanism was run against a local server while sampling every process's argument
 | # | Sev | Commit | Finding | Resolution |
 | --- | --- | --- | --- | --- |
 | 1 | Major | f79b554 | The window report lacks GC passes and WAL bytes retained (the engine exposes neither) and the spec was not amended | Spec amended (row 114): both fields come with items 4 and 13, where the engine gains the counts; item 10 is the rest |
-| 2 | Major | 78f05f2, f79b554 | `suite_p3-close` has no current DuckDB beside the pinned one and runs `wa-lsm-100` instead of P2's equal-work commands | Protocol amended before any data (row 114): the equal-work run once (seed 1), `wa-lsm-100` per seed. Fix: the suite follows it; a second DuckDB version pinned by hash |
-| 3 | Minor | f79b554 | Window counts untested in seconds mode; zeroed window-start counts survive | Fix: a seconds-mode test whose window excludes the load |
-| 4 | Minor | 1be0fd4, 78f05f2 | DuckDB failures rest on the CLI's exit status; warm paths untested; an empty cold step passes | Fix: `-bail`, one `Run Time` line asserted per query, stub cases |
-| 5 | Minor | 78f05f2 | `caches_dropped` guard untested; a crashed `eshop-analytics` is blamed on the page cache | Fix |
-| 6 | Minor | 10a03d2 | Type inferred from text (`007` = `7`, long decimals under float tolerance); two header-only files are equal | Fix: exact compare when both cells are plain decimals of equal text class; `--min-rows 1` from the startup script |
-| 7 | Minor | 10a03d2 | Unordered sort on exact floats can mis-pair (fails closed); overflow traceback; four untested paths | Fix: tests, overflow caught |
-| 8 | Minor | 75e8473, 1be0fd4 | Token-in-argv tests are text greps | Fix: run the clone block with stubs that record argv |
-| 9 | Minor | 1be0fd4 | Two immediate upload attempts, then the launch's data is lost | Fix: five attempts with backoff |
-| 10 | Minor | 75e8473 | The VM boot image floats | Record the resolved image name in `host.txt`; not pinned (security updates), row 114 |
-| 11 | Nit | — | Survivors r2, r4, r5; hard-coded `/mnt/nvme` and `/usr/bin/time` | Fix r4, r5 and the paths; r2 and a real checkpoint in a window wait for item 13 |
+| 2 | Major | 78f05f2, f79b554 | `suite_p3-close` has no current DuckDB beside the pinned one and runs `wa-lsm-100` instead of P2's equal-work commands | Protocol amended before any data (row 114): the equal-work run once (seed 1), `wa-lsm-100` per seed. Fix: the suite follows it; a second DuckDB version pinned by hash. Fixed in `cfb09dc` (v1.5.6; v2.0.x serve no CLI zip, see notes) |
+| 3 | Minor | f79b554 | Window counts untested in seconds mode; zeroed window-start counts survive | Fix: a seconds-mode test whose window excludes the load. Fixed in `2eed144` |
+| 4 | Minor | 1be0fd4, 78f05f2 | DuckDB failures rest on the CLI's exit status; warm paths untested; an empty cold step passes | Fix: `-bail`, one `Run Time` line asserted per query, stub cases. Fixed in `cfb09dc` |
+| 5 | Minor | 78f05f2 | `caches_dropped` guard untested; a crashed `eshop-analytics` is blamed on the page cache | Fix. Fixed in `cfb09dc` |
+| 6 | Minor | 10a03d2 | Type inferred from text (`007` = `7`, long decimals under float tolerance); two header-only files are equal | Fix: exact compare when both cells are plain decimals of equal text class; `--min-rows 1` from the startup script. Fixed in `1d7f050` (plain literals compare as text), `cfb09dc` |
+| 7 | Minor | 10a03d2 | Unordered sort on exact floats can mis-pair (fails closed); overflow traceback; four untested paths | Fix: tests, overflow caught. Fixed in `1d7f050` |
+| 8 | Minor | 75e8473, 1be0fd4 | Token-in-argv tests are text greps | Fix: run the clone block with stubs that record argv. Fixed in `cfb09dc`, `d07e1d9` |
+| 9 | Minor | 1be0fd4 | Two immediate upload attempts, then the launch's data is lost | Fix: five attempts with backoff. Fixed in `cfb09dc` |
+| 10 | Minor | 75e8473 | The VM boot image floats | Record the resolved image name in `host.txt`; not pinned (security updates), row 114. Done in `cfb09dc` |
+| 11 | Nit | — | Survivors r2, r4, r5; hard-coded `/mnt/nvme` and `/usr/bin/time` | Fix r4, r5 and the paths; r2 and a real checkpoint in a window wait for item 13. Fixed in `2eed144` (r4, r5), `cfb09dc` (paths) |
 
+### Fixes of the review of items 9–12 (2026-11-28)
+
+One session on `main` after `f05bb5c`. Commits: `2eed144` (Rust tests), `1d7f050`
+(`compare-results.py`), `cfb09dc` (startup script), `d07e1d9` (gateway test). Only
+`crates/nexdb-bench/`, `scripts/` and these docs changed. Nothing was pushed or launched,
+the gateway was not called, and every claim rests on local checks only.
+
+**Mutant ids.** The review names its survivors by id. The notes handed over define only the
+Rust ones (r1–r13). The shell, compare and gateway ids (s5, s6, s14, s15, s19, c8, c9, c10,
+c12, g6b, g10, s8c) are defined only in the review file, which was not read. They were mapped
+to their rows: s* to rows 4, 5, 9 and 11, c* to rows 6 and 7, g* to row 8. Each row then got
+tests and a broader sweep of my own mutants, all of them killed (below). Whether every
+original id is among them is the coordinator's to check against the review file.
+
+**Row 2 (`suite_p3-close`).** The suite follows the amended protocol. `wa-lsm-100-sN` runs per
+seed. P2's equal-work pair (`wa_runs`' `wa-eq` and `wa-eq-100`, `--seed 1`) runs once, last;
+`wa-eq-100` is the longest command. The analytics comparison runs against v1.1.3 and against
+the current release (`NEXDB_DUCKDB_CURRENT`).
+
+- **The current release.** It is pinned as v1.5.6, SHA-256 `6e89deac…5d5e2f`. The zip was
+  downloaded twice from
+  `github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-amd64.zip`, and both
+  copies have that hash.
+- **Not obviously the newest: for the coordinator.** `git ls-remote` shows the tags v2.0.0
+  and v2.0.1, and PyPI's newest `duckdb` is 2.0.1 (uploaded 2026-11-20). But both 2.x release
+  URLs answer 404 for `duckdb_cli-linux-amd64.zip` and for every other standard asset name.
+  The GitHub API and the release pages answer 403 here; `add_repo` was refused. So v1.5.6 is
+  the newest release that serves the CLI zip at the official URL. Whether it counts as "the
+  newest release" for the protocol is the coordinator's call.
+- **Local end to end.** Release build, 200 000 lines, the real CLIs of both versions, only
+  `gcloud`, `curl` (serving the downloaded zips) and `sync` stubbed. Q1 has 1 row, Q2 500,
+  Q3 419: equal against both versions, 39 `Run Time` lines per log as expected. v1.1.3's
+  `duckdb-install.txt` keeps P2's format and paths.
+- **Not checked.** DuckDB 1.5.6 reading P2's 10 M-line load on the VM.
+
+**Row 3 (r7).** `a_seconds_window_counts_only_its_own_maintenance`: seconds mode, tiny LSM;
+the load itself flushes 7 times. Each window count is at most the change around `run`. Under
+r7 the start counts are zero, so the window holds the load's flushes and the test fails.
+Timing does not decide the outcome: the window lies inside the run, and the counters only
+grow. It passed 200 of 200 runs at 8 in parallel, and alone under `NEXDB_STORAGE=column` and
+`NEXDB_LSM_TINY=1`. On the existing code it passes (it is a mutant test). r7 is killed.
+
+**Row 4 (DuckDB steps).** Every CLI process runs with `-bail`, through `duck_step`. A step
+fails on a non-zero exit, on an `… Error:` line, or on a `Run Time` count other than its
+queries' (1 cold, 9 warm, 15 extra, 0 for the load and the export).
+
+- Checked locally on both real versions: a failing query prints a `Run Time` line too, and
+  without `-bail` the next query still runs. So a count alone would not catch a failure;
+  the error line and `-bail` do.
+- Each step's SQL now goes through a file, not a pipe. A `die` at the end of a pipe runs in
+  a subshell and would end only that subshell; the mutant `s-cold-pipe` shows it.
+- New stub cases: warm and extra warm failing; cold, warm and extra empty; an error with
+  exit 0 for cold, warm, extra and the load. The fake CLI logs its argv, and the test checks
+  `-bail` on all 11 processes.
+
+**Row 5.** `run_cmd` keeps the exit code in `LAST_RC`. `suite_analytics` fails with
+`eshop-analytics exit N` before the page-cache guard. New cases run `suite_analytics` with a
+fake `nexdb-experiment`: crash, no drop, ok, and both DuckDB versions.
+
+**Row 6 (`compare-results.py`).** The rule is in the docstring.
+
+- Two plain literals are equal only when their texts are equal. So
+  `12345678901234567.89` ≠ `…88`, `007` ≠ `7`, `1.0` ≠ `1.00`, `3` ≠ `3.0`: numerically
+  equal but differently written decimals are different (fails closed). Both engines write
+  integers canonically, which keeps Q1–Q3 exact.
+- The 1e-9 tolerance applies when one side is in float form (exponent, inf, nan), or when
+  `--float-columns` names the column. It is computed in exact decimal arithmetic.
+- `--min-rows N` fails when either side has fewer than N rows. The startup script passes
+  `--min-rows 1`, and the case `both-empty` checks it.
+
+**Row 7.** The overflow is caught: a huge integer against a float is compared in decimals,
+and a difference beyond the decimal range is reported as "cannot compare". New tests cover
+the paths without one: mis-pairing under the tolerance (documented, fails closed), nan and
+infinities, rows of different length, the 20-line cut, ordered extra and missing rows, a CSV
+field over the limit, a file that is not UTF-8, `--help`, and the inclusive tolerance bound.
+
+**Row 8 (tokens).**
+
+- The startup script's clone is now `clone_repo`. Its case runs with a `PATH` holding only
+  stubs (`curl`, `git`, `gcloud`) and argv-logging wrappers of the real tools (`jq`,
+  `base64`, `bash`, `cat`, `mkdir`). The checks: no argv holds either token or the Basic
+  header made of the GitHub one; curl got the Bearer header from `-H @FILE`; git got the
+  Basic header from `GIT_CONFIG_VALUE_0`. No "command not found" appears, and no command in
+  `clone_repo` is named by an absolute path.
+- The gateway's bootstrap runs the same way in `gateway_test.py`
+  (`test_the_bootstrap_runs_with_no_token_in_any_argv`), with `/opt/nexdb` replaced by a
+  scratch directory. The clone's fake `gce-startup.sh` only prints a line.
+
+**Row 9.** `upload` makes five attempts, sleeping 5, 10, 20 and 40 s between them through
+`$SLEEP`, which the test stubs. Cases: all five fail (6 `cp` calls with the final one), and
+two fail and then recover.
+
+**Row 10.** `host_info` writes `image: $(md instance/image)` to `host.txt`. The image is not
+pinned. The case checks the line against the stub's image name.
+
+**Row 11.** `$MNT`, `$NVME`, `$PD` and `$TIME` replace every hard-coded `/mnt` and
+`/usr/bin/time`. Every suite's dry run except `p3-close` is byte-identical to before apart
+from the DuckDB lines (diffed). The self-test refuses to run measured commands while the
+script hard-codes either path. r4 is killed by
+`the_duckdb_results_sql_exports_the_compared_queries`, which checks the exported SQL against
+P2's timed subqueries. r5 is killed by `the_window_counts_helper_checkpoints_with_the_task_s`,
+on the new pure `lsm_maintenance`.
+
+**Left alive.** r2 (one page-cache drop) and s8c survive. A stub cannot tell that the page
+cache was dropped, and the review defers r2 to item 13. s8c is not defined in my notes; if it
+is the drop as well, it stays for the same reason.
+
+**What the new tests failed with before the fixes.**
+
+- `the_window_counts_helper_checkpoints_with_the_task_s`: did not compile
+  (`lsm_maintenance`).
+- `the_duckdb_results_sql_exports_the_compared_queries` and
+  `a_seconds_window_counts_only_its_own_maintenance`: pass on the old code, as mutant tests
+  (r4 and r7 fail them).
+- `compare_results_test.py`, 33 tests: 8 failed on the old script: unknown float column,
+  differently written numbers, `--float-columns`, `--help`, the overflow (a traceback),
+  long decimals, `--min-rows`, plain decimals within the tolerance.
+- `gce_startup_test.sh` against `f05bb5c`'s script: 20 cases failed. Failing checks per case:
+
+  | Case | Checks |
+  | --- | --- |
+  | both-empty | 5 |
+  | clone | 5 |
+  | cold-empty | 4 |
+  | cold-error-exit-0 | 4 |
+  | current-differs | 4 |
+  | current-ok | 7 |
+  | current-sha | 3 |
+  | duckdb-both | 2 |
+  | duckdb-ok | 5 |
+  | equal-work-once | 3 |
+  | extra-empty | 4 |
+  | extra-error-exit-0 | 4 |
+  | fio-ok (paths) | 1 |
+  | host | 3 |
+  | load-error-exit-0 | 1 |
+  | paths | 1 (the measured-command cases were not run) |
+  | upload-fails | 3 |
+  | upload-recovers | 3 |
+  | warm-empty | 4 |
+  | warm-error-exit-0 | 4 |
+
+  warm-fails and extra-fails passed on the old script; they are mutant tests.
+- The new gateway test passes on the current `main.py`, as a mutant test.
+
+**Mutation sweeps (mine, all on the new code).**
+
+| Sweep | Killed | Survivors |
+| --- | --- | --- |
+| Rust r2/r4/r5/r7 | 3 of 4 | r2 |
+| `gce-startup.sh` | 38 of 38, plus 2 leak mutants (an `xargs`, an absolute path) | none |
+| `compare-results.py` | 26 of 29 | 3 equivalent: the string-kind guard, then simplified away; the nan and string sort positions, any total order pairs the same |
+| Gateway bootstrap | 9 of 9 | none |
+
+**Checks (local).**
+
+- Before each code commit: `cargo fmt --all --check`, both clippy lines,
+  `scripts/check-disallowed.sh`, `cargo nextest run --workspace --profile ci` (1 341 passed),
+  and `scripts/check-scripts.sh` with shellcheck, which is installed here.
+- At the end: `scripts/check-bench-plain.sh`.
+- Not run: the full checks (default profile, release differentials, loom, docs, tiny and
+  column runs of the whole suite).
+
+**Planned time of `p3-close`.** About 3 h 30 min of the 4 h limit. The configured durations
+sum to about 191 min (wa-eq-100 102, the 12 commit-disk runs 34, wa-lsm-100 30, the e-shop
+13, wa-eq 10, fio 2). Estimates for the loads, the analytics comparison with two DuckDB
+versions, and setup with the build add about 20 min. Each extra e-shop second that item 14
+sets adds 6 s. The table is in [bench-gcp.md](../../bench-gcp.md#suite-p3-close-phase-30b-close-measurement).

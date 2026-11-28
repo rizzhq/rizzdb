@@ -119,3 +119,76 @@ gcloud compute instances create nexdb-run-<run-id> --project=jsedlacek-nexdb-ben
 
 Read the results with `gcloud storage cat gs://jsedlacek-nexdb-bench-results/runs/<run-id>/…`.
 Spot preemption deletes the VM: the run has no `status` file and is repeated.
+
+## Run status and failures (Phase 30b)
+
+- **`status`:** `ok` (every command exited 0), `partial` (a measured command exited non-zero:
+  it is recorded and the suite went on) or `failed` (a fatal step: the run stopped there, its
+  files so far uploaded, the VM deleted). No `status` file: preempted or lost.
+- **`failures.txt`:** one line per problem. `NAME exit N` and `NAME skipped: …` make a run
+  `partial`. A fatal line is the run's last: the DuckDB download, SHA-256 check or unzip
+  (`duckdb-install…`), a DuckDB step (`duckdb…: load|cold qI threads=T|warm threads=T|extra
+  warm|results export` with `exit N`, `printed an error` or `K Run Time lines, expected N`),
+  a page-cache drop, `eshop-analytics… exit N` or a missed drop before its cold queries, a
+  cross-check (`crosscheck…: qI differs from DuckDB's or is missing`), `fio-…` (an exit or no
+  p50) and `upload: gcloud storage cp failed 5 times` (five attempts, 5, 10, 20 and 40 s
+  apart).
+- **`host.txt`** also holds `image:`, the boot image the VM resolved from the `debian-12`
+  family (metadata `instance/image`). The family is not pinned (security updates), so the
+  image is recorded instead.
+
+## The DuckDB side and its files (Phase 30b)
+
+Every DuckDB CLI process runs with `-bail`. A step fails the run on a non-zero exit, on an
+error line, or unless its output holds exactly one `Run Time` line per timed query.
+
+- **`duckdb[SFX][-current].txt`:** the first line is `== duckdb VERSION
+  (duckdb-install….txt)`. Then come `== load`, `== cold threads=T qI` (a fresh process after a
+  page-cache drop, for T = 4, 1 and I = 1..3), `== warm threads=T (3 rounds)`, `== extra warm
+  threads=1 (5 rounds, reported only)` with its means, and `== results`.
+- **`crosscheck[SFX][-current].txt`:** the first line is `duckdb VERSION: compare-results.py
+  --min-rows 1`. Then comes one block per query, each line prefixed `qI: `: `qI: equal: N
+  rows (…)`, or `qI: different: …` and its differences.
+- **`compare-results.py`:** two plain integer or decimal literals are equal only when their
+  text is equal. A float form (exponent, `inf`, `nan`), or a column named in
+  `--float-columns`, compares with a relative tolerance of 1e-9. `--min-rows N` fails on fewer
+  rows. The script's docstring has the details.
+- **Two DuckDB versions:** `suite_analytics` runs P2's pinned v1.1.3 (`DUCKDB_VERSION`, files
+  without a tag, paths as P2's). With `NEXDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
+  runs the current release (`DUCKDB_CURRENT_VERSION`, v1.5.6, pinned by SHA-256). The current
+  release has its own zip and directory (`/opt/duckdb-current.zip`, `/opt/duckdb-current.d/`),
+  its own database (`duck-current.db`), its own result files (`qN.duckdb-current.csv`) and its
+  own `-current` logs. Both cross-checks must pass.
+
+## Suite `p3-close` (Phase 30b close measurement)
+
+The close protocol in `docs/specs/phase-30b-self-driving-engine.md`, as amended by decision
+row 114. The suite runs these commands in order:
+
+1. The four fio gates, once.
+2. For each of seeds 1, 2 and 3: `commit-disk` on NVMe and pd, each with and without
+   `--preallocate`; `eshop-nvme-sN`, then `eshop-half-nvme-sN` at half its rate (`--seed N
+   --seconds 120`; item 14 sets the seconds before the launch); `wa-lsm-100-sN` (600 s at 100
+   commits/s).
+3. The analytics comparison at 10 M lines, against both DuckDB versions.
+4. P2's criterion-6 equal-work pair, once, with seed 1: `wa-eq-s1`, then `wa-eq-100-s1`
+   (600 000 commits each).
+
+`wa-eq-100-s1` is the longest command (about 6 100 s), so it runs last.
+
+**Planned time:** about 3 h 30 min of the gateway's 4 h. The configured durations sum to about
+191 min:
+
+| Commands | Time |
+| --- | --- |
+| fio | 2 min |
+| `commit-disk` × 12, 170 s each | 34 min |
+| e-shop × 6, 130 s each with the warm-up | 13 min |
+| `wa-lsm-100` × 3 | 30 min |
+| `wa-eq` at ≈ 977 commits/s | 10 min |
+| `wa-eq-100` at 97.8 commits/s | 102 min |
+
+Estimates add about 20 min: the loads (e-shop 6 × ≈ 30 s, latency 4 × ≈ 20 s), the analytics
+comparison (≈ 8 min, two DuckDB versions) and setup with the build (≈ 5–10 min).
+
+A longer e-shop run (item 14) adds 6 × the extra seconds.
