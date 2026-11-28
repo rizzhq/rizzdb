@@ -31,7 +31,6 @@ pub trait RowSource {
     /// # Errors
     ///
     /// As [`RowSource::row`]; `UnknownColumnName` for a column `def` does not have.
-    #[allow(dead_code)] // Phase 29c: B13's facet algebra is its first caller
     fn columns(
         &self,
         ts: Timestamp,
