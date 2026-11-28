@@ -7,8 +7,6 @@ use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{IndexDef, IndexId, Row, SnapshotInterval, Timestamp, Value};
 
-#[cfg(feature = "testing")]
-use crate::EngineInner;
 use crate::locks::{LockClass, LockStats};
 use crate::root::{HasLower, Lifecycle, RepShared, Root};
 use crate::sync::{Arc, RwLock};
@@ -22,9 +20,9 @@ impl HasLower for IndexRoot {
         self.lower
     }
 }
-/// Per-index hook run by the prune between the batch selection and the keep-set capture.
+/// A prune hook as the index holds it: called with a batch's row sequences (Phase 29c, B9).
 #[cfg(feature = "testing")]
-pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
+pub type BatchHook = Box<dyn FnMut(&[u64]) + Send>;
 
 /// What readers, the index task, GC and the writer share for one index.
 pub(crate) struct IndexShared {
@@ -39,9 +37,11 @@ pub(crate) struct IndexShared {
     pub default_codes: Vec<Value>,
     /// Root cell, `applied`, lifecycle, epoch.
     pub rep: RepShared<IndexRoot>,
-    /// **Test only:** runs between a prune batch's selection and its keep-set capture.
+    /// **Test only:** runs between a prune batch's selection and its keep-set capture, with
+    /// the batch's row sequences (Phase 29c, B9: it names no engine type; the engine wraps
+    /// its `PruneHook`).
     #[cfg(feature = "testing")]
-    pub(super) prune_hook: std::sync::Mutex<Option<PruneHook>>,
+    pub(super) prune_hook: std::sync::Mutex<Option<BatchHook>>,
     /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
     pub tables_bytes: std::sync::atomic::AtomicU64,

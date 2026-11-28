@@ -275,6 +275,20 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code`,
   `banded_reads_and_prunes_take_the_band` (5 passed); the five models in the loom command; the
   ci profile (1 344 passed).
+- **B9.** `IndexShared::prune_hook` is `std::sync::Mutex<Option<BatchHook>>` (testing-gated),
+  with `pub type BatchHook = Box<dyn FnMut(&[u64]) + Send>` in `index/shared.rs`, which no
+  longer imports `EngineInner`. **Difference from the spec's text:** the alias `BatchHook`
+  is new; the spec writes the type out, and clippy's `type_complexity` (under `-D warnings`)
+  rejects it spelled out in the closure's return type. `PruneHook` (which names
+  `EngineInner`) moved to `index/maintain.rs`. `set_index_prune_hook` keeps its signature and
+  wraps the caller's hook in a closure holding `self.weak` that upgrades it with
+  `expect("the engine is alive during its own prune")` and calls the hook with the upgraded
+  engine; the pass calls `hook(&seqs)` at the same point, under the same `std` mutex, poison
+  ignored as before. Storage (the index's shared state), lock scope and lifetime (until
+  replaced or the index's state is dropped) are today's; the closure holds a `Weak`, so no
+  reference cycle. Pins: the 13 tests of `tests/index.rs` (the hook tests among them) and
+  `per_row_prune_matches_p0_dirty_set` (its racing seeds commit from the hook); the loom
+  library build; the ci profile (1 344 passed).
 
 ## Review log
 

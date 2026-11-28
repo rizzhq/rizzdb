@@ -11,11 +11,17 @@ use crate::sync::{Arc, Ordering, read};
 use crate::synchronous::{Episode, SyncWriter};
 
 #[cfg(feature = "testing")]
-use super::PruneHook;
+use super::BatchHook;
 use super::{
     IndexShared, IndexStats, IndexWriter, InstallOutcome, PRUNE_TRIGGER_MIN, PruneCursor, bump,
     install_step, keeps_of, select_batch,
 };
+
+/// Per-index hook run by the prune between the batch selection and the keep-set capture
+/// (Phase 29c, B9: here because it names the engine; [`EngineInner::set_index_prune_hook`]
+/// wraps it in the engine-free closure the index's shared state holds).
+#[cfg(feature = "testing")]
+pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
 
 /// The handover build of an index: bitmaps and the latest-value table from the authority at
 /// `Tb`, read in chunks; D empty.
@@ -196,7 +202,7 @@ impl EngineInner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_mut()
             {
-                hook(self, &seqs);
+                hook(&seqs);
             }
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
             // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
@@ -281,6 +287,17 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn set_index_prune_hook(&self, i: IndexId, hook: Option<PruneHook>) {
         if let Some(shared) = self.index_state(i) {
+            // Every caller of the pass holds the engine, so the upgrade succeeds; a silent
+            // skip could make a hook test vacuous.
+            let weak = self.weak.clone();
+            let hook = hook.map(|mut hook| -> BatchHook {
+                Box::new(move |seqs: &[u64]| {
+                    let engine = weak
+                        .upgrade()
+                        .expect("the engine is alive during its own prune");
+                    hook(&engine, seqs);
+                })
+            });
             *shared
                 .prune_hook
                 .lock()
