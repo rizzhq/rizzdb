@@ -618,6 +618,36 @@ fn a_dropped_representation_writes_at_its_first_checkpoint_instead_of_raising() 
     check(&e, t, Some(P), Some(I), &model, "after the rewrite");
 }
 
+/// Review of Phase 29c item 2, finding 5 (B11): the loading takes its code limit from the
+/// reopening engine's configuration. Reopened with `max_index_codes` 10, the file of `P` (20
+/// distinct keys) fails rule X6 and is rebuilt with that reason; `I` (4 values) is loaded.
+#[test]
+fn a_lower_code_limit_at_reopen_rebuilds_with_x6() {
+    let vfs = SimVfs::new(16);
+    let (e, _t, _u) = fixture(&vfs, config(RowStorage::Reference));
+    attach(&e);
+    e.checkpoint_flushing().unwrap();
+    drop(e);
+    let cfg = EngineConfig {
+        test: TestHooks {
+            max_index_codes: 10,
+            ..config(RowStorage::Reference).test
+        },
+        ..config(RowStorage::Reference)
+    };
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let r = e.recovery_report().clone();
+    assert_eq!(r.derived_loaded, [KI]);
+    assert_eq!(r.derived_rebuilt.len(), 1, "{:?}", r.derived_rebuilt);
+    let (key, reason) = &r.derived_rebuilt[0];
+    assert_eq!(*key, KP);
+    assert!(
+        reason.starts_with("file check: ")
+            && reason.ends_with("X6: position 0: 20 values above the code limit 10"),
+        "{reason}"
+    );
+}
+
 /// `load_representations = false` (exit criterion 3's comparison): every persisted entry is
 /// treated as `rebuild-required`; the representations rebuild and answer the same.
 #[test]

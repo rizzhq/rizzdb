@@ -916,4 +916,29 @@ mod tests {
             ]
         );
     }
+
+    /// Review of Phase 29c item 2, finding 5 (B11): the loading's options are the reopening
+    /// engine's three accessors, the chunk size at least 1.
+    #[test]
+    fn load_options_are_the_configurations() {
+        use crate::loaded::LoadOptions;
+        use crate::{EngineConfig, TestHooks};
+        let config = |work_batch| EngineConfig {
+            test: TestHooks {
+                load_representations: false,
+                max_index_codes: 7,
+                work_batch,
+                ..TestHooks::default()
+            },
+            ..EngineConfig::default()
+        };
+        let expected = |work_batch| LoadOptions {
+            load: false,
+            max_codes: 7,
+            work_batch,
+        };
+        assert_eq!(super::load_options(&config(3)), expected(3));
+        assert_eq!(super::load_options(&config(0)), expected(1));
+        assert!(super::load_options(&EngineConfig::default()).load);
+    }
 }

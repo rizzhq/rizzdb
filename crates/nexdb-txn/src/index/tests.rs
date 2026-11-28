@@ -2237,6 +2237,68 @@ fn a_rebuild_before_the_install_skips_it() {
     check_writer(&e);
 }
 
+/// Review of item 2, finding 5 (B5): the pass reads its keep-sets with at most `work_batch`
+/// versions walked in one authority hold. With `work_batch` 2, two dirty rows of one batch
+/// each gain a newer version from the hook (between the batch and the read), so the read
+/// examines only the first (2 versions) and the install handles it alone: one bit pruned, one
+/// install counted for the position, and no authority hold above 2 items.
+#[test]
+fn the_keep_set_read_walks_at_most_work_batch_versions() {
+    let e = engine_with(EngineConfig {
+        lock_stats: true,
+        row_storage: crate::RowStorage::Reference,
+        test: crate::TestHooks {
+            work_batch: 2,
+            ..crate::TestHooks::default()
+        },
+        ..EngineConfig::default()
+    });
+    put(&e, 1, 0);
+    put(&e, 2, 0);
+    attach(&e);
+    put(&e, 1, 1);
+    put(&e, 2, 1); // both dirty: bits 0 and 1
+    let horizon = e.visible_ts();
+    for t in e.tables() {
+        while t.gc.prune(horizon, 2).more {}
+    }
+    let once = Arc::new(AtomicUsize::new(0));
+    let o = once.clone();
+    e.set_index_prune_hook(
+        I,
+        Some(Box::new(move |e: &EngineInner, seqs: &[u64]| {
+            assert_eq!(seqs.len(), 2, "one batch of both rows");
+            if o.fetch_add(1, StdRelaxed) == 0 {
+                put(e, 1, 2);
+                put(e, 2, 2); // a newer version of each, above the horizon
+            }
+        })),
+    );
+    let pruned_bits = e.index_stats.bits_pruned.load(StdRelaxed);
+    assert!(e.prune_index(&shared(&e), horizon, &mut || {}));
+    e.set_index_prune_hook(I, None);
+    assert_eq!(once.load(StdRelaxed), 1);
+    assert_eq!(
+        e.index_stats.bits_pruned.load(StdRelaxed) - pruned_bits,
+        1,
+        "only the first row was examined"
+    );
+    assert_eq!(shared(&e).prune_installs[0].load(StdRelaxed), 1);
+    let authority = e
+        .lock_stats()
+        .into_iter()
+        .find(|(class, _)| *class == LockClass::Authority)
+        .unwrap()
+        .1;
+    assert!(
+        authority.max_work <= 2,
+        "{} versions in one authority hold",
+        authority.max_work
+    );
+    check_superset(&e, e.visible_ts());
+    check_writer(&e);
+}
+
 /// A panic in a prune install (after it removed a bit from its private root) disconnects
 /// the index like a failed apply: the engine is not poisoned, the index has an empty root
 /// and its task rebuilds it exactly.
