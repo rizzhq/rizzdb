@@ -521,3 +521,103 @@ if [ -n "$model_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: model uses ok (${#model_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
+
+# Phase 29c (ADR 0041 decisions 2 and 7): invariants that crate privacy enforced while the
+# foundation and the index code were modules of `nexdb-txn` (the single-writer rule of the
+# synchronous set, the commit-section flag, the publication protocol's entry points) are kept
+# by two rules.
+# (a) Dependency direction: in the direct edges of every workspace member from `cargo
+#     metadata --no-deps` (normal, dev and build, every target), only `nexdb-txn` depends on
+#     `nexdb-index`, and only `nexdb-index` and `nexdb-txn` depend on `nexdb-base`; a crate's
+#     dev edge to itself (29a's `testing` pattern) is excepted. The edges are printed as
+#     `FROM -> TO (KIND)`, the form of the fixture.
+# (b) Re-exported foundation types carry `#[doc(hidden)]` methods to the crates above (ADR
+#     0041 decision 7's residual): no code of `nexdb-query` or `nexdb-bench` (every `.rs` file,
+#     tests included; comments and string literals are not code) calls
+#     `Subscription::{new, push, cancel, with_locks, queued_mutations}`,
+#     `Published::without_patches` or `LockStats`'s lock functions (`read`, `write`, `lock`,
+#     `lock_ranked`, `lock_std`). Textual: the distinctive names (`cancel`, `with_locks`,
+#     `queued_mutations`, `without_patches`, `lock_ranked`, `lock_std`) are flagged after `.`
+#     or `::` on any receiver; the generic ones (`new`, `push`, `read`, `write`, `lock`) only
+#     in a path through the type (`Subscription::push(…)`, `<LockStats>::read(…)`). **Limit:**
+#     a generic-named method called on a value (`sub.push(r)`) cannot be told from `Vec::push`
+#     without types; neither crate names `Subscription`, `Published` or `LockStats` today.
+# The fixtures prove that the rules fire: each must report exactly its lines marked
+# `// VIOLATION:`.
+dep_edges() {
+  python3 -c '
+import json, sys
+for pkg in json.load(sys.stdin)["packages"]:
+    for dep in pkg["dependencies"]:
+        if dep.get("path"):
+            print(pkg["name"] + " -> " + dep["name"] + " (" + (dep["kind"] or "normal") + ")")
+'
+}
+dep_violations() {
+  awk '
+    {
+      line = $0
+      sub(/[ \t]*\/\/.*/, "", line)
+      n = split(line, f, /[ \t]+/)
+      if (n != 4 || f[2] != "->") next
+      from = f[1]; to = f[3]; kind = f[4]
+      if (from == to && kind == "(dev)") next
+      if (to == "nexdb-index" && from != "nexdb-txn") print $0
+      else if (to == "nexdb-base" && from != "nexdb-txn" && from != "nexdb-index") print $0
+    }
+  ' "$@"
+}
+hidden_calls() {
+  awk '
+    {
+      code = $0
+      gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
+      sub(/\/\/.*/, "", code)
+      if (code ~ /(\.|::)[ \t]*(cancel|with_locks|without_patches|queued_mutations|lock_ranked|lock_std)([^A-Za-z0-9_]|$)/ ||
+          code ~ /(^|[^A-Za-z0-9_])Subscription[ \t]*>?[ \t]*::[ \t]*(new|push|cancel|with_locks|queued_mutations)([^A-Za-z0-9_]|$)/ ||
+          code ~ /(^|[^A-Za-z0-9_])LockStats[ \t]*>?[ \t]*::[ \t]*(read|write|lock|lock_ranked|lock_std)([^A-Za-z0-9_]|$)/)
+        print FILENAME ":" FNR ": " $0
+    }
+  ' "$@"
+}
+edges_fixture="$root/tests/fixtures/deps/edges.txt"
+fixture_expected=$(fixture_count dependency-edge "$edges_fixture") || exit 1
+fixture_report=$(dep_violations "$edges_fixture")
+fixture_verify dependency-edge "$fixture_expected" "$fixture_report" || exit 1
+edge_hits=$fixture_hits edge_expected=$fixture_expected
+if ! metadata=$(cd "$root" && cargo metadata --quiet --format-version 1 --no-deps 2>&1) ||
+  ! edges=$(dep_edges <<<"$metadata") ||
+  ! grep -qx 'nexdb-txn -> nexdb-base (normal)' <<<"$edges"; then
+  echo "check-disallowed: cargo metadata failed or lists no edge nexdb-txn -> nexdb-base:" >&2
+  echo "${edges:-${metadata:0:2000}}" >&2
+  exit 1
+fi
+edge_violations=$(dep_violations <<<"$edges")
+if [ -n "$edge_violations" ]; then
+  echo "check-disallowed: dependency edges against ADR 0041 decision 2 (only nexdb-txn depends on nexdb-index; only nexdb-index and nexdb-txn on nexdb-base):" >&2
+  echo "$edge_violations" >&2
+  exit 1
+fi
+hidden_fixture="$root/tests/fixtures/deps/hidden_calls.rs"
+fixture_expected=$(fixture_count hidden-call "$hidden_fixture") || exit 1
+fixture_report=$(hidden_calls "$hidden_fixture")
+fixture_verify hidden-call "$fixture_expected" "$fixture_report" || exit 1
+hidden_dirs=("$root/crates/nexdb-query" "$root/crates/nexdb-bench")
+for d in "${hidden_dirs[@]}"; do
+  if [ ! -d "$d" ]; then
+    echo "check-disallowed: the hidden-call check's directory ${d#"$root"/} does not exist" >&2
+    exit 1
+  fi
+done
+mapfile -d '' hidden_files < <(find "${hidden_dirs[@]}" -path '*/target' -prune -o -name '*.rs' -print0)
+if [ "${#hidden_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the hidden-call check" >&2
+  exit 1
+fi
+hidden_violations=$(hidden_calls "${hidden_files[@]}")
+if [ -n "$hidden_violations" ]; then
+  echo "check-disallowed: nexdb-query or nexdb-bench calls a #[doc(hidden)] foundation method (ADR 0041 decision 7):" >&2
+  echo "$hidden_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: dependency direction ok ($(grep -c . <<<"$edges") edges; fixture: $edge_hits/$edge_expected flagged); hidden calls ok (${#hidden_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
