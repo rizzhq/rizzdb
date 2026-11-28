@@ -36,6 +36,7 @@ use nexdb_lsm::Tree;
 use crate::clock::MonoTime;
 use crate::executor::Step;
 use crate::locks::WaitHistogram;
+use crate::locks::ranked;
 use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::sync::{Condvar, Mutex};
 use crate::table::{LsmStorage, Table};
@@ -602,7 +603,7 @@ impl EngineInner {
         // (`checkpoint_holding_run`, item 26), under the checkpoint-run mutex, so a checkpoint
         // that ran before this step took it is never undone by the restore (the rank
         // `checkpoint()` takes it at, inside the close gate as before).
-        let _rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
+        let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint_run
             .lock()

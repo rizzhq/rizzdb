@@ -31,6 +31,7 @@ use nexdb_log::manifest::RunRef;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
+use crate::locks::ranked;
 use crate::ordered::OrderedIx;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotPin, SnapshotRegistry};
 use crate::sync::Ordering;
@@ -248,7 +249,7 @@ impl EngineInner {
         let Some(job) = self.build_job(i) else {
             return Step::Done;
         };
-        let _rank = locks::ranked(locks::rank::MAINTENANCE);
+        let _rank = ranked(locks::rank::MAINTENANCE);
         let mut job = match job.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
