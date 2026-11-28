@@ -675,3 +675,7 @@ impl LoadedIndexWriter {
 #[cfg(all(test, not(loom)))]
 #[path = "index_file_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(loom)))]
+#[path = "index_file_engine_tests.rs"]
+mod engine_tests;
