@@ -1298,7 +1298,7 @@ impl<'e> Txn<'e> {
     /// (empty for a table without any).
     fn ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
         let def = self.def_of(t)?;
-        Ok(OrderedIx::of_table(
+        Ok(crate::ordered::ordered_of_table(
             &self.catalog.catalog,
             self.snapshot.catalog_version,
             def,

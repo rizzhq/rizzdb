@@ -42,16 +42,6 @@ pub(crate) struct OrderedIx {
 }
 
 impl OrderedIx {
-    /// The table's ordered indexes at `version` that are not dropped there (id order), with
-    /// their columns as `def` (the table at `version`) encodes them.
-    pub fn of_table(catalog: &Catalog, version: CatalogVersion, def: &TableDef) -> Vec<Self> {
-        catalog
-            .ordered_indexes_of(version, def.id)
-            .into_iter()
-            .map(|i| Self::new(i, def))
-            .collect()
-    }
-
     /// Index `def` over `table`.
     ///
     /// # Panics
@@ -324,6 +314,21 @@ pub enum IndexKeep {
         /// The index columns the ties compare.
         tie: std::ops::Range<usize>,
     },
+}
+
+/// The table's ordered indexes at `version` that are not dropped there (id order), with their
+/// columns as `def` (the table at `version`) encodes them (Phase 29c, B14: the engine's, as it
+/// names the catalog; formerly `OrderedIx::of_table`).
+pub(crate) fn ordered_of_table(
+    catalog: &Catalog,
+    version: CatalogVersion,
+    def: &TableDef,
+) -> Vec<OrderedIx> {
+    catalog
+        .ordered_indexes_of(version, def.id)
+        .into_iter()
+        .map(|i| OrderedIx::new(i, def))
+        .collect()
 }
 
 impl crate::Txn<'_> {
