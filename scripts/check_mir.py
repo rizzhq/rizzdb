@@ -53,6 +53,15 @@ Normalisations (each is a difference of location only):
   order; they are dropped (libtest sorts tests by name before it runs them), and each test's
   descriptor is compared on its own.
 - Any other `FILE.rs:L:C` span becomes `<span>` (counted in the output).
+- The path `std::rt::panic_fmt` (exactly this path) becomes `core::panicking::panic_fmt`, the
+  function it re-exports (std's `library/std/src/rt.rs`: `pub use core::panicking::{
+  panic_display, panic_fmt};`; rust-src is not installed with the pinned toolchain, so this
+  cites the std sources). rustc prints either path for the same call,
+  depending on whether the crate's code names `core` (a `core::` path, or a macro such as
+  `proptest!` that expands to one): a function moved out of such a crate prints the other path
+  (Phase 29c item 5, the foundation moves; decision log row 119). Nothing else under
+  `std::rt::` is mapped (`panic_display` shows the same pair but occurs in no move so far; the
+  self-test keeps it a difference).
 - A string that holds the run's own target directory of its side (`env!("CARGO_BIN_EXE_x")`,
   `WORK/target/before-test-x/debug/x`) is a location string (below) with that directory made
   `<target>`.
@@ -152,8 +161,9 @@ literal, operator and drop order, a changed constant in a module that becomes a 
 moved to an `impl` with other bounds, a constant pattern that becomes a binding, a method call
 that resolves through another trait after the move (`check-move.py` does not resolve method
 calls), changed text beside a `file!()` location (ASCII, and non-ASCII in a `&str`) and a
-changed `include!` file. The moved and split cases carry `file!()`, `line!()` and
-`module_path!()` strings in assertions. It also checks the command line: `--configs ,` and a
+changed `include!` file; a `panic_fmt` call printed through `std::rt` after a move out of a
+crate that names `core` is EQUAL, a `panic_display` call is not. The moved and split cases
+carry `file!()`, `line!()` and `module_path!()` strings in assertions. It also checks the command line: `--configs ,` and a
 `--work` inside the checkout are refused (the caller's `target/` stays), a relative `--work`
 from a subdirectory works and leaves no worktree. About 25 s; `scripts/check-scripts.sh` runs
 it.
@@ -481,6 +491,7 @@ CLOSURE_PATH_RE = re.compile(r"\{(closure|coroutine|async block|async fn body|as
                              r"async gen block|gen block|static coroutine|coroutine witness)"
                              r"@((?:[A-Za-z_]\w*::)+\{(?:closure|coroutine)#\d+\})\}")
 SPAN_RE = re.compile(r"(?<![\w./-])[\w./-]+\.rs:\d+:\d+(?:: \d+:\d+)?")
+PANIC_FMT_RE = re.compile(r"(?<![\w:])std::rt::panic_fmt(?![\w])")
 TESTPATH_RE = re.compile(r"(?<![\w:'#])(?:[A-Za-z_]\w*::)*test::(?=(?:TestDescAndFn|TestDesc|"
                          r"StaticTestName|DynTestName|TestName|ShouldPanic|TestType|"
                          r"TestFn|StaticTestFn|StaticBenchFn|DynTestFn|DynBenchFn|"
@@ -631,6 +642,8 @@ class Side:
         self.counts["inherent impl paths"] += n
         text, n = TESTPATH_RE.subn("::test::", text)
         self.counts["test crate paths"] += n
+        text, n = PANIC_FMT_RE.subn("core::panicking::panic_fmt", text)
+        self.counts["std::rt::panic_fmt paths"] += n
         text, n = SPAN_RE.subn("<span>", text)
         self.counts["other spans"] += n
         text = _allocs(text, dropped, self.counts)
@@ -1646,8 +1659,35 @@ CTR_MOVE = {D + "stats.rs": None, "crates/zeta/src/counters.rs": STATS,
 CTR_ONTO = {D + "stats.rs": None, "crates/zeta/src/inner.rs": STATS,
             D + "lib.rs": LIB + "\npub use zeta::inner as stats;\n"}
 
+# Decision log row 119: a function that calls `panic_fmt` leaves a crate that names `core`
+# (rustc prints `core::panicking::panic_fmt` there) for one that does not (`std::rt::panic_fmt`);
+# its twin calls `panic_display`, which shows the same pair and is not mapped.
+CORE_FN = ("\n/// Wraps (names `core`).\npub fn wrap() -> core::num::Wrapping<u32> {\n"
+           "    core::num::Wrapping(1)\n}\n")
+PANIC_FN = ("\n/// Checks.\npub fn pz(v: u32) -> u32 {{\n    if v > 3 {{\n        panic!({args})\n"
+            "    }}\n    v\n}}\n")
+
+
+def _panic_case(args):
+    # No module `b` in `demo`: the local-path rule would read a byte-string template `b"…"`
+    # as a path of that module on the old side.
+    base = {"Cargo.toml": WS, "crates/demo/Cargo.toml": FOLD_BASE["crates/demo/Cargo.toml"],
+            D + "lib.rs": "//! Demo.\n\npub mod p;\n",
+            D + "p.rs": "//! P.\n" + CORE_FN + PANIC_FN.format(args=args),
+            "crates/zeta/Cargo.toml": ZCARGO, "crates/zeta/src/lib.rs": ZLIB,
+            "crates/zeta/src/inner.rs": ZINNER}
+    move = {D + "p.rs": "//! P.\n" + CORE_FN,
+            "crates/zeta/src/lib.rs": ZLIB + PANIC_FN.format(args=args)}
+    return base, move
+
+
+PANIC_FMT_BASE, PANIC_FMT_MOVE = _panic_case('"bad {v}"')
+PANIC_DISPLAY_BASE, PANIC_DISPLAY_MOVE = _panic_case('"{}", v')
+
 # (name, expected exit code, base (None: BASE), changed files, extra message lines)
 SELF_CASES = [
+    ("panic_fmt_printed_through_std_rt", 0, PANIC_FMT_BASE, PANIC_FMT_MOVE, ""),
+    ("panic_display_printed_through_std_rt", 1, PANIC_DISPLAY_BASE, PANIC_DISPLAY_MOVE, ""),
     ("pure_move_with_glob", 0, None,
      {D + "a.rs": A.replace(FN_N, "").replace("use std::sync::atomic::*;\n",
                                               "\nmod moved;\npub use moved::*;\n"),
