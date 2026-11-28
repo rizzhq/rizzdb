@@ -29,6 +29,49 @@ ROOT = Path(__file__).resolve().parents[2]
 GATEWAY = ROOT / "scripts" / "bench" / "gateway"
 
 
+# Stubs for running the bootstrap (test_the_bootstrap_runs_with_no_token_in_any_argv). curl
+# answers the metadata server's paths and Secret Manager (only for the Bearer header read from
+# a file, `-H @FILE`, whose text goes to $STUB_DIR/headers); git records its environment and
+# "clones" a repository whose startup script prints a line. Every argv goes to $ARGV_LOG.
+BOOTSTRAP_STUBS = {
+    "curl": r"""#!/usr/bin/env bash
+echo "curl $*" >> "$ARGV_LOG"
+url= hdr=
+while [ $# -gt 0 ]; do
+  case $1 in
+    -H) case $2 in @*) hdr=$(cat "${2#@}"); echo "$hdr" >> "$STUB_DIR/headers" ;; esac; shift ;;
+    http*) url=$1 ;;
+  esac
+  shift
+done
+case $url in
+  */instance/service-accounts/default/token) echo '{"access_token": "tok-SEKRET-1"}' ;;
+  */project/project-id) echo test-project ;;
+  */instance/zone) echo projects/1/zones/test-zone ;;
+  */instance/name) echo test-vm ;;
+  */attributes/nexdb-commit) printf 'c%.0s' $(seq 40); echo ;;
+  */attributes/nexdb-repo) echo o/r ;;
+  */attributes/*) echo "md-${url##*/}" ;;
+  https://secretmanager.googleapis.com/*)
+    [ "$hdr" = "Authorization: Bearer tok-SEKRET-1" ] || { echo "401" >&2; exit 22; }
+    printf '{"payload": {"data": "%s"}}\n' "$(printf gh-SEKRET-2 | base64 -w0)" ;;
+  *) echo "curl stub: unexpected $url" >&2; exit 22 ;;
+esac
+""",
+    "git": r"""#!/usr/bin/env bash
+echo "git $*" >> "$ARGV_LOG"
+echo "${GIT_CONFIG_COUNT:-}|${GIT_CONFIG_KEY_0:-}|${GIT_CONFIG_VALUE_0:-}" >> "$STUB_DIR/git-env"
+if [ "$1" = clone ]; then
+  d=${!#}; mkdir -p "$d/.git" "$d/scripts/bench"
+  echo 'echo "startup script ran"' > "$d/scripts/bench/gce-startup.sh"
+fi
+exit 0
+""",
+    "gcloud": '#!/usr/bin/env bash\necho "gcloud $*" >> "$ARGV_LOG"\n',
+    "apt-get": '#!/usr/bin/env bash\necho "apt-get $*" >> "$ARGV_LOG"\n',
+}
+
+
 class FakeResponse:
     def __init__(self, status, body):
         self.status_code = status
@@ -199,6 +242,51 @@ class Gateway(unittest.TestCase):
                 p = subprocess.run(["shellcheck", str(path)], capture_output=True, text=True,
                                    check=False)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_the_bootstrap_runs_with_no_token_in_any_argv(self):
+        """Review of items 9-12, row 8: the bootstrap itself, run with PATH holding only stubs
+        (curl, git, gcloud, apt-get) and argv-logging wrappers of the real tools it and the
+        stubs need (so any other command fails the run), never has either token, nor the Basic
+        header made of the GitHub one, in a command-line argument; curl gets the Bearer header
+        from a file, git the Basic header from its environment, and the clone's startup script
+        runs. A command named by an absolute path would bypass PATH: none is."""
+        gh_basic = base64.b64encode(b"x-access-token:gh-SEKRET-2").decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            stubs, clone = tmp / "stubs", tmp / "clone"
+            stubs.mkdir()
+            for name, body in BOOTSTRAP_STUBS.items():
+                (stubs / name).write_text(body, encoding="utf-8")
+                (stubs / name).chmod(0o755)
+            for tool in ("jq", "base64", "bash", "awk", "cat", "seq", "mkdir"):
+                real = shutil.which(tool)
+                self.assertIsNotNone(real, tool)
+                (stubs / tool).write_text(
+                    f'#!{shutil.which("bash")}\necho "{tool} $*" >> "$ARGV_LOG"\nexec {real} "$@"\n',
+                    encoding="utf-8")
+                (stubs / tool).chmod(0o755)
+            self.assertIn("/opt/nexdb", self.gw.BOOTSTRAP)
+            boot = tmp / "bootstrap.sh"
+            boot.write_text(self.gw.BOOTSTRAP.replace("/opt/nexdb", str(clone)), encoding="utf-8")
+            absolute = re.search(r"(^|[|;&(`]|\$\()[ \t]*/(usr|bin|sbin)/", self.gw.BOOTSTRAP,
+                                 re.MULTILINE)
+            self.assertIsNone(absolute, "a command by absolute path bypasses the stubs")
+            env = dict(os.environ, PATH=str(stubs), STUB_DIR=str(tmp), ARGV_LOG=str(tmp / "argv"))
+            p = subprocess.run([shutil.which("bash"), str(boot)], capture_output=True, text=True,
+                               env=env, check=False, timeout=60)
+            out = p.stdout + p.stderr
+            self.assertEqual(p.returncode, 0, out)
+            self.assertIn("startup script ran", out)
+            argv = (tmp / "argv").read_text(encoding="utf-8")
+            self.assertIn("git clone -q https://github.com/o/r.git", argv)
+            self.assertIn("jq -r .access_token", argv)
+            for secret in ("SEKRET", gh_basic):
+                self.assertNotIn(secret, argv)
+            self.assertEqual((tmp / "headers").read_text(encoding="utf-8"),
+                             "Authorization: Bearer tok-SEKRET-1\n")
+            self.assertIn(f"1|http.https://github.com/.extraheader|Authorization: Basic {gh_basic}",
+                          (tmp / "git-env").read_text(encoding="utf-8").splitlines())
+            self.assertIn(f"git checkout -q {'c' * 40}", argv)
 
     def test_the_build_image_is_pinned_by_digest(self):
         text = (GATEWAY / "cloudbuild.yaml.tmpl").read_text(encoding="utf-8")
