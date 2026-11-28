@@ -7,6 +7,9 @@ use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDef, TableDefIn
 use nexdb_log::manifest::{FullStateEntry, TableComponent};
 
 use crate::checkpoint_capture::check_full_state_file;
+use crate::locks::in_commit_section;
+#[cfg(debug_assertions)]
+use crate::locks::{rank, ranked};
 
 fn engine_with_table(config: EngineConfig) -> Engine {
     let e = Engine::create(std::sync::Arc::new(nexdb_log::SimVfs::new(1)), config).unwrap();
@@ -103,7 +106,7 @@ fn the_commit_section_flag_ends_with_its_guard() {
     {
         let _section = e.commit_section().unwrap();
         let _check = crate::locks::enter_cross_check();
-        assert!(!crate::locks::in_commit_section());
+        assert!(!in_commit_section());
         assert_eq!(
             authority
                 .get(e.visible_ts(), nexdb_core::RowId::new(0))
@@ -111,7 +114,7 @@ fn the_commit_section_flag_ends_with_its_guard() {
             None
         );
     }
-    assert!(!crate::locks::in_commit_section());
+    assert!(!in_commit_section());
     assert_eq!(
         authority
             .key_owner(
@@ -426,7 +429,6 @@ fn dirty_tracking_follows_mutations_and_installs() {
 #[test]
 #[cfg(debug_assertions)]
 fn lock_ranks_are_checked_in_debug_builds() {
-    use crate::locks::{rank, ranked};
     {
         let _a = ranked(rank::AUTHORITY);
         let _b = ranked(rank::AUTHORITY);
