@@ -1523,6 +1523,150 @@ fn two_positions_replay_and_settle_equal_a_fresh_build() {
     }
 }
 
+/// Phase 29c (B7, written before the build's row loop moves into the writer): a
+/// two-position index (`cat` banded at `[1]`, `w`) built through [`IndexBuild`] at
+/// `visible_ts` with a work batch of 3 (the row loop reads several chunks) equals, at both
+/// positions, a writer that replays the table's whole log from an empty state
+/// (`replay_exact`, no images) and settles at the same point; the build counts one build
+/// and one row read per live row. On every storage.
+#[test]
+fn a_handover_build_equals_a_replay_of_the_whole_log() {
+    use crate::RowStorage;
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = std::sync::Arc::new(SimVfs::new(29));
+        let e = Engine::create(
+            vfs.clone(),
+            EngineConfig {
+                row_storage: storage,
+                test: crate::TestHooks {
+                    work_batch: 3,
+                    ..crate::TestHooks::default()
+                },
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("id"), col("cat"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+        let row = |k: i64, cat: i64, w: i64| {
+            Row::new(vec![Value::Int64(k), Value::Int64(cat), Value::Int64(w)])
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(29);
+        for _ in 0..80 {
+            let mut tx = e.begin();
+            let k = rng.random_range(0..16_i64);
+            match tx.get_by_pk(T, &[Value::Int64(k)]).unwrap() {
+                None => {
+                    tx.insert(T, row(k, rng.random_range(0..3), rng.random_range(0..4)))
+                        .unwrap();
+                }
+                Some((rid, _)) => match rng.random_range(0..4) {
+                    0 => tx.delete(T, rid).unwrap(),
+                    1 => tx
+                        .update_columns(
+                            T,
+                            rid,
+                            &[(ColumnId::new(1), Value::Int64(rng.random_range(0..3)))],
+                        )
+                        .unwrap(),
+                    2 => tx
+                        .update_columns(
+                            T,
+                            rid,
+                            &[(ColumnId::new(2), Value::Int64(rng.random_range(0..4)))],
+                        )
+                        .unwrap(),
+                    _ => tx
+                        .update(
+                            T,
+                            rid,
+                            row(k, rng.random_range(0..3), rng.random_range(0..4)),
+                        )
+                        .unwrap(),
+                },
+            }
+            tx.commit().unwrap();
+        }
+        let bands = nexdb_core::Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap();
+        e.create_bitmap_index(
+            "i",
+            T,
+            &[
+                nexdb_core::BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(bands),
+                },
+                nexdb_core::BitmapColumn::plain(ColumnId::new(2)),
+            ],
+        )
+        .unwrap();
+        let tb = e.visible_ts();
+        let live = e.begin_read_only().scan(T).unwrap().len();
+        let (builds, rows_read) = (
+            e.index_stats.builds.load(Ordering::Relaxed),
+            e.index_stats.build_rows_read.load(Ordering::Relaxed),
+        );
+        let mut built = IndexBuild {
+            shared: shared(&e),
+            stats: e.index_stats.clone(),
+            limit: u32::MAX - 1,
+        }
+        .build(&e, tb)
+        .unwrap();
+        let built: &mut IndexWriter = built.as_any_mut().downcast_mut().unwrap();
+        assert_eq!(
+            e.index_stats.builds.load(Ordering::Relaxed),
+            builds + 1,
+            "{storage:?}"
+        );
+        assert_eq!(
+            e.index_stats.build_rows_read.load(Ordering::Relaxed),
+            rows_read + live,
+            "{storage:?}: one row read per live row"
+        );
+        let mut replayed = IndexWriter::new(
+            shared(&e),
+            e.index_stats.clone(),
+            T,
+            u32::MAX - 1,
+            Timestamp::ZERO,
+        );
+        for entry in &nexdb_log::wal::read_wal(&*vfs, Timestamp::ZERO)
+            .unwrap()
+            .entries
+        {
+            if let Record::Commit(c) = &entry.record {
+                replayed
+                    .replay_exact(c, &vec![None; c.mutations.len()])
+                    .unwrap();
+            }
+        }
+        let authority = e.table(T).unwrap().reader.clone();
+        replayed
+            .settle_loaded(&*authority, tb, 3, SettlePath::Points)
+            .unwrap();
+        for p in 0..2 {
+            built.check_rules_at(p, 64);
+            replayed.check_rules_at(p, 64);
+            assert_eq!(
+                built.image_at(p, 64),
+                replayed.image_at(p, 64),
+                "{storage:?}: position {p}"
+            );
+        }
+        assert_eq!(built.root().rows, live as u64, "{storage:?}");
+    }
+}
+
 /// Phase 24b item 6 (item 5's test, with the rule lifted; review round 2 L3): a logged
 /// index of two positions (`cat` banded at `[1]`, `w`) and a banded one-position index
 /// are persisted by a regular and a flushing checkpoint (kind 5 entries, `.idx` files),
