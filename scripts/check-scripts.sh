@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Phase 28 (spec, "Lints"): lints the repository's scripts. `bash -n` and `shellcheck` on every
 # `scripts/**/*.sh`; `ruff check` and `python3 -m py_compile` (compiled into a temporary
-# directory, nothing written beside the sources) on the bench gateway, `scripts/*.py` and
-# `scripts/tests/*.py`; then the fixture self-tests of `check-move.py` (Phase 29b spec, "Move
-# discipline": scratch git repositories, the pinned `rustfmt`), of `check-mir.sh` (scratch
-# cargo crates built on the pinned toolchain, about 20 s) and of `count-lines.sh`. A
+# directory, nothing written beside the sources) on the bench gateway, `scripts/*.py`,
+# `scripts/bench/*.py` and `scripts/tests/*.py`; then the self-test of
+# `bench/compare-results.py` (Phase 30b item 9), the fixture self-tests of `check-move.py`
+# (Phase 29b spec, "Move discipline": scratch git repositories, the pinned `rustfmt`), of
+# `check-mir.sh` (scratch cargo crates built on the pinned toolchain, about 20 s) and of
+# `count-lines.sh`. A
 # missing tool is an error, never a silent skip. Run it when `scripts/` changes (CI:
 # `.github/workflows/scripts.yml`).
 #
@@ -50,7 +52,7 @@ if [ "${#python_files[@]}" -eq 0 ]; then
   echo "check-scripts: no Python files found under ${gateway#"$root"/}" >&2
   exit 1
 fi
-mapfile -d '' own_python < <(find "$root/scripts" "$root/scripts/tests" -maxdepth 1 \
+mapfile -d '' own_python < <(find "$root/scripts" "$root/scripts/bench" "$root/scripts/tests" -maxdepth 1 \
   -name '*.py' -type f -print0 | sort -zu)
 if [ "${#own_python[@]}" -eq 0 ]; then
   echo "check-scripts: no Python files found under scripts/" >&2
@@ -70,6 +72,12 @@ for f in "${python_files[@]}"; do
   fi
 done
 echo "check-scripts: ruff and py_compile on ${#python_files[@]} Python files"
+
+if ! PYTHONPYCACHEPREFIX="$cache" python3 "$root/scripts/tests/compare_results_test.py"; then
+  echo "check-scripts: compare-results.py self-test failed" >&2
+  failed=1
+fi
+echo "check-scripts: compare-results.py self-test run"
 
 need git "the system package manager"
 need rustfmt "rustup component add rustfmt"
