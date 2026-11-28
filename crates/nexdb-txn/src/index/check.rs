@@ -262,36 +262,54 @@ impl EngineInner {
             .get_mut(RepId::Index(i))
             .and_then(|w| w.index_writer())
             .ok_or("the index is not attached")?;
-        let upto = writer
-            .positions
-            .iter()
-            .chain(&fresh.positions)
-            .flat_map(|p| p.latest.pages.keys().copied())
-            .max()
-            .map_or(0, |page| (page + 1) * PAGE as u64);
-        if writer.positions.len() != fresh.positions.len()
-            || writer.root.positions.len() != fresh.root.positions.len()
-        {
+        compare_with_fresh(writer, fresh, i, ts)
+    }
+}
+
+/// **Test support** (Phase 29c, B15; the crash loop's check, Phase 24b item 6): `writer`
+/// equals `fresh`, a writer just built from `index`'s table at `ts`: the same number of
+/// positions, and at each its whole image except `lower` (bitmaps, D, the dirty rows' values,
+/// latest and unresolved codes by value, the root's row count) and its bit counters.
+///
+/// # Errors
+///
+/// What differs.
+#[cfg(feature = "testing")]
+pub(crate) fn compare_with_fresh(
+    writer: &IndexWriter,
+    fresh: &IndexWriter,
+    index: IndexId,
+    ts: Timestamp,
+) -> std::result::Result<(), String> {
+    let upto = writer
+        .positions
+        .iter()
+        .chain(&fresh.positions)
+        .flat_map(|p| p.latest.pages.keys().copied())
+        .max()
+        .map_or(0, |page| (page + 1) * PAGE as u64);
+    if writer.positions.len() != fresh.positions.len()
+        || writer.root.positions.len() != fresh.root.positions.len()
+    {
+        return Err(format!(
+            "index {index}: the writer has {} positions, a fresh build {}",
+            writer.positions.len(),
+            fresh.positions.len()
+        ));
+    }
+    for p in 0..fresh.positions.len() {
+        let (mut got, mut want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
+        // `lower` is the only part that may differ: the build covers from `ts`.
+        (got.lower, want.lower) = (Timestamp::default(), Timestamp::default());
+        let counters = |w: &IndexWriter| (w.positions[p].bits, w.positions[p].expected_bits);
+        if got != want || counters(writer) != counters(fresh) {
             return Err(format!(
-                "index {i}: the writer has {} positions, a fresh build {}",
-                writer.positions.len(),
-                fresh.positions.len()
+                "index {index} position {p} at {ts}: the writer {got:?} (bits {:?}) differs \
+                 from a fresh build {want:?} (bits {:?})",
+                counters(writer),
+                counters(fresh)
             ));
         }
-        for p in 0..fresh.positions.len() {
-            let (mut got, mut want) = (writer.image_at(p, upto), fresh.image_at(p, upto));
-            // `lower` is the only part that may differ: the build covers from `ts`.
-            (got.lower, want.lower) = (Timestamp::default(), Timestamp::default());
-            let counters = |w: &IndexWriter| (w.positions[p].bits, w.positions[p].expected_bits);
-            if got != want || counters(writer) != counters(fresh) {
-                return Err(format!(
-                    "index {i} position {p} at {ts}: the writer {got:?} (bits {:?}) differs \
-                     from a fresh build {want:?} (bits {:?})",
-                    counters(writer),
-                    counters(fresh)
-                ));
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
