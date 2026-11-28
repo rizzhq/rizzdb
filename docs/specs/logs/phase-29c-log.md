@@ -201,6 +201,11 @@ checks only** until GitHub Actions starts jobs again (row 81).
   (4 passed, 146 s), `handover_builds_stream_within_two_chunks` (`nexdb-bench`'s
   `tests/experiments.rs`, where it lives); the loom library build; the ci profile (1 344
   passed).
+- **ADR 0024, late.** ADR 0041's header lists for 0024 "a second, narrower read contract
+  `RowSource`", and the spec's rule puts an amendment in the commit of the cut that changes
+  what an ADR describes: B6's commit (`5bd1870`) should have carried it and did not. A
+  separate docs commit after B7 adds the dated amendment (`RowSource`, its adapter, and a
+  pointer to the B4 types, whose change of crate is amended at the move).
 
 ## Review log
 
