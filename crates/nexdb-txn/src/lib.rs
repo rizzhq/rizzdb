@@ -1007,9 +1007,9 @@ impl EngineInner {
         };
         let wait = started.elapsed();
         let after = holds.load(std::sync::atomic::Ordering::Acquire);
-        self.sync_stats.commit_waits.record(wait);
+        self.sync_stats.commit_waits.record_wait(wait);
         if before % 2 == 1 || after != before {
-            self.sync_stats.maintenance_waits.record(wait);
+            self.sync_stats.maintenance_waits.record_wait(wait);
         }
         section
     }

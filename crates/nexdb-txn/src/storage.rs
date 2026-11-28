@@ -780,7 +780,7 @@ impl EngineInner {
         let record = || {
             let d = clock.now().saturating_since(started);
             counters.stall_nanos.fetch_add(nanos(d), RELAXED);
-            counters.stall_times.record(d);
+            counters.stall_times.record_wait(d);
         };
         let progress = self.lsm_env.progress.clone();
         // After a failed help step, no help before the failed job's backoff ends (agent code
@@ -909,7 +909,7 @@ impl EngineInner {
         }
         let d = self.config.clock.now().saturating_since(started);
         counters.help_nanos.fetch_add(nanos(d), RELAXED);
-        counters.help_times.record(d);
+        counters.help_times.record_wait(d);
         result
     }
 
