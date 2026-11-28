@@ -540,4 +540,58 @@ mod tests {
             assert_eq!(counter.load(Ordering::Relaxed), 1);
         }
     }
+
+    /// Phase 29c (B1, written before the cut; outcome recorded in the log): entering and
+    /// leaving the debug cross-check inside a section resets the rollover state, so a segment
+    /// armed before the cross-check allows no directory sync after it.
+    #[test]
+    fn a_cross_check_inside_a_section_resets_the_rollover_state() {
+        let (vfs, counter) = vfs();
+        let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = crate::locks::enter_commit_section();
+            let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
+            w.append(b"header").unwrap();
+            w.sync().unwrap(); // armed
+            drop(crate::locks::enter_cross_check());
+            vfs.sync_dir().unwrap();
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(
+                flagged,
+                "the directory sync after the cross-check is flagged"
+            );
+        } else {
+            assert!(!flagged);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    /// Phase 29c (B1, written before the cut; outcome recorded in the log): a panic after a
+    /// segment was armed unwinds through the section guard, which resets the rollover state:
+    /// the next section's directory sync is flagged.
+    #[test]
+    fn a_panic_after_arming_leaves_no_rollover_state() {
+        let (vfs, counter) = vfs();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = crate::locks::enter_commit_section();
+            let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
+            w.append(b"header").unwrap();
+            w.sync().unwrap(); // armed
+            panic!("after arming");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = crate::locks::enter_commit_section();
+            vfs.sync_dir().unwrap();
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(flagged, "the next section's directory sync is flagged");
+        } else {
+            assert!(!flagged);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
 }
