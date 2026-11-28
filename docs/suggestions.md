@@ -102,3 +102,6 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   `preemption_bound` 3, so their run time tells nothing about coverage. Recording the
   number of explored interleavings (loom's `LOOM_LOG` or a counter in the model's closure)
   would show whether a rewiring like B8 changed what the models explore.
+- 2026-11-28 (29c item 1 fixes): the permission check refused a fix agent's `git commit` and
+  then the coordinator's commit of the same work; the phase waited for the user. A rule in the
+  project settings that allows `git commit` on `main` for delegated agents would avoid the stop.

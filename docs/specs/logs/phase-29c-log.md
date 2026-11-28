@@ -356,3 +356,24 @@ B15, B18, the re-export list, the field count and the moved-line totals.
 | spec | round 2, 9–11 (minor) | Drop order: more fields move earlier than listed; misplaced and missing testing items; the hook's failed upgrade | Fixed: "including but not limited to" with the WAL and registry fields named; the list corrected; `expect` |
 | ADR, spec | round 2, 12–14 (minor) | ADR 0032 cites line numbers and its algebra moves; amendments belong to the cut where the cut is the change; the commit guard's drop order omitted the anatomy recorder; a wrong decision number; two figures for added lines | Fixed |
 | spec | round 2, 15–17 (minor) | "Tells the user" is weaker than the stop rule; B13's lazy reader parameter; single-item batches | Fixed: "stops and asks"; the parameter type; the deviation and its reason stated |
+
+Review of item 1 (`ultra`, an independent agent, 2026-11-28, range `79c9479..3bb2325`): no
+blocking or major finding. Mutants the review killed with the existing tests: the rollover
+reset made a no-op, no reset around the cross-check, no reset on the panic path,
+`set_rollover` made a no-op, three `after_image`/apply variants, `PoisonOnUnwind` storing
+`false`. Items 2, 3, 7 and 8 are contract corrections accepted here, to be confirmed by the
+coordinator's decision-log row 117.
+
+| Finding | Severity | Disposition | Fixing commit |
+| --- | --- | --- | --- |
+| 1. The two B1 tests pin "at least one of the two rollover resets runs": removing the reset in `locks::enter` alone, or in `SectionGuard::drop` alone, passed everything | Minor (tests) | Fixed: `locks::tests::entering_the_commit_section_resets_the_rollover_state` (armed outside a section, idle on entry) and `leaving_the_commit_section_resets_the_rollover_state` (armed inside, idle after the drop, before any new entry). Verified by temporary mutation: without the reset in `enter` the first fails and the second passes; without the reset in `drop` the second fails and the first passes (source restored each time). **Accepted:** the mutant "reset before the flag restore inside `drop`" is unobservable (both are thread-locals of the dropping thread and nothing runs between the two statements); only the pair's presence is pinned, the order is checked by diff | `28b58bf` |
+| 2. `nexdb_txn::locks::WaitHistogram` is a new public path (B2) | Note (contract) | Accepted: the type becomes public in `nexdb-base` anyway (row 117) | none |
+| 3. `Rollover`, `rollover()`, `set_rollover()` are `pub(crate)`, not `pub` as B1's text says | Note (contract) | Accepted: `pub` until the foundation move would add them to `nexdb-txn`'s public API; they become `pub` with the section functions at the move (row 117) | none |
+| 4. B2's temporary re-exports (`pub(crate) use crate::cell::RootCell` in `root.rs`, `pub(crate) use crate::PoisonOnUnwind` in `synchronous.rs`, the private `use crate::stream::publish_to` in `lib.rs`) and move artifacts | Minor (tidy) | Fixed, no behaviour change: callers name `crate::cell::RootCell`, `crate::PoisonOnUnwind` and `crate::stream::publish_to` (`ddl.rs`, `lib.rs`, `open.rs`, `catalog.rs`, `lsm/publish.rs`, the handover loom model); the three re-exports are gone. `repr.rs`'s `pub use crate::root::RepId` stays (public path). Also: the duplicate `AtomicU64 as StdAtomicU64` import and the `crate::locks::` self-paths in `locks.rs`, and `use crate::stream;` in `stream.rs`, removed. Not a move commit. Loom command after it: 43 (3 + 40), warning-free | `b3d24d3` |
+| 6. `publish_to` drops disconnected and cancelled subscriptions, but a mutant that retains every subscription passed the whole fast tier (pre-existing) | Note (tests) | Fixed before `publish_to` changes crate: `stream::tests::publish_drops_cancelled_and_full_subscriptions` (a cancelled subscription dropped at the first publish, a full one at the second, the live ones kept in order). Verified by temporary mutation (`retain` returning `true` for every subscription): the test fails; restored | `a51cf95` |
+| 7. Two B3 mutants survive (`image.or(put_row(m))` for `put_row(m).or(image)`; `put_row(m)` alone in `replay_position`) | Note | Accepted, no action: probably equivalent (row 117) | none |
+| 8. `repr.rs` now holds only the `RepId` re-export | Note | Left for item 5 or 6 (row 117) | none |
+
+Checks before each fix commit: `cargo fmt --all --check`, both clippy runs, `check-disallowed.sh`,
+`cargo doc -D warnings`, the ci profile (1 346 passed after F1, 1 347 after F6 and after F4;
+57 skipped each time); after F4 the loom command.
