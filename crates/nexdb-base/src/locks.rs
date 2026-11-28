@@ -811,4 +811,94 @@ mod tests {
         assert_eq!(rollover(), Rollover::Idle);
         set_rollover(Rollover::Idle);
     }
+    /// Review of 29c items 4-5, finding 9: the section flag follows its guards. Outside, then
+    /// inside; the cross-check nested in the section is not "inside" (authority reads are
+    /// allowed there); each guard restores the state it found.
+    #[test]
+    fn section_guards_set_and_restore_the_flag() {
+        assert!(!in_commit_section());
+        let section = enter_commit_section();
+        assert!(in_commit_section());
+        let check = enter_cross_check();
+        assert!(!in_commit_section(), "the cross-check is not the section");
+        drop(check);
+        assert!(in_commit_section(), "the section's state restored");
+        drop(section);
+        assert!(!in_commit_section());
+        let check = enter_cross_check();
+        assert!(!in_commit_section());
+        drop(check);
+        assert!(!in_commit_section());
+    }
+
+    /// Review of 29c items 4-5, finding 10: a hold reports its work outside the commit section
+    /// only; inside it and inside the cross-check, `work` records nothing (ADR 0019: the
+    /// section's holds are bounded by the commit, not by work items).
+    #[test]
+    fn holds_report_work_only_outside_the_section() {
+        let m = Mutex::new(());
+        let stats = LockStats::new(true);
+        let max_work = |class| {
+            let snap: std::collections::BTreeMap<_, _> = stats.snapshot().into_iter().collect();
+            snap[&class].max_work
+        };
+        stats.lock(&m, LockClass::Index).work(5);
+        assert_eq!(max_work(LockClass::Index), 5);
+        let section = enter_commit_section();
+        stats.lock(&m, LockClass::Catalog).work(5);
+        let check = enter_cross_check();
+        stats.lock(&m, LockClass::Registry).work(5);
+        drop(check);
+        drop(section);
+        assert_eq!(max_work(LockClass::Catalog), 0, "inside the section");
+        assert_eq!(max_work(LockClass::Registry), 0, "inside the cross-check");
+    }
+
+    /// Review of 29c items 4-5, finding 9 (debug builds): ranks rise; equal ranks are allowed
+    /// at the gate, the authority and the leaves; a dropped guard frees its rank.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ranks_rise_and_equal_ranks_are_allowed_where_listed() {
+        for r in [rank::GATE, rank::AUTHORITY, rank::LEAF] {
+            let a = ranked(r);
+            let b = ranked(r);
+            drop((b, a));
+        }
+        let gc = ranked(rank::GC);
+        let commit = ranked(rank::COMMIT);
+        drop(commit);
+        let commit = ranked(rank::COMMIT);
+        assert_not_held(&[rank::MANIFEST], "a check of another rank");
+        drop((commit, gc));
+        let manifest = ranked(rank::MANIFEST);
+        drop(manifest);
+        assert_not_held(&[rank::MANIFEST], "after the guard dropped");
+    }
+
+    /// A lower rank after a higher one panics (debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock of rank 2 taken while holding rank 4")]
+    fn a_lower_rank_after_a_higher_one_panics() {
+        let _commit = ranked(rank::COMMIT);
+        let _gc = ranked(rank::GC);
+    }
+
+    /// An equal rank other than the gate, the authority and the leaves panics (debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock of rank 4 taken while holding rank 4")]
+    fn an_equal_rank_elsewhere_panics() {
+        let _a = ranked(rank::COMMIT);
+        let _b = ranked(rank::COMMIT);
+    }
+
+    /// `assert_not_held` panics while a listed rank is held (debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "engine bug: the manifest while holding ranks [4]")]
+    fn assert_not_held_panics_for_a_held_rank() {
+        let _commit = ranked(rank::COMMIT);
+        assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "the manifest");
+    }
 }
