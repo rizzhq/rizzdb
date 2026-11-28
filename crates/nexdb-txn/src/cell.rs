@@ -6,7 +6,7 @@ use crate::sync::{Arc, Mutex};
 
 /// One published root: a mutex held only to clone or swap the `Arc` (ADR 0016 reclamation;
 /// RFC question 5). A leaf lock, timed as its class; it reports no work (O(1)).
-pub(crate) struct RootCell<T> {
+pub struct RootCell<T> {
     cell: Mutex<Arc<T>>,
     class: LockClass,
     /// Ranked as root cells (`rank::ROOT`) whatever the class it is timed as.

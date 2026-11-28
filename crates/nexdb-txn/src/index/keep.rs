@@ -41,10 +41,10 @@ pub struct RetainedBatch {
 /// version is the one visible at the horizon (`settled`, Phase 7c spec "Dirty set"). A row
 /// the authority no longer holds (reclaimed) has no entry; a row whose retained chain was too
 /// long to walk in one hold is `None` and is left as it is (bits and dirty entry kept).
-pub(crate) type RowKeeps = BTreeMap<u64, Option<RetainedValues>>;
+pub type RowKeeps = BTreeMap<u64, Option<RetainedValues>>;
 
 /// The keep-sets of a prefix of a batch of dirty rows, captured under one authority hold.
-pub(crate) struct Keeps {
+pub struct Keeps {
     /// `C`: the authority's `applied_through` the keep-sets reflect.
     pub captured: Timestamp,
     /// The authority's prune point at the capture.
@@ -58,7 +58,7 @@ pub(crate) struct Keeps {
 /// The keep-sets of the prefix of a batch that [`Gc::retained_values`] examined, `retained`,
 /// mapped to `position`'s codes. Phase 29c (B5): the caller reads `retained` itself
 /// (formerly `row_keeps_bounded`, which took the authority).
-pub(crate) fn keeps_of(retained: RetainedBatch, position: &BitmapColumn) -> Keeps {
+pub fn keeps_of(retained: RetainedBatch, position: &BitmapColumn) -> Keeps {
     // Phase 24b (M5): a banded position keeps the bands of the retained values, its codes.
     let to_codes = |keep: RetainedValues| match &position.bands {
         None => keep,

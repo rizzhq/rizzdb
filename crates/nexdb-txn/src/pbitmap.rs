@@ -94,12 +94,14 @@ impl PBitmap {
     }
 
     /// Whether `v` is present.
+    #[inline]
     pub fn contains(&self, v: u64) -> bool {
         let (hi, lo) = split(v);
         self.chunks.get(&hi).is_some_and(|c| c.contains(lo))
     }
 
     /// The number of values.
+    #[inline]
     pub fn len(&self) -> u64 {
         self.len
     }

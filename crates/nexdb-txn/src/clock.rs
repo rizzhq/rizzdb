@@ -13,11 +13,13 @@ pub struct MonoTime(pub u64);
 
 impl MonoTime {
     /// The time elapsed from `earlier` to `self`, zero if `earlier` is later.
+    #[inline]
     pub fn saturating_since(self, earlier: MonoTime) -> Duration {
         Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
 
     /// `self + d`, saturating.
+    #[inline]
     pub fn saturating_add(self, d: Duration) -> MonoTime {
         MonoTime(self.0.saturating_add(nanos(d)))
     }

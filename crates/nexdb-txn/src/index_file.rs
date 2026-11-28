@@ -46,15 +46,15 @@ use crate::pbitmap::PBitmap;
 use crate::sync::Arc;
 
 /// Body bytes read per slice (as 13a's table reader).
-const READ_SLICE: usize = 1 << 20;
+pub const READ_SLICE: usize = 1 << 20;
 /// Bytes the writer buffers before an append.
 const WRITE_BUFFER: usize = 1 << 20;
 /// Length of the fixed fields before the first position.
-const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 8 + 8 + 1;
+pub const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 8 + 8 + 1;
 
 /// The fixed fields of an index file that describe what it is (the capture's header).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct IndexFileHeader {
+pub struct IndexFileHeader {
     /// The checkpoint timestamp the root was taken at.
     pub written_at: Timestamp,
     /// The index.
@@ -77,7 +77,7 @@ pub(crate) struct IndexFileHeader {
 
 /// One position's fields of an index file (Phase 24b, body version 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PositionHeader {
+pub struct PositionHeader {
     /// The indexed column.
     pub column: ColumnId,
     /// Its type.
@@ -88,10 +88,7 @@ pub(crate) struct PositionHeader {
 
 impl IndexFileHeader {
     /// The positions of `def` on `table` (the capture's and the fixtures' header).
-    pub(crate) fn positions_of(
-        def: &IndexDef,
-        table: &nexdb_core::TableDef,
-    ) -> Vec<PositionHeader> {
+    pub fn positions_of(def: &IndexDef, table: &nexdb_core::TableDef) -> Vec<PositionHeader> {
         debug_assert!(
             !def.is_ordered(),
             "a bitmap index (`bitmap_positions` is empty for an ordered one)"
@@ -109,7 +106,7 @@ impl IndexFileHeader {
 
 /// What the manifest entry and the catalog say the file must be (rules X3, X4, X6).
 #[derive(Clone, Debug)]
-pub(crate) struct IndexFileExpect {
+pub struct IndexFileExpect {
     /// The entry's index definition (catalog at the manifest's `checkpoint_ts`).
     pub def: IndexDef,
     /// Per position, its column's type.
@@ -123,7 +120,7 @@ pub(crate) struct IndexFileExpect {
 }
 
 /// A decoded index file that passed X1–X8 and X11 (X9 and X10 are checked by the inversion).
-pub(crate) struct LoadedIndex {
+pub struct LoadedIndex {
     /// The fixed fields.
     pub header: IndexFileHeader,
     /// The root's coverage lower bound.
@@ -135,7 +132,7 @@ pub(crate) struct LoadedIndex {
 }
 
 /// One position of a decoded index file.
-pub(crate) struct LoadedPosition {
+pub struct LoadedPosition {
     /// Values (codes) in ascending order with their bitmaps (each non-empty).
     pub values: Vec<(Value, PBitmap)>,
     /// `D_p`.
@@ -165,7 +162,7 @@ fn put_bitmap(out: &mut Vec<u8>, bitmap: &PBitmap) {
 ///
 /// I/O errors (the caller retires the file).
 #[cfg(feature = "testing")]
-pub(crate) fn write_index_file(
+pub fn write_index_file(
     vfs: &dyn Vfs,
     id: FileId,
     header: &IndexFileHeader,
@@ -176,7 +173,7 @@ pub(crate) fn write_index_file(
 
 /// [`write_index_file`], also returning the largest buffer it held (its capacity before each
 /// append; `CheckpointStats::max_buffered`, code review of item 5b, L6).
-pub(crate) fn write_index_file_buffered(
+pub fn write_index_file_buffered(
     vfs: &dyn Vfs,
     id: FileId,
     header: &IndexFileHeader,
@@ -445,7 +442,7 @@ impl Body {
 /// # Errors
 ///
 /// `CheckpointCorrupted` naming the file and the rule; I/O errors.
-pub(crate) fn read_index_file(
+pub fn read_index_file(
     vfs: &dyn Vfs,
     names: &[String],
     file: &FileRef,
@@ -658,7 +655,7 @@ impl LoadedIndexWriter {
     ///
     /// `CheckpointCorrupted` naming the file and the rule; I/O errors. Both make the index
     /// rebuild instead (Phase 14 invariant P3).
-    pub(crate) fn from_file(
+    pub fn from_file(
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,
         vfs: &dyn Vfs,

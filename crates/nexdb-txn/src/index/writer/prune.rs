@@ -14,16 +14,16 @@ use crate::index::{IndexRoot, IndexShared, Keeps, bump, position_mut};
 
 /// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
 /// prune at `H`").
-pub(crate) const PRUNE_INSTALL_CONTAINERS: u64 = 64;
+pub const PRUNE_INSTALL_CONTAINERS: u64 = 64;
 
 /// The size trigger of the index task's prune, per position: `|D_p|` above `max(this,
 /// rows / 8)`.
-pub(crate) const PRUNE_TRIGGER_MIN: u64 = 4_096;
+pub const PRUNE_TRIGGER_MIN: u64 = 4_096;
 
 /// Where a prune pass stands: rows up to `after` (in `dirty_by_ts` order) are done; `in_row` is
 /// a row whose codes were handled only in part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PruneCursor {
+pub struct PruneCursor {
     after: Option<(Timestamp, u64)>,
     in_row: Option<InRow>,
 }
@@ -49,7 +49,7 @@ struct InRow {
 
 /// Up to `max` rows of `root`'s D last touched at or below `horizon`, from `cursor` on (the
 /// in-row cursor's row first), in `(timestamp, sequence)` order.
-pub(crate) fn select_batch(
+pub fn select_batch(
     root: &IndexRoot,
     p: usize,
     horizon: Timestamp,
@@ -72,7 +72,7 @@ pub(crate) fn select_batch(
 
 /// What one prune install did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Installed {
+pub struct Installed {
     /// Codes handled (≤ the code bound).
     pub codes: usize,
     /// Bitmap containers copied (≤ the container bound, after the first item).
@@ -89,7 +89,7 @@ pub(crate) struct Installed {
 
 /// What one [`install_step`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InstallOutcome {
+pub enum InstallOutcome {
     /// The install ran (and published if it changed the root): the cursor after it and its
     /// figures.
     Installed {
@@ -120,7 +120,7 @@ pub(crate) enum InstallOutcome {
 /// borrowed, and old roots go back into `sync.retired`, which the commit guard frees after the
 /// mutex (ADR 0016, amendment 6). The caller keeps its own counters.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn install_step(
+pub fn install_step(
     sync: &mut SyncReps,
     rep: RepId,
     epoch: u64,

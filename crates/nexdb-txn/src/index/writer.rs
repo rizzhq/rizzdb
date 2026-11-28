@@ -34,7 +34,7 @@ fn after_image<'a>(m: &'a nexdb_log::RowMutation, image: Option<&'a Row>) -> Opt
 /// The single writer of one index (commit section once attached; private during the
 /// handover). Phase 24b (ADR 0033 decision 2): one writer for every position, with one
 /// [`PositionState`] per position and the one root.
-pub(crate) struct IndexWriter {
+pub struct IndexWriter {
     shared: Arc<IndexShared>,
     stats: std::sync::Arc<IndexStats>,
     /// The table.
@@ -51,7 +51,7 @@ pub(crate) struct IndexWriter {
 
 /// One position's writer state (Phase 24b): what one index's writer held before, beside the
 /// position's part of the root.
-pub(crate) struct PositionState {
+pub struct PositionState {
     /// The position's column slot.
     column: usize,
     /// The position's value codes.
@@ -153,7 +153,7 @@ impl IndexWriter {
     /// # Errors
     ///
     /// A read error of `rows`.
-    pub(crate) fn build_from<R: RowSource + ?Sized>(
+    pub fn build_from<R: RowSource + ?Sized>(
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,
         limit: u32,
@@ -225,7 +225,7 @@ impl IndexWriter {
 
     /// The build's row `seq` (Phase 24b: one row read for every position) at `Tb`: an exact
     /// bit per position, not dirty.
-    pub(super) fn load(&mut self, seq: u64, row: &Row) {
+    pub fn load(&mut self, seq: u64, row: &Row) {
         let shared = Arc::clone(&self.shared);
         for p in 0..self.positions.len() {
             let before = self.row_expected(p, seq);
@@ -251,7 +251,7 @@ impl IndexWriter {
     /// columns reads no image and changes nothing; otherwise each position is applied in
     /// turn by [`Self::apply_position`], a position whose column the patch does not name
     /// being skipped with no comparison.
-    pub(super) fn apply_mutation(
+    pub fn apply_mutation(
         &mut self,
         ts: Timestamp,
         m: &nexdb_log::RowMutation,
@@ -474,7 +474,7 @@ impl IndexWriter {
     ///
     /// Phase 24b: per position, each first testing whether the mutation names its column
     /// (review round 1 H2: a patch of another column leaves the position untouched).
-    pub(super) fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
+    pub fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let table = self.table;
         let mut first = true;
@@ -564,7 +564,7 @@ impl IndexWriter {
     ///
     /// Phase 24b: per position ([`Self::settle_position`]), then the index-wide `lower` and
     /// `rows`; the report sums the positions'.
-    pub(super) fn settle_loaded<R: RowSource + ?Sized>(
+    pub fn settle_loaded<R: RowSource + ?Sized>(
         &mut self,
         authority: &R,
         visible_ts: Timestamp,
@@ -768,7 +768,7 @@ impl IndexWriter {
 /// while replaying, then [`Self::settle`], which consumes it and returns the [`IndexWriter`]
 /// that recovery attaches. It does not implement [`SyncWriter`] (no publish, attach, commit
 /// apply or prune install), and an [`IndexWriter`] has no replay-exact apply or settle.
-pub(crate) struct LoadedIndexWriter {
+pub struct LoadedIndexWriter {
     writer: IndexWriter,
 }
 
@@ -785,7 +785,7 @@ impl LoadedIndexWriter {
     /// # Errors
     ///
     /// The violated rule (X6, X9, X10), for the caller to name the file.
-    pub(crate) fn from_loaded(
+    pub fn from_loaded(
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,
         limit: u32,
@@ -921,7 +921,7 @@ impl LoadedIndexWriter {
     /// # Errors
     ///
     /// As [`Self::apply_replay`].
-    pub(crate) fn apply_replay_commit(
+    pub fn apply_replay_commit(
         &mut self,
         record: &CommitRecord,
         images: &[Option<Row>],
@@ -944,7 +944,7 @@ impl LoadedIndexWriter {
     /// An authority read error, or `Unsupported` ("engine limit") when a value read would
     /// exceed the index's code limit (no panic, L3); the writer is dropped and the caller
     /// rebuilds the index (P3).
-    pub(crate) fn settle<R: RowSource + ?Sized>(
+    pub fn settle<R: RowSource + ?Sized>(
         mut self,
         authority: &R,
         visible_ts: Timestamp,
@@ -998,11 +998,11 @@ impl LoadedIndexWriter {
 
 /// Most values an index may hold for [`IndexWriter::debug_check_row`] to also check that a
 /// row has no bit beyond its codes (the check walks the value map).
-pub(super) const ROW_CHECK_VALUES: usize = 256;
+pub const ROW_CHECK_VALUES: usize = 256;
 
 /// How [`IndexWriter::settle`] resolves unresolved latest values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SettlePath {
+pub enum SettlePath {
     /// Point reads up to `max(work_batch, rows / 64)` rows, else one ordered scan.
     Auto,
     /// Point reads (tests).
@@ -1015,7 +1015,7 @@ pub(crate) enum SettlePath {
 
 /// What [`IndexWriter::settle`] did (`RecoveryReport::settle_rows`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Settled {
+pub struct Settled {
     /// Rows of the loaded D settled.
     pub rows: u64,
     /// Of them, rows whose latest value was read from the authority.
