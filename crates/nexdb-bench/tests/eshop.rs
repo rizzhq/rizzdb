@@ -907,3 +907,81 @@ fn facet_plan_measure_completes_at_small_scale() {
     assert!((r.d - (r.whole[0] - r.whole[1])).abs() < 1e-9);
     assert_eq!(r.fires, r.d > 0.0 && r.p >= 1_000.0 && r.p >= r.d / 2.0);
 }
+
+/// Phase 30b item 9: each cold query (Q1, Q2, Q3) runs on an engine opened for it after the
+/// page cache was dropped, so Q2 and Q3 do not share Q1's engine: no block was read on the
+/// engine when each cold query starts.
+#[test]
+fn each_cold_query_runs_on_a_freshly_opened_engine() {
+    let dir = std::env::temp_dir().join(format!("nexdb-eshop-cold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let report = eshop::analytics(&dir, 20_000, None, 4);
+    assert_eq!(report.cold_prior_reads, [0; 3], "{report:?}");
+    assert!(report.cold.iter().all(|d| !d.is_zero()), "{report:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 30b item 9: `eshop-analytics --results R` writes each query's full result, every
+/// row, as CSV in the shape DuckDB's `COPY … (HEADER)` writes (the input of
+/// `scripts/bench/compare-results.py`); the rows equal a client-side computation over the
+/// load's CSV, and the DuckDB SQL writes the three files beside them.
+#[test]
+fn analytics_writes_each_query_s_full_result_as_csv() {
+    let dir = std::env::temp_dir().join(format!("nexdb-eshop-results-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let csv = dir.with_extension("csv");
+    let report = eshop::analytics(&dir, 30_000, Some(&csv), 6);
+    let out = dir.with_extension("results");
+    let written = eshop::write_results(&out, &report, None);
+    assert_eq!(written.len(), 3);
+    let (mut total, mut per_cat, mut recent) = (
+        0_i64,
+        std::collections::BTreeMap::<i64, i64>::new(),
+        std::collections::BTreeMap::<i64, i64>::new(),
+    );
+    for line in std::fs::read_to_string(&csv).expect("csv").lines().skip(1) {
+        let v: Vec<i64> = line.split(',').map(|x| x.parse().unwrap()).collect();
+        total += v[6];
+        *per_cat.entry(v[3]).or_default() += v[6];
+        if v[7] >= report.from_day {
+            *recent.entry(v[3]).or_default() += v[6];
+        }
+    }
+    let rows = |m: &std::collections::BTreeMap<i64, i64>| -> String {
+        let body: String = m.iter().map(|(c, s)| format!("{c},{s}\n")).collect();
+        format!("category,sum\n{body}")
+    };
+    let read = |q: usize| std::fs::read_to_string(out.join(format!("q{q}.nexdb.csv"))).unwrap();
+    assert_eq!(read(1), format!("sum\n{total}\n"));
+    assert_eq!(read(2), rows(&per_cat));
+    assert_eq!(read(3), rows(&recent));
+    assert!(per_cat.len() > 100 && !recent.is_empty(), "{per_cat:?}");
+    assert_eq!(
+        format!("{:?}", report.results),
+        format!("rows [1, {}, {}]", per_cat.len(), recent.len())
+    );
+    let sql = eshop::duckdb_results_sql("/r", report.from_day);
+    for q in 1..=3 {
+        assert!(
+            sql.contains(&format!("TO '/r/q{q}.duckdb.csv' (HEADER")),
+            "{sql}"
+        );
+    }
+    assert_eq!(sql.lines().count(), 3, "{sql}");
+    assert!(sql.contains(&format!("WHERE day >= {} GROUP BY", report.from_day)));
+    // With `--only-query`, the selected query's result alone.
+    let only = eshop::analytics_reuse(&dir, 30_000, Some(1));
+    let one = dir.with_extension("only");
+    let written = eshop::write_results(&one, &only, Some(1));
+    assert_eq!(written, vec![one.join("q2.nexdb.csv")]);
+    assert_eq!(
+        std::fs::read_to_string(&written[0]).unwrap(),
+        rows(&per_cat)
+    );
+    for p in [&dir, &out, &one] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+    let _ = std::fs::remove_file(&csv);
+}

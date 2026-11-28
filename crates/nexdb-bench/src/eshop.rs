@@ -2182,7 +2182,8 @@ pub struct AnalyticsReport {
     pub warm: [Duration; 3],
     /// Phase 25a item A10 (A10's protocol, R4-L8): Q1–Q3's median of [`WARM_RUNS`] warm runs.
     pub warm_median: [Duration; 3],
-    /// Whether the page cache was dropped before the cold runs.
+    /// Whether the page cache was dropped before each cold run (Phase 30b item 9: before
+    /// each; before, once before Q1's).
     pub caches_dropped: bool,
     /// Q3's day literal (also passed to DuckDB).
     pub from_day: i64,
@@ -2199,6 +2200,23 @@ pub struct AnalyticsReport {
     /// Phase 25 (item A0, exit 3; review M1): bytes of `order_lines`' row-tree run files after
     /// the compaction (`LsmStatus::row_run_bytes`), and every tree's (`run_bytes`).
     pub run_bytes: [u64; 2],
+    /// Phase 30b item 9: the block reads the engine had served when each cold query started
+    /// ([`prior_reads`]); 0 when the engine was opened for that query.
+    pub cold_prior_reads: [u64; 3],
+    /// Phase 30b item 9: Q1–Q3's full results (of the cold passes; with `--only-query`, of
+    /// the selected query's first pass), written as CSV by [`write_results`].
+    pub results: QueryResults,
+}
+
+/// Q1–Q3's full results as `(category or -1, sum in cents)`, sorted ([`unit_rows`]). Its
+/// `Debug` prints the row counts only (the report is printed with `{:#?}`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct QueryResults(pub [Vec<(i64, i64)>; 3]);
+
+impl std::fmt::Debug for QueryResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "rows {:?}", self.0.each_ref().map(Vec::len))
+    }
 }
 
 impl AnalyticsReport {
@@ -2399,45 +2417,65 @@ pub fn analytics_reuse(dir: &std::path::Path, lines: i64, only: Option<usize>) -
 /// Reopens `dir`, times Q1–Q3 cold and warm, captures their counters; with `only`, query
 /// `only` alone and warm only ([`analytics_reuse`]).
 fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport, only: Option<usize>) {
-    let cfg = || config(nexdb_txn::EngineConfig::default());
-    report.caches_dropped = only.is_none() && drop_caches();
-    let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
-    let engine = Engine::open(vfs, cfg()).expect("reopen");
-    // Cold: one query per fresh state is not possible in one process without a reopen per
-    // query; Q1 is cold, Q2 and Q3 follow on the same open (the runner's DuckDB side matches:
-    // one fresh CLI process runs Q1, Q2, Q3 in order).
-    let tx_time = |q: usize| {
+    let open = || {
+        let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
+        Engine::open(vfs, config(nexdb_txn::EngineConfig::default())).expect("reopen")
+    };
+    let from_day = report.from_day;
+    let timed = |engine: &Engine, q: usize| {
         let t0 = Instant::now();
-        let r = single_query(&engine, q, report.from_day);
+        let r = single_query(engine, q, from_day);
         (t0.elapsed(), r)
     };
     let selected = |q: usize| only.is_none_or(|o| o == q);
-    let mut results: [Vec<(i64, i64)>; 3] = Default::default();
-    for (q, result) in results.iter_mut().enumerate() {
-        if !selected(q) {
-            continue;
-        }
-        let (d, r) = tx_time(q);
-        // With `only`, this first pass is not reported as cold (no cache drop).
-        if only.is_none() {
+    // Phase 30b item 9: each cold query runs on an engine opened for it after the page cache
+    // was dropped (before, Q2 and Q3 followed Q1 on its open); the runner's DuckDB side
+    // matches: one fresh CLI process per query after a drop. Its result is the query's
+    // result in the report.
+    if only.is_none() {
+        let mut dropped = true;
+        for q in 0..3 {
+            dropped &= drop_caches();
+            let engine = open();
+            report.cold_prior_reads[q] = prior_reads(&engine);
+            let (d, r) = timed(&engine, q);
             report.cold[q] = d;
+            report.results.0[q] = r;
         }
-        *result = r;
+        report.caches_dropped = dropped;
+    }
+    // The warm runs on one more open, after one untimed pass of each selected query (as
+    // before, every query ran once on the open before its warm runs). With `only`, that pass
+    // gives the query's result (no cache drop, nothing reported as cold).
+    let engine = open();
+    for q in (0..3).filter(|q| selected(*q)) {
+        let (_, r) = timed(&engine, q);
+        if only.is_some() {
+            report.results.0[q] = r;
+        }
     }
     for q in (0..3).filter(|q| selected(*q)) {
-        let mut runs: Vec<Duration> = (0..WARM_RUNS).map(|_| tx_time(q).0).collect();
+        let mut runs: Vec<Duration> = (0..WARM_RUNS).map(|_| timed(&engine, q).0).collect();
         report.warm[q] = runs[..3].iter().copied().min().expect("runs");
         runs.sort_unstable();
         report.warm_median[q] = runs[WARM_RUNS / 2];
         // Phase 25 (item A0): one more warm run, captured (untimed).
-        report.scan[q] = nexdb_txn::capture_scan_stats(|| tx_time(q)).1;
+        report.scan[q] = nexdb_txn::capture_scan_stats(|| timed(&engine, q)).1;
     }
     report.peak_rss_kib = peak_rss_kib();
+    let results = &report.results.0;
     report.checks = [
         results[0].first().map_or(0, |&(_, s)| i128::from(s)),
         checksum(&results[1]),
         checksum(&results[2]),
     ];
+}
+
+/// The block reads `engine` has served since open: column blocks read and block-cache lookups
+/// (Phase 30b item 9: 0 on an engine no query ran on).
+fn prior_reads(engine: &Engine) -> u64 {
+    let cache = engine.lsm_cache_stats();
+    engine.lsm_stats().column_blocks_read + cache.hits + cache.misses
 }
 
 fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
@@ -2453,6 +2491,68 @@ fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
             .agg(sum("amount")),
     };
     unit_rows(&nexdb_query::execute(&tx, &query).expect("analytics"))
+}
+
+/// Phase 30b item 9: query `q`'s (0-based) full result as CSV, as DuckDB's `COPY … (HEADER)`
+/// of [`duckdb_results_sql`] writes it: Q1 one column `sum`; Q2 and Q3 `category,sum`; sums
+/// in cents; one row per line, in the result's (sorted) order.
+pub fn result_csv(q: usize, rows: &[(i64, i64)]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(if q == 0 { "sum\n" } else { "category,sum\n" });
+    for (category, sum) in rows {
+        let _ = if q == 0 {
+            writeln!(out, "{sum}")
+        } else {
+            writeln!(out, "{category},{sum}")
+        };
+    }
+    out
+}
+
+/// Phase 30b item 9: writes each query's full result that `report` holds to
+/// `dir/q{1,2,3}.nexdb.csv` ([`result_csv`]); with `only`, query `only`'s alone. Returns the
+/// paths written.
+///
+/// # Panics
+///
+/// On file errors.
+pub fn write_results(
+    dir: &std::path::Path,
+    report: &AnalyticsReport,
+    only: Option<usize>,
+) -> Vec<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).expect("results directory");
+    (0..3)
+        .filter(|q| only.is_none_or(|o| o == *q))
+        .map(|q| {
+            let path = dir.join(format!("q{}.nexdb.csv", q + 1));
+            std::fs::write(&path, result_csv(q, &report.results.0[q])).expect("results csv");
+            path
+        })
+        .collect()
+}
+
+/// Phase 30b item 9: DuckDB SQL writing Q1–Q3's full results to `dir/q{1,2,3}.duckdb.csv` in
+/// [`result_csv`]'s shape (run once after the load, outside the timed passes). The queries
+/// have no `ORDER BY`: `scripts/bench/compare-results.py` compares them sorted.
+pub fn duckdb_results_sql(dir: &str, from_day: i64) -> String {
+    let queries = [
+        "SELECT SUM(amount) AS sum FROM order_lines".to_owned(),
+        "SELECT category, SUM(amount) AS sum FROM order_lines GROUP BY category".to_owned(),
+        format!(
+            "SELECT category, SUM(amount) AS sum FROM order_lines WHERE day >= {from_day} GROUP BY category"
+        ),
+    ];
+    queries
+        .iter()
+        .enumerate()
+        .map(|(q, sql)| {
+            format!(
+                "COPY ({sql}) TO '{dir}/q{}.duckdb.csv' (HEADER, DELIMITER ',');\n",
+                q + 1
+            )
+        })
+        .collect()
 }
 
 /// The DuckDB side of the comparison, for the runner: SQL reading `csv` with explicit types
