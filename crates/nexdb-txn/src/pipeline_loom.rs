@@ -13,7 +13,7 @@ use super::{
     next_publishable, refresh_pending_sync,
 };
 use crate::locks::LockStats;
-use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
+use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, lock};
 
 /// A queued commit of the model.
 #[derive(Debug)]

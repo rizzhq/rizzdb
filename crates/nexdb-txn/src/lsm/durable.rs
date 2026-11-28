@@ -14,8 +14,8 @@ use crate::authority::{
     CheckpointTicket, ComponentEdit, ComponentFiles, TableComponent, lock_manifest,
 };
 use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
-use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 use crate::table::DurableComponent;
+use nexdb_base::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
 use super::{
     FlushState, Frozen, Handle, LsmAuthority, LsmConfig, LsmEnv, LsmRoot, MemRoot, MemWriter,

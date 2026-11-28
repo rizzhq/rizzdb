@@ -10,13 +10,13 @@ use nexdb_log::{CatalogChange, CatalogHistory, Checkpointer, Durable, Vfs};
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, Lifecycle, LifecycleEntry};
 use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
-use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 #[cfg(feature = "testing")]
 use crate::{CaptureProbeCell, testing};
 use crate::{
     CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters, RowStorage,
     SnapshotRegistry, Table, anatomy, conflict, index, loaded, locks, lsm, persist, synchronous,
 };
+use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
 pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {

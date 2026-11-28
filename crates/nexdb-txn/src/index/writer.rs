@@ -12,8 +12,8 @@ use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 use crate::repr::RepId;
 use crate::root::{Lifecycle, RepControl, Root};
-use crate::sync::Arc;
 use crate::synchronous::{Retired, SyncWriter, injection_point};
+use nexdb_base::sync::Arc;
 
 use super::{
     IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, bump,

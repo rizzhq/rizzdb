@@ -11,8 +11,8 @@ use crate::authority::{
 };
 use crate::catalog::{GcStats, PruneStep};
 use crate::locks::{LockClass, WORK_BOUND};
-use crate::sync::Ordering;
 use crate::table::Gc;
+use nexdb_base::sync::Ordering;
 
 use super::LsmAuthority;
 
@@ -287,7 +287,7 @@ impl LsmAuthority {
     /// **Tests:** the retained log's cap.
     #[cfg(all(test, not(loom)))]
     pub(crate) fn with_retained_cap(self, cap: usize) -> Self {
-        *crate::sync::lock(&self.retained) = RetainedLog::new(cap);
+        *nexdb_base::sync::lock(&self.retained) = RetainedLog::new(cap);
         self
     }
 }
@@ -399,6 +399,6 @@ impl Gc for LsmAuthority {
 impl LsmAuthority {
     /// Retained-log entries (tests).
     pub(crate) fn retained_len(&self) -> usize {
-        crate::sync::lock(&self.retained).len()
+        nexdb_base::sync::lock(&self.retained).len()
     }
 }

@@ -7,7 +7,7 @@ use nexdb_lsm::memtable::{DeltaRoot, DeltaWriter};
 use nexdb_lsm::{KeyLogRoot, KeyLogWriter, Mem, Tree, Version};
 
 use crate::locks::LockClass;
-use crate::sync::Ordering;
+use nexdb_base::sync::Ordering;
 
 #[cfg(doc)]
 use super::LsmEnv;
@@ -116,7 +116,7 @@ impl Sources<MemRoot, Frozen, Version> {
     /// The column scan's input from a loaded root (an associated function: the loom switch's
     /// `Arc` is not a receiver type): the root itself as the hold, the memtables' row roots in
     /// the order the scan reads them (active, then frozen newest first) and the version.
-    pub(super) fn column_scan_input(root: crate::sync::Arc<Self>) -> ColumnScanInput {
+    pub(super) fn column_scan_input(root: nexdb_base::sync::Arc<Self>) -> ColumnScanInput {
         ColumnScanInput::new(root, |root| {
             let mems = std::iter::once(root.mem.rows.clone())
                 .chain(root.frozen.iter().map(|f| f.mem.rows.clone()))
@@ -153,7 +153,7 @@ pub(crate) struct MemMerge {
 }
 
 impl LsmAuthority {
-    pub(super) fn load(&self) -> crate::sync::Arc<LsmRoot> {
+    pub(super) fn load(&self) -> nexdb_base::sync::Arc<LsmRoot> {
         self.publisher.load(&self.locks)
     }
 

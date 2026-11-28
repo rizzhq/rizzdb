@@ -27,7 +27,7 @@ use crate::locks::{LockStats, WaitHistogram};
 use crate::repr::RepId;
 use crate::root::RepControl;
 #[cfg(test)]
-use crate::sync::Ordering;
+use nexdb_base::sync::Ordering;
 
 /// The single writer of one attached synchronous representation (Phase 11 spec, "Single-writer
 /// rule"): it changes the representation's published state only under the commit mutex.
@@ -404,7 +404,7 @@ pub(crate) mod testing {
     use crate::locks::{LockClass, LockStats};
     use crate::repr::RepId;
     use crate::root::{HasLower, RepControl, RepShared, Root};
-    use crate::sync::Arc;
+    use nexdb_base::sync::Arc;
 
     /// A published log root: the table's rows (column 0) at `lower`, then every mutation
     /// above it as `(commit_ts, row sequence, value or None for a delete)`.
@@ -864,7 +864,7 @@ mod loom_tests {
 
     use super::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use super::*;
-    use crate::sync::{Arc, AtomicU64};
+    use nexdb_base::sync::{Arc, AtomicU64};
 
     const T: TableId = TableId::ZERO;
 

@@ -10,7 +10,7 @@ use nexdb_lsm::{FlushJob, KeyLogRoot, Origin, RunOptions, Tree, TreeActivity};
 
 use crate::clock::MonoTime;
 use crate::locks::rank;
-use crate::sync::Ordering;
+use nexdb_base::sync::Ordering;
 
 use super::{LsmAuthority, LsmRoot, std_lock};
 

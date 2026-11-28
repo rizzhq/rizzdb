@@ -62,8 +62,8 @@ fn index_def(i: IndexId) -> IndexDef {
 
 /// Index `i`'s shared state as the engine registers it (Phase 29c, B18: no engine; the engine
 /// tests pin that the two agree).
-pub(super) fn shared(i: IndexId) -> crate::sync::Arc<crate::index::IndexShared> {
-    crate::sync::Arc::new(crate::index::IndexShared::new(
+pub(super) fn shared(i: IndexId) -> nexdb_base::sync::Arc<crate::index::IndexShared> {
+    nexdb_base::sync::Arc::new(crate::index::IndexShared::new(
         index_def(i),
         vec![Value::Null],
     ))
@@ -1144,7 +1144,7 @@ fn two_position_files_and_their_rules() {
     );
     assert_eq!(loaded.positions[1].values.len(), 2);
     let shared = || {
-        crate::sync::Arc::new(crate::index::IndexShared::new(
+        nexdb_base::sync::Arc::new(crate::index::IndexShared::new(
             expect.def.clone(),
             vec![Value::Null, Value::Null],
         ))

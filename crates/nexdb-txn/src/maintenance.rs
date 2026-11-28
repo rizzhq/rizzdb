@@ -4,8 +4,8 @@
 use nexdb_core::{IndexId, TableId, Timestamp};
 
 use crate::locks::ranked;
-use crate::sync::Ordering;
 use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, root};
+use nexdb_base::sync::Ordering;
 
 impl EngineInner {
     /// One maintenance round without an executor: advances every index (Phase 5), each under

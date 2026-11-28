@@ -9,7 +9,7 @@
 
 use crate::cell::RootCell;
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::sync::Mutex;
+use nexdb_base::sync::Mutex;
 
 /// A frozen memtable's identity (the flush install's check).
 pub(crate) trait Tokened {
@@ -46,13 +46,13 @@ pub(crate) struct Publisher<M, F, V> {
 impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
     pub fn new(root: Sources<M, F, V>) -> Self {
         Self {
-            root: RootCell::new(LockClass::Lsm, crate::sync::Arc::new(root)),
+            root: RootCell::new(LockClass::Lsm, nexdb_base::sync::Arc::new(root)),
             install: Mutex::new(()),
         }
     }
 
     /// The published root (one clone under the root cell).
-    pub fn load(&self, locks: &LockStats) -> crate::sync::Arc<Sources<M, F, V>> {
+    pub fn load(&self, locks: &LockStats) -> nexdb_base::sync::Arc<Sources<M, F, V>> {
         self.root.load(locks)
     }
 
@@ -65,7 +65,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         locks: &LockStats,
         mem: M,
         frozen: Option<std::sync::Arc<F>>,
-    ) -> crate::sync::Arc<Sources<M, F, V>> {
+    ) -> nexdb_base::sync::Arc<Sources<M, F, V>> {
         let mut guard = locks.lock(&self.install, LockClass::Lsm);
         let cur = self.root.load(locks);
         let list: std::sync::Arc<[std::sync::Arc<F>]> = match frozen {
@@ -84,7 +84,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
             version: cur.version.clone(),
             uninstalled: cur.uninstalled,
         };
-        let old = self.root.swap(locks, crate::sync::Arc::new(next));
+        let old = self.root.swap(locks, nexdb_base::sync::Arc::new(next));
         drop(guard);
         drop(cur);
         old
@@ -99,7 +99,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         locks: &LockStats,
         mem: M,
         version: impl FnOnce(&V) -> V,
-    ) -> crate::sync::Arc<Sources<M, F, V>> {
+    ) -> nexdb_base::sync::Arc<Sources<M, F, V>> {
         let guard = locks.lock(&self.install, LockClass::Lsm);
         let cur = self.root.load(locks);
         let next = Sources {
@@ -108,7 +108,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
             version: std::sync::Arc::new(version(&cur.version)),
             uninstalled: cur.uninstalled,
         };
-        let old = self.root.swap(locks, crate::sync::Arc::new(next));
+        let old = self.root.swap(locks, nexdb_base::sync::Arc::new(next));
         drop(guard);
         drop(cur);
         old
@@ -125,7 +125,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         version: V,
         remove: Option<u64>,
         uninstalled: usize,
-    ) -> crate::sync::Arc<Sources<M, F, V>> {
+    ) -> nexdb_base::sync::Arc<Sources<M, F, V>> {
         self.swap_version_with(locks, |_| version, remove, uninstalled)
     }
 
@@ -139,7 +139,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
         version: impl FnOnce(&V) -> V,
         remove: Option<u64>,
         uninstalled: usize,
-    ) -> crate::sync::Arc<Sources<M, F, V>> {
+    ) -> nexdb_base::sync::Arc<Sources<M, F, V>> {
         let mut guard = locks.lock(&self.install, LockClass::Lsm);
         let cur = self.root.load(locks);
         let frozen: std::sync::Arc<[std::sync::Arc<F>]> = match remove {
@@ -158,7 +158,7 @@ impl<M: Clone, F: Tokened, V> Publisher<M, F, V> {
             version: std::sync::Arc::new(version(&cur.version)),
             uninstalled,
         };
-        let old = self.root.swap(locks, crate::sync::Arc::new(next));
+        let old = self.root.swap(locks, nexdb_base::sync::Arc::new(next));
         drop(guard);
         drop(cur);
         old

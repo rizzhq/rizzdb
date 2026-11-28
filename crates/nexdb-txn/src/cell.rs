@@ -2,7 +2,7 @@
 //! reclamation): a mutex held only to clone or swap an `Arc`.
 
 use crate::locks::{LockClass, LockStats};
-use crate::sync::{Arc, Mutex};
+use nexdb_base::sync::{Arc, Mutex};
 
 /// One published root: a mutex held only to clone or swap the `Arc` (ADR 0016 reclamation;
 /// RFC question 5). A leaf lock, timed as its class; it reports no work (O(1)).

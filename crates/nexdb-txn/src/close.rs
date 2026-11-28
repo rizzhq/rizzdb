@@ -25,7 +25,7 @@ use nexdb_core::{Error, Result};
 
 use crate::locks;
 use crate::locks::{RankGuard, ranked};
-use crate::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
+use nexdb_base::sync::{AtomicBool, Ordering, RwLock, RwLockReadGuard, read, write};
 
 /// Per engine whose gate this thread holds (its `CloseState`'s address), how many of its entry
 /// points the thread is inside; an engine with none has no entry. Short: a thread is inside at

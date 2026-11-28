@@ -38,9 +38,9 @@ use crate::executor::Step;
 use crate::locks::WaitHistogram;
 use crate::locks::ranked;
 use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
-use crate::sync::{Condvar, Mutex};
 use crate::table::{LsmStorage, Table};
 use crate::{EngineInner, locks};
+use nexdb_base::sync::{Condvar, Mutex};
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
 
@@ -59,12 +59,12 @@ pub(crate) struct StorageProgress {
 impl StorageProgress {
     /// The current generation (read before checking a condition).
     pub fn generation(&self) -> u64 {
-        *crate::sync::lock(&self.generation)
+        *nexdb_base::sync::lock(&self.generation)
     }
 
     /// Advances the generation and wakes every waiter.
     pub fn bump(&self) {
-        let mut g = crate::sync::lock(&self.generation);
+        let mut g = nexdb_base::sync::lock(&self.generation);
         *g = g.wrapping_add(1);
         self.changed.notify_all();
     }
@@ -72,7 +72,7 @@ impl StorageProgress {
     /// Sleeps while the generation is still `seen`: until a bump, or at most `slice` of real
     /// time (under loom: until a bump).
     pub fn wait_unchanged(&self, seen: u64, slice: Duration) {
-        let g = crate::sync::lock(&self.generation);
+        let g = nexdb_base::sync::lock(&self.generation);
         if *g != seen {
             return;
         }
@@ -957,7 +957,7 @@ mod loom_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::StorageProgress;
-    use crate::sync::{Arc, AtomicBool, Ordering};
+    use nexdb_base::sync::{Arc, AtomicBool, Ordering};
 
     fn stall_wakeup(with_generation: bool) {
         loom::model(move || {
@@ -987,7 +987,7 @@ mod loom_tests {
                     if !stalled.load(Ordering::Acquire) {
                         break;
                     }
-                    let g = crate::sync::lock(&progress.generation);
+                    let g = nexdb_base::sync::lock(&progress.generation);
                     assert_eq!(*g, seen, "lost wake-up");
                     drop(progress.changed.wait(g).unwrap());
                 }

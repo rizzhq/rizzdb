@@ -994,7 +994,7 @@ pub fn check_derived_files_with(
                 }
                 let values = loaded.positions.iter().map(|p| p.values.len()).sum();
                 crate::index::LoadedIndexWriter::from_loaded(
-                    crate::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
+                    nexdb_base::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
                     std::sync::Arc::default(),
                     expect.max_codes,
                     loaded,

@@ -3,8 +3,8 @@ use crate::catalog::{CatalogEntry, CatalogSnapshot};
 use crate::reference::RefAuthority;
 use crate::repr::RepId;
 use crate::root::Lifecycle;
-use crate::sync::{AtomicU64, Mutex, lock};
 use crate::synchronous::{SyncReps, SyncStats};
+use nexdb_base::sync::{AtomicU64, Mutex, lock};
 use nexdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, TableDef, TxnId};
 use nexdb_log::CommitRecord;
 

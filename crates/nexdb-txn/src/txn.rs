@@ -18,7 +18,7 @@ use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
 use crate::table::{ApplySink, Projection, Table, TableReader};
 
-use crate::sync::Ordering;
+use nexdb_base::sync::Ordering;
 
 /// Net effect of a transaction's writes to one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub struct Txn<'e> {
     durability: Durability,
     /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
     /// "Catalog snapshot"): every catalog read of the transaction uses it, without a lock.
-    pub(crate) catalog: crate::sync::Arc<CatalogSnapshot>,
+    pub(crate) catalog: nexdb_base::sync::Arc<CatalogSnapshot>,
     /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
     indexes: crate::ordered::TxnIndexes,
     /// The engine (Phase 26: borrowed or shared, ADR 0039). Declared last, so an owned
@@ -212,7 +212,7 @@ struct Prepared {
 /// Runs inside the commit section (the only place the table is pruned).
 pub(crate) fn prune_then_check_liveness(
     conflicts: &mut crate::conflict::ConflictTable,
-    conflict_horizon: &crate::sync::AtomicU64,
+    conflict_horizon: &nexdb_base::sync::AtomicU64,
     budget: usize,
     live: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -1958,8 +1958,8 @@ mod loom_tests {
     use crate::conflict::ConflictTable;
     use crate::reference::RefAuthority;
     use crate::registry::SnapshotRegistry;
-    use crate::sync::{AtomicU64, Mutex};
     use crate::table::Gc;
+    use nexdb_base::sync::{AtomicU64, Mutex};
     use nexdb_core::{ColumnDef, DataType, TableDef};
     use std::time::Duration;
 

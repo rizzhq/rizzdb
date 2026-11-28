@@ -24,13 +24,13 @@ use crate::authority::{
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::sync::{AtomicU64, Ordering, RwLock};
 #[cfg(feature = "testing")]
 use crate::table::latest_rows;
 use crate::table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
     TableReader,
 };
+use nexdb_base::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Version {
@@ -409,7 +409,7 @@ impl RefAuthority {
     /// its rows are loaded ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
     pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
         {
-            let mut v = crate::sync::write(&self.versions);
+            let mut v = nexdb_base::sync::write(&self.versions);
             v.lower = replay_from;
             v.applied_through = replay_from;
         }
@@ -459,7 +459,7 @@ impl RefAuthority {
     /// `Txn::prepare` computes from the transaction's reads).
     pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
         let prevs: Vec<Option<(u32, nexdb_core::Key)>> = {
-            let v = crate::sync::read(&self.versions);
+            let v = nexdb_base::sync::read(&self.versions);
             mutations
                 .iter()
                 .map(|m| {
@@ -510,7 +510,7 @@ impl RefAuthority {
         BTreeMap<RowId, VecDeque<Version>>,
         BTreeMap<Key, BTreeSet<RowId>>,
     ) {
-        let v = crate::sync::read(&self.versions);
+        let v = nexdb_base::sync::read(&self.versions);
         (v.rows.clone(), v.keys.clone())
     }
 }
@@ -1222,7 +1222,7 @@ mod tests {
 
     /// The number of versions, counted by walking every chain.
     fn versions_walked(a: &RefAuthority) -> usize {
-        crate::sync::read(&a.versions)
+        nexdb_base::sync::read(&a.versions)
             .rows
             .values()
             .map(VecDeque::len)

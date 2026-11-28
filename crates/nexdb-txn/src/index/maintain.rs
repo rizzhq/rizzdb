@@ -7,8 +7,8 @@ use crate::EngineInner;
 use crate::handover::SyncBuild;
 use crate::repr::RepId;
 use crate::root::{Lifecycle, RepControl, Root};
-use crate::sync::{Arc, Ordering, read};
 use crate::synchronous::{Episode, SyncWriter};
+use nexdb_base::sync::{Arc, Ordering, read};
 
 #[cfg(feature = "testing")]
 use super::BatchHook;

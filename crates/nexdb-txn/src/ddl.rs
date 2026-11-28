@@ -8,8 +8,8 @@ use nexdb_log::{CatalogChange, CatalogRecord, Record};
 
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry};
 use crate::open::lsm_unsupported;
-use crate::sync::{Arc, Ordering, write};
 use crate::{EngineInner, RepId, RowStorage, anatomy, index};
+use nexdb_base::sync::{Arc, Ordering, write};
 
 impl EngineInner {
     /// Whether `TestHooks::columnar_tables` names table `name` (the columnar test authority's

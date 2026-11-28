@@ -54,7 +54,6 @@ mod root;
 mod stats;
 mod storage;
 mod stream;
-mod sync;
 mod synchronous;
 mod table;
 #[cfg(feature = "testing")]
@@ -121,7 +120,7 @@ pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 
 use crate::catalog::CatalogSnapshot;
-use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering};
+use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
 pub(crate) struct CommitSection {
     /// The WAL writer and the row-free meta state (Phase 10 item 6b: no row mirror).

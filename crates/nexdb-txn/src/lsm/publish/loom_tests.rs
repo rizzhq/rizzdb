@@ -12,7 +12,7 @@ use nexdb_core::Timestamp;
 use super::{Publisher, Sources, Tokened};
 use crate::locks::LockStats;
 use crate::loom_read_guard::{Guarded, exact_or_too_old};
-use crate::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
+use nexdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
 
 #[derive(Clone, Debug, Default)]
 struct Mem(Vec<u64>);

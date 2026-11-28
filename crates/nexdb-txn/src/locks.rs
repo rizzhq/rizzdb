@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-use crate::sync::{
+use nexdb_base::sync::{
     Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, lock, read, write,
 };
 
@@ -584,7 +584,7 @@ impl LockStats {
         }
     }
 
-    /// Read-locks `l` (ignoring poisoning, like [`crate::sync::read`]), timed as `class`.
+    /// Read-locks `l` (ignoring poisoning, like [`nexdb_base::sync::read`]), timed as `class`.
     #[doc(hidden)]
     pub fn read<'a, T>(
         &'a self,

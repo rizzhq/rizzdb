@@ -43,7 +43,7 @@ use roaring::RoaringBitmap;
 
 use crate::index::{IndexRoot, IndexShared, IndexStats, LoadedIndexWriter};
 use crate::pbitmap::PBitmap;
-use crate::sync::Arc;
+use nexdb_base::sync::Arc;
 
 /// Body bytes read per slice (as 13a's table reader).
 pub const READ_SLICE: usize = 1 << 20;

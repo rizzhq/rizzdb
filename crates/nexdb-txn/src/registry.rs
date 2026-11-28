@@ -15,7 +15,7 @@ use nexdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
+use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// Why the engine pins a snapshot for itself (ADR 0017: maintenance pins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

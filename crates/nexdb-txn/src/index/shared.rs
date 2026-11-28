@@ -9,7 +9,7 @@ use nexdb_core::{IndexDef, IndexId, Row, SnapshotInterval, Timestamp, Value};
 
 use crate::locks::{LockClass, LockStats};
 use crate::root::{HasLower, Lifecycle, RepShared, Root};
-use crate::sync::{Arc, RwLock};
+use nexdb_base::sync::{Arc, RwLock};
 
 use super::IndexRoot;
 #[cfg(doc)]

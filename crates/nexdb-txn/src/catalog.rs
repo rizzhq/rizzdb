@@ -28,8 +28,8 @@ use nexdb_log::recovery::OwnedPrev;
 use crate::authority::{Applied, Prev};
 use crate::cell::RootCell;
 use crate::locks::LockStats;
-use crate::sync::{AtomicU64, Ordering};
 use crate::table::Table;
+use nexdb_base::sync::{AtomicU64, Ordering};
 
 /// One DDL step.
 #[derive(Clone, Debug)]
@@ -451,10 +451,10 @@ pub(crate) fn publish(
 pub(crate) fn swap_for_ddl(
     locks: &LockStats,
     cell: &RootCell<CatalogSnapshot>,
-    section_catalog: &mut crate::sync::Arc<CatalogSnapshot>,
+    section_catalog: &mut nexdb_base::sync::Arc<CatalogSnapshot>,
     next: CatalogSnapshot,
-) -> crate::sync::Arc<CatalogSnapshot> {
-    let next = crate::sync::Arc::new(next);
+) -> nexdb_base::sync::Arc<CatalogSnapshot> {
+    let next = nexdb_base::sync::Arc::new(next);
     *section_catalog = next.clone();
     cell.swap(locks, next)
 }
@@ -662,10 +662,10 @@ mod loom_tests {
     }
 
     /// The engine's catalog cell holding `snapshot`.
-    fn cell(snapshot: CatalogSnapshot) -> crate::sync::Arc<RootCell<CatalogSnapshot>> {
-        crate::sync::Arc::new(RootCell::new(
+    fn cell(snapshot: CatalogSnapshot) -> nexdb_base::sync::Arc<RootCell<CatalogSnapshot>> {
+        nexdb_base::sync::Arc::new(RootCell::new(
             LockClass::Catalog,
-            crate::sync::Arc::new(snapshot),
+            nexdb_base::sync::Arc::new(snapshot),
         ))
     }
 
@@ -721,7 +721,7 @@ mod loom_tests {
         builder.preemption_bound = Some(3);
         builder.check(|| {
             let cell = cell(snapshot_with_tables(1));
-            let visible = crate::sync::Arc::new(AtomicU64::new(1));
+            let visible = nexdb_base::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 publish_2(&c1, &v1, &commit_2(&[0], 2), || ());
@@ -749,7 +749,7 @@ mod loom_tests {
             // Every table holds a row committed at 1: the untouched table's row is read at every
             // snapshot.
             let cell = cell(snapshot_with_rows(3, &[0, 1, 2]));
-            let visible = crate::sync::Arc::new(AtomicU64::new(1));
+            let visible = nexdb_base::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 publish_2(&c1, &v1, &commit_2(&[0, 1], 1), || ());
@@ -790,7 +790,7 @@ mod loom_tests {
         builder.check(|| {
             // Table 0 holds a row committed at 1, read at every snapshot.
             let cell = cell(snapshot_with_rows(1, &[0]));
-            let visible = crate::sync::Arc::new(AtomicU64::new(1));
+            let visible = nexdb_base::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 let locks = LockStats::default();
@@ -853,7 +853,7 @@ mod loom_tests {
             let snapshot = snapshot_with_tables(1);
             snapshot.apply_test_commit(&commit_2(&[0], 2));
             let cell = cell(snapshot);
-            let visible = crate::sync::Arc::new(AtomicU64::new(2));
+            let visible = nexdb_base::sync::Arc::new(AtomicU64::new(2));
             let table = cell
                 .load(&LockStats::default())
                 .table(TableId::ZERO)
@@ -901,7 +901,7 @@ mod loom_tests {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let visible = crate::sync::Arc::new(AtomicU64::new(1));
+            let visible = nexdb_base::sync::Arc::new(AtomicU64::new(1));
             let sub = std::sync::Arc::new(crate::stream::Subscription::new(4));
             let (v1, sub1) = (visible.clone(), sub.clone());
             let writer = loom::thread::spawn(move || {

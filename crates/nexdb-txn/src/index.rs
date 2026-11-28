@@ -50,12 +50,12 @@ use crate::repr::RepId;
 use crate::root::Lifecycle;
 #[cfg(test)]
 use crate::root::Root;
-#[cfg(test)]
-use crate::sync::{Arc, Ordering};
 #[cfg(any(doc, all(test, loom)))]
 use crate::synchronous::SyncWriter;
 #[cfg(doc)]
 use crate::txn::Txn;
+#[cfg(test)]
+use nexdb_base::sync::{Arc, Ordering};
 
 mod check;
 mod codes;
