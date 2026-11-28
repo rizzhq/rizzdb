@@ -14,11 +14,10 @@ use crate::repr::RepId;
 use crate::root::{Lifecycle, RepControl, Root};
 use crate::sync::Arc;
 use crate::synchronous::{Retired, SyncWriter, injection_point};
-use crate::table::TableReader;
 
 use super::{
-    IndexRoot, IndexShared, IndexStats, LatestValues, ValueCodes, bump, insert_bit, position_mut,
-    remove_bit,
+    IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, bump,
+    insert_bit, position_mut, remove_bit,
 };
 
 mod prune;
@@ -491,9 +490,9 @@ impl IndexWriter {
     ///
     /// Phase 24b: per position ([`Self::settle_position`]), then the index-wide `lower` and
     /// `rows`; the report sums the positions'.
-    pub(super) fn settle_loaded(
+    pub(super) fn settle_loaded<R: RowSource + ?Sized>(
         &mut self,
-        authority: &dyn TableReader,
+        authority: &R,
         visible_ts: Timestamp,
         work_batch: usize,
         path: SettlePath,
@@ -512,10 +511,10 @@ impl IndexWriter {
     }
 
     /// [`Self::settle_loaded`] at position `p` (its D, codes and latest values).
-    fn settle_position(
+    fn settle_position<R: RowSource + ?Sized>(
         &mut self,
         p: usize,
-        authority: &dyn TableReader,
+        authority: &R,
         visible_ts: Timestamp,
         work_batch: usize,
         path: SettlePath,
@@ -537,16 +536,11 @@ impl IndexWriter {
         let mut scan_chunks = 0;
         if scanned {
             let mut pending = unknown.iter().copied().peekable();
-            let mut cursor = authority.scan(
-                visible_ts,
-                crate::table::RowIdRange::all(),
-                crate::table::Projection::Rows,
-                None,
-            )?;
+            let mut cursor = authority.rows(visible_ts)?;
             while pending.peek().is_some() {
-                let chunk = cursor.next_chunk(work_batch.max(1))?;
+                let chunk = cursor.next_rows(work_batch.max(1))?;
                 scan_chunks += 1;
-                for (id, _, row) in &chunk.fetched.into_rows() {
+                for (id, _, row) in &chunk.rows {
                     while let Some(seq) = pending.next_if(|s| *s < id.sequence) {
                         self.positions[p].latest.set(seq, None); // not live at visible_ts
                     }
@@ -566,7 +560,7 @@ impl IndexWriter {
             }
         } else {
             for &seq in &unknown {
-                let row = authority.get(visible_ts, RowId::new(seq))?;
+                let row = authority.row(visible_ts, RowId::new(seq))?;
                 let code = match row {
                     Some(r) => Some(
                         self.positions[p]
@@ -827,9 +821,9 @@ impl LoadedIndexWriter {
     /// An authority read error, or `Unsupported` ("engine limit") when a value read would
     /// exceed the index's code limit (no panic, L3); the writer is dropped and the caller
     /// rebuilds the index (P3).
-    pub(crate) fn settle(
+    pub(crate) fn settle<R: RowSource + ?Sized>(
         mut self,
-        authority: &dyn TableReader,
+        authority: &R,
         visible_ts: Timestamp,
         work_batch: usize,
         path: SettlePath,

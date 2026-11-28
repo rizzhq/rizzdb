@@ -14,7 +14,7 @@ use crate::synchronous::{Episode, SyncWriter};
 use super::PruneHook;
 use super::{
     IndexShared, IndexStats, IndexWriter, PRUNE_INSTALL_CONTAINERS, PRUNE_TRIGGER_MIN, PruneCursor,
-    bump, keeps_of, select_batch,
+    RowChunks, RowSource, bump, keeps_of, select_batch,
 };
 
 /// The handover build of an index: bitmaps and the latest-value table from the authority at
@@ -63,15 +63,10 @@ impl SyncBuild for IndexBuild {
         // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
         // one chunk; no collected row set).
         engine.debug_assert_readable(tb);
-        let mut cursor = authority.scan(
-            tb,
-            crate::table::RowIdRange::all(),
-            crate::table::Projection::Rows,
-            None,
-        )?;
+        let mut cursor = RowSource::rows(&*authority, tb)?;
         loop {
-            let chunk = cursor.next_chunk(engine.work_batch())?;
-            for (id, _, row) in &chunk.fetched.into_rows() {
+            let chunk = cursor.next_rows(engine.work_batch())?;
+            for (id, _, row) in &chunk.rows {
                 // Phase 24b: one row read for every position (M5: their codes or bands).
                 writer.load(id.sequence, row);
                 bump(&self.stats.build_rows_read, 1);

@@ -66,6 +66,7 @@ mod maintain;
 mod read;
 mod root;
 mod shared;
+mod source;
 mod writer;
 
 #[cfg(feature = "testing")]
@@ -78,6 +79,7 @@ pub(crate) use maintain::*;
 pub(crate) use read::*;
 pub(crate) use root::*;
 pub use shared::*;
+pub use source::*;
 pub(crate) use writer::*;
 
 fn bump(counter: &AtomicUsize, n: usize) {
