@@ -51,7 +51,8 @@ loom::thread_local! {
 /// and set by `CheckedVfs` ([`rollover`], [`set_rollover`]); reset with the section flag
 /// (Phase 29c, B1: it lives beside the flag it is reset with, ADR 0041 decision 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Rollover {
+#[doc(hidden)]
+pub enum Rollover {
     /// No rollover in progress: a directory sync is flagged.
     Idle,
     /// A WAL segment was created (its header may be appended).
@@ -65,12 +66,14 @@ std::thread_local! {
 }
 
 /// This thread's rollover state.
-pub(crate) fn rollover() -> Rollover {
+#[doc(hidden)]
+pub fn rollover() -> Rollover {
     ROLLOVER.with(std::cell::Cell::get)
 }
 
 /// Sets this thread's rollover state.
-pub(crate) fn set_rollover(state: Rollover) {
+#[doc(hidden)]
+pub fn set_rollover(state: Rollover) {
     ROLLOVER.with(|c| c.set(state));
 }
 
@@ -84,7 +87,8 @@ fn reset_rollover() {
 /// Restores the thread's previous section state when dropped.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct SectionGuard {
+#[doc(hidden)]
+pub struct SectionGuard {
     previous: Section,
 }
 
@@ -107,20 +111,23 @@ fn enter(section: Section) -> SectionGuard {
 }
 
 /// Marks this thread as inside the commit section until the guard drops (all builds).
-pub(crate) fn enter_commit_section() -> SectionGuard {
+#[doc(hidden)]
+pub fn enter_commit_section() -> SectionGuard {
     enter(Section::Inside)
 }
 
 /// Marks this thread as running the debug cross-check inside the commit section: authority
 /// reads are allowed, holds still report no work.
-pub(crate) fn enter_cross_check() -> SectionGuard {
+#[doc(hidden)]
+pub fn enter_cross_check() -> SectionGuard {
     enter(Section::CrossCheck)
 }
 
 /// Whether this thread is inside the commit section (not in the cross-check). Authority read
 /// methods `debug_assert!` that it is not.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn in_commit_section() -> bool {
+pub fn in_commit_section() -> bool {
     SECTION.with(|s| s.get() == Section::Inside)
 }
 
@@ -189,7 +196,7 @@ std::thread_local! {
 /// loom). Dropped after the lock it stands for is released.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct RankGuard {
+pub struct RankGuard {
     #[cfg(all(debug_assertions, not(loom)))]
     rank: u8,
 }
@@ -198,7 +205,7 @@ pub(crate) struct RankGuard {
 /// the rank order: a rank below the highest held one, or an equal one other than
 /// [`rank::GATE`], [`rank::AUTHORITY`] and [`rank::LEAF`].
 #[inline]
-pub(crate) fn ranked(r: u8) -> RankGuard {
+pub fn ranked(r: u8) -> RankGuard {
     #[cfg(all(debug_assertions, not(loom)))]
     {
         HELD.with(|held| {
@@ -224,7 +231,7 @@ pub(crate) fn ranked(r: u8) -> RankGuard {
 
 /// Asserts (debug builds) that this thread holds no lock of a rank in `ranks` (the manifest
 /// mutex is taken with no commit, store or authority lock held, review 13a-8).
-pub(crate) fn assert_not_held(ranks: &[u8], what: &str) {
+pub fn assert_not_held(ranks: &[u8], what: &str) {
     #[cfg(all(debug_assertions, not(loom)))]
     HELD.with(|held| {
         let held = held.borrow();
@@ -310,7 +317,7 @@ fn stripe() -> usize {
 }
 
 /// The histogram bucket of a hold (or wait) time.
-pub(crate) fn bucket(d: Duration) -> usize {
+pub fn bucket(d: Duration) -> usize {
     let micros = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let b = 64 - micros.leading_zeros() as usize;
     b.min(BUCKETS - 1)
@@ -325,7 +332,7 @@ pub struct WaitHistogram {
 
 impl WaitHistogram {
     /// Records one duration.
-    pub(crate) fn record(&self, d: Duration) {
+    pub fn record(&self, d: Duration) {
         self.buckets[bucket(d)].fetch_add(1, Relaxed);
     }
 
@@ -578,7 +585,8 @@ impl LockStats {
     }
 
     /// Read-locks `l` (ignoring poisoning, like [`crate::sync::read`]), timed as `class`.
-    pub(crate) fn read<'a, T>(
+    #[doc(hidden)]
+    pub fn read<'a, T>(
         &'a self,
         l: &'a RwLock<T>,
         class: LockClass,
@@ -587,7 +595,8 @@ impl LockStats {
     }
 
     /// Write-locks `l` (ignoring poisoning), timed as `class`.
-    pub(crate) fn write<'a, T>(
+    #[doc(hidden)]
+    pub fn write<'a, T>(
         &'a self,
         l: &'a RwLock<T>,
         class: LockClass,
@@ -596,7 +605,8 @@ impl LockStats {
     }
 
     /// Locks `m` (ignoring poisoning), timed as `class`.
-    pub(crate) fn lock<'a, T>(
+    #[doc(hidden)]
+    pub fn lock<'a, T>(
         &'a self,
         m: &'a Mutex<T>,
         class: LockClass,
@@ -605,7 +615,8 @@ impl LockStats {
     }
 
     /// [`LockStats::lock`] ranked as `rank` instead of the class's rank.
-    pub(crate) fn lock_ranked<'a, T>(
+    #[doc(hidden)]
+    pub fn lock_ranked<'a, T>(
         &'a self,
         m: &'a Mutex<T>,
         class: LockClass,
@@ -616,7 +627,8 @@ impl LockStats {
 
     /// Locks a std mutex that reports poisoning (the commit mutex), timed as `class`; `None`
     /// if it is poisoned.
-    pub(crate) fn lock_std<'a, T>(
+    #[doc(hidden)]
+    pub fn lock_std<'a, T>(
         &'a self,
         m: &'a std::sync::Mutex<T>,
         class: LockClass,
@@ -644,7 +656,7 @@ impl LockStats {
 /// A lock guard that records its wait and hold time when dropped; the lock is released before
 /// the clock is read and the counters are written.
 #[derive(Debug)]
-pub(crate) struct Timed<'a, G> {
+pub struct Timed<'a, G> {
     /// Always `Some` until dropped.
     guard: Option<G>,
     /// The class counters, the wait and the acquisition time; `None` when not recording.
@@ -672,7 +684,7 @@ impl<'a, T> Timed<'a, MutexGuard<'a, T>> {
     /// included), and the re-acquisition starts a new hold whose wait is the time waited. The
     /// rank stays on this thread's stack (nothing else is taken while waiting).
     #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
-    pub(crate) fn wait(mut self, condvar: &Condvar) -> Self {
+    pub fn wait(mut self, condvar: &Condvar) -> Self {
         let guard = self.guard.take().expect("held until dropped");
         let stats = self.stats.take();
         let rank = self._rank.take();
