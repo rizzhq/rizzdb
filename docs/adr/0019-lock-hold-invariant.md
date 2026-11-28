@@ -125,3 +125,22 @@ The body above is unchanged. What it says that is no longer true:
 
 - The `Projection` hold class and the commit-section installs for the follower tail, tail seal and run merge are deleted with projections; the handover tail and the prune install remain (ADR 0035 decision 4).
 - Compaction steps are group steps for format-2 runs; segment builds are gone (noted below, Phase 25a).
+
+## Amendments (Phase 29c, 2026-11-28)
+
+### 2026-11-28, Phase 29c: the commit-section flag and the lock classes live in the foundation
+
+Written after the move it describes (`472a290`, Phase 29c item 5; the review of items 4–5
+found it missing, finding 2). The items this ADR's checks rest on left `nexdb-txn` for the
+foundation crate `nexdb-base` ([Phase 29c spec](../specs/phase-29c-index-crate.md), "The
+foundation move"; ADR 0041 decisions 1, 6 and 8), unchanged: the commit-section flag
+(`SECTION`, `SectionGuard`, `enter_commit_section`, `enter_cross_check`,
+`in_commit_section`) with the WAL-rollover state its guard resets, `LockClass`, the rank
+checks (`rank`, `ranked`, `assert_not_held`), `WORK_BOUND` and the lock statistics
+(`nexdb_base::locks`). The work bound, the hold classes and the debug checks are the same; only
+their crate changed. The flag's functions are `pub` there (they were `pub(crate)` in one
+crate) and `#[doc(hidden)]`: any crate that depends on the foundation could mark a thread as
+inside the commit section. The dependency lint of ADR 0041 decisions 2 and 7
+(`scripts/check-disallowed.sh`) keeps those crates to `nexdb-index` and `nexdb-txn`, and
+`nexdb_txn::locks` re-exports only `BUCKETS`, `LockClass`, `LockStats`, `LockStatsSnapshot`,
+`WORK_BOUND` and `rank`, so the engine's API does not carry the flag's functions.
