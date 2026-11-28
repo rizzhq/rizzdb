@@ -32,7 +32,7 @@ use crate::synchronous::{SyncStats, SyncWriter, with_injection};
 /// loaded writers (which hold them) and the engine's maps are the same objects; the engine
 /// start creates the states of representations created in the replayed tail.
 #[derive(Default)]
-pub(crate) struct RepStates {
+pub struct RepStates {
     pub indexes: BTreeMap<IndexId, Arc<IndexShared>>,
     /// The engine's `SyncStats`.
     pub sync_stats: std::sync::Arc<SyncStats>,
@@ -42,7 +42,7 @@ pub(crate) struct RepStates {
 
 /// What the engine start receives from recovery (Phase 14 recovery step 7).
 #[derive(Default)]
-pub(crate) struct Recovered {
+pub struct Recovered {
     pub states: RepStates,
     /// Loaded writers to attach (root → `Attached` → `applied = visible_ts`), each with its
     /// entry in the manifest now current (`replay_wal = 0`; the epoch is set at the attach).
@@ -56,7 +56,7 @@ pub(crate) struct Recovered {
 /// B11: built by recovery from `EngineConfig`'s accessors, so this module names no engine
 /// type).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LoadOptions {
+pub struct LoadOptions {
     /// Load kind 5 entries' files (`EngineConfig::test_load_representations`); off, every
     /// persisted representation is rebuilt.
     pub load: bool,
@@ -73,7 +73,7 @@ enum Writer {
 }
 
 /// One representation loaded from its kind 5 entry (recovery step 2).
-pub(crate) struct LoadedRep {
+pub struct LoadedRep {
     pub table: TableId,
     /// The entry's `replay_from`: only records above it are applied.
     pub replay_from: Timestamp,
@@ -85,7 +85,7 @@ pub(crate) struct LoadedRep {
 }
 
 /// A loaded writer after the end of replay, ready for the re-persist and the attach.
-pub(crate) struct Ready {
+pub struct Ready {
     pub key: RepKey,
     pub table: TableId,
     pub replay_from: Timestamp,
@@ -95,7 +95,7 @@ pub(crate) struct Ready {
 
 /// What the derived steps record for the report.
 #[derive(Default)]
-pub(crate) struct DerivedReport {
+pub struct DerivedReport {
     pub rebuilt: Vec<(RepKey, String)>,
     pub bytes_read: u64,
     pub settle_rows: u64,
@@ -118,7 +118,7 @@ fn nanos(start: std::time::Instant) -> u64 {
 /// entry whose file passes its checks (unless `load_representations` is off). Kind 4 entries,
 /// and entries whose load failed, are recorded in `report.rebuilt` with the reason (P3: a
 /// failed load never fails the open).
-pub(crate) fn load(
+pub fn load(
     plan: &RecoveryPlan,
     opts: &LoadOptions,
     vfs: &dyn Vfs,
@@ -246,7 +246,7 @@ fn load_one(
 
 /// The lowest `replay_from` of the loaded writers over `table`
 /// (`ReplayTarget::derived_replay_from`).
-pub(crate) fn derived_replay_from(
+pub fn derived_replay_from(
     loaded: &BTreeMap<RepKey, LoadedRep>,
     table: TableId,
 ) -> Option<Timestamp> {
@@ -258,7 +258,7 @@ pub(crate) fn derived_replay_from(
 }
 
 /// The [`RepId`] of a manifest key.
-pub(crate) fn rep_id(key: RepKey) -> RepId {
+pub fn rep_id(key: RepKey) -> RepId {
     let RepKey::Index(i) = key;
     RepId::Index(i)
 }
@@ -272,7 +272,7 @@ pub(crate) fn rep_id(key: RepKey) -> RepId {
 /// record's resolved patch after-images (all `None` for a record the tables do not replay); a
 /// writer that needs an image it does not get fails the record ("patch in derived replay")
 /// and is rebuilt.
-pub(crate) fn apply(
+pub fn apply(
     loaded: &mut BTreeMap<RepKey, LoadedRep>,
     record: &CommitRecord,
     images: &[Option<nexdb_core::Row>],
@@ -309,7 +309,7 @@ pub(crate) fn apply(
 /// table's is dropped (X8 after replay: reason "file check"); each index settles its
 /// loaded D against its table's authority (a read error or the code limit: reason "settle read
 /// error"). Returns the survivors.
-pub(crate) fn end_replay<R: RowSource + ?Sized>(
+pub fn end_replay<R: RowSource + ?Sized>(
     loaded: BTreeMap<RepKey, LoadedRep>,
     meta: &DurableMeta,
     authority: &dyn Fn(TableId) -> std::sync::Arc<R>,
@@ -368,7 +368,7 @@ pub(crate) fn end_replay<R: RowSource + ?Sized>(
 
 /// Records "created in the tail" for every representation of the recovered catalog that the
 /// chosen manifest has no entry for, and sorts the rebuilt list by key.
-pub(crate) fn finish_report(plan: &RecoveryPlan, meta: &DurableMeta, report: &mut DerivedReport) {
+pub fn finish_report(plan: &RecoveryPlan, meta: &DurableMeta, report: &mut DerivedReport) {
     let keys = meta.bitmap_indexes().map(|(&i, _)| RepKey::Index(i));
     for key in keys {
         if !plan.manifest.derived.contains_key(&key) {

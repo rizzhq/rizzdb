@@ -124,6 +124,7 @@ impl Subscription {
     }
 
     /// Whether the subscription fell behind and was dropped, or was cancelled.
+    #[inline]
     pub fn disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
     }
@@ -149,7 +150,7 @@ fn mutations_of(record: &Record) -> u64 {
 
 /// Pushes `record` to every subscription, dropping the disconnected and cancelled ones (the
 /// commit section's publication; also driven by the handover loom model).
-pub(crate) fn publish_to(
+pub fn publish_to(
     subscriptions: &mut Vec<std::sync::Arc<Subscription>>,
     record: &Record,
     images: &[Option<nexdb_core::Row>],

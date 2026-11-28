@@ -89,6 +89,7 @@ pub(crate) struct SectionGuard {
 }
 
 impl Drop for SectionGuard {
+    #[inline]
     fn drop(&mut self) {
         SECTION.with(|s| s.set(self.previous));
         #[cfg(not(loom))]
@@ -96,6 +97,7 @@ impl Drop for SectionGuard {
     }
 }
 
+#[inline]
 fn enter(section: Section) -> SectionGuard {
     #[cfg(not(loom))]
     reset_rollover();
@@ -117,11 +119,13 @@ pub(crate) fn enter_cross_check() -> SectionGuard {
 
 /// Whether this thread is inside the commit section (not in the cross-check). Authority read
 /// methods `debug_assert!` that it is not.
+#[inline]
 pub(crate) fn in_commit_section() -> bool {
     SECTION.with(|s| s.get() == Section::Inside)
 }
 
 /// Whether holds on this thread report work (outside the commit section).
+#[inline]
 fn reports_work() -> bool {
     SECTION.with(|s| s.get() == Section::Outside)
 }
@@ -163,6 +167,7 @@ pub mod rank {
 
 impl LockClass {
     /// The class's rank ([`rank`]).
+    #[inline]
     pub fn rank(self) -> u8 {
         match self {
             LockClass::Commit => rank::COMMIT,
@@ -192,6 +197,7 @@ pub(crate) struct RankGuard {
 /// Records that this thread takes a lock of rank `r`; panics (debug builds) if that breaks
 /// the rank order: a rank below the highest held one, or an equal one other than
 /// [`rank::GATE`], [`rank::AUTHORITY`] and [`rank::LEAF`].
+#[inline]
 pub(crate) fn ranked(r: u8) -> RankGuard {
     #[cfg(all(debug_assertions, not(loom)))]
     {
@@ -232,6 +238,7 @@ pub(crate) fn assert_not_held(ranks: &[u8], what: &str) {
 }
 
 impl Drop for RankGuard {
+    #[inline]
     fn drop(&mut self) {
         #[cfg(all(debug_assertions, not(loom)))]
         {
@@ -487,6 +494,7 @@ impl LockStats {
 
     /// Whether holds are recorded (`EngineConfig::lock_stats`, never under loom); the other
     /// measurement-only timings of the engine follow it.
+    #[inline]
     pub fn enabled(&self) -> bool {
         self.enabled
     }

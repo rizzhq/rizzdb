@@ -163,7 +163,7 @@ fn and_set(a: Set, b: &Candidates) -> Set {
 
 /// A validated request: per involved index its definition, per involved position its column
 /// and bands (Phase 29c, B13: built without the transaction).
-pub(crate) struct FacetPlan {
+pub struct FacetPlan {
     /// Every involved index (filters, selections, counts), once: one capture each.
     indexes: BTreeMap<IndexId, IndexDef>,
     /// Every involved position, once.
@@ -184,7 +184,7 @@ impl FacetPlan {
     /// # Errors
     ///
     /// As [`Txn::facet_counts_filtered`]'s validation, and `index_def`'s.
-    pub(crate) fn new(
+    pub fn new(
         table: &TableDef,
         r: &FacetRequest,
         index_def: &dyn Fn(IndexId) -> Result<IndexDef>,
@@ -293,7 +293,7 @@ impl FacetPlan {
 
     /// Review of items 6a–6c, L2 (debug builds): the caller of [`Txn::facet_candidates`]
     /// evaluates the conditions on the fetched `columns`, so they must be among them.
-    pub(crate) fn debug_assert_fetches_conditions(&self, r: &FacetRequest, columns: &[ColumnId]) {
+    pub fn debug_assert_fetches_conditions(&self, r: &FacetRequest, columns: &[ColumnId]) {
         debug_assert!(
             r.filters
                 .iter()
@@ -305,7 +305,7 @@ impl FacetPlan {
 
     /// Review of items 6a–6c, L3: the planner asks only valid requests (`what` names the
     /// estimate; a debug assertion); `None` for an invalid one.
-    pub(crate) fn of_estimate(plan: Result<Self>, what: &str) -> Option<Self> {
+    pub fn of_estimate(plan: Result<Self>, what: &str) -> Option<Self> {
         debug_assert!(plan.is_ok(), "{what}: {:?}", plan.as_ref().err());
         plan.ok()
     }
@@ -400,7 +400,7 @@ impl Txn<'_> {
 
 /// The sets of a validated request (spec "Filtered counts" steps 1–3), shared by the counts,
 /// the candidates and their estimates.
-pub(crate) struct FacetSets<'p> {
+pub struct FacetSets<'p> {
     plan: &'p FacetPlan,
     /// One root per involved index (Phase 24b: one capture for all its positions).
     roots: FacetRoots,
@@ -413,7 +413,7 @@ pub(crate) struct FacetSets<'p> {
 impl<'p> FacetSets<'p> {
     /// `F` and the selections' sets of `plan`'s request `r` from `roots`, one captured root per
     /// involved index (Phase 29c, B13: the transaction captures, the sets are built here).
-    pub(crate) fn new(plan: &'p FacetPlan, r: &FacetRequest, roots: FacetRoots) -> Self {
+    pub fn new(plan: &'p FacetPlan, r: &FacetRequest, roots: FacetRoots) -> Self {
         let cond = |s: &FacetSelect| {
             let root: &LiveRoot<IndexRoot> = &roots[&s.index];
             let position = root.position(usize::from(s.position));
@@ -471,16 +471,16 @@ impl<'p> FacetSets<'p> {
 
 /// The captured roots of a request, one per involved index (Phase 24b: one capture for all its
 /// positions).
-pub(crate) type FacetRoots = BTreeMap<IndexId, LiveRoot<IndexRoot>>;
+pub type FacetRoots = BTreeMap<IndexId, LiveRoot<IndexRoot>>;
 
 /// Phase 29c (B13): a row of the transaction's write set, as the algebra sees it: its id and
 /// its image (`None`: deleted).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OwnRow<'a> {
+pub struct OwnRow<'a> {
     /// The row.
-    pub(crate) id: RowId,
+    pub id: RowId,
     /// Its image in the write set (insert, update, patch); `None` for a delete.
-    pub(crate) row: Option<&'a Row>,
+    pub row: Option<&'a Row>,
 }
 
 /// `W`: the write set's rows.
@@ -493,7 +493,7 @@ fn own_set(own: &[OwnRow<'_>]) -> Candidates {
 }
 
 /// The write set's images (inserts, updates, patches), ascending: what a merge adds.
-pub(crate) fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
+pub fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
     own.iter()
         .filter_map(|own| own.row.map(|row| (own.id, row)))
         .collect()
@@ -507,7 +507,7 @@ pub(crate) fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
 /// # Errors
 ///
 /// `rows`' and the recheck read's.
-pub(crate) fn facet_counts<R: RowSource + ?Sized>(
+pub fn facet_counts<R: RowSource + ?Sized>(
     plan: &FacetPlan,
     sets: &FacetSets<'_>,
     r: &FacetRequest,
@@ -637,18 +637,18 @@ pub(crate) fn facet_counts<R: RowSource + ?Sized>(
 }
 
 /// Phase 29c (B13): what [`Txn::bitmap_scan`] returns, before the fetch from the store.
-pub(crate) struct ScanRows<'a> {
+pub struct ScanRows<'a> {
     /// The committed rows that meet every condition at the snapshot, outside the write set,
     /// ascending: the exact candidates and the rechecked dirty ones that passed.
-    pub(crate) ids: Vec<RowId>,
+    pub ids: Vec<RowId>,
     /// The write set's rows that meet every condition, ascending, with their images.
-    pub(crate) own: Vec<(RowId, &'a Row)>,
+    pub own: Vec<(RowId, &'a Row)>,
     /// The committed candidates (outside the write set).
-    pub(crate) committed: u64,
+    pub committed: u64,
     /// The dirty candidates rechecked.
-    pub(crate) rechecked: u64,
+    pub rechecked: u64,
     /// The rechecked candidates that met every condition.
-    pub(crate) passed: u64,
+    pub passed: u64,
 }
 
 /// Phase 29c (B13): the rows of `s` (the algebra of [`Txn::bitmap_scan`]) from its plan, its
@@ -660,7 +660,7 @@ pub(crate) struct ScanRows<'a> {
 /// # Errors
 ///
 /// `rows`' and the recheck read's.
-pub(crate) fn bitmap_scan<'a, R: RowSource + ?Sized>(
+pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
     plan: &FacetPlan,
     sets: &FacetSets<'_>,
     s: &BitmapScan,
@@ -717,7 +717,7 @@ pub(crate) fn bitmap_scan<'a, R: RowSource + ?Sized>(
 /// Phase 29c (B13): the committed candidates of `r` (the algebra of
 /// [`Txn::facet_candidates`]), the rows of `⋃_c E_c ∪ E_all` outside the write set (`own`),
 /// ascending; every row of the captured bitmaps when some `E` has no condition.
-pub(crate) fn facet_candidates(
+pub fn facet_candidates(
     plan: &FacetPlan,
     sets: &FacetSets<'_>,
     r: &FacetRequest,
@@ -737,11 +737,7 @@ pub(crate) fn facet_candidates(
 
 /// Phase 29c (B13): the estimate of [`Txn::bitmap_estimate`] from the captured roots and the
 /// write set's rows of the table (`own`); `None` for a scan without a condition.
-pub(crate) fn bitmap_estimate(
-    roots: &FacetRoots,
-    s: &BitmapScan,
-    own: &[OwnRow<'_>],
-) -> Option<Estimate> {
+pub fn bitmap_estimate(roots: &FacetRoots, s: &BitmapScan, own: &[OwnRow<'_>]) -> Option<Estimate> {
     let smallest = s.conds.iter().map(|c| cardinality(roots, c)).min()?;
     let own = own.len() as u64;
     Some(Estimate {
@@ -752,7 +748,7 @@ pub(crate) fn bitmap_estimate(
 
 /// Phase 29c (B13): the estimate of [`Txn::facet_candidates_estimate`] from its plan, the
 /// captured roots and the write set's rows of the table (`own`).
-pub(crate) fn facet_candidates_estimate(
+pub fn facet_candidates_estimate(
     plan: &FacetPlan,
     roots: &FacetRoots,
     r: &FacetRequest,

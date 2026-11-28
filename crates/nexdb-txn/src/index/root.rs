@@ -12,7 +12,7 @@ use super::IndexWriter;
 /// One position's state in a root (Phase 24b, ADR 0033 decision 2): its bitmaps, D and D's
 /// timestamp order, as one index's were before.
 #[derive(Clone, Default)]
-pub(crate) struct PositionRoot {
+pub struct PositionRoot {
     /// Code (value, or band of a banded position) → `RowId.sequence` of every row that may
     /// hold it at a covered snapshot (superset, ADR 0008).
     pub bitmaps: PMap<Value, PBitmap>,
@@ -32,7 +32,7 @@ impl PositionRoot {
     /// writer's interned value, which [`IndexWriter::tables_bytes`] counts (code review of
     /// item 5b, L3: it was counted twice). A string the index shares with rows held in memory
     /// (the reference authority's) is still counted, so the figure is an upper bound there.
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
         let bitmaps: usize = self.bitmaps.iter().map(|(_, b)| b.heap_bytes()).sum();
         self.bitmaps.node_bytes()
             + bitmaps
@@ -45,7 +45,7 @@ impl PositionRoot {
 /// (ADR 0033): one root for every position of the index, so a capture is one load; `lower`
 /// and `rows` are index-wide.
 #[derive(Clone)]
-pub(crate) struct IndexRoot {
+pub struct IndexRoot {
     /// The positions' states, in the definition's order (a `std` `Arc`: plain shared data,
     /// cloned on write by the writer, never a synchronization point).
     pub positions: std::sync::Arc<[PositionRoot]>,
@@ -64,7 +64,7 @@ impl Default for IndexRoot {
 
 impl IndexRoot {
     /// A root of `positions` empty positions at `lower`.
-    pub(crate) fn empty(positions: usize, lower: Timestamp) -> Self {
+    pub fn empty(positions: usize, lower: Timestamp) -> Self {
         Self {
             positions: (0..positions).map(|_| PositionRoot::default()).collect(),
             lower,
@@ -73,13 +73,14 @@ impl IndexRoot {
     }
 
     /// Position `p` (`p` below the definition's position count).
-    pub(crate) fn position(&self, p: usize) -> &PositionRoot {
+    #[inline]
+    pub fn position(&self, p: usize) -> &PositionRoot {
         &self.positions[p]
     }
 
     /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the positions
     /// slice's allocation and the sum of its positions' ([`PositionRoot::heap_bytes`]).
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
         self.positions.len() * std::mem::size_of::<PositionRoot>()
             + self
                 .positions
@@ -91,16 +92,13 @@ impl IndexRoot {
 
 /// Position `p` of `positions` for a write, cloned first if a published root shares it (each
 /// position's maps are persistent, so the clone is O(positions)).
-pub(crate) fn position_mut(
-    positions: &mut std::sync::Arc<[PositionRoot]>,
-    p: usize,
-) -> &mut PositionRoot {
+pub fn position_mut(positions: &mut std::sync::Arc<[PositionRoot]>, p: usize) -> &mut PositionRoot {
     &mut std::sync::Arc::make_mut(positions)[p]
 }
 
 /// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
 /// Returns the containers copied and whether the bit was absent.
-pub(super) fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
+pub fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
     if bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
         return (0, false);
     }

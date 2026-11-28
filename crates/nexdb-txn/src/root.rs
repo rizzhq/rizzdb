@@ -161,6 +161,7 @@ impl RepControl {
     }
 
     /// The current lifecycle (Acquire).
+    #[inline]
     pub fn lifecycle(&self) -> Lifecycle {
         Lifecycle::from_u8(self.lifecycle.load(Ordering::Acquire))
     }
@@ -184,6 +185,7 @@ impl RepControl {
 
     /// The last commit the writer applied, at attach the attach point (Acquire): the
     /// catch-up position (Phase 21: not a read bound).
+    #[inline]
     pub fn applied(&self) -> Timestamp {
         Timestamp::new(self.applied.load(Ordering::Acquire))
     }
@@ -194,16 +196,19 @@ impl RepControl {
     }
 
     /// The current epoch.
+    #[inline]
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
 
     /// Failed attempts since the last attach.
+    #[inline]
     pub fn rebuilds(&self) -> u32 {
         self.rebuilds.load(Ordering::Acquire)
     }
 
     /// The backoff deadline of the next attempt.
+    #[inline]
     pub fn retry_at(&self) -> MonoTime {
         MonoTime(self.retry_at.load(Ordering::Acquire))
     }
