@@ -13,7 +13,6 @@
 //! (debug builds) that the commit section never calls them (Phase 10 spec, "Key uniqueness
 //! outside the commit section").
 
-use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -314,18 +313,18 @@ pub(crate) fn bucket(d: Duration) -> usize {
 /// statistics).
 #[derive(Debug, Default)]
 pub struct WaitHistogram {
-    buckets: [StdAtomicU64; crate::locks::BUCKETS],
+    buckets: [AtomicU64; BUCKETS],
 }
 
 impl WaitHistogram {
     /// Records one duration.
-    pub(crate) fn record(&self, d: std::time::Duration) {
-        self.buckets[crate::locks::bucket(d)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn record(&self, d: Duration) {
+        self.buckets[bucket(d)].fetch_add(1, Relaxed);
     }
 
     /// The counts per bucket.
-    pub fn counts(&self) -> [u64; crate::locks::BUCKETS] {
-        std::array::from_fn(|i| self.buckets[i].load(std::sync::atomic::Ordering::Relaxed))
+    pub fn counts(&self) -> [u64; BUCKETS] {
+        std::array::from_fn(|i| self.buckets[i].load(Relaxed))
     }
 }
 

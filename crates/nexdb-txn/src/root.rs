@@ -23,7 +23,7 @@ use crate::locks::{LockClass, LockStats};
 use crate::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Phase 29c (B2): moved to `cell.rs`; the path is kept for the engine's callers.
-pub(crate) use crate::cell::RootCell;
+use crate::cell::RootCell;
 
 /// An asynchronous representation, the unit of maintenance (Phase 10 spec, F4: one task per
 /// representation). Phase 25b (ADR 0035 decision 4): bitmap indexes are the only synchronous

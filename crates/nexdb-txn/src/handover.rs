@@ -1221,7 +1221,7 @@ mod loom_tests {
                 &LockStats::default(),
                 &SyncStats::default(),
             );
-            crate::publish_to(&mut section.subscriptions, &record, &images);
+            crate::stream::publish_to(&mut section.subscriptions, &record, &images);
             self.visible.store(ts, Ordering::Release);
         }
     }

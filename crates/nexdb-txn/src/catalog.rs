@@ -26,8 +26,8 @@ use nexdb_log::RowMutation;
 use nexdb_log::recovery::OwnedPrev;
 
 use crate::authority::{Applied, Prev};
+use crate::cell::RootCell;
 use crate::locks::LockStats;
-use crate::root::RootCell;
 use crate::sync::{AtomicU64, Ordering};
 use crate::table::Table;
 

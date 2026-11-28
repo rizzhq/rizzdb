@@ -8,7 +8,6 @@ use nexdb_core::Row;
 use nexdb_log::Record;
 
 use crate::locks::{LockClass, LockStats, Timed};
-use crate::stream;
 use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// A published commit as the commit stream carries it (Phase 22, "Patch after-images, live"):
@@ -158,7 +157,7 @@ pub(crate) fn publish_to(
     if subscriptions.is_empty() {
         return;
     }
-    let record = std::sync::Arc::new(stream::Published {
+    let record = Arc::new(Published {
         record: record.clone(),
         images: images.to_vec(),
     });

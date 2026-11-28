@@ -121,7 +121,6 @@ pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 pub const BUILT_WITH_TESTING: bool = cfg!(feature = "testing");
 
 use crate::catalog::CatalogSnapshot;
-use crate::stream::publish_to;
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
 pub(crate) struct CommitSection {
@@ -166,7 +165,7 @@ impl CommitSection {
 impl CommitSection {
     /// Pushes a published record to every subscription; a full queue disconnects it.
     pub fn publish(&mut self, record: &Record, images: &[Option<nexdb_core::Row>]) {
-        publish_to(&mut self.subscriptions, record, images);
+        stream::publish_to(&mut self.subscriptions, record, images);
     }
 }
 
@@ -499,7 +498,7 @@ pub struct EngineInner {
     pub(crate) version_horizon: AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
-    pub(crate) catalog: root::RootCell<CatalogSnapshot>,
+    pub(crate) catalog: cell::RootCell<CatalogSnapshot>,
     /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
@@ -718,7 +717,7 @@ impl EngineInner {
         );
         // Only an authority (or publication) failure poisons; representation applies catch
         // their own unwinds (ADR 0016).
-        let _poison = crate::synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = PoisonOnUnwind(&self.poisoned);
         // Touched-only (ADR 0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         catalog::publish(
             &self.visible_ts,

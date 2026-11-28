@@ -9,7 +9,7 @@ use nexdb_log::{CatalogChange, CatalogRecord, Record};
 use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry};
 use crate::open::lsm_unsupported;
 use crate::sync::{Arc, Ordering, write};
-use crate::{EngineInner, RepId, RowStorage, anatomy, index, synchronous};
+use crate::{EngineInner, RepId, RowStorage, anatomy, index};
 
 impl EngineInner {
     /// Whether `TestHooks::columnar_tables` names table `name` (the columnar test authority's
@@ -152,7 +152,7 @@ impl EngineInner {
         if let Some(storage) = table.storage() {
             storage.start_storage();
         }
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
         let previous = self.publish_ddl(
             &mut section,
             commit_ts,
@@ -278,7 +278,7 @@ impl EngineInner {
         });
         self.ddl_append(&mut section, &record, "alter_table")?;
         section.push_history(&record);
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
         let published = def.clone();
         let previous = self.publish_ddl(
             &mut section,
@@ -386,7 +386,7 @@ impl EngineInner {
         section.push_history(&record);
         let id = def.id;
         let shared = index::IndexShared::new(def.clone(), default);
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
         let previous = self.publish_ddl(
             &mut section,
             commit_ts,
@@ -546,7 +546,7 @@ impl EngineInner {
         }
         self.ddl_append(&mut section, &create, "create_ordered_index")?;
         section.push_history(&create);
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
         if let Err(e) = handle.sink.index_added(&def, &table_def, commit_ts) {
             // Unreachable for a storage that supports ordered indexes; the record is in the
             // log, so the engine cannot go on without the index.
@@ -614,7 +614,7 @@ impl EngineInner {
         });
         self.ddl_append(&mut section, &ready, "index_ready")?;
         section.push_history(&ready);
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
         let previous = self.publish_ddl(
             &mut section,
             ready_ts,
@@ -677,7 +677,7 @@ impl EngineInner {
         });
         self.ddl_append(&mut section, &record, "drop")?;
         section.push_history(&record);
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let _poison = crate::PoisonOnUnwind(&self.poisoned);
         if let Some(table) = &ordered {
             // Drained: no commit applies between the record and the detach.
             table.sink.index_dropped(i, commit_ts);
