@@ -2141,6 +2141,102 @@ fn unchanged_puts_leave_the_dirty_set_alone() {
     assert_eq!(e.index_unchanged_skips(IndexId::new(9)), None);
 }
 
+/// Review of item 2, finding 3: an install that changes the root leaves the old root in the
+/// synchronous set's retired list (the commit guard frees it after the mutex, ADR 0016
+/// amendment 6); the step never drops a `Retired` itself.
+#[test]
+fn the_install_step_leaves_the_old_root_in_the_set() {
+    let e = engine(1_024);
+    put(&e, 1, 0);
+    attach(&e);
+    put(&e, 1, 1); // dirty: bits 0 and 1
+    let s = shared(&e);
+    let horizon = e.visible_ts();
+    for t in e.tables() {
+        while t.gc.prune(horizon, 2).more {}
+    }
+    let batch = {
+        let root = s.rep.root.load(&e.locks);
+        let Root::Live(root) = &*root else {
+            panic!("attached");
+        };
+        select_batch(root, 0, horizon, &PruneCursor::default(), 8)
+    };
+    let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
+    let keeps = retained_keeps(&e, &s, horizon, &seqs, 8);
+    let mut guard = e.commit_section().unwrap();
+    assert!(guard.sync.retired.is_empty(), "a fresh section");
+    let outcome = install_step(
+        &mut guard.sync,
+        RepId::Index(I),
+        s.rep.epoch(),
+        &s,
+        0,
+        horizon,
+        &batch[..keeps.examined],
+        &keeps,
+        PruneCursor::default(),
+        8,
+        &e.locks,
+        &e.sync_stats,
+    );
+    let InstallOutcome::Installed { done, .. } = outcome else {
+        panic!("installed: {outcome:?}");
+    };
+    assert!(done.changed && done.pruned, "{done:?}");
+    assert!(
+        !guard.sync.retired.is_empty(),
+        "the old root waits in the set for the guard"
+    );
+    drop(guard);
+    assert_eq!(e.index_dirty_len(I), Some(0), "the settled row left D");
+}
+
+/// Review of item 2, finding 4: a rebuild requested between the batch selection and the
+/// install (from the prune hook) makes the install step find no writer of the index: the
+/// install is skipped (`prunes_skipped`), nothing is installed or counted as an install, and
+/// the pass returns at once.
+#[test]
+fn a_rebuild_before_the_install_skips_it() {
+    let e = engine(1_024);
+    put(&e, 1, 0);
+    attach(&e);
+    put(&e, 1, 1); // dirty: bits 0 and 1
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    e.set_index_prune_hook(
+        I,
+        Some(Box::new(move |e: &EngineInner, _: &[u64]| {
+            c.fetch_add(1, StdRelaxed);
+            e.request_rebuild(I);
+        })),
+    );
+    let installs = e.sync_stats.prune_installs.load(StdRelaxed);
+    let mut between = 0;
+    let pruned = {
+        let horizon = e.visible_ts();
+        for t in e.tables() {
+            while t.gc.prune(horizon, 2).more {}
+        }
+        e.prune_index(&shared(&e), horizon, &mut || between += 1)
+    };
+    assert!(!pruned);
+    assert_eq!(
+        calls.load(StdRelaxed),
+        1,
+        "one batch, then the pass returned"
+    );
+    assert_eq!(e.index_stats.prunes_skipped.load(StdRelaxed), 1);
+    assert_eq!(between, 0, "no install");
+    assert_eq!(e.sync_stats.prune_installs.load(StdRelaxed), installs);
+    assert_eq!(shared(&e).prune_installs[0].load(StdRelaxed), 0);
+    assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Registered));
+    e.set_index_prune_hook(I, None);
+    attach(&e); // rebuilt through the handover
+    check_superset(&e, e.visible_ts());
+    check_writer(&e);
+}
+
 /// A panic in a prune install (after it removed a bit from its private root) disconnects
 /// the index like a failed apply: the engine is not poisoned, the index has an empty root
 /// and its task rebuilds it exactly.
@@ -2192,7 +2288,19 @@ fn a_panic_in_a_prune_install_disconnects_the_index() {
     assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
     assert!(matches!(&*shared(&e).rep.root.load(&e.locks), Root::Empty));
     assert_eq!(e.sync_stats.disconnects.load(StdRelaxed), 1);
+    // Review of item 2, finding 2: the step retired the writer, so the next commit applies to
+    // no writer of the index and its root stays empty.
+    assert!(
+        e.commit_section()
+            .unwrap()
+            .sync
+            .get(RepId::Index(I))
+            .is_none(),
+        "the disconnected writer left the synchronous set"
+    );
     put(&e, 2, 2); // commits keep working
+    assert!(matches!(&*shared(&e).rep.root.load(&e.locks), Root::Empty));
+    assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
     assert_eq!(e.maintain(), crate::Step::Progress); // schedules the rebuild
     while shared(&e).rep.lifecycle() != Lifecycle::Attached {
         std::thread::yield_now(); // the 10 ms backoff on the system clock
