@@ -287,32 +287,32 @@ commit holds its test; the log shows the test failing on the parent.
 
 | # | Item | Triage line | Est. prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `ultra` review of `0766432` (done: no defect; log). Its test-adequacy findings: the reviewer's three tests (fused check abandoned after a gap; a G7 and a G12 violation at a dropped value; structural chunks at all widths) join `encoding/tests.rs`, each shown to kill its mutant (M13, M16, M21); a colscan case for a slice after a tombstone on the select path; the three `proptest!` blocks take `nexdb_seed::proptest_config()`; the docs name `select_i64` and the real condition of the select path; one of the two equivalent guards goes | 34 | 2 / 150 | — | Implemented | `ce5bc28` |
-| 2 | `create` and foreign files | 20 | 20 / 40 | — | Implemented | `c268f22` |
-| 3 | Parent-directory fsync | 29 | 15 / 25 | — | Implemented | `03d7648`, `86e5e70`, `9dbc373`, `8610575` |
-| 4 | Torn tail checked in `finish` | 30 | 5 / 30 | — | Implemented | `fc3a26a` |
-| 5 | Backup cleanup barrier | 22 | 8 / 100 | — | Implemented | `b145cf2` |
-| 6 | Stale `Plan` | 21 | 6 / 30 | — | Implemented | `853f29f` |
-| 7 | `Decimal` precision | 27 | 5 / 10 | — | Implemented | `51e81c4` |
-| 8 | `bitmap_positions` | 28 | 10 / 10 | — | Implemented | `17cfd08` |
-| 9 | Conflict-table budget (amended by row 110) | 24 | 10 / 30 | — | Implemented | `62ca9c6`, `0579f63` |
-| 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Implemented | `5376a22`, `f474b81` |
-| 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Implemented | `dd1b570`, `c304501` |
+| 1 | `ultra` review of `0766432` (done: no defect; log). Its test-adequacy findings: the reviewer's three tests (fused check abandoned after a gap; a G7 and a G12 violation at a dropped value; structural chunks at all widths) join `encoding/tests.rs`, each shown to kill its mutant (M13, M16, M21); a colscan case for a slice after a tombstone on the select path; the three `proptest!` blocks take `nexdb_seed::proptest_config()`; the docs name `select_i64` and the real condition of the select path; one of the two equivalent guards goes | 34 | 2 / 150 | — | Reviewed | `ce5bc28` |
+| 2 | `create` and foreign files | 20 | 20 / 40 | — | Reviewed | `c268f22` |
+| 3 | Parent-directory fsync | 29 | 15 / 25 | — | Reviewed | `03d7648`, `86e5e70`, `9dbc373`, `8610575` |
+| 4 | Torn tail checked in `finish` | 30 | 5 / 30 | — | Reviewed | `fc3a26a` |
+| 5 | Backup cleanup barrier | 22 | 8 / 100 | — | Reviewed | `b145cf2` |
+| 6 | Stale `Plan` | 21 | 6 / 30 | — | Reviewed | `853f29f` |
+| 7 | `Decimal` precision | 27 | 5 / 10 | — | Reviewed | `51e81c4` |
+| 8 | `bitmap_positions` | 28 | 10 / 10 | — | Reviewed | `17cfd08` |
+| 9 | Conflict-table budget (amended by row 110) | 24 | 10 / 30 | — | Reviewed | `62ca9c6`, `0579f63` |
+| 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Reviewed | `5376a22`, `f474b81` |
+| 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Reviewed | `dd1b570`, `c304501` |
 | 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Pending | |
-| 13 | Model `insert_as` | 31 | 1 / 15 | — | Implemented | `5d0480a` |
-| 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Implemented | `5eba859`, `1609352` |
-| 15 | Ordered-read recheck | 33 | 25 / 30 | — | Implemented | `2f3f082`, `d360a0f` |
-| 16 | Float equality cases | 35 | 0 / 40 | — | Implemented | `3df3f45` |
-| 17 | `backing_off` after overflow | (new, row 122's cause) | 3 / 40 | — | Implemented | `a210ca6`, `3f81530` |
-| 18 | `FaultyTable` forwarding | 124 | 35 / 40 | — | Implemented | `66bb2f5`, `c236459`, `c718bc5` |
-| 19 | Scan source order pinned | 125 | 2 / 20 | — | Implemented | `867af74`, `6a16fd4` |
-| 20 | Two-sided pushdown | 36 | 20 / 25 | — | Implemented | `03d9a29` |
-| 21 | Help-flush test | 123 | 0 / 4 | — | Implemented | `d346d09` |
-| 22 | Online-index facet test | 122 | 0 / 0 | 17 | Implemented | `c1413dd`, `b5d40e7` |
-| 23 | Paced-analytics test | 121 | 15 / 30 | — | Implemented (the skipped-slot count by scheduled time, row 111; 200 of 200 under load in debug and in release) | `07c0fa8`, `cca37b1`, `a4a5a2d` |
-| 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Implemented | `67d7457`, `3e95f6d` |
-| 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Implemented | `241666d`, `3bba67d` |
-| 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Implemented | `5f9a417` |
+| 13 | Model `insert_as` | 31 | 1 / 15 | — | Reviewed | `5d0480a` |
+| 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Reviewed | `5eba859`, `1609352` |
+| 15 | Ordered-read recheck | 33 | 25 / 30 | — | Reviewed | `2f3f082`, `d360a0f` |
+| 16 | Float equality cases | 35 | 0 / 40 | — | Reviewed | `3df3f45` |
+| 17 | `backing_off` after overflow | (new, row 122's cause) | 3 / 40 | — | Reviewed | `a210ca6`, `3f81530` |
+| 18 | `FaultyTable` forwarding | 124 | 35 / 40 | — | Reviewed | `66bb2f5`, `c236459`, `c718bc5` |
+| 19 | Scan source order pinned | 125 | 2 / 20 | — | Reviewed | `867af74`, `6a16fd4` |
+| 20 | Two-sided pushdown | 36 | 20 / 25 | — | Reviewed | `03d9a29` |
+| 21 | Help-flush test | 123 | 0 / 4 | — | Reviewed | `d346d09` |
+| 22 | Online-index facet test | 122 | 0 / 0 | 17 | Reviewed | `c1413dd`, `b5d40e7` |
+| 23 | Paced-analytics test | 121 | 15 / 30 | — | Reviewed (the skipped-slot count by scheduled time, row 111; 200 of 200 under load in debug and in release) | `07c0fa8`, `cca37b1`, `a4a5a2d` |
+| 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Reviewed | `67d7457`, `3e95f6d` |
+| 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Reviewed | `241666d`, `3bba67d` |
+| 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Reviewed | `5f9a417` |
 
 Expected net: about +240 production lines, +660 test lines.
 
@@ -340,4 +340,53 @@ proportional to its own size. `owed` stays as the table's count.
 
 ## Outcome and retro
 
-Filled in at phase close.
+Items 1–11 and 13–26 closed on 2026-11-28 (decision-log row 112). **Item 12 is open and the
+phase with it:** it depends on Phase 29c, which waits for the user. **Every claim rests on
+local checks only** (GitHub Actions still refuses jobs for billing).
+
+| Criterion | Verdict | Verified by |
+| --- | --- | --- |
+| 1 Every 30a row of the triage is closed | **Met except triage line 23 (item 12)** | The log names each item's test and quotes its failure on the parent commit; four independent reviews (batches A and C at `ultra`, B and D at `high`) reverted every fix against its test |
+| 2 The `ultra` review of `0766432` has run | Met | Item 1: no defect; its three test-adequacy findings are tests in `encoding/tests.rs` |
+| 3 No load-sensitive test fixed by a longer timeout; 200 of 200 under load | Met | Items 21–24, each 200 of 200 under 8 busy loops on 4 cores, in debug and in release (log); item 23 only after its skipped-slot count went by scheduled time (row 111) |
+| 4 The differentials run in `release` by one command | Met locally; **the CI job has never run** | `cargo nextest run --workspace --release --profile differentials` (114 tests) in `AGENTS.md` and `ci.yml`; in the gate below |
+| 5 No behaviour change beyond the items | Met | "Contract changes" plus the amendment of item 9; items 25 and 26 were added by rows 109 and 110 |
+
+**Full checks on `c922947`** (one run in a separate worktree, `--no-fail-fast`): format, both
+clippy runs, the lint script, the whole suite (1 390 of 1 390), doctest, the release
+differentials (114 of 114), release clippy, loom (43), both documentation builds,
+`check-bench-plain.sh`, the tiny-LSM run (1 390 of 1 390), the column-primary run (1 390 of
+1 390), the four single-crate checks, the script lint (shellcheck run) and a crash campaign
+(seeds 3500–3549, 300 of 300) passed.
+
+**Reviews.** 95 reverts and mutants across the four batches; every non-equivalent survivor
+has a test now, except `index_backfilled` removed alone (accepted, row 111). No blocking
+finding; three major ones, all fixed: a retry after a failed directory sync synced nothing
+(A1), item 9's budget (C1), item 15's panic where the contract is `SnapshotTooOld` (C3).
+
+**What differed from the design.**
+
+- **Two of the spec's own designs were wrong** and the reviews caught both: item 9's budget
+  `max(batch, owed)` pruned a whole backlog under the commit mutex (539 ms for a one-row
+  commit; amended, row 110), and the follow-up to item 3 removed a concurrent creator's
+  directory (replaced, row 111).
+- **Three items were added:** 17 (the engine defect behind the facet test's flakiness), 25
+  (`open` removed foreign `*.tmp` and `wal-spare-*` files) and 26 (a failed checkpoint left
+  the WAL mark advanced).
+- **Item 23 needed a change of the harness's count**, not only of the test: a skipped slot
+  counts when its scheduled time lies in the window. It corrects what the paced run reports
+  at a window's edges (up to ±10 % of the skipped count before).
+- **Size:** production lines 58 274 by `count-lines.sh` (+361 in this phase; estimated +240),
+  tests 71 162 (+2 336; estimated +660). The test estimate missed the review rounds' tests.
+
+**Accepted residuals** (rows 109, 111, 112): `create` trusts an exact engine name;
+`StdVfs::list` shows regular files only; after a directory cleanup that could not run, a
+retry guarantees only the sync of `dir`'s parent; a concurrent opener that found a directory
+another call made and then removed after its failed sync returns `Ok` and fails at its first
+file creation; the online-index facet test rebuilds up to 1 000 times for a non-empty attach
+tail (no hook between catch-up and attach).
+
+**Retro.** Fresh reviewers with mutants found what the author's tests did not in every
+batch; the cost was a fix round as large as the batch. A spec that gives a formula inside a
+latency-critical section should state the latency it must keep (item 9). One writer and one
+reviewer build at a time was the disk's limit, so reviews ran serially.

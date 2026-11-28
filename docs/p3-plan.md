@@ -125,6 +125,11 @@ Local checks only. **29c** (the foundation and index crates,
 [spec](specs/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about
 58 620, above the baseline, so it waits for the user before item 1 (the spec's stop rule).
 
+**30a: items 1–11 and 13–26 closed on 2026-11-28** (row 112;
+[spec](specs/phase-30a-review-defects.md), [log](specs/logs/phase-30a-log.md)); item 12 (the
+attach mutation cap) follows 29c, so the phase is open. Production lines 58 274. Local checks
+only.
+
 Phase 30 is split in two (row 77): the defects are small, independent fixes that each come with
 a failing test; the maintenance driver is one design with an ADR. Separating them keeps both
 specs short and lets the defects close first.
