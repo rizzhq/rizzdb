@@ -1193,6 +1193,162 @@ fn filtered_counts_after_a_reopen_equal_the_oracle() {
     }
 }
 
+/// Review of 29c item 3, findings 2 and 4: what the reads report to the index scan counters
+/// (`IndexStats::{index_scans, candidates, rechecked, false_positives}`) and the estimates'
+/// own rows. Six clean rows, `a = k % 3`; then row 0 moves from `a = 0` to 3 and row 1 from 1
+/// to 0, both dirty. A scan of `a = 0` has three committed candidates (rows 0, 1 and 3), two
+/// of them dirty and rechecked, one of which (row 0) fails: it counts 3, 2 and 1 and returns
+/// rows 1 and 3. The counts without a condition recheck the two dirty rows; the candidates
+/// count their six rows. With three own writes (an insert, an update, a delete) both
+/// estimates add 3 to the table's rows bound and to their candidates.
+fn index_scans_count_candidates_rechecks_and_false_positives() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (e, t, indexes) = engine(11);
+    let row = |k: i64, a: i64| {
+        Row::new(vec![
+            Value::Int64(k),
+            value(1, a),
+            value(2, 0),
+            value(3, 0),
+            value(4, 0),
+            Value::Int64(0),
+        ])
+    };
+    let mut tx = e.begin();
+    let ids: Vec<RowId> = (0..6)
+        .map(|k| tx.insert(t, row(k, k % 3)).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    e.gc();
+    while e.maintain() != nexdb_txn::Step::Idle {}
+    assert_eq!(e.index_dirty_len(indexes[0]), Some(0), "clean");
+    let mut tx = e.begin();
+    tx.update(t, ids[0], row(0, 3)).unwrap();
+    tx.update(t, ids[1], row(1, 0)).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(e.index_dirty_len(indexes[0]), Some(2));
+    let stats = || {
+        let st = e.index_stats();
+        [
+            st.index_scans.load(Relaxed),
+            st.candidates.load(Relaxed),
+            st.rechecked.load(Relaxed),
+            st.false_positives.load(Relaxed),
+        ]
+    };
+    let delta = |before: [usize; 4]| {
+        let now = stats();
+        [0, 1, 2, 3].map(|n| now[n] - before[n])
+    };
+    let scan = nexdb_txn::BitmapScan {
+        table: t,
+        conds: vec![FacetSelect {
+            index: indexes[0],
+            position: 0,
+            values: vec![value(1, 0)],
+        }],
+    };
+    let counts = FacetRequest {
+        table: t,
+        filters: vec![],
+        selections: vec![],
+        counts: vec![indexes[0].into()],
+    };
+    let tx = e.begin_read_only();
+    let before = stats();
+    let got = tx.bitmap_scan(&scan, &[ColumnId::ZERO]).unwrap();
+    assert_eq!(got.row_ids, vec![ids[1], ids[3]]);
+    assert_eq!(
+        delta(before),
+        [1, 3, 2, 1],
+        "scan: one scan, 3 candidates, 2 rechecked, 1 false"
+    );
+    let before = stats();
+    assert_eq!(tx.facet_counts_filtered(&counts).unwrap().rows_fetched, 2);
+    assert_eq!(
+        delta(before),
+        [1, 0, 2, 0],
+        "counts: the two dirty rows rechecked"
+    );
+    let before = stats();
+    let got = tx.facet_candidates(&counts, &[ColumnId::new(1)]).unwrap();
+    assert_eq!(got.row_ids, ids);
+    assert_eq!(delta(before), [1, 6, 0, 0], "candidates: every row");
+    drop(tx);
+    // Estimates with a write set: the table's rows are the smallest total of a captured
+    // position's bitmaps (8 at `a`, the only index captured: the two dirty rows have two bits
+    // each), plus the three own rows; the scan's candidates are `a = 0`'s three bits plus 3,
+    // the counts' (no condition) the rows bound.
+    let mut tx = e.begin();
+    tx.insert(t, row(10, 1)).unwrap();
+    tx.update(t, ids[2], row(2, 1)).unwrap();
+    tx.delete(t, ids[4]).unwrap();
+    assert_eq!(
+        tx.bitmap_estimate(&scan),
+        Some(nexdb_txn::Estimate {
+            candidates: 3 + 3,
+            rows: 8 + 3
+        })
+    );
+    assert_eq!(
+        tx.facet_candidates_estimate(&counts),
+        Some(nexdb_txn::Estimate {
+            candidates: 8 + 3,
+            rows: 8 + 3
+        })
+    );
+}
+
+/// Review of 29c item 3, finding 4: the debug assertions B13 moved into `FacetPlan` still
+/// fire (debug builds). `facet_candidates` without the column of a condition:
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "facet_candidates without a condition column")]
+fn candidates_without_a_condition_column_panic_in_debug_builds() {
+    let (e, t, indexes) = engine(12);
+    let request = FacetRequest {
+        table: t,
+        filters: vec![FacetSelect {
+            index: indexes[0],
+            position: 0,
+            values: vec![value(1, 0)],
+        }],
+        selections: vec![],
+        counts: vec![indexes[1].into()],
+    };
+    let _ = e
+        .begin_read_only()
+        .facet_candidates(&request, &[ColumnId::ZERO]);
+}
+
+/// The planner's estimates of an invalid request (here naming no index):
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "bitmap_estimate of an invalid scan")]
+fn a_bitmap_estimate_of_an_invalid_scan_panics_in_debug_builds() {
+    let (e, t, _) = engine(13);
+    let scan = nexdb_txn::BitmapScan {
+        table: t,
+        conds: vec![],
+    };
+    let _ = e.begin_read_only().bitmap_estimate(&scan);
+}
+
+/// The same for the candidates' estimate.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "facet_candidates_estimate of an invalid request")]
+fn a_candidates_estimate_of_an_invalid_request_panics_in_debug_builds() {
+    let (e, t, _) = engine(14);
+    let request = FacetRequest {
+        table: t,
+        filters: vec![],
+        selections: vec![],
+        counts: vec![],
+    };
+    let _ = e.begin_read_only().facet_candidates_estimate(&request);
+}
+
 on_storages!(
     filtered_counts_equal_a_scan_oracle,
     a_filter_on_a_counted_column_applies_to_its_counts,
@@ -1205,4 +1361,5 @@ on_storages!(
     a_request_covered_for_one_index_only_is_not_covered,
     an_index_on_a_column_added_later_reads_the_default,
     filtered_counts_after_a_reopen_equal_the_oracle,
+    index_scans_count_candidates_rechecks_and_false_positives,
 );
