@@ -313,6 +313,128 @@ checks only** until GitHub Actions starts jobs again (row 81).
   of the done gate (the full nextest, the differentials in release, the tiny and column
   configurations, the crash campaign), which belong to the batch's done gate.
 
+### Item 3 (B10, B13, B14, B15), 2026-11-28
+
+- **B10.** `IndexWriter::install_panic` is gated on `feature = "testing"` (was `#[cfg(test)]`)
+  and private (was `pub(super)`); `IndexWriter::set_install_panic(&mut self, on: bool)`
+  (`testing`-gated, with the neighbours' `cfg_attr(any(not(test), loom), allow(dead_code))`)
+  sets it; the prune install's assertion is gated the same way. `injection_point`, `INJECT`,
+  `with_injection` and `INJECTED_PANIC` are untouched. **Difference from the spec's text:**
+  the setter is `pub(crate)`, not `pub` (the writer is `pub(crate)` until B16/I3, as for
+  item 2's items). **Edited site, not a named pin:**
+  `a_panic_in_a_prune_install_disconnects_the_index` set the field through `with_writer` and
+  calls the setter. Pins: `panic_injection_disconnects_and_rebuilds_the_index`,
+  `a_panic_in_apply_disconnects_only_that_writer`, `exhausted_value_codes_disconnect_the_index`
+  and the edited test (4 passed); the loom library build; the ci profile (1 347 passed).
+- **B13, the pins.** The spec's list as one nextest filter over `nexdb-txn`, `nexdb-query`
+  and `nexdb-bench`: `facet_histories_match_the_model_on_every_storage` (`tests/differential.rs`),
+  `facet_sel_multi_completes_and_equals_single_column_indexes` (`nexdb-bench`'s
+  `tests/experiments.rs`), the binaries `tests/facets.rs`, `tests/facet_cross_check.rs`,
+  `tests/facet_positions.rs`, `tests/read_errors.rs`, and for "the facet tests of
+  `nexdb-query`" its binaries `facet_paths`, `facet_bands`, `bitmap_planner` and
+  `differential` (the last two drive the bitmap scan and the estimates through the planner,
+  with a facet-capture hook) and the unit tests of both libraries whose name contains
+  `facet`: 93 tests. Run before B13 (at `4811eee`) and after each of its commits, in debug and
+  `--release`, each in the default configuration, with `NEXDB_LSM_TINY=1` and with
+  `NEXDB_STORAGE=column`:
+
+  | Tree | debug default | debug tiny | debug column | release default | release tiny | release column |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | before (`4811eee`) | 93 passed | 93 | 93 | 93 | 93 | 93 |
+  | B13 1/2 (`d49add0`) | 93 passed | 93 | 93 | 93 | 93 | 93 |
+  | B13 2/2 (`78154b6`) | 93 passed | 93 | 93 | 93 | 93 | 93 |
+
+  No failure in any run (debug about 110 s each, release about 11 s plus the build).
+- **B13, commit 1 (plan and sets).** `FacetPlan::new(table: &TableDef, r, index_def: &dyn
+  Fn(IndexId) -> Result<IndexDef>) -> Result<FacetPlan>` is today's `facet_plan` body with the
+  two catalog lookups replaced by its arguments; `FacetSets::new(plan, r, roots)` builds `F`
+  and the selections' sets from the captured roots. The transaction's `facet_plan(r) ->
+  Result<(TableDef, FacetPlan)>` looks the table up first and passes `index_def` over the
+  snapshot's catalog (the same lookup, `.cloned()` for `.clone()`); `facet_sets` keeps the
+  capture loop with the facet-capture hook and `facet_root_captures`, then calls
+  `FacetSets::new`. **The one difference the spec names:** the second lookup of the table
+  definition in the counts, the bitmap scan and the candidates is gone; they use the table
+  the plan step looked up (same snapshot catalog, so the same definition, and it had
+  succeeded before any index lookup). `facet_plan_only` drops the `(table, plan)` pair: the
+  same work as before (the old `facet_plan` cloned the table too).
+- **B13, commit 2 (counts, scan and candidates).** In `facets.rs` (the file I4 moves from,
+  so no new file): `OwnRow<'a> { id: RowId, row: Option<&'a Row> }`; `FacetRoots` (an alias of
+  the captured roots' map); `facet_counts<R: RowSource + ?Sized>(plan, sets, r, table,
+  read_ts, own, rows: &dyn Fn() -> Result<std::sync::Arc<R>>) -> Result<FacetCounts>` (the
+  spec's signature); `bitmap_scan<R>(plan, sets, s, table, read_ts, own, rows) ->
+  Result<ScanRows>`; `facet_candidates(plan, sets, r, own) -> Vec<RowId>`;
+  `bitmap_estimate(roots, s, own) -> Option<Estimate>`; `facet_candidates_estimate(plan, roots,
+  r, own) -> Estimate`; `images(own)` (the write set's images for a merge) and a private
+  `own_set(own)` (`W`). All `pub(crate)` until B16/B17. The transaction keeps the read guard,
+  the lookups, both capture loops (`facet_sets`, `estimate_roots`) with their hook and
+  counters, the write-set walk (`own_rows`, replacing `own_of`: per row its image, `None` for
+  a delete; every row still counts in `W`), the fetch from the store
+  (`fetch_from_store` in the scan; the candidates' projected `multi_get` of the caller's
+  columns, as before not through `fetch_from_store`), the merge and `count_index_scan`.
+  `RowSource::columns` is now called by the counts' and the scan's rechecks (the same
+  projected `multi_get` with `.into_batch().expect("a projected read")`, through B6's
+  adapter); its `#[allow(dead_code)]` is gone. The call sites name `R` (`::<dyn
+  TableReader>`). The fixed points: the reader closure is called only when the recheck set is
+  not empty (counts) or a dirty candidate exists (scan), as `reader_of` was; `count_index_scan`
+  runs after `facet_counts` returns and, in the scan, after the fetch from the store, so a
+  failed read counts nothing; the counts report the rechecked rows only in `rows_fetched`.
+  **Differences from the spec's text:** (a) the scan returns `ScanRows { ids, own, committed,
+  rechecked, passed }` (the rows to fetch, the own rows that meet every condition, and the
+  three figures the transaction gives `count_index_scan`, with today's conversions), since
+  the fetch, the merge and the counter stay in the transaction; (b) the candidates take no
+  table, timestamp or reader: their only read is the fetch from the store, which the spec
+  leaves to the transaction; (c) the estimates take the captured roots, not sets (they never
+  built sets), and `bitmap_estimate` no plan; (d) **the debug assertions** of the candidates
+  (condition columns among the fetched ones) and the estimates (the planner asks only valid
+  requests) moved into `FacetPlan::debug_assert_fetches_conditions(r, columns)` and
+  `FacetPlan::of_estimate(plan, what) -> Option<FacetPlan>`, which the transaction calls at
+  their old points, before the root capture, with unchanged messages (the estimates' text is
+  `what` followed by the error, the same string): inside the algebra functions, which run
+  after the capture, a failing assertion would have fired after the capture's hook calls and
+  counter, and not at all when the capture fails, a debug-only run-time difference the spec
+  does not name. **Pure steps reordered** (no read, lock, counter or error in between): the
+  scan filters the own rows by the conditions before the fetch from the store instead of
+  after it; the estimates collect the own rows as a `Vec` and count them (`own_of(..).len()`
+  before). ADR 0032 is not amended here: ADR 0041's header puts its amendment (symbols for
+  line numbers; the algebra changes crate) at the move, I4. Lines: the transaction's part of
+  `facets.rs` is 191 production lines (cap 230), the request types and the algebra 539.
+- **B14.** `OrderedIx::of_table` is the free function `ordered::ordered_of_table(catalog,
+  version, def) -> Vec<OrderedIx>` (`pub(crate)`), the same body with `OrderedIx::new` for
+  `Self::new`, placed above `ordered.rs`'s `impl Txn` block (the part that stays, "What
+  stays"); `OrderedIx` no longer names `Catalog`. Its one caller, `Txn::ordered_of`, names it.
+  Pins: `ordered_index_histories_match_the_model_on_every_storage`,
+  `ordered_index_queries_match_the_reference_on_every_storage` and the 39 tests of
+  `tests/ordered_indexes.rs` (41 passed, debug); the loom library build; the ci profile (1 347
+  passed).
+- **B15, the negative test, written and run before the cut** (`index/tests.rs`):
+  `the_freshness_check_reports_a_flipped_bit`. Eight rows are committed **before** the
+  attach, so the handover build leaves D empty (with the commits after the attach the check
+  fails before any flip, as its doc says: a commit's D keeps rows a fresh build has clean);
+  `check_bitmap_index_fresh` returns `Ok`; then row 0 (clean, value 0) gains the bit of value
+  2 behind the writer's back (`insert_bit` under the commit section) and the check's error
+  names `index 0 position 0` and "differs from a fresh build". Passed at `bc995b8` plus the
+  test (committed alone, `415914d`); the ci profile 1 348 passed.
+- **B15, the cut.** `compare_with_fresh(writer: &IndexWriter, fresh: &IndexWriter, index:
+  IndexId, ts: Timestamp) -> std::result::Result<(), String>` (`testing`-gated, `pub(crate)`)
+  in `index/check.rs` (which moves as `check`), outside the `EngineInner` block: the `upto`
+  bound, the position-count check and the per-position image and counter comparison, the
+  statements and messages of before (`i` renamed `index`). `check_bitmap_index_fresh` keeps
+  the index lookup, `visible_ts`, the fresh `IndexBuild`, the commit section, the recheck of
+  `visible_ts` and the writer lookup, then calls it. Pins: the new test; the 10 tests of
+  `nexdb-bench`'s `tests/crash_loop.rs` (with the new test, 11 passed); the crash campaign
+  (`scripts/crash-campaign.sh 1 <scratch>`: seeds 1–50 × {reference, lsm, column} × {0, 50 %}
+  async, `release-checked` with `verify`, on `415914d` plus the uncommitted cut, the tree
+  `e02ef21` commits: **300 runs, 300 passed**, 408 s); the ci profile (1 348 passed).
+- **Item 3 status.** Commits `4811eee` (B10), `d49add0` (B13 1/2), `78154b6` (B13 2/2),
+  `bc995b8` (B14), `415914d` (B15 test), `e02ef21` (B15), local only (not pushed). Before
+  each code commit: `cargo fmt --all --check`, both clippy runs, `check-disallowed.sh`,
+  `cargo doc -D warnings`, the loom library build under `-D warnings`, the ci profile (1 347
+  passed before B15's test, 1 348 after; 57 skipped each time). At the end: the loom command,
+  43 tests (3 + 40), warning-free; `cargo doc --all-features -D warnings` passes. Not run for
+  item 3: the full checks of the done gate (the full nextest, the differentials profile in
+  release, the tiny and column configurations of the whole workspace), which belong to the
+  batch's done gate (items 3–4); B13's own pins ran in all six combinations (above).
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable

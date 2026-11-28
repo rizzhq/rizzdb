@@ -105,3 +105,16 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
 - 2026-11-28 (29c item 1 fixes): the permission check refused a fix agent's `git commit` and
   then the coordinator's commit of the same work; the phase waited for the user. A rule in the
   project settings that allows `git commit` on `main` for delegated agents would avoid the stop.
+- 2026-11-28 (29c item 3): B13's "all in debug and release, in three configurations" has no
+  command: the implementer assembled a nextest filter (93 tests over three crates) from the
+  spec's prose and ran it six times by hand. A named nextest profile per such cut (or a
+  `scripts/` wrapper taking the configuration matrix) would make the pin set reviewable and
+  re-runnable by the reviewer.
+- 2026-11-28 (29c item 3): `check_bitmap_index_fresh` fails by design after any commit since
+  the attach (D keeps rows a fresh build has clean), which the B15 negative test had to work
+  around by committing before the attach. A variant that compares only the bitmaps of clean
+  rows would let the crash loop check an index after ordinary commits too.
+- 2026-11-28 (29c item 3): `cargo nextest` runs in the background cannot be waited on with
+  `sleep` (refused in the session) and a `Monitor` expires after 5 minutes; blocking on
+  `tail --pid` worked. Recording that in `AGENTS.md`'s commands section would save the next
+  agent the detour.
