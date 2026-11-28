@@ -220,13 +220,17 @@ fn eshop(seed: u64) {
     );
 }
 
-/// `eshop-analytics --dir D --lines N [--csv F] [--reuse [--only-query Q]]` (Phase 18 spec,
-/// "Analytics comparison").
+/// `eshop-analytics --dir D --lines N [--csv F] [--results R] [--reuse [--only-query Q]]`
+/// (Phase 18 spec, "Analytics comparison"). Phase 30b item 9: `--results R` writes each
+/// query's full result to `R/q{1,2,3}.nexdb.csv`, and with `--csv` the DuckDB SQL writing
+/// DuckDB's to `R/q{1,2,3}.duckdb.csv` (`D/duckdb-results.sql`), for
+/// `scripts/bench/compare-results.py`.
 fn eshop_analytics(seed: u64) {
     use nexdb_bench::eshop;
     let dir = str_arg("--dir").expect("--dir <empty directory>");
     let lines = i64::try_from(arg("--lines", 10_000_000)).expect("lines");
     let csv = str_arg("--csv");
+    let results = str_arg("--results");
     // Phase 27 item 27a/1: `--only-query Q` (1-3, with `--reuse`) runs query Q's warm passes
     // alone (no cold pass), so a profile of the process samples Q alone.
     let only = str_arg("--only-query").map(|q| {
@@ -255,6 +259,11 @@ fn eshop_analytics(seed: u64) {
         );
     }
     print!("{}", report.counter_lines());
+    if let Some(r) = &results {
+        for path in eshop::write_results(std::path::Path::new(r), &report, only) {
+            println!("result csv: {}", path.display());
+        }
+    }
     if let Some(csv) = csv {
         // The runner feeds these to the DuckDB CLI (same literal, same order).
         let sql = std::path::Path::new(&dir).join("duckdb-load.sql");
@@ -262,6 +271,11 @@ fn eshop_analytics(seed: u64) {
         let q = std::path::Path::new(&dir).join("duckdb-queries.sql");
         std::fs::write(&q, eshop::duckdb_queries(report.from_day)).expect("sql");
         println!("duckdb sql: {} {}", sql.display(), q.display());
+        if let Some(r) = &results {
+            let rs = std::path::Path::new(&dir).join("duckdb-results.sql");
+            std::fs::write(&rs, eshop::duckdb_results_sql(r, report.from_day)).expect("sql");
+            println!("duckdb results sql: {}", rs.display());
+        }
     }
 }
 
@@ -537,7 +551,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
+                "usage: nexdb-experiment backup|correctness|crash|recovery|v2|v3|latency|commit-disk|new-values|lsm-reads|facet-sel|help-tail|column-scan|drop-column|eshop|eshop-analytics|scan-costs|facet-plan|manifest-install [--products P] [--clients C] [--lines N] [--csv F] [--results R] [--reuse] [--only-query 1|2|3] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--analytics-rate R] [--rows N] [--seconds S] [--iterations K] [--multi] [--reps K] [--rounds K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1|index] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N] [--commits N] [--checkpoint-commits N] [--gc-commits N] [--unsettled] [--unsettled-updates N] [--installs N] [--dest D] [--backups N] [--no-backups]"
             );
             std::process::exit(2);
         }
