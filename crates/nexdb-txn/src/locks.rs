@@ -45,6 +45,42 @@ loom::thread_local! {
     static SECTION: std::cell::Cell<Section> = std::cell::Cell::new(Section::Outside);
 }
 
+/// Where this thread is in a WAL rollover inside the commit section: a directory sync is
+/// allowed only right after a new segment's create and header sync (`wal::new_segment`:
+/// create, append the header, sync, `sync_dir`; agent code reviews of items 6 and 7). Read
+/// and set by `CheckedVfs` ([`rollover`], [`set_rollover`]); reset with the section flag
+/// (Phase 29c, B1: it lives beside the flag it is reset with, ADR 0041 decision 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rollover {
+    /// No rollover in progress: a directory sync is flagged.
+    Idle,
+    /// A WAL segment was created (its header may be appended).
+    Created,
+    /// The new segment's header was synced: the next directory sync is the rollover's.
+    Armed,
+}
+
+std::thread_local! {
+    static ROLLOVER: std::cell::Cell<Rollover> = const { std::cell::Cell::new(Rollover::Idle) };
+}
+
+/// This thread's rollover state.
+pub(crate) fn rollover() -> Rollover {
+    ROLLOVER.with(std::cell::Cell::get)
+}
+
+/// Sets this thread's rollover state.
+pub(crate) fn set_rollover(state: Rollover) {
+    ROLLOVER.with(|c| c.set(state));
+}
+
+/// Forgets any rollover state (at commit-section entry and exit: a WAL operation of an
+/// earlier section never allows a directory sync of a later one).
+#[cfg(not(loom))]
+fn reset_rollover() {
+    ROLLOVER.with(|c| c.set(Rollover::Idle));
+}
+
 /// Restores the thread's previous section state when dropped.
 #[derive(Debug)]
 #[must_use]
@@ -56,13 +92,13 @@ impl Drop for SectionGuard {
     fn drop(&mut self) {
         SECTION.with(|s| s.set(self.previous));
         #[cfg(not(loom))]
-        crate::checked_vfs::reset_rollover();
+        reset_rollover();
     }
 }
 
 fn enter(section: Section) -> SectionGuard {
     #[cfg(not(loom))]
-    crate::checked_vfs::reset_rollover();
+    reset_rollover();
     SectionGuard {
         previous: SECTION.with(|s| s.replace(section)),
     }

@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nexdb_core::Result;
 use nexdb_log::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
+use crate::locks::{Rollover, rollover, set_rollover};
+
 /// Records (release) or panics on (debug) a non-WAL operation inside the commit section.
 #[derive(Clone, Debug)]
 struct Check {
@@ -31,37 +33,13 @@ pub(crate) struct VfsCounters {
     pub lists: Arc<AtomicU64>,
 }
 
-/// Where this thread is in a WAL rollover inside the commit section: a directory sync is
-/// allowed only right after a new segment's create and header sync (`wal::new_segment`:
-/// create, append the header, sync, `sync_dir`; agent code reviews of items 6 and 7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rollover {
-    /// No rollover in progress: a directory sync is flagged.
-    Idle,
-    /// A WAL segment was created (its header may be appended).
-    Created,
-    /// The new segment's header was synced: the next directory sync is the rollover's.
-    Armed,
-}
-
-std::thread_local! {
-    static ROLLOVER: std::cell::Cell<Rollover> = const { std::cell::Cell::new(Rollover::Idle) };
-}
-
-/// Forgets any rollover state (at commit-section entry and exit: a WAL operation of an
-/// earlier section never allows a directory sync of a later one).
-#[cfg(not(loom))]
-pub(crate) fn reset_rollover() {
-    ROLLOVER.with(|c| c.set(Rollover::Idle));
-}
-
 impl Check {
     /// `name` is the file operated on; `None` is the directory sync.
     fn op(&self, op: &str, name: Option<&str>) {
         if !crate::locks::in_commit_section() {
             return;
         }
-        let state = ROLLOVER.with(std::cell::Cell::get);
+        let state = rollover();
         let (allowed, next) = match name {
             Some(n) if n.starts_with("wal-") => {
                 let next = match (op, state) {
@@ -76,7 +54,7 @@ impl Check {
             Some(_) => (false, Rollover::Idle),
             None => (state == Rollover::Armed, Rollover::Idle),
         };
-        ROLLOVER.with(|c| c.set(next));
+        set_rollover(next);
         if allowed {
             return;
         }

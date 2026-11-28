@@ -61,6 +61,21 @@ checks only** until GitHub Actions starts jobs again (row 81).
   violation counted; the next section's `sync_dir`: **flagged** (the unwind dropped the
   guard, which reset the state). Both passed at `79c9479` plus the tests. Both assert the
   release outcome too (counter 1, no panic); release was not run for them.
+- **B1, the cut.** `Rollover`, `ROLLOVER` and `reset_rollover` moved from `checked_vfs.rs`
+  to `locks.rs`, beside `SECTION`; `ROLLOVER` is still a `std::thread_local!` in every build,
+  `reset_rollover` keeps `cfg(not(loom))` and is now private; `enter` and
+  `SectionGuard::drop` keep their statements, order and `cfg`s (only the path of the reset
+  call changed); `CheckedVfs` reads and sets the state through `rollover()` and
+  `set_rollover(Rollover)`, both unconditional. **Difference from the spec's text:** the two
+  functions and `Rollover` are `pub(crate)`, not `pub`. `locks` is a `pub` module of
+  `nexdb-txn`, so `pub` would add three items to the engine's public API now (and a `pub fn`
+  over a `pub(crate)` enum trips `private_interfaces` under `-D warnings`); their
+  neighbours (`enter_commit_section`, `in_commit_section`) are `pub(crate)` too, and the
+  spec makes the section functions `pub` in the foundation at the move ("The foundation
+  move"). They become `pub` there with the rest. Pins: the two new tests and the three
+  named existing ones (all of `checked_vfs::tests`, 12 passed); the ci profile (1 343
+  passed); the loom command (43 tests: 3 in `nexdb-lsm`, 40 in `nexdb-txn`, warning-free
+  under `-D warnings`).
 
 ## Review log
 
