@@ -128,3 +128,15 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   compares each item before and after (normalising whitespace and the intended
   substitutions) caught nothing here but made the claim checkable. It could live beside
   `scripts/check-move.py` for test-only splits.
+- 2026-11-28 (29c item 5): `check-mir` had no equivalence for `std::rt::panic_fmt` and
+  `core::panicking::panic_fmt` (fixed narrowly, row 119), and stops at a re-export with two
+  `cfg` bindings (the loom switch); the second was avoided by `#[doc(hidden)]`.
+- 2026-11-28 (29c item 5): `check-move.py` resolves a `crate::`-relative rewrite target in the
+  old crate, so a file moving into another crate needed a glob matching both paths
+  (`@crates/nexdb-*/src/X.rs`); it also rejects a function-local `use` of an inline module
+  that a split moved. And `check-mir`'s local-path rule reads a byte-string template `b"…"`
+  as a path of a module named `b` on the side that has one (seen in the self-test).
+- 2026-11-28 (29c item 5): docs/development-process.md names the `ultra` review level but does
+  not define its procedure (reviewer's note, 29c item 3).
+- 2026-11-28 (29c item 5): target/debug grew to 51 GB of stale incremental artifacts during
+  the phase; a `cargo clean -p`/periodic removal step would keep the disk within bounds.

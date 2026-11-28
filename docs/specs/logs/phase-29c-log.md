@@ -543,6 +543,145 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `scripts/check-bench-plain.sh` passes (11 commands, `testing: off`). Not run: the full
   checks of the done gate (the batch of items 3–4).
 
+### Item 5 (`nexdb-base`: two move commits; the dependency lint), 2026-11-28
+
+- **Preparation, four cuts before the moves (no move, no logic change).**
+  - `042f673`, visibility: the items of `sync`, `locks` and `stream` that other modules
+    call become `pub` (each already had a doc comment): the loom switch's re-exports and
+    `lock`, `read`, `write`; `Rollover`, `rollover`, `set_rollover`, `SectionGuard`,
+    `enter_commit_section`, `enter_cross_check`, `in_commit_section`, `RankGuard`, `ranked`,
+    `assert_not_held`, `bucket`, `WaitHistogram::record`, `Timed` and `Timed::wait`,
+    `LockStats`'s `read`, `write`, `lock`, `lock_ranked`, `lock_std`;
+    `Subscription::{new, with_locks, push, queued_mutations, cancel}`,
+    `Published::without_patches`. `#[doc(hidden)]` on the commit-section functions (with
+    `Rollover`, its two functions and `SectionGuard`), `LockStats`'s lock functions and the
+    methods of `Subscription` and `Published`. `Subscription::new` and
+    `Published::without_patches` lose `cfg(all(test, loom))` (the spec's "The foundation
+    move"). **Paths that existed between `042f673` and `472a290`:** `locks` is a `pub` module
+    of `nexdb-txn`, so these were reachable as `nexdb_txn::locks::{Rollover, rollover,
+    set_rollover, SectionGuard, enter_commit_section, enter_cross_check, in_commit_section,
+    RankGuard, ranked, assert_not_held, bucket, Timed}` (and `WaitHistogram::record`,
+    `LockStats`'s lock functions) for four commits; move 2 narrows the module to its six
+    re-exports. Nothing outside `nexdb-txn` used them (the lint's rule (b) and a `grep`).
+    **Beyond the spec's list:** `Subscription::queued_mutations` is `doc(hidden)` too and in
+    the lint.
+  - `96b6779`, paths: the sites that reached foundation items through a bare module path
+    (`locks::ranked` and the like in `build.rs`, `checkpoint_capture.rs`, `close.rs`,
+    `maintenance.rs`, `retention.rs`, `storage.rs`; `locks::Timed`, `locks::SectionGuard`,
+    `locks::enter_commit_section`, `locks::WaitHistogram`, `stream::…`, `cell::RootCell` in
+    `lib.rs`; two in `lib_tests.rs`) name them by an import or a `crate::` path, so the moves'
+    prefix rewrites apply. Paths to the six re-exported items are unchanged.
+  - `c6efb74`, **not in the spec:** `#[doc(hidden)]` on the loom switch's two `pub use`
+    lines. A trial of move 1 gave 802 `check-mir` differences, every one rustc printing
+    `std::sync::atomic::Ordering` as `nexdb_base::sync::Ordering` (the shortest public path
+    once the module is another crate's; `check-mir` does not follow a re-export with two
+    `cfg` bindings). Hidden re-exports are not chosen for printed paths; on the next trial
+    none was left.
+  - `c58d94a`, **not in the spec, test-only:** three `assert!(!crate::locks::in_commit_section())`
+    (`the_commit_section_flag_ends_with_its_guard`, `retired_roots_are_dropped_after_the_commit_mutex`)
+    stringify their path into the failure message, which the rewrite would change (two MIR
+    differences in a trial); they call `in_commit_section()` through an import now. The
+    function-local `use crate::locks::{rank, ranked}` of `lock_ranks_are_checked_in_debug_builds`
+    is a module-level import under `cfg(debug_assertions)` (`check-move.py` rejected the
+    function-local `use` of the inline module `rank`).
+  - Each: `cargo fmt --check`, both clippy runs, `check-disallowed.sh`, `cargo doc -D
+    warnings`, the ci profile (1 354 passed, 57 skipped each time); the loom command after
+    `042f673` (43, warning-free).
+- **The tool (decision log row 119, `c242ddd`).** With the two cuts, the trials left 1 and 2
+  differences, all in `nexdb-base`'s `test` configuration: `std::rt::panic_fmt` after,
+  `core::panicking::panic_fmt` before (`SimClock::set`, `ranked::{closure#0}`,
+  `assert_not_held::{closure#0}`). `std::rt::panic_fmt` is std's re-export of
+  `core::panicking::panic_fmt`; rustc prints the core path in a crate whose code names
+  `core` (`nexdb-txn`'s tests, through `proptest!`), the std path otherwise (shown on a scratch
+  crate: one `core::num::Wrapping` path flips the print; adding proptest, rand, stats_alloc or
+  `nexdb-log/testing` as dev-dependencies of `nexdb-base` did not). The coordinator decided to
+  fix the tool, not waive the verdict: `check_mir.py` compares exactly `std::rt::panic_fmt` as
+  `core::panicking::panic_fmt` (counted; documented in the header); `panic_display` shows the
+  same pair but occurs in neither move and stays a difference. Self-test cases
+  `panic_fmt_printed_through_std_rt` (EQUAL) and `panic_display_printed_through_std_rt` (NOT
+  EQUAL); 46 cases pass, `check-scripts.sh` passes (shellcheck not run). rust-src is not
+  installed with the pinned toolchain; the header cites `library/std/src/rt.rs`.
+  `99db85c` (trailer `phase-29c/4`) adds `index_file_engine_tests.rs` to `count-lines.sh`'s
+  `test_files`: B18 had added the file without it, and every run had failed since.
+- **Move 1 (`ba829e8`).** New member `nexdb-base` (`[lints] workspace = true`, `loom` under
+  `cfg(loom)`); `sync` (git mv, unchanged) and `clock` (items and 4 tests, unchanged).
+  `nexdb-txn` depends on it; its `sync` module is gone and 45 files say `nexdb_base::sync::`;
+  `clock.rs` keeps the public path as a re-export of `Clock`, `MonoTime`, `SimClock`,
+  `SystemClock`. Trailers: `Move-Rewrites: crate::sync::=nexdb_base::sync::@crates/nexdb-txn/**,
+  nexdb_txn::clock::=nexdb_base::clock::@crates/nexdb-txn/src/clock.rs` (the second applies to
+  resolved paths only: 130); `Move-Allow-Pub:` `clock`, `sync`, the 12 types `sync` re-exports,
+  the four clock items.
+- **Move 2 (`472a290`).** `locks` (items and 5 tests), `cell` and `stream` (git mv; its test)
+  into `nexdb-base`, which gains `nexdb-core` and `nexdb-log`. `enter` and `SectionGuard::drop`
+  keep their statements, order and `cfg`s (ADR 0041 decision 6), unchanged text.
+  `nexdb-txn`'s `locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
+  `LockStatsSnapshot`, `WORK_BOUND` and `rank`; `nexdb_txn::locks::WaitHistogram` (B2's path,
+  row 117) is gone, `nexdb_txn::WaitHistogram` stays. 42 rewrites: `crate::locks::` (by file,
+  the moved `cell.rs` and `stream.rs` excepted), `crate::cell::`, `crate::stream::`; in the
+  three moved files `nexdb_base::sync::=crate::sync::` (glob `crates/nexdb-*/src/X.rs`, which
+  matches the old and the new path); resolved-path rewrites `nexdb_txn::locks::` for
+  `locks.rs`, `cell.rs`, `stream.rs` and `nexdb_txn::stream::`, `nexdb_txn::cell::`.
+  `Move-Allow-Pub:` the three modules and the six re-exported items. The pins
+  `entering_the_commit_section_resets_the_rollover_state`,
+  `leaving_the_commit_section_resets_the_rollover_state` and
+  `publish_drops_cancelled_and_full_subscriptions` are `nexdb-base` unit tests now (they pass;
+  10 tests in the crate).
+- **Verdicts.** The `check-mir` runs were made on `git commit-tree` objects with the same
+  trees and parent trees as the commits (compared equal before each commit).
+
+  | Commit | `check-move.py` | `check-mir.sh --no-mir-inline` | inlined release |
+  | --- | --- | --- | --- |
+  | `ba829e8` (move 1) | MOVE (.rs only; 4 other files) | EQUAL (14 378 items, 2 crates × 4; 457 `panic_fmt` paths normalised; 194 s, 3.2 GB removed) | 6 to be explained |
+  | `472a290` (move 2) | MOVE (.rs only; 2 other files) | EQUAL (14 378 items, 2 crates × 4; 460 normalised; 215 s, 3.6 GB removed) | 12 to be explained |
+
+- **The inlined-release differences, explained** (each body compared statement by statement
+  with locals, blocks and allocations renumbered and `let`, `debug`, `scope` and storage
+  lines left out; every remaining difference is listed). A callee that changed crate is now
+  inlined where it was called before, because the MIR inliner gives a cross-crate `#[inline]`
+  (or small generic) callee its hint; no call to anything else, constant or operator differs.
+  - Move 1: `build_step`, `flush_step` (`lsm::flush`): the derived `PartialOrd::partial_cmp`
+    of `MonoTime` (a derive, `#[inline]`) inlined to a `Cmp` of the two `u64`s;
+    `wait_index_ready`, `admit_storage`: that and `MonoTime::saturating_add` (B17's
+    `#[inline]`) inlined; `help`: `MonoTime::saturating_since` inlined; `ddl::drop_index`:
+    `sync::write` (generic, now another crate's) inlined to `RwLock::write` with the poison
+    match, and `CommitGuard::set_kind` inlined.
+  - Move 2: `build_step`, `checkpoint_run_with`, `try_checkpoint`, `compact_all`,
+    `write_checkpoint`, `flush_oldest`, `flush_step`, `checkpoint_step`: the call of `ranked`
+    (empty in release, B17's `#[inline]`) is gone, inlined; `open::from_parts`: `RootCell::new`
+    inlined to the struct literal (`rank: 9`, `rank::ROOT`), and the `Vec` of subscriptions
+    printed with `Subscription`'s new path; `CommitGuard::mark_wal`, `deref`, `deref_mut`: the
+    same statements; the inlined `Timed::deref`'s `expect` message ("held until dropped")
+    appears as a second allocation of the same bytes.
+- **Dependency lint (`186dce6`).** `check-disallowed.sh`: (a) direct normal, dev and build
+  edges of every member from `cargo metadata --no-deps` (every target): only `nexdb-txn`
+  depends on `nexdb-index`, only `nexdb-index` and `nexdb-txn` on `nexdb-base`, a crate's dev
+  edge to itself excepted; the run fails when no `nexdb-txn -> nexdb-base` edge is listed.
+  (b) No code of `nexdb-query` or `nexdb-bench` calls the hidden methods (the list above and
+  `queued_mutations`). Fixtures `tests/fixtures/deps/edges.txt` (6 of 6) and `hidden_calls.rs`
+  (11 of 11). A planted `nexdb-base` dependency of `nexdb-query` and a planted `s.cancel()` in
+  `nexdb-query/src` each fail it (removed). **Rule (b)'s limit:** it is textual; distinctive
+  names (`cancel`, `with_locks`, `queued_mutations`, `without_patches`, `lock_ranked`,
+  `lock_std`) are flagged on any receiver, generic ones (`new`, `push`, `read`, `write`,
+  `lock`) only in a path through the type, so `sub.push(r)` on a value is not seen; neither
+  crate names `Subscription`, `Published` or `LockStats` today.
+- **Docs (`e2cd671`).** The README's crate count, history sentence and a `nexdb-base` row; three
+  loom-model `//!` docs and a `Cargo.toml` comment say `nexdb_base::sync`.
+- **The loom command.** No loom test moved (the foundation's tests are
+  `cfg(all(test, not(loom)))`), so `AGENTS.md`'s and `ci.yml`'s command is unchanged: 43 tests
+  (3 + 40), warning-free, after each move.
+- **Lines.** `nexdb-base`: 803 production lines (`count-lines.sh`), of which 5 are new (the
+  `mod` lines of `lib.rs`); about 798 moved (spec estimate 770). `nexdb-txn`: 20 842 after.
+  New in `nexdb-txn`: the two re-export files (`clock.rs`, `locks.rs`, 2 lines).
+- **Item 5 status.** Commits `042f673`, `96b6779`, `c6efb74`, `c58d94a` (cuts), `c242ddd`
+  (tool), `99db85c` (count-lines, item 4's), `ba829e8`, `472a290` (moves), `186dce6` (lint),
+  `e2cd671` (docs), local only. Before each code commit the per-push checks (ci profile 1 354
+  passed, 57 skipped each time; the known real-time `nexdb-log` test did not fail). At the end:
+  `cargo doc --all-features -D warnings` passes; `scripts/check-bench-plain.sh` passes (11
+  commands, `testing: off`); `cargo check -p nexdb-base --all-targets` passes without warnings;
+  `scripts/check-scripts.sh` passes. Not run: the full checks of the done gate (the batch's
+  own). `nexdb-base` is not in `AGENTS.md`'s "each crate alone" list (not asked; it was checked
+  alone here).
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
