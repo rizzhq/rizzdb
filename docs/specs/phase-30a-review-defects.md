@@ -289,7 +289,7 @@ commit holds its test; the log shows the test failing on the parent.
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `ultra` review of `0766432` (done: no defect; log). Its test-adequacy findings: the reviewer's three tests (fused check abandoned after a gap; a G7 and a G12 violation at a dropped value; structural chunks at all widths) join `encoding/tests.rs`, each shown to kill its mutant (M13, M16, M21); a colscan case for a slice after a tombstone on the select path; the three `proptest!` blocks take `nexdb_seed::proptest_config()`; the docs name `select_i64` and the real condition of the select path; one of the two equivalent guards goes | 34 | 2 / 150 | — | Implemented | `ce5bc28` |
 | 2 | `create` and foreign files | 20 | 20 / 40 | — | Implemented | `c268f22` |
-| 3 | Parent-directory fsync | 29 | 15 / 25 | — | Implemented | `03d7648` |
+| 3 | Parent-directory fsync | 29 | 15 / 25 | — | Implemented | `03d7648`, `86e5e70`, `9dbc373`, `8610575` |
 | 4 | Torn tail checked in `finish` | 30 | 5 / 30 | — | Implemented | `fc3a26a` |
 | 5 | Backup cleanup barrier | 22 | 8 / 100 | — | Implemented | `b145cf2` |
 | 6 | Stale `Plan` | 21 | 6 / 30 | — | Implemented | `853f29f` |
@@ -300,7 +300,7 @@ commit holds its test; the log shows the test failing on the parent.
 | 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Implemented | `dd1b570`, `c304501` |
 | 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Pending | |
 | 13 | Model `insert_as` | 31 | 1 / 15 | — | Implemented | `5d0480a` |
-| 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Implemented | `5eba859` |
+| 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Implemented | `5eba859`, `1609352` |
 | 15 | Ordered-read recheck | 33 | 25 / 30 | — | Implemented | `2f3f082`, `d360a0f` |
 | 16 | Float equality cases | 35 | 0 / 40 | — | Implemented | `3df3f45` |
 | 17 | `backing_off` after overflow | (new, row 122's cause) | 3 / 40 | — | Implemented | `a210ca6`, `3f81530` |
@@ -308,9 +308,9 @@ commit holds its test; the log shows the test failing on the parent.
 | 19 | Scan source order pinned | 125 | 2 / 20 | — | Implemented | `867af74`, `6a16fd4` |
 | 20 | Two-sided pushdown | 36 | 20 / 25 | — | Implemented | `03d9a29` |
 | 21 | Help-flush test | 123 | 0 / 4 | — | Implemented | `d346d09` |
-| 22 | Online-index facet test | 122 | 0 / 0 | 17 | Implemented | `c1413dd` |
-| 23 | Paced-analytics test | 121 | 15 / 30 | — | Pending: the pure slot function is in (`07c0fa8`); the slot count is fixed here, not in 30b (row 111) | `07c0fa8` |
-| 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Implemented | `67d7457` |
+| 22 | Online-index facet test | 122 | 0 / 0 | 17 | Implemented | `c1413dd`, `b5d40e7` |
+| 23 | Paced-analytics test | 121 | 15 / 30 | — | Implemented (the skipped-slot count by scheduled time, row 111; 200 of 200 under load in debug and in release) | `07c0fa8`, `cca37b1`, `a4a5a2d` |
+| 24 | Shadow-oracle workload test | 120 | 25 / 5 | — | Implemented | `67d7457`, `3e95f6d` |
 | 25 | `open` removes only the engine's own leftovers: a `*.tmp` or `wal-spare-*` name that is not exactly a name the engine writes is left alone (batch A review finding 10, row 109) | — | 15 / 30 | 2 | Implemented | `241666d`, `3bba67d` |
 | 26 | A failed explicit `checkpoint()` restores `checkpoint_wal_mark` (batch C review finding 6, row 110) | — | 5 / 30 | 11 | Implemented | `5f9a417` |
 

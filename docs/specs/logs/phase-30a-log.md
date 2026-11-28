@@ -615,6 +615,86 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     (`-D warnings`) and the changed tests under `NEXDB_LSM_TINY=1` and
     `NEXDB_STORAGE=column` (16 tests each, all passed). shellcheck not run.
 
+- **2026-11-28, batch D review fixes (implementer).** Local checks only. Before each commit:
+  `fmt`, both clippy lines, `check-disallowed.sh`, `nextest --profile ci` (1 332 to 1 334
+  tests, all passed each time except one run before `b5d40e7`, below). Pre-fix failures were
+  taken on the working tree with the test in place and the fix absent; mutants and the
+  reviewer's holds were applied by hand (env-gated), run, and removed. Load runs: the built
+  test binary alone, `NEXDB_SEED` unset, 8 shell busy loops (`while :; do :; done`) on 4
+  cores, killed afterwards.
+  - **D1–D3: item 3** (`8610575`). `create_dir_durable` normalizes the path (`components()`:
+    `.` and a trailing slash go), probes, then creates level by level with `create_dir`; a
+    level whose `create_dir` returns `AlreadyExists` is someone else's; on a creation or a
+    sync error the levels this call made are removed (`remove_dir`, deepest first, best
+    effort). A private seam (`create_dir_durable_probed`, a closure between probe and
+    creation) makes the concurrent creator deterministic. Pre-fix (seam only):
+    `a_failed_sync_removes_only_the_levels_this_call_created` failed with "the other
+    creator's directory is removed"; `a_failed_creation_removes_the_levels_it_created` (a
+    300-byte component fails the second `create_dir`) with "the level this call made is
+    removed"; `a_path_with_dot_components_is_created_and_cleaned_up` with "the failed attempt
+    left `a`". `StdVfs::new`'s doc states the row-111 residual. The reviewer's probes on the
+    fix: the `.`, `..`/trailing-slash and symlink probes pass; the foreign-file probe fails as
+    row 111 accepts (the retry syncs `a` only; the new test pins that); the 2 000-round race
+    probe still loses 456 of 2 000 (1 744 before): rounds where B found A's directory
+    already made (B's `create_dir` never returned `Ok`), which the rule "remove what this call
+    made" still removes. Reported to the coordinator.
+  - **D9, D4: item 23** (`cca37b1`). `next_slot` saturates; pre-fix the new case
+    `next_slot(u32::MAX, 30 ms, 100 ms)` panicked "attempt to add with overflow". The slot's
+    start is `slot_start`, which the thread sleeps until and records latency from;
+    `a_paced_query_s_latency_counts_from_its_slot_s_start` fails under the reviewer's mutant
+    13 (`slot_start` returns `first`: 0 against 700 ms). The two doc comments no longer say
+    the unit test shows latency equal to the service time.
+  - **D5: item 23** (`a4a5a2d`). The window's start and end are set (`OnceLock`) as
+    `measuring` goes true and false; after each paced query the skipped slots are counted by
+    `slots_in_window` (slot `k` at `k × interval`, window `[t0, end)` as offsets from the
+    first slot; an unset bound is `Duration::MAX`), also for the last query before the loop
+    stops; queries are still counted by the flag at their end. `window` is `end − t0` (was
+    `t0.elapsed()` just after the store; the same within nanoseconds). Pre-fix, with the
+    reviewer's holds: hold 15 (a query held across the start) "856 queries + 43162 skipped
+    against 40003.27774" (+10 %), hold 16 (across the end) "735 queries + 35250 skipped
+    against 40004.02646" (−10 %); after, both pass 3 of 3. Unit test
+    `a_skipped_slot_counts_by_its_scheduled_start` (edges, an unstarted and unended window,
+    a 1 ns interval, a direct count on synthetic offsets). No report field, golden or
+    rendered text changed (no golden holds the count). **Load rule:**
+    `eshop_paced_analytics_skips_above_its_capacity` 200 of 200 in debug (648 s) and 200 of
+    200 in release (529 s), at `a4a5a2d`.
+  - **D6, D8: item 22** (`b5d40e7`). The test resets `SyncStats`' maxima before each build
+    and rebuilds (`rebuild_index`, after the writer committed again) until
+    `max_attach_records` or `max_forced_attach_records` shows a non-empty attach tail; it then
+    waits for a commit that began after the attach (`commits_beyond(c + 1)`), checks the new
+    index's unfiltered counts, then the 30 random requests; `commits_beyond` has a 120 s
+    deadline; the dead `writer.join() > 0` is dropped. No engine change: the existing maxima
+    and `reset_maxima` were enough. **Deviations:** (a) with only the tail condition the
+    mutants failed 7–10 of 10 (a tail record that patches `a`–`c` or `e` leaves `d`'s index
+    unchanged), so each writer commit also inserts a key no write deletes; then mutant 4
+    (`catch_up` skips `apply_private`) and mutant 5 (tail not applied) each fail 10 of 10 per
+    storage (reference, LSM, column), with "d's counts after N builds". (b) Under load a
+    starved writer lets a build attach between two of its commits: with a bound of 50 builds
+    the `ci` run failed once ("no attach tail applied a record in 50 builds", reproduced 2 of
+    2 under load, reference storage); measured under load, up to 104 builds were needed. The
+    bound is 1 000 builds (a count of events, not a timeout), and the test waits for a writer
+    commit before each rebuild. **Load rule:** `filtered_counts_over_an_index_built_online`
+    (3 storages per run) 200 of 200 in debug (1 316 s) and 200 of 200 in release (1 170 s).
+  - **D7: item 14** (`1609352`). The `differentials` profile adds `nexdb-txn::conflicts` (7
+    tests), `lsm::tests::a_long_history_compacts_and_stays_equal`, the `facets` and
+    `facet_positions` `*_equal_a_*oracle::column` tests, `ordered_indexes`
+    `index_reads_equal_a_filtered_scan::column`, `schema_evolution`
+    `lsm_and_column_tables_evolve_like_the_reference`, the `::column` tests of `facet_paths`,
+    `facet_bands` and `bitmap_planner`, `chunk_reads` `fetch_equals_the_scan_oracle`, the
+    `column_gather_equals_per_key` binary and `nexdb-bench::correctness`.
+    `nexdb-query::ordered_planner` has no column variant (its oracle runs on LSM and the
+    reference) and is not added. `cargo nextest run --workspace --release --profile
+    differentials`: 114 of 114 in 49 s (95 before).
+  - **D10: item 24** (`3e95f6d`). `rebuild_after_index_reads`' doc says it fires only with
+    `cross_check`; `commits >= 100` left `covered` (a checkpoint follows 500 commits and one is
+    required).
+  - **Not run:** the rest of the full checks (whole-workspace default profile, doctests,
+    release clippy, loom, the tiny and column workspace runs, the bench build, each crate
+    alone), the 3 full workspace runs of the load rule, a crash campaign; `check-scripts.sh`
+    (no script changed). Run besides the per-commit checks: `cargo doc` with and without
+    `--all-features` (`-D warnings`) and the changed tests under `NEXDB_LSM_TINY=1` and
+    `NEXDB_STORAGE=column` (14 tests each, all passed). shellcheck not run.
+
 ## Review log
 
 **Spec review, round 1 (coordinator, 2026-11-27).** Items 2 and 4 read against the code.
@@ -717,13 +797,13 @@ Independent reviewer, own copy. Verdict: no blocking finding, accept with follow
 
 | # | Sev | Commit | Finding | Resolution |
 | --- | --- | --- | --- | --- |
-| 1 | Minor | 9dbc373 | The cleanup removes a directory a concurrent creator made (`missing` is what the probe found missing, not what this call created): the other opener returns `Ok` on a deleted directory in 1 744 of 2 000 rounds | Fix: create level by level with `create_dir`, remove only levels whose mkdir returned `Ok`; failing test first |
-| 2 | Minor | 9dbc373 | A retry still leaves an ancestor unsynced when the cleanup did not happen (a foreign file appeared, `remove_dir` failed, `create_dir_all` failed midway) | Fix: clean up on the creation error path too; the doc states what a retry guarantees after a failed cleanup (the parent of `dir`). Residual accepted (row 111) |
-| 3 | Nit | pre-existing | `root/a/db/.` on a fresh path fails and leaves `a` unsynced | Fix: normalize the path first |
-| 4 | Minor | 07c0fa8 | With the latency assertion gone nothing checks that paced latency is measured from the scheduled slot (mutant survives) | Fix: a test that the recorded latency starts at the slot's scheduled time |
-| 5 | Minor | 07c0fa8 | Item 23's residual confirmed: a query's skipped slots are all counted on the flag read when the query ends (±10 % when a query straddles a window edge) | Fixed in this phase after all (row 111 withdraws row 110(f)): a skipped slot counts when its scheduled time lies in the window; failing test first; then the 200-run load rule |
-| 6 | Minor | c1413dd | The facet test does not deterministically prove a build under commits (catch-up and attach-tail mutants survive 3–9 runs of 10; a final assertion that cannot fail) | Fix: assert from engine stats that catch-up or the attach tail applied a record, rebuilding until it did; wait for a commit begun after the attach; repair or drop the dead assertion |
-| 7 | Minor | 5eba859 | `nexdb-txn::conflicts` (the model differential of the commit's cross-check) is not in the `differentials` profile; a list of column-storage oracle tests outside it | Add `conflicts` and the listed oracle tests |
-| 8 | Nit | c1413dd | `commits_beyond` has no deadline | Fix |
-| 9 | Nit | pre-existing | `next_slot(u32::MAX, …)` overflows | Fix: saturating arithmetic and a case |
-| 10 | Nit | 67d7457 | `rebuild_after_index_reads` never fires without `cross_check` (undocumented); `commits >= 100` dead in `covered` | Fix both |
+| 1 | Minor | 9dbc373 | The cleanup removes a directory a concurrent creator made (`missing` is what the probe found missing, not what this call created): the other opener returns `Ok` on a deleted directory in 1 744 of 2 000 rounds | Fix: create level by level with `create_dir`, remove only levels whose mkdir returned `Ok`; failing test first. Fixed in `8610575` (a concurrent creator that found the directory made still loses it: notes) |
+| 2 | Minor | 9dbc373 | A retry still leaves an ancestor unsynced when the cleanup did not happen (a foreign file appeared, `remove_dir` failed, `create_dir_all` failed midway) | Fix: clean up on the creation error path too; the doc states what a retry guarantees after a failed cleanup (the parent of `dir`). Residual accepted (row 111). Fixed in `8610575` |
+| 3 | Nit | pre-existing | `root/a/db/.` on a fresh path fails and leaves `a` unsynced | Fix: normalize the path first. Fixed in `8610575` |
+| 4 | Minor | 07c0fa8 | With the latency assertion gone nothing checks that paced latency is measured from the scheduled slot (mutant survives) | Fix: a test that the recorded latency starts at the slot's scheduled time. Fixed in `cca37b1` (`slot_start`) |
+| 5 | Minor | 07c0fa8 | Item 23's residual confirmed: a query's skipped slots are all counted on the flag read when the query ends (±10 % when a query straddles a window edge) | Fixed in this phase after all (row 111 withdraws row 110(f)): a skipped slot counts when its scheduled time lies in the window; failing test first; then the 200-run load rule. Fixed in `a4a5a2d`; 200 of 200 in debug and in release |
+| 6 | Minor | c1413dd | The facet test does not deterministically prove a build under commits (catch-up and attach-tail mutants survive 3–9 runs of 10; a final assertion that cannot fail) | Fix: assert from engine stats that catch-up or the attach tail applied a record, rebuilding until it did; wait for a commit begun after the attach; repair or drop the dead assertion. Fixed in `b5d40e7` (mutants 4 and 5 fail 10 of 10 per storage; 200 of 200 in debug and in release) |
+| 7 | Minor | 5eba859 | `nexdb-txn::conflicts` (the model differential of the commit's cross-check) is not in the `differentials` profile; a list of column-storage oracle tests outside it | Add `conflicts` and the listed oracle tests. Fixed in `1609352` (114 tests) |
+| 8 | Nit | c1413dd | `commits_beyond` has no deadline | Fix. Fixed in `b5d40e7` |
+| 9 | Nit | pre-existing | `next_slot(u32::MAX, …)` overflows | Fix: saturating arithmetic and a case. Fixed in `cca37b1` |
+| 10 | Nit | 67d7457 | `rebuild_after_index_reads` never fires without `cross_check` (undocumented); `commits >= 100` dead in `covered` | Fix both. Fixed in `3e95f6d` |
