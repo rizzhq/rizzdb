@@ -766,4 +766,27 @@ mod tests {
         drop(off.read(&l, LockClass::Catalog));
         assert!(off.snapshot().iter().all(|(_, s)| s.count == 0));
     }
+
+    /// Entering the commit section forgets a rollover state armed before it (the reset in
+    /// `enter`, pinned on its own: the guard's drop cannot mask it here).
+    #[test]
+    fn entering_the_commit_section_resets_the_rollover_state() {
+        set_rollover(Rollover::Armed);
+        assert_eq!(rollover(), Rollover::Armed);
+        let guard = enter_commit_section();
+        assert_eq!(rollover(), Rollover::Idle);
+        drop(guard);
+    }
+
+    /// Dropping the section guard forgets a rollover state armed inside the section (the reset
+    /// in `SectionGuard::drop`, pinned on its own: read before any later `enter`).
+    #[test]
+    fn leaving_the_commit_section_resets_the_rollover_state() {
+        let guard = enter_commit_section();
+        set_rollover(Rollover::Armed);
+        assert_eq!(rollover(), Rollover::Armed);
+        drop(guard);
+        assert_eq!(rollover(), Rollover::Idle);
+        set_rollover(Rollover::Idle);
+    }
 }
