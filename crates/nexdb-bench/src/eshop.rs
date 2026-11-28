@@ -1242,7 +1242,8 @@ pub struct EshopReport {
     /// Phase 25 (item A0): the analytics thread's rate (`None`: unpaced).
     pub analytics_rate: Option<f64>,
     /// Phase 25 (item A0, finding R2-L10): analytics slots skipped in the measured window
-    /// because the previous query still ran.
+    /// because the previous query still ran; a slot counts when its scheduled start lies in
+    /// the window (Phase 30a item 23).
     pub analytics_skipped: u64,
     /// Phase 25 (item A0, exit 4): the scan counters of the measured analytics queries, summed
     /// from per-query captures (`nexdb_txn::capture_scan_stats`), so `check_stock` and other
@@ -1373,6 +1374,24 @@ fn slot_start(first: Instant, interval: Duration, slot: u32) -> Instant {
     first + interval * slot
 }
 
+/// How many of `slots` start inside `window` (Phase 30a item 23, batch D review finding 5):
+/// slot `k` starts `k × interval` after the first slot (`next_slot`'s arithmetic, an interval
+/// of at least 1 ns), and `window` is the measuring window as offsets from the first slot's
+/// start, `[t0, end)`. A skipped slot counts in the window its scheduled start lies in, not in
+/// the one the query that skipped it ends in.
+fn slots_in_window(
+    slots: std::ops::Range<u32>,
+    interval: Duration,
+    window: std::ops::Range<Duration>,
+) -> u64 {
+    let i = interval.as_nanos().max(1);
+    // The first slot starting at or after a bound: k × i ≥ t ⇔ k ≥ ⌈t / i⌉.
+    let first_at = |t: Duration| t.as_nanos().div_ceil(i);
+    let lo = first_at(window.start).max(u128::from(slots.start));
+    let hi = first_at(window.end).min(u128::from(slots.end));
+    u64::try_from(hi.saturating_sub(lo)).unwrap_or(u64::MAX)
+}
+
 /// Runs the mix (Phase 18 spec, "Driver").
 ///
 /// # Panics
@@ -1381,6 +1400,9 @@ fn slot_start(first: Instant, interval: Duration, slot: u32) -> Instant {
 #[allow(clippy::too_many_lines)]
 pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let measuring = AtomicBool::new(false);
+    // The measuring window's start and end, set as `measuring` goes true and false: the paced
+    // analytics thread counts a skipped slot by its scheduled start (Phase 30a item 23).
+    let window_at = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     let stop = AtomicBool::new(false);
     let commits = AtomicU64::new(0);
     let start = Instant::now();
@@ -1539,7 +1561,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             }));
         }
         if opts.analytics {
-            let (measuring, stop) = (&measuring, &stop);
+            let (measuring, stop, window_at) = (&measuring, &stop, &window_at);
             handles.push(scope.spawn(move || {
                 let mut samples = Samples::default();
                 // Phase 25 (item A0): slot k starts at `first + k × interval`.
@@ -1575,15 +1597,20 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                         );
                         samples.analytics_scan.add(&scan);
                     }
+                    if let Some((first, interval)) = paced {
+                        let (next, _) = next_slot(slot, first.elapsed(), interval);
+                        // The skipped slots that start in the window, also when this query
+                        // began before it or ended after it (batch D review, finding 5).
+                        let at = |t: Option<&Instant>| {
+                            t.map_or(Duration::MAX, |t| t.saturating_duration_since(first))
+                        };
+                        let window = at(window_at[0].get())..at(window_at[1].get());
+                        samples.analytics_skipped +=
+                            slots_in_window(slot.saturating_add(1)..next, interval, window);
+                        slot = next;
+                    }
                     if opts.ops.is_some() || stop.load(Ordering::Relaxed) {
                         break;
-                    }
-                    if let Some((first, interval)) = paced {
-                        let (next, skipped) = next_slot(slot, first.elapsed(), interval);
-                        if recorded {
-                            samples.analytics_skipped += u64::from(skipped);
-                        }
-                        slot = next;
                     }
                 }
                 samples
@@ -1596,6 +1623,7 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             ends[0] = snap();
         }
         let t0 = Instant::now();
+        let _ = window_at[0].set(t0);
         measuring.store(true, Ordering::Relaxed);
         if opts.ops.is_none() {
             let end = t0 + Duration::from_secs_f64(opts.seconds);
@@ -1609,8 +1637,10 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                 );
             }
         }
+        let end = Instant::now();
+        let _ = window_at[1].set(end);
         measuring.store(false, Ordering::Relaxed);
-        window = t0.elapsed();
+        window = end - t0;
         if opts.ops.is_none() {
             ends[1] = snap();
             stop.store(true, Ordering::Relaxed);
@@ -2516,6 +2546,87 @@ mod tests {
                 assert!(
                     next == slot + 1 || at - elapsed <= interval,
                     "slot {next} at {at:?} skips one too many after {elapsed:?}"
+                );
+            }
+        }
+    }
+
+    /// Phase 30a item 23 (batch D review, finding 5): a skipped slot counts in the window its
+    /// scheduled start lies in, `[t0, end)`. A query that began before the window and skipped
+    /// slots on both sides of `t0` counts only those from `t0` on; one that ends after the
+    /// window counts those before `end`.
+    #[test]
+    fn a_skipped_slot_counts_by_its_scheduled_start() {
+        let ms = Duration::from_millis;
+        let interval = ms(10);
+        let window = ms(500)..ms(2_500);
+        assert_eq!(
+            slots_in_window(40..80, interval, window.clone()),
+            30,
+            "straddles t0"
+        );
+        assert_eq!(
+            slots_in_window(230..270, interval, window.clone()),
+            20,
+            "straddles end"
+        );
+        assert_eq!(
+            slots_in_window(100..140, interval, window.clone()),
+            40,
+            "inside"
+        );
+        assert_eq!(
+            slots_in_window(10..50, interval, window.clone()),
+            0,
+            "before"
+        );
+        assert_eq!(
+            slots_in_window(250..300, interval, window.clone()),
+            0,
+            "from end on"
+        );
+        assert_eq!(
+            slots_in_window(50..51, interval, window.clone()),
+            1,
+            "at t0"
+        );
+        assert_eq!(
+            slots_in_window(249..250, interval, window),
+            1,
+            "just before end"
+        );
+        assert_eq!(
+            slots_in_window(7..7, interval, ms(0)..ms(100)),
+            0,
+            "nothing skipped"
+        );
+        assert_eq!(
+            slots_in_window(40..80, interval, ms(500)..Duration::MAX),
+            30,
+            "the window has not ended"
+        );
+        assert_eq!(
+            slots_in_window(40..80, interval, Duration::MAX..Duration::MAX),
+            0,
+            "the window has not started"
+        );
+        assert_eq!(
+            slots_in_window(0..u32::MAX, Duration::ZERO, ms(1)..ms(2)),
+            1_000_000,
+            "an interval of 1 ns, as `next_slot`'s"
+        );
+        // Against a direct count on synthetic offsets.
+        let interval = Duration::from_micros(70);
+        let window = ms(3)..ms(9);
+        for from in (0..200_u32).step_by(7) {
+            for to in (from..220).step_by(11) {
+                let direct = (from..to)
+                    .filter(|k| window.contains(&(interval * *k)))
+                    .count();
+                assert_eq!(
+                    slots_in_window(from..to, interval, window.clone()),
+                    u64::try_from(direct).unwrap(),
+                    "{from}..{to}"
                 );
             }
         }
