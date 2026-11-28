@@ -12,8 +12,8 @@
 //! writer whose table it touches, under `catch_unwind`: a panic disconnects only that
 //! representation (lifecycle `Disconnected`, empty root, rebuilt by its task); then every attached
 //! writer's coverage advances. Only a panic in the authority apply or the publication itself
-//! poisons the engine ([`PoisonOnUnwind`]). Old roots and writers retired during a section are
-//! dropped after the commit mutex is released ([`Retired`]).
+//! poisons the engine ([`PoisonOnUnwind`](crate::PoisonOnUnwind)). Old roots and writers
+//! retired during a section are dropped after the commit mutex is released ([`Retired`]).
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -23,7 +23,6 @@ use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
 /// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
-pub(crate) use crate::PoisonOnUnwind;
 use crate::locks::{LockStats, WaitHistogram};
 use crate::repr::RepId;
 use crate::root::RepControl;
