@@ -178,6 +178,15 @@ checks only** until GitHub Actions starts jobs again (row 81).
   took 172 s against about 105 s before, a loaded host), which this cut cannot reach
   (`nexdb-log` is below `nexdb-txn`); it passed five times alone, and the ci profile's rerun
   passed (1 343).
+- **B7, the new test, written and run before the cut** (`index/tests.rs`):
+  `a_handover_build_equals_a_replay_of_the_whole_log`. On each storage (reference, LSM,
+  column), 80 seeded inserts, deletes, patches of either column and full updates over 16 keys,
+  then a two-position index (`cat` banded at `[1]`, `w`); `IndexBuild::build` at `visible_ts`
+  with `work_batch` 3 (several chunks) must equal, at both positions (`image_at`, rules
+  checked on both), a writer that replays the whole WAL from an empty state (`replay_exact`,
+  no images) and settles at `visible_ts`; `builds` rises by 1 and `build_rows_read` by the
+  number of live rows; `root().rows` is that number. Passed at `5bd1870` plus the test; checked
+  to fail with the build loop stopping after its first chunk (a temporary edit, undone).
 
 ## Review log
 
