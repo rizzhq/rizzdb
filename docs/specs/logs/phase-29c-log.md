@@ -122,6 +122,22 @@ checks only** until GitHub Actions starts jobs again (row 81).
   full nextest, the differentials in release, the tiny and column configurations, the
   `--all-features` docs), which belong to the batch's done gate; the B1 tests in release.
 
+### Item 2 (B4–B9, B11), 2026-11-28
+
+- **B4.** `RetainedValues` and `RetainedBatch` moved from `authority.rs` to `index/keep.rs`
+  (which moves as `keep`), `IndexDelta` to `ordered.rs` (whose `IndexDelta` moves in I4), each
+  text unchanged. `authority.rs` keeps `pub use crate::index::{RetainedBatch, RetainedValues}`
+  and `pub use crate::ordered::IndexDelta`, so `nexdb_txn::authority::*` (a `pub` module), the
+  storage traits and the three storages are unchanged; `index.rs` gains `pub use
+  keep::{RetainedBatch, RetainedValues}` (the crate's `pub(crate) use keep::*` glob cannot be
+  re-exported as `pub`). The module doc of `authority.rs` says where they are defined. Pin:
+  the build. Not required, run for information on an uncommitted `git commit-tree` object:
+  `check-move.py` maps both blocks (`authority.rs:370-397 -> index/keep.rs:11-38`, 2 items;
+  `authority.rs:39-50 -> ordered.rs:22-33`, 1 item) with no rustfmt fallback and reports
+  "NOT A MOVE" only for the three new re-exports (`--allow-pub`, not in a trailer) and the
+  imports they create, which a definition move with a kept path needs. The ci profile: 1 343
+  passed, 57 skipped.
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable

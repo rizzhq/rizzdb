@@ -17,8 +17,20 @@ use nexdb_core::{
     TableId, Value,
 };
 
-use crate::authority::IndexDelta;
 use crate::catalog::Catalog;
+
+/// One write's change to one ordered index (ADR 0029 decision 5): the entry key the
+/// superseded version held (`None` for an insert) and the one the after-image holds (`None`
+/// for a delete). Never both equal: an unchanged tuple has no delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDelta {
+    /// The index.
+    pub index: nexdb_core::IndexId,
+    /// The superseded entry (a tombstone is written for it).
+    pub old: Option<Key>,
+    /// The new entry (a put is written for it).
+    pub new: Option<Key>,
+}
 
 /// An ordered index of a written table, as the write path encodes it.
 #[derive(Clone, Debug)]

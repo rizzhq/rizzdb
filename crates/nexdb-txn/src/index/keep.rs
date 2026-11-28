@@ -1,13 +1,41 @@
 //! The keep-sets a prune captures from the authority.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nexdb_core::{Result, RowId, Timestamp};
+use nexdb_core::{Result, RowId, Timestamp, Value};
 
-use crate::authority::RetainedValues;
 use crate::table::Gc;
 
 use super::IndexShared;
+
+/// The values one column takes among a row's retained versions at a horizon (an index
+/// keep-set, [`crate::Gc::retained_values`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedValues {
+    /// The distinct values of the column among the retained versions that are rows.
+    pub values: BTreeSet<Value>,
+    /// The column's value in the latest version (`None`: a tombstone).
+    pub latest: Option<Value>,
+    /// The only retained version is the one visible at the horizon.
+    pub settled: bool,
+}
+
+/// What [`crate::Gc::retained_values`] found for a prefix of the requested rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedBatch {
+    /// The `applied_through` the values reflect.
+    pub applied_through: Timestamp,
+    /// The authority's prune point at the capture (its coverage lower bound): chains may be
+    /// shortened up to it, so the values are never interpreted below it (Phase 11 spec,
+    /// "Per-row prune at `H`").
+    pub pruned_at: Timestamp,
+    /// The length of the examined prefix of the requested rows (at least 1 if any were
+    /// requested); the caller continues after it.
+    pub examined: usize,
+    /// Per examined row the authority still holds: its values, or `None` if its retained chain
+    /// was too long to walk in the hold.
+    pub rows: Vec<(RowId, Option<RetainedValues>)>,
+}
 
 /// What a prune knows about the dirty rows of a batch, by `RowId.sequence`: the values among
 /// a row's retained versions at the horizon, its latest value, and whether its only retained
