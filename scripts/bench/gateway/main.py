@@ -4,6 +4,10 @@ The only way agent sessions reach GCP. A shared key (header X-Bench-Key, injecte
 session environment's proxy) authorizes; the gateway itself limits what can happen:
 allowed machine types only, at most BENCH_MAX_ACTIVE VMs at once and BENCH_MAX_PER_DAY
 launches a day, one project, one bucket. It deletes nothing (VMs delete themselves).
+
+Phase 30b item 11: each gunicorn thread has its own authorized session (a `requests` session
+is not safe to share across threads), every outbound request carries `TIMEOUT`, and the
+VM's bootstrap passes no token as a command-line argument.
 """
 
 import base64
@@ -36,11 +40,30 @@ SUITE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 FILE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 
-creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-http = AuthorizedSession(creds)
+# (connect, read) seconds for every outbound request; the session's own token refresh is
+# bounded by the read part. Below gunicorn's 120 s worker timeout.
+TIMEOUT = (10, 60)
+
 app = Flask(__name__)
 _key = {"value": None, "at": 0.0}
+_key_lock = threading.Lock()
 _launch_lock = threading.Lock()
+_local = threading.local()
+
+
+def session():
+    """This thread's authorized session, made on its first request."""
+    s = getattr(_local, "session", None)
+    if s is None:
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        s = AuthorizedSession(creds, refresh_timeout=TIMEOUT[1])
+        _local.session = s
+    return s
+
+
+def call(method, url, **kwargs):
+    """One outbound request on this thread's session, with `TIMEOUT`."""
+    return session().request(method, url, timeout=TIMEOUT, **kwargs)
 
 # The VM's startup script: clone the commit, then run that commit's own runner script.
 BOOTSTRAP = r"""#!/bin/bash
@@ -58,29 +81,35 @@ fail() {
 }
 trap fail ERR
 apt-get update -qq && apt-get install -y -qq git jq >/dev/null
+# Neither token is a command-line argument (visible to every process): curl reads the header
+# from a file descriptor, git from its environment (GIT_CONFIG_*).
 TOKEN=$(md instance/service-accounts/default/token | jq -r .access_token)
-GH=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+GH=$(curl -sf -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
   "https://secretmanager.googleapis.com/v1/projects/$PROJECT/secrets/github-nexdb-read/versions/latest:access" \
   | jq -r .payload.data | base64 -d)
-git clone -q "https://x-access-token:$GH@github.com/$REPO.git" /opt/nexdb
-unset GH
-cd /opt/nexdb && git remote set-url origin "https://github.com/$REPO.git" && git checkout -q "$COMMIT"
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+  GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH" | base64 -w0)" \
+  git clone -q "https://github.com/$REPO.git" /opt/nexdb
+unset GH TOKEN
+cd /opt/nexdb && git checkout -q "$COMMIT"
 trap - ERR
 exec bash scripts/bench/gce-startup.sh
 """
 
 
 def bench_key():
-    if _key["value"] is None or time.time() - _key["at"] > 300:
-        r = http.get(
-            f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/"
-            f"{KEY_SECRET}/versions/latest:access"
-        )
-        if r.status_code != 200:
-            return None
-        _key["value"] = base64.b64decode(r.json()["payload"]["data"]).decode().strip()
-        _key["at"] = time.time()
-    return _key["value"]
+    with _key_lock:
+        if _key["value"] is None or time.time() - _key["at"] > 300:
+            r = call(
+                "GET",
+                f"https://secretmanager.googleapis.com/v1/projects/{PROJECT}/secrets/"
+                f"{KEY_SECRET}/versions/latest:access",
+            )
+            if r.status_code != 200:
+                return None
+            _key["value"] = base64.b64decode(r.json()["payload"]["data"]).decode().strip()
+            _key["at"] = time.time()
+        return _key["value"]
 
 
 @app.before_request
@@ -95,7 +124,7 @@ def authorize():
 
 
 def bench_instances():
-    r = http.get(f"{COMPUTE}/instances", params={"filter": "labels.purpose=nexdb-bench"})
+    r = call("GET", f"{COMPUTE}/instances", params={"filter": "labels.purpose=nexdb-bench"})
     r.raise_for_status()
     return r.json().get("items", [])
 
@@ -108,7 +137,7 @@ def objects(prefix, delimiter=None):
     while True:
         if token:
             params["pageToken"] = token
-        r = http.get(STORAGE, params=params)
+        r = call("GET", STORAGE, params=params)
         r.raise_for_status()
         body = r.json()
         names += [o["name"] for o in body.get("items", [])]
@@ -119,12 +148,13 @@ def objects(prefix, delimiter=None):
 
 
 def read_object(name):
-    r = http.get(f"{STORAGE}/{urllib.parse.quote(name, safe='')}", params={"alt": "media"})
+    r = call("GET", f"{STORAGE}/{urllib.parse.quote(name, safe='')}", params={"alt": "media"})
     return r.status_code, r.content
 
 
 def write_object(name, data):
-    r = http.post(
+    r = call(
+        "POST",
         f"https://storage.googleapis.com/upload/storage/v1/b/{BUCKET}/o",
         params={"uploadType": "media", "name": name},
         data=data,
@@ -209,7 +239,7 @@ def create_run():
                 {"key": "nexdb-repo", "value": REPO},
             ]},
         }
-        r = http.post(f"{COMPUTE}/instances", json=instance)
+        r = call("POST", f"{COMPUTE}/instances", json=instance)
         if r.status_code >= 300:
             return jsonify(error="compute API", detail=r.json()), 502
         at = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
@@ -246,8 +276,8 @@ def get_file(run, name):
 def serial(run):
     if not RUN_RE.match(run):
         return jsonify(error="bad run id"), 400
-    r = http.get(f"{COMPUTE}/instances/nexdb-run-{run}/serialPort",
-                 params={"start": request.args.get("start", "0")})
+    r = call("GET", f"{COMPUTE}/instances/nexdb-run-{run}/serialPort",
+             params={"start": request.args.get("start", "0")})
     if r.status_code != 200:
         return jsonify(error="no such running instance"), 404
     body = r.json()

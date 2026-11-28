@@ -3,8 +3,9 @@
 # `scripts/**/*.sh`; `ruff check` and `python3 -m py_compile` (compiled into a temporary
 # directory, nothing written beside the sources) on the bench gateway, `scripts/*.py`,
 # `scripts/bench/*.py` and `scripts/tests/*.py`; then the self-tests of
-# `bench/compare-results.py` (Phase 30b item 9) and of `bench/gce-startup.sh`'s failure paths
-# with stubbed tools (Phase 30b item 12), the fixture self-tests of `check-move.py`
+# `bench/compare-results.py` (Phase 30b item 9), of the bench gateway's outbound side (item
+# 11, `flask` and `google-auth` faked) and of `bench/gce-startup.sh`'s failure paths with
+# stubbed tools (item 12), the fixture self-tests of `check-move.py`
 # (Phase 29b spec, "Move discipline": scratch git repositories, the pinned `rustfmt`), of
 # `check-mir.sh` (scratch cargo crates built on the pinned toolchain, about 20 s) and of
 # `count-lines.sh`. A
@@ -79,6 +80,10 @@ if ! PYTHONPYCACHEPREFIX="$cache" python3 "$root/scripts/tests/compare_results_t
   failed=1
 fi
 echo "check-scripts: compare-results.py self-test run"
+if ! PYTHONPYCACHEPREFIX="$cache" python3 "$root/scripts/tests/gateway_test.py"; then
+  echo "check-scripts: gateway self-test failed" >&2
+  failed=1
+fi
 if ! "$root/scripts/tests/gce_startup_test.sh"; then
   echo "check-scripts: gce-startup.sh self-test failed" >&2
   failed=1

@@ -1,6 +1,11 @@
 # Deploys the gateway from an inline source archive (the gcloud MCP tool uploads single files only).
+# Phase 30b item 11: the build step's image is pinned by digest: the `slim` tag as resolved on
+# 2026-11-28. To refresh, read the tag's current digest (the Docker-Content-Digest header of
+#   curl -sI https://gcr.io/v2/google.com/cloudsdktool/cloud-sdk/manifests/slim
+# or `gcloud artifacts docker images describe gcr.io/google.com/cloudsdktool/cloud-sdk:slim`)
+# and replace the digest below.
 steps:
-  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:58661d3e1ea51bdf05fb4cb536467f186dd14304eb128ea0a2184653b2dce548
     entrypoint: bash
     args:
       - -c
