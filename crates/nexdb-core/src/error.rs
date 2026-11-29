@@ -195,12 +195,19 @@ pub enum Error {
     /// stalls and the flushing rule"). Raised by `Txn::commit` before the commit section:
     /// nothing was written and nothing is poisoned; `commit` consumed the transaction, so a
     /// retry runs the work again in a new transaction (as after `WriteConflict`).
-    #[error("write stalled on table {table}: {reason}")]
+    #[error(
+        "write stalled on table {table}: {reason}{}",
+        cause.as_ref().map(|c| format!("; cause: {c}")).unwrap_or_default()
+    )]
     WriteStalled {
         /// The table whose stall did not clear.
         table: TableId,
         /// Which stall rule held.
         reason: String,
+        /// Phase 30b (ADR 0042 decision 4): the error of the background task that failed to
+        /// clear the stall (the stalled table's storage task, else the checkpoint task, else
+        /// the committer's last failed help step); `None` when the stall is plain load.
+        cause: Option<Box<Error>>,
     },
     /// WAL segments with valid frames exist, but no valid manifest.
     #[error("no valid manifest, but the WAL holds records")]
