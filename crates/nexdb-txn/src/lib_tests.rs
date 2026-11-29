@@ -452,7 +452,7 @@ fn lock_ranks_are_checked_in_debug_builds() {
     assert!(equal.is_err(), "equal rank 4");
     let manifest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _commit = ranked(rank::COMMIT);
-        let _ = crate::authority::lock_manifest(&e.manifest);
+        let _ = crate::authority::lock_manifest(&e.checkpoint.manifest);
     }));
     assert!(manifest.is_err(), "manifest mutex under the commit mutex");
     // The stack is empty again after the unwinds: a normal checkpoint works.

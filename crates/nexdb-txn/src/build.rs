@@ -423,7 +423,7 @@ impl EngineInner {
                         job.t0,
                         &mut it,
                         false,
-                        &self.manifest,
+                        &self.checkpoint.manifest,
                         &mut job.files,
                     )?;
                     spills.extend(runs);
@@ -449,7 +449,7 @@ impl EngineInner {
                         job.t0,
                         &mut it,
                         true,
-                        &self.manifest,
+                        &self.checkpoint.manifest,
                         &mut job.files,
                     )?
                 } else {
@@ -459,7 +459,7 @@ impl EngineInner {
                         job.t0,
                         &mut *it,
                         true,
-                        &self.manifest,
+                        &self.checkpoint.manifest,
                         &mut job.files,
                     )?;
                     drop(it);
@@ -477,15 +477,16 @@ impl EngineInner {
                 let lsm = storage.ok_or_else(|| Error::Unsupported {
                     message: "a backfill of a storage without index trees".to_owned(),
                 })?;
-                let installed = match lsm.install_backfill(job.index, job.t0, &runs, &self.manifest)
-                {
-                    Ok(installed) => installed,
-                    Err(e) => {
-                        // `install_backfill` retired the runs (review of 6b/7a, 5).
-                        job.files.clear();
-                        return Err(e);
-                    }
-                };
+                let installed =
+                    match lsm.install_backfill(job.index, job.t0, &runs, &self.checkpoint.manifest)
+                    {
+                        Ok(installed) => installed,
+                        Err(e) => {
+                            // `install_backfill` retired the runs (review of 6b/7a, 5).
+                            job.files.clear();
+                            return Err(e);
+                        }
+                    };
                 if installed {
                     // The runs are the manifest's now.
                     job.files.clear();

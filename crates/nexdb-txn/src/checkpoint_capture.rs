@@ -67,6 +67,7 @@ impl EngineInner {
     fn checkpoint_run_with(&self, flushing: bool) -> Result<()> {
         let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
+            .checkpoint
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -125,7 +126,7 @@ impl EngineInner {
     /// storage progress instead), possibly on this very thread (a checkpoint hook's commit),
     /// so the helper never waits for it (agent code review of item 7).
     pub(crate) fn try_checkpoint(&self, still_needed: impl FnOnce() -> bool) -> Option<Result<()>> {
-        let run = match self.checkpoint_run.try_lock() {
+        let run = match self.checkpoint.checkpoint_run.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
@@ -145,17 +146,19 @@ impl EngineInner {
     pub(crate) fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
         debug_assert!(
             matches!(
-                self.checkpoint_run.try_lock(),
+                self.checkpoint.checkpoint_run.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ),
             "a checkpoint runs with the checkpoint-run mutex held"
         );
         let mark = self
+            .checkpoint
             .checkpoint_wal_mark
             .load(std::sync::atomic::Ordering::Relaxed);
         let result = self.checkpoint_run_held(kind);
         if result.is_err() {
-            self.checkpoint_wal_mark
+            self.checkpoint
+                .checkpoint_wal_mark
                 .store(mark, std::sync::atomic::Ordering::Relaxed);
         }
         result
@@ -165,7 +168,7 @@ impl EngineInner {
     fn checkpoint_run_held(&self, kind: CheckpointKind) -> Result<()> {
         let capture = self.capture_checkpoint(kind)?;
         {
-            let (mut manifest, _rank) = lock_manifest(&self.manifest);
+            let (mut manifest, _rank) = lock_manifest(&self.checkpoint.manifest);
             let current = manifest.current();
             // P0 rule, extended by 13a step 3 and Phase 14 ("No-op rule"): a checkpoint at an
             // unchanged state is a no-op; a representation that attached since the manifest
@@ -196,7 +199,7 @@ impl EngineInner {
         let before_read: Option<&dyn Fn()> = before_read.as_ref().map(|f| f as &dyn Fn());
         #[cfg(not(feature = "testing"))]
         let before_read: Option<&dyn Fn()> = None;
-        let result = write_and_install(&self.manifest, &self.vfs, &capture, before_read);
+        let result = write_and_install(&self.checkpoint.manifest, &self.vfs, &capture, before_read);
         drop(capture); // the pin
         result
     }
@@ -223,7 +226,8 @@ impl EngineInner {
         }
         let header = section.durable.meta().clone();
         let wal_now = self.wal_appended.load(std::sync::atomic::Ordering::Relaxed);
-        self.checkpoint_wal_mark
+        self.checkpoint
+            .checkpoint_wal_mark
             .store(wal_now, std::sync::atomic::Ordering::Relaxed);
         let history = section.history.clone();
         debug_assert_eq!(
@@ -302,7 +306,7 @@ impl EngineInner {
             })
             .collect::<Vec<_>>();
         #[cfg(feature = "testing")]
-        self.capture_steps.store(
+        self.checkpoint.capture_steps.store(
             u64::try_from(tables.len() + reps.len()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -334,7 +338,8 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn checkpoint_capture_steps(&self) -> u64 {
-        self.capture_steps
+        self.checkpoint
+            .capture_steps
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -351,7 +356,7 @@ impl EngineInner {
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
     /// `max_buffered`; Phase 13a exit criteria 2 and 9). Takes the manifest mutex.
     pub fn checkpoint_stats(&self) -> CheckpointStats {
-        *lock_manifest(&self.manifest).0.stats()
+        *lock_manifest(&self.checkpoint.manifest).0.stats()
     }
 
     /// **Test only:** the current manifest (the last one installed or chosen at recovery).
@@ -359,7 +364,7 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn current_manifest(&self) -> ManifestV2 {
-        lock_manifest(&self.manifest).0.current().clone()
+        lock_manifest(&self.checkpoint.manifest).0.current().clone()
     }
 
     /// **Test only:** closes the manifest's edit log, so the next install rolls to a new
@@ -367,7 +372,7 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn close_manifest_log(&self) {
-        lock_manifest(&self.manifest).0.close_log();
+        lock_manifest(&self.checkpoint.manifest).0.close_log();
     }
 
     /// Under the commit section (O(catalog), no rows): the durable meta state as a checkpoint

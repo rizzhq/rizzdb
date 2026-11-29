@@ -146,7 +146,7 @@ impl EngineInner {
             }
         };
         // 2. The hold, before the seal.
-        let hold = lock_manifest(&self.manifest).0.hold();
+        let hold = lock_manifest(&self.checkpoint.manifest).0.hold();
         #[cfg(feature = "testing")]
         at(BackupPoint::Held);
         // 3. A spare first (outside every lock; best effort), then the seal.
@@ -209,7 +209,7 @@ impl EngineInner {
         report.copied_bytes += bytes.len() as u64;
         // What the hold kept that the source no longer references.
         let current: HashSet<FileId> = {
-            let (manifest, _rank) = lock_manifest(&self.manifest);
+            let (manifest, _rank) = lock_manifest(&self.checkpoint.manifest);
             manifest.current().files().map(|(_, f)| f.id).collect()
         };
         report.held_retired_bytes = held

@@ -56,7 +56,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn lsm_flush(&self, table: TableId) -> Result<bool> {
         let _gate = self.close.enter()?;
-        self.with_lsm_probe(table, |l| l.flush_oldest(&self.manifest))?
+        self.with_lsm_probe(table, |l| l.flush_oldest(&self.checkpoint.manifest))?
     }
 
     /// **Test only:** runs one compaction of `table` (row tree first, else key tree) to
@@ -70,7 +70,7 @@ impl EngineInner {
         let _gate = self.close.enter()?;
         self.with_lsm_probe(table, |lsm| {
             for tree in lsm.trees() {
-                if lsm.compact(tree, &self.manifest)? {
+                if lsm.compact(tree, &self.checkpoint.manifest)? {
                     return Ok(true);
                 }
             }
@@ -87,7 +87,8 @@ impl EngineInner {
     /// `Unsupported` for a non-LSM table or one with uninstalled runs; a compaction's error.
     pub fn lsm_compact_all(&self, table: TableId) -> Result<()> {
         let _gate = self.close.enter()?;
-        self.lsm_storage(table)?.compact_all(&self.manifest)
+        self.lsm_storage(table)?
+            .compact_all(&self.checkpoint.manifest)
     }
 
     /// **Measurement only** (Phase 13b work item 9, exit criterion 11): compacts every
@@ -105,7 +106,7 @@ impl EngineInner {
         self.with_lsm_probe(table, |lsm| {
             let mut any = false;
             for tree in lsm.trees() {
-                any |= lsm.compact_level0(tree, &self.manifest)?;
+                any |= lsm.compact_level0(tree, &self.checkpoint.manifest)?;
             }
             Ok(any)
         })?

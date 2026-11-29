@@ -436,14 +436,8 @@ pub struct EngineInner {
     priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) commit: std::sync::Mutex<CommitSection>,
-    /// The checkpoint-run mutex (rank 1, Phase 13a spec, "Engine checkpoint"): serializes
-    /// `checkpoint()` calls for their whole duration; taken by nothing else. Checkpoints read
-    /// rows from a maintenance pin outside the commit section (Phase 10 spec).
-    checkpoint_run: std::sync::Mutex<()>,
-    /// The manifest mutex (rank 6; ADR 0012's single writer of manifests): held for id
-    /// allocation, an install and cleanup, never while a commit, store or authority lock is
-    /// held; the commit section never takes it.
-    manifest: std::sync::Mutex<Checkpointer>,
+    /// The checkpoint-run and manifest mutexes and the checkpoint task's marks (`Checkpoints`).
+    pub(crate) checkpoint: Checkpoints,
     /// The database directory (component files are written in place).
     vfs: std::sync::Arc<dyn Vfs>,
     /// **Test only:** the test hooks and probes (`Hooks`).
@@ -493,11 +487,6 @@ pub struct EngineInner {
     builds: IndexBuilds,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
-    pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
-    /// Steps of the last checkpoint capture (tables + representations; work-bound test).
-    #[cfg(feature = "testing")]
-    capture_steps: std::sync::atomic::AtomicU64,
     /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
     /// `crate::close`).
     pub(crate) close: close::CloseState,
@@ -507,6 +496,23 @@ pub struct EngineInner {
     /// session or transaction drops: another process cannot open the directory while a stale
     /// transaction still reads its files.
     dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
+}
+
+/// [`EngineInner`]'s checkpoint state (Phase 29c, criterion 7).
+struct Checkpoints {
+    /// The checkpoint-run mutex (rank 1, Phase 13a spec, "Engine checkpoint"): serializes
+    /// `checkpoint()` calls for their whole duration; taken by nothing else. Checkpoints read
+    /// rows from a maintenance pin outside the commit section (Phase 10 spec).
+    checkpoint_run: std::sync::Mutex<()>,
+    /// The manifest mutex (rank 6; ADR 0012's single writer of manifests): held for id
+    /// allocation, an install and cleanup, never while a commit, store or authority lock is
+    /// held; the commit section never takes it.
+    manifest: std::sync::Mutex<Checkpointer>,
+    /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
+    pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
+    /// Steps of the last checkpoint capture (tables + representations; work-bound test).
+    #[cfg(feature = "testing")]
+    capture_steps: std::sync::atomic::AtomicU64,
 }
 
 /// [`EngineInner`]'s executor and background tasks (Phase 29c, criterion 7).

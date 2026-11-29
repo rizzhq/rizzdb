@@ -223,8 +223,13 @@ impl EngineInner {
                 queue: std::collections::VecDeque::new(),
                 catalog: catalog.clone(),
             }),
-            checkpoint_run: std::sync::Mutex::new(()),
-            manifest: std::sync::Mutex::new(checkpointer),
+            checkpoint: crate::Checkpoints {
+                checkpoint_run: std::sync::Mutex::new(()),
+                manifest: std::sync::Mutex::new(checkpointer),
+                checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "testing")]
+                capture_steps: std::sync::atomic::AtomicU64::new(0),
+            },
             vfs,
             #[cfg(feature = "testing")]
             hooks: crate::Hooks {
@@ -258,9 +263,6 @@ impl EngineInner {
                 build_failures: std::sync::Mutex::default(),
             },
             wal_appended,
-            checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(feature = "testing")]
-            capture_steps: std::sync::atomic::AtomicU64::new(0),
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }
