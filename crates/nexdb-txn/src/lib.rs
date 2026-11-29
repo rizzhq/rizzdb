@@ -1102,3 +1102,9 @@ mod sync_tests;
 
 #[cfg(all(test, not(loom)))]
 mod index_file_engine_tests;
+
+// Phase 29c item 7 (the pattern of decision log row 123, as for I3): keeps rustc's printing of
+// `roaring` types stable across the I4 move, which takes the facet algebra (`facet_counts`,
+// `bitmap_scan`, `facet_candidates`) from this crate, which names no `roaring` path, into
+// `nexdb-index`, which does; removed in the commit right after it.
+use roaring as _;
