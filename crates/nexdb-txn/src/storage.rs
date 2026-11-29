@@ -454,7 +454,15 @@ impl EngineInner {
                 if progress { Step::Progress } else { Step::Idle }
             }
             Err(e) => {
-                self.record_failure(task, e, extra);
+                // Review of 30b (D1): a concurrent step of the table (a `maintain_storage`
+                // caller, a settle) whose flush or compaction succeeded after this failure
+                // cleared its backoff, possibly before this record: the record is then
+                // cleared too. Every flush and compaction error backs off or marks a tree
+                // corrupt; `Poisoned` (no maintenance section) stays.
+                let poisoned = matches!(e, Error::Poisoned);
+                self.record_failure_unless(task, e, extra, || {
+                    !poisoned && lsm.corruption().is_none() && self.storage_retry_at(lsm).is_none()
+                });
                 Step::Idle
             }
         };
@@ -685,44 +693,45 @@ impl EngineInner {
         if !requested && !self.checkpoint_due() {
             return Step::Idle;
         }
-        let (step, outcome) =
-            match self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain) {
-                Ok(()) => {
-                    counters.task_checkpoints.fetch_add(1, RELAXED);
-                    counters.checkpoint_failures.store(0, RELAXED);
-                    *counters
-                        .checkpoint_retry_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    (Step::Progress, None)
+        // Review of 30b (D1): the outcome is recorded under the checkpoint-run mutex, so a
+        // failure is never recorded after a later checkpoint's success cleared the record
+        // (`checkpoint_holding_run` clears it, and the backoff, on every successful run); the
+        // event is sent with the mutex released.
+        let (result, recovered) =
+            self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain);
+        let (step, event) = match result {
+            Ok(()) => {
+                counters.task_checkpoints.fetch_add(1, RELAXED);
+                (Step::Progress, recovered)
+            }
+            Err(e) => {
+                counters.task_checkpoint_failures.fetch_add(1, RELAXED);
+                // The failed run restored the WAL mark: the volume rule stays due (retried
+                // after the backoff).
+                if requested {
+                    counters
+                        .checkpoint_requested
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
-                Err(e) => {
-                    counters.task_checkpoint_failures.fetch_add(1, RELAXED);
-                    // The failed run restored the WAL mark: the volume rule stays due (retried
-                    // after the backoff).
-                    if requested {
-                        counters
-                            .checkpoint_requested
-                            .store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    let failures = counters.checkpoint_failures.fetch_add(1, RELAXED) + 1;
-                    *counters
-                        .checkpoint_retry_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retry_after(
-                        self.config.clock.now(),
-                        self.config.rebuild_backoff,
-                        failures,
-                    ));
-                    (Step::Idle, Some(e))
-                }
-            };
-        // Phase 30b (I3): recorded with the checkpoint-run mutex released.
+                let failures = counters.checkpoint_failures.fetch_add(1, RELAXED) + 1;
+                *counters
+                    .checkpoint_retry_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retry_after(
+                    self.config.clock.now(),
+                    self.config.rebuild_backoff,
+                    failures,
+                ));
+                (
+                    Step::Idle,
+                    Some(self.note_failure(crate::TaskName::Checkpoint, e, 0)),
+                )
+            }
+        };
         drop(_run);
         drop(_rank);
-        match outcome {
-            None => self.record_success(crate::TaskName::Checkpoint, || true),
-            Some(e) => self.record_failure(crate::TaskName::Checkpoint, e, 0),
+        if let Some(event) = event {
+            self.send_event(&event);
         }
         step
     }

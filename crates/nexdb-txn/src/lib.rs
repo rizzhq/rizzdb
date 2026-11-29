@@ -1030,10 +1030,7 @@ impl EngineInner {
             first.get_or_insert(e);
         }
         if first.is_none() {
-            first = nexdb_base::sync::lock(&self.tasks.errors)
-                .values()
-                .next()
-                .map(|b| b.error.clone());
+            first = nexdb_base::sync::lock(&self.tasks.errors).first_error();
         }
         first.map_or(Ok(()), Err)
     }

@@ -174,8 +174,8 @@ impl EngineInner {
 
     /// A settled engine's answer: the first unresolved background failure, else `true`.
     fn settled(&self) -> Result<bool> {
-        match lock(&self.tasks.errors).values().next() {
-            Some(b) => Err(b.error.clone()),
+        match lock(&self.tasks.errors).first_error() {
+            Some(e) => Err(e),
             None => Ok(true),
         }
     }
