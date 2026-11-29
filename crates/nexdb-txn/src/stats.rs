@@ -21,14 +21,14 @@ impl EngineInner {
     /// maximum and each section kind's longest hold (Phase 13b item 2a). Empty with lock
     /// statistics off.
     pub fn take_anatomy_window(&self) -> anatomy::AnatomyWindow {
-        self.anatomy.take_window()
+        self.commit.anatomy.take_window()
     }
 
     /// **Measurement only:** the slowest commits since the previous call (Phase 20 item 4):
     /// the slowest one taken apart (prepare, section wait, sequence, wait until visible) and how
     /// many took 100 ms or more, by the part that dominated. Empty with lock statistics off.
     pub fn take_slow_commits(&self) -> anatomy::SlowCommits {
-        self.commit_times.take()
+        self.commit.commit_times.take()
     }
 
     /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
@@ -47,7 +47,9 @@ impl EngineInner {
     /// Encoded WAL frame bytes appended since open, frame headers included, segment headers
     /// not (`Durable::appended_bytes`; measurement, Phase 22 item 0). Lock-free.
     pub fn wal_appended_bytes(&self) -> u64 {
-        self.wal_appended.load(std::sync::atomic::Ordering::Relaxed)
+        self.commit
+            .wal_appended
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
@@ -109,7 +111,7 @@ impl EngineInner {
         // could lose versions to a commit and a GC step in between (review finding 3).
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::ReadOnly,
             &*self.config.clock,
         );

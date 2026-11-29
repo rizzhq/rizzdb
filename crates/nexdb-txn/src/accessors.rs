@@ -48,7 +48,7 @@ impl EngineInner {
         };
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::Maintenance(MaintenancePurpose::Build),
             &*self.config.clock,
         );
@@ -190,7 +190,7 @@ impl EngineInner {
         let pin = SnapshotRegistry::pin_at(
             &self.snapshots.registry,
             ts,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::ReadOnly,
             &*self.config.clock,
         )?;
@@ -201,7 +201,7 @@ impl EngineInner {
     fn read_write_pin(&self) -> (SnapshotPin, TxnId) {
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::ReadWrite,
             &*self.config.clock,
         );
@@ -213,7 +213,7 @@ impl EngineInner {
     fn read_only_pin(&self) -> SnapshotPin {
         SnapshotRegistry::pin_current(
             &self.snapshots.registry,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::ReadOnly,
             &*self.config.clock,
         )
@@ -222,7 +222,7 @@ impl EngineInner {
     /// Both GC horizons, computed now (ADR 0017).
     pub fn horizons(&self) -> Horizons {
         self.snapshots.registry.horizons(
-            &self.visible_ts,
+            &self.commit.visible_ts,
             self.clock().now(),
             self.config.pin_policy.read_write_limit,
         )

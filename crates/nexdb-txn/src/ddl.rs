@@ -43,7 +43,9 @@ impl EngineInner {
         let previous =
             crate::catalog::swap_for_ddl(&self.locks, &self.catalog, &mut section.catalog, next);
         before_publish(section);
-        self.visible_ts.store(commit_ts.get(), Ordering::Release);
+        self.commit
+            .visible_ts
+            .store(commit_ts.get(), Ordering::Release);
         previous
     }
 

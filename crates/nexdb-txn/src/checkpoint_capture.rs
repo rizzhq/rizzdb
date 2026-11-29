@@ -225,7 +225,10 @@ impl EngineInner {
             probe(true);
         }
         let header = section.durable.meta().clone();
-        let wal_now = self.wal_appended.load(std::sync::atomic::Ordering::Relaxed);
+        let wal_now = self
+            .commit
+            .wal_appended
+            .load(std::sync::atomic::Ordering::Relaxed);
         self.checkpoint
             .checkpoint_wal_mark
             .store(wal_now, std::sync::atomic::Ordering::Relaxed);
@@ -237,7 +240,7 @@ impl EngineInner {
         );
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::Maintenance(MaintenancePurpose::Checkpoint),
             &*self.config.clock,
         );
@@ -397,7 +400,7 @@ impl EngineInner {
         let header = section.durable.meta().clone();
         let pin = SnapshotRegistry::pin_current(
             &self.snapshots.registry,
-            &self.visible_ts,
+            &self.commit.visible_ts,
             PinKind::Maintenance(purpose),
             &*self.config.clock,
         );
