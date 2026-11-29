@@ -82,3 +82,17 @@ The body above is unchanged. What it says that is no longer true:
 - Column projections as manifest components with `<id>.seg` files are deleted; the manifest refuses the retired representation kind (ADR 0035 decisions 1 and 5).
 - The index file is body version 2 with one section per position (ADR 0033).
 - Still holds for bitmap indexes: a manifest component with its own `replay_from`, `rebuild-required`, the rewrite rule, and load, exact replay and settle at open.
+
+## Amendments (Phase 29c, 2026-11-29)
+
+### 2026-11-29, Phase 29c I2: the index file and the checkpoint decisions are in `nexdb-index`
+
+Follows `5c2536f` (Phase 29c item 6, I2; review of item 6, F2: this amendment was due in that
+commit). The index component's file format, its reader with the decode rules X1–X11 and its
+writers (`read_index_file`, `write_index_file_buffered`; formerly
+`crates/nexdb-txn/src/index_file.rs`) are the module `nexdb_index::file`, and the rewrite rule
+with the checkpoint's decisions (`decide`, `decide_capture`, `write_rep_file`; formerly
+`crates/nexdb-txn/src/persist.rs`) the module `nexdb_index::persist`, both unchanged. The
+engine's checkpoint capture (which pins the snapshot and takes the commit section) calls
+them. The load, the exact replay and the settle at open move with the index writer (I3).
+
