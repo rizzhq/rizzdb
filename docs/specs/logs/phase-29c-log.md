@@ -1468,3 +1468,40 @@ after the last: both documentation builds, `scripts/check-bench-plain.sh`, the l
 `cargo check -p nexdb-index --all-targets` and `cargo test -p nexdb-index`: both doc builds
 pass, `check-bench-plain.sh` 11 commands (`testing: off`), loom 43 (4 + 3 + 36, warning-free),
 no warning, 34 tests (the 20 decode tests among them).
+
+Review of item 8 (`high`, an independent agent, 2026-11-29, range `c8e4668..7311a0e`): no
+blocking or major finding; one minor, four notes. The reviewer normalised the group paths
+away (`.<group>.<member>` to `.<member>`, `.commit.section` to `.commit`) in the sources of
+every one of the seven commits and found, after `rustfmt`, only the struct definitions and
+the one struct literal of `from_parts` different (22 other touched files byte-identical); wrote
+out the old and new drop sequence of all 50 fields and read every `Drop` impl reachable from a
+moved field; compared the initialisation order (every side effect of `from_parts` precedes
+the struct literal, unchanged); confirmed the `testing` gates, criterion 8 (`as_any_mut`
+gone) and that the group structs are private, without derive or impl. Run by the reviewer:
+both clippy lines, `cargo check -p nexdb-txn` with and without the feature, `cargo nextest
+run -p nexdb-txn --profile ci` (611 passed). Not run by the reviewer: the tools
+(`check-move.py`, `check-mir.sh`), the full done-gate checks, any latency measurement.
+
+| Finding | Severity | Disposition | Fixing commit |
+| --- | --- | --- | --- |
+| F1. The spec's grouping table lists five `Hooks` members and 48 fields; the code has seven and 50 | Minor (docs) | Fixed: a dated note under the spec's table; the placement is accepted (row 126; deviation 1 of the item's notes) | this commit |
+| N1. `Tasks::_clock_wake` is the one moved field with an observer outside the engine (the clock holds a `Weak` to it); it now drops second instead of third from last | Note | No action: the item's drop-order notes (`ddd2b54`) name the clock's `Weak` and why a clock move during the drop skips the closure either way | none |
+| N2. The WAL's spare segment and sync handle now close before the manifest log and the `vfs` field | Note | No action: covered by the notes for `01929ae` (a file handle's drop concerns that file only) | none |
+| N3. Four hooks drop before `snapshots` … `builds`; a test closure whose captures have a `Drop` reading engine state would see another moment | Note | No action: no hook in the tree does this; `testing` builds only | none |
+| N4. The commit path's atomics now share one sub-struct with the section mutex; cache-line sharing may differ | Note | Not measured: item 7's latency tables were taken at `2c2dde7`, before item 8. Recorded as not verified in row 126; P3 does no performance work, and the close measurement of Phase 30b runs on the final layout | none |
+
+A stalled test found by the coordinator's checks of the fix round (2026-11-29; row 126 (d)).
+`nexdb-txn::differential async_and_sync_histories_recover_to_a_prefix` took 544 s in one run
+of the ci profile (usually 5 s) on an idle host, and passed. Reproduced: 5 of 240 runs of the
+test binary were still running after 60 s; in each the test thread stood in
+`EngineInner::admit_storage` → `StorageProgress::wait_unchanged` with no other thread alive
+(seeds 9609908163937462141, 1237476343360968228, 5760366496441641270,
+12918286186428845558, 4680342422443492122; each reproduces alone). Cause: the device is
+halted, the halt left `max_frozen` frozen memtables, the engine is not poisoned (nothing
+reached the WAL after the halt), so every later commit helps, fails and waits the write-stall
+timeout, 60 s by default, on the real clock; the engine waits storage I/O errors out by
+design. Not a change of 29c: the first seed takes 540 s at `79c9479` too. Fixed in the test:
+`halted_config()` (a 50 ms timeout, as `crash_config` since `b3158c0`) for this suite and for
+`engine_recovers_after_crash_to_a_model_state`, which had the same setup; the five seeds pass
+in 0.3 to 0.5 s.
+
