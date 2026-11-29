@@ -31,11 +31,11 @@ use nexdb_log::manifest::RunRef;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
-use crate::ordered::OrderedIx;
 use crate::registry::{MaintenancePurpose, PinKind, SnapshotPin, SnapshotRegistry};
 use crate::{EngineInner, locks};
 use nexdb_base::locks::ranked;
 use nexdb_base::sync::Ordering;
+use nexdb_index::ordered::OrderedIx;
 
 /// Entry bytes counted per buffered entry beyond its key (the owner and the `Box`).
 const ENTRY_OVERHEAD: usize = 24;

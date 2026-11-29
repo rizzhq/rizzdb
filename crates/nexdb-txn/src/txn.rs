@@ -14,10 +14,10 @@ use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 use crate::EngineInner;
 use crate::catalog::CatalogSnapshot;
 use crate::ordered::ordered_of_table;
-use crate::ordered::{IndexWrite, OrderedIx};
 use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
 use crate::table::{ApplySink, Projection, Table, TableReader};
+use nexdb_index::ordered::{IndexWrite, OrderedIx};
 
 use nexdb_base::sync::Ordering;
 
@@ -131,7 +131,7 @@ pub struct Txn<'e> {
     /// "Catalog snapshot"): every catalog read of the transaction uses it, without a lock.
     pub(crate) catalog: nexdb_base::sync::Arc<CatalogSnapshot>,
     /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
-    indexes: crate::ordered::TxnIndexes,
+    indexes: nexdb_index::ordered::TxnIndexes,
     /// The engine (Phase 26: borrowed or shared, ADR 0039). Declared last, so an owned
     /// transaction that holds the last reference drops its pin and catalog snapshot before
     /// the engine's state (and its directory lock).
@@ -202,7 +202,7 @@ struct Prepared {
     /// Phase 23: per mutation, its ordered-index deltas (`Applied::index`).
     deltas: Vec<Vec<crate::authority::IndexDelta>>,
     /// Phase 23: the unique-index tuples the commit takes and frees.
-    tuples: crate::ordered::WriteIndexes,
+    tuples: nexdb_index::ordered::WriteIndexes,
 }
 
 /// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
@@ -290,7 +290,7 @@ impl<'e> Txn<'e> {
             own_keys: HashMap::new(),
             durability: Durability::default(),
             catalog,
-            indexes: crate::ordered::TxnIndexes::default(),
+            indexes: nexdb_index::ordered::TxnIndexes::default(),
         }
     }
 
@@ -1332,7 +1332,7 @@ impl<'e> Txn<'e> {
             && committed
             && !self.writes.contains_key(&(t, id))
         {
-            w.old = Some(crate::ordered::old_entries(&ixs, def, current, id));
+            w.old = Some(nexdb_index::ordered::old_entries(&ixs, def, current, id));
         }
         let Some(after) = after else {
             return Ok(w);
@@ -1682,7 +1682,7 @@ impl<'e> Txn<'e> {
             .collect();
         // Phase 23 (ADR 0029 decision 5): each write's index deltas, from its recorded old
         // entries and its after-image; no read.
-        let mut tuples = crate::ordered::WriteIndexes::default();
+        let mut tuples = nexdb_index::ordered::WriteIndexes::default();
         let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
         let mut deltas = Vec::with_capacity(self.writes.len());
         for ((t, id), op) in &self.writes {
@@ -1732,7 +1732,7 @@ impl<'e> Txn<'e> {
         section: &mut crate::CommitGuard<'_>,
         mutations: Vec<RowMutation>,
         keys: &[Key],
-        tuples: &crate::ordered::WriteIndexes,
+        tuples: &nexdb_index::ordered::WriteIndexes,
         tables: &[Arc<Table>],
         trace: CommitTrace,
     ) -> Result<Record> {
@@ -1878,7 +1878,7 @@ impl<'e> Txn<'e> {
         images: Vec<Option<Row>>,
         tables: Vec<Arc<Table>>,
         deltas: Vec<Vec<crate::authority::IndexDelta>>,
-        tuples: crate::ordered::WriteIndexes,
+        tuples: nexdb_index::ordered::WriteIndexes,
     ) -> Result<()> {
         let engine = &*self.engine;
         // Review of items 3–4c, finding 5: one handle per table the record mutates, in

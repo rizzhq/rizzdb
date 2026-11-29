@@ -134,3 +134,10 @@ The body above is unchanged. What it says that is no longer true:
 - `drop_projection`, `DropProjection` and the projection half of `ColumnInUse` (decision 7) are deleted; only `drop_index` remains (ADR 0035 decisions 1 and 5).
 - The build is an engine-side state machine with its own task (`StorageTask::Build`, `build_step`), not a maintenance step of the table (P2 decision log row 17).
 - Before the install, a flushing checkpoint raises the table's `replay_from` to `T0` (ADR 0037 implementation note).
+
+### 2026-11-29, Phase 29c I4
+
+The online build of an ordered index and the replay of its deltas stay in the engine
+(`crates/nexdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
+the deltas (`IndexDelta`, `replay_deltas`) are `nexdb_index::ordered` since Phase 29c's I4,
+unchanged (ADR 0041 decisions 3 and 4).

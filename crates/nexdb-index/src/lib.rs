@@ -8,8 +8,10 @@
 pub mod attach;
 pub mod check;
 pub mod codes;
+pub mod facets;
 pub mod file;
 pub mod keep;
+pub mod ordered;
 pub mod pbitmap;
 pub mod persist;
 pub mod pmap;
