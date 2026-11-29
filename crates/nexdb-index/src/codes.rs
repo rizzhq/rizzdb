@@ -70,6 +70,7 @@ impl ValueCodes {
     }
 
     /// The code of `v`, if interned.
+    #[inline]
     pub fn code_of(&self, v: &Value) -> Option<u32> {
         match self.by_hash.get(&value_hash(v))? {
             Codes::One(c) => (self.value(*c) == v).then_some(*c),
@@ -82,6 +83,7 @@ impl ValueCodes {
     /// # Panics
     ///
     /// If `limit` distinct values are interned already (caught as a failed apply or build).
+    #[inline]
     pub fn intern(&mut self, v: &Value) -> u32 {
         self.try_intern(v).unwrap_or_else(|| {
             panic!(
@@ -125,6 +127,7 @@ impl ValueCodes {
     }
 
     /// The value of `code`.
+    #[inline]
     pub fn value(&self, code: u32) -> &Value {
         let code = code as usize;
         &self.pages[code / VALUE_PAGE][code % VALUE_PAGE]
@@ -168,6 +171,7 @@ impl LatestValues {
     }
 
     /// The code of `seq`'s latest value (`None` also while it is unresolved).
+    #[inline]
     pub fn get(&self, seq: u64) -> Option<u32> {
         Some(self.raw(seq)).filter(|code| *code != NONE && *code != UNKNOWN)
     }
@@ -179,6 +183,7 @@ impl LatestValues {
 
     /// Sets (`Some`) or clears (`None`) the code of `seq`'s latest value; either resolves an
     /// unresolved one.
+    #[inline]
     pub fn set(&mut self, seq: u64, code: Option<u32>) {
         debug_assert!(code.is_none_or(|c| c < UNKNOWN), "a code, not a sentinel");
         self.put(seq, code.unwrap_or(NONE));

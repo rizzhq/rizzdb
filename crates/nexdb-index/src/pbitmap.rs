@@ -41,6 +41,7 @@ impl PBitmap {
 
     /// Inserts `v`; returns whether it was absent. Copies nothing if it was present, else the
     /// shared nodes on one path and the chunk's container if it is shared.
+    #[inline]
     pub fn insert(&mut self, v: u64) -> bool {
         let (hi, lo) = split(v);
         let Self {
@@ -67,6 +68,7 @@ impl PBitmap {
     }
 
     /// Removes `v`; returns whether it was present. A chunk left empty leaves the map.
+    #[inline]
     pub fn remove(&mut self, v: u64) -> bool {
         let (hi, lo) = split(v);
         let Self {
