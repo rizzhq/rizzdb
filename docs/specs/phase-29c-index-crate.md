@@ -194,7 +194,7 @@ Four move commits, each checked by `check-move.py`:
 | Commit | Modules of `nexdb-index` | From |
 | --- | --- | --- |
 | I1 | `pmap`, `pbitmap` (with their tests; `pmap::tests::grows_and_drains` in `.config/nextest.toml` stays valid) | `pmap.rs`, `pbitmap.rs` |
-| I2 | Data that names no writer: `rep` (`RepId`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`, `RepControl`, `RepShared`); `root`, `codes`, `shared` (without the engine's `Indexes` map, which goes to `index/maintain.rs` first); `file` with the decode tests of B18; `persist` | `root.rs`, `repr.rs`, `index/{root,codes,shared}.rs`, `index_file.rs`, `persist.rs` |
+| I2 | Data that names no writer: `rep` (`RepId`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`, `RepControl`, `RepShared`); `root`, `codes`, `shared` (without the engine's `Indexes` map, which goes to `index/maintain.rs` first); `file` with the decode tests of B18 (the tests move at I3 with the writer they build, row 122); `persist` | `root.rs`, `repr.rs`, `index/{root,codes,shared}.rs`, `index_file.rs`, `persist.rs` |
 | I3 | The writers and the framework, which name each other (`SyncWriter::persist_root` and `index_writer`): `sync_rep` (`SyncWriter`, `Retired`, `SyncReps`, `SyncStats`, `Episode`, the injection items, with the non-engine unit tests of `synchronous.rs`); `attach` (`catch_up`, `try_attach`, `Attach`); `writer`, `writer::prune` (with B8's step), `keep`, `source`, `loaded`, `recovery` (from `loaded.rs`), `check` (the gated images and rule checks); the four framework loom models; the `LogWriter` test double into `testing`. **`AGENTS.md` and `ci.yml` gain `-p nexdb-index` in the loom command in this commit,** so the moved models never stop running | `synchronous.rs`, the non-engine half of `handover.rs`, `index/{writer,writer/prune,keep,check}.rs`, `loaded.rs` |
 | I4 | `facets` (the request types and B13's algebra); `ordered`: `OrderedIx`, `OldEntry`, `IndexWrite`, `Taken`, `TxnIndexes`, `WriteIndexes`, `IndexDelta`, `old_entries`, `replay_deltas`, `IndexKeep` | `facets.rs`, `ordered.rs` |
 
@@ -330,7 +330,7 @@ counts production lines that change file or crate; "prod" is net production line
 | 3 | B10, B13 (two commits), B14, B15 | Criterion 4 | 450 (in crate) / +120 / +40 | 2 | Reviewed | `4811eee`, `d49add0`, `78154b6`, `bc995b8`, `415914d`, `e02ef21`; review fixes `5c5fd61`, `9821145`, `94e96d7` |
 | 4 | B16, B17, B18 | The no-feature builds; the loom command | 0 / +150 / 400 changed | 3 | Reviewed | `6c904b4`, `f8d633d`, `acd330d`; review fixes `8a76169` |
 | 5 | `nexdb-base`: two move commits; the dependency lint | Criterion 1 | 770 / +40 / 0 | 4 | Reviewed | `042f673`, `96b6779`, `c6efb74`, `c58d94a`, `c242ddd`, `ba829e8`, `472a290`, `186dce6`, `e2cd671`; review fixes `ed722e2`, `c9c7338`, `09d2acf`, `51c83d7`, `eec1c8b` |
-| 6 | `nexdb-index`: I1, I2 | Criterion 2 in part; criterion 6 | 2 300 / +40 / 1 000 moved | 5 | Pending | |
+| 6 | `nexdb-index`: I1, I2 | Criterion 2 in part (criterion 6 at item 7: the decode tests move with the writer, row 122) | 2 300 / +40 / 1 000 moved | 5 | Pending | |
 | 7 | `nexdb-index`: I3 (with the loom command), I4; the closing commit; ADR amendments; the latency report | Criteria 2, 3, 5, 9 | 2 150 / +60 / 800 moved | 6 | Pending | |
 | 8 | `EngineInner` grouping, seven commits | Criterion 7 | 0 / +60 / 0 | 7 | Pending | |
 

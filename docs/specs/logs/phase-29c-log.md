@@ -872,3 +872,16 @@ after the script commit (shellcheck run). The first ci run of `51c83d7` failed o
 outside the change, `differential::representations_load_after_crash`, for one random seed
 (`NEXDB_SEED=11835445646767657356`); it fails the same at `4a93d69` (before this session),
 so it is pre-existing (`docs/suggestions.md`); the rerun passed.
+
+Gate over items 1–5 (2026-11-29, local checks only, commit `4a93d69`): every step of the full
+checks passed. Default, `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column`: 1 410/1 410 each (1
+skipped); differentials in release 114/114; loom 43 (3 + 40); doctests, both doc builds,
+release clippy, `check-bench-plain.sh`, `check-scripts.sh`; single-crate checks of
+`nexdb-log`, `nexdb-lsm`, `nexdb-txn`, `nexdb-model` (the gate script did not yet check
+`nexdb-base` alone: the next gate does, row 121); crash campaign seeds 3700–3749, 300/300.
+The review fixes of items 3–5 and items 6–8 are covered by the next gate (seed base 3800).
+
+Decisions after item 6's first attempt (row 122): `check-mir` takes a nested closure's path
+(`8e5dd87`); the decode tests move with I3 and criterion 6 is checked at item 7;
+`representations_load_after_crash` resolves the category index by name (it failed for
+`NEXDB_SEED=11835445646767657356`, before and after this phase's commits).
