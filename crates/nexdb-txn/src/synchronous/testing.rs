@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use nexdb_core::{Row, TableId, Timestamp, Value};
 use nexdb_log::{MutationOp, Record};
 
-use super::{INJECTED_PANIC, Retired, SyncWriter, injection_point};
+use super::{INJECTED_PANIC, QUIET_ONCE, Retired, SyncWriter, injection_point};
 use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::Arc;
 use nexdb_index::rep::{HasLower, RepControl, RepId, RepShared, Root};
@@ -190,9 +190,6 @@ impl SyncWriter for LogWriter {
         assert!(!self.attach_panic, "{message}");
     }
 }
-
-/// Installs the panic hook of [`quiet_injected_panics`] once.
-static QUIET_ONCE: std::sync::Once = std::sync::Once::new();
 
 /// Silences the panic message of injected panics (other panics still print).
 pub fn quiet_injected_panics() {
