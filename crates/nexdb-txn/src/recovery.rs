@@ -6,7 +6,7 @@
 //! of the rows.
 //!
 //! The steps (the spec's `Engine::open` sketch, Phase 14 "Recovery" amendments in
-//! [`crate::loaded`]):
+//! [`nexdb_index::recovery`]):
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
 //!    `next_txn_id`), the entry checks; a manifest of another format is refused
