@@ -1259,10 +1259,9 @@ pub struct EshopReport {
     pub window: WindowCounts,
 }
 
-/// Phase 30b item 10 (spec "Harness and protocol", "Steady state"): what maintenance did in a
-/// measuring window, read from the engine's statistics at the window's ends (in `--ops` mode
-/// the window is the whole run). The spec's GC passes and WAL bytes retained are not here:
-/// the engine exposes neither count ([`WindowCounts::NOT_EXPOSED`]).
+/// Phase 30b items 10 and 13 (spec "Harness and protocol", "Steady state"): what maintenance
+/// did in a measuring window, read from the engine's statistics at the window's ends (in
+/// `--ops` mode the window is the whole run).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowCounts {
     /// Flushes installed (`LsmStats::flushes`).
@@ -1276,13 +1275,15 @@ pub struct WindowCounts {
     /// Versions held by the e-shop's tables (`Engine::version_count`) at the window's start
     /// and end.
     pub versions: [u64; 2],
+    /// Item 13: GC passes (`RetentionStats::gc_passes`: the GC task's; the run calls no
+    /// `gc()`).
+    pub gc_passes: u64,
+    /// Item 13: WAL bytes retained (`Engine::wal_retained_bytes`) at the window's start and
+    /// end.
+    pub wal_retained: [u64; 2],
 }
 
 impl WindowCounts {
-    /// The spec's window fields the engine's statistics do not expose (left out, item 10).
-    pub const NOT_EXPOSED: &'static str =
-        "gc passes and wal bytes retained: not exposed by the engine's statistics";
-
     /// Whether the window counts for a criterion: it holds a checkpoint and a compaction.
     pub fn steady(&self) -> bool {
         self.checkpoints > 0 && self.compactions > 0
@@ -1307,14 +1308,16 @@ impl WindowCounts {
     /// The report's line.
     pub fn line(&self) -> String {
         format!(
-            "measuring window: {}; flushes {}, compactions {}, checkpoints {}, versions at start {}, at end {} ({})",
+            "measuring window: {}; flushes {}, compactions {}, checkpoints {}, gc passes {}, versions at start {}, at end {}, wal bytes retained at start {}, at end {}",
             self.verdict(),
             self.flushes,
             self.compactions,
             self.checkpoints,
+            self.gc_passes,
             self.versions[0],
             self.versions[1],
-            Self::NOT_EXPOSED
+            self.wal_retained[0],
+            self.wal_retained[1],
         )
     }
 }
@@ -1333,19 +1336,28 @@ struct Counters {
     /// Price changes, stock-changing commits.
     changes: [u64; 2],
     captures: u64,
-    /// Phase 30b item 10: flushes, compactions, checkpoints ([`WindowCounts`]), versions.
-    maintenance: [u64; 4],
+    /// Phase 30b items 10 and 13: flushes, compactions, checkpoints ([`WindowCounts`]),
+    /// versions, GC passes, WAL bytes retained.
+    maintenance: [u64; 6],
 }
 
-/// Phase 30b item 10: the engine-wide counts behind [`WindowCounts`] and the versions held by
-/// the e-shop's tables: `[flushes, compactions, checkpoints, versions]`.
-fn maintenance_counts(engine: &Engine, s: &Eshop) -> [u64; 4] {
+/// Phase 30b items 10 and 13: the engine-wide counts behind [`WindowCounts`] and the versions
+/// held by the e-shop's tables: `[flushes, compactions, checkpoints, versions, gc passes, wal
+/// bytes retained]`.
+fn maintenance_counts(engine: &Engine, s: &Eshop) -> [u64; 6] {
     let versions = [s.products, s.customers, s.carts, s.orders, s.lines]
         .iter()
         .map(|t| engine.version_count(*t) as u64)
         .sum();
     let [flushes, compactions, checkpoints] = lsm_maintenance(&engine.lsm_stats());
-    [flushes, compactions, checkpoints, versions]
+    [
+        flushes,
+        compactions,
+        checkpoints,
+        versions,
+        engine.retention().gc_passes,
+        engine.wal_retained_bytes(),
+    ]
 }
 
 /// [`WindowCounts`]' engine-wide counters from the LSM statistics: `[flushes, compactions,
@@ -1773,6 +1785,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             compactions: e1.maintenance[1].saturating_sub(e0.maintenance[1]),
             checkpoints: e1.maintenance[2].saturating_sub(e0.maintenance[2]),
             versions: [e0.maintenance[3], e1.maintenance[3]],
+            gc_passes: e1.maintenance[4].saturating_sub(e0.maintenance[4]),
+            wal_retained: [e0.maintenance[5], e1.maintenance[5]],
         },
         ..EshopReport::default()
     };
@@ -2411,19 +2425,15 @@ pub fn analytics(
         from_day: analytics_from_day(),
         ..AnalyticsReport::default()
     };
-    // Phase 25a item 11 (p25-analytics-50m-1): the load runs with a background executor (the
+    // Phase 25a item 11 (p25-analytics-50m-1): the load runs with background maintenance (the
     // storage and checkpoint tasks flush, compact and checkpoint, so the WAL is truncated, as
-    // a server would) and a GC pass every `GC_COMMITS` commits (it publishes the conflict
-    // horizon, so commits prune the recent-change table; without it the 50 M line load grew
-    // ~175 B of RSS per line). The query phase reopens without an executor and runs no GC.
-    const GC_COMMITS: i64 = 10;
-    let executor = nexdb_txn::WorkerPool::new(2);
+    // a server would) and GC (it publishes the conflict horizon, so commits prune the
+    // recent-change table; without it the 50 M line load grew ~175 B of RSS per line). Phase
+    // 30b item 13: the default configuration's GC task runs the passes. The query phase
+    // reopens without an executor and runs no GC.
     {
         let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
-        let cfg = config(nexdb_txn::EngineConfig {
-            maintenance: nexdb_txn::Maintenance::Executor(executor.clone()),
-            ..nexdb_txn::EngineConfig::default()
-        });
+        let cfg = config(nexdb_txn::EngineConfig::default());
         let engine = Engine::create(vfs, cfg).expect("create (empty directory)");
         let (t, _) = engine.create_table(lines_def()).expect("order_lines");
         let mut out = csv.map(|p| {
@@ -2458,9 +2468,6 @@ pub fn analytics(
             tx.insert(t, row).expect("insert");
             if (i + 1) % 10_000 == 0 {
                 tx.commit().expect("load commit");
-                if (i + 1) % (10_000 * GC_COMMITS) == 0 {
-                    engine.gc();
-                }
                 tx = engine.begin();
             }
         }
@@ -2483,11 +2490,10 @@ pub fn analytics(
         report.histogram = engine.lsm_group_histogram(t).unwrap_or_default();
         let status = engine.lsm_status(t).unwrap_or_default();
         report.run_bytes = [status.row_run_bytes, status.run_bytes];
+        // Quiesced: the close stops the tasks and joins the engine's pool; no thread of the
+        // load is left running while the queries are timed.
+        engine.close().expect("close");
     }
-    // Quiesced: dropping the engine stopped its tasks; no thread of the load is left running
-    // while the queries are timed.
-    nexdb_txn::Executor::shutdown(&*executor);
-    assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     timed_queries(dir, &mut report, None);
     report
 }
@@ -2768,6 +2774,8 @@ mod tests {
             compactions,
             checkpoints,
             versions: [10, 12],
+            gc_passes: 3,
+            wal_retained: [4_096, 8_192],
         };
         assert!(w(1, 1).steady());
         assert_eq!(w(3, 2).verdict(), "steady");
@@ -2780,7 +2788,7 @@ mod tests {
         );
         assert_eq!(
             w(2, 0).line(),
-            "measuring window: not steady (no checkpoint); flushes 9, compactions 2, checkpoints 0, versions at start 10, at end 12 (gc passes and wal bytes retained: not exposed by the engine's statistics)"
+            "measuring window: not steady (no checkpoint); flushes 9, compactions 2, checkpoints 0, gc passes 3, versions at start 10, at end 12, wal bytes retained at start 4096, at end 8192"
         );
         let report = EshopReport {
             seed: 3,
