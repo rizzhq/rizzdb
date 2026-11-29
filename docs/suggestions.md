@@ -174,3 +174,12 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
 - 2026-11-29 (29c close, coordinator): criterion 9's protocol (five one-second rounds on the session host) cannot resolve a 5 to 10 % difference; four extra runs and one trial binary were spent reading noise. A latency criterion in a refactoring phase should name the smallest difference it must detect and a run length that can detect it.
 
 - 2026-11-29 (30a item 12, implementer): `try_attach` tells the handover's last attempt from the others only by `max > bound` (the caller passes `usize::MAX`); the mutation cap's Retry-or-Overflow choice now depends on that too. A `last_attempt: bool` parameter would say it directly.
+- 2026-11-29 (user): a use case to optimize for: event and cohort analytics in the style of
+  [bitmapist](https://github.com/todoist/bitmapist) (Redis bitmaps; its server uses roaring
+  bitmaps). Each event (`active`, `paid`, ...) per time bucket (hour, day, week, month) is a set
+  of user ids; queries are bitmap AND/OR/XOR/NOT across events and buckets, counts (popcount) and
+  retention cohort tables (of the users who did A in week N, how many did B in weeks N+1..N+k).
+  For NexDB: a table `(event, bucket, user_id)` with the bitmap path and facet counts of ADR 0032
+  should answer this; worth a workload in `nexdb-bench` that measures a cohort table (many
+  intersections of large sets with cheap counts) and a high-rate append of marks against the
+  bitmap index's write cost.
