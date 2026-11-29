@@ -735,78 +735,103 @@ checks only** until GitHub Actions starts jobs again (row 81).
     (two `check-mir` differences); they name `Root::Empty` through an import (as `c58d94a`).
   - Each: `cargo fmt --check`, both clippy runs, `check-disallowed.sh`, `cargo doc -D warnings`,
     the ci profile (1 368 passed, 57 skipped each time).
-- **I2 (not committed: stopped at `check-mir`).** The move as the spec's I2 row lays it out:
-  `nexdb-index` gains `rep` (`root.rs`), `root`, `codes`, `shared` (`index/{root,codes,shared}.rs`),
-  `file` (`index_file.rs`) and `persist` (with its unit tests), all `git mv` and unchanged but
-  for the paths between moved modules; dependencies `nexdb-core`, `nexdb-log`, `nexdb-base`,
-  `crc32c`; a `testing` feature that `nexdb-txn/testing` enables, and the self dev-dependency
-  with it. `nexdb-txn`: `index.rs`'s globs of `codes`, `root`, `shared` name the new modules
-  (same reach, "as in the source"), `repr.rs` re-exports `RepId` from `nexdb_index::rep`,
-  `Lifecycle`, `SyncLifecycle`, `IndexStats` keep their public paths; 36 rewrites (by file).
-  The per-push checks pass on it (1 368 passed, 57 skipped). `check-move.py` **MOVE**.
-  `check-mir.sh --no-mir-inline --inlined-release-report`: **NOT EQUAL**, first 25
-  differences, after `aaa4e69` **23** (6 dev, 6 release, 11 testing; none in `test`), **none
-  a code difference**: every `-`/`+` pair (115 lines) differs only in how rustc prints three
-  `roaring` types, `roaring::RoaringBitmap` -> `roaring::bitmap::RoaringBitmap`,
-  `roaring::bitmap::Iter` -> `roaring::bitmap::iter::Iter`, `roaring::bitmap::IntoIter` ->
-  `roaring::bitmap::iter::IntoIter`, in the iterator types of `bitmap_scan`,
-  `facet_candidates`, `facet_counts`, `committed_matches`, `facet_counts_unguarded`,
-  `from_loaded` and, with `testing`, `index_dirty_rows`, `image_at`, `check_rules_at`,
-  `check_derived_files_with`. **Cause, shown by a trial:** after the move no library code of
-  `nexdb-txn` names `roaring` (its last user, `index_file.rs`, moved; only the test file
-  `index_file_tests.rs` still does, hence no difference in `test`), so rustc loads `roaring`
-  only as a dependency of `nexdb-index` and prints its types by their definition path instead
-  of the re-export path it uses for a crate the code names. A trial object with one added line
-  `use roaring as _;` in `nexdb-txn/src/lib.rs` is **EQUAL** (13 497 items, 2 crates x 4
-  configurations). As instructed, the tool was not changed and that line was not added; **the
-  move is not committed and item 6 stops here.** Saved in `scratchpad/29c-6/`:
-  `02-I2-move.patch` (applies on `aaa4e69`), `02-I2-commit-message.txt` (with the
-  `Move-Rewrites:` trailer), `tools/i2.sh` and `tools/i2rw.py` (the move and its trailer,
-  reproducible), `I2-check-mir-c1.txt` (the 23), `I2-check-mir-c2.txt` (the trial with the
-  line), `02-I2-check-mir-1.txt` (the first 25). The inlined-release report lists 17
-  differences on the move and 3 on the trial with the line; not analysed (no commit). **To
-  be confirmed by the coordinator:** a `check-mir` normalisation of a dependency's
-  definition path to its re-export path, a named `roaring` use in `nexdb-txn`'s library, or
-  dropping `roaring` from `nexdb-txn`'s normal dependencies with a waiver of this printing
-  class.
+- **I2, first attempt: stopped at `check-mir`.** The move as the spec's I2 row lays it out
+  (below) was `check-move.py` MOVE and `check-mir.sh --no-mir-inline --inlined-release-report`
+  NOT EQUAL: 25 differences, after `aaa4e69` **23** (6 dev, 6 release, 11 testing; none in
+  `test`), **none a code difference**. Every `-`/`+` pair (115 lines) differs only in how
+  rustc prints three `roaring` types, `roaring::RoaringBitmap` ->
+  `roaring::bitmap::RoaringBitmap`, `roaring::bitmap::Iter` -> `roaring::bitmap::iter::Iter`,
+  `roaring::bitmap::IntoIter` -> `roaring::bitmap::iter::IntoIter`, in the iterator types of
+  `bitmap_scan`, `facet_candidates`, `facet_counts`, `committed_matches`,
+  `facet_counts_unguarded`, `from_loaded` and, with `testing`, `index_dirty_rows`,
+  `image_at`, `check_rules_at`, `check_derived_files_with`. Cause, shown by a trial: after the
+  move no library code of `nexdb-txn` names `roaring` (its last user, `index_file.rs`, moved;
+  only the test file `index_file_tests.rs` still does, hence nothing in `test`), so rustc
+  loads `roaring` only as a dependency of `nexdb-index` and prints its types by their
+  definition path instead of the re-export path. A trial object with `use roaring as _;` in
+  `nexdb-txn/src/lib.rs` was EQUAL (13 497 items, 2 crates x 4 configurations). Saved outputs
+  (session scratch directory `scratchpad/29c-6/`): `I2-check-mir-c1.txt` (the 23, candidate
+  `63ec479`), `I2-check-mir-c2.txt` (the trial with the line, EQUAL), `02-I2-check-mir-1.txt`
+  (the first 25, before `aaa4e69`). The coordinator's decision (row 123): no tool change and
+  no waiver; three commits, so that the move is EQUAL as built.
+- **`8252a32`, preparation (a no-op).** `use roaring as _;` in `nexdb-txn/src/lib.rs` with a
+  comment (the library already named `roaring`). Per-push checks pass.
+- **I2 (`5c2536f`).** `nexdb-index` gains `rep` (`root.rs`), `root`, `codes`, `shared`
+  (`index/{root,codes,shared}.rs`), `file` (`index_file.rs`) and `persist` (with its unit
+  tests), all `git mv` and unchanged but for the paths between moved modules; dependencies
+  `nexdb-core`, `nexdb-log`, `nexdb-base`, `crc32c`; a `testing` feature that
+  `nexdb-txn/testing` enables, and the self dev-dependency with it. `nexdb-txn`: `index.rs`'s
+  globs of `codes`, `root`, `shared` name the new modules (same reach, "as in the source"),
+  `repr.rs` re-exports `RepId` from `nexdb_index::rep`, `Lifecycle`, `SyncLifecycle`,
+  `IndexStats` keep their public paths; 36 rewrites (by file), `Move-Allow-Pub: codes file
+  persist rep root shared`. The `use roaring as _;` line is untouched. Per-push checks pass
+  (1 368 passed, 57 skipped).
+- **`5bb7632`, follow-up (not a move).** The `use roaring as _;` line goes, and `roaring`
+  moves from `nexdb-txn`'s `[dependencies]` to its `[dev-dependencies]` (only
+  `index_file_tests.rs` names it). This commit changes only how rustc prints the three
+  `roaring` types above (the 23-difference class); that was shown by the two trials (the
+  outputs above), not by a `check-mir` run on this commit. `check-disallowed.sh` passes (79
+  edges; `nexdb-txn`'s outgoing edges lose `roaring`). Noticed, not changed: `crc32c` is in
+  the same position (since I2 only the test file `lsm/colscan_tests.rs` names it in
+  `nexdb-txn`), still a normal dependency.
 - **Verdicts.**
 
   | Commit | `check-move.py` | `check-mir.sh --no-mir-inline` | inlined release |
   | --- | --- | --- | --- |
-  | `1f56176` (I1) | MOVE (.rs only; 4 other files) | EQUAL (13 497 items, 2 crates x 4; 173 s, 3.4 GB removed) | 2 to be explained |
-  | I2 candidate `63ec479` (on `aaa4e69`) | MOVE (.rs only; 3 other files) | NOT EQUAL, 23 (`roaring` printed paths; 216 s, 4.1 GB removed) | 17, not analysed |
+  | `1f56176` (I1) | MOVE (.rs only; 4 other files) | EQUAL (13 497 items, 2 crates x 4; 173 s, 3.4 GB removed) | 2, explained below |
+  | `5c2536f` (I2) | MOVE (.rs only; 3 other files) | EQUAL (13 497 items, 2 crates x 4; 212 s, 4.1 GB removed) | 3, explained below |
 
   The first `check-mir` run of `1f56176` failed for lack of disk space (every build "No space
   left on device"); the run above is the second, after `target/debug/incremental` was removed.
-- **The inlined-release differences of I1, explained** (statement by statement, locals,
-  blocks and allocations renumbered, `let`, `debug`, `scope` and storage lines left out):
-  - `facet_counts`: every statement and call equal, the closure of `Candidates::iter` printed by
-    path; the allocation dump lists one more 16-byte allocation of identical bytes (first word
-    0, the rest uninitialised: an empty `BTreeMap`'s root `None`), the second allocation of the
-    same bytes item 5 saw.
-  - `Txn::facet_candidates_unguarded`: the call of `FacetPlan::debug_assert_fetches_conditions`
+- **The inlined-release differences, explained** (statement by statement, locals, blocks and
+  allocations renumbered, the moved modules' paths mapped, `let`, `debug`, `scope` and storage
+  lines left out; for I2 from a second, release-only run with `--keep`, since the report cuts
+  each diff at 30 lines):
+  - I1, `facet_counts`: every statement and call equal, the closure of `Candidates::iter`
+    printed by path; the allocation dump lists one more 16-byte allocation of identical bytes
+    (first word 0, the rest uninitialised: an empty `BTreeMap`'s root `None`), the second
+    allocation of the same bytes item 5 saw.
+  - I1, `Txn::facet_candidates_unguarded`: the call of `FacetPlan::debug_assert_fetches_conditions`
     (a `debug_assert!`, empty in release, in `facets.rs` on both sides) is inlined after the
     move, called before; nothing else differs. Neither function changed; the inliner's decision
     for this same-crate callee changed with the crate's contents (the `pmap` and `pbitmap`
     functions left it). Adding `-C metadata` values to the "before" build did not change its
     output, so the order of def-path hashes is not the cause; rustc's source is not installed
     with the pinned toolchain (no rust-src), so the exact rule was not read.
-- **The loom command.** No loom test moved (I1's modules have none), so `AGENTS.md`'s and
-  `ci.yml`'s command is unchanged: 43 tests (3 + 40), warning-free, at `8253825`.
-- **Single-crate checks, README (`8253825`).** `cargo check -p nexdb-index --all-targets` in
-  `AGENTS.md`'s list and CI's loop (it passes without warnings); the README counts eight crates
-  and has a `nexdb-index` row for what it holds now (`pmap`, `pbitmap`). `check-disallowed.sh`
-  passes (79 edges, with I2's candidate too).
-- **Lines** (`count-lines.sh` at `8253825`). `nexdb-index`: 803 production lines, of which 2
-  are new (its two `mod` lines), so about 801 moved by I1 (pmap and pbitmap); 425 test lines.
-  `nexdb-txn`: 20 050 (20 842 after item 5). I2 would move about 1 900 more (spec estimate for
-  I1 and I2: 2 300).
-- **Tests** (ci profile, per crate): `nexdb-index` 10 (the unit tests of `pmap` and `pbitmap`,
-  before in `nexdb-txn`), `nexdb-txn` 634 (644 before I1); total 1 368 unchanged, 57 skipped.
-  I2 would move `persist`'s 3 unit tests to `nexdb-index`.
-- **Item 6 status.** Commits `1f56176` (I1), `c85ce84`, `3f9a541`, `9a3be24`, `aaa4e69`
-  (preparation), `8253825` (CI, README), local only; I2 not committed. Item 6 stays
-  `Pending`.
+  - I2, `IndexWriter::new::{closure#0}` (the `PositionState` constructor of `new`): the same
+    statements and the same one call (`ValueCodes::new`); the three empty `BTreeMap` roots
+    (`None`) are printed from two 16-byte allocations of identical bytes instead of one, the
+    class above.
+  - I2, `EngineInner::from_parts`: the same 48 calls but one: `RepControl::epoch` (moved to
+    `nexdb_index::rep`, body `self.epoch.load(Ordering::Acquire)`) is inlined after the move,
+    an `atomic_load::<u64>` of field 2 (`epoch`) with `Acquire`, called before; the
+    `PersistState { .., epoch }` and `RepPersist::set` that follow are the same, in a block
+    printed later; the rest is local renumbering.
+  - I2, `LoadedIndexWriter::from_file`: the same operations in the source's order
+    (`read_index_file`, the header's clone, `file_name`, `from_loaded`, `map_err`, `?`): after
+    the move, the derived `IndexFileHeader::clone` (now another crate's) is inlined, field
+    copies and a `Vec<PositionHeader>::clone` call, and the `map_err` closure
+    `|reason| corrupted(&name, reason)` is inlined, a direct `corrupted::<String>` call;
+    before, both were calls (`<IndexFileHeader as Clone>::clone`, `<{closure} as
+    FnOnce>::call_once`). Blocks are printed in another order. Neither function changed; as
+    for I1, the inliner's decisions changed with where the callees live, not with any body.
+- **The loom command.** No loom test moved (I1's and I2's modules have none), so `AGENTS.md`'s
+  and `ci.yml`'s command is unchanged: 43 tests (3 + 40), warning-free, at `5bb7632`.
+- **Single-crate checks, README.** `cargo check -p nexdb-index --all-targets` in `AGENTS.md`'s
+  list and CI's loop (`8253825`; it passes without warnings); the README counts eight crates
+  and has a `nexdb-index` row, updated for I2 in this log's commit.
+- **Lines** (`count-lines.sh` at `5bb7632`). `nexdb-index`: 2 069 production lines (803 after
+  I1), 548 test lines; `nexdb-txn`: 18 789 (20 050 after I1, 20 842 after item 5). Moved by
+  I1 and I2: about 2 060 production lines (the new lines are the `mod` lines and the crate
+  doc; spec estimate 2 300).
+- **Tests** (ci profile, per crate): `nexdb-index` 13 (the unit tests of `pmap`, `pbitmap` and
+  `persist`), `nexdb-txn` 631 (644 before I1); total 1 368 unchanged, 57 skipped.
+- **Disk.** `target/debug` grows to about 26 GB across the feature sets of the checks;
+  `target/debug` and `target/loom` were removed twice inside `/home/user/nexdb/target` to
+  leave room for `check-mir` (about 4 GB per run).
+- **Item 6 status: `Implemented`.** Commits `1f56176` (I1), `c85ce84`, `3f9a541`,
+  `9a3be24`, `aaa4e69`, `8252a32` (preparation), `5c2536f` (I2), `5bb7632` (follow-up),
+  `8253825` (CI, README), `a54168f` and this log's commit (docs); local only.
 
 ## Review log
 
