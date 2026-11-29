@@ -78,6 +78,28 @@ impl EngineInner {
         })?
     }
 
+    /// **Test only** (Phase 30b, the close): one step of a compaction of `table`, of the first
+    /// tree in list order that has one (picking one if none is in progress). Returns whether
+    /// that tree has a compaction job in memory after it.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table; the step's errors.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn lsm_compact_step(&self, table: TableId) -> Result<bool> {
+        let _gate = self.close.enter()?;
+        let lsm = self.lsm_storage(table)?;
+        for tree in lsm.trees() {
+            if lsm.compact_step(tree, &self.checkpoint.manifest, false)?
+                != crate::lsm::CompactStep::Nothing
+            {
+                return Ok(lsm.compaction_in_progress(tree));
+            }
+        }
+        Ok(false)
+    }
+
     /// Phase 16: rewrites every run of an LSM table's row tree once (no trivial moves), so the
     /// data of dropped columns leaves them once no snapshot predates the drop (spec "Data
     /// removal"). Make the drop durable and the memtables flushed first (`checkpoint_flushing`).
