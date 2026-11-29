@@ -470,7 +470,7 @@ fn gc_publishes_the_version_horizon() {
             .unwrap();
         tx.commit().unwrap().unwrap()
     };
-    let load = || Timestamp::new(e.version_horizon.load(Ordering::Acquire));
+    let load = || Timestamp::new(e.snapshots.version_horizon.load(Ordering::Acquire));
     assert_eq!(load(), Timestamp::ZERO, "nothing pruned yet");
     let pinned = put(1);
     let pin = e.begin_read_only();

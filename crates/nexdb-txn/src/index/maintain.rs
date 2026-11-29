@@ -111,7 +111,7 @@ impl EngineInner {
             return false;
         }
         bump(&self.index_stats.size_prunes, 1);
-        let horizon = Timestamp::new(self.version_horizon.load(Ordering::Acquire));
+        let horizon = Timestamp::new(self.snapshots.version_horizon.load(Ordering::Acquire));
         let mut pruned = false;
         for p in large {
             pruned |= self.prune_position(shared, p, horizon, &mut std::thread::yield_now);

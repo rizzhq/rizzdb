@@ -108,7 +108,7 @@ impl EngineInner {
         // A read-only pin keeps the snapshot readable between chunks: an unpinned chunked scan
         // could lose versions to a commit and a GC step in between (review finding 3).
         let pin = SnapshotRegistry::pin_current(
-            &self.registry,
+            &self.snapshots.registry,
             &self.visible_ts,
             PinKind::ReadOnly,
             &*self.config.clock,
