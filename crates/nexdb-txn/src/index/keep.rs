@@ -4,11 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{BitmapColumn, RowId, Timestamp, Value};
 
-#[cfg(doc)]
-use crate::table::Gc;
-
 /// The values one column takes among a row's retained versions at a horizon (an index
-/// keep-set, [`crate::Gc::retained_values`]).
+/// keep-set, the engine's `Gc::retained_values`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetainedValues {
     /// The distinct values of the column among the retained versions that are rows.
@@ -19,7 +16,7 @@ pub struct RetainedValues {
     pub settled: bool,
 }
 
-/// What [`crate::Gc::retained_values`] found for a prefix of the requested rows.
+/// What the engine's `Gc::retained_values` found for a prefix of the requested rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetainedBatch {
     /// The `applied_through` the values reflect.
@@ -55,7 +52,7 @@ pub struct Keeps {
     pub rows: RowKeeps,
 }
 
-/// The keep-sets of the prefix of a batch that [`Gc::retained_values`] examined, `retained`,
+/// The keep-sets of the prefix of a batch that `Gc::retained_values` examined, `retained`,
 /// mapped to `position`'s codes. Phase 29c (B5): the caller reads `retained` itself
 /// (formerly `row_keeps_bounded`, which took the authority).
 pub fn keeps_of(retained: RetainedBatch, position: &BitmapColumn) -> Keeps {

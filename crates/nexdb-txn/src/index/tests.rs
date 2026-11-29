@@ -1,4 +1,5 @@
 use super::*;
+use crate::synchronous::testing::quiet_injected_panics;
 use crate::{Engine, EngineConfig, ReadTxn};
 use nexdb_core::{ColumnDef, ColumnId, DataType, TableDefInput};
 use nexdb_log::SimVfs;
@@ -563,7 +564,7 @@ fn hot_row_prune_installs_are_bounded_in_containers() {
 /// apply, which disconnects the index (the commit succeeds, the engine is not poisoned).
 #[test]
 fn exhausted_value_codes_disconnect_the_index() {
-    crate::synchronous::testing::quiet_injected_panics();
+    quiet_injected_panics();
     let e = engine_with(EngineConfig {
         test: crate::TestHooks {
             max_index_codes: 4,
@@ -2354,7 +2355,7 @@ fn a_read_error_ends_an_index_prune_pass() {
 
 #[test]
 fn a_panic_in_a_prune_install_disconnects_the_index() {
-    crate::synchronous::testing::quiet_injected_panics();
+    quiet_injected_panics();
     let e = engine(1_024);
     put(&e, 1, 0);
     attach(&e);
@@ -2395,7 +2396,7 @@ fn a_panic_in_a_prune_install_disconnects_the_index() {
 #[test]
 #[allow(clippy::disallowed_methods)] // ADR 0011: a real thread blocks in the forced wait
 fn panic_injection_disconnects_and_rebuilds_the_index() {
-    crate::synchronous::testing::quiet_injected_panics();
+    quiet_injected_panics();
     let clock = crate::SimClock::new();
     let e = engine_with(EngineConfig {
         clock: clock.clone(),

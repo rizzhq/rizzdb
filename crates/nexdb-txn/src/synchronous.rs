@@ -12,7 +12,7 @@
 //! writer whose table it touches, under `catch_unwind`: a panic disconnects only that
 //! representation (lifecycle `Disconnected`, empty root, rebuilt by its task); then every attached
 //! writer's coverage advances. Only a panic in the authority apply or the publication itself
-//! poisons the engine ([`PoisonOnUnwind`](crate::PoisonOnUnwind)). Old roots and writers
+//! poisons the engine (the engine's `PoisonOnUnwind`). Old roots and writers
 //! retired during a section are dropped after the commit mutex is released ([`Retired`]).
 
 use std::any::Any;
@@ -22,16 +22,16 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
-use crate::repr::RepId;
 /// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
 use nexdb_base::locks::{LockStats, WaitHistogram};
 #[cfg(all(test, loom))]
 use nexdb_base::sync::Ordering;
 use nexdb_index::rep::RepControl;
+use nexdb_index::rep::RepId;
 
 /// The single writer of one attached synchronous representation (Phase 11 spec, "Single-writer
 /// rule"): it changes the representation's published state only under the commit mutex.
-pub(crate) trait SyncWriter: Send {
+pub trait SyncWriter: Send {
     /// The representation it writes.
     fn rep(&self) -> RepId;
     /// Its shared control state (`applied`, lifecycle, epoch).
@@ -66,11 +66,11 @@ pub(crate) trait SyncWriter: Send {
     /// Attach (handover): publishes the private state, then `Attached`, then `applied`.
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp);
     /// The concrete bitmap-index writer, for the prune install step
-    /// ([`crate::index::install_step`]) and the engine's gated test support (Phase 29c, B8:
+    /// ([`crate::index::writer::install_step`]) and the engine's gated test support (Phase 29c, B8:
     /// replaces a downcast through `Any`). `None` for every other writer; only the index
     /// writer overrides it.
     #[doc(hidden)]
-    fn index_writer(&mut self) -> Option<&mut crate::index::IndexWriter> {
+    fn index_writer(&mut self) -> Option<&mut crate::index::writer::IndexWriter> {
         None
     }
     /// The root this writer last published (its state between commits, so the root at
@@ -90,7 +90,7 @@ pub(crate) trait SyncWriter: Send {
 /// Old roots and writers, dropped after the commit mutex is released (`CommitGuard::drop`),
 /// so freeing an old generation never happens under the commit mutex.
 #[derive(Default)]
-pub(crate) struct Retired(Vec<Box<dyn Any + Send>>);
+pub struct Retired(Vec<Box<dyn Any + Send>>);
 
 impl Retired {
     /// Keeps `value` alive until the commit mutex is released.
@@ -109,7 +109,7 @@ impl Retired {
 
 /// The message of an injected representation panic (`TestHooks::inject_rep_panic`).
 #[cfg(feature = "testing")]
-pub(crate) const INJECTED_PANIC: &str = "injected representation panic";
+pub const INJECTED_PANIC: &str = "injected representation panic";
 
 #[cfg(all(feature = "testing", not(loom)))]
 std::thread_local! {
@@ -145,7 +145,7 @@ impl Drop for InjectGuard {
 /// Runs `f` with the injection flag set to `inject` (cleared when `f` returns or unwinds): the
 /// commit-path apply and recovery's replay into loaded writers (Phase 14 step 3, reason
 /// "replay panic").
-pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
+pub fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
     let _inject = InjectGuard::set(inject);
     f()
 }
@@ -154,7 +154,7 @@ pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
 /// synchronous apply (after half of a record's mutations were appended, or for an index
 /// after the first path copy); it panics when the hook names this representation and commit.
 #[inline]
-pub(crate) fn injection_point() {
+pub fn injection_point() {
     #[cfg(feature = "testing")]
     if INJECT.with(|i| i.replace(false)) {
         panic!("{INJECTED_PANIC}");
@@ -230,7 +230,7 @@ pub struct SyncStats {
 }
 
 /// Counts one maintenance episode while it lives (`SyncStats::maintenance_active`).
-pub(crate) struct Episode<'a>(&'a SyncStats);
+pub struct Episode<'a>(&'a SyncStats);
 
 impl<'a> Episode<'a> {
     /// Starts an episode.
@@ -265,7 +265,7 @@ impl SyncStats {
     }
 
     /// Records one index prune install: codes handled, containers and nodes copied.
-    pub(crate) fn record_prune_install(&self, codes: usize, containers: u64, nodes: u64) {
+    pub fn record_prune_install(&self, codes: usize, containers: u64, nodes: u64) {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let codes = u64::try_from(codes).unwrap_or(u64::MAX);
         self.prune_installs.fetch_add(1, relaxed);
@@ -279,7 +279,7 @@ impl SyncStats {
 
 /// The writers of attached synchronous representations (`CommitSection::sync`).
 #[derive(Default)]
-pub(crate) struct SyncReps {
+pub struct SyncReps {
     writers: BTreeMap<RepId, Box<dyn SyncWriter>>,
     /// Retired during the current section; taken by `CommitGuard::drop`.
     pub retired: Retired,
@@ -393,30 +393,34 @@ impl SyncReps {
 
 /// A test-only representation: per commit, the `(commit_ts, row sequence)` of every mutation
 /// of one table, in the order applied (Phase 11 spec, item 5a's test-only `SyncWriter`).
-#[cfg(test)]
+/// Phase 29c (I3): behind the `testing` feature, as the index crate's `testing` module.
+#[cfg(feature = "testing")]
+#[cfg_attr(not(test), allow(dead_code))] // tests and the loom models
 pub(crate) mod testing {
     use std::collections::BTreeMap;
 
     use nexdb_core::{Row, TableId, Timestamp, Value};
     use nexdb_log::{MutationOp, Record};
 
-    use super::{Retired, SyncWriter, injection_point};
-    use crate::repr::RepId;
+    use super::{INJECTED_PANIC, Retired, SyncWriter, injection_point};
     use nexdb_base::locks::{LockClass, LockStats};
     use nexdb_base::sync::Arc;
-    use nexdb_index::rep::{HasLower, RepControl, RepShared, Root};
+    use nexdb_index::rep::{HasLower, RepControl, RepId, RepShared, Root};
 
     /// A published log root: the table's rows (column 0) at `lower`, then every mutation
     /// above it as `(commit_ts, row sequence, value or None for a delete)`.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct Log {
+    pub struct Log {
+        /// The table's rows at `lower`: row sequence → column 0.
         pub base: std::sync::Arc<BTreeMap<u64, i64>>,
+        /// Every mutation above `lower`, in commit order.
         pub entries: std::sync::Arc<Vec<Entry>>,
+        /// The lower bound of the root's coverage.
         pub lower: Timestamp,
     }
 
     /// One logged mutation.
-    pub(crate) type Entry = (Timestamp, u64, Option<i64>);
+    pub type Entry = (Timestamp, u64, Option<i64>);
 
     impl HasLower for Log {
         fn lower(&self) -> Timestamp {
@@ -448,8 +452,9 @@ pub(crate) mod testing {
     }
 
     /// Column 0 of a put, `None` for a delete.
-    pub(crate) fn value(op: &MutationOp) -> Option<i64> {
+    pub fn value(op: &MutationOp) -> Option<i64> {
         match op {
+            // slot: the test tables' rows all have column 0 (`k`, the indexed key)
             MutationOp::Put(row) => match row.values()[0] {
                 Value::Int64(v) => Some(v),
                 _ => Some(0),
@@ -460,23 +465,29 @@ pub(crate) mod testing {
     }
 
     /// Shared state of a test representation.
-    pub(crate) type LogShared = RepShared<Log>;
+    pub type LogShared = RepShared<Log>;
 
     /// A new `Registered` test representation.
-    pub(crate) fn shared() -> Arc<LogShared> {
+    pub fn shared() -> Arc<LogShared> {
         Arc::new(RepShared::new(LockClass::Index))
     }
 
     /// What a dropped probe saw.
-    pub(crate) type ProbeCheck = std::sync::Arc<dyn Fn() + Send + Sync>;
+    pub type ProbeCheck = std::sync::Arc<dyn Fn() + Send + Sync>;
 
     /// The test writer.
-    pub(crate) struct LogWriter {
+    pub struct LogWriter {
+        /// The representation.
         pub rep: RepId,
+        /// The table it logs.
         pub table: TableId,
+        /// Its shared state.
         pub shared: Arc<LogShared>,
+        /// The table's rows at `lower` (the build's base).
         pub base: std::sync::Arc<BTreeMap<u64, i64>>,
+        /// Every mutation applied above `lower`.
         pub entries: Vec<Entry>,
+        /// The lower bound of its coverage.
         pub lower: Timestamp,
         /// Panics in the apply of this commit (loom models; engines use the injection hook).
         pub panic_at: Option<Timestamp>,
@@ -496,6 +507,7 @@ pub(crate) mod testing {
     }
 
     impl LogWriter {
+        /// An empty writer of `table` at `lower`.
         pub fn new(rep: RepId, table: TableId, shared: Arc<LogShared>, lower: Timestamp) -> Self {
             Self {
                 rep,
@@ -553,7 +565,7 @@ pub(crate) mod testing {
             for (i, (seq, value)) in mine.iter().enumerate() {
                 if i == mine.len() / 2 {
                     injection_point();
-                    assert!(self.panic_at != Some(ts), "{}", super::INJECTED_PANIC);
+                    assert!(self.panic_at != Some(ts), "{}", INJECTED_PANIC);
                 }
                 self.entries.push((ts, *seq, *value));
             }
@@ -572,12 +584,12 @@ pub(crate) mod testing {
 
         fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp) {
             retired.push(self.shared.attach(locks, self.root(), applied));
-            assert!(!self.attach_panic, "{}", super::INJECTED_PANIC);
+            assert!(!self.attach_panic, "{}", INJECTED_PANIC);
         }
     }
 
     /// Silences the panic message of injected panics (other panics still print).
-    pub(crate) fn quiet_injected_panics() {
+    pub fn quiet_injected_panics() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let previous = std::panic::take_hook();
@@ -588,7 +600,7 @@ pub(crate) mod testing {
                     .map(String::as_str)
                     .or_else(|| info.payload().downcast_ref::<&str>().copied())
                     .unwrap_or("");
-                if !message.contains(super::INJECTED_PANIC) {
+                if !message.contains(INJECTED_PANIC) {
                     previous(info);
                 }
             }));

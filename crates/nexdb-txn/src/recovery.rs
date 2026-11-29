@@ -42,7 +42,7 @@ use nexdb_log::recovery::{
 use nexdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
-use crate::loaded::{self, DerivedReport, LoadOptions, LoadedRep, RepStates};
+use crate::loaded::{DerivedReport, LoadOptions, LoadedRep, RepStates};
 use crate::lsm::LsmEnv;
 use crate::{
     CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table, write_and_install,
@@ -265,7 +265,7 @@ impl<'a> EngineReplay<'a> {
         // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
         // representation rebuild, it never fails the open).
         let mut derived = DerivedReport::default();
-        let (states, loaded) = loaded::load(plan, &load_options(config), vfs, &mut derived);
+        let (states, loaded) = crate::loaded::load(plan, &load_options(config), vfs, &mut derived);
         Ok(Self {
             config,
             manifest,
@@ -403,7 +403,7 @@ impl ReplayTarget for EngineReplay<'_> {
     /// The lowest `replay_from` of the loaded representations over `table` (Phase 14 replay
     /// routing); a representation dropped by P3 holds nothing.
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
-        loaded::derived_replay_from(&self.loaded, table)
+        crate::loaded::derived_replay_from(&self.loaded, table)
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
@@ -594,7 +594,7 @@ impl ReplayTarget for EngineReplay<'_> {
             }
         }
         // Phase 14 recovery step 3: the loaded writers whose own `replay_from` is below `ts`.
-        loaded::apply(
+        crate::loaded::apply(
             &mut self.loaded,
             record,
             &rows.images,
@@ -667,7 +667,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let ready = {
         let tables = &target.tables;
         let authority = |t: TableId| tables[&t].table.reader.clone();
-        loaded::end_replay(
+        crate::loaded::end_replay(
             std::mem::take(&mut target.loaded),
             &replayed.meta,
             &authority,
@@ -675,7 +675,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             &mut derived,
         )
     };
-    loaded::finish_report(&plan, &replayed.meta, &mut derived);
+    crate::loaded::finish_report(&plan, &replayed.meta, &mut derived);
     let states = std::mem::take(&mut target.states);
     let history = Arc::new(std::mem::take(&mut plan.history));
 
@@ -706,7 +706,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         // Phase 14 recovery step 5: a loaded writer that replayed a mutation is written from
         // its private root at `visible_ts`, one that replayed none is raised; every other
         // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
-        let by_key: BTreeMap<RepKey, &loaded::Ready> = ready.iter().map(|r| (r.key, r)).collect();
+        let by_key: BTreeMap<RepKey, &crate::loaded::Ready> =
+            ready.iter().map(|r| (r.key, r)).collect();
         let reps = header
             .bitmap_indexes()
             .map(|(&i, _)| RepKey::Index(i))
@@ -803,7 +804,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         config,
         vfs,
         env,
-        loaded::Recovered {
+        crate::loaded::Recovered {
             states,
             attach: attach.into_iter().map(|(_, w, p)| (w, p)).collect(),
             last_mutation,
@@ -820,7 +821,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
 /// rebuilt through the handover instead of attaching a writer without an entry (code review of
 /// item 6, L1).
 fn attach_inputs(
-    ready: Vec<loaded::Ready>,
+    ready: Vec<crate::loaded::Ready>,
     derived: &BTreeMap<RepKey, DerivedState>,
     rebuilt: &mut Vec<(RepKey, String)>,
 ) -> Vec<(
