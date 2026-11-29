@@ -224,6 +224,10 @@ pub struct EngineConfig {
     /// at least this often (default 100 ms, clock seam; ADR 0042 decision 2). An executor
     /// passed with `Maintenance::Executor` keeps its own.
     pub maintenance_tick: std::time::Duration,
+    /// The GC task's interval (ADR 0042 decision 3): with a background executor, a GC pass
+    /// runs when at least this long has passed since the last pass ended and a commit, a pin
+    /// release or a schema change happened since (default 1 s, clock seam).
+    pub gc_interval: std::time::Duration,
     /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
     /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
     /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
@@ -377,6 +381,7 @@ impl Default for EngineConfig {
             stream_capacity: 65_536,
             maintenance: Maintenance::default(),
             maintenance_tick: crate::executor::DEFAULT_TICK,
+            gc_interval: std::time::Duration::from_secs(1),
             wal_preallocation: WalPreallocation::default(),
             column_primary_tables: Vec::new(),
             lock_stats: false,
@@ -403,6 +408,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("stream_capacity", &self.stream_capacity)
             .field("maintenance", &self.maintenance)
             .field("maintenance_tick", &self.maintenance_tick)
+            .field("gc_interval", &self.gc_interval)
             .field("column_primary_tables", &self.column_primary_tables)
             .field("lock_stats", &self.lock_stats)
             .field("pin_policy", &self.pin_policy)

@@ -178,7 +178,11 @@ fn held_storage_task_stalls(seed: u64) {
     cfg.maintenance = nexdb_txn::Maintenance::Executor(x.clone());
     let e = Arc::new(Engine::create(Arc::new(SimVfs::new(1)), cfg).unwrap());
     let (t, _) = e.create_table(table("t")).unwrap();
-    assert_eq!(e.task_count(), 2, "a storage task and the checkpoint task");
+    assert_eq!(
+        e.task_count(),
+        3,
+        "a storage task, the checkpoint task and the GC task"
+    );
     let mut k = 0;
     while e.lsm_status(t).unwrap().frozen < 2 {
         insert(&e, t, k..k + 4);

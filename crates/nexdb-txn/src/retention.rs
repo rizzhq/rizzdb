@@ -1,7 +1,10 @@
 //! Version GC and retention (Phase 19 split of `lib.rs`; ADR 0017): GC passes, live and
 //! retained bytes, the retention metrics and their counters.
 
-use crate::{EngineInner, GcStats, Horizons, PinAges, Revocation, locks};
+use crate::clock::MonoTime;
+use crate::{
+    EngineInner, GcStats, Horizons, PinAges, Revocation, Step, StorageTask, TaskName, locks,
+};
 use nexdb_base::locks::ranked;
 
 /// Retention metrics (ADR 0017; the engine has no logger, so over-budget is a flag and a
@@ -26,6 +29,10 @@ pub struct RetentionStats {
     pub over_budget_passes: u64,
     /// Read-write transactions excluded for their age.
     pub expirations: u64,
+    /// Phase 30b (ADR 0042 decision 3): GC passes run (the GC task's and `gc()` calls).
+    pub gc_passes: u64,
+    /// Phase 30b: versions those passes removed from the authorities.
+    pub gc_versions_removed: u64,
 }
 
 /// Counters behind [`RetentionStats`].
@@ -33,9 +40,90 @@ pub struct RetentionStats {
 pub(crate) struct RetentionCounters {
     over_budget: std::sync::atomic::AtomicBool,
     over_budget_passes: std::sync::atomic::AtomicU64,
+    gc_passes: std::sync::atomic::AtomicU64,
+    gc_versions_removed: std::sync::atomic::AtomicU64,
 }
 
+/// The GC task's due rule (ADR 0042 decision 3; spec "GC task").
+#[derive(Debug, Default)]
+pub(crate) struct GcTaskState {
+    /// When the last pass ended (the engine's start before the first).
+    last_end: Option<MonoTime>,
+    /// The commit count, pin-release count and schema version the last pass started from
+    /// (at the start: the engine's).
+    seen: Option<GcMark>,
+}
+
+/// What the GC task compares: `(assigned_ts, pin releases, catalog version)`.
+type GcMark = (u64, u64, u64);
+
 impl EngineInner {
+    /// The GC task's mark now (three loads).
+    fn gc_mark(&self) -> GcMark {
+        (
+            self.commit
+                .assigned_ts
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.snapshots.registry.releases(),
+            self.catalog_snapshot()
+                .catalog
+                .latest_catalog_version()
+                .get(),
+        )
+    }
+
+    /// Spawns the GC task with a background executor (Phase 30b, ADR 0042 decision 3); the
+    /// engine's start is its first interval's start.
+    pub(crate) fn spawn_gc_task(&self) {
+        let Some(executor) = &self.tasks.executor else {
+            return;
+        };
+        *nexdb_base::sync::lock(&self.tasks.gc_task) = GcTaskState {
+            last_end: Some(self.clock().now()),
+            seen: Some(self.gc_mark()),
+        };
+        let weak = self.tasks.weak.clone();
+        crate::spawn_into(&self.tasks.storage_tasks, StorageTask::Gc, true, || {
+            executor.spawn(
+                TaskName::Gc,
+                Box::new(move || weak.upgrade().map_or(Step::Done, |e| e.gc_task_step())),
+            )
+        });
+    }
+
+    /// One step of the GC task: a pass if `gc_interval` has passed since the last one ended
+    /// and the mark changed since it started (`Progress`), else `Idle` (with a timer at the
+    /// interval's end when only the interval holds it back). A GC entry point: `Done` after
+    /// the close. `gc` cannot fail; a panic ends the task (the pool keeps its message).
+    fn gc_task_step(&self) -> Step {
+        let Ok(_gate) = self.close.enter() else {
+            return Step::Done;
+        };
+        let mark = self.gc_mark();
+        let due = {
+            let state = nexdb_base::sync::lock(&self.tasks.gc_task);
+            if state.seen == Some(mark) {
+                return Step::Idle;
+            }
+            state
+                .last_end
+                .map(|end| end.saturating_add(self.config.gc_interval))
+        };
+        if let Some(due) = due
+            && self.clock().now() < due
+        {
+            self.wake_task_at(StorageTask::Gc, Some(due));
+            return Step::Idle;
+        }
+        self.gc();
+        let end = self.clock().now();
+        *nexdb_base::sync::lock(&self.tasks.gc_task) = GcTaskState {
+            last_end: Some(end),
+            seen: Some(mark),
+        };
+        Step::Progress
+    }
+
     /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
     /// reclaims versions below the version horizon (ADR 0017).
     pub fn gc(&self) -> GcStats {
@@ -105,6 +193,12 @@ impl EngineInner {
             .version_horizon
             .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
         self.prune_indexes(horizon);
+        let retention = &self.snapshots.retention;
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        retention.gc_passes.fetch_add(1, relaxed);
+        retention
+            .gc_versions_removed
+            .fetch_add(stats.versions_removed as u64, relaxed);
         stats
     }
 
@@ -140,6 +234,8 @@ impl EngineInner {
             revocations,
             over_budget_passes: self.snapshots.retention.over_budget_passes.load(relaxed),
             expirations,
+            gc_passes: self.snapshots.retention.gc_passes.load(relaxed),
+            gc_versions_removed: self.snapshots.retention.gc_versions_removed.load(relaxed),
         }
     }
 }
