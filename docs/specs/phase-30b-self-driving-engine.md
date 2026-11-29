@@ -220,9 +220,9 @@ Status: `Pending` → `Implemented` → `Reviewed`. Trailer `Work-Item: phase-30
 
 | # | Item | Acceptance | Est. prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `WorkerPool`, `TaskHandle::wake`/`wake_at`, tick; `ThreadExecutor` removed; `SeededExecutor` | I1, I2; criterion 3; loom model | 260 / 350 | 29c | Pending | |
-| 2 | `Maintenance` in `EngineConfig`, default `Background`; tests state `Manual` | I5; suite green in the default, tiny and column runs | 60 / 250 (mechanical) | 1 | Pending | |
-| 3 | Wake points in commit, flush, DDL, retry | criterion 3 with work arriving; no step lost in the unattended test | 60 / 80 | 1 | Pending | |
+| 1 | `WorkerPool`, `TaskHandle::wake`/`wake_at`, tick; `ThreadExecutor` removed; `SeededExecutor` | I1, I2; criterion 3; loom model | 260 / 350 | 29c | Implemented | `0278fa4` |
+| 2 | `Maintenance` in `EngineConfig`, default `Background`; tests state `Manual` | I5; suite green in the default, tiny and column runs | 60 / 250 (mechanical) | 1 | Implemented | `28b51c0` |
+| 3 | Wake points in commit, flush, DDL, retry | criterion 3 with work arriving; no step lost in the unattended test | 60 / 80 | 1 | Implemented | `87145c2` |
 | 4 | GC task | criterion 1's GC part; `gc()` still callable concurrently with the task | 50 / 80 | 2 | Pending | |
 | 5 | `BackgroundError`, recording at every swallowed error, stall cause | criterion 2 | 110 / 200 | 2 | Pending | |
 | 6 | `EventSink`, `Event`, stderr default | events asserted in items 4, 5, 7 tests | 80 / 40 | 2 | Pending | |

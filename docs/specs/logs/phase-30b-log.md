@@ -180,6 +180,50 @@ loom, docs, release clippy); the new bench tests ran alone under `NEXDB_STORAGE=
 `NEXDB_LSM_TINY=1`. A repository-wide grep printed one line of a file under `docs/reviews/`;
 it was not read further or used.
 
+### Items 1–3 (2026-11-29, lean mode from decision-log row 128)
+
+**Item 1** (`0278fa4`). `crates/nexdb-txn/src/executor.rs` (`Step`, `TaskName`, `Executor::spawn(name, task)`,
+`TaskHandle::{wake, wake_at, stop}` and the added constructor `TaskHandle::with_wake`), `executor/pool.rs`
+(`WorkerPool::new(n)` / `with_clock(n, clock, tick)`, `PoolStats`, `DEFAULT_TICK`; one leaf mutex, two
+condvars through the loom switch), `executor/seeded.rs` (`SeededExecutor`, `testing`; built before the
+cut and kept, no ADR 0011 amendment). `ThreadExecutor` is gone. The engine spawns with its task maps
+unlocked (`spawn_into`). Tests: `executor::pool::tests::*` on a `SimClock` (tick once per tick, `wake_at`
+and the earlier request replacing a later one, a wake during a step runs once more and never two steps
+at once, round robin with one worker, stops and panics leave no task or timer, shutdown);
+`maintenance_driver::an_idle_engine_steps_only_at_the_tick` (criterion 3: 4 tasks, exactly 40 steps over a
+simulated second; the finished build and a dropped index's task left the pool; nothing after the drop);
+`lsm_storage::a_held_storage_task_stalls_commits_until_the_timeout` on the `SeededExecutor`; loom
+`loom_pool_wake_is_never_lost_without_the_tick` and its must-fail twin (45 loom tests). The model's
+work counter is a mutex: with an atomic, loom reported the main thread reading 0 after its own store
+of 1 (a loom artefact, not pool code). Under item 1 alone `stress::index_queries_under_concurrency`
+took 172 s (index tasks woken only by the tick); item 3's rebuild wake addresses it.
+
+**Item 2** (`28b51c0`). `Maintenance { Background { workers }, Manual, Executor(..) }` and
+`maintenance_tick` in `EngineConfig` (`config.rs`), default `Background { workers: 2 }`: `open.rs` builds
+the pool on the engine's clock, `Engine::drop` shuts an owned pool down after `stop_tasks`; WAL
+preallocation `Auto` is on unless `Manual`. Every configuration without an executor states `Manual`
+(scripted, 70 files; the bench keeps its behaviour, its e-shop configuration is item 13). Test:
+`maintenance_driver::the_default_configuration_maintains_itself_and_committers_do_not_help`.
+
+**Item 3** (`87145c2`). Wake sites: the commit after publishing, outside the section
+(`Txn::commit_traced` → `wake_after_commit`: a written table's freeze mark, the checkpoint volume
+crossed once per checkpoint step, `SpareMaker::spares_used` changed); freezes and installs set a per-table
+mark (`LsmAuthority::note_storage_news`, under the table's locks) taken with no lock held after the
+checkpoint task's step, a build step, `checkpoint()`, `checkpoint_flushing()` and `alter_table`; a storage
+step's flush install and checkpoint request wake the checkpoint task; failing storage, checkpoint, build
+and rebuild-backoff steps call `wake_at(retry_at)`; DDL spawns ready tasks. Tests:
+`maintenance_driver::work_arriving_wakes_the_tasks_without_the_tick` (no tick, clock still: flushes,
+checkpoints, spares remade, no help, then no step over an idle second) and
+`a_failed_flush_retries_at_its_backoff_end_without_the_tick` (fails with the timer disabled).
+
+**To be confirmed by the coordinator.** (1) `wake_at` carries an engine-clock time, but an executor
+passed with `Maintenance::Executor` has its own clock (`WorkerPool::new` a `SystemClock` with another
+origin): the engine calls `wake_at` only on its own pool, and a shared executor retries at its tick;
+sharing the clock would need an interface change (not made). (2) Two wakes beyond the spec's list:
+`rebuild_index` wakes the index's task, and a committer that starts to stall wakes the stalled table's
+storage task (the budget rule's freeze has no other wake point). (3) Index tasks otherwise keep
+`Progress` and the tick. (4) The WAL spare's failure backoff counts calls, so it now counts ticks.
+
 ## Review of items 9–12, `high`, at 67c8fb2
 
 Independent reviewer, own copy, no access to the notes above. Verdict: accept with changes;
