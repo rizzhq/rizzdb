@@ -21,7 +21,7 @@ pub struct ValueCodes {
     len: u32,
     by_hash: BTreeMap<u64, Codes>,
     /// The most distinct values the index may intern (the code limit; X6).
-    pub limit: u32,
+    pub(crate) limit: u32,
     /// Heap bytes of the interned values' strings (Text and Json).
     string_bytes: usize,
 }

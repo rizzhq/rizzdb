@@ -915,14 +915,14 @@ pub fn check_derived_files_with(
                 let loaded =
                     nexdb_index::file::read_index_file(vfs.as_ref(), &names, &entry.file, &expect)
                         .map_err(|e| fail(e.to_string()))?;
-                let at = loaded.header.written_at;
+                let at = loaded.header().written_at;
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
                 // Phase 24b: every position, by its code (band if banded).
                 let mut live_rows = 0;
                 for (p, (position, part)) in def
                     .bitmap_positions()
                     .iter()
-                    .zip(&loaded.positions)
+                    .zip(loaded.positions())
                     .enumerate()
                 {
                     let column = position.column.index();
@@ -936,9 +936,9 @@ pub fn check_derived_files_with(
                         })
                         .collect();
                     live_rows = live.len();
-                    for (value, bitmap) in &part.values {
+                    for (value, bitmap) in part.values() {
                         for seq in bitmap.iter() {
-                            if part.dirty.contains(seq) {
+                            if part.dirty().contains(seq) {
                                 continue;
                             }
                             if live.get(&seq) != Some(value) {
@@ -952,7 +952,7 @@ pub fn check_derived_files_with(
                     }
                     for (seq, value) in &live {
                         let has = part
-                            .values
+                            .values()
                             .iter()
                             .find(|(v, _)| v == value)
                             .is_some_and(|(_, b)| b.contains(*seq));
@@ -963,36 +963,36 @@ pub fn check_derived_files_with(
                             )));
                         }
                     }
-                    if let Some(seq) = part.dirty.iter().find(|s| {
+                    if let Some(seq) = part.dirty().iter().find(|s| {
                         let id = RowId::new(*s);
-                        mutated_in(def.table, id, loaded.lower, at) == Some(false)
+                        mutated_in(def.table, id, loaded.lower(), at) == Some(false)
                     }) {
                         return Err(fail(format!(
                             "position {p}: row {seq} of D has no committed version in (lower \
                              {}, written_at {at}]",
-                            loaded.lower
+                            loaded.lower()
                         )));
                     }
                     if let Some(seq) = part
-                        .dirty
+                        .dirty()
                         .iter()
-                        .find(|s| *s >= loaded.header.next_sequence)
+                        .find(|s| *s >= loaded.header().next_sequence)
                     {
                         return Err(fail(format!(
                             "position {p}: row {seq} of D at or above next_sequence {}",
-                            loaded.header.next_sequence
+                            loaded.header().next_sequence
                         )));
                     }
                 }
                 let live = vec![(); live_rows];
-                if loaded.rows != live.len() as u64 {
+                if loaded.rows() != live.len() as u64 {
                     return Err(fail(format!(
                         "rows {} in the file, {} live at {at}",
-                        loaded.rows,
+                        loaded.rows(),
                         live.len()
                     )));
                 }
-                let values = loaded.positions.iter().map(|p| p.values.len()).sum();
+                let values = loaded.positions().iter().map(|p| p.values().len()).sum();
                 crate::index::LoadedIndexWriter::from_loaded(
                     nexdb_base::sync::Arc::new(crate::index::IndexShared::of(def.clone(), table)),
                     std::sync::Arc::default(),

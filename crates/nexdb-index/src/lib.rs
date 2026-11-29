@@ -23,7 +23,6 @@ pub mod sync_rep;
 /// of one table, in the order applied (Phase 11 spec, item 5a's test-only `SyncWriter`).
 /// Phase 29c (I3): behind the `testing` feature, as the index crate's `testing` module.
 #[cfg(feature = "testing")]
-#[cfg_attr(not(test), allow(dead_code))] // tests and the loom models
 pub mod testing;
 pub mod writer;
 

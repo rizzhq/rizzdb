@@ -24,11 +24,10 @@ use crate::source::{RowChunks, RowSource};
 
 mod prune;
 
-pub use prune::{InstallOutcome, PRUNE_TRIGGER_MIN, PruneCursor, install_step, select_batch};
-// Phase 29c item 7: part of the install step's interface (the tests read them); used in
-// `nexdb-txn` only by its tests until I3 moves the writer.
-#[allow(unused_imports)]
-pub use prune::{Installed, PRUNE_INSTALL_CONTAINERS};
+pub use prune::{
+    InstallOutcome, Installed, PRUNE_INSTALL_CONTAINERS, PRUNE_TRIGGER_MIN, PruneCursor,
+    install_step, select_batch,
+};
 
 /// Adds `n` to an index statistics counter (relaxed).
 pub fn bump(counter: &AtomicUsize, n: usize) {

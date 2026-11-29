@@ -164,7 +164,7 @@ pub enum Decided {
 
 /// The decision for an attached representation (Phase 14 decision 4; review finding 14-1: the
 /// raise reads the **table's** last mutation and the epoch, never a writer-side mark).
-pub fn decide(i: &Inputs) -> Decided {
+pub(crate) fn decide(i: &Inputs) -> Decided {
     let p = &i.persisted;
     // In the table's order: no persisted entry; rebuilt since the entry (its file is not this
     // incarnation's).
@@ -183,8 +183,9 @@ pub fn decide(i: &Inputs) -> Decided {
     }
 }
 
-/// [`decide`] for a capture: a help checkpoint (a stalled committer's, inside `commit()`;
-/// ADR 0014 amendment 12) never writes a representation file, whose write takes hundreds of
+/// `decide` (the rewrite rule) for a capture: a help checkpoint (a stalled committer's,
+/// inside `commit()`; ADR 0014 amendment 12) never writes a representation file, whose write
+/// takes hundreds of
 /// milliseconds per million rows (code review of item 5b, M1; decided by agent judgment,
 /// delegated 2026-11-02): its `Write` becomes `Keep` when the entry is a persisted one (it
 /// still holds the WAL after it), else `RebuildRequired`; the next regular checkpoint writes.

@@ -150,7 +150,7 @@ impl PBitmap {
     }
 
     /// The number of chunks.
-    pub fn chunk_count(&self) -> usize {
+    pub(crate) fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
 
