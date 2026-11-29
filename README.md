@@ -53,7 +53,7 @@ The workspace ([Cargo.toml](Cargo.toml)) has eight crates under `crates/` plus t
 model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves these
 boundaries (in 29b `nexdb-column` folded into `nexdb-lsm` as `nexdb_lsm::memtable`, and the
 query AST moved from `nexdb-core` to `nexdb-query`; in 29c the engine's concurrency foundation
-left `nexdb-txn` as `nexdb-base`, and indexes and facets leave it as `nexdb-index`;
+left `nexdb-txn` as `nexdb-base`, and indexes and facets left it as `nexdb-index`;
 [P3 plan](docs/p3-plan.md)).
 
 | Crate | What it holds |
@@ -62,8 +62,8 @@ left `nexdb-txn` as `nexdb-base`, and indexes and facets leave it as `nexdb-inde
 | `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
 | `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
 | `nexdb-base` | The concurrency foundation below the engine and its indexes (ADR 0041): the loom switch (`sync`), lock classes, statistics, rank checks and the commit-section flag with the WAL-rollover state it resets (`locks`), the clock seam (`clock`), the published-root cell (`RootCell`) and the commit stream (`Subscription`, `Published`, `publish_to`). Only `nexdb-txn` (and `nexdb-index`) depend on it |
-| `nexdb-index` | Secondary indexes below the engine (ADR 0041), filled by Phase 29c's moves: the persistent structures of bitmap indexes, the path-copied B-tree map (`pmap`) and the chunked bitmap (`pbitmap`); the published roots and the representation contract (`rep`: `RepId`, `Root`, `RepControl`, `RepShared`); an index's root, value codes and shared state (`root`, `codes`, `shared`); the index file (`file`) and the checkpoint decisions for persisted representations (`persist`). The writers stay in `nexdb-txn` for now. It names no engine type and does not depend on `nexdb-lsm`; only `nexdb-txn` depends on it |
-| `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, secondary indexes and their builds, checkpoints, backup |
+| `nexdb-index` | Secondary indexes below the engine (ADR 0041; Phase 29c): the persistent structures of bitmap indexes, the path-copied B-tree map (`pmap`) and the chunked bitmap (`pbitmap`); the published roots and the representation contract (`rep`: `RepId`, `Root`, `RepControl`, `RepShared`); the synchronous framework (`sync_rep`: `SyncWriter`, `SyncReps` and the apply under `catch_unwind`, `SyncStats`) and the handover's catch-up and attach (`attach`); the bitmap index's root, value codes, shared state, writer with its prune install step, keep sets and row-source contract (`root`, `codes`, `shared`, `writer`, `keep`, `source`); the index file (`file`), the checkpoint decisions (`persist`) and the loading of persisted indexes at recovery (`recovery`); the facet request types and their set algebra (`facets`); the ordered-index key encoding, bookkeeping and deltas (`ordered`); gated checks and test support (`check`, `testing`). It names no engine type and does not depend on `nexdb-lsm`; only `nexdb-txn` depends on it |
+| `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, the engine glue of secondary indexes (the prune pass, the handover state machine, the transaction's index and facet reads, the online ordered-index build; ADR 0041 decision 4), checkpoints, backup |
 | `nexdb-query` | The query core: the logical query AST and its binder (`Query`, `Expr`, `BoundQuery`), rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
 | `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |
 | `tests/model` (`nexdb-model`) | The reference MVCC model the engine is checked against; it evaluates bound queries and re-exports the AST |
@@ -132,7 +132,7 @@ Every decision is an ADR: see the [ADR index](docs/adr/README.md) with each ADR'
 4. **Stable logical identity.** `RowId` does not depend on file offset, page address, or column-segment position.
 5. **Explicit representation coverage.** A representation declares which partitions, columns, and snapshot interval it can answer, and how to reconcile missing changes.
    Since ADR 0035 the derived representations it governs are bitmap/facet indexes (`RepId::Index`
-   in `crates/nexdb-txn/src/repr.rs`), which answer `NotCovered` outside their coverage; a
+   in `crates/nexdb-index/src/rep.rs`, re-exported as `nexdb_txn::repr::RepId`), which answer `NotCovered` outside their coverage; a
    table's storage and its ordered-index trees are authority, covering from the table's lower
    bound up to `visible_ts` (ADR 0024, ADR 0029).
 6. **Safe reclamation.** Compaction and version GC never discard data needed by an active supported snapshot, backup, replica, or index build.
