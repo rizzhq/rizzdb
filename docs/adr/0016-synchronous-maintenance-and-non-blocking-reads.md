@@ -155,3 +155,17 @@ concrete writer it serves through a provided, `#[doc(hidden)]` method `SyncWrite
 (`None` by default; the bitmap index writer returns itself; the test writer keeps the default),
 used by the install step and by the engine's gated test support. The apply, publish, attach
 and disconnect paths stay generic over the trait.
+
+### 2026-11-29, Phase 29c I2: the publication protocol is in `nexdb-index`
+
+Follows `5c2536f` (Phase 29c item 6, I2; review of item 6, F2: this amendment was due in that
+commit). The representation contract this ADR's publication rules describe, the root cell
+holder and coverage (`RepShared`, `RepControl`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`,
+`RepId`), is the module `nexdb_index::rep` (formerly `crates/nexdb-txn/src/root.rs`), unchanged:
+the order of a publication (root swap, then `Attached`, then `applied`), of a disconnect
+(`Disconnected`, then `Root::Empty`, then `epoch += 1`) and of a reset, and `covered`'s
+reading of the lower bound, are those of the amendments above. `RootCell` and the commit
+stream are in `nexdb-base` (ADR 0041 decision 1). The entry points that were `pub(crate)` in
+one crate (`RepShared`'s attach, disconnect and reset) are `pub` between the crates and kept
+inside `nexdb-index` and `nexdb-txn` by the dependency lint (ADR 0041 decision 7).
+
