@@ -1,3 +1,13 @@
+//! Test support of the index crate, compiled only with the `testing` feature (Phase 29c):
+//!
+//! - the test writer family (`Log`, `LogShared`, `LogWriter`, `shared`,
+//!   `quiet_injected_panics`): a test-only representation that records, per commit, the
+//!   `(commit_ts, row sequence)` of every mutation of one table in the order applied (Phase 11
+//!   spec, item 5a's test-only `SyncWriter`), used by the framework's loom models and the
+//!   engine's framework and handover tests;
+//! - `fixture`: the engine-free fixture of the index file's decode tests (crafted files with
+//!   valid envelopes and CRCs), shared with the engine's index-file tests.
+
 pub mod fixture;
 
 use std::collections::BTreeMap;
