@@ -102,6 +102,7 @@ fn the_capture_allocates_the_same_for_twenty_rows_and_twenty_thousand() {
                 checkpoint_wal_bytes: 1 << 40, // only flushing checkpoints write
                 ..LsmConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

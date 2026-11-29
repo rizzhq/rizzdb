@@ -81,7 +81,13 @@ fn update(e: &Engine, t: TableId, id: RowId, k: i64, v: i64) {
 /// writes after the oldest read-write `read_ts`, and the snapshot's reads stay exact.
 #[test]
 fn long_read_only_snapshot_does_not_hold_the_conflict_table() {
-    let (e, t, _clock, ids) = sim_engine(50, reference(EngineConfig::default()));
+    let (e, t, _clock, ids) = sim_engine(
+        50,
+        reference(EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        }),
+    );
     e.gc(); // publishes the bulk load's timestamp as the conflict horizon
     let ro = e.begin_read_only();
     let ro_ts = ro.snapshot().read_ts;
@@ -143,8 +149,22 @@ fn is_too_old<T: std::fmt::Debug>(r: &Result<T, Error>, read_ts: Timestamp) -> b
 /// 1 ns later its next read, write and commit fail with `SnapshotTooOld`.
 #[test]
 fn read_write_limit_on_reads_writes_and_commit() {
-    let (e, t, clock, ids) = sim_engine(3, EngineConfig::default());
-    assert_eq!(EngineConfig::default().pin_policy.read_write_limit, LIMIT);
+    let (e, t, clock, ids) = sim_engine(
+        3,
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    );
+    assert_eq!(
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        }
+        .pin_policy
+        .read_write_limit,
+        LIMIT
+    );
     // At the limit: everything works.
     let mut tx = e.begin();
     clock.advance(LIMIT);
@@ -188,7 +208,13 @@ fn read_write_limit_on_reads_writes_and_commit() {
 /// reports `SnapshotTooOld` (not counted as a conflict).
 #[test]
 fn expired_commit_that_would_conflict_reports_too_old() {
-    let (e, t, clock, ids) = sim_engine(2, EngineConfig::default());
+    let (e, t, clock, ids) = sim_engine(
+        2,
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    );
     let mut old = e.begin();
     old.update(t, ids[0], row(0, 1)).unwrap();
     update(&e, t, ids[0], 0, 2); // conflicts with `old`
@@ -209,14 +235,20 @@ fn expired_commit_that_would_conflict_reports_too_old() {
 /// the excluded transaction's next read fails although it never looked at the clock.
 #[test]
 fn gc_excludes_expired_read_write_pins() {
-    gc_excludes_expired_read_write_pins_on(reference(EngineConfig::default()));
+    gc_excludes_expired_read_write_pins_on(reference(EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    }));
 }
 
 /// The same on an LSM table (agent code review of 13b item 7): the horizons, the pin's
 /// exclusion and the reads; the physical reclamation is the reference's.
 #[test]
 fn gc_excludes_expired_read_write_pins_with_lsm() {
-    gc_excludes_expired_read_write_pins_on(lsm(EngineConfig::default()));
+    gc_excludes_expired_read_write_pins_on(lsm(EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    }));
 }
 
 fn gc_excludes_expired_read_write_pins_on(config: EngineConfig) {
@@ -270,6 +302,7 @@ fn budget(bytes: u64) -> EngineConfig {
             retention_budget: RetentionBudget::Fixed(bytes),
             ..PinPolicy::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -336,7 +369,13 @@ fn read_only_guarantee_then_revocation_on(config: EngineConfig) {
 /// Under budget nothing is revoked, however old (the default budget is at least 1 GiB).
 #[test]
 fn under_budget_nothing_is_revoked() {
-    let (e, t, clock, ids) = sim_engine(5, EngineConfig::default());
+    let (e, t, clock, ids) = sim_engine(
+        5,
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    );
     let ro = e.begin_read_only();
     let before = ro.scan(t).unwrap();
     for (i, id) in ids.iter().enumerate() {
@@ -401,6 +440,7 @@ fn gc_of_a_hot_row_is_bounded_per_hold() {
             work_batch: 7,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }));
     let mut tx = e.begin();

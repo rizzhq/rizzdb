@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, EngineConfig, RowStorage, SimClock, WalPreallocation, WorkerPool};
+use nexdb_txn::{
+    Engine, EngineConfig, LsmConfig, Maintenance, RowStorage, SimClock, WalPreallocation,
+    WorkerPool,
+};
 
 const TICK: Duration = Duration::from_millis(100);
 /// A real-time bound of a wait for the workers (never reached when the test passes).
@@ -43,7 +46,7 @@ fn an_idle_engine_steps_only_at_the_tick() {
     let pool = WorkerPool::with_clock(2, clock.clone(), TICK);
     let config = EngineConfig {
         row_storage: RowStorage::Lsm,
-        executor: Some(pool.clone()),
+        maintenance: nexdb_txn::Maintenance::Executor(pool.clone()),
         clock: clock.clone(),
         wal_preallocation: WalPreallocation::On,
         ..EngineConfig::default()
@@ -100,4 +103,50 @@ fn an_idle_engine_steps_only_at_the_tick() {
     drop(e);
     let stats = pool.stats();
     assert_eq!((stats.tasks, stats.timers), (0, 0), "{stats:?}");
+}
+
+/// Item 2 (ADR 0042 decision 1): `EngineConfig::default()` runs maintenance on an owned pool:
+/// an LSM table gets its storage and checkpoint tasks without any executor named; committers
+/// stalled by frozen memtables wait for the storage task instead of helping (no help call),
+/// and the writes go through. `Maintenance::Manual` spawns nothing (I5).
+#[test]
+fn the_default_configuration_maintains_itself_and_committers_do_not_help() {
+    let lsm = LsmConfig {
+        memory_budget: 1 << 20,
+        ..LsmConfig::default()
+    }
+    .with_memtable_bytes(2_048);
+    let config = EngineConfig {
+        lsm,
+        ..EngineConfig::default()
+    };
+    assert!(matches!(
+        config.maintenance,
+        Maintenance::Background { workers: 2 }
+    ));
+    let e = Engine::create(Arc::new(SimVfs::new(2)), config).unwrap();
+    let (t, _) = e.create_table(items()).unwrap();
+    assert_eq!(e.task_count(), 2, "a storage task and the checkpoint task");
+    for k in 0..300 {
+        let mut tx = e.begin();
+        tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k % 7)]))
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let stats = e.lsm_stats();
+    assert!(stats.flushes > 0, "the storage task flushed: {stats:?}");
+    assert_eq!(stats.help_calls, 0, "no committer helped: {stats:?}");
+    drop(e);
+
+    let manual = Engine::create(
+        Arc::new(SimVfs::new(3)),
+        EngineConfig {
+            maintenance: Maintenance::Manual,
+            lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    manual.create_table(items()).unwrap();
+    assert_eq!(manual.task_count(), 0, "nothing runs in the background");
 }

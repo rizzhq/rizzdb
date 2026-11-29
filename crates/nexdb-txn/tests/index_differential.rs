@@ -25,6 +25,7 @@ fn config(capacity: usize) -> EngineConfig {
             ..DurableConfig::default()
         },
         stream_capacity: capacity,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

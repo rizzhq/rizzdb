@@ -279,7 +279,10 @@ pub fn scan_costs(dir: &std::path::Path, lines: i64, reps: usize, seed: u64) -> 
             copy
         };
         let vfs = Arc::new(nexdb_log::StdVfs::new(&at).expect("directory"));
-        let mut config = crate::eshop::config(nexdb_txn::EngineConfig::default());
+        let mut config = crate::eshop::config(nexdb_txn::EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..nexdb_txn::EngineConfig::default()
+        });
         config.test.work_batch = work_batch;
         Engine::open(vfs, config).expect("reopen")
     };

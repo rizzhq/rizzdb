@@ -105,6 +105,7 @@ fn engine(seed: u64) -> (Engine, TableId, [IndexId; 4]) {
 fn config() -> EngineConfig {
     EngineConfig {
         row_storage: storage(),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

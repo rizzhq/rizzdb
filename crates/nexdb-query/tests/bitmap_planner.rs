@@ -79,6 +79,7 @@ fn engine(storage: RowStorage, seed: u64) -> (Engine, TableId, Vec<IndexId>) {
         Arc::new(SimVfs::new(seed)),
         EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -390,6 +391,7 @@ fn rule_engine_with(test: nexdb_txn::TestHooks) -> Engine {
             row_storage: RowStorage::Lsm,
             column_primary_tables: vec!["tc".to_owned()],
             test,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

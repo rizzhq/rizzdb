@@ -29,14 +29,20 @@ fn row(id: i64, cat: &str, value: Option<f64>) -> Row {
 /// value)` projection is deleted with projections; the table-columns scan is the forced
 /// columnar path on every table.
 fn engine() -> Engine {
-    engine_with(EngineConfig::default())
+    engine_with(EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    })
 }
 
 /// [`engine`] with a row-primary `items` (`NEXDB_STORAGE=column` makes the default
 /// column-primary, whose planner rules differ: Phase 15 spec, "Planner"), for tests of the
 /// row-table rules.
 fn row_engine() -> Engine {
-    let mut cfg = EngineConfig::default();
+    let mut cfg = EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
     if cfg.row_storage == nexdb_txn::RowStorage::Column {
         cfg.row_storage = nexdb_txn::RowStorage::Lsm;
     }
@@ -360,7 +366,14 @@ fn int64_sum_overflow_is_an_error_on_every_path() {
 #[test]
 fn bool_text_and_compound_null_kernels() {
     use nexdb_core::{ColumnDef, DataType, TableDefInput};
-    let e = Engine::create(Arc::new(SimVfs::new(2)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(2)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let c = |name: &str, data_type, nullable| ColumnDef {
         name: name.to_owned(),
         data_type,
@@ -603,6 +616,7 @@ fn column_table_planner_rules_and_explain() {
         Arc::new(SimVfs::new(2)),
         EngineConfig {
             row_storage: nexdb_txn::RowStorage::Column,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -668,6 +682,7 @@ fn column_table_planner_rules_and_explain() {
 fn queries_bind_the_evolved_schema() {
     let e = engine_with(EngineConfig {
         row_storage: nexdb_txn::RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     });
     e.rename_column(T, ColumnId::new(2), "amount").unwrap();
@@ -718,6 +733,7 @@ fn queries_bind_the_evolved_schema() {
 fn a_retained_plan_is_refused_after_a_schema_change() {
     let e = engine_with(EngineConfig {
         row_storage: nexdb_txn::RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     });
     let q = Query::table("items")
@@ -779,6 +795,7 @@ fn a_retained_plan_is_refused_after_a_schema_change() {
 fn a_retained_plan_of_every_scan_kind_is_refused_after_a_drop_column() {
     let e = engine_with(EngineConfig {
         row_storage: nexdb_txn::RowStorage::Lsm,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     });
     let (ordered, _) = e
@@ -922,6 +939,7 @@ fn float_equality_and_order_agree_across_paths() {
     ] {
         let e = engine_with(EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let mut tx = e.begin();
@@ -1076,6 +1094,7 @@ fn grouped_engine() -> Engine {
     let e = engine_with(EngineConfig {
         row_storage: nexdb_txn::RowStorage::Column,
         lsm,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     });
     let mut tx = e.begin();
@@ -1130,6 +1149,7 @@ fn two_sided_ranges_match_the_model_on_every_path() {
     let storage = |row_storage| {
         engine_with(EngineConfig {
             row_storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         })
     };
@@ -1225,7 +1245,14 @@ fn typed_engine() -> (Engine, TableId) {
         data_type,
         nullable,
     };
-    let e = Engine::create(Arc::new(SimVfs::new(3)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(3)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let (t, _) = e
         .create_table(TableDefInput {
             name: "lines".to_owned(),
@@ -1370,6 +1397,7 @@ fn decimal_literals_beyond_the_column_precision() {
     ] {
         let config = EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(3)), config).unwrap();
@@ -1513,6 +1541,7 @@ mod composite_pushdown {
         };
         let config = EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(5)), config).unwrap();

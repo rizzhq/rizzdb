@@ -68,7 +68,7 @@ pub(crate) use checkpoint_capture::{CapturedTable, CheckpointCapture, write_and_
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 #[cfg(feature = "testing")]
 pub use config::TestHooks;
-pub use config::{EngineConfig, PinPolicy, RetentionBudget, WalPreallocation};
+pub use config::{EngineConfig, Maintenance, PinPolicy, RetentionBudget, WalPreallocation};
 #[cfg(feature = "testing")]
 pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
@@ -275,6 +275,12 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.inner.close();
         self.inner.stop_tasks();
+        // Phase 30b: an owned pool's workers are joined (no engine lock is held here).
+        if self.inner.tasks.owned_executor
+            && let Some(executor) = &self.inner.tasks.executor
+        {
+            executor.shutdown();
+        }
         self.inner.seal_on_close();
     }
 }
@@ -539,8 +545,12 @@ struct Checkpoints {
 
 /// [`EngineInner`]'s executor and background tasks (Phase 29c, criterion 7).
 struct Tasks {
-    /// The executor running one maintenance task per representation (taken from the config).
+    /// The executor running the background tasks (from `EngineConfig::maintenance`; `None`
+    /// under `Maintenance::Manual`).
     executor: Option<std::sync::Arc<dyn Executor>>,
+    /// Whether the engine built the executor (`Maintenance::Background`): it shuts it down
+    /// after stopping its tasks.
+    owned_executor: bool,
     /// This state itself, for the tasks it spawns (`Arc::new_cyclic`).
     weak: std::sync::Weak<EngineInner>,
     /// One maintenance task per representation (Phase 10 spec, F4); emptied by

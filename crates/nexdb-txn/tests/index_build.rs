@@ -51,6 +51,7 @@ fn config(storage: RowStorage) -> EngineConfig {
             backfill_buffer_bytes: 2 << 10,
             ..LsmConfig::tiny()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     c.test.work_batch = 64;
@@ -292,7 +293,7 @@ fn commits_proceed_during_a_held_backfill() {
         let e = Engine::create(
             Arc::new(vfs.clone()),
             EngineConfig {
-                executor: Some(nexdb_txn::WorkerPool::new(2)),
+                maintenance: nexdb_txn::Maintenance::Executor(nexdb_txn::WorkerPool::new(2)),
                 ..config(storage)
             },
         )

@@ -43,6 +43,7 @@ fn config(storage: RowStorage, lsm: LsmConfig) -> EngineConfig {
     EngineConfig {
         row_storage: storage,
         lsm,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

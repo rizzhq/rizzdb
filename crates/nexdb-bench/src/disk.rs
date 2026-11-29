@@ -339,7 +339,7 @@ pub fn commit_disk(
     // W = 16 on NVMe, every writer once).
     let executor: Arc<dyn nexdb_txn::Executor> = nexdb_txn::WorkerPool::new(2);
     let mut config = nexdb_txn::EngineConfig {
-        executor: Some(executor.clone()),
+        maintenance: nexdb_txn::Maintenance::Executor(executor.clone()),
         lock_stats: true,
         lsm: crate::workload::bench_lsm(),
         ..nexdb_txn::EngineConfig::default()

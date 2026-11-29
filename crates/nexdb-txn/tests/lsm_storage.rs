@@ -64,6 +64,7 @@ fn config(memtable: usize) -> EngineConfig {
             work_batch: 3,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -174,7 +175,7 @@ fn held_storage_task_stalls(seed: u64) {
     let x = SeededExecutor::new(seed, clock.clone());
     let mut cfg = config(1_024);
     cfg.clock = clock.clone();
-    cfg.executor = Some(x.clone());
+    cfg.maintenance = nexdb_txn::Maintenance::Executor(x.clone());
     let e = Arc::new(Engine::create(Arc::new(SimVfs::new(1)), cfg).unwrap());
     let (t, _) = e.create_table(table("t")).unwrap();
     assert_eq!(e.task_count(), 2, "a storage task and the checkpoint task");
@@ -1002,7 +1003,7 @@ fn a_slow_frozen_flush_does_not_make_the_budget_rule_freeze_tiny_memtables() {
 fn a_panicked_storage_task_makes_committers_help() {
     let x = nexdb_txn::WorkerPool::new(2);
     let mut cfg = config(1_024);
-    cfg.executor = Some(x.clone());
+    cfg.maintenance = nexdb_txn::Maintenance::Executor(x.clone());
     let e = Engine::create(Arc::new(SimVfs::new(22)), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     e.checkpoint().unwrap(); // an entry: the checkpoint task has nothing to do
@@ -1487,7 +1488,7 @@ fn a_helping_commit_inside_a_checkpoint_skips_the_helper_checkpoint() {
 fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
     let x = nexdb_txn::WorkerPool::new(2);
     let mut cfg = config(1_024);
-    cfg.executor = Some(x.clone());
+    cfg.maintenance = nexdb_txn::Maintenance::Executor(x.clone());
     let e = Engine::create(Arc::new(SimVfs::new(29)), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));

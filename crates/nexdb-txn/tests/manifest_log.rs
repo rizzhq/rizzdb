@@ -54,6 +54,7 @@ fn tiny(storage: RowStorage) -> EngineConfig {
             work_batch: 3,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -230,6 +231,7 @@ fn flush_bytes(others: usize, flushes: usize) -> (u64, usize) {
             manifest_roll_min: 1 << 30,
             ..LsmConfig::standard()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(5)), config).unwrap();

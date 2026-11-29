@@ -63,6 +63,7 @@ fn config(faults: &Arc<ReadFaults>, clock: &Arc<SimClock>) -> EngineConfig {
             read_faults: Some(faults.clone()),
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -164,7 +165,12 @@ fn excluding_hook(s: &Arc<Setup>) -> nexdb_txn::testing::ReadHook {
     let weak = Arc::downgrade(s);
     Arc::new(move || {
         if let Some(s) = weak.upgrade() {
-            let limit = EngineConfig::default().pin_policy.read_write_limit;
+            let limit = EngineConfig {
+                maintenance: nexdb_txn::Maintenance::Manual,
+                ..EngineConfig::default()
+            }
+            .pin_policy
+            .read_write_limit;
             s.clock.advance(limit + std::time::Duration::from_nanos(1));
             let _ = s.engine.horizons();
         }
@@ -210,7 +216,12 @@ fn an_excluded_reader_reports_snapshot_too_old_before_the_read_error() {
 fn prepare_checks_liveness_around_the_admission() {
     let s = Arc::new(setup());
     let (f, o) = (s.faulty, s.other);
-    let limit = EngineConfig::default().pin_policy.read_write_limit;
+    let limit = EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    }
+    .pin_policy
+    .read_write_limit;
     // Expired before commit, admission armed: SnapshotTooOld, not Io.
     s.faults.fail_admit(true);
     let mut tx = s.engine.begin();
@@ -664,7 +675,12 @@ fn a_batch_stream_of_an_excluded_pin_reports_snapshot_too_old() {
     let read_ts = tx.snapshot().read_ts;
     let mut stream = tx.rows(t).unwrap();
     assert_eq!(stream.next().unwrap().unwrap().row_ids.len(), 1);
-    let limit = EngineConfig::default().pin_policy.read_write_limit;
+    let limit = EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    }
+    .pin_policy
+    .read_write_limit;
     clock.advance(limit + std::time::Duration::from_nanos(1));
     let _ = e.horizons();
     assert_too_old(stream.next().unwrap(), read_ts);

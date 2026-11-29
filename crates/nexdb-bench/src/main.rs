@@ -188,6 +188,7 @@ fn eshop(seed: u64) {
         vfs,
         eshop::config(nexdb_txn::EngineConfig {
             lock_stats: true,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..nexdb_txn::EngineConfig::default()
         }),
     )
@@ -463,7 +464,10 @@ fn main() {
             // Phase 25a item A2 (local only): `facet_plan` over seven positions against one.
             let engine = nexdb_txn::Engine::create(
                 std::sync::Arc::new(SimVfs::new(seed)),
-                nexdb_bench::eshop::config(nexdb_txn::EngineConfig::default()),
+                nexdb_bench::eshop::config(nexdb_txn::EngineConfig {
+                    maintenance: nexdb_txn::Maintenance::Manual,
+                    ..nexdb_txn::EngineConfig::default()
+                }),
             )
             .expect("create");
             let products = i64::try_from(arg("--products", 200_000)).expect("products");

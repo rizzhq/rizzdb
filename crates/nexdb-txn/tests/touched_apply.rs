@@ -24,6 +24,7 @@ fn input(name: &str) -> TableDefInput {
 fn config(storage: RowStorage) -> EngineConfig {
     EngineConfig {
         row_storage: storage,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -173,6 +174,7 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
         EngineConfig {
             row_storage: RowStorage::Reference,
             lock_stats: true,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

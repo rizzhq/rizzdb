@@ -32,6 +32,7 @@ fn config() -> EngineConfig {
         // Phase 21 item 8a: batch streams of a few rows, so every scan the target streams
         // spans several batches and carry-overs.
         stream_batch_rows: 3,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

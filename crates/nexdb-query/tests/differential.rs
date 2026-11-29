@@ -227,6 +227,7 @@ fn config() -> EngineConfig {
         lsm: nexdb_txn::LsmConfig::tiny(),
         // Phase 21: streamed scans of 3-row batches (carry-overs, multi-batch aggregates).
         stream_batch_rows: 3,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

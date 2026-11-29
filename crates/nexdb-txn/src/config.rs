@@ -157,10 +157,50 @@ impl EngineConfig {
     /// Sets `durable.preallocate` from [`EngineConfig::wal_preallocation`] for `vfs`.
     pub(crate) fn resolve_preallocation(&mut self, vfs: &dyn nexdb_log::Vfs) {
         self.durable.preallocate = match self.wal_preallocation {
-            WalPreallocation::Auto => vfs.prefers_preallocation() && self.executor.is_some(),
+            WalPreallocation::Auto => {
+                vfs.prefers_preallocation() && !matches!(self.maintenance, Maintenance::Manual)
+            }
             WalPreallocation::On => true,
             WalPreallocation::Off => false,
         };
+    }
+}
+
+/// Who runs the engine's background maintenance (ADR 0042 decision 1).
+#[derive(Clone)]
+pub enum Maintenance {
+    /// The engine owns a [`WorkerPool`](crate::WorkerPool) of `workers` threads (at least one)
+    /// on its clock, with the `maintenance_tick`; shut down when the engine is dropped. The
+    /// default, with two workers.
+    Background {
+        /// Worker threads.
+        workers: usize,
+    },
+    /// Nothing runs in the background: the caller runs `maintain()`, `maintain_storage()`,
+    /// `checkpoint()` and `gc()`, and a stalled committer helps (the behaviour without an
+    /// executor before Phase 30b).
+    Manual,
+    /// The tasks run on this executor (shared by several engines, or a test's own); the
+    /// engine stops its tasks but does not shut the executor down.
+    Executor(std::sync::Arc<dyn Executor>),
+}
+
+impl Default for Maintenance {
+    fn default() -> Self {
+        Maintenance::Background { workers: 2 }
+    }
+}
+
+impl std::fmt::Debug for Maintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Maintenance::Background { workers } => f
+                .debug_struct("Background")
+                .field("workers", workers)
+                .finish(),
+            Maintenance::Manual => f.write_str("Manual"),
+            Maintenance::Executor(_) => f.write_str("Executor(..)"),
+        }
     }
 }
 
@@ -176,8 +216,14 @@ pub struct EngineConfig {
     pub wal_preallocation: WalPreallocation,
     /// Queue capacity of each commit-stream subscription (ADR 0003).
     pub stream_capacity: usize,
-    /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
-    pub executor: Option<std::sync::Arc<dyn Executor>>,
+    /// Who runs the background maintenance tasks (ADR 0042 decision 1): by default an owned
+    /// [`WorkerPool`](crate::WorkerPool) of two workers; `Manual` means callers run
+    /// `maintain()`.
+    pub maintenance: Maintenance,
+    /// The fallback tick of an owned pool (`Maintenance::Background`): every parked task runs
+    /// at least this often (default 100 ms, clock seam; ADR 0042 decision 2). An executor
+    /// passed with `Maintenance::Executor` keeps its own.
+    pub maintenance_tick: std::time::Duration,
     /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
     /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
     /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
@@ -329,7 +375,8 @@ impl Default for EngineConfig {
         Self {
             durable: DurableConfig::default(),
             stream_capacity: 65_536,
-            executor: None,
+            maintenance: Maintenance::default(),
+            maintenance_tick: crate::executor::DEFAULT_TICK,
             wal_preallocation: WalPreallocation::default(),
             column_primary_tables: Vec::new(),
             lock_stats: false,
@@ -354,7 +401,8 @@ impl std::fmt::Debug for EngineConfig {
         let mut d = f.debug_struct("EngineConfig");
         d.field("durable", &self.durable)
             .field("stream_capacity", &self.stream_capacity)
-            .field("executor", &self.executor.is_some())
+            .field("maintenance", &self.maintenance)
+            .field("maintenance_tick", &self.maintenance_tick)
             .field("column_primary_tables", &self.column_primary_tables)
             .field("lock_stats", &self.lock_stats)
             .field("pin_policy", &self.pin_policy)

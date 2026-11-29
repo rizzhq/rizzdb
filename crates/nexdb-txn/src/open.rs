@@ -190,8 +190,21 @@ impl EngineInner {
             sync.insert(writer);
         }
         drop(sync.take_retired());
-        let background = AtomicBool::new(config.executor.is_some());
-        let executor = config.executor.take();
+        // Phase 30b (ADR 0042 decision 1): who runs the tasks.
+        let (executor, owned_executor): (Option<std::sync::Arc<dyn crate::Executor>>, bool) =
+            match std::mem::replace(&mut config.maintenance, crate::Maintenance::Manual) {
+                crate::Maintenance::Background { workers } => (
+                    Some(crate::WorkerPool::with_clock(
+                        workers,
+                        config.clock.clone(),
+                        config.maintenance_tick,
+                    )),
+                    true,
+                ),
+                crate::Maintenance::Manual => (None, false),
+                crate::Maintenance::Executor(x) => (Some(x), false),
+            };
+        let background = AtomicBool::new(executor.is_some());
         let maintenance = meta
             .bitmap_indexes()
             .map(|(i, _)| (RepId::Index(*i), std::sync::Arc::default()))
@@ -200,6 +213,7 @@ impl EngineInner {
             config,
             tasks: crate::Tasks {
                 executor,
+                owned_executor,
                 weak: std::sync::Weak::new(),
                 tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
                 background,

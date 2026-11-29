@@ -92,7 +92,10 @@ mod synchronous {
     /// covered without waiting.
     #[test]
     fn applies_in_commit_order_and_advances_only_with_its_table() {
-        let e = engine(EngineConfig::default());
+        let e = engine(EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        });
         let s = attach(&e, rep(0), A);
         let attached = s.applied();
         let mut expected = Vec::new();
@@ -152,6 +155,7 @@ mod synchronous {
                 inject_rep_panic: Some((rep(0), Timestamp::new(4))),
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let failing = attach(&e, rep(0), A);
@@ -204,7 +208,10 @@ mod synchronous {
     /// Old roots retired during a section are dropped after the commit mutex is released.
     #[test]
     fn retired_roots_are_dropped_after_the_commit_mutex() {
-        let e = engine(EngineConfig::default());
+        let e = engine(EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        });
         let weak = std::sync::Arc::downgrade(&e.inner);
         let dropped = std::sync::Arc::new(AtomicUsize::new(0));
         let d = dropped.clone();
@@ -242,6 +249,7 @@ mod synchronous {
                 inject_authority_panic: Some(Timestamp::new(3)),
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let s = attach(&e, rep(0), A);
@@ -358,6 +366,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -418,6 +427,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -471,6 +481,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -506,6 +517,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -543,6 +555,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -577,6 +590,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -610,6 +624,7 @@ mod handover {
                 work_batch: 3,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         for k in 0..5 {
@@ -654,6 +669,7 @@ mod handover {
         let e = engine(EngineConfig {
             clock: clock.clone(),
             rebuild_backoff: Duration::from_secs(10),
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         put(&e, 1);
@@ -698,6 +714,7 @@ mod handover {
     fn a_subscription_overflow_restarts_the_build() {
         let e = engine(EngineConfig {
             stream_capacity: 2,
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -720,7 +737,10 @@ mod handover {
     /// A rebuild request during the catch-up aborts the attach; the next attempt attaches.
     #[test]
     fn a_rebuild_request_during_catch_up_aborts_the_attach() {
-        let e = engine(EngineConfig::default());
+        let e = engine(EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
         put(&e, 1);
         let b = std::sync::Arc::new(LogBuild::new(rep(), A));
@@ -761,6 +781,7 @@ mod handover {
         let clock = SimClock::new();
         let e = engine(EngineConfig {
             clock: clock.clone(),
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -815,6 +836,7 @@ mod handover {
                 inject_rep_panic: Some((rep(), Timestamp::new(3))),
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -869,7 +891,10 @@ mod handover {
     #[test]
     fn a_rebuild_request_during_a_failing_build_is_kept() {
         quiet_injected_panics();
-        let e = engine(EngineConfig::default());
+        let e = engine(EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
         put(&e, 1);
         let b = std::sync::Arc::new(LogBuild::new(rep(), A));
@@ -901,6 +926,7 @@ mod handover {
         let clock = SimClock::new();
         let e = engine(EngineConfig {
             clock: clock.clone(),
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -931,6 +957,7 @@ mod handover {
         let clock = SimClock::new();
         let e = engine(EngineConfig {
             clock: clock.clone(),
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable

@@ -80,14 +80,14 @@ order (apply to the tables the commit touched, then bitmap indexes, then the com
 commit is durable and visible; `Durability::Async` once it is visible. Each commit applies only
 to the tables it touches ([ADR 0024](docs/adr/0024-narrow-table-storage-traits.md)).
 
-**Maintenance today.** With the default `EngineConfig` (`executor: None`) nothing runs in the
-background: flushes, compactions, checkpoints, version GC and index builds advance only when
-the embedder calls `Engine::maintain`, `maintain_storage`, `gc` and `checkpoint`, and WAL
-preallocation is off. With an `Executor` the engine spawns these tasks; the engine's own is
-`WorkerPool::new(n)` (Phase 30b, [ADR 0042](docs/adr/0042-maintenance-driver.md)): `n` threads
-run ready tasks, and an idle task parks until it is woken, its timer passes or the 100 ms
-fallback tick. A default
-configuration that maintains itself is P3 Phase 30b (exit criterion 4).
+**Maintenance today.** `EngineConfig::maintenance` is `Maintenance::Background { workers: 2 }`
+by default (Phase 30b, [ADR 0042](docs/adr/0042-maintenance-driver.md)): the engine owns a
+`WorkerPool` whose workers run its flush, compaction, checkpoint, WAL-spare, index and build
+tasks; an idle task parks until it is woken, its timer passes or the fallback tick
+(`maintenance_tick`, 100 ms). `Maintenance::Executor` runs the tasks on a caller's executor;
+`Maintenance::Manual` runs nothing in the background (the embedder calls `Engine::maintain`,
+`maintain_storage`, `gc` and `checkpoint`; stalled committers help, and WAL preallocation is
+off). Version GC is not a task yet (Phase 30b item 4).
 
 **Table storage**, chosen when the table is created (`EngineConfig::row_storage`,
 `column_primary_tables`):

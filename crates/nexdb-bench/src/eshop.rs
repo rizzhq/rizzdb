@@ -2421,7 +2421,7 @@ pub fn analytics(
     {
         let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
         let cfg = config(nexdb_txn::EngineConfig {
-            executor: Some(executor.clone()),
+            maintenance: nexdb_txn::Maintenance::Executor(executor.clone()),
             ..nexdb_txn::EngineConfig::default()
         });
         let engine = Engine::create(vfs, cfg).expect("create (empty directory)");
@@ -2518,7 +2518,14 @@ pub fn analytics_reuse(dir: &std::path::Path, lines: i64, only: Option<usize>) -
 fn timed_queries(dir: &std::path::Path, report: &mut AnalyticsReport, only: Option<usize>) {
     let open = || {
         let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
-        Engine::open(vfs, config(nexdb_txn::EngineConfig::default())).expect("reopen")
+        Engine::open(
+            vfs,
+            config(nexdb_txn::EngineConfig {
+                maintenance: nexdb_txn::Maintenance::Manual,
+                ..nexdb_txn::EngineConfig::default()
+            }),
+        )
+        .expect("reopen")
     };
     let from_day = report.from_day;
     let timed = |engine: &Engine, q: usize| {

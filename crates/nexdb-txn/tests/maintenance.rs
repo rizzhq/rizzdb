@@ -88,7 +88,7 @@ fn run_until_idle(x: &Manual, i: usize, limit: usize) {
 fn each_representation_has_its_own_task() {
     let x = Arc::new(Manual::default());
     let config = EngineConfig {
-        executor: Some(x.clone()),
+        maintenance: nexdb_txn::Maintenance::Executor(x.clone()),
         // Representation tasks only (LSM tables add storage and checkpoint tasks).
         row_storage: nexdb_txn::RowStorage::Reference,
         ..EngineConfig::default()
@@ -154,6 +154,7 @@ fn reopen_spawns_a_task_per_existing_representation() {
     // Representation tasks only (LSM tables add storage and checkpoint tasks).
     let reference = EngineConfig {
         row_storage: nexdb_txn::RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(vfs.clone()), reference).unwrap();
@@ -167,7 +168,7 @@ fn reopen_spawns_a_task_per_existing_representation() {
     let e = Engine::open(
         Arc::new(vfs.crash(1)),
         EngineConfig {
-            executor: Some(x.clone()),
+            maintenance: nexdb_txn::Maintenance::Executor(x.clone()),
             ..EngineConfig::default()
         },
     )

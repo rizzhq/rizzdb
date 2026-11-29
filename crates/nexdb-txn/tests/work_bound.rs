@@ -184,6 +184,7 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
             work_batch,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
@@ -369,7 +370,14 @@ fn a_lower_work_batch_bounds_every_batch() {
 #[test]
 fn hot_row_index_prune_is_bounded() {
     const VALUES: i64 = 50_000;
-    let e = Engine::create(Arc::new(SimVfs::new(5)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(5)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     e.create_table(items()).unwrap();
     for chunk in 0..VALUES / 5_000 {
         let mut tx = e.begin();
@@ -450,6 +458,7 @@ fn registry_exclusions_report_full_batches() {
             read_write_limit: std::time::Duration::from_secs(1),
             ..nexdb_txn::PinPolicy::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(3)), config).unwrap();
@@ -478,6 +487,7 @@ fn scan_chunk_is_clamped_to_the_work_batch() {
                 work_batch,
                 ..TestHooks::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(4)), config).unwrap();
@@ -525,6 +535,7 @@ fn multi_get_and_cursors_are_bounded() {
             work_batch: 7,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(4)), config).unwrap();
@@ -598,6 +609,7 @@ fn lsm_holds_bounded_with(block_cache: bool, storage: nexdb_txn::RowStorage) {
             ..LsmConfig::default()
         }
         .with_memtable_bytes(16 << 10),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let vfs = SimVfs::new(9);
@@ -687,6 +699,7 @@ fn ddl_holds_are_bounded() {
                 ..LsmConfig::default()
             }
             .with_memtable_bytes(16 << 10),
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let vfs = SimVfs::new(10);
@@ -752,6 +765,7 @@ fn update_columns_reads_once_per_call() {
         let config = EngineConfig {
             lock_stats: true,
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(5)), config).unwrap();

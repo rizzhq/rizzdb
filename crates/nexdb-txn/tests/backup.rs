@@ -70,6 +70,7 @@ fn config() -> EngineConfig {
             work_batch: 16,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -143,7 +144,7 @@ fn equals_snapshot(executor: &Arc<WorkerPool>, seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let vfs = SimVfs::new(seed);
     let mut cfg = config();
-    cfg.executor = Some(executor.clone());
+    cfg.maintenance = nexdb_txn::Maintenance::Executor(executor.clone());
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (rows_t, _) = e.create_table(table("rows")).unwrap();
     let (col_t, _) = e.create_table(table(COLUMN_TABLE)).unwrap();

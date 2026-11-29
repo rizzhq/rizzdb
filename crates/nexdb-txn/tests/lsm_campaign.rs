@@ -64,6 +64,7 @@ fn config(storage: RowStorage) -> EngineConfig {
             work_batch: 3,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -871,6 +872,7 @@ fn batched_reads_touch_each_needed_block_once() {
     let cfg = EngineConfig {
         row_storage: RowStorage::Lsm,
         lsm: LsmConfig::standard(),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let vfs = SimVfs::new(43);

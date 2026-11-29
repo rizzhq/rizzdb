@@ -70,6 +70,7 @@ fn engines() -> Vec<(&'static str, Engine, TableId)> {
                 work_batch: 50,
                 ..TestHooks::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(5)), cfg).unwrap();

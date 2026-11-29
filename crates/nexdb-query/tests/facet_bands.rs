@@ -86,6 +86,7 @@ fn engine(storage: RowStorage, seed: u64) -> (Engine, TableId) {
         Arc::new(SimVfs::new(seed)),
         EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -577,7 +578,14 @@ fn band_queries_without_a_banded_position_are_refused() {
 /// resolved to a multi-column index's position.
 #[test]
 fn explain_facets_names_positions_and_bands() {
-    let e = Engine::create(Arc::new(SimVfs::new(3)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(3)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let names = [
         "id", "brand", "category", "color", "size", "material", "price", "stock",
     ];

@@ -65,6 +65,7 @@ fn config(storage: RowStorage) -> EngineConfig {
             ..LsmConfig::default()
         }
         .with_memtable_bytes(4 << 10),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -170,7 +171,7 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
     let vfs = Arc::new(StdVfs::new(root.join("db")).unwrap());
     let mut cfg = config(storage);
     if storage.is_lsm() {
-        cfg.executor = Some(WorkerPool::new(2));
+        cfg.maintenance = nexdb_txn::Maintenance::Executor(WorkerPool::new(2));
     }
     let engine = match Engine::open(vfs.clone(), cfg.clone()) {
         Ok(engine) => engine,

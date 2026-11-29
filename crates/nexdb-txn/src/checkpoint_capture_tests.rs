@@ -148,6 +148,7 @@ fn a_persist_mismatch_falls_back_to_rebuild_required_then_writes() {
         std::sync::Arc::new(nexdb_log::SimVfs::new(1)),
         crate::EngineConfig {
             row_storage: crate::RowStorage::Reference,
+            maintenance: crate::Maintenance::Manual,
             ..crate::EngineConfig::default()
         },
     )

@@ -52,6 +52,7 @@ fn config(checkpoint_wal_bytes: u64) -> EngineConfig {
             checkpoint_wal_bytes,
             ..LsmConfig::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
