@@ -39,6 +39,7 @@ fn engine(work_batch: usize) -> Engine {
             work_batch,
             ..crate::TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     })
 }
@@ -570,6 +571,7 @@ fn exhausted_value_codes_disconnect_the_index() {
             max_index_codes: 4,
             ..crate::TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     attach(&e);
@@ -735,6 +737,7 @@ fn dirty_on_change_history(storage: crate::RowStorage, seed: u64, banded: bool) 
         EngineConfig {
             row_storage: storage,
             stream_capacity: 8,
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -950,6 +953,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
         EngineConfig {
             row_storage: storage,
             stream_capacity: 8,
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -1160,6 +1164,7 @@ fn prunes_run_per_position_with_their_own_trigger() {
         std::sync::Arc::new(SimVfs::new(8)),
         EngineConfig {
             stream_capacity: 8,
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -1274,7 +1279,14 @@ fn prunes_run_per_position_with_their_own_trigger() {
 /// `price` counters unchanged, live and through `replay_exact`.
 #[test]
 fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
-    let e = Engine::create(std::sync::Arc::new(SimVfs::new(7)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        std::sync::Arc::new(SimVfs::new(7)),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
         data_type: DataType::Int64,
@@ -1442,7 +1454,14 @@ fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
 #[test]
 fn two_positions_replay_and_settle_equal_a_fresh_build() {
     let vfs = std::sync::Arc::new(SimVfs::new(12));
-    let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        vfs.clone(),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
         data_type: DataType::Int64,
@@ -1563,6 +1582,7 @@ fn a_handover_build_equals_a_replay_of_the_whole_log() {
                     work_batch: 3,
                     ..crate::TestHooks::default()
                 },
+                maintenance: crate::Maintenance::Manual,
                 ..EngineConfig::default()
             },
         )
@@ -1700,6 +1720,7 @@ fn multi_column_and_banded_index_files_load_at_open() {
     let vfs = SimVfs::new(14);
     let cfg = || EngineConfig {
         stream_capacity: 8,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(std::sync::Arc::new(vfs.clone()), cfg()).unwrap();
@@ -1891,6 +1912,7 @@ fn banded_engine(storage: crate::RowStorage, bounds: &[i64]) -> Engine {
         EngineConfig {
             row_storage: storage,
             stream_capacity: 8,
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -2066,7 +2088,14 @@ fn banded_reads_and_prunes_take_the_band() {
 /// banded gives the rows stored before the `ADD` (short rows) the default's band.
 #[test]
 fn short_rows_take_the_default_s_band() {
-    let e = Engine::create(std::sync::Arc::new(SimVfs::new(6)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        std::sync::Arc::new(SimVfs::new(6)),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
         data_type: DataType::Int64,
@@ -2121,6 +2150,7 @@ fn short_rows_take_the_default_s_band() {
 fn unchanged_puts_leave_the_dirty_set_alone() {
     let e = engine_with(EngineConfig {
         row_storage: crate::RowStorage::Reference,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     put(&e, 1, 5);
@@ -2273,6 +2303,7 @@ fn the_keep_set_read_walks_at_most_work_batch_versions() {
             work_batch: 2,
             ..crate::TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     put(&e, 1, 0);
@@ -2336,6 +2367,7 @@ fn a_read_error_ends_an_index_prune_pass() {
             read_faults: Some(faults.clone()),
             ..crate::TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     put(&e, 1, 0);
@@ -2410,6 +2442,7 @@ fn panic_injection_disconnects_and_rebuilds_the_index() {
             inject_rep_panic: Some((RepId::Index(I), Timestamp::new(6))),
             ..crate::TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     put(&e, 1, 0);
@@ -2515,6 +2548,7 @@ fn panic_injection_disconnects_and_rebuilds_the_index() {
 fn a_parked_reader_does_not_delay_commits_or_prunes() {
     let e = engine_with(EngineConfig {
         lock_stats: true,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     for k in 0..10 {
@@ -2665,6 +2699,7 @@ fn prune_installs_under_saturation() {
                 work_batch: 64,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

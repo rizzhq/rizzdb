@@ -932,6 +932,7 @@ mod tests {
                 work_batch,
                 ..TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let expected = |work_batch| LoadOptions {
@@ -941,6 +942,12 @@ mod tests {
         };
         assert_eq!(super::load_options(&config(3)), expected(3));
         assert_eq!(super::load_options(&config(0)), expected(1));
-        assert!(super::load_options(&EngineConfig::default()).load);
+        assert!(
+            super::load_options(&EngineConfig {
+                maintenance: crate::Maintenance::Manual,
+                ..EngineConfig::default()
+            })
+            .load
+        );
     }
 }

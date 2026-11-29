@@ -47,6 +47,7 @@ fn config(variant: Variant) -> EngineConfig {
             phase_probe: None,
             ..DurableConfig::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     EngineConfig {
@@ -343,6 +344,7 @@ fn bulk_load_keeps_conflict_table_bounded() {
                 phase_probe: None,
                 ..DurableConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -380,6 +382,7 @@ fn bulk_load_with_a_unique_index_keeps_conflict_table_bounded() {
                 phase_probe: None,
                 ..DurableConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -422,6 +425,7 @@ fn engine_with_a_prunable_backlog(rows: i64) -> Engine {
                 phase_probe: None,
                 ..DurableConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -498,6 +502,7 @@ fn bulk_load_with_three_unique_indexes_keeps_conflict_table_bounded() {
                 phase_probe: None,
                 ..DurableConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

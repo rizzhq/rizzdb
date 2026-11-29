@@ -33,6 +33,7 @@ use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage, TestHo
 fn reference() -> EngineConfig {
     EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..Default::default()
     }
 }
@@ -55,6 +56,7 @@ fn storage_config(storage: RowStorage) -> EngineConfig {
                     ..nexdb_txn::LsmConfig::standard()
                 }
                 .with_memtable_bytes(1 << 10),
+                maintenance: nexdb_txn::Maintenance::Manual,
                 ..Default::default()
             };
             if storage == RowStorage::Column {

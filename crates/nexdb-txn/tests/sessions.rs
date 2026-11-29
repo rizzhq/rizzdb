@@ -78,7 +78,14 @@ fn keys_of(e: &EngineInner, t: TableId) -> BTreeSet<i64> {
 /// its snapshot on another thread; the result equals the model.
 #[test]
 fn owned_txns_cross_threads() {
-    let e = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     let s: Session = e.session();
     let mut model = BTreeMap::new();
@@ -161,10 +168,11 @@ fn close_iteration(executor: &Arc<WorkerPool>, seed: u64) {
             work_batch: 16,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let mut cfg = config();
-    cfg.executor = Some(executor.clone());
+    cfg.maintenance = nexdb_txn::Maintenance::Executor(executor.clone());
     let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (stalled, _) = e.create_table(table("s")).unwrap();
     let (other, _) = e.create_table(table("w")).unwrap();

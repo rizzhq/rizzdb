@@ -92,6 +92,7 @@ fn config(memtable: usize) -> EngineConfig {
             work_batch: 3,
             ..TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -137,7 +138,14 @@ fn eventually(what: &str, f: impl Fn() -> bool) {
 #[test]
 fn commits_after_close_are_refused() {
     let vfs = SimVfs::new(1);
-    let e = Engine::create(shared(&vfs), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        shared(&vfs),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 1..3);
     let s = e.session();
@@ -170,7 +178,14 @@ fn commits_after_close_are_refused() {
     assert_eq!(rows.len(), 2);
     drop(reader);
     drop(s);
-    let e = Engine::open(shared(&vfs), EngineConfig::default()).unwrap();
+    let e = Engine::open(
+        shared(&vfs),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(keys_of(&e, t), vec![1, 2]);
 }
 
@@ -179,14 +194,27 @@ fn commits_after_close_are_refused() {
 #[test]
 fn lock_held_until_last_session() {
     let vfs = SimVfs::new(2);
-    let e = Engine::create(shared(&vfs), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        shared(&vfs),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     insert(&e, t, 1..2);
     let s = e.session();
     let s2 = s.clone();
     let reader = s.begin_read_only().unwrap();
     drop(e);
-    let locked = |what: &str| match Engine::open(shared(&vfs), EngineConfig::default()) {
+    let locked = |what: &str| match Engine::open(
+        shared(&vfs),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    ) {
         Err(Error::DatabaseLocked { .. }) => {}
         Err(e) => panic!("{what}: {e:?}"),
         Ok(_) => panic!("{what}: opened while a session or transaction lives"),
@@ -202,7 +230,14 @@ fn lock_held_until_last_session() {
         "a stale reader still reads"
     );
     drop(reader);
-    let e = Engine::open(shared(&vfs), EngineConfig::default()).unwrap();
+    let e = Engine::open(
+        shared(&vfs),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(keys_of(&e, t), vec![1]);
 }
 
@@ -269,7 +304,7 @@ fn waits_end_at_close() {
     let x = Arc::new(Manual::default());
     let mut cfg = config(1 << 20);
     cfg.clock = clock.clone();
-    cfg.executor = Some(x.clone());
+    cfg.maintenance = crate::Maintenance::Executor(x.clone());
     cfg.reattach_wait = Duration::from_secs(3_600);
     // The bitmap index's apply panics at commit 5, which disconnects it; the held task never
     // rebuilds it.

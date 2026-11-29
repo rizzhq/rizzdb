@@ -37,6 +37,7 @@ fn config(storage: RowStorage) -> EngineConfig {
     EngineConfig {
         row_storage: storage,
         lsm: LsmConfig::tiny(),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -489,6 +490,7 @@ fn deep_rewrites_use_the_deep_target_and_trivial_moves_keep_shallow_groups() {
     let cfg = EngineConfig {
         row_storage: RowStorage::Column,
         lsm,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(shared(&vfs), cfg).unwrap();
@@ -523,6 +525,7 @@ fn max_group_entries_below_the_deep_target_is_refused() {
         let cfg = EngineConfig {
             row_storage: RowStorage::Column,
             lsm,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         match Engine::create(Arc::new(SimVfs::new(1)), cfg) {

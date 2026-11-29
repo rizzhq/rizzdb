@@ -57,6 +57,7 @@ fn config(checkpoint_wal_bytes: u64, storage: RowStorage) -> EngineConfig {
             ..LsmConfig::standard()
         }
         .with_memtable_bytes(1 << 20),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

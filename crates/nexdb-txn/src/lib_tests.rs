@@ -31,7 +31,10 @@ fn engine_with_table(config: EngineConfig) -> Engine {
 /// mutex was poisoned.
 #[test]
 fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
-    let e = engine_with_table(EngineConfig::default());
+    let e = engine_with_table(EngineConfig {
+        maintenance: crate::Maintenance::Manual,
+        ..EngineConfig::default()
+    });
     let mut tx = e.begin();
     let id = tx
         .insert(TableId::ZERO, Row::new(vec![Value::Int64(1)]))
@@ -88,7 +91,10 @@ fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the commit section read an authority")]
 fn an_authority_read_in_the_commit_section_panics() {
-    let e = engine_with_table(EngineConfig::default());
+    let e = engine_with_table(EngineConfig {
+        maintenance: crate::Maintenance::Manual,
+        ..EngineConfig::default()
+    });
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     let _section = e.commit_section().unwrap();
     let _ = authority.key_owner(
@@ -101,7 +107,10 @@ fn an_authority_read_in_the_commit_section_panics() {
 /// cross-check inside it, are allowed.
 #[test]
 fn the_commit_section_flag_ends_with_its_guard() {
-    let e = engine_with_table(EngineConfig::default());
+    let e = engine_with_table(EngineConfig {
+        maintenance: crate::Maintenance::Manual,
+        ..EngineConfig::default()
+    });
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     {
         let _section = e.commit_section().unwrap();
@@ -142,7 +151,7 @@ fn wait_until_covered_times_out_on_sim_clock() {
     }
     let clock = SimClock::new();
     let e = engine_with_table(EngineConfig {
-        executor: Some(std::sync::Arc::new(Never)),
+        maintenance: crate::Maintenance::Executor(std::sync::Arc::new(Never)),
         clock: clock.clone(),
         ..EngineConfig::default()
     });
@@ -215,6 +224,7 @@ fn open_authority_rejects_a_component_of_another_storage() {
     let ts = Timestamp::new;
     let config = EngineConfig {
         row_storage: RowStorage::Lsm,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let env = lsm::LsmEnv::new(
@@ -287,6 +297,7 @@ fn open_authority_checks_the_component() {
     });
     let config = EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let open = |c: &EngineConfig, component: &TableComponent| {
@@ -338,6 +349,7 @@ fn open_authority_checks_the_component() {
             columnar_tables: vec!["t".to_owned()],
             ..TestHooks::default()
         },
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     };
     for c in [&config, &columnar] {
@@ -376,6 +388,7 @@ fn the_install_assertion_rejects_entries_without_a_written_file() {
     use nexdb_log::manifest::FullStateEntry;
     let e = engine_with_table(EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     e.checkpoint().unwrap();
@@ -415,6 +428,7 @@ fn dirty_tracking_follows_mutations_and_installs() {
     use nexdb_log::manifest::FullStateEntry;
     let e = engine_with_table(EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
     let a = e.table(TableId::ZERO).unwrap().durable.clone();
@@ -458,7 +472,10 @@ fn lock_ranks_are_checked_in_debug_builds() {
         let _b = ranked(rank::AUTHORITY);
         let _leaf = ranked(rank::LEAF);
     }
-    let e = engine_with_table(EngineConfig::default());
+    let e = engine_with_table(EngineConfig {
+        maintenance: crate::Maintenance::Manual,
+        ..EngineConfig::default()
+    });
     let below = std::panic::catch_unwind(|| {
         let _manifest = ranked(rank::MANIFEST);
         let _commit = ranked(rank::COMMIT);
@@ -482,7 +499,10 @@ fn lock_ranks_are_checked_in_debug_builds() {
 /// it never moves back.
 #[test]
 fn gc_publishes_the_version_horizon() {
-    let e = engine_with_table(EngineConfig::default());
+    let e = engine_with_table(EngineConfig {
+        maintenance: crate::Maintenance::Manual,
+        ..EngineConfig::default()
+    });
     let put = |k| {
         let mut tx = e.begin();
         tx.insert(TableId::ZERO, Row::new(vec![Value::Int64(k)]))
@@ -508,7 +528,10 @@ fn gc_publishes_the_version_horizon() {
 fn waiting_during_a_concurrent_maintenance_round() {
     let e = Engine::create(
         std::sync::Arc::new(nexdb_log::SimVfs::new(1)),
-        EngineConfig::default(),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
     )
     .unwrap();
     e.create_table(TableDefInput {

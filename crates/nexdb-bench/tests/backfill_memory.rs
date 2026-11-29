@@ -42,6 +42,7 @@ fn a_backfill_stays_within_its_buffer_plus_8_mib() {
                 backfill_buffer_bytes: BUFFER,
                 ..LsmConfig::standard()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

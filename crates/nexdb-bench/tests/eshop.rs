@@ -10,7 +10,14 @@ use nexdb_txn::Engine;
 
 fn engine() -> Engine {
     let vfs = Arc::new(nexdb_log::SimVfs::new(7));
-    Engine::create(vfs, eshop::config(nexdb_txn::EngineConfig::default())).expect("create")
+    Engine::create(
+        vfs,
+        eshop::config(nexdb_txn::EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..nexdb_txn::EngineConfig::default()
+        }),
+    )
+    .expect("create")
 }
 
 #[test]
@@ -498,8 +505,14 @@ fn analytics_queries_match_a_client_side_computation() {
     assert_eq!(report.checks, [total, check(&per_cat), check(&recent)]);
     // The query helper agrees with itself on a fresh open (same numbers as the report).
     let vfs = Arc::new(nexdb_log::StdVfs::new(&dir).expect("dir"));
-    let engine =
-        Engine::open(vfs, eshop::config(nexdb_txn::EngineConfig::default())).expect("open");
+    let engine = Engine::open(
+        vfs,
+        eshop::config(nexdb_txn::EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..nexdb_txn::EngineConfig::default()
+        }),
+    )
+    .expect("open");
     let [q1, _, _] = eshop::analytics_queries(&engine, report.from_day);
     assert_eq!(q1, vec![(-1, i64::try_from(total).unwrap())]);
     drop(engine);
@@ -603,8 +616,14 @@ fn eshop_analytics_completes_at_small_scale() {
     assert!(report.counter_lines().contains("bytes per row on disk: "));
     // The scan oracle: every line read back through the row path, summed here.
     let vfs = Arc::new(nexdb_log::StdVfs::new(&dir).expect("dir"));
-    let engine =
-        Engine::open(vfs, eshop::config(nexdb_txn::EngineConfig::default())).expect("open");
+    let engine = Engine::open(
+        vfs,
+        eshop::config(nexdb_txn::EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..nexdb_txn::EngineConfig::default()
+        }),
+    )
+    .expect("open");
     let tx = engine.begin_read_only();
     let t = tx.table("order_lines").unwrap();
     let units = |v: &Value| match v {
@@ -1001,7 +1020,10 @@ fn a_seconds_window_counts_only_its_own_maintenance() {
             st.task_checkpoints + st.help_checkpoints,
         ]
     };
-    let mut cfg = eshop::config(nexdb_txn::EngineConfig::default());
+    let mut cfg = eshop::config(nexdb_txn::EngineConfig {
+        maintenance: nexdb_txn::Maintenance::Manual,
+        ..nexdb_txn::EngineConfig::default()
+    });
     cfg.lsm = nexdb_txn::LsmConfig::tiny();
     let engine = Engine::create(Arc::new(nexdb_log::SimVfs::new(29)), cfg).expect("create");
     let shop = eshop::setup(&engine, 1_000, 29);
@@ -1065,7 +1087,10 @@ fn the_report_counts_the_window_s_maintenance() {
         )
     };
     for tiny in [true, false] {
-        let mut cfg = eshop::config(nexdb_txn::EngineConfig::default());
+        let mut cfg = eshop::config(nexdb_txn::EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..nexdb_txn::EngineConfig::default()
+        });
         if tiny {
             cfg.lsm = nexdb_txn::LsmConfig::tiny();
         }

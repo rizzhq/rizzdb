@@ -69,6 +69,7 @@ fn config(inject: Option<(RepId, Timestamp)>) -> EngineConfig {
             inject_rep_panic: inject,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

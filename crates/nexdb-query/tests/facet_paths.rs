@@ -86,6 +86,7 @@ fn engine(storage: RowStorage, seed: u64, test: nexdb_txn::TestHooks) -> (Engine
         EngineConfig {
             row_storage: storage,
             test,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

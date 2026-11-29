@@ -588,7 +588,10 @@ pub fn engine_config(
             ..nexdb_log::DurableConfig::default()
         },
         stream_capacity: 65_536,
-        executor,
+        maintenance: executor.map_or(
+            nexdb_txn::Maintenance::Manual,
+            nexdb_txn::Maintenance::Executor,
+        ),
         ..nexdb_txn::EngineConfig::default()
     }
 }

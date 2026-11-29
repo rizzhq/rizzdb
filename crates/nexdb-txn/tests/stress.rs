@@ -41,6 +41,7 @@ fn config() -> EngineConfig {
             phase_probe: None,
             ..DurableConfig::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -502,7 +503,7 @@ fn index_reads_at_fresh_snapshots_under_concurrency() {
         }
         let executor = WorkerPool::new(2);
         let config = EngineConfig {
-            executor: Some(executor.clone()),
+            maintenance: nexdb_txn::Maintenance::Executor(executor.clone()),
             test: TestHooks {
                 work_batch: 7,
                 ..config().test
@@ -612,7 +613,7 @@ fn index_queries_under_concurrency() {
         let executor = WorkerPool::new(2);
         let config = EngineConfig {
             stream_capacity: 64,
-            executor: Some(executor.clone()),
+            maintenance: nexdb_txn::Maintenance::Executor(executor.clone()),
             ..config()
         };
         let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();

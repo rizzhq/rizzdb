@@ -31,6 +31,7 @@ fn table() -> TableDefInput {
 fn reference() -> EngineConfig {
     EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -153,6 +154,7 @@ fn a_put_after_an_add_after_begin_fails_on_every_storage() {
     for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         let config = EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(2)), config).unwrap();
@@ -441,6 +443,7 @@ fn an_lsm_table_reads_a_dropped_slot_as_null() {
     let cfg = EngineConfig {
         row_storage: RowStorage::Lsm,
         lsm: nexdb_txn::LsmConfig::tiny(),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(7)), cfg).unwrap();
@@ -517,6 +520,7 @@ fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
     let cfg = EngineConfig {
         row_storage: storage,
         lsm,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let vfs = SimVfs::new(8);
@@ -649,6 +653,7 @@ fn compaction_removes_dropped_data_past_the_horizon() {
         let cfg = EngineConfig {
             row_storage: storage,
             lsm: nexdb_txn::LsmConfig::tiny(),
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let vfs = SimVfs::new(10);
@@ -701,6 +706,7 @@ fn a_drop_before_a_reopen_is_removed_after_it() {
     let cfg = EngineConfig {
         row_storage: RowStorage::Column,
         lsm: nexdb_txn::LsmConfig::tiny(),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let vfs = SimVfs::new(11);
@@ -750,6 +756,7 @@ fn ddl_crashed_at_every_operation() {
                 segment_size: 2_048,
                 ..nexdb_log::DurableConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let fixture = || {

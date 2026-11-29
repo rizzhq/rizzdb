@@ -28,6 +28,7 @@ fn config(columnar: &[&str]) -> EngineConfig {
             columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

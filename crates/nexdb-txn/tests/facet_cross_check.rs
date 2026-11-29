@@ -147,6 +147,7 @@ fn engine(storage: RowStorage, seed: u64) -> (Engine, TableId, IndexId, [IndexId
         Arc::new(SimVfs::new(seed)),
         EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

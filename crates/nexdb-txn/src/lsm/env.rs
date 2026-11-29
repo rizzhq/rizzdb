@@ -71,6 +71,7 @@ impl LsmEnv {
             retire,
             &crate::EngineConfig {
                 lsm: *config,
+                maintenance: crate::Maintenance::Manual,
                 ..crate::EngineConfig::default()
             },
             std::sync::Arc::default(),

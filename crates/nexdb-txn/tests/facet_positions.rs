@@ -91,6 +91,7 @@ fn band(bounds: &[i64], v: i64) -> i64 {
 fn config() -> EngineConfig {
     EngineConfig {
         row_storage: storage(),
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

@@ -33,6 +33,7 @@ fn engine(vfs: &std::sync::Arc<SimVfs>, work_batch: usize) -> Engine {
                 work_batch,
                 ..crate::TestHooks::default()
             },
+            maintenance: crate::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -1063,7 +1064,14 @@ fn a_banded_index_file_round_trips_replays_and_settles() {
 #[test]
 fn a_seven_position_index_file_round_trips_replays_and_settles() {
     let vfs = std::sync::Arc::new(SimVfs::new(17));
-    let e = Engine::create(vfs.clone(), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        vfs.clone(),
+        EngineConfig {
+            maintenance: crate::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let col = |name: &str| ColumnDef {
         name: name.to_owned(),
         data_type: DataType::Int64,

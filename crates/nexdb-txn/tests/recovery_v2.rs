@@ -176,6 +176,7 @@ fn config(policy: InvalidRecordPolicy, columnar: &[&str]) -> EngineConfig {
             columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -947,7 +948,12 @@ fn stop_fixture() -> SimVfs {
 #[test]
 fn stop_before_through_the_engine() {
     assert_eq!(
-        EngineConfig::default().durable.invalid_record,
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        }
+        .durable
+        .invalid_record,
         InvalidRecordPolicy::Fail
     );
     let records = stop_records();

@@ -28,6 +28,7 @@ fn engine(
         Arc::new(SimVfs::new(1)),
         EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

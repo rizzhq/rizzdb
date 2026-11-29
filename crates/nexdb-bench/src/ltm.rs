@@ -408,7 +408,10 @@ fn config(opts: &LtmOptions, executor: Option<Arc<WorkerPool>>) -> EngineConfig 
             memory_budget: opts.budget,
             ..LsmConfig::standard()
         },
-        executor: executor.map(|e| e as Arc<dyn nexdb_txn::Executor>),
+        maintenance: executor.map(|e| e as Arc<dyn nexdb_txn::Executor>).map_or(
+            nexdb_txn::Maintenance::Manual,
+            nexdb_txn::Maintenance::Executor,
+        ),
         ..EngineConfig::default()
     }
 }
@@ -1466,6 +1469,7 @@ pub fn oversized_reopen(
                 segment_size: lsm.segment_cap(),
                 ..nexdb_log::DurableConfig::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         }
     };

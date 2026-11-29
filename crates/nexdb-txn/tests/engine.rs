@@ -45,6 +45,7 @@ fn config() -> EngineConfig {
             phase_probe: None,
             ..DurableConfig::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -616,7 +617,7 @@ fn engine_with_thread_executor_shuts_down_cleanly() {
     let e = Engine::create(
         Arc::new(vfs),
         EngineConfig {
-            executor: Some(executor.clone()),
+            maintenance: nexdb_txn::Maintenance::Executor(executor.clone()),
             ..config()
         },
     )
@@ -964,7 +965,7 @@ fn preallocated_segments_on_real_files() {
     let dir = std::env::temp_dir().join(format!("nexdb-prealloc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = || EngineConfig {
-        executor: Some(nexdb_txn::WorkerPool::new(2)),
+        maintenance: nexdb_txn::Maintenance::Executor(nexdb_txn::WorkerPool::new(2)),
         wal_preallocation: nexdb_txn::WalPreallocation::Auto,
         ..config()
     };

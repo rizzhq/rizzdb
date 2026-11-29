@@ -53,7 +53,14 @@ fn insert(e: &Engine, rows: &[(i64, &str)]) -> Timestamp {
 
 #[test]
 fn index_ddl_is_validated() {
-    let e = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     assert!(matches!(
         e.create_index("i", T, CAT),
         Err(Error::UnknownTable { .. })
@@ -89,7 +96,14 @@ fn index_ddl_is_validated() {
 fn multi_column_and_banded_bitmap_indexes_are_logged() {
     use nexdb_core::{Bands, BitmapColumn};
     let vfs = SimVfs::new(3);
-    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     e.create_table(table()).unwrap();
     insert(&e, &[(1, "a")]);
     let banded = BitmapColumn {
@@ -138,7 +152,14 @@ fn multi_column_and_banded_bitmap_indexes_are_logged() {
         Err(Error::ColumnInUse { .. })
     ));
     drop(e);
-    let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
+    let e = Engine::open(
+        Arc::new(vfs.crash(1)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let tx = e.begin();
     for ((name, _), i) in created.iter().zip(&ids) {
         assert_eq!(tx.index(name), Some(*i), "{name}");
@@ -148,7 +169,14 @@ fn multi_column_and_banded_bitmap_indexes_are_logged() {
 #[test]
 fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     let vfs = SimVfs::new(2);
-    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     e.create_table(table()).unwrap();
     let before = e.begin();
     insert(&e, &[(1, "a")]);
@@ -170,7 +198,14 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     e.create_index("j", T, ColumnId::ZERO).unwrap();
     insert(&e, &[(3, "c")]);
     drop(e);
-    let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
+    let e = Engine::open(
+        Arc::new(vfs.crash(1)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let tx = e.begin();
     assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(4));
     assert_eq!(tx.index("i"), Some(I));
@@ -183,6 +218,7 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
 fn engine(capacity: usize) -> Engine {
     let config = EngineConfig {
         stream_capacity: capacity,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
@@ -561,12 +597,26 @@ fn a_row_unsettled_across_two_passes_is_settled_by_the_second() {
 #[test]
 fn indexes_survive_recovery_as_definitions() {
     let vfs = SimVfs::new(3);
-    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     e.create_table(table()).unwrap();
     e.create_index("i", T, CAT).unwrap();
     insert(&e, &[(1, "a"), (2, "b")]);
     drop(e);
-    let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
+    let e = Engine::open(
+        Arc::new(vfs.crash(1)),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         e.index_lifecycle(I),
         Some(nexdb_txn::SyncLifecycle::Registered)
@@ -614,7 +664,14 @@ fn indexes_on_date_and_decimal_columns() {
     let row =
         |id: i64, d: i32, c: i64| Row::new(vec![Value::Int64(id), day(d), cents(c), Value::Null]);
     let vfs = SimVfs::new(9);
-    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     e.create_table(def).unwrap();
     match e.create_index("at", T, ColumnId::new(3)) {
         Err(Error::InvalidSchema { message }) => assert!(message.contains("NOT NULL"), "{message}"),
@@ -678,6 +735,13 @@ fn indexes_on_date_and_decimal_columns() {
     e.checkpoint().unwrap();
     same(&e);
     drop(e);
-    let e = Engine::open(Arc::new(vfs), EngineConfig::default()).unwrap();
+    let e = Engine::open(
+        Arc::new(vfs),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     same(&e);
 }

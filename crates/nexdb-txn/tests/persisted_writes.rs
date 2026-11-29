@@ -104,6 +104,7 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
     let vfs = SimVfs::new(5);
     let config = EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
@@ -197,6 +198,7 @@ fn representation_bytes_report_the_attached_representations() {
         Arc::new(SimVfs::new(1)),
         EngineConfig {
             row_storage: RowStorage::Reference,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -231,6 +233,7 @@ fn a_panicking_checkpoint_retires_the_files_it_created() {
         let vfs = SimVfs::new(9);
         let config = EngineConfig {
             row_storage: RowStorage::Reference,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(vfs.clone()), config).unwrap();

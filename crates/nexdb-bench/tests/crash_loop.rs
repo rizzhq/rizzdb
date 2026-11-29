@@ -374,6 +374,7 @@ fn async_commit_then_checkpoint_then_crash_opens() {
         let vfs = nexdb_log::SimVfs::new(5);
         let config = || EngineConfig {
             row_storage: storage,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         };
         let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();

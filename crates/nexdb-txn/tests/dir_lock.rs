@@ -61,7 +61,14 @@ fn kv() -> TableDefInput {
 
 /// Creates a database with one committed row.
 fn populated(vfs: Arc<dyn Vfs>) -> Engine {
-    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    let engine = Engine::create(
+        vfs,
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     let (t, _) = engine.create_table(kv()).unwrap();
     let mut tx = engine.begin();
     tx.insert(t, Row::new(vec![Value::Int64(1), Value::Int64(2)]))
@@ -98,11 +105,23 @@ fn second_open_is_locked() {
     for (name, vfs, another) in cases {
         let engine = populated(vfs);
         assert_locked(
-            Engine::open(another(), EngineConfig::default()),
+            Engine::open(
+                another(),
+                EngineConfig {
+                    maintenance: nexdb_txn::Maintenance::Manual,
+                    ..EngineConfig::default()
+                },
+            ),
             &format!("{name} open"),
         );
         assert_locked(
-            Engine::create(another(), EngineConfig::default()),
+            Engine::create(
+                another(),
+                EngineConfig {
+                    maintenance: nexdb_txn::Maintenance::Manual,
+                    ..EngineConfig::default()
+                },
+            ),
             &format!("{name} create"),
         );
         // The refused engines touched nothing: the first one keeps working.
@@ -114,7 +133,14 @@ fn second_open_is_locked() {
         .unwrap();
         tx.commit().unwrap();
         drop(engine);
-        let engine = Engine::open(another(), EngineConfig::default()).unwrap();
+        let engine = Engine::open(
+            another(),
+            EngineConfig {
+                maintenance: nexdb_txn::Maintenance::Manual,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
         let tx = engine.begin_read_only();
         assert_eq!(
             tx.scan(nexdb_core::TableId::ZERO).unwrap().len(),
@@ -129,7 +155,13 @@ fn second_open_is_locked() {
 /// The child role of [`child_process_open_is_locked`]: opens the directory and reports the
 /// outcome on stdout.
 fn child(dir: &Path) -> ! {
-    let outcome = match Engine::open(std_vfs(dir), EngineConfig::default()) {
+    let outcome = match Engine::open(
+        std_vfs(dir),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    ) {
         Ok(engine) => {
             drop(engine);
             "opened".to_owned()
@@ -177,13 +209,32 @@ fn crash_releases_the_lock() {
     let engine = populated(Arc::new(vfs.clone()));
     engine.checkpoint().unwrap();
     let crashed = vfs.crash(7);
-    let recovered = Engine::open(Arc::new(crashed.clone()), EngineConfig::default()).unwrap();
+    let recovered = Engine::open(
+        Arc::new(crashed.clone()),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     assert_locked(
-        Engine::open(Arc::new(crashed), EngineConfig::default()),
+        Engine::open(
+            Arc::new(crashed),
+            EngineConfig {
+                maintenance: nexdb_txn::Maintenance::Manual,
+                ..EngineConfig::default()
+            },
+        ),
         "the crashed directory is locked by its new engine",
     );
     assert_locked(
-        Engine::open(Arc::new(vfs), EngineConfig::default()),
+        Engine::open(
+            Arc::new(vfs),
+            EngineConfig {
+                maintenance: nexdb_txn::Maintenance::Manual,
+                ..EngineConfig::default()
+            },
+        ),
         "the old directory stays locked",
     );
     drop(recovered);
@@ -218,7 +269,14 @@ fn lock_file_survives_bootstrap_and_cleanup() {
     assert!(vfs.exists(LOCK_FILE).unwrap());
     drop(engine);
     assert!(vfs.exists(LOCK_FILE).unwrap(), "not deleted at close");
-    let engine = Engine::open(vfs.clone(), EngineConfig::default()).unwrap();
+    let engine = Engine::open(
+        vfs.clone(),
+        EngineConfig {
+            maintenance: nexdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
     engine.checkpoint().unwrap();
     drop(engine);
     assert!(vfs.list().unwrap().contains(&LOCK_FILE.to_owned()));
@@ -241,7 +299,13 @@ fn open_race_has_one_winner() {
                     scope.spawn(|| {
                         let vfs = std_vfs(&dir.0);
                         start.wait();
-                        let result = Engine::open(vfs, EngineConfig::default());
+                        let result = Engine::open(
+                            vfs,
+                            EngineConfig {
+                                maintenance: nexdb_txn::Maintenance::Manual,
+                                ..EngineConfig::default()
+                            },
+                        );
                         // Every thread has tried before the winner drops its engine.
                         tried.wait();
                         match result {

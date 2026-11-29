@@ -59,6 +59,7 @@ fn config(storage: RowStorage, memtable: usize) -> EngineConfig {
             work_batch: 3,
             ..TestHooks::default()
         },
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }

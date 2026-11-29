@@ -76,6 +76,7 @@ macro_rules! on_storages {
 fn config(storage: RowStorage) -> EngineConfig {
     EngineConfig {
         row_storage: storage,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     }
 }
@@ -342,6 +343,7 @@ fn the_empty_create_checks() {
     // The insert-only columnar test authority has no ordered indexes.
     let mut cfg = EngineConfig {
         row_storage: RowStorage::Reference,
+        maintenance: nexdb_txn::Maintenance::Manual,
         ..EngineConfig::default()
     };
     cfg.test.columnar_tables = vec!["people".to_owned()];
@@ -742,6 +744,7 @@ fn a_limited_index_read_reads_only_what_it_returns() {
         Arc::new(SimVfs::new(13)),
         EngineConfig {
             row_storage: RowStorage::Lsm,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -804,6 +807,7 @@ fn a_point_read_over_a_churned_tuple_does_not_seek_per_dead_key() {
         Arc::new(SimVfs::new(14)),
         EngineConfig {
             row_storage: RowStorage::Lsm,
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -940,6 +944,7 @@ fn an_ordered_read_rechecks_the_entry_of_each_row() {
                 skip_index_tombstones: true,
                 ..nexdb_txn::TestHooks::default()
             },
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )
@@ -980,6 +985,7 @@ fn an_ordered_read_under_an_excluded_pin_is_too_old() {
         EngineConfig {
             row_storage: RowStorage::Lsm,
             clock: clock.clone(),
+            maintenance: nexdb_txn::Maintenance::Manual,
             ..EngineConfig::default()
         },
     )

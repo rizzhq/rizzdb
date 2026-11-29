@@ -1094,6 +1094,7 @@ mod tests {
                     read_faults: Some(faults.clone()),
                     ..TestHooks::default()
                 },
+                maintenance: crate::Maintenance::Manual,
                 ..EngineConfig::default()
             },
         )
