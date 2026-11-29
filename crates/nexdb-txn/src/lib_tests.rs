@@ -68,12 +68,12 @@ fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
     // Poison the commit mutex.
     std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
-            let _section = e.commit.lock().unwrap();
+            let _section = e.commit.section.lock().unwrap();
             panic!("poison the commit mutex");
         });
         assert!(handle.join().is_err());
     });
-    assert!(e.commit.is_poisoned());
+    assert!(e.commit.section.is_poisoned());
     assert_eq!(ro.scan(TableId::ZERO).unwrap().len(), 1);
     assert_eq!(ro.commit(), Ok(None), "no commit mutex taken");
     assert_eq!(e.begin_read_only().commit(), Ok(None));

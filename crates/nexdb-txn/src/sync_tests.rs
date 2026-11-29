@@ -213,7 +213,7 @@ mod synchronous {
                 let e = weak.upgrade().unwrap();
                 assert!(
                     !matches!(
-                        e.commit.try_lock(),
+                        e.commit.section.try_lock(),
                         Err(std::sync::TryLockError::WouldBlock)
                     ),
                     "a retired root dropped under the commit mutex"
@@ -873,7 +873,7 @@ mod handover {
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
         // An install signals that it waits (as `maintenance_section` does).
-        e.maintenance_waiting.fetch_add(1, Relaxed);
+        e.commit.maintenance_waiting.fetch_add(1, Relaxed);
         let inner = e.inner.clone();
         let committer = std::thread::spawn(move || put(&inner, 1));
         while stat(&e.sync_stats().priority_waits) == 0 {
@@ -890,7 +890,7 @@ mod handover {
         while stat(&e.sync_stats().priority_waits) < 2 {
             std::thread::yield_now();
         }
-        e.maintenance_waiting.fetch_sub(1, Relaxed);
+        e.commit.maintenance_waiting.fetch_sub(1, Relaxed);
         e.notify_priority_gate();
         committer.join().unwrap();
         assert_eq!(e.visible_ts(), Timestamp::new(3));

@@ -457,7 +457,7 @@ impl EngineInner {
         // (3) The WAL-retention rule (ADR 0037 decision 1: it bounds replay and WAL retention
         // by volume, reading no clock), then the budget rule (commit-section freezes).
         let view = lsm.storage_view();
-        let appended = self.wal_appended.load(RELAXED);
+        let appended = self.commit.wal_appended.load(RELAXED);
         if view
             .active_wal_from
             .is_some_and(|from| appended.saturating_sub(from) >= config.checkpoint_wal_bytes)
@@ -563,7 +563,7 @@ impl EngineInner {
     /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
     /// appended since the last capture than `checkpoint_wal_bytes` (ADR 0018).
     fn checkpoint_due(&self) -> bool {
-        let appended = self.wal_appended.load(RELAXED);
+        let appended = self.commit.wal_appended.load(RELAXED);
         let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
         self.lsm_env
             .counters

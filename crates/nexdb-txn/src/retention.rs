@@ -58,7 +58,7 @@ impl EngineInner {
                 break;
             }
             match self.snapshots.registry.revoke_horizon_holder(
-                &self.visible_ts,
+                &self.commit.visible_ts,
                 now,
                 policy.read_only_guarantee,
             ) {
@@ -123,7 +123,10 @@ impl EngineInner {
 
     /// Retention metrics now (ADR 0017).
     pub fn retention(&self) -> RetentionStats {
-        let horizons = self.snapshots.registry.current_horizons(&self.visible_ts);
+        let horizons = self
+            .snapshots
+            .registry
+            .current_horizons(&self.commit.visible_ts);
         let live_bytes = self.live_bytes();
         let (expirations, revocations) = self.snapshots.registry.exclusions();
         let relaxed = std::sync::atomic::Ordering::Relaxed;

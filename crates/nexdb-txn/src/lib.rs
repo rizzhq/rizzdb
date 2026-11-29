@@ -416,6 +416,45 @@ pub struct EngineInner {
     tasks: Tasks,
     /// The bitmap indexes, their counters and maintenance mutexes (`Representations`).
     pub(crate) reps: Representations,
+    /// The commit section and the commit pipeline's state (`CommitPipeline`).
+    pub(crate) commit: CommitPipeline,
+    /// The checkpoint-run and manifest mutexes and the checkpoint task's marks (`Checkpoints`).
+    pub(crate) checkpoint: Checkpoints,
+    /// The database directory (component files are written in place).
+    vfs: std::sync::Arc<dyn Vfs>,
+    /// **Test only:** the test hooks and probes (`Hooks`).
+    #[cfg(feature = "testing")]
+    hooks: Hooks,
+    pub(crate) poisoned: AtomicBool,
+    /// The snapshot registry, the GC horizons and mutex, the transaction ids (`Snapshots`).
+    pub(crate) snapshots: Snapshots,
+    /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
+    /// work).
+    pub(crate) catalog: nexdb_base::cell::RootCell<CatalogSnapshot>,
+    /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
+    /// subscriptions.
+    pub(crate) locks: std::sync::Arc<locks::LockStats>,
+    /// What the recovery that opened the engine found and did (default after `create`).
+    recovery: RecoveryReport,
+    /// What the LSM authorities share (directory, retire queue, block cache).
+    pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
+    /// Phase 23: the ordered-index builds (`IndexBuilds`).
+    builds: IndexBuilds,
+    /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
+    /// `crate::close`).
+    pub(crate) close: close::CloseState,
+    /// The directory's lock (Phase 26, ADR 0038 and ADR 0039 decision 4), taken before any other
+    /// file operation of `create`/`open` and set by `Engine::start` (`None` only before it).
+    /// Declared last, so it is released after every other field, when the last `Engine`,
+    /// session or transaction drops: another process cannot open the directory while a stale
+    /// transaction still reads its files.
+    dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
+}
+
+/// [`EngineInner`]'s commit section and commit pipeline: the timestamps, the durability leader,
+/// the WAL's spare segment and appended-bytes counter, the maintenance priority gate and the
+/// section's statistics (Phase 29c, criterion 7).
+struct CommitPipeline {
     /// Commit-section anatomy (Phase 13b item 2a; recorded with lock statistics on).
     anatomy: anatomy::AnatomyStats,
     /// The slowest commits per window (Phase 20 item 4; recorded with lock statistics on).
@@ -426,15 +465,7 @@ pub struct EngineInner {
     /// Notified when a waiting maintenance install got the commit mutex.
     priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
     /// The commit section; a plain std mutex (not modelled by loom).
-    pub(crate) commit: std::sync::Mutex<CommitSection>,
-    /// The checkpoint-run and manifest mutexes and the checkpoint task's marks (`Checkpoints`).
-    pub(crate) checkpoint: Checkpoints,
-    /// The database directory (component files are written in place).
-    vfs: std::sync::Arc<dyn Vfs>,
-    /// **Test only:** the test hooks and probes (`Hooks`).
-    #[cfg(feature = "testing")]
-    hooks: Hooks,
-    pub(crate) poisoned: AtomicBool,
+    pub(crate) section: std::sync::Mutex<CommitSection>,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
     /// (ADR 0023 decision 1).
     pub(crate) visible_ts: AtomicU64,
@@ -452,31 +483,8 @@ pub struct EngineInner {
     pub(crate) wal_spare: Option<nexdb_log::wal::SpareMaker>,
     /// The durability leader and the sync-point cell (`LockClass::Durability`).
     pub(crate) leader: pipeline::DurabilityLeader<nexdb_log::wal::SyncPoint>,
-    /// The snapshot registry, the GC horizons and mutex, the transaction ids (`Snapshots`).
-    pub(crate) snapshots: Snapshots,
-    /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
-    /// work).
-    pub(crate) catalog: nexdb_base::cell::RootCell<CatalogSnapshot>,
-    /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
-    /// subscriptions.
-    pub(crate) locks: std::sync::Arc<locks::LockStats>,
-    /// What the recovery that opened the engine found and did (default after `create`).
-    recovery: RecoveryReport,
-    /// What the LSM authorities share (directory, retire queue, block cache).
-    pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
-    /// Phase 23: the ordered-index builds (`IndexBuilds`).
-    builds: IndexBuilds,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
-    /// `crate::close`).
-    pub(crate) close: close::CloseState,
-    /// The directory's lock (Phase 26, ADR 0038 and ADR 0039 decision 4), taken before any other
-    /// file operation of `create`/`open` and set by `Engine::start` (`None` only before it).
-    /// Declared last, so it is released after every other field, when the last `Engine`,
-    /// session or transaction drops: another process cannot open the directory while a stale
-    /// transaction still reads its files.
-    dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
 }
 
 /// [`EngineInner`]'s representations (Phase 29c, criterion 7).
@@ -624,11 +632,13 @@ impl EngineInner {
     /// work and authority reads are engine bugs (ADR 0019 amendment 2).
     fn lock_section(&self) -> Option<CommitGuard<'_>> {
         let flag = nexdb_base::locks::enter_commit_section();
-        let timed = self.locks.lock_std(&self.commit, LockClass::Commit)?;
+        let timed = self
+            .locks
+            .lock_std(&self.commit.section, LockClass::Commit)?;
         let anatomy = self
             .locks
             .enabled()
-            .then(|| (anatomy::Recorder::start(), &self.anatomy));
+            .then(|| (anatomy::Recorder::start(), &self.commit.anatomy));
         Some(CommitGuard {
             timed: Some(timed),
             flag: Some(flag),
@@ -660,23 +670,25 @@ impl EngineInner {
     /// The drain of [`EngineInner::commit_section`]; `false` if it could not finish (poisoned,
     /// or its sync failed, which poisons).
     fn drain(&self, section: &mut CommitGuard<'_>) -> bool {
-        let assigned = self.assigned_ts.load(Ordering::Acquire);
+        let assigned = self.commit.assigned_ts.load(Ordering::Acquire);
         let quiescent = |e: &Self| {
-            e.visible_ts.load(Ordering::Acquire) == assigned
-                && e.durable_ts.load(Ordering::Acquire) >= assigned
+            e.commit.visible_ts.load(Ordering::Acquire) == assigned
+                && e.commit.durable_ts.load(Ordering::Acquire) >= assigned
         };
         if !quiescent(self) {
             if self.poisoned.load(Ordering::Acquire) {
                 return false;
             }
-            if self.durable_ts.load(Ordering::Acquire) < assigned {
+            if self.commit.durable_ts.load(Ordering::Acquire) < assigned {
                 // The holder's own sync (no wait cycle with a leader): the sync point covers
                 // everything assigned, since nothing is sequenced while the section is held.
                 match section.durable.sync_point().and_then(|p| p.sync()) {
                     Ok(through) => {
                         debug_assert_eq!(through.get(), assigned, "the WAL is appended through");
-                        self.durable_ts.fetch_max(through.get(), Ordering::AcqRel);
-                        self.leader.wake_all(&self.locks);
+                        self.commit
+                            .durable_ts
+                            .fetch_max(through.get(), Ordering::AcqRel);
+                        self.commit.leader.wake_all(&self.locks);
                     }
                     Err(_) => {
                         self.poison();
@@ -703,18 +715,20 @@ impl EngineInner {
     /// 6).
     pub(crate) fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
-        self.leader.wake_all(&self.locks);
+        self.commit.leader.wake_all(&self.locks);
     }
 
     /// Publishes the queue's head while it is publishable (flat combining, ADR 0023 decision
     /// 2.4), in `commit_ts` order, then refreshes `lowest_pending_sync`. In the commit section.
     pub(crate) fn publish_ready(&self, section: &mut CommitGuard<'_>) {
         let mut published = false;
-        while let Some(pending) = pipeline::next_publishable(&mut section.queue, &self.durable_ts) {
+        while let Some(pending) =
+            pipeline::next_publishable(&mut section.queue, &self.commit.durable_ts)
+        {
             self.publish_one(section, pending);
             published = true;
         }
-        pipeline::refresh_pending_sync(&section.queue, &self.lowest_pending_sync);
+        pipeline::refresh_pending_sync(&section.queue, &self.commit.lowest_pending_sync);
         if published {
             section.mark(anatomy::CommitPhase::Publish);
         }
@@ -736,7 +750,7 @@ impl EngineInner {
         let commit_ts = record.commit_ts();
         debug_assert_eq!(
             commit_ts.get(),
-            self.visible_ts.load(Ordering::Acquire) + 1,
+            self.commit.visible_ts.load(Ordering::Acquire) + 1,
             "published in commit_ts order"
         );
         // Only an authority (or publication) failure poisons; representation applies catch
@@ -744,7 +758,7 @@ impl EngineInner {
         let _poison = PoisonOnUnwind(&self.poisoned);
         // Touched-only (ADR 0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         catalog::publish(
-            &self.visible_ts,
+            &self.commit.visible_ts,
             commit_ts,
             || {
                 assert!(
@@ -771,10 +785,13 @@ impl EngineInner {
     /// sync point, `assigned_ts` and `durable_ts` follow the WAL.
     pub(crate) fn note_durable_append(&self, section: &CommitGuard<'_>, commit_ts: Timestamp) {
         if let Ok(point) = section.durable.sync_point() {
-            self.leader.set_point(&self.locks, point);
+            self.commit.leader.set_point(&self.locks, point);
         }
-        self.assigned_ts.store(commit_ts.get(), Ordering::Release);
-        self.durable_ts
+        self.commit
+            .assigned_ts
+            .store(commit_ts.get(), Ordering::Release);
+        self.commit
+            .durable_ts
             .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
     }
 
@@ -791,23 +808,23 @@ impl EngineInner {
         times: Option<&std::cell::Cell<(std::time::Duration, std::time::Duration)>>,
     ) -> bool {
         let marks = pipeline::Watermarks {
-            visible: &self.visible_ts,
-            durable: &self.durable_ts,
-            lowest_pending_sync: &self.lowest_pending_sync,
+            visible: &self.commit.visible_ts,
+            durable: &self.commit.durable_ts,
+            lowest_pending_sync: &self.commit.lowest_pending_sync,
             poisoned: &self.poisoned,
         };
         let measure = self.locks.enabled();
         pipeline::await_visible(
             commit_ts.get(),
             &marks,
-            &self.leader,
+            &self.commit.leader,
             &self.locks,
             |point: &nexdb_log::wal::SyncPoint| {
                 let started = measure.then(std::time::Instant::now);
                 let synced = point.sync().ok().map(Timestamp::get);
                 if let Some(started) = started {
                     let d = started.elapsed();
-                    self.anatomy.record_durable_wait(d);
+                    self.commit.anatomy.record_durable_wait(d);
                     if let Some(t) = times {
                         let (p, s) = t.get();
                         t.set((p, s + d));
@@ -844,17 +861,17 @@ impl EngineInner {
     /// `Poisoned` if the engine was poisoned before; `CommitOutcomeUnknown` if the sync failed
     /// (the engine is then poisoned).
     pub fn sync(&self) -> Result<Timestamp> {
-        let target = self.assigned_ts.load(Ordering::Acquire);
-        let durable = || Timestamp::new(self.durable_ts.load(Ordering::Acquire));
+        let target = self.commit.assigned_ts.load(Ordering::Acquire);
+        let durable = || Timestamp::new(self.commit.durable_ts.load(Ordering::Acquire));
         if durable().get() >= target {
             return Ok(durable());
         }
         if self.poisoned() {
             return Err(nexdb_core::Error::Poisoned);
         }
-        self.leader.await_durable(
+        self.commit.leader.await_durable(
             &self.locks,
-            &self.durable_ts,
+            &self.commit.durable_ts,
             &self.poisoned,
             target,
             |point: &nexdb_log::wal::SyncPoint| point.sync().ok().map(Timestamp::get),
@@ -899,7 +916,8 @@ impl EngineInner {
         let Ok(_gate) = self.close.enter() else {
             return false;
         };
-        self.wal_spare
+        self.commit
+            .wal_spare
             .as_ref()
             .is_some_and(|m| m.make().unwrap_or(false))
     }
@@ -907,7 +925,7 @@ impl EngineInner {
     /// The task preparing preallocated WAL segments, with a background executor and
     /// preallocation on.
     fn spawn_wal_spare_task(&self) {
-        let (Some(executor), Some(_)) = (&self.tasks.executor, &self.wal_spare) else {
+        let (Some(executor), Some(_)) = (&self.tasks.executor, &self.commit.wal_spare) else {
             return;
         };
         let mut tasks = self
@@ -940,12 +958,12 @@ impl EngineInner {
 
     /// The highest commit timestamp handed out and appended to the WAL (ADR 0023 decision 1).
     pub fn assigned_ts(&self) -> Timestamp {
-        Timestamp::new(self.assigned_ts.load(Ordering::Acquire))
+        Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire))
     }
 
     /// Every commit at or below it is durable in the WAL (ADR 0023 decision 1; monotonic).
     pub fn durable_ts(&self) -> Timestamp {
-        Timestamp::new(self.durable_ts.load(Ordering::Acquire))
+        Timestamp::new(self.commit.durable_ts.load(Ordering::Acquire))
     }
 
     /// The commit section for a maintenance install (through
@@ -966,6 +984,7 @@ impl EngineInner {
     /// 10; ADR 0023 decision 7 keeps it).
     fn priority_gate_wait(&self) {
         if self
+            .commit
             .maintenance_waiting
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
@@ -978,11 +997,12 @@ impl EngineInner {
                 .clock()
                 .now()
                 .saturating_add(self.config.maintenance_priority_wait);
-            let (mutex, condvar) = &self.priority_gate;
+            let (mutex, condvar) = &self.commit.priority_gate;
             let mut guard = mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while self
+                .commit
                 .maintenance_waiting
                 .load(std::sync::atomic::Ordering::Acquire)
                 > 0
@@ -1048,10 +1068,12 @@ impl EngineInner {
     /// signals committers to let it pass, takes the mutex, then wakes them. `None` if the mutex
     /// is poisoned.
     pub(crate) fn maintenance_section(&self) -> Option<CommitGuard<'_>> {
-        self.maintenance_waiting
+        self.commit
+            .maintenance_waiting
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let section = self.install_section();
-        self.maintenance_waiting
+        self.commit
+            .maintenance_waiting
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.notify_priority_gate();
         section
@@ -1060,11 +1082,12 @@ impl EngineInner {
     /// Wakes committers waiting for a maintenance install (also the `SimClock` test hook).
     pub(crate) fn notify_priority_gate(&self) {
         let _guard = self
+            .commit
             .priority_gate
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.priority_gate.1.notify_all();
+        self.commit.priority_gate.1.notify_all();
     }
 
     /// The batch size of bounded operations (`TestHooks::work_batch`).
@@ -1100,12 +1123,12 @@ impl EngineInner {
 
     /// The last published commit timestamp.
     pub fn visible_ts(&self) -> Timestamp {
-        Timestamp::new(self.visible_ts.load(Ordering::Acquire))
+        Timestamp::new(self.commit.visible_ts.load(Ordering::Acquire))
     }
 
     /// Whether a commit failure poisoned the engine.
     pub fn poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire) || self.commit.is_poisoned()
+        self.poisoned.load(Ordering::Acquire) || self.commit.section.is_poisoned()
     }
 
     /// The engine's clock (ADR 0017 clock seam).

@@ -370,7 +370,7 @@ impl EngineInner {
             Phase::Start => {
                 let pin = SnapshotRegistry::pin_current(
                     &self.snapshots.registry,
-                    &self.visible_ts,
+                    &self.commit.visible_ts,
                     PinKind::Maintenance(MaintenancePurpose::Build),
                     self.clock(),
                 );
@@ -524,7 +524,7 @@ impl EngineInner {
                     .table(job.table)
                     .sink
                     .set_index_complete(job.index);
-                let f = Timestamp::new(self.assigned_ts.load(Ordering::Acquire));
+                let f = Timestamp::new(self.commit.assigned_ts.load(Ordering::Acquire));
                 drop(section);
                 job.phase = Phase::Validate {
                     f,
@@ -553,7 +553,7 @@ impl EngineInner {
                     }
                     None => SnapshotRegistry::pin_current(
                         &self.snapshots.registry,
-                        &self.visible_ts,
+                        &self.commit.visible_ts,
                         PinKind::Maintenance(MaintenancePurpose::Build),
                         self.clock(),
                     ),

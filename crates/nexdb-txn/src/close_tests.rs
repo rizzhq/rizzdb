@@ -148,7 +148,7 @@ fn commits_after_close_are_refused() {
     let mut late_reader = s.begin_read_only().unwrap();
     drop(e);
     assert!(s.is_closed());
-    let appended = s.inner().wal_appended.load(SeqCst);
+    let appended = s.inner().commit.wal_appended.load(SeqCst);
     let ops = vfs.ops();
     assert_eq!(pending.commit(), Err(Error::Closed));
     assert_eq!(empty.commit(), Err(Error::Closed));
@@ -159,7 +159,11 @@ fn commits_after_close_are_refused() {
         Err(Error::ReadOnlyTransaction)
     );
     assert_eq!(late_reader.commit(), Err(Error::Closed));
-    assert_eq!(s.inner().wal_appended.load(SeqCst), appended, "no frame");
+    assert_eq!(
+        s.inner().commit.wal_appended.load(SeqCst),
+        appended,
+        "no frame"
+    );
     assert_eq!(vfs.ops(), ops, "no file operation");
     // The reads of a live transaction keep working until it drops.
     let rows = reader.scan(t).unwrap();

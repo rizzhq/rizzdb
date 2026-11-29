@@ -384,7 +384,7 @@ impl<'e> Txn<'e> {
                 self.engine
                     .snapshots
                     .registry
-                    .exclude(&self.pin, &self.engine.visible_ts);
+                    .exclude(&self.pin, &self.engine.commit.visible_ts);
                 return self.pin.check_live();
             }
         }
@@ -1535,8 +1535,8 @@ impl<'e> Txn<'e> {
             return (Err(e), None);
         }
         let trace = CommitTrace {
-            assigned: Timestamp::new(engine.assigned_ts.load(Ordering::Acquire)),
-            visible: Timestamp::new(engine.visible_ts.load(Ordering::Acquire)),
+            assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
+            visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
         };
         let record = match self.validate_and_assign(
             &mut section,
@@ -1575,6 +1575,7 @@ impl<'e> Txn<'e> {
             (started, prepared_at, entered_at, sequenced_at)
         {
             engine
+                .commit
                 .commit_times
                 .record(&crate::anatomy::CommitBreakdown {
                     total: t0.elapsed(),
@@ -1928,7 +1929,7 @@ impl<'e> Txn<'e> {
         // The point first: a waiter that sees `assigned_ts` or `lowest_pending_sync` cover
         // this commit finds a point that covers it.
         match section.durable.sync_point() {
-            Ok(point) => engine.leader.set_point(&engine.locks, point),
+            Ok(point) => engine.commit.leader.set_point(&engine.locks, point),
             Err(_) => {
                 engine.poison();
                 return Err(Error::CommitOutcomeUnknown);
@@ -1936,9 +1937,13 @@ impl<'e> Txn<'e> {
         }
         // A rollover synced the old segment.
         engine
+            .commit
             .durable_ts
             .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
-        engine.assigned_ts.store(commit_ts.get(), Ordering::Release);
+        engine
+            .commit
+            .assigned_ts
+            .store(commit_ts.get(), Ordering::Release);
         section.queue.push_back(Pending {
             record,
             prevs,
@@ -1947,7 +1952,7 @@ impl<'e> Txn<'e> {
             tables,
             durability: self.durability,
         });
-        crate::pipeline::refresh_pending_sync(&section.queue, &engine.lowest_pending_sync);
+        crate::pipeline::refresh_pending_sync(&section.queue, &engine.commit.lowest_pending_sync);
         section.mark(crate::anatomy::CommitPhase::Sequence);
         Ok(())
     }
