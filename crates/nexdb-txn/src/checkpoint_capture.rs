@@ -59,7 +59,10 @@ impl EngineInner {
     /// the close finishes before the WAL is sealed.
     pub fn checkpoint(&self) -> Result<()> {
         let _gate = self.close.enter()?;
-        self.checkpoint_run_with(false)
+        let done = self.checkpoint_run_with(false);
+        // Phase 30b (wake points): what the checkpoint froze or installed.
+        self.wake_storage_news();
+        done
     }
 
     /// [`Self::checkpoint`]; `flushing` forces a write of every changed attached
@@ -116,6 +119,9 @@ impl EngineInner {
         // most one push-down per quiet tree.
         for lsm in self.storage_tables() {
             lsm.mark_explicit_idle();
+            // Phase 30b (wake points): the frozen memtables, and a push-down the mark allows.
+            lsm.take_news();
+            self.wake_task(crate::StorageTask::Table(lsm.table()));
         }
         Ok(())
     }

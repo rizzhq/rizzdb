@@ -165,6 +165,10 @@ pub struct LsmAuthority {
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
     task_dead: AtomicBool,
+    /// Phase 30b (wake points): new storage work since the storage task's last step (a frozen
+    /// memtable, an installed flush, compaction or backfill); set under the table's locks,
+    /// taken by whoever then wakes the task with no lock held.
+    storage_news: AtomicBool,
 }
 
 fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

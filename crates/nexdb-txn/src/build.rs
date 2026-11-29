@@ -599,6 +599,14 @@ impl EngineInner {
         }
     }
 
+    /// When index `i`'s failed build attempt may be retried, if it backs off (`None` while
+    /// another caller steps the job).
+    pub(crate) fn build_retry_at(&self, i: IndexId) -> Option<crate::clock::MonoTime> {
+        let job = self.build_job(i)?;
+        let job = job.try_lock().ok()?;
+        (job.failures > 0).then_some(job.retry_at)
+    }
+
     /// Spawns index `i`'s build task if there is an executor and the engine is not being
     /// dropped.
     pub(crate) fn spawn_build_task(&self, i: IndexId) {
@@ -613,7 +621,18 @@ impl EngineInner {
             || {
                 executor.spawn(
                     crate::TaskName::Build(i),
-                    Box::new(move || weak.upgrade().map_or(Step::Done, |e| e.build_step(i))),
+                    Box::new(move || {
+                        weak.upgrade().map_or(Step::Done, |e| {
+                            let step = e.build_step(i);
+                            // Phase 30b: a backfill install is new work for the table's
+                            // storage task; a failed attempt retries at its backoff's end.
+                            e.wake_storage_news();
+                            if step == Step::Idle {
+                                e.wake_task_at(crate::StorageTask::Build(i), e.build_retry_at(i));
+                            }
+                            step
+                        })
+                    }),
                 )
             },
         );

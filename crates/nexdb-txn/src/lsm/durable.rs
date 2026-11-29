@@ -147,6 +147,7 @@ impl LsmAuthority {
             any_corrupt: AtomicBool::new(false),
             flush_marks: std::sync::Mutex::default(),
             task_dead: AtomicBool::new(false),
+            storage_news: AtomicBool::new(false),
         }
     }
 
@@ -388,6 +389,7 @@ impl LsmAuthority {
         });
         self.env.counters.memtable_delta(0, removed);
         drop(old);
+        self.note_storage_news();
         self.env.progress.bump();
     }
 

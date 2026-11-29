@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
-use nexdb_log::SimVfs;
+use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_txn::{
     Engine, EngineConfig, LsmConfig, Maintenance, RowStorage, SimClock, WalPreallocation,
     WorkerPool,
@@ -149,4 +149,145 @@ fn the_default_configuration_maintains_itself_and_committers_do_not_help() {
     .unwrap();
     manual.create_table(items()).unwrap();
     assert_eq!(manual.task_count(), 0, "nothing runs in the background");
+}
+
+/// A tick that never comes in these tests: only wakes and timers run the tasks.
+const NO_TICK: Duration = Duration::from_secs(1 << 30);
+
+/// An LSM engine on `pool` and `clock` whose memtables freeze after a few rows, whose WAL rolls
+/// over every few commits (with preallocated spares) and whose checkpoint task is due every
+/// few kilobytes of WAL.
+fn busy_engine(vfs: &SimVfs, clock: &Arc<SimClock>, pool: &Arc<WorkerPool>) -> Engine {
+    let lsm = LsmConfig {
+        memory_budget: 1 << 20,
+        checkpoint_wal_bytes: 8 << 10,
+        ..LsmConfig::default()
+    }
+    .with_memtable_bytes(2_048);
+    let config = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        maintenance: Maintenance::Executor(pool.clone()),
+        clock: clock.clone(),
+        wal_preallocation: WalPreallocation::On,
+        durable: DurableConfig {
+            segment_size: 4_096,
+            ..DurableConfig::default()
+        },
+        lsm,
+        ..EngineConfig::default()
+    };
+    Engine::create(Arc::new(vfs.clone()), config).unwrap()
+}
+
+fn insert(e: &Engine, t: nexdb_core::TableId, k: i64) {
+    let mut tx = e.begin();
+    tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k % 7)]))
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+/// Item 3 (spec "Wake points"; criterion 3 with work arriving): with no tick and a clock that
+/// never moves, commits that freeze memtables, cross `checkpoint_wal_bytes` and take the WAL
+/// spare wake the storage, checkpoint and spare tasks, which flush, checkpoint and make the
+/// next spare; no committer stalls past them. Then, idle, a simulated second runs no step.
+#[test]
+fn work_arriving_wakes_the_tasks_without_the_tick() {
+    let clock = SimClock::new();
+    let pool = WorkerPool::with_clock(2, clock.clone(), NO_TICK);
+    let e = busy_engine(&SimVfs::new(4), &clock, &pool);
+    let (t, _) = e.create_table(items()).unwrap();
+    for k in 0..400 {
+        insert(&e, t, k);
+        settle(&pool);
+    }
+    let stats = e.lsm_stats();
+    assert!(stats.flushes >= 5, "the storage task flushed: {stats:?}");
+    assert!(
+        stats.task_checkpoints >= 2,
+        "the checkpoint task ran: {stats:?}"
+    );
+    assert_eq!(
+        (stats.help_calls, stats.stall_timeouts),
+        (0, 0),
+        "{stats:?}"
+    );
+    assert!(
+        e.wal_spares_used().unwrap() >= 3,
+        "the spare task made the next spare after each was taken"
+    );
+    assert_eq!(
+        e.lsm_status(t).unwrap().frozen,
+        0,
+        "no frozen memtable left"
+    );
+    let before = pool.stats().steps;
+    for _ in 0..10 {
+        clock.advance(TICK);
+        settle(&pool);
+    }
+    assert_eq!(pool.stats().steps, before, "idle: no step without work");
+}
+
+/// Item 3 (spec "Wake points": a failing step calls `wake_at(retry_at)`): a flush that fails
+/// leaves its task parked with a timer at the flush's backoff end; once the fault is gone and
+/// the clock reaches that time (no tick, no commit), the task retries and the flush installs.
+/// On the engine's own pool (`Background`): only a pool on the engine's clock gets timers.
+#[test]
+fn a_failed_flush_retries_at_its_backoff_end_without_the_tick() {
+    let clock = SimClock::new();
+    let vfs = SimVfs::new(5);
+    let lsm = LsmConfig {
+        memory_budget: 1 << 20,
+        ..LsmConfig::default()
+    }
+    .with_memtable_bytes(2_048);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            maintenance: Maintenance::Background { workers: 1 },
+            maintenance_tick: NO_TICK,
+            clock: clock.clone(),
+            lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(items()).unwrap();
+    e.checkpoint().unwrap(); // an entry: flushes install durably
+    // Component files (runs, table files) fail their sync; the WAL does not.
+    vfs.fail_syncs_matching("0000");
+    let mut k = 0;
+    let eventually = |what: &str, f: &dyn Fn() -> bool| {
+        for _ in 0..30_000 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{what}: {:?}", e.lsm_stats());
+    };
+    // One frozen memtable (`max_frozen` is 2: no commit stalls on the sim clock).
+    while e.lsm_status(t).unwrap().frozen == 0 {
+        assert!(k < 200, "a memtable froze");
+        insert(&e, t, k);
+        k += 1;
+    }
+    eventually("the woken task's flush failed", &|| {
+        e.lsm_stats().flush_failures > 0
+    });
+    assert!(e.lsm_status(t).unwrap().frozen > 0);
+    let flushes = e.lsm_stats().flushes;
+    vfs.clear_faults();
+    // Parked: nothing runs it before its time (no commit, no tick).
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        e.lsm_stats().flushes,
+        flushes,
+        "no retry before the backoff ends"
+    );
+    clock.advance(Duration::from_secs(60));
+    eventually("the timer retried the flush", &|| {
+        e.lsm_stats().flushes > flushes && e.lsm_status(t).unwrap().frozen == 0
+    });
 }

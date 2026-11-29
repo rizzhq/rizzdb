@@ -1274,6 +1274,12 @@ impl std::fmt::Debug for SpareMaker {
 }
 
 impl SpareMaker {
+    /// Rollovers that used a spare segment (an atomic load: a change tells that the spare
+    /// was taken and the next one is to be made).
+    pub fn spares_used(&self) -> u64 {
+        self.shared.spares_used.load(Ordering::Relaxed)
+    }
+
     /// Whether no spare is ready (and the WAL has not failed).
     pub fn needed(&self) -> bool {
         !self.shared.failed()

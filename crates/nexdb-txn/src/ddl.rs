@@ -233,6 +233,18 @@ impl EngineInner {
         table: TableId,
         change: nexdb_core::SchemaChange,
     ) -> Result<(TableDef, Timestamp)> {
+        let altered = self.alter_table_in_section(table, change);
+        // Phase 30b (wake points): a shape change froze the table's memtable in the section;
+        // its storage task is woken with the section released.
+        self.wake_storage_news();
+        altered
+    }
+
+    fn alter_table_in_section(
+        &self,
+        table: TableId,
+        change: nexdb_core::SchemaChange,
+    ) -> Result<(TableDef, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };

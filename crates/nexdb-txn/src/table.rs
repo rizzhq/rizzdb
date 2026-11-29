@@ -825,6 +825,12 @@ impl LsmStorage {
         self.0.storage_view()
     }
 
+    /// Phase 30b: takes the table's new-storage-work mark (a freeze or an install since the
+    /// storage task's last step).
+    pub fn take_news(&self) -> bool {
+        self.0.take_storage_news()
+    }
+
     /// Allows durable flush installs (after recovery's re-persist).
     pub fn start_storage(&self) {
         self.0.start_storage();

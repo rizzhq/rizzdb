@@ -101,6 +101,16 @@ impl LsmAuthority {
         self.task_dead.store(true, Ordering::Release);
     }
 
+    /// Phase 30b: the table has new storage work (a freeze or an install) for its task.
+    pub(crate) fn note_storage_news(&self) {
+        self.storage_news.store(true, Ordering::Release);
+    }
+
+    /// Phase 30b: takes the new-work mark (`true` once per mark; one load while unset).
+    pub(crate) fn take_storage_news(&self) -> bool {
+        self.storage_news.load(Ordering::Acquire) && self.storage_news.swap(false, Ordering::AcqRel)
+    }
+
     /// Whether the table's storage task panicked.
     pub(crate) fn task_dead(&self) -> bool {
         self.task_dead.load(Ordering::Acquire)
