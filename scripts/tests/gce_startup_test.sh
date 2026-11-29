@@ -567,8 +567,8 @@ check equal-work-once 'grep -qx "wa-eq-100-s1: /opt/nexdb/target/release/nexdb-e
 check equal-work-once 'grep -qx "wa-eq-s1: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1" "$dry"'
 check equal-work-once '[ "$(grep -c "^wa-eq" "$dry")" -eq 2 ]'
 check equal-work-p2 'grep -qx "wa-eq-100: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100" "$scratch/dry-p2-wa.txt"'
-check duckdb-both 'grep -q "^duckdb: v1.1.3 " "$dry" && grep -q "^duckdb-current: v1.5.6 " "$dry"'
-check duckdb-both 'grep -q "^crosscheck-current: " "$dry" && grep -q "^crosscheck: " "$dry"'
+check duckdb-pinned-only 'grep -q "^duckdb: v1.1.3 " "$dry" && grep -q "^crosscheck: " "$dry" && ! grep -q "current" "$dry"'
+check eshop-seconds '[ "$(grep -c "^eshop.*--seconds 240" "$dry")" -eq 6 ]'
 check duckdb-p2-pinned-only '! grep -q "current" "$scratch/dry-p2.txt"'
 check half-unchanged 'grep -qE "^eshop-half-nvme: .*eshop --dir /mnt/nvme/eshop-half --rate <50 % of eshop-nvme ops/s>$" "$scratch/dry-p2.txt"'
 

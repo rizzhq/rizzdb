@@ -339,15 +339,13 @@ suite_p2-wa() {
 # report the commit rate, the checkout and facet percentiles and the largest commit) and
 # criterion 6's run at 100 commits/s with checkpoints (wa-lsm-100); every file carries the
 # suffix -s<seed>. The fio gates run once, before the runs; the analytics comparison once,
-# after them (step 3), against P2's pinned DuckDB and the current release
-# (NEXDB_DUCKDB_CURRENT); then P2's criterion-6 equal-work pair (wa_runs' wa-eq-100 and wa-eq,
+# after them (step 3), against P2's pinned DuckDB (the current release is cut, row 128); then P2's criterion-6 equal-work pair (wa_runs' wa-eq-100 and wa-eq,
 # 600 000 commits each) once, with seed 1: three of them do not fit the four-hour limit. The
 # longest command (wa-eq-100, about 6 100 s at P2's 97.8 commits/s) runs last, so a run that
-# reaches the limit loses only it. The e-shop's measured seconds are set by item 14 from a
-# local run before the launch (at least three checkpoints per run) and recorded in the phase
-# log; until then P2's 120.
+# reaches the limit loses only it. The e-shop's measured seconds are 240 (row 130: the user's
+# choice; one checkpoint at full load, three would not fit the limit).
 suite_p3-close() {
-  local eshop_seconds=120 seed d
+  local eshop_seconds=240 seed d
   fio_disk nvme
   fio_disk pd
   fio_disk nvme overwrite
@@ -366,7 +364,7 @@ suite_p3-close() {
     run_cmd "wa-lsm-100-s$seed" "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
       --commit-rate 100 --seed "$seed"
   done
-  local NEXDB_LINES=10000000 NEXDB_DUCKDB_CURRENT=1
+  local NEXDB_LINES=10000000
   suite_analytics
   run_cmd wa-eq-s1 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
     --checkpoint-commits 6000 --gc-commits 100 --seed 1

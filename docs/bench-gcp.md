@@ -168,27 +168,25 @@ row 114. The suite runs these commands in order:
 1. The four fio gates, once.
 2. For each of seeds 1, 2 and 3: `commit-disk` on NVMe and pd, each with and without
    `--preallocate`; `eshop-nvme-sN`, then `eshop-half-nvme-sN` at half its rate (`--seed N
-   --seconds 120`; item 14 sets the seconds before the launch); `wa-lsm-100-sN` (600 s at 100
+   --seconds 240`, row 130); `wa-lsm-100-sN` (600 s at 100
    commits/s).
-3. The analytics comparison at 10 M lines, against both DuckDB versions.
+3. The analytics comparison at 10 M lines, against P2's pinned DuckDB (the current release is cut, row 128).
 4. P2's criterion-6 equal-work pair, once, with seed 1: `wa-eq-s1`, then `wa-eq-100-s1`
    (600 000 commits each).
 
 `wa-eq-100-s1` is the longest command (about 6 100 s), so it runs last.
 
-**Planned time:** about 3 h 30 min of the gateway's 4 h. The configured durations sum to about
-191 min:
+**Planned time:** about 3 h 40 min of the gateway's 4 h. The configured durations sum to about
+203 min:
 
 | Commands | Time |
 | --- | --- |
 | fio | 2 min |
 | `commit-disk` × 12, 170 s each | 34 min |
-| e-shop × 6, 130 s each with the warm-up | 13 min |
+| e-shop × 6, 250 s each with the warm-up | 25 min |
 | `wa-lsm-100` × 3 | 30 min |
 | `wa-eq` at ≈ 977 commits/s | 10 min |
 | `wa-eq-100` at 97.8 commits/s | 102 min |
 
 Estimates add about 20 min: the loads (e-shop 6 × ≈ 30 s, latency 4 × ≈ 20 s), the analytics
-comparison (≈ 8 min, two DuckDB versions) and setup with the build (≈ 5–10 min).
-
-A longer e-shop run (item 14) adds 6 × the extra seconds.
+comparison (≈ 5 min) and setup with the build (≈ 5–10 min).

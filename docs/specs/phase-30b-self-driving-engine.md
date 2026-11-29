@@ -259,6 +259,9 @@ resource-bound defects found here are fixed here or go to the user.
   with seed 1; `wa-lsm-100` runs for each of the three seeds. Three equal-work runs do not
   fit the gateway's four-hour limit. If the whole suite's planned time still exceeds the
   limit or the budget when item 14 sums it, the user decides what is dropped.
+- **Protocol step 1, e-shop duration (2026-11-29, row 130):** 240 s per run, the user's
+  choice; "at least three checkpoints" does not fit the four-hour limit on the default
+  configuration.
 - **Protocol step 3:** the current DuckDB release is the newest release on the day item 9's
   fix is committed, pinned by SHA-256 like P2's.
 - **Boot image:** the VM's image family is not pinned; the resolved image name is recorded.
