@@ -147,7 +147,7 @@ impl Drop for InjectGuard {
 /// Runs `f` with the injection flag set to `inject` (cleared when `f` returns or unwinds): the
 /// commit-path apply and recovery's replay into loaded writers (Phase 14 step 3, reason
 /// "replay panic").
-pub fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
     let _inject = InjectGuard::set(inject);
     f()
 }
@@ -156,7 +156,7 @@ pub fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
 /// synchronous apply (after half of a record's mutations were appended, or for an index
 /// after the first path copy); it panics when the hook names this representation and commit.
 #[inline]
-pub fn injection_point() {
+pub(crate) fn injection_point() {
     #[cfg(feature = "testing")]
     if INJECT.with(|i| i.replace(false)) {
         panic!("{INJECTED_PANIC}");
@@ -384,8 +384,15 @@ impl SyncReps {
     }
 
     /// The attached writer of `rep`, for an install (through [`SyncWriter::index_writer`]).
-    pub fn get_mut(&mut self, rep: RepId) -> Option<&mut (dyn SyncWriter + 'static)> {
+    pub(crate) fn get_mut_inner(&mut self, rep: RepId) -> Option<&mut (dyn SyncWriter + 'static)> {
         self.writers.get_mut(&rep).map(|w| &mut **w)
+    }
+
+    /// **Test support** (review of item 7, F2): the attached writer of `rep` (the install
+    /// step's lookup), for the engine's gated checks and the tests.
+    #[cfg(feature = "testing")]
+    pub fn get_mut(&mut self, rep: RepId) -> Option<&mut (dyn SyncWriter + 'static)> {
+        self.get_mut_inner(rep)
     }
 
     /// Takes what was retired during the section (dropped after the commit mutex).

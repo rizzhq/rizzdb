@@ -29,12 +29,19 @@ impl PositionRoot {
     /// writer's interned value, which `IndexWriter::tables_bytes` counts (code review of
     /// item 5b, L3: it was counted twice). A string the index shares with rows held in memory
     /// (the reference authority's) is still counted, so the figure is an upper bound there.
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes_inner(&self) -> usize {
         let bitmaps: usize = self.bitmaps.iter().map(|(_, b)| b.heap_bytes()).sum();
         self.bitmaps.node_bytes()
             + bitmaps
             + self.dirty.heap_bytes()
             + self.dirty_by_ts.node_bytes()
+    }
+
+    /// **Test support** (review of item 7, F2): the position's heap bytes (`heap_bytes_inner`,
+    /// which `IndexRoot::heap_bytes` sums), for the tests of the estimate.
+    #[cfg(feature = "testing")]
+    pub fn heap_bytes(&self) -> usize {
+        self.heap_bytes_inner()
     }
 }
 
@@ -55,13 +62,20 @@ pub struct IndexRoot {
 impl Default for IndexRoot {
     /// One empty position.
     fn default() -> Self {
-        Self::empty(1, Timestamp::ZERO)
+        Self::empty_inner(1, Timestamp::ZERO)
     }
 }
 
 impl IndexRoot {
-    /// A root of `positions` empty positions at `lower`.
+    /// **Test support** (review of item 7, F2): a root of `positions` empty positions at
+    /// `lower` (`empty_inner`, which the writer and the exact roots build from).
+    #[cfg(feature = "testing")]
     pub fn empty(positions: usize, lower: Timestamp) -> Self {
+        Self::empty_inner(positions, lower)
+    }
+
+    /// A root of `positions` empty positions at `lower`.
+    pub(crate) fn empty_inner(positions: usize, lower: Timestamp) -> Self {
         Self {
             positions: (0..positions).map(|_| PositionRoot::default()).collect(),
             lower,
@@ -76,20 +90,23 @@ impl IndexRoot {
     }
 
     /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the positions
-    /// slice's allocation and the sum of its positions' ([`PositionRoot::heap_bytes`]).
+    /// slice's allocation and the sum of its positions' (`PositionRoot::heap_bytes_inner`).
     pub fn heap_bytes(&self) -> usize {
         self.positions.len() * std::mem::size_of::<PositionRoot>()
             + self
                 .positions
                 .iter()
-                .map(PositionRoot::heap_bytes)
+                .map(PositionRoot::heap_bytes_inner)
                 .sum::<usize>()
     }
 }
 
 /// Position `p` of `positions` for a write, cloned first if a published root shares it (each
 /// position's maps are persistent, so the clone is O(positions)).
-pub fn position_mut(positions: &mut std::sync::Arc<[PositionRoot]>, p: usize) -> &mut PositionRoot {
+pub(crate) fn position_mut(
+    positions: &mut std::sync::Arc<[PositionRoot]>,
+    p: usize,
+) -> &mut PositionRoot {
     &mut std::sync::Arc::make_mut(positions)[p]
 }
 

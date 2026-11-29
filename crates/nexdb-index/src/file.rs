@@ -45,11 +45,11 @@ use crate::pbitmap::PBitmap;
 use crate::root::IndexRoot;
 
 /// Body bytes read per slice (as 13a's table reader).
-pub const READ_SLICE: usize = 1 << 20;
+pub(crate) const READ_SLICE: usize = 1 << 20;
 /// Bytes the writer buffers before an append.
 const WRITE_BUFFER: usize = 1 << 20;
 /// Length of the fixed fields before the first position.
-pub const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 8 + 8 + 1;
+pub(crate) const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 8 + 8 + 1;
 
 /// The fixed fields of an index file that describe what it is (the capture's header).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,6 +474,23 @@ impl Body {
     }
 }
 
+/// **Test support** (review of item 7, F2): reads and checks index file `file`
+/// (`read_index_file_inner`, which the loaded writer's `from_file` calls), for the tests and
+/// the engine's gated file checks.
+///
+/// # Errors
+///
+/// As the reader: `CheckpointCorrupted` naming the file and the rule; I/O errors.
+#[cfg(feature = "testing")]
+pub fn read_index_file(
+    vfs: &dyn Vfs,
+    names: &[String],
+    file: &FileRef,
+    expect: &IndexFileExpect,
+) -> Result<LoadedIndex> {
+    read_index_file_inner(vfs, names, file, expect)
+}
+
 /// Reads and checks index file `file` of the entry `expect` describes (rules X1–X8 in order,
 /// streaming 1 MiB slices; X9 and X10 are checked by
 /// [`LoadedIndexWriter::from_loaded`](crate::writer::LoadedIndexWriter::from_loaded)).
@@ -481,7 +498,7 @@ impl Body {
 /// # Errors
 ///
 /// `CheckpointCorrupted` naming the file and the rule; I/O errors.
-pub fn read_index_file(
+pub(crate) fn read_index_file_inner(
     vfs: &dyn Vfs,
     names: &[String],
     file: &FileRef,

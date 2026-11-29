@@ -89,9 +89,9 @@ pub struct OldEntry {
     /// The index.
     pub index: IndexId,
     /// The entry key the version held.
-    pub entry: Key,
+    pub(crate) entry: Key,
     /// Whether its tuple has a NULL component.
-    pub null: bool,
+    pub(crate) null: bool,
 }
 
 impl OldEntry {

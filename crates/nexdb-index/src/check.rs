@@ -170,7 +170,7 @@ pub fn exact_root_codes(
     positions: usize,
     rows: impl IntoIterator<Item = (u64, Vec<Value>)>,
 ) -> IndexRoot {
-    let mut root = IndexRoot::empty(positions, lower);
+    let mut root = IndexRoot::empty_inner(positions, lower);
     for (seq, codes) in rows {
         debug_assert_eq!(codes.len(), positions, "one code per position");
         for (p, code) in codes.iter().enumerate() {
