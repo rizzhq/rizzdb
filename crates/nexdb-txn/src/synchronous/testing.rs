@@ -166,7 +166,8 @@ impl SyncWriter for LogWriter {
         for (i, (seq, value)) in mine.iter().enumerate() {
             if i == mine.len() / 2 {
                 injection_point();
-                assert!(self.panic_at != Some(ts), "{}", INJECTED_PANIC);
+                let message: &str = INJECTED_PANIC;
+                assert!(self.panic_at != Some(ts), "{message}");
             }
             self.entries.push((ts, *seq, *value));
         }
@@ -185,14 +186,17 @@ impl SyncWriter for LogWriter {
 
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp) {
         retired.push(self.shared.attach(locks, self.root(), applied));
-        assert!(!self.attach_panic, "{}", INJECTED_PANIC);
+        let message: &str = INJECTED_PANIC;
+        assert!(!self.attach_panic, "{message}");
     }
 }
 
+/// Installs the panic hook of [`quiet_injected_panics`] once.
+static QUIET_ONCE: std::sync::Once = std::sync::Once::new();
+
 /// Silences the panic message of injected panics (other panics still print).
 pub fn quiet_injected_panics() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+    QUIET_ONCE.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let message = info
