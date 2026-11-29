@@ -9,7 +9,7 @@ use nexdb_core::{IndexDef, Row, SnapshotInterval, Timestamp, Value};
 use crate::root::{HasLower, Lifecycle, RepShared, Root};
 use nexdb_base::locks::{LockClass, LockStats};
 
-use super::IndexRoot;
+use super::root::IndexRoot;
 
 impl HasLower for IndexRoot {
     fn lower(&self) -> Timestamp {

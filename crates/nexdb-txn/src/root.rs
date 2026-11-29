@@ -18,7 +18,7 @@
 
 use nexdb_core::{IndexId, SnapshotInterval, Timestamp};
 
-use crate::clock::{Clock, MonoTime};
+use nexdb_base::clock::{Clock, MonoTime};
 use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 

@@ -15,8 +15,8 @@ use nexdb_log::files::{FileId, FileRef};
 use nexdb_log::manifest::RepKey;
 use nexdb_log::{DurableMeta, Vfs};
 
-use crate::index::IndexRoot;
-use crate::repr::RepId;
+use crate::index::root::IndexRoot;
+use crate::root::RepId;
 
 /// Describes a representation's entry in the **current manifest** (Phase 14 spec, "Types and
 /// interfaces"); written only under the manifest mutex (installs, and the engine start after

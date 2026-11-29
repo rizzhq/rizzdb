@@ -62,7 +62,7 @@ mod codes;
 mod keep;
 mod maintain;
 mod read;
-mod root;
+pub(crate) mod root;
 mod shared;
 mod source;
 mod writer;
