@@ -425,12 +425,18 @@ impl EngineInner {
     /// report no progress. A storage entry point (Phase 26, `crate::close`): `Done` after the
     /// close, and a step in flight at the close finishes before the WAL is sealed.
     pub(crate) fn storage_step(&self, lsm: &LsmStorage) -> Step {
+        self.storage_step_outcome(lsm).0
+    }
+
+    /// [`EngineInner::storage_step`], and whether it found a flush or a tree's compaction held
+    /// by another holder (Phase 30b, `Engine::settle`: that work is not done yet).
+    pub(crate) fn storage_step_outcome(&self, lsm: &LsmStorage) -> (Step, bool) {
         assert!(
             lsm.storage_started(),
             "engine bug: a storage step before recovery's re-persist"
         );
         let Ok(_gate) = self.close.enter() else {
-            return Step::Done;
+            return (Step::Done, false);
         };
         // Phase 30b: this step sees the table's new work; a later freeze or install marks it
         // again (and wakes the task).
@@ -439,8 +445,8 @@ impl EngineInner {
         // an error clears it once no flush or compaction of the table backs off and no tree
         // is corrupt.
         let task = crate::TaskName::Storage(lsm.table());
-        let mut extra = 0;
-        match self.storage_step_inner(lsm, &mut extra) {
+        let (mut extra, mut busy) = (0, false);
+        let step = match self.storage_step_inner(lsm, &mut extra, &mut busy) {
             Ok(progress) => {
                 self.record_success(task, || {
                     lsm.corruption().is_none() && self.storage_retry_at(lsm).is_none()
@@ -451,17 +457,24 @@ impl EngineInner {
                 self.record_failure(task, e, extra);
                 Step::Idle
             }
-        }
+        };
+        (step, busy)
     }
 
     /// One storage step; `extra` counts the compaction errors of further trees after the
-    /// returned one.
-    fn storage_step_inner(&self, lsm: &LsmStorage, extra: &mut u32) -> Result<bool> {
+    /// returned one, `busy` notes a flush or compaction another holder runs.
+    fn storage_step_inner(
+        &self,
+        lsm: &LsmStorage,
+        extra: &mut u32,
+        busy: &mut bool,
+    ) -> Result<bool> {
         let config = *lsm.config();
         // (1) One step of the oldest frozen memtable's flush. Phase 30b: an install wakes the
         // checkpoint task (the flush's runs may be uninstalled, or its WAL released).
         match lsm.flush_step(&self.checkpoint.manifest, true)? {
             FlushStep::Nothing => {}
+            FlushStep::Busy => *busy = true,
             FlushStep::Stepped => return Ok(true),
             FlushStep::Installed => {
                 self.wake_task(crate::StorageTask::Checkpoint);
@@ -567,6 +580,7 @@ impl EngineInner {
         for tree in lsm.trees() {
             match lsm.compact_step(tree, &self.checkpoint.manifest, true) {
                 Ok(CompactStep::Nothing) => {}
+                Ok(CompactStep::Busy) => *busy = true,
                 Ok(_) => return Ok(true),
                 Err(e) => {
                     if first_error.is_some() {
@@ -1012,7 +1026,7 @@ impl EngineInner {
                 let mut any = false;
                 while lsm.level0_runs(tree) >= stop {
                     match lsm.compact_step(tree, &self.checkpoint.manifest, false)? {
-                        CompactStep::Nothing => break,
+                        CompactStep::Nothing | CompactStep::Busy => break,
                         CompactStep::Stepped => any = true,
                         CompactStep::Finished(_) => {
                             any = true;

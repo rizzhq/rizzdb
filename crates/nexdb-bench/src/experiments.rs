@@ -1242,60 +1242,9 @@ impl LsmLine {
     }
 }
 
-/// Runs storage steps (beside the storage tasks) until no flush or compaction is due and the
-/// counters stay unchanged for half a second (at most ten minutes), so a measurement window
-/// starts without the load's compaction debt.
-///
-/// A storage task steps a long compaction while it holds the tree's compaction state, and
-/// `maintain_storage` then finds nothing to do, so a compaction longer than the quiet window
-/// was still running when the window closed (Phase 26 `lsm-reads`: an L1 → L2 push-down of
-/// about 0.7 s, then abandoned at the engine's drop and redone by the reopened engines). After
-/// each quiet window, every LSM table's due compactions run here to completion (a compaction a
-/// task is stepping is finished first), and the window starts again if one installed.
-pub fn settle_storage(engine: &Engine) {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(600) {
-        settle_quiet(engine, started);
-        if !finish_compactions(engine) {
-            return;
-        }
-    }
-}
-
-fn settle_quiet(engine: &Engine, started: Instant) {
-    let mut quiet_since = Instant::now();
-    let mut last = (u64::MAX, u64::MAX);
-    while started.elapsed() < Duration::from_secs(600) {
-        let busy = engine.maintain_storage();
-        let s = engine.lsm_stats();
-        if busy || (s.flushes, s.compactions) != last {
-            last = (s.flushes, s.compactions);
-            quiet_since = Instant::now();
-        } else if quiet_since.elapsed() >= Duration::from_millis(500) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Runs every LSM table's due compactions to completion (table ids are dense and tables are
-/// never dropped). Returns whether one installed.
-fn finish_compactions(engine: &Engine) -> bool {
-    let mut any = false;
-    for id in 0u32.. {
-        let table = nexdb_core::TableId::new(id);
-        if engine.begin_read_only().table_def(table).is_err() {
-            break;
-        }
-        if engine.lsm_status(table).is_none() {
-            continue;
-        }
-        while engine.lsm_compact(table).expect("settle compaction") {
-            any = true;
-        }
-    }
-    any
-}
+/// How long the bench lets `Engine::settle` run before a measurement window (Phase 30b: the
+/// engine settles itself; the bench's own settle loop is gone): ten minutes at most.
+pub const SETTLE: Duration = Duration::from_secs(600);
 
 fn cache_counters(engine: &Engine) -> [u64; 5] {
     let c = engine.lsm_cache_stats();
@@ -1449,7 +1398,7 @@ pub fn latency_with(
     let mut first_new_id = rows;
     if opts.storage.is_lsm() {
         // The load's flush and compaction debt is not the workload's (Phase 13b item 8).
-        settle_storage(&engine);
+        engine.settle(SETTLE).expect("the engine settles");
         // Another start point of the level-0 cycle (one flush per tree per round).
         let mut rng = ChaCha8Rng::seed_from_u64(seed * 13 + 5);
         let zipf = Zipf::default();
@@ -1475,7 +1424,7 @@ pub fn latency_with(
             }
             tx.commit().expect("phase commit");
             engine.checkpoint_flushing().expect("flushing checkpoint");
-            settle_storage(&engine);
+            engine.settle(SETTLE).expect("the engine settles");
         }
         if opts.l0_phase > 0 {
             let s = engine.lsm_status(ITEMS).expect("LSM table");
@@ -1901,7 +1850,7 @@ pub fn latency_with(
             (0, 0),
             "level 0 of both trees drained"
         );
-        settle_storage(&engine);
+        engine.settle(SETTLE).expect("the engine settles");
         engine.checkpoint().expect("checkpoint");
         let debt = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-") - files0;
         out.debt_bytes = Some(ByteSources::take(&engine, &vfs).since(&debt0));
@@ -2217,7 +2166,7 @@ pub fn lsm_reads_with(
     engine.checkpoint_flushing().expect("checkpoint");
     engine.gc();
     if storage.is_lsm() {
-        settle_storage(&engine);
+        engine.settle(SETTLE).expect("the engine settles");
         engine.checkpoint_flushing().expect("checkpoint");
     }
     let (rounds, flushed) = match unsettled {
@@ -2528,7 +2477,7 @@ pub fn lsm_reads_with(
         }
         engine.checkpoint_flushing().expect("checkpoint");
         if storage.is_lsm() {
-            settle_storage(&engine);
+            engine.settle(SETTLE).expect("the engine settles");
             engine.checkpoint_flushing().expect("checkpoint");
         }
         drop(engine);
@@ -2681,7 +2630,7 @@ fn fixed_cost_kinds(
         );
         engine.checkpoint_flushing().expect("checkpoint");
         if storage.is_lsm() {
-            settle_storage(&engine);
+            engine.settle(SETTLE).expect("the engine settles");
             engine.checkpoint_flushing().expect("checkpoint");
         }
         drop(engine);
@@ -3060,7 +3009,7 @@ fn column_scan_side(
     engine.gc();
     engine.checkpoint_flushing().expect("flushing checkpoint");
     engine.lsm_drain_level0(ITEMS).expect("level-0 drain");
-    settle_storage(&engine);
+    engine.settle(SETTLE).expect("the engine settles");
     engine.checkpoint().expect("checkpoint");
     let status = engine.lsm_status(ITEMS).expect("an LSM table");
     assert_eq!(
@@ -3167,7 +3116,7 @@ pub struct DropColumnSide {
 fn rewrite_settled(engine: &Engine) -> (u64, Duration) {
     engine.checkpoint_flushing().expect("flushing checkpoint");
     engine.gc();
-    settle_storage(engine);
+    engine.settle(SETTLE).expect("the engine settles");
     let started = Instant::now();
     engine.lsm_compact_all(ITEMS).expect("rewrite");
     let took = started.elapsed();
@@ -3460,7 +3409,7 @@ pub fn facet_sel(
     for (_, _, t, ..) in &tables {
         engine.lsm_drain_level0(*t).expect("level-0 drain");
     }
-    settle_storage(&engine);
+    engine.settle(SETTLE).expect("the engine settles");
     engine.checkpoint_flushing().expect("checkpoint");
     // Phase 25 (item A0, decision 17; finding R2-H2): `sel_col` and `sel_proj`'s row tree are
     // rewritten once (`lsm_compact_all`: every run into level 1 and below), in pre and post,

@@ -11,8 +11,8 @@ use std::time::Duration;
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_txn::{
-    Engine, EngineConfig, LsmConfig, Maintenance, RowStorage, SimClock, WalPreallocation,
-    WorkerPool,
+    Engine, EngineConfig, Executor, LsmConfig, Maintenance, RowStorage, SimClock, Step, TaskHandle,
+    TaskName, WalPreallocation, WorkerPool,
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -374,4 +374,115 @@ fn a_failed_flush_retries_at_its_backoff_end_without_the_tick() {
     eventually("the timer retried the flush", &|| {
         e.lsm_stats().flushes > flushes && e.lsm_status(t).unwrap().frozen == 0
     });
+}
+
+/// An executor that never runs a task (its handles do nothing).
+struct Never;
+
+impl Executor for Never {
+    fn spawn(&self, _: TaskName, _: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+        TaskHandle::new(|| {})
+    }
+    fn shutdown(&self) {}
+}
+
+/// Item 8 (spec "Settle"): with a background executor `settle` wakes the tasks and waits for
+/// them (no tick, a clock that never moves): it returns `true` once nothing is left to do (no
+/// frozen memtable, no due compaction: a stepping settle afterwards finds nothing either);
+/// without an executor it steps the tasks itself to the same end; a zero timeout with work
+/// pending returns `false`.
+#[test]
+fn settle_runs_until_no_task_has_work() {
+    let clock = SimClock::new();
+    let pool = WorkerPool::with_clock(2, clock.clone(), NO_TICK);
+    let vfs = SimVfs::new(7);
+    let e = busy_engine(&vfs, &clock, &pool);
+    let (t, _) = e.create_table(items()).unwrap();
+    for k in 0..300 {
+        insert(&e, t, k);
+    }
+    assert!(e.settle(WAIT).unwrap(), "{:?}", e.lsm_stats());
+    let status = e.lsm_status(t).unwrap();
+    assert_eq!(status.frozen, 0, "{status:?}");
+    let stats = e.lsm_stats();
+    assert!(stats.flushes > 0 && stats.compactions > 0, "{stats:?}");
+    assert!(e.settle(Duration::ZERO).unwrap(), "settled stays settled");
+    drop(e);
+
+    // Without an executor: the caller's settle does the same work.
+    let lsm = LsmConfig {
+        memory_budget: 1 << 20,
+        checkpoint_wal_bytes: 8 << 10,
+        ..LsmConfig::default()
+    }
+    .with_memtable_bytes(2_048);
+    let e = Engine::create(
+        Arc::new(SimVfs::new(8)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            maintenance: Maintenance::Manual,
+            clock: clock.clone(),
+            lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(items()).unwrap();
+    for k in 0..300 {
+        insert(&e, t, k);
+    }
+    assert!(e.settle(WAIT).unwrap());
+    assert_eq!(e.lsm_status(t).unwrap().frozen, 0);
+    assert!(!e.maintain_storage(), "nothing left for the caller");
+    let stats = e.lsm_stats();
+    assert!(stats.flushes > 0 && stats.compactions > 0, "{stats:?}");
+
+    // Tasks that never run: not settled when the (zero) timeout passes.
+    let e = Engine::create(
+        Arc::new(SimVfs::new(9)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            maintenance: Maintenance::Executor(Arc::new(Never)),
+            clock: clock.clone(),
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    e.create_table(items()).unwrap();
+    assert!(!e.settle(Duration::ZERO).unwrap());
+}
+
+/// Item 8 (spec "`wait_until_covered`"): with a background executor a coverage wait sleeps on
+/// the index's notifications, not in a `yield_now` loop: an index whose task never runs is not
+/// covered, and the wait ends with `false` when the engine's clock passes its deadline (the
+/// clock's move notifies it); then a task that runs covers it and the next wait succeeds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the waiter's thread
+fn a_coverage_wait_sleeps_until_the_clock_passes_its_deadline() {
+    let clock = SimClock::new();
+    let e = Arc::new(
+        Engine::create(
+            Arc::new(SimVfs::new(10)),
+            EngineConfig {
+                row_storage: RowStorage::Reference,
+                maintenance: Maintenance::Executor(Arc::new(Never)),
+                clock: clock.clone(),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (t, _) = e.create_table(items()).unwrap();
+    insert(&e, t, 1);
+    let (i, _) = e.create_index("cat", t, ColumnId::new(1)).unwrap();
+    let ts = e.visible_ts();
+    let e2 = e.clone();
+    let waiter = std::thread::spawn(move || e2.wait_for_index(i, ts, Duration::from_secs(5)));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!waiter.is_finished(), "the wait sleeps");
+    clock.advance(Duration::from_secs(6));
+    assert!(!waiter.join().unwrap(), "not covered at the deadline");
+    // The index's maintenance, run by the caller, covers it.
+    while e.maintain() == Step::Progress {}
+    assert!(e.wait_for_index(i, ts, Duration::ZERO));
 }

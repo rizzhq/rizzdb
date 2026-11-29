@@ -181,6 +181,35 @@ impl RepControl {
         self.changed.1.notify_all();
     }
 
+    /// Phase 30b (`wait_until_covered`): calls `done` under the mutex every lifecycle store
+    /// and [`RepControl::notify`] take, and waits for the next of them, until `done` answers
+    /// (`Some`) or `deadline` passes on `clock` (`None`). No wake-up is lost: `done` runs
+    /// with the mutex held.
+    pub fn wait_for<R>(
+        &self,
+        clock: &dyn Clock,
+        deadline: MonoTime,
+        mut done: impl FnMut() -> Option<R>,
+    ) -> Option<R> {
+        let (mutex, condvar) = &self.changed;
+        let mut guard = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(answer) = done() {
+                return Some(answer);
+            }
+            let now = clock.now();
+            if now >= deadline {
+                return None;
+            }
+            guard = condvar
+                .wait_timeout(guard, deadline.saturating_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// The last commit the writer applied, at attach the attach point (Acquire): the
     /// catch-up position (Phase 21: not a read bound).
     #[inline]

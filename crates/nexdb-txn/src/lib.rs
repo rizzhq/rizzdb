@@ -45,6 +45,7 @@ mod reference;
 pub mod registry;
 pub mod repr;
 mod retention;
+mod settle;
 mod stats;
 mod storage;
 mod table;
@@ -298,8 +299,23 @@ impl Engine {
     /// and spawns one maintenance task per existing representation (Phase 10 spec, F4).
     fn start(mut inner: EngineInner, dir_lock: Box<dyn nexdb_log::VfsLock>) -> Self {
         inner.dir_lock = Some(dir_lock);
-        let inner = std::sync::Arc::new_cyclic(|weak| {
+        let inner = std::sync::Arc::new_cyclic(|weak: &std::sync::Weak<EngineInner>| {
             inner.tasks.weak = weak.clone();
+            // Phase 30b: a move of the engine's clock wakes coverage waits, so they re-read the
+            // clock (`wait_until_covered`).
+            let engine = weak.clone();
+            let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+                if let Some(e) = engine.upgrade() {
+                    for shared in e.index_states() {
+                        shared.rep.control().notify();
+                    }
+                }
+            });
+            inner
+                .config
+                .clock
+                .on_advance(std::sync::Arc::downgrade(&wake));
+            inner.tasks.coverage_clock_wake = Some(wake);
             inner
         });
         // Phase 20: an LSM flush makes its memtable's `freeze_ts` durable before it installs.
@@ -580,7 +596,8 @@ struct Tasks {
     background: AtomicBool,
     /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
     /// LSM table); emptied by `Engine::drop`.
-    storage_tasks: std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>,
+    /// Shared with build tasks, which remove their own handle once finished (Phase 30b).
+    storage_tasks: StorageTasks,
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -595,6 +612,11 @@ struct Tasks {
     gc_task: nexdb_base::sync::Mutex<retention::GcTaskState>,
     /// Phase 30b (ADR 0042 decision 4): the tasks' unresolved failures.
     errors: events::BackgroundErrors,
+    /// Phase 30b: registered with the clock (`Clock::on_advance`): a move notifies every
+    /// index's waits (`wait_until_covered`). Set by `Engine::start`.
+    coverage_clock_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Phase 30b (`Engine::settle`): what the tasks' last steps found.
+    settle: settle::SettleState,
 }
 
 /// [`EngineInner`]'s ordered-index builds (Phase 23, `crate::build`; Phase 29c, criterion 7).
@@ -634,6 +656,10 @@ struct Hooks {
     /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).
     capture_probe: CaptureProbeCell,
 }
+
+/// The storage-side tasks' handles (`None` once stopped).
+type StorageTasks =
+    std::sync::Arc<std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>>;
 
 /// A storage-side task (Phase 13b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1062,11 +1088,13 @@ impl EngineInner {
                     TaskName::WalSpare,
                     Box::new(move || {
                         weak.upgrade().map_or(executor::Step::Done, |e| {
-                            if e.wal_spare_step() {
+                            let step = if e.wal_spare_step() {
                                 executor::Step::Progress
                             } else {
                                 executor::Step::Idle
-                            }
+                            };
+                            e.note_step(TaskName::WalSpare, step, false);
+                            step
                         })
                     }),
                 )
@@ -1085,20 +1113,6 @@ impl EngineInner {
             .as_ref()?
             .get(&key)
             .map(TaskHandle::waker)
-    }
-
-    /// Phase 30b: removes storage-side task `key`'s handle from its map without stopping it (a
-    /// task whose step returned `Done`, called from that step; the handle drops with no map
-    /// lock held).
-    pub(crate) fn forget_storage_task(&self, key: StorageTask) {
-        let handle = self
-            .tasks
-            .storage_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .and_then(|m| m.remove(&key));
-        drop(handle);
     }
 
     /// Phase 30b (wake points): wakes storage-side task `key` (nothing without it).
