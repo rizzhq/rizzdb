@@ -184,11 +184,13 @@ fn eshop(seed: u64) {
     use nexdb_bench::eshop;
     let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
     let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(std::path::Path::new(&dir)).expect("dir"));
+    // Phase 30b item 13: the default configuration (maintenance, WAL preallocation and GC on)
+    // with the bench's LSM settings; the measured run calls no `gc()`, `checkpoint()` or
+    // `maintain*`.
     let engine = nexdb_txn::Engine::create(
         vfs,
         eshop::config(nexdb_txn::EngineConfig {
             lock_stats: true,
-            maintenance: nexdb_txn::Maintenance::Manual,
             ..nexdb_txn::EngineConfig::default()
         }),
     )
@@ -218,6 +220,20 @@ fn eshop(seed: u64) {
             .iter()
             .map(|(c, s)| (c, s.hold_quantile(0.999)))
             .collect::<Vec<_>>()
+    );
+    // After the measured run, apart from it: the engine settles, then closes.
+    let t = std::time::Instant::now();
+    let settled = engine
+        .settle(nexdb_bench::experiments::SETTLE)
+        .expect("the engine settles");
+    let settle = t.elapsed();
+    let t = std::time::Instant::now();
+    engine.close().expect("close");
+    println!(
+        "after the run: settle {:.3} s ({}), close {:.3} s",
+        settle.as_secs_f64(),
+        if settled { "settled" } else { "timed out" },
+        t.elapsed().as_secs_f64()
     );
 }
 
