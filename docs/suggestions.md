@@ -149,3 +149,9 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   the older sources then look up to date: a build at another commit left `nexdb-base`
   stale in the main checkout until `cargo clean -p`. Never share a target directory across
   worktrees.
+- 2026-11-29 (29c item 6): `check-mir`'s closure-path normalisation (`CLOSURE_PATH_RE`)
+  accepts one trailing `::{closure#N}` only; a nested closure of another workspace crate
+  (`{closure@nexdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}`, the inner
+  closure of an `impl Iterator`) stays as printed, so the I1 move reports 39 differences that
+  are no code difference. Allowing `(?:::\{(?:closure|coroutine)#\d+\})+` would cover it (not
+  changed: a tool change is the coordinator's decision, as row 119 was).

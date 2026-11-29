@@ -682,6 +682,50 @@ checks only** until GitHub Actions starts jobs again (row 81).
   own). `nexdb-base` is not in `AGENTS.md`'s "each crate alone" list (not asked; it was checked
   alone here).
 
+### Item 6 (`nexdb-index`: I1, I2), 2026-11-28
+
+- **Preparation 1 (`bfd85ea`), visibility and docs.** `pub` on what I1 and I2 move and the
+  engine names (the commit message lists them; all in private modules, so no public path of
+  `nexdb-txn` changes); doc comments on the fields and variants that had none; doc links
+  from the moving files to the writer (which stays until I3) as code spans.
+- **Preparation 2 (`48b76fe`), a move inside the crate.** `Indexes` to `index/maintain.rs`,
+  `LoadedIndexWriter::from_file` to `index/writer.rs`. `check-move.py` MOVE (with a
+  resolved-path rewrite for the re-export of `Indexes`); `check-mir.sh` EQUAL (13 497 items,
+  1 crate x 4 configurations, 187 s, 3.3 GB removed).
+- **I1 (not committed: stopped at `check-mir`).** The move as the spec lays it out: new member
+  `nexdb-index` (`roaring`; dev `nexdb-seed`, `proptest`, `rand`, `rand_chacha`; `[lints]
+  workspace = true`) with `pub mod pmap` and `pub mod pbitmap` (`git mv`, unchanged, their unit
+  tests with them; `pmap::tests::grows_and_drains` keeps its name); `nexdb-txn` depends on it
+  and its four users name `nexdb_index::{pmap, pbitmap}::`. Builds, both clippy runs, `cargo
+  doc -D warnings` and the dependency lint pass on it. Candidate `c539999a94f8` (a `git
+  commit-tree` object): `check-move.py` **MOVE** (.rs only; 9 rewrites, `Move-Allow-Pub: pmap
+  pbitmap`). `check-mir.sh --no-mir-inline --inlined-release-report`: **NOT EQUAL, 39
+  differences** (6 dev, 16 test, 6 release, 11 testing), **none of them a code difference**:
+  in each, before and after differ only where a type names a closure of `PBitmap::iter`,
+  `PBitmap::iter_and` or `Candidates::iter` (the closure inside the closure each returns, in
+  `impl Iterator` types of the callers: `bitmap_scan`, `facet_candidates`, `facet_counts`,
+  `committed_matches`, `facet_counts_unguarded`, `from_loaded` and their test and loom
+  neighbours). Before the move the closure is local and printed by its span (normalised to
+  `{closure}`); after it, rustc prints it by path, `{closure@nexdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}`.
+  The tool normalises a closure path of a workspace crate (`CLOSURE_PATH_RE` in
+  `scripts/check_mir.py`), but its pattern allows exactly one `::{closure#N}` at the end, so a
+  nested closure's path (`::{closure#0}::{closure#0}`) is left as printed. A script mapping
+  that pattern to `{closure}` in the `+` lines makes every `-`/`+` pair of all 39 equal (no
+  other difference). As instructed, the tool was not changed; **the move is not committed**
+  and the item stops here. The move is saved as `scratchpad/29c-6/01-I1-move.patch` with the
+  tool outputs (`01-I1-check-move.txt`, `01-I1-check-mir.txt`), and applied (staged) in the
+  working tree. The inlined-release run listed 7 differences "to be explained"; they include
+  the same printing and were not analysed further.
+- **Not reached:** I2's moves, the decode tests in `nexdb-index` (criterion 6), the README
+  row, the loom command's crate list (no loom test moves in I1 or I2: unchanged).
+  **Found for I2** (for the coordinator): the decode tests of `index_file_tests.rs` build
+  their writer through `LoadedIndexWriter::{from_file, from_loaded}` (X9, X10 and the load of
+  every crafted file), and `LoadedIndexWriter` wraps `IndexWriter`, which moves in I3; so they
+  cannot run in `nexdb-index` after I2 as the spec's table says ("`file` with the decode tests
+  of B18"). Either the tests move at I3 (criterion 6 met by item 7; the crafting helpers that
+  `index_file_engine_tests.rs` imports stay siblings until then), or I2 must take the writer
+  too. A decision for the coordinator; not taken here.
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
