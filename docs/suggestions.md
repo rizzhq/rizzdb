@@ -155,3 +155,12 @@ marked `accepted` (with where it went), `rejected` (with a reason) or stays `ope
   closure of an `impl Iterator`) stays as printed, so the I1 move reports 39 differences that
   are no code difference. Allowing `(?:::\{(?:closure|coroutine)#\d+\})+` would cover it (not
   changed: a tool change is the coordinator's decision, as row 119 was).
+- 2026-11-29 (Phase 29c item 6, I2): `check-mir` reports a pure move as NOT EQUAL when the
+  move takes a dependency's last user out of a crate's library: rustc then loads that
+  dependency only through another crate and prints its types by their definition path
+  (`roaring::bitmap::RoaringBitmap`, `roaring::bitmap::iter::Iter`) instead of the re-export
+  path (`roaring::RoaringBitmap`). 23 differences in I2, all of this class; a trial with
+  `use roaring as _;` in `nexdb-txn`'s `lib.rs` was EQUAL. Either the tool maps a
+  dependency's definition paths to its public re-export paths, or a move commit keeps the
+  dependency named; also, disk: one `check-mir` run needs about 4 GB on top of a
+  `target/debug` that grew to 29 GB across feature sets (`rm -rf target/debug` freed 24 GB).
