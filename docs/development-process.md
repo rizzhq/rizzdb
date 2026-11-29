@@ -1,7 +1,7 @@
 # Development Process
 
-NexDB is a prototype built by coding agents under delegation: write the code, test it, review
-what is risky once, and tell the user what happened.
+NexDB is built by coding agents under delegation: write the code, test it, review what is
+risky once, and tell the user what happened.
 
 ## Delegation and the user's checkpoints
 
