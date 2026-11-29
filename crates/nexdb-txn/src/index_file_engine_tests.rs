@@ -2,7 +2,7 @@
 //! which stays with the engine): round trips from random index histories, replay-exact apply
 //! and the end-of-replay settle against a fresh build or the authority, the settle paths'
 //! equivalence, the recovery fixtures' files, and the engine-free fixture's agreement with
-//! the engine. The decode-rule tests are in `index_file_tests.rs`.
+//! the engine. The decode-rule tests are in `nexdb-index`'s `file_tests.rs`.
 
 #![allow(clippy::unwrap_used)]
 

@@ -22,9 +22,7 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
-use crate::rep::RepControl;
-use crate::rep::RepId;
-/// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
+use crate::rep::{RepControl, RepId};
 use nexdb_base::locks::{LockStats, WaitHistogram};
 #[cfg(all(test, loom))]
 use nexdb_base::sync::Ordering;

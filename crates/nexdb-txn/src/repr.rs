@@ -6,5 +6,5 @@
 //! timestamps inside `coverage(table)` (otherwise `Error::NotCovered`), and receives records in
 //! dense commit order, so its coverage is a contiguous prefix.
 
-/// Phase 29c (B2): defined in `root.rs`; this module keeps the public path.
+/// Phase 29c: defined in `nexdb_index::rep`; this module keeps the public path.
 pub use nexdb_index::rep::RepId;

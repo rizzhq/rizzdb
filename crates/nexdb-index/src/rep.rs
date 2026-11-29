@@ -22,7 +22,6 @@ use nexdb_base::clock::{Clock, MonoTime};
 use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-/// Phase 29c (B2): moved to `cell.rs`; the path is kept for the engine's callers.
 use nexdb_base::cell::RootCell;
 
 /// An asynchronous representation, the unit of maintenance (Phase 10 spec, F4: one task per
