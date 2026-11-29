@@ -644,8 +644,15 @@ impl EngineInner {
                             // Phase 30b: a backfill install is new work for the table's
                             // storage task; a failed attempt retries at its backoff's end.
                             e.wake_storage_news();
-                            if step == Step::Idle {
-                                e.wake_task_at(crate::StorageTask::Build(i), e.build_retry_at(i));
+                            match step {
+                                Step::Idle => e.wake_task_at(
+                                    crate::StorageTask::Build(i),
+                                    e.build_retry_at(i),
+                                ),
+                                // Phase 30b: a finished build leaves the engine's map (its
+                                // handle drops; the pool removes the task).
+                                Step::Done => e.forget_storage_task(crate::StorageTask::Build(i)),
+                                Step::Progress => {}
                             }
                             step
                         })
@@ -653,6 +660,11 @@ impl EngineInner {
                 )
             },
         );
+        // A build that ended before its handle was inserted (its last step's removal found
+        // nothing) leaves the map here: its job is gone before that step returns.
+        if self.build_job(i).is_none() {
+            self.forget_storage_task(crate::StorageTask::Build(i));
+        }
     }
 
     /// Phase 23 (recovery, ADR 0030 decision 6): at open, every ready ordered index is marked

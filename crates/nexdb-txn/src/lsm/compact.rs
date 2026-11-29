@@ -101,6 +101,33 @@ impl LsmAuthority {
         (state.failures > 0).then_some(state.retry_at)
     }
 
+    /// Whether `tree` has a compaction job in memory (picked, not yet installed or retired).
+    pub(crate) fn compaction_in_progress(&self, tree: Tree) -> bool {
+        let _rank = nexdb_base::locks::ranked(rank::MAINTENANCE);
+        let slot = self.compaction_state(tree);
+        std_lock(&slot).job.is_some()
+    }
+
+    /// Phase 30b (the close, I4): runs `tree`'s compaction job in memory, if any, to its
+    /// install (its remaining steps, bounded by its inputs; no new job is picked).
+    ///
+    /// # Errors
+    ///
+    /// The job's errors (its outputs are retired, as in [`Self::compact_step`]).
+    pub(crate) fn finish_compaction_job(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<()> {
+        while self.compaction_in_progress(tree) {
+            match self.compact_step(tree, manifest, false)? {
+                CompactStep::Stepped => {}
+                CompactStep::Nothing | CompactStep::Finished(_) => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Runs one compaction of `tree` to completion (picking one if none is in progress) and
     /// installs it. Compactions wait until the table has an entry and no uninstalled runs.
     /// Returns whether one was installed (a stale install retires its outputs: `false`).

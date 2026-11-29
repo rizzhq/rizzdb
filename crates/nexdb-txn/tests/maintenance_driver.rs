@@ -75,8 +75,8 @@ fn an_idle_engine_steps_only_at_the_tick() {
     );
     assert_eq!(
         e.task_count(),
-        6,
-        "the engine's maps still hold the build's handle"
+        5,
+        "the finished build's handle left the map"
     );
     // Work left from before (here, compactions the build's end allows, which nothing woke the
     // storage task for) runs at the next ticks: tick until one finds no work.

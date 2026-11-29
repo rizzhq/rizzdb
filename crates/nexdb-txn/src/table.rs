@@ -930,6 +930,25 @@ impl LsmStorage {
         self.0.compaction_retry_at(tree)
     }
 
+    /// Whether `tree` has a compaction job in memory (test hooks).
+    #[cfg(feature = "testing")]
+    pub fn compaction_in_progress(&self, tree: Tree) -> bool {
+        self.0.compaction_in_progress(tree)
+    }
+
+    /// Runs `tree`'s compaction job in memory, if any, to its install (the close).
+    ///
+    /// # Errors
+    ///
+    /// As the LSM table's `finish_compaction_job`.
+    pub fn finish_compaction_job(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<()> {
+        self.0.finish_compaction_job(tree, manifest)
+    }
+
     /// Rewrites every run of the row tree once.
     ///
     /// # Errors

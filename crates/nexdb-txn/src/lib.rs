@@ -259,31 +259,24 @@ impl Drop for CommitGuard<'_> {
 }
 
 /// A handle to the transactional engine. Background tasks hold a weak reference to the shared
-/// state; dropping the handle closes the engine (Phase 26, ADR 0039 decision 3), while
-/// [`Session`]s and their transactions may keep the shared state alive.
+/// state; closing the handle ([`Engine::close`], or dropping it) closes the engine (Phase 26,
+/// ADR 0039 decision 3; Phase 30b, ADR 0042 decision 6), while [`Session`]s and their
+/// transactions may keep the shared state alive.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
+    /// `Engine::close` ran: the drop closes nothing.
+    closed: bool,
 }
 
 impl Drop for Engine {
-    /// The close (Phase 26 spec, "Close"; ADR 0039 decision 3): sets `closed` and waits for the
-    /// storage gate's barrier, so every storage, help, checkpoint and maintenance step in
-    /// flight has finished and none starts any more; then stops and drains every task and seals
-    /// the WAL in the commit section, where committers check `closed` before they are assigned
-    /// a timestamp, so no WAL frame follows the seal (invariants 2 and 3: a commit acknowledged
-    /// before the close is durable, one refused with `Closed` wrote nothing). The executor stays usable
-    /// for other engines. Sessions and transactions alive after it get `Closed` at `begin*`
-    /// and at commit; the directory lock is released with the last of them.
+    /// The close without [`Engine::close`]: the same steps, and its result goes to the event
+    /// sink as [`Event::Closed`] instead of to a caller.
     fn drop(&mut self) {
-        self.inner.close();
-        self.inner.stop_tasks();
-        // Phase 30b: an owned pool's workers are joined (no engine lock is held here).
-        if self.inner.tasks.owned_executor
-            && let Some(executor) = &self.inner.tasks.executor
-        {
-            executor.shutdown();
+        if self.closed {
+            return;
         }
-        self.inner.seal_on_close();
+        let error = self.inner.shut_down().err();
+        self.inner.config.events.event(&Event::Closed { error });
     }
 }
 
@@ -333,7 +326,31 @@ impl Engine {
         }
         // Phase 23: the builds of indexes recovery left neither ready nor dropped.
         inner.start_index_builds();
-        Self { inner }
+        Self {
+            inner,
+            closed: false,
+        }
+    }
+
+    /// Closes the engine (Phase 30b, ADR 0042 decision 6; spec "Close"): (1) stops new work
+    /// and waits for every step in flight (the storage gate's barrier, Phase 26); (2) runs
+    /// each compaction job in memory to its install (one job per tree, not the backlog); (3)
+    /// stops the tasks and shuts an owned pool down, holding no engine lock; (4) seals the WAL
+    /// in the commit section: every assigned commit is durable and the last frames lie in a
+    /// segment that is not the last one. Afterwards no task runs and no compaction job is in
+    /// memory (I4). Sessions and transactions alive after it get `Closed` at `begin*` and at
+    /// commit; the directory lock is released with the last of them. Dropping the engine
+    /// without `close` runs the same steps and sends the result to the event sink.
+    ///
+    /// # Errors
+    ///
+    /// The first of: a compaction job's error from step 2, the seal's error from step 4
+    /// (`Poisoned` for a poisoned engine, which is not sealed), and the first unresolved
+    /// background failure ([`EngineInner::background_errors`]). The engine is closed in every
+    /// case; a next open recovers as after a crash where the seal failed.
+    pub fn close(mut self) -> Result<()> {
+        self.closed = true;
+        self.inner.shut_down()
     }
 
     /// A handle for owned transactions (Phase 26, ADR 0039 decision 2): it does not borrow
@@ -945,19 +962,55 @@ impl EngineInner {
 
     /// A clean close (code review of Phase 20, finding 1a): the drain makes every assigned
     /// commit durable, then the WAL starts a new empty segment, so the last group of frames
-    /// lies in a segment that is not the last one and admits no tear. Errors are ignored (the
-    /// next open recovers as after a crash); a poisoned engine does nothing.
-    fn seal_on_close(&self) {
+    /// lies in a segment that is not the last one and admits no tear. A poisoned engine is not
+    /// sealed (`Poisoned`); after an error the next open recovers as after a crash.
+    fn seal_on_close(&self) -> Result<()> {
         debug_assert!(self.close.is_closed(), "sealed only after the close");
         if self.poisoned() {
-            return;
+            return Err(nexdb_core::Error::Poisoned);
         }
-        if let Some(mut section) = self.commit_section() {
-            let _ = section.durable.seal_wal();
-        }
+        let Some(mut section) = self.commit_section() else {
+            return Err(nexdb_core::Error::Poisoned);
+        };
+        section.durable.seal_wal()
     }
 
-    /// Steps 1 and 2 of the close (`Engine::drop`): sets `closed` and passes the storage gate's
+    /// The close (`Engine::close` and `Engine::drop`; spec "Close"): the gate's barrier, the
+    /// compaction jobs in memory finished, the tasks stopped and an owned pool shut down (no
+    /// engine lock held while its workers are joined), the WAL sealed. Returns the first error
+    /// of the jobs, then of the seal, then of the background map.
+    fn shut_down(&self) -> Result<()> {
+        self.close();
+        let mut first: Option<nexdb_core::Error> = None;
+        // (2) No step runs any more (the barrier passed): the jobs run on this thread.
+        for lsm in self.storage_tables() {
+            for tree in lsm.trees() {
+                if let Err(e) = lsm.finish_compaction_job(tree, &self.checkpoint.manifest) {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        // (3)
+        self.stop_tasks();
+        if self.tasks.owned_executor
+            && let Some(executor) = &self.tasks.executor
+        {
+            executor.shutdown();
+        }
+        // (4)
+        if let Err(e) = self.seal_on_close() {
+            first.get_or_insert(e);
+        }
+        if first.is_none() {
+            first = nexdb_base::sync::lock(&self.tasks.errors)
+                .values()
+                .next()
+                .map(|b| b.error.clone());
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Step 1 of the close (`Engine::close`, `Engine::drop`): sets `closed` and passes the storage gate's
     /// barrier, then wakes the waits only a task would end (stalled committers,
     /// `wait_index_ready`, forced queries waiting for a re-attach), which hold no gate, so they
     /// return `Closed`.
@@ -1032,6 +1085,20 @@ impl EngineInner {
             .as_ref()?
             .get(&key)
             .map(TaskHandle::waker)
+    }
+
+    /// Phase 30b: removes storage-side task `key`'s handle from its map without stopping it (a
+    /// task whose step returned `Done`, called from that step; the handle drops with no map
+    /// lock held).
+    pub(crate) fn forget_storage_task(&self, key: StorageTask) {
+        let handle = self
+            .tasks
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|m| m.remove(&key));
+        drop(handle);
     }
 
     /// Phase 30b (wake points): wakes storage-side task `key` (nothing without it).
