@@ -1104,7 +1104,3 @@ mod index_file_tests;
 
 #[cfg(all(test, not(loom)))]
 mod index_file_engine_tests;
-
-// Phase 29c item 6 (decision log row 123): keeps rustc's printing of `roaring` types stable
-// across the I2 move; removed in the commit right after it.
-use roaring as _;
