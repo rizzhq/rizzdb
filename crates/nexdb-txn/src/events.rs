@@ -142,9 +142,17 @@ impl ErrorMap {
         self.by_task.get(&task).map(|(_, seq)| *seq)
     }
 
-    /// Removes `task`'s record if it is still record `seq` (none to `seq: None`: any).
+    /// Removes `task`'s record if it is still record `seq` (none to `seq: None`: any) and
+    /// is not a panic's (a dead task has no later step; review of 30b, D2).
     fn clear(&mut self, task: TaskName, seq: Option<u64>) -> Option<Event> {
         if seq.is_some_and(|seq| self.seq_of(task) != Some(seq)) {
+            return None;
+        }
+        if self
+            .by_task
+            .get(&task)
+            .is_some_and(|(b, _)| matches!(b.error, Error::TaskPanicked { .. }))
+        {
             return None;
         }
         self.by_task
@@ -243,7 +251,9 @@ impl EngineInner {
 
     /// Forgets `task`'s recorded failure without an event (a task that ended for good).
     pub(crate) fn forget_failure(&self, task: TaskName) {
-        nexdb_base::sync::lock(&self.tasks.errors).clear(task, None);
+        nexdb_base::sync::lock(&self.tasks.errors)
+            .by_task
+            .remove(&task);
     }
 }
 

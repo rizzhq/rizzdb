@@ -309,6 +309,13 @@ pub enum Error {
         /// The column.
         column: ColumnId,
     },
+    /// Phase 30b (review D2): a step of a background task panicked, which ended the task;
+    /// recorded as the task's background error, which no later step clears.
+    #[error("a background task panicked: {message}")]
+    TaskPanicked {
+        /// The panic's message.
+        message: String,
+    },
 }
 
 /// A physical access path (Phase 6 spec, "Execution").

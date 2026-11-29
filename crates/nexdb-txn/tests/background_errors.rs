@@ -331,3 +331,53 @@ fn an_explicit_checkpoint_clears_a_failed_task_checkpoint() {
     assert_eq!(e.settle(Duration::from_secs(1)), Ok(true));
     e.close().unwrap();
 }
+
+/// Review of 30b (D2): a task whose step panics is recorded (`TaskPanicked`, under its name)
+/// and no longer waited for: `settle` answers at once with the panic instead of waiting out
+/// its timeout, and `close` reports it. The engine's clock is real here (the workers' waits).
+#[test]
+fn a_panicked_task_is_recorded_and_not_waited_for() {
+    let clock = SimClock::new();
+    let events = Arc::new(Events::default());
+    let pool = WorkerPool::new(2);
+    let mut cfg = config(&clock, &events, Maintenance::Executor(pool.clone()));
+    cfg.clock = EngineConfig::default().clock;
+    cfg.lsm.checkpoint_wal_bytes = 1 << 10;
+    cfg.lsm = cfg.lsm.with_memtable_bytes(1 << 20);
+    let e = Engine::create(Arc::new(SimVfs::new(5)), cfg).unwrap();
+    let (t, _) = e.create_table(items()).unwrap();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let a = armed.clone();
+    e.set_checkpoint_step_probe(Some(Arc::new(move |_: &nexdb_txn::EngineInner| {
+        if a.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("probe panic");
+        }
+    })));
+    for k in 0..20 {
+        insert(&e, t, k * 10..k * 10 + 10);
+    }
+    let start = std::time::Instant::now();
+    while pool.panics().is_empty() {
+        assert!(start.elapsed() < WAIT, "the checkpoint step never panicked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let settle_timeout = Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let settled = e.settle(settle_timeout);
+    assert!(
+        started.elapsed() < settle_timeout,
+        "settle waited for the dead task: {settled:?}"
+    );
+    let panicked = |r: Option<&Error>| matches!(r, Some(Error::TaskPanicked { message }) if message.contains("probe panic"));
+    assert!(panicked(settled.as_ref().err()), "{settled:?}");
+    assert!(
+        e.background_errors()
+            .iter()
+            .any(|b| b.task == TaskName::Checkpoint && panicked(Some(&b.error))),
+        "{:?}",
+        e.background_errors()
+    );
+    assert!(events.failed(TaskName::Checkpoint) >= 1);
+    let closed = e.close();
+    assert!(panicked(closed.as_ref().err()), "{closed:?}");
+}

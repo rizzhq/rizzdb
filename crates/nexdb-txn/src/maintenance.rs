@@ -142,13 +142,15 @@ impl EngineInner {
                 TaskName::Index(i),
                 Box::new(move || {
                     weak.upgrade().map_or(Step::Done, |e| {
-                        let step = e.maintain_one(rep);
-                        // Phase 30b: a rebuild backing off runs again at its retry time.
-                        if step == Step::Idle && e.backing_off(rep) {
-                            e.wake_rep(rep, e.rep_retry_at(rep));
-                        }
-                        e.note_step(TaskName::Index(i), step, false);
-                        step
+                        e.guarded_step(TaskName::Index(i), || {
+                            let step = e.maintain_one(rep);
+                            // Phase 30b: a rebuild backing off runs again at its retry time.
+                            if step == Step::Idle && e.backing_off(rep) {
+                                e.wake_rep(rep, e.rep_retry_at(rep));
+                            }
+                            e.note_step(TaskName::Index(i), step, false);
+                            step
+                        })
                     })
                 }),
             )
@@ -171,9 +173,11 @@ impl EngineInner {
                     TaskName::Checkpoint,
                     Box::new(move || {
                         weak.upgrade().map_or(Step::Done, |e| {
-                            let step = e.checkpoint_task_step();
-                            e.note_step(TaskName::Checkpoint, step, false);
-                            step
+                            e.guarded_step(TaskName::Checkpoint, || {
+                                let step = e.checkpoint_task_step();
+                                e.note_step(TaskName::Checkpoint, step, false);
+                                step
+                            })
                         })
                     }),
                 )
@@ -188,8 +192,9 @@ impl EngineInner {
                 executor.spawn(
                     TaskName::Storage(table),
                     Box::new(move || {
-                        weak.upgrade()
-                            .map_or(Step::Done, |e| e.storage_task_step(table))
+                        weak.upgrade().map_or(Step::Done, |e| {
+                            e.guarded_step(TaskName::Storage(table), || e.storage_task_step(table))
+                        })
                     }),
                     // (`storage_task_step` notes its step for `Engine::settle`.)
                 )
