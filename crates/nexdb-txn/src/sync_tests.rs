@@ -533,6 +533,68 @@ mod handover {
         assert_exact(&e, &b);
     }
 
+    /// Phase 30a item 12: one queued record (≤ N = 3) of 13 mutations (> 4 N = 12) is not
+    /// applied under the section: the first attempt retries, the catch-up applies it outside,
+    /// and the next attempt attaches with nothing queued.
+    #[test]
+    fn one_large_commit_is_caught_up_outside_the_section() {
+        let e = engine(EngineConfig {
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
+            ..EngineConfig::default()
+        });
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        let mut first = true;
+        *b.before_attach.lock().unwrap() = Some(Box::new(move |e, _| {
+            if std::mem::take(&mut first) {
+                put_many(e, 100, 13); // 1 record ≤ N, 13 mutations > 4 N
+            }
+        }));
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        let s = e.sync_stats();
+        let mutations = stat(&s.max_attach_mutations);
+        assert!(
+            mutations <= 12,
+            "attached under the section with {mutations} mutations"
+        );
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Attached);
+        assert_eq!(stat(&s.attach_retries), 1);
+        assert_eq!(stat(&s.forced_attaches), 0);
+        assert_eq!(stat(&s.attach_overflows), 0);
+        assert_exact(&e, &b);
+    }
+
+    /// Phase 30a item 12: a record of 13 mutations queued before every attempt: the first two
+    /// retry, the last restarts the handover (`Overflow`) instead of applying it.
+    #[test]
+    fn a_large_commit_before_the_last_attempt_restarts_the_handover() {
+        let e = engine(EngineConfig {
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
+            ..EngineConfig::default()
+        });
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        let mut next = 100;
+        *b.before_attach.lock().unwrap() = Some(Box::new(move |e, _| {
+            put_many(e, next, 13);
+            next += 13;
+        }));
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.max_attach_mutations), 0, "nothing attached");
+        assert_eq!(stat(&s.attach_retries), 2);
+        assert_eq!(stat(&s.attach_overflows), 1);
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Registered);
+    }
+
     /// Phase 30a item 17: after an attach overflow (`restart_after_overflow`: `retry_at` set,
     /// no rebuild counted) `wait_for_index` without an executor waits for the backoff (clock
     /// seam) and covers, instead of counting three idle steps and panicking. The real index
