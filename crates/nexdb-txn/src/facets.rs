@@ -23,10 +23,10 @@ use nexdb_core::{
 };
 
 use crate::index::{IndexRoot, RowSource, merge_batch};
-use crate::pbitmap::Candidates;
 use crate::root::LiveRoot;
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp};
+use nexdb_index::pbitmap::Candidates;
 
 /// Phase 24b: one position of a bitmap index (ADR 0033: position `p` is the index's `p`-th
 /// column, `IndexDef::bitmap_positions`).
@@ -1041,6 +1041,6 @@ fn cardinality(roots: &FacetRoots, c: &FacetSelect) -> u64 {
     c.values
         .iter()
         .filter_map(|v| position.bitmaps.get(v))
-        .map(crate::pbitmap::PBitmap::len)
+        .map(nexdb_index::pbitmap::PBitmap::len)
         .sum()
 }

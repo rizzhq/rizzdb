@@ -9,13 +9,13 @@ use nexdb_log::{CommitRecord, MutationOp, Record, Vfs};
 
 use crate::authority::put_row;
 use crate::index_file::{IndexFileExpect, IndexFileHeader, read_index_file};
-use crate::pbitmap::PBitmap;
-use crate::pmap::PMap;
 use crate::repr::RepId;
 use crate::root::{Lifecycle, RepControl, Root};
 use crate::synchronous::{Retired, SyncWriter, injection_point};
 use nexdb_base::locks::LockStats;
 use nexdb_base::sync::Arc;
+use nexdb_index::pbitmap::PBitmap;
+use nexdb_index::pmap::PMap;
 
 use super::{
     IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, bump,
@@ -906,7 +906,7 @@ impl LoadedIndexWriter {
         // rows, so a row clean with a bit at one position (live) has a bit or is in D at every
         // other. Set operations on whole containers: O(chunks), not O(rows).
         if w.root.positions.len() > 1 {
-            use crate::pbitmap::Candidates;
+            use nexdb_index::pbitmap::Candidates;
             let mut clean_somewhere = Candidates::new();
             let mut covered: Vec<Candidates> = Vec::with_capacity(w.root.positions.len());
             for p in 0..w.root.positions.len() {

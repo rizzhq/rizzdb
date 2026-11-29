@@ -1,0 +1,19 @@
+[package]
+name = "nexdb-index"
+version = "0.0.0"
+description = "Secondary indexes of NexDB below the engine (ADR 0041): persistent maps and bitmaps, published roots and the representation contract, value codes, the index file and the checkpoint decisions."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+roaring.workspace = true
+
+[dev-dependencies]
+nexdb-seed.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true
