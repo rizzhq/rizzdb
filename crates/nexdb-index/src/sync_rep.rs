@@ -307,6 +307,7 @@ impl SyncReps {
     /// each of their `applied` to the record's `commit_ts`. Writers of other tables are not
     /// called (Phase 21 P1a, ADR 0024 decision 5): their coverage upper bound is `visible_ts`.
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+    #[inline]
     pub fn apply(
         &mut self,
         record: &Record,

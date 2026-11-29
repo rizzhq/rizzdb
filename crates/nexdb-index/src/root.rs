@@ -95,6 +95,7 @@ pub fn position_mut(positions: &mut std::sync::Arc<[PositionRoot]>, p: usize) ->
 
 /// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
 /// Returns the containers copied and whether the bit was absent.
+#[inline]
 pub(crate) fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
     if bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
         return (0, false);
@@ -116,6 +117,7 @@ pub(crate) fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64
 
 /// Clears `seq`'s bit for `v`; an emptied bitmap leaves the map. Returns the containers
 /// copied and whether the bit was present.
+#[inline]
 pub(crate) fn remove_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> (u64, bool) {
     if !bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
         return (0, false);
