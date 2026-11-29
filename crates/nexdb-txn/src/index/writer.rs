@@ -2,12 +2,12 @@
 //! settle, the loaded writer of recovery and the `SyncWriter` impl.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value};
 use nexdb_log::files::{FileKind, FileRef, corrupted};
-use nexdb_log::{CommitRecord, MutationOp, Record, Vfs};
+use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation, Vfs};
 
-use crate::authority::put_row;
 use crate::repr::RepId;
 use crate::synchronous::{Retired, SyncWriter, injection_point};
 use nexdb_base::locks::LockStats;
@@ -18,13 +18,25 @@ use nexdb_index::pmap::PMap;
 use nexdb_index::rep::{Lifecycle, RepControl, Root};
 
 use super::{
-    IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, bump,
-    insert_bit, position_mut, remove_bit,
+    IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, insert_bit,
+    position_mut, remove_bit,
 };
 
 mod prune;
 
 pub(crate) use prune::*;
+
+pub(super) fn bump(counter: &AtomicUsize, n: usize) {
+    counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A put's row (`None` for a delete or a patch).
+pub(crate) fn put_row(m: &RowMutation) -> Option<&Row> {
+    match &m.op {
+        MutationOp::Put(row) => Some(row),
+        MutationOp::Delete | MutationOp::Patch { .. } => None,
+    }
+}
 
 /// The after-image a mutation gives its row: a put's row, else `image` (a patch's resolved
 /// image; `None` for a delete). Phase 29c (B3): what `Applied::new(m, image, _).row` was; the

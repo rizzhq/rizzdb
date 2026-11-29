@@ -18,10 +18,10 @@
 //! keep-sets from the authority outside every other lock, and installs under the commit section
 //! (at most `work_batch` codes and [`PRUNE_INSTALL_CONTAINERS`] containers).
 
-use std::sync::atomic::AtomicUsize;
-
 #[cfg(all(test, not(loom)))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(all(test, not(loom)))]
+use std::sync::atomic::AtomicUsize;
 
 #[cfg(all(test, not(loom)))]
 use nexdb_core::Error;
@@ -36,8 +36,6 @@ use nexdb_log::{MutationOp, Record, RowMutation};
 
 #[cfg(all(test, not(loom)))]
 use crate::EngineInner;
-#[cfg(all(test, not(loom), debug_assertions))]
-use crate::authority::put_row;
 #[cfg(all(test, not(loom)))]
 use crate::handover::SyncBuild;
 #[cfg(all(test, not(loom)))]
@@ -62,14 +60,14 @@ mod keep;
 mod maintain;
 mod read;
 mod source;
-mod writer;
+pub(crate) mod writer;
 
 #[cfg(feature = "testing")]
 pub(crate) use check::*;
 pub(crate) use keep::*;
 pub use keep::{RetainedBatch, RetainedValues};
 pub(crate) use maintain::Indexes;
-#[cfg(any(doc, feature = "testing"))]
+#[cfg(any(doc, all(test, not(loom))))]
 pub(crate) use maintain::*;
 pub(crate) use nexdb_index::codes::*;
 pub(crate) use nexdb_index::root::*;
@@ -77,10 +75,6 @@ pub use nexdb_index::shared::*;
 pub(crate) use read::*;
 pub use source::*;
 pub(crate) use writer::*;
-
-fn bump(counter: &AtomicUsize, n: usize) {
-    counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-}
 
 #[cfg(all(test, not(loom)))]
 #[allow(clippy::unwrap_used)]

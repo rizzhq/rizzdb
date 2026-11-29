@@ -13,7 +13,7 @@ use nexdb_base::sync::{Arc, Ordering, RwLock, read};
 use nexdb_index::rep::{Lifecycle, RepControl, Root};
 
 #[cfg(feature = "testing")]
-use super::BatchHook;
+use super::{BatchHook, compare_with_fresh};
 use super::{
     IndexShared, IndexStats, IndexWriter, InstallOutcome, PRUNE_TRIGGER_MIN, PruneCursor, bump,
     install_step, keeps_of, select_batch,
@@ -318,5 +318,46 @@ impl EngineInner {
     pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<IndexShared>> {
         // The map lock is not an ADR 0019 subject: untimed.
         read(&self.indexes).get(&i).cloned()
+    }
+}
+
+impl EngineInner {
+    /// **Test support** (Phase 24b item 6, the crash loop): the attached writer of bitmap
+    /// index `i` equals a fresh build of its table at `visible_ts`: the same number of
+    /// positions, and at each its whole image except `lower` (bitmaps, D, the dirty rows'
+    /// values, latest and unresolved codes by value, the root's row count) and its bit
+    /// counters. Call it with no commit in flight (the build reads the table at `visible_ts`
+    /// before the comparison takes the commit section; a commit between them is reported as a
+    /// moved `visible_ts`), and only where D is exact: with no commit since the recovery (or
+    /// the last full prune), since a commit's D keeps rows a fresh build has clean.
+    ///
+    /// # Errors
+    ///
+    /// What differs, the build's errors, or an index that is not attached.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn check_bitmap_index_fresh(&self, i: IndexId) -> std::result::Result<(), String> {
+        let shared = self.index_state(i).ok_or("no such index")?;
+        let ts = self.visible_ts();
+        let mut fresh = IndexBuild {
+            shared,
+            stats: std::sync::Arc::default(),
+            limit: self.config.test_max_index_codes(),
+        }
+        .build(self, ts)
+        .map_err(|e| format!("fresh build: {e}"))?;
+        let fresh: &mut IndexWriter = fresh
+            .index_writer()
+            .ok_or("an index build is an index writer")?;
+        let mut guard = self.commit_section().ok_or("poisoned")?;
+        if self.visible_ts() != ts {
+            return Err(format!("visible_ts moved from {ts} during the check"));
+        }
+        let writer = guard
+            .sync
+            .get_mut(RepId::Index(i))
+            .and_then(|w| w.index_writer())
+            .ok_or("the index is not attached")?;
+        compare_with_fresh(writer, fresh, i, ts)
     }
 }
