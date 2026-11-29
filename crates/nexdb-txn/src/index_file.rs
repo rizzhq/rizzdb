@@ -170,8 +170,8 @@ pub fn write_index_file(
     write_index_file_buffered(vfs, id, header, root).map(|(file, _)| file)
 }
 
-/// [`write_index_file`], also returning the largest buffer it held (its capacity before each
-/// append; `CheckpointStats::max_buffered`, code review of item 5b, L6).
+/// `write_index_file` (test support), also returning the largest buffer it held (its
+/// capacity before each append; `CheckpointStats::max_buffered`, code review of item 5b, L6).
 pub fn write_index_file_buffered(
     vfs: &dyn Vfs,
     id: FileId,
