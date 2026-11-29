@@ -8,6 +8,34 @@ actually done, and the user decides what only the user can decide.
 Revised on 2026-11-26 after the post-P2 reviews (P2 decision log rows 66–72). The section
 [What P2 taught us](#what-p2-taught-us) lists what went wrong and which rule answers it.
 
+## Prototype mode (in force from 2026-11-29)
+
+Decided by the user on 2026-11-29 (decision-log row 128): NexDB is a prototype, and the
+process below cost more than it found. P3 took two days; its reviews found almost nothing in
+engine code, and most of the time went to proving that moves were moves, to one deep review
+per work item, to a full gate per batch and to records of all three. **Where this section and
+a later one disagree, this section holds.** The later sections stay as the heavier process to
+return to when the code stops being a prototype.
+
+| Topic | Rule |
+| --- | --- |
+| Spec | Short, for a phase that changes behaviour or public API. No review round. None for a mechanical phase |
+| ADR | Only for a decision that would be painful to reverse. Amend by a dated note, as before |
+| Review | One independent review per phase, by a fresh agent, over the code that touches concurrency, durability or recovery. Nothing else is reviewed. No review levels |
+| Defect | The fix and its test in one commit. No recorded proof that the test failed before |
+| Move or split | The compiler and the suite. `check-move.py` and `check-mir.sh` are optional |
+| Before a push | Format, both clippy lines, `scripts/check-disallowed.sh`, the ci profile of the suite |
+| Full checks | Once, at phase close, with a crash campaign. Not per work item or batch |
+| Timing tests | Simulated clock where possible. The 200-run load rule only for a test that has flaked |
+| Phase log | A few lines per work item: what exists, its tests, deviations |
+| Decision log | A row only for a scope cut, an accepted miss, or something the user should know |
+| Phase close | Criteria with verdicts in the spec (or the plan), and a short report to the user |
+| Measurement | Only where a criterion is a measured figure. No before/after report for a refactoring |
+
+Unchanged: the user's checkpoints (below), no deferral of a data-safety, liveness or
+resource-bound defect without the user, a measurement protocol fixed before its data, direct
+commits to `main`, and the suggestion box.
+
 ## Documents
 
 | Kind | Location | Purpose | Lifetime |

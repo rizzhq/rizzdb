@@ -3,7 +3,8 @@
 - Status, architecture as built, invariants, direction: [README.md](README.md)
 - Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md); current milestone:
   [docs/p3-plan.md](docs/p3-plan.md) (consolidation), next: [docs/p4-plan.md](docs/p4-plan.md)
-- How work is done (phase cycle, reviews, definition of done): [docs/development-process.md](docs/development-process.md)
+- How work is done: [docs/development-process.md](docs/development-process.md). **Prototype mode is in force**
+  (its first section): one review per phase, full checks once at phase close, short records.
 - Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`. An accepted
   ADR's body is not rewritten; cuts and changes are dated amendments in the same commit.
 - Phase specs: `docs/specs/` (about 600 lines at most) — template in
@@ -35,7 +36,7 @@ scripts/check-disallowed.sh
 cargo nextest run --workspace --profile ci   # leaves out tests of 10 s or more (.config/nextest.toml)
 ```
 
-Full checks, at a work item's done gate and at phase close (in CI: the hand-started matrix,
+Full checks, at phase close only (prototype mode; in CI: the hand-started matrix,
 `gh workflow run ci.yml`):
 
 ```bash
@@ -57,7 +58,7 @@ NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary
 When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -n`, `shellcheck`,
 `ruff`, `py_compile`).
 
-For a move or split commit (Phase 29b, 29c) both `scripts/check-move.py REV` and
+Optional in prototype mode. For a move or split commit (Phase 29b, 29c) both `scripts/check-move.py REV` and
 `scripts/check-mir.sh REV` (MIR equality before and after, minutes and a few GB of scratch
 space) must pass. A move between crates is checked with `scripts/check-mir.sh REV
 --no-mir-inline --inlined-release-report` (MIR inlining off in release for the verdict,

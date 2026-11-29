@@ -263,6 +263,15 @@ resource-bound defects found here are fixed here or go to the user.
   fix is committed, pinned by SHA-256 like P2's.
 - **Boot image:** the VM's image family is not pinned; the resolved image name is recorded.
 
+### Amendment (2026-11-29, decision row 128; the user's decision; before any measurement data)
+
+- **Cut:** `SeededExecutor` (item 1; ADR 0011 stays "differs from the code"); events other
+  than `TaskFailed`, `TaskRecovered` and `Closed` (item 6); the current-DuckDB column of
+  protocol step 3 (DuckDB with 1 thread and at its default thread count stay).
+- **Reviews and gates (prototype mode):** one independent review over items 1–8 instead of
+  two at `ultra`; no review of item 13; one run of the full checks with a crash campaign at
+  phase close, including the 10-minute unattended run; no gate per batch.
+
 ## Outcome and retro
 
 Filled in at phase close.
