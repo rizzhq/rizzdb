@@ -833,6 +833,238 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `9a3be24`, `aaa4e69`, `8252a32` (preparation), `5c2536f` (I2), `5bb7632` (follow-up),
   `8253825` (CI, README), `a54168f` and this log's commit (docs); local only.
 
+### Item 7 (`nexdb-index`: I3, I4; the closing commit; ADR amendments; the latency report), 2026-11-29
+
+- **Preparation for I3 (no move, no logic change).**
+  - `bd3f1d8`, test-only: the engine tests of `synchronous.rs` and `handover.rs` are the
+    modules `synchronous` and `handover` of a crate-root test module `sync_tests.rs` (the
+    spec's "a `sync_tests.rs` beside `handover.rs`"), with explicit imports for `use super::*`;
+    `EngineInner::restart_after_overflow` is `pub(crate)` (two handover tests call it). Test
+    names change (`synchronous::tests::x` -> `sync_tests::synchronous::x`), counts do not. The
+    engine half of the index-file tests gets a copy of the decode fixture, so that
+    `index_file_tests.rs` moves whole (B18's "the index crate's testing module or a copy,
+    decided then"; the copy goes again in `e48b7b3`).
+  - `fa46e98`, an in-crate split: `check_bitmap_index_fresh` (the engine half of `check.rs`;
+    review of item 3, note 7) to `index/maintain.rs`; `put_row` (`authority.rs`) and `bump`
+    (`index.rs`) to `index/writer.rs`, which calls them. `check-move.py` MOVE with a
+    resolved-path rewrite `nexdb_txn::authority::=nexdb_txn::index::writer::` scoped to
+    `authority.rs` (its kept `pub(crate) use` of `put_row` is otherwise reported as naming a
+    path in the split that its items had outside it); `check-mir.sh` EQUAL as built (12 175
+    items, 1 crate x 4).
+  - `dd50537`, visibility, docs, gates, paths (the commit message lists them): `pub` on what
+    I3 moves and the engine names; `IndexWriter::install_prune` a `testing`-gated wrapper of
+    the private `install_prune_inner`; the test writer family gated on `testing` (B16 deferred
+    it), `pub` and documented, its positional read with a `// slot:` marker; links to engine
+    items and to private writer items code spans; every name the moving files use imported from
+    its defining module, the handover loom model's `use super::*` explicit. Found by two trial
+    moves (their `check-move.py` and `rustdoc` reports drove the list).
+  - `8ca98ed`: `use roaring as _;` in `nexdb-txn`'s library (and `roaring` a normal dependency
+    for it), row 123's pattern in the other direction: the first I3 candidate was NOT EQUAL on
+    8 bodies (`from_loaded`, `image_at`, its closure, `check_rules_at`), only the printing of
+    three `roaring` types, which `nexdb-txn` (naming no `roaring` path since `5bb7632`) printed
+    by definition path and `nexdb-index` prints by re-export path.
+  - `6455a08` (an in-crate split, `check-move.py` MOVE, `check-mir.sh` EQUAL as built, 12 212
+    items), `bb59d19`, `40ac2b9` (test support only): the second and third candidates were
+    NOT EQUAL on 6, then 2 bodies in `test` and `testing`, the promoted `&&str` constants of
+    the test writer's two `assert!(…, "{}", INJECTED_PANIC)` and its hook's `static ONCE`.
+    `check-mir` keys a nested body (a promoted constant, a static, which print their own path)
+    by the parent module's mapping (`nexdb_txn::synchronous` -> `nexdb_index::sync_rep`), not
+    by the module's own (`synchronous::testing` -> `nexdb_index::testing`, which its path map
+    shows and applies to the functions). The module is its own file first (so I3 renames the
+    file); the two messages are formatted from a local (the same text, nothing promoted); the
+    `Once` is `QUIET_ONCE` in `synchronous.rs` beside `INJECTED_PANIC`, whose mapping is the
+    parent rule's. No behaviour changes; the alternative was a tool change, not made.
+- **I3 (`a93268a`).** `nexdb-index` gains `sync_rep` (`synchronous.rs`, with its two loom
+  models), `attach` (`catch_up`, `try_attach`, `Attach`, `drop_subscription`,
+  `FORCED_ATTACH_FACTOR` and the handover's two loom models, from `handover.rs`), `writer` and
+  `writer::prune` (with `put_row`, `bump` and B8's step), `keep`, `source`, `check`,
+  `recovery` (`loaded.rs`), `testing` (the test writer family) and the test module
+  `file_tests` (`index_file_tests.rs`, the 20 decode tests, row 122); `loom` under `cfg(loom)`.
+  `AGENTS.md` and `ci.yml` run the loom command with `-p nexdb-index` in this commit. ADR
+  amendments in this commit (`check-move.py` reads docs beside a move as "other files"): 0016,
+  0022, 0024, 0031, 0035. 48 rewrites (by file and for resolved paths) and one broad one,
+  `nexdb_txn::handover::=nexdb_index::attach::` scoped to `handover.rs` (88 resolved paths:
+  its imports of the attach's three items are otherwise reported as naming items its scope had
+  in `handover`; nothing else in `handover.rs` resolves to a name `attach` holds, and the MIR
+  is equal). `Move-Allow-Pub:` the eight modules and the install step's seven re-exported
+  items.
+- **Follow-ups after I3 (not moves).** `ebd48e7`: `8ca98ed`'s line goes, `roaring` a
+  dev-dependency again (one move too early: I4 needed it, `da9197a`). `e48b7b3`, test-only:
+  one decode fixture, `nexdb_index::testing::fixture` (`testing`-gated, documented), used by
+  the decode tests and the engine half, so `the_decode_fixture_is_the_engines_index_state`
+  pins the very fixture again; `nexdb-txn`'s tests no longer name `roaring`; `count-lines.sh`
+  lists the new test and support files (it had failed since I3 on the moved
+  `index_file_tests.rs`). `544e5a5`: what was `pub` only for the I2–I3 interval is
+  `pub(crate)` (`ValueCodes::limit`, the fields of `LoadedIndex` and `LoadedPosition` with
+  gated accessors for `nexdb-txn`'s file checks, `insert_bit`, `remove_bit`, `persist::decide`,
+  `file::write_index_file_buffered`, `PMap::node_bytes`, `PBitmap::chunk_count`); the
+  `#[allow(unused_imports)]` and `dead_code` allowances of the interval go. `35ab671`: stale
+  comments (review of item 6, F5).
+- **Preparation for I4.** `58731b7`: `FacetPlan::indexes()` (review of item 3, note 7),
+  `BitmapScan::as_request` `pub`; `pub` and docs on the ordered core; the algebra's `Txn` links
+  code spans; the algebra imports from defining modules (two code paths through imports);
+  `txn.rs` imports `ordered_of_table` on its own line. `da9197a`: `use roaring as _;` again (the
+  I4 candidate was NOT EQUAL on 12 bodies, `facet_counts`, `bitmap_scan`, `facet_candidates`
+  in all four configurations, every changed line the `roaring` printing).
+- **I4 (`9ba3834`).** `facets` (the request types and B13's algebra; the two `impl Txn` blocks
+  stay in `facets.rs`) and `ordered` (`IndexDelta` … `IndexKeep`; `ordered_of_table`, the
+  transaction's ordered reads and the gated read probe stay in `ordered.rs`). ADR amendments
+  in this commit: 0024, 0029, 0030, 0032. Resolved-path rewrites of the two split modules
+  scoped to the moved and the staying files (`nexdb_txn::facets::`, `nexdb_txn::ordered::` in
+  `facets.rs`, `ordered.rs`, `lib.rs`). `bffc2b2`: the line goes; `nexdb-txn` no longer
+  depends on `roaring`.
+- **Verdicts** (the `check-mir` runs on `git commit-tree` objects whose trees equal the
+  commits').
+
+  | Commit | `check-move.py` | `check-mir.sh --no-mir-inline` | inlined release |
+  | --- | --- | --- | --- |
+  | `fa46e98` (in-crate) | MOVE | EQUAL as built (12 175 items, 1 x 4; 250 s) | (as built) |
+  | `6455a08` (in-crate) | MOVE | EQUAL as built (12 212 items, 1 x 4; 151 s) | (as built) |
+  | `a93268a` (I3) | MOVE (.rs only; 9 other files) | EQUAL (13 549 items, 2 x 4; 205 s, 4.8 GB removed) | 6, explained below |
+  | `9ba3834` (I4) | MOVE (.rs only; 4 other files) | EQUAL (13 565 items, 2 x 4; 208 s, 5.0 GB removed) | 2, explained below |
+
+  Candidates that failed, kept in the session scratch directory `scratchpad/29c-7/`
+  (`I3-check-mir-c1.txt` 12 differences, `-c2` 6, `-c3` 2; `I4-check-mir-c1.txt` 12; with
+  their patches and candidate revisions).
+- **The inlined-release differences, explained** (from a release-only run with `--keep`, each
+  body compared statement by statement with locals, blocks and allocations renumbered, the moved
+  modules' paths mapped, `let`, `debug`, `scope` and storage lines left out):
+  - I3, `IndexWriter::new::{closure#0}`: the same 14 statements and the one call
+    (`ValueCodes::new`); one 16-byte allocation dump of identical bytes (an empty `BTreeMap`
+    root) instead of two: the class of items 5 and 6.
+  - I3, `LoadedIndexWriter::from_file`: the same calls (`read_index_file`, `file_name`,
+    `from_loaded`); before, as a cross-crate caller of `nexdb_index::file`, it inlined the
+    derived `IndexFileHeader::clone` (field copies and `Vec<PositionHeader>::clone`) and the
+    `map_err` closure (a direct `corrupted` call); now both are calls inside the crate: I2's
+    difference reversed.
+  - I3, `Engine::create`: `Recovered::default()` (derived, now another crate's) is inlined (a
+    `RepStates::default` call, an empty `Vec` and `BTreeMap`; two more allocation dumps of
+    their constants), a call before.
+  - I3, `EngineInner::from_parts`: `SyncReps::new` and `take_retired` (moved, small) are
+    inlined, calls before; with them the inliner also inlines same-crate callees it called
+    before, all unchanged (`Table::note_mutation`, `CatalogSnapshot::default`,
+    `CommitTimes::default`, `RetentionCounters::default`, `CloseState::default`,
+    `AnatomyStats::default`, `EngineConfig::test_inject_rep_panic`, `DurabilityLeader::new`);
+    the other 46 calls are the same, the moved ones by their new path.
+  - I3, `EngineReplay::open` and `recovery::open`: the derived `DerivedReport::default` (now
+    another crate's) inlined, a call before; in `EngineReplay::open` also a closure
+    (`{closure#7}`, with `TableId::eq` and `IndexDef::is_ordered`) inlined; the other calls the
+    same, `nexdb_index::recovery::{load, end_replay, finish_report}` by their new paths.
+  - I4, `facet_counts`: the same 602 statements and 43 calls; one allocation dump of identical
+    bytes fewer.
+  - I4, `Txn::prepare`: the derived `WriteIndexes::default` (now another crate's) inlined, a
+    call before; two more allocation dumps (its empty vectors).
+  The inliner's rule is not confirmed (no rust-src with the pinned toolchain, as before).
+- **Criterion 6.** `cargo test -p nexdb-index` runs 34 tests: the 20 decode-rule tests
+  (`file_tests::`: X1–X11, every truncation and bit flip, the crafted files, the large file)
+  and the 14 unit tests of `pmap`, `pbitmap`, `persist` (13 in the ci profile, which leaves
+  out `pmap::tests::grows_and_drains`).
+- **The loom command.** `RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo
+  test -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib loom_`: 43 tests (4 in
+  `nexdb-index`, 3 in `nexdb-lsm`, 36 in `nexdb-txn`), warning-free, after I3, after I4 and at
+  the end.
+- **Criterion 3.** The residue (`count-lines.sh`'s production count per file): `index/maintain.rs`
+  279 (cap 320), `index/read.rs` 412 (450), `facets.rs` 201 (230), `ordered.rs` **302 (290,
+  12 over)**, `handover.rs` 226 (260); 1 420 of the 1 550 in all; `build.rs` 585 (uncapped).
+  `ordered.rs` is over its cap because it keeps, besides `ordered_of_table` and the
+  transaction's ordered reads, the `testing`-gated index read probe (`set_index_read_probe`,
+  `run_index_read_probe`, about 20 lines), which the cap did not count; reported, not changed.
+  The `grep` for `install_prune`, `apply_mutation`, `settle*`, `keeps_of` and `select_batch`
+  in `nexdb-txn`'s production files finds `index/maintain.rs` only (`select_batch`,
+  `keeps_of`, `install_step`).
+- **Criterion 5.** `git diff 79c9479 HEAD -- crates/nexdb-query crates/nexdb-bench` is empty.
+- **Lines** (`count-lines.sh`). `nexdb-index`: 4 885 production, 314 support, 1 875 test lines
+  (2 069 / 0 / 548 at `f8eb521`); `nexdb-txn`: 16 032 production (18 789). Moved by item 7:
+  about 2 800 production lines (spec estimate 2 150; the facet algebra and the writer were
+  larger than estimated), plus the 314 support lines (the test writer and the decode fixture).
+- **Tests** (ci profile, per crate): `nexdb-index` 33 (13 before), `nexdb-txn` 611 (631
+  before; the 20 decode tests moved); total 1 368 unchanged, 57 skipped, after every commit.
+- **Latency report (criterion 9).** The "after" binary: `9933c0f`, built the same way
+  (`cargo build --release -p nexdb-bench --bin nexdb-experiment`, no features, `testing: off`;
+  sha256 `e54e1796…c436249a`), copied to `scratchpad/29c-after/`; the "before" binary of item 1
+  (`79c9479`, sha256 `57e24175…f1db563f`, unchanged). The protocol of item 1, both binaries back
+  to back, five interleaved rounds (each round: before's three commands, then after's), the
+  same commands and extraction (`run.sh`'s commands in `run2.sh`, `summarize.py`). Run twice
+  (A and B); the host's load average was 1.4–3.1 during both (no other process running; below
+  1 at item 1), so the "before" figures are also higher than item 1's. Median (min–max), µs or
+  ns per mutation:
+
+  | Figure | A before | A after | B before | B after |
+  | --- | --- | --- | --- | --- |
+  | commit-disk A W=1 `commit()` p50 | 177.7 (160.3–182.4) | 188.7 (158.4–212.7) | 202.4 (174.5–228.1) | 204.8 (176.9–263.5) |
+  | commit-disk A W=1 `commit()` p99 | 627.2 (566.9–675.2) | 612.9 (485.7–907.0) | 591.2 (521.0–625.5) | 774.7 (514.9–1 049.3) |
+  | commit-disk A W=1 section hold mean | 5.6 (5.1–6.1) | 6.5 (4.8–6.7) | 6.4 (5.3–7.6) | 6.9 (5.1–9.5) |
+  | commit-disk A W=16 `commit()` p50 | 876.9 (848.3–922.3) | 932.2 (832.6–1 075.7) | 906.1 (868.8–1 035.8) | 987.8 (852.1–1 046.8) |
+  | commit-disk A W=16 `commit()` p99 | 2 518.3 (2 183.7–2 745.9) | 2 491.1 (2 306.9–2 768.3) | 2 421.2 (2 211.7–3 847.3) | 2 466.7 (2 110.3–2 829.8) |
+  | commit-disk A W=16 section hold mean | 18.9 (17.1–20.9) | 20.0 (16.8–22.0) | 18.0 (17.9–20.8) | 21.2 (17.2–21.8) |
+  | commit-disk B (paced) `commit()` p50 | 458.3 (433.3–468.3) | 452.3 (417.3–489.4) | 460.8 (444.1–530.8) | 494.6 (421.3–512.7) |
+  | latency reference, single-row `commit()` p50 | 38.0 (33.1–44.9) | 42.9 (38.2–52.8) | 38.0 (33.1–44.5) | 41.9 (39.7–44.1) |
+  | latency reference, single-row `commit()` p99 | 100.0 (77.5–109.5) | 130.6 (100.0–139.4) | 95.2 (79.9–124.5) | 97.6 (78.3–105.2) |
+  | latency reference, `Commit` hold mean | 13.9 (12.0–16.3) | 15.7 (14.4–20.6) | 14.7 (12.5–23.5) | 15.3 (14.2–19.4) |
+  | latency reference, sync apply (ns per mutation) | 6 720.6 (6 121.2–8 019.8) | 7 242.4 (6 967.6–10 592.4) | 6 743.2 (6 219.6–6 973.5) | 7 101.3 (6 867.1–7 772.4) |
+  | latency lsm+index, single-row `commit()` p50 | 44.3 (40.7–50.8) | 43.6 (42.0–62.3) | 47.5 (42.4–58.5) | 44.2 (42.2–51.4) |
+  | latency lsm+index, single-row `commit()` p99 | 116.8 (103.9–123.2) | 114.7 (95.2–151.8) | 109.2 (82.5–176.8) | 114.6 (86.6–139.2) |
+  | latency lsm+index, `Commit` hold mean | 16.3 (15.0–21.2) | 17.4 (16.4–19.7) | 17.7 (16.3–19.7) | 17.4 (15.6–20.8) |
+  | latency lsm+index, sync apply (ns per mutation) | 6 606.2 (6 098.4–7 659.4) | 7 180.0 (6 076.7–7 980.3) | 6 912.1 (6 384.7–7 429.8) | 7 021.6 (6 786.0–9 349.0) |
+
+  **Reading.** No median differs by more than the runs' own spread (max − min) in both runs;
+  in one run (B) the W=16 section hold mean differs by 3.2 against the before runs' spread of
+  2.9 (the after runs' is 4.6), in A by 1.1 against 3.8: read as noise. Consistent in both
+  runs and within the spread: the reference storage's single-row `commit()` p50 (+13 %, +10 %)
+  and its sync apply per mutation (+8 %, +5 %); the LSM figures move both ways. **Not
+  investigated by changing code:** the spec's step is "the `#[inline]` list", and adding
+  `#[inline]` is performance work outside B17's list that needs a decision (review of item 6,
+  N2). Where to look first, if the coordinator wants it: since I3 the writer's per-row calls
+  into `codes`, `root` and `shared` are local again; on the commit path the engine now calls
+  across the boundary, per record, `SyncReps::apply` (non-generic, not `#[inline]`) and,
+  through it, the writer's apply by dynamic dispatch as before; the read paths' per-row
+  functions of N2 (`LatestValues::{get, set}`, `ValueCodes::{code_of, intern, value}`,
+  `IndexShared::{code_of, row_code}`, `insert_bit`, `remove_bit`, `PBitmap::{insert, remove}`)
+  are now called only inside `nexdb-index` (a `grep` of `nexdb-txn`). Raw outputs: `scratchpad/29c-after/runs`,
+  `runs2`.
+- **Review of item 6, folded in** (the table is in the review log): F1 `8da9065`, F2
+  `adacf76` (and the I3/I4 amendments in the move commits), F3 `62d574f`, F4 and N1 `544e5a5`,
+  F5 `35ab671`, N4 `9933c0f`; F6 in the spec's item 6 row.
+- **Deviations, to be confirmed by the coordinator.**
+  1. `put_row` and `bump` moved to `nexdb_index::writer` (`pub`; the spec does not list them;
+     the writer calls them, the engine keeps `put_row`'s path through `authority`).
+  2. `sync_tests.rs` is a crate-root test module with the modules `synchronous` and
+     `handover`, not a child of `handover.rs`; the engine tests' names change.
+  3. B18's open decision: the decode fixture is one `testing`-gated module of the index crate
+     (`nexdb_index::testing::fixture`), reached through a copy for one commit range
+     (`bd3f1d8`..`e48b7b3`).
+  4. `IndexWriter::install_prune` (called by staying tests) is a `testing`-gated `pub` wrapper,
+     not production `pub(crate)` as the spec's B17 note lists.
+  5. Preparation commits the spec does not name: `8ca98ed`, `da9197a` (row 123's pattern, the
+     other direction) and `6455a08`, `bb59d19`, `40ac2b9` (the nested-body path mapping of
+     `check-mir`; the last two change test support code without behaviour change: a local for
+     two panic messages, `QUIET_ONCE` beside `INJECTED_PANIC` in `sync_rep.rs`).
+  6. Rewrites of resolved paths scoped to a whole staying file (`nexdb_txn::authority::` in
+     `authority.rs` at `fa46e98`, `nexdb_txn::handover::` in `handover.rs` at I3,
+     `nexdb_txn::{facets, ordered}::` in `facets.rs`, `ordered.rs`, `lib.rs` at I4), each
+     reported by `check-move.py` and covered by an EQUAL `check-mir`.
+  7. `write_index_file_buffered` and `insert_bit` are `pub(crate)` (the spec's lists make the
+     first production `pub` and the second the gated bit mutator; no caller outside the crate
+     remains, review of item 6, F4); `position_mut` stays `pub` as listed.
+  8. `ordered.rs` is 12 lines over its cap (criterion 3, above).
+  9. The latency runs' host load (above); the protocol itself was run unchanged.
+  10. F3 of the review of item 6 as unit checks on literal MIR lines, not fixtures (the log of
+      `62d574f` says why).
+- **Noticed, not changed.** `tests::wait_until_covered_times_out_on_sim_clock` (`lib_tests.rs`)
+  hung once for 24 minutes in a ci run under load (30 reruns pass in 0.03 s); probably: if the waiter
+  thread starts only after the test's 20 ms sleep and its clock advance, its deadline is taken
+  from the advanced clock and nothing advances it again; `docs/suggestions.md`.
+- **Item 7 status: `Implemented`.** Commits `bd3f1d8`, `fa46e98`, `dd50537`, `8ca98ed`,
+  `6455a08`, `bb59d19`, `40ac2b9` (I3 preparation), `a93268a` (I3), `ebd48e7`, `e48b7b3`,
+  `544e5a5`, `35ab671` (after I3), `58731b7`, `da9197a` (I4 preparation), `9ba3834` (I4),
+  `bffc2b2`, `9933c0f` (closing), `8da9065`, `adacf76`, `62d574f` (review of item 6) and this
+  log's commit; local only. Before each code commit the per-push checks (ci profile 1 368
+  passed, 57 skipped; the one hang above, rerun); after I3, after I4 and at the end also both
+  documentation builds, `scripts/check-bench-plain.sh` (11 commands, `testing: off`), `cargo
+  check -p nexdb-index --all-targets` (no warning) and the loom command. Not run: the full
+  checks of the done gate (the batch's own: the full nextest, the release differentials, the
+  tiny and column configurations, the crash campaign).
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
@@ -992,3 +1224,30 @@ Decisions after item 6's first attempt (row 122): `check-mir` takes a nested clo
 (`8e5dd87`); the decode tests move with I3 and criterion 6 is checked at item 7;
 `representations_load_after_crash` resolves the category index by name (it failed for
 `NEXDB_SEED=11835445646767657356`, before and after this phase's commits).
+
+Review of item 6 (`ultra`, an independent agent, 2026-11-29, at `f8eb521`): no blocking or
+major finding; six minor findings and four notes, each folded into item 7 as a non-move
+commit. **The reviewer's verification, summarised:** `check-move.py` MOVE and `check-mir.sh
+--no-mir-inline --inlined-release-report` EQUAL on its own runs of `1f56176` and `5c2536f`
+(13 497 items each; the 2 and 3 inlined-release differences re-explained from untruncated
+bodies); as-built `check-mir` on every non-move code commit (EQUAL except the test-only
+`c85ce84` and `aaa4e69`, whose differences are the ones their messages name, and `5bb7632`,
+N3); the engine's public API not widened (the diff of `nexdb-query` and `nexdb-bench` empty,
+the generated docs); every planted dependency edge, hidden name and hidden call flagged by
+`check-disallowed.sh`; the test lists equal by name (14 tests to `nexdb-index`, 33 renamed);
+the full nextest, the loom command (43) and both documentation builds pass. Not run by the
+reviewer: the tiny and column configurations, the release differentials, the crash campaign.
+To be confirmed by the coordinator's decision-log row 124.
+
+| Finding | Severity | Disposition | Fixing commit |
+| --- | --- | --- | --- |
+| F1. The slot rule of `check-disallowed.sh` did not scan `crates/nexdb-index/src` since I2 (a planted `&row.values()[0]` in `shared.rs` passed) | Minor (lint) | Fixed before any further move: the fourth directory; the planted read is flagged (exit 1), reverted; `check-scripts.sh` passes | `8da9065` |
+| F2. I2 moved code of ADR 0016 (`rep`) and ADR 0022 (`file`, `persist`) without the dated amendments due in that commit | Minor (process) | Fixed: the two amendments, saying they follow `5c2536f`; the amendments of I3 and I4 are in the move commits (`check-move.py` reads docs files beside a move) | `adacf76`; `a93268a`, `9ba3834` |
+| F3. The negative self-test `nested_closure_of_other_crate_changed` differs by callee path, so it does not test the nested-closure rule | Minor (tool test) | Fixed without changing the rule: three unit checks on literal MIR lines (a fixture cannot print another crate's closure offline, nor a non-closure segment after `{closure#N}`): a workspace crate's nested path erased, another crate's and one with a non-closure segment kept; each fails against its mutant of the rule | `62d574f` |
+| F4. `persist::decide` and `file::write_index_file_buffered` `pub` but used only inside the crate; also `PMap::node_bytes`, `PBitmap::chunk_count` | Minor | Fixed: all four `pub(crate)`; a doc link of `decide_capture` to `decide` a code span | `544e5a5` |
+| F5. Stale comments: `repr.rs` ("defined in `root.rs`"), `pbitmap.rs` (`index_file::…`), `rep.rs` (a doc on a private `use`) | Minor (docs) | Fixed, with the same kind in `sync_rep.rs`, `recovery.rs` and the engine's index-file tests | `35ab671` |
+| F6. `8e5dd87` and `f8eb521` lack the `Work-Item` trailer; the spec's item 6 row omits `bfd85ea`, `48b76fe`, `8e5dd87`, `f8eb521` | Minor (process) | History not rewritten: the four commits are in the spec's row; the two missing trailers are noted here; item 7's commits carry `Work-Item: phase-29c/7` | this log's commit |
+| N1. `ValueCodes::limit` and the `pub` fields of `LoadedIndex`, `LoadedPosition` are interim surface | Note | Fixed at I3's follow-up: `pub(crate)`, with `testing`-gated read accessors for `nexdb-txn`'s file checks (the spec's "through accessors") | `544e5a5` |
+| N2. Non-generic per-row functions across the crate boundary without `#[inline]` | Note | Reported with the latency figures (item 7's notes); no `#[inline]` added (performance work, a decision) | none |
+| N3. An as-built `check-mir` run on `5bb7632` reports 31 differing bodies (6 dev, 14 release, 11 testing), not the trial's 23; all only the three `roaring` paths | Note | Recorded here | none |
+| N4. Doc links to `IndexWriter` and `LoadedIndexWriter` were made code spans for I2 | Note | Restored where the target is public (`codes.rs`, `file.rs`); spans kept for the crate-private `tables_bytes`, `VALUE_PAGE` and the gated `write_index_file` | `9933c0f` |
