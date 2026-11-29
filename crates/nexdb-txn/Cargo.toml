@@ -31,7 +31,6 @@ nexdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
-roaring.workspace = true
 stats_alloc = "0.1"
 
 # Phase 29b (M4, step Q3): the integration tests' reference model, outside the loom build. The

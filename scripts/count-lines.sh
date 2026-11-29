@@ -48,13 +48,13 @@ test_files=(
   crates/nexdb-lsm/src/colblock/tests.rs
   crates/nexdb-lsm/src/encoding/tests.rs
   crates/nexdb-query/src/exec_kernel_tests.rs
+  crates/nexdb-index/src/file_tests.rs
   crates/nexdb-txn/src/checkpoint_capture_tests.rs
   crates/nexdb-txn/src/close_loom.rs
   crates/nexdb-txn/src/close_tests.rs
   crates/nexdb-txn/src/index/loom_tests.rs
   crates/nexdb-txn/src/index/tests.rs
   crates/nexdb-txn/src/index_file_engine_tests.rs
-  crates/nexdb-txn/src/index_file_tests.rs
   crates/nexdb-txn/src/lib_tests.rs
   crates/nexdb-txn/src/loom_read_guard/index.rs
   crates/nexdb-txn/src/loom_read_guard/mod.rs
@@ -66,6 +66,8 @@ test_files=(
 )
 
 support_files=(
+  crates/nexdb-index/src/testing.rs
+  crates/nexdb-index/src/testing/fixture.rs
   crates/nexdb-log/src/state.rs
   crates/nexdb-log/src/testing.rs
   crates/nexdb-log/src/testing/full_state.rs
