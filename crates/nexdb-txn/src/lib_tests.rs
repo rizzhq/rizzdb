@@ -159,7 +159,12 @@ fn wait_until_covered_times_out_on_sim_clock() {
             !done.load(Ordering::Acquire),
             "real time does not time it out"
         );
-        clock.advance(std::time::Duration::from_secs(3601));
+        // The waiter takes its deadline from the clock when it starts: on a loaded host that
+        // can be after a first advance, so advance until it returns (not once).
+        while !waiter.is_finished() {
+            clock.advance(std::time::Duration::from_secs(3601));
+            std::thread::yield_now();
+        }
         assert!(!waiter.join().unwrap(), "timed out");
     });
 }
