@@ -1,9 +1,23 @@
 //! Secondary indexes of NexDB, below the engine (`nexdb-txn`; ADR 0041 decisions 2 and 3):
-//! the persistent structures ([`pmap`], [`pbitmap`]), the published roots and the
-//! representation contract ([`rep`]), an index's root, value codes and shared state
-//! ([`root`], [`codes`], [`shared`]), the index file ([`mod@file`]) and the checkpoint decisions
-//! for persisted representations ([`persist`]). It names no engine type and does not depend
-//! on `nexdb-lsm`; only `nexdb-txn` depends on it (`scripts/check-disallowed.sh`).
+//!
+//! - the persistent structures of bitmap indexes ([`pmap`], [`pbitmap`]);
+//! - the published roots and the representation contract ([`rep`]);
+//! - the synchronous framework ([`sync_rep`]: `SyncWriter`, `SyncReps` and the apply under
+//!   `catch_unwind`, `SyncStats`) and the handover's catch-up and attach ([`attach`]);
+//! - the bitmap index: its root, value codes and shared state ([`root`], [`codes`],
+//!   [`shared`]), its writer with the prune install step ([`writer`]), keep sets ([`keep`])
+//!   and the row-source contract the engine implements ([`source`]);
+//! - the index file ([`mod@file`]), the checkpoint decisions for persisted representations
+//!   ([`persist`]) and their loading at recovery ([`recovery`]);
+//! - the facet request types and their set algebra ([`facets`]);
+//! - the ordered-index key encoding, bookkeeping and deltas ([`ordered`]);
+//! - gated images and rule checks ([`check`]) and test support (`testing`, behind the
+//!   `testing` feature).
+//!
+//! It names no engine type and does not depend on `nexdb-lsm`; only `nexdb-txn` depends on it
+//! (`scripts/check-disallowed.sh`). The engine keeps the glue (ADR 0041 decision 4): the prune
+//! pass, the handover state machine, the transaction's index and facet reads and the online
+//! ordered-index build.
 
 pub mod attach;
 pub mod check;
@@ -21,9 +35,7 @@ pub mod root;
 pub mod shared;
 pub mod source;
 pub mod sync_rep;
-/// A test-only representation: per commit, the `(commit_ts, row sequence)` of every mutation
-/// of one table, in the order applied (Phase 11 spec, item 5a's test-only `SyncWriter`).
-/// Phase 29c (I3): behind the `testing` feature, as the index crate's `testing` module.
+/// **Test support**: the test writer and the decode fixture (the module's own doc).
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod writer;
