@@ -1,3 +1,5 @@
+pub mod fixture;
+
 use std::collections::BTreeMap;
 
 use nexdb_core::{Row, TableId, Timestamp, Value};
