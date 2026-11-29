@@ -164,9 +164,10 @@ moved to an `impl` with other bounds, a constant pattern that becomes a binding,
 that resolves through another trait after the move (`check-move.py` does not resolve method
 calls), changed text beside a `file!()` location (ASCII, and non-ASCII in a `&str`) and a
 changed `include!` file; a `panic_fmt` call printed through `std::rt` after a move out of a
-crate that names `core` is EQUAL, a `panic_display` call is not. Three unit checks run the
-nested-closure rule on literal MIR lines (review of Phase 29c item 6, F3): a workspace crate's
-nested closure path is erased, another crate's and one with a non-closure segment after a
+crate that names `core` is EQUAL, a `panic_display` call is not. Four unit checks run the
+nested-closure rule on literal MIR lines (review of Phase 29c item 6, F3; item 7, F10): a
+workspace crate's nested closure path is erased (three levels), another crate's (also with a
+workspace crate's name as a later segment) and one with a non-closure segment after a
 `{closure#N}` stay as printed. The moved and split cases
 carry `file!()`, `line!()` and `module_path!()` strings in assertions. It also checks the command line: `--configs ,` and a
 `--work` inside the checkout are refused (the caller's `target/` stays), a relative `--work`
@@ -1928,9 +1929,10 @@ def _closure_rule_checks():
     """Review of Phase 29c item 6, F3: the nested-closure rule decided on literal MIR lines (no
     fixture can print a closure of a crate outside the workspace offline, or a closure path
     with a segment after a `{closure#N}` that is not a closure). Each case runs `Side.pre` on
-    two lines and compares: a workspace crate's nested closure path is erased (equal), another
-    crate's stays as printed (two such paths that differ stay different), and so does a path
-    with a non-closure segment after `{closure#0}`."""
+    two lines and compares: a workspace crate's nested closure path is erased (equal; three
+    levels on one side), another crate's stays as printed (two such paths that differ stay
+    different), even when a later segment is a workspace crate's name, and so does a path with
+    a non-closure segment after `{closure#0}`."""
     side = Side.__new__(Side)
     side.counts, side._headers, side.workspace = Counter(), {}, {"demo", "zeta"}
 
@@ -1941,7 +1943,7 @@ def _closure_rule_checks():
 
     cases = [
         ("closure_rule_workspace_nested_erased", True,
-         "{closure@zeta::pairs::{closure#0}::{closure#0}}",
+         "{closure@zeta::pairs::{closure#0}::{closure#0}::{closure#2}}",
          "{closure@demo::b::pairs::{closure#0}::{closure#1}}"),
         ("closure_rule_outside_workspace_kept", False,
          "{closure@regex::Regex::new::{closure#0}::{closure#0}}",
@@ -1949,6 +1951,9 @@ def _closure_rule_checks():
         ("closure_rule_non_closure_segment_kept", False,
          "{closure@zeta::f::{closure#0}::g::{closure#0}}",
          "{closure@zeta::f::{closure#0}::h::{closure#0}}"),
+        ("closure_rule_workspace_name_not_first_kept", False,
+         "{closure@regex::zeta::f::{closure#0}::{closure#0}}",
+         "{closure@regex::zeta::f::{closure#0}::{closure#1}}"),
     ]
     out = []
     for name, equal, a, b in cases:
