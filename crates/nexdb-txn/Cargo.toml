@@ -12,9 +12,6 @@ nexdb-core.workspace = true
 nexdb-index.workspace = true
 nexdb-log.workspace = true
 nexdb-lsm.workspace = true
-# Phase 29c item 7: named by the library across the I3 move (`lib.rs`); a dev-dependency
-# again in the commit after it.
-roaring.workspace = true
 
 # Phase 29a (criterion 4): the loom models drive the loom switch (`nexdb_base::sync`), and the
 # dev-dependency on itself below builds the plain library under `--cfg loom` too.
@@ -34,6 +31,7 @@ nexdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+roaring.workspace = true
 stats_alloc = "0.1"
 
 # Phase 29b (M4, step Q3): the integration tests' reference model, outside the loom build. The
