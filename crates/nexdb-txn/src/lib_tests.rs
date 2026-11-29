@@ -159,11 +159,30 @@ fn wait_until_covered_times_out_on_sim_clock() {
             !done.load(Ordering::Acquire),
             "real time does not time it out"
         );
-        // The waiter takes its deadline from the clock when it starts: on a loaded host that
-        // can be after a first advance, so advance until it returns (not once).
-        while !waiter.is_finished() {
-            clock.advance(std::time::Duration::from_secs(3601));
-            std::thread::yield_now();
+        // The waiter takes its deadline from the clock when it starts, before or (on a loaded
+        // host) after the first advance: one more advance past the timeout ends the wait in
+        // either case, so at most two are needed (review of item 7, F5).
+        let finishes = || {
+            // Up to 5 s of real time for the waiter to see the clock and return.
+            for _ in 0..5_000 {
+                if waiter.is_finished() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            waiter.is_finished()
+        };
+        let past_timeout = std::time::Duration::from_secs(3601);
+        clock.advance(past_timeout);
+        if !finishes() {
+            clock.advance(past_timeout);
+            finishes();
+        }
+        if !waiter.is_finished() {
+            // Release the waiter so that the scope can join it, then fail (not hang).
+            clock.advance(std::time::Duration::from_secs(u64::from(u32::MAX)));
+            let _ = waiter.join();
+            panic!("the wait did not end after two advances past its timeout");
         }
         assert!(!waiter.join().unwrap(), "timed out");
     });
