@@ -1107,3 +1107,9 @@ mod sync_tests;
 
 #[cfg(all(test, not(loom)))]
 mod index_file_engine_tests;
+
+// Phase 29c item 7 (the pattern of decision log row 123): keeps rustc's printing of `roaring`
+// types stable across the I3 move, which takes functions that name them from this crate (which
+// names no `roaring` path since `5bb7632`) into `nexdb-index` (which does); removed in the
+// commit right after it.
+use roaring as _;
