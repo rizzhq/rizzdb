@@ -41,7 +41,7 @@ use nexdb_log::files::{
 };
 use roaring::RoaringBitmap;
 
-use crate::index::IndexRoot;
+use crate::index::root::IndexRoot;
 use nexdb_index::pbitmap::PBitmap;
 
 /// Body bytes read per slice (as 13a's table reader).
