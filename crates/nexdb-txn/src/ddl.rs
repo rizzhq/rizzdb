@@ -536,6 +536,7 @@ impl EngineInner {
         #[cfg(feature = "testing")]
         {
             let hook = self
+                .hooks
                 .create_index_hook
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

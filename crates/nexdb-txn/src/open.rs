@@ -223,11 +223,15 @@ impl EngineInner {
             manifest: std::sync::Mutex::new(checkpointer),
             vfs,
             #[cfg(feature = "testing")]
-            checkpoint_hook: std::sync::Mutex::new(None),
-            #[cfg(feature = "testing")]
-            checkpoint_step_probe: std::sync::Mutex::new(None),
-            #[cfg(feature = "testing")]
-            index_read_probe: std::sync::Mutex::new(None),
+            hooks: crate::Hooks {
+                checkpoint_hook: std::sync::Mutex::new(None),
+                checkpoint_step_probe: std::sync::Mutex::new(None),
+                index_read_probe: std::sync::Mutex::new(None),
+                build_hook: std::sync::Mutex::new(None),
+                create_index_hook: std::sync::Mutex::new(None),
+                backup_hook: std::sync::Mutex::new(None),
+                capture_probe: CaptureProbeCell::default(),
+            },
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
             assigned_ts: AtomicU64::new(visible),
@@ -248,18 +252,10 @@ impl EngineInner {
             storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
             builds: std::sync::Mutex::default(),
             build_failures: std::sync::Mutex::default(),
-            #[cfg(feature = "testing")]
-            build_hook: std::sync::Mutex::new(None),
-            #[cfg(feature = "testing")]
-            create_index_hook: std::sync::Mutex::new(None),
-            #[cfg(feature = "testing")]
-            backup_hook: std::sync::Mutex::new(None),
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             capture_steps: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(feature = "testing")]
-            capture_probe: CaptureProbeCell::default(),
             _clock_wake: clock_wake,
             close: crate::close::CloseState::default(),
             dir_lock: None,
