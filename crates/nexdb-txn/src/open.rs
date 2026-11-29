@@ -14,7 +14,7 @@ use crate::reference::RefAuthority;
 use crate::{CaptureProbeCell, testing};
 use crate::{
     CommitSection, EngineConfig, EngineInner, RepId, RetentionCounters, RowStorage,
-    SnapshotRegistry, Table, anatomy, conflict, index, loaded, locks, lsm, persist, synchronous,
+    SnapshotRegistry, Table, anatomy, conflict, index, loaded, locks, lsm, synchronous,
 };
 use nexdb_base::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 
@@ -182,7 +182,7 @@ impl EngineInner {
         let mut sync = synchronous::SyncReps::new(inject_rep_panic);
         for (mut writer, persisted) in attach {
             let control = writer.control();
-            control.persist.set(persist::PersistState {
+            control.persist.set(crate::persist::PersistState {
                 epoch: control.epoch(),
                 ..persisted
             });

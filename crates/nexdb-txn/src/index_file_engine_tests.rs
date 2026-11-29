@@ -8,15 +8,19 @@
 
 use std::collections::BTreeMap;
 
-use nexdb_core::{ColumnDef, Row, RowId, TableDefInput};
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableDefInput,
+    Timestamp, Value,
+};
 use nexdb_log::SimVfs;
+use nexdb_log::files::{FileId, FileRef};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use super::tests::{Craft, INDEXES, SLOTS, T, bitmap, names, valid};
-use super::*;
 use crate::index::{IndexWriter, LoadedIndexWriter, SettlePath, WriterImage, exact_root};
+use crate::index_file::*;
+use crate::index_file_tests::{Craft, INDEXES, SLOTS, T, bitmap, names, valid};
 use crate::repr::RepId;
 use crate::{Engine, EngineConfig, ReadTxn};
 
@@ -569,7 +573,10 @@ fn test_engine() -> Engine {
 fn the_decode_fixture_is_the_engines_index_state() {
     let e = test_engine();
     for (i, _, _) in INDEXES {
-        let (engine, fixture) = (e.index_state(i).unwrap(), super::tests::shared(i));
+        let (engine, fixture) = (
+            e.index_state(i).unwrap(),
+            crate::index_file_tests::shared(i),
+        );
         assert_eq!(engine.def, fixture.def, "{i:?}");
         assert_eq!(engine.defaults, fixture.defaults, "{i:?}");
         assert_eq!(engine.positions, fixture.positions, "{i:?}");

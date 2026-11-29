@@ -13,9 +13,7 @@ use nexdb_log::{Checkpointer, Vfs};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
 use crate::persist::{CapturedRep, RepCapture};
-use crate::{
-    EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotRegistry, anatomy, locks, persist,
-};
+use crate::{EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotRegistry, anatomy, locks};
 #[cfg(feature = "testing")]
 use crate::{SnapshotPin, Subscription};
 use nexdb_base::locks::ranked;
@@ -30,7 +28,7 @@ pub(crate) enum CheckpointKind {
     /// `Engine::checkpoint_flushing`: every changed attached representation is written.
     Flushing,
     /// A stalled committer's help checkpoint (ADR 0014 amendment 12): no representation file
-    /// is written ([`persist::decide_capture`]).
+    /// is written ([`crate::persist::decide_capture`]).
     Help,
 }
 
@@ -256,7 +254,7 @@ impl EngineInner {
             .bitmap_indexes()
             .map(|(&i, (def, _))| (RepId::Index(i), def.table))
             .map(|(rep, table)| {
-                let key = persist::rep_key(rep);
+                let key = crate::persist::rep_key(rep);
                 // Decide first; only a `Write` takes the root (code review of item 5a, L2).
                 let attached = section.sync.get(rep).filter(|w| w.persists()).map(|w| {
                     let control = w.control();
@@ -269,12 +267,12 @@ impl EngineInner {
                         key,
                         decision: RepCapture::RebuildRequired,
                         epoch: 0,
-                        persisted: persist::PersistState::default(),
+                        persisted: crate::persist::PersistState::default(),
                         persist: None,
                     };
                 };
                 let persisted = handle.load();
-                let inputs = persist::Inputs {
+                let inputs = crate::persist::Inputs {
                     epoch,
                     persisted,
                     last_mut: store.last_mutation(table),
@@ -283,15 +281,15 @@ impl EngineInner {
                     checkpoint_wal_bytes: self.config.lsm.checkpoint_wal_bytes,
                     help: kind == CheckpointKind::Help,
                 };
-                let decision = match persist::decide_capture(&inputs) {
-                    persist::Decided::Write => RepCapture::Write(
+                let decision = match crate::persist::decide_capture(&inputs) {
+                    crate::persist::Decided::Write => RepCapture::Write(
                         writer
                             .persist_root()
                             .expect("a writer that persists has a root"),
                     ),
-                    persist::Decided::Raise => RepCapture::Raise,
-                    persist::Decided::Keep => RepCapture::Keep,
-                    persist::Decided::RebuildRequired => RepCapture::RebuildRequired,
+                    crate::persist::Decided::Raise => RepCapture::Raise,
+                    crate::persist::Decided::Keep => RepCapture::Keep,
+                    crate::persist::Decided::RebuildRequired => RepCapture::RebuildRequired,
                 };
                 CapturedRep {
                     key,
@@ -322,9 +320,9 @@ impl EngineInner {
         ))
     }
 
-    /// A representation's [`persist::RepPersist`] (the map locks are leaves; taken after the
-    /// commit section).
-    fn rep_persist(&self, key: RepKey) -> Option<std::sync::Arc<persist::RepPersist>> {
+    /// A representation's [`crate::persist::RepPersist`] (the map locks are leaves; taken
+    /// after the commit section).
+    fn rep_persist(&self, key: RepKey) -> Option<std::sync::Arc<crate::persist::RepPersist>> {
         let RepKey::Index(i) = key;
         self.index_state(i).map(|s| s.rep.control().persist.clone())
     }
@@ -564,7 +562,7 @@ fn install_capture(
             let id = files.allocate(r.key.file_kind())?;
             files.before_read();
             let (file, buffered) =
-                persist::write_rep_file(files.vfs(), id, r.key, &capture.header, root)?;
+                crate::persist::write_rep_file(files.vfs(), id, r.key, &capture.header, root)?;
             files.note_buffered(buffered);
             written.insert(r.key, file);
         }
@@ -675,7 +673,7 @@ fn install_capture(
         let installed = manifest.current().derived.get(&r.key).copied();
         match (&r.decision, installed) {
             (RepCapture::Write(_), Some(DerivedState::Persisted(e))) => {
-                handle.set(persist::PersistState {
+                handle.set(crate::persist::PersistState {
                     replay_from: c,
                     file_bytes: e.file.len,
                     replay_wal: wal_now,
@@ -683,7 +681,7 @@ fn install_capture(
                 });
             }
             (RepCapture::Raise, Some(DerivedState::Persisted(_))) => {
-                handle.set(persist::PersistState {
+                handle.set(crate::persist::PersistState {
                     replay_from: c,
                     replay_wal: wal_now,
                     epoch: r.epoch,
