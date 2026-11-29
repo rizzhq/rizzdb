@@ -1,5 +1,5 @@
 //! **Test support** (Phase 30a item 15): the ordered-index read probe, behind the `testing`
-//! feature (Phase 29c item 7: apart from `ordered.rs`, whose residue cap it is not part of).
+//! feature.
 
 #[cfg(feature = "testing")]
 impl crate::EngineInner {

@@ -12,7 +12,9 @@
 #   joined until its `[` and `]` balance, counted with string literals and `//` comments
 #   stripped (so a bracket inside a string is not counted).
 # - support: the files in `support_files`, which Phase 29a gates behind the `testing` feature.
-#   They are listed from the start, so gating them moves nothing between classes.
+#   They are listed from the start, so gating them moves nothing between classes; a file split
+#   out later from a counted file, holding only `testing`-gated code, is listed in its commit
+#   (Phase 29c, review of item 7, F4: `ordered/probe.rs`).
 # - production: everything else.
 #
 # Only files tracked by git (`git ls-files`) are counted, from the working tree; untracked files
@@ -73,6 +75,7 @@ support_files=(
   crates/nexdb-log/src/testing/full_state.rs
   crates/nexdb-lsm/src/colscan/merge_all.rs
   crates/nexdb-txn/src/columnar.rs
+  crates/nexdb-txn/src/ordered/probe.rs
   crates/nexdb-txn/src/testing.rs
 )
 
