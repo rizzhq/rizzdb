@@ -1,12 +1,7 @@
 # Development Process
 
-NexDB is a prototype built by coding agents under delegation. The process is one fast mode:
-write the code, test it, review what is risky once, and tell the user what happened. If
-quality suffers, a rule is added here for the cause that was found; nothing is added in
-advance.
-
-Rewritten on 2026-11-29 (decision-log rows 128 and 129). The earlier, heavier process is in
-the git history.
+NexDB is a prototype built by coding agents under delegation: write the code, test it, review
+what is risky once, and tell the user what happened.
 
 ## Delegation and the user's checkpoints
 
