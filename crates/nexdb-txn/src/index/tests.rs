@@ -328,7 +328,7 @@ fn per_row_prune_matches_p0_dirty_set() {
                 }
             }
         }
-        let st = &e.index_stats;
+        let st = &e.reps.index_stats;
         kept += st.bits_kept_for_older.load(StdRelaxed);
         skipped += st.prune_rows_skipped.load(StdRelaxed);
     }
@@ -371,7 +371,7 @@ fn a_row_changed_after_its_keep_set_is_skipped() {
         )
     });
     assert_eq!(done.codes, 0, "skipped: no code handled");
-    assert_eq!(e.index_stats.prune_rows_skipped.load(StdRelaxed), 1);
+    assert_eq!(e.reps.index_stats.prune_rows_skipped.load(StdRelaxed), 1);
     with_writer(&e, |w| {
         assert!(w.root().positions[0].dirty.contains(seqs[0]), "still dirty");
         for cat in 0..3 {
@@ -494,7 +494,7 @@ fn hot_row(work_batch: usize, values: i64, companions: bool) -> u64 {
     check_superset(&e, e.visible_ts());
     drop(pin);
     let horizon = e.horizons().version;
-    let installs_before = e.sync_stats.prune_installs.load(StdRelaxed);
+    let installs_before = e.reps.sync_stats.prune_installs.load(StdRelaxed);
     let mut installs = 0;
     let s = shared(&e);
     prune_pass(&e, horizon, || {
@@ -511,7 +511,7 @@ fn hot_row(work_batch: usize, values: i64, companions: bool) -> u64 {
         drop(root);
         assert!(check_superset(&e, e.visible_ts()));
     });
-    let st = &e.sync_stats;
+    let st = &e.reps.sync_stats;
     assert_eq!(
         st.prune_installs.load(StdRelaxed) - installs_before,
         installs
@@ -581,7 +581,7 @@ fn exhausted_value_codes_disconnect_the_index() {
     assert!(caught.is_ok(), "the commit succeeds");
     assert!(!e.poisoned());
     assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
-    assert_eq!(e.index_stats.disconnects.load(StdRelaxed), 1);
+    assert_eq!(e.reps.index_stats.disconnects.load(StdRelaxed), 1);
     assert_eq!(
         e.begin()
             .get_by_pk(T, &[Value::Int64(9)])
@@ -639,7 +639,7 @@ fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
         e.gc(); // publishes the version horizon, skips the busy index
     };
     gc_without_the_index(&e);
-    assert_eq!(e.index_stats.prunes_busy.load(StdRelaxed), 1);
+    assert_eq!(e.reps.index_stats.prunes_busy.load(StdRelaxed), 1);
     assert_eq!(
         e.snapshots.version_horizon.load(Ordering::Acquire),
         held.snapshot().read_ts.get()
@@ -664,10 +664,10 @@ fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
     // Below the trigger: no pass.
     update(&e, 0..100, 2);
     gc_without_the_index(&e);
-    let passes = e.index_stats.size_prunes.load(StdRelaxed);
+    let passes = e.reps.index_stats.size_prunes.load(StdRelaxed);
     e.maintain_storage();
     assert_eq!(e.maintain(), crate::Step::Idle);
-    assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), passes);
+    assert_eq!(e.reps.index_stats.size_prunes.load(StdRelaxed), passes);
     assert_eq!(dirty(&e), 100);
 }
 
@@ -1000,7 +1000,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
     let mut pins: Vec<crate::Txn<'_>> = Vec::new();
     let (mut one_named, mut both, mut checked_pins, mut pruned) = (0, 0, 0, 0);
     for _ in 0..200 {
-        let applies0 = e.index_stats.apply_commits.load(StdRelaxed);
+        let applies0 = e.reps.index_stats.apply_commits.load(StdRelaxed);
         let mut tx = e.begin();
         let mut keys: Vec<i64> = (0..rng.random_range(1..=3))
             .map(|_| rng.random_range(0..24_i64))
@@ -1063,7 +1063,7 @@ fn two_position_history(storage: crate::RowStorage, seed: u64) {
         }
         let ts = tx.commit().unwrap().unwrap();
         assert_eq!(
-            e.index_stats.apply_commits.load(StdRelaxed) - applies0,
+            e.reps.index_stats.apply_commits.load(StdRelaxed) - applies0,
             1,
             "{storage:?} seed {seed}: one apply per commit"
         );
@@ -1241,9 +1241,12 @@ fn prunes_run_per_position_with_their_own_trigger() {
         while t.gc.prune(horizon, 2).more {}
     }
     e.snapshots.version_horizon.store(horizon.get(), StdRelaxed);
-    let size_prunes = e.index_stats.size_prunes.load(StdRelaxed);
+    let size_prunes = e.reps.index_stats.size_prunes.load(StdRelaxed);
     assert!(e.maintain_index(&shared(&e)));
-    assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), size_prunes + 1);
+    assert_eq!(
+        e.reps.index_stats.size_prunes.load(StdRelaxed),
+        size_prunes + 1
+    );
     assert_eq!(
         lens(&e),
         [3, 0],
@@ -1318,24 +1321,27 @@ fn seven_positions_one_scan_one_apply_and_the_patch_rule() {
         tx.insert(T, row(k, 50 * k, k % 10)).unwrap();
         tx.commit().unwrap();
     }
-    let read0 = e.index_stats.build_rows_read.load(StdRelaxed);
+    let read0 = e.reps.index_stats.build_rows_read.load(StdRelaxed);
     e.create_bitmap_index("facets", T, &positions).unwrap();
     attach(&e);
     assert_eq!(
-        e.index_stats.build_rows_read.load(StdRelaxed) - read0,
+        e.reps.index_stats.build_rows_read.load(StdRelaxed) - read0,
         40,
         "one build scan for seven positions"
     );
     check_writer(&e);
     // Key 1's price crosses (50 → 250: band 0 → 2) under a pin: D_price holds it.
     let pin = e.begin_read_only();
-    let applies0 = e.index_stats.apply_commits.load(StdRelaxed);
+    let applies0 = e.reps.index_stats.apply_commits.load(StdRelaxed);
     let mut tx = e.begin();
     let (rid, _) = tx.get_by_pk(T, &[Value::Int64(1)]).unwrap().unwrap();
     tx.update_columns(T, rid, &[(ColumnId::new(6), Value::Int64(250))])
         .unwrap();
     tx.commit().unwrap();
-    assert_eq!(e.index_stats.apply_commits.load(StdRelaxed) - applies0, 1);
+    assert_eq!(
+        e.reps.index_stats.apply_commits.load(StdRelaxed) - applies0,
+        1
+    );
     let seq = rid.sequence;
     let at_price = |e: &Engine| {
         with_writer(e, |w| {
@@ -1472,7 +1478,7 @@ fn two_positions_replay_and_settle_equal_a_fresh_build() {
     let build = |e: &Engine, at: Timestamp| {
         let mut w = IndexBuild {
             shared: shared(e),
-            stats: e.index_stats.clone(),
+            stats: e.reps.index_stats.clone(),
             limit: u32::MAX - 1,
         }
         .build(e, at)
@@ -1480,7 +1486,7 @@ fn two_positions_replay_and_settle_equal_a_fresh_build() {
         let w: &mut IndexWriter = w.index_writer().unwrap();
         std::mem::replace(
             w,
-            IndexWriter::for_tests(shared(e), e.index_stats.clone(), T, 1, at),
+            IndexWriter::for_tests(shared(e), e.reps.index_stats.clone(), T, 1, at),
         )
     };
     let tb = e.visible_ts();
@@ -1627,30 +1633,30 @@ fn a_handover_build_equals_a_replay_of_the_whole_log() {
         let tb = e.visible_ts();
         let live = e.begin_read_only().scan(T).unwrap().len();
         let (builds, rows_read) = (
-            e.index_stats.builds.load(Ordering::Relaxed),
-            e.index_stats.build_rows_read.load(Ordering::Relaxed),
+            e.reps.index_stats.builds.load(Ordering::Relaxed),
+            e.reps.index_stats.build_rows_read.load(Ordering::Relaxed),
         );
         let mut built = IndexBuild {
             shared: shared(&e),
-            stats: e.index_stats.clone(),
+            stats: e.reps.index_stats.clone(),
             limit: u32::MAX - 1,
         }
         .build(&e, tb)
         .unwrap();
         let built: &mut IndexWriter = built.index_writer().unwrap();
         assert_eq!(
-            e.index_stats.builds.load(Ordering::Relaxed),
+            e.reps.index_stats.builds.load(Ordering::Relaxed),
             builds + 1,
             "{storage:?}"
         );
         assert_eq!(
-            e.index_stats.build_rows_read.load(Ordering::Relaxed),
+            e.reps.index_stats.build_rows_read.load(Ordering::Relaxed),
             rows_read + live,
             "{storage:?}: one row read per live row"
         );
         let mut replayed = IndexWriter::for_tests(
             shared(&e),
-            e.index_stats.clone(),
+            e.reps.index_stats.clone(),
             T,
             u32::MAX - 1,
             Timestamp::ZERO,
@@ -2194,7 +2200,7 @@ fn the_install_step_leaves_the_old_root_in_the_set() {
         PruneCursor::default(),
         8,
         &e.locks,
-        &e.sync_stats,
+        &e.reps.sync_stats,
     );
     let InstallOutcome::Installed { done, .. } = outcome else {
         panic!("installed: {outcome:?}");
@@ -2227,7 +2233,7 @@ fn a_rebuild_before_the_install_skips_it() {
             e.request_rebuild(I);
         })),
     );
-    let installs = e.sync_stats.prune_installs.load(StdRelaxed);
+    let installs = e.reps.sync_stats.prune_installs.load(StdRelaxed);
     let mut between = 0;
     let pruned = {
         let horizon = e.visible_ts();
@@ -2242,9 +2248,9 @@ fn a_rebuild_before_the_install_skips_it() {
         1,
         "one batch, then the pass returned"
     );
-    assert_eq!(e.index_stats.prunes_skipped.load(StdRelaxed), 1);
+    assert_eq!(e.reps.index_stats.prunes_skipped.load(StdRelaxed), 1);
     assert_eq!(between, 0, "no install");
-    assert_eq!(e.sync_stats.prune_installs.load(StdRelaxed), installs);
+    assert_eq!(e.reps.sync_stats.prune_installs.load(StdRelaxed), installs);
     assert_eq!(shared(&e).prune_installs[0].load(StdRelaxed), 0);
     assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Registered));
     e.set_index_prune_hook(I, None);
@@ -2290,12 +2296,12 @@ fn the_keep_set_read_walks_at_most_work_batch_versions() {
             }
         })),
     );
-    let pruned_bits = e.index_stats.bits_pruned.load(StdRelaxed);
+    let pruned_bits = e.reps.index_stats.bits_pruned.load(StdRelaxed);
     assert!(e.prune_index(&shared(&e), horizon, &mut || {}));
     e.set_index_prune_hook(I, None);
     assert_eq!(once.load(StdRelaxed), 1);
     assert_eq!(
-        e.index_stats.bits_pruned.load(StdRelaxed) - pruned_bits,
+        e.reps.index_stats.bits_pruned.load(StdRelaxed) - pruned_bits,
         1,
         "only the first row was examined"
     );
@@ -2340,7 +2346,7 @@ fn a_read_error_ends_an_index_prune_pass() {
     assert!(dirty >= 1);
     faults.fail_reads(true);
     prune_pass(&e, e.visible_ts(), || {});
-    assert_eq!(e.index_stats.prune_read_errors.load(StdRelaxed), 1);
+    assert_eq!(e.reps.index_stats.prune_read_errors.load(StdRelaxed), 1);
     assert_eq!(e.index_dirty_len(I), Some(dirty), "nothing installed");
     assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Attached));
     e.gc();
@@ -2365,7 +2371,7 @@ fn a_panic_in_a_prune_install_disconnects_the_index() {
     assert!(!e.poisoned());
     assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
     assert!(matches!(&*shared(&e).rep.root.load(&e.locks), Root::Empty));
-    assert_eq!(e.sync_stats.disconnects.load(StdRelaxed), 1);
+    assert_eq!(e.reps.sync_stats.disconnects.load(StdRelaxed), 1);
     // Review of item 2, finding 2: the step retired the writer, so the next commit applies to
     // no writer of the index and its root stays empty.
     assert!(
@@ -2499,7 +2505,7 @@ fn panic_injection_disconnects_and_rebuilds_the_index() {
     assert_eq!(tx.facet_counts(I).unwrap(), tx.facets_by_scan(I).unwrap());
     drop(tx);
     check_writer(&e);
-    assert_eq!(e.index_stats.builds.load(StdRelaxed), 2);
+    assert_eq!(e.reps.index_stats.builds.load(StdRelaxed), 2);
 }
 
 /// Phase 11 exit criterion 2 (index): a reader holding an index root does not delay 10 000
@@ -2533,7 +2539,7 @@ fn a_parked_reader_does_not_delay_commits_or_prunes() {
     }
     e.gc();
     assert!(
-        e.sync_stats.prune_installs.load(StdRelaxed) > 0,
+        e.reps.sync_stats.prune_installs.load(StdRelaxed) > 0,
         "prunes installed"
     );
     let now: Vec<(Value, u64)> = parked
@@ -2768,8 +2774,8 @@ fn prune_installs_under_saturation() {
             }
         }));
     }
-    let skipped = e.index_stats.prune_rows_skipped.load(StdRelaxed);
-    let installs = e.sync_stats.prune_installs.load(StdRelaxed);
+    let skipped = e.reps.index_stats.prune_rows_skipped.load(StdRelaxed);
+    let installs = e.reps.sync_stats.prune_installs.load(StdRelaxed);
     phase(
         "first prune install",
         Box::new(|| {
@@ -2780,14 +2786,14 @@ fn prune_installs_under_saturation() {
             while e.visible_ts() == seen && started.elapsed() < HANG {
                 std::thread::yield_now();
             }
-            e.sync_stats.prune_installs.load(StdRelaxed) > installs
+            e.reps.sync_stats.prune_installs.load(StdRelaxed) > installs
         }),
     );
     done.store(true, StdRelaxed);
     for w in writers {
         w.join().unwrap();
     }
-    let st = &e.sync_stats;
+    let st = &e.reps.sync_stats;
     let stat = |c: &std::sync::atomic::AtomicU64| c.load(StdRelaxed);
     eprintln!(
         "rounds {rounds:?}; attaches {}, attach retries {}, forced attaches {} (max {} \
@@ -2799,7 +2805,7 @@ fn prune_installs_under_saturation() {
         stat(&st.max_forced_attach_mutations),
         stat(&st.priority_waits),
         stat(&st.prune_installs),
-        e.index_stats.prune_rows_skipped.load(StdRelaxed) - skipped,
+        e.reps.index_stats.prune_rows_skipped.load(StdRelaxed) - skipped,
         started.elapsed(),
     );
     assert!(stat(&st.attaches) >= 2, "both indexes attached");

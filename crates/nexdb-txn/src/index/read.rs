@@ -267,7 +267,7 @@ impl Txn<'_> {
         rechecked: usize,
         false_positives: usize,
     ) {
-        let stats = &self.engine.index_stats;
+        let stats = &self.engine.reps.index_stats;
         stats.index_scans.fetch_add(1, Ordering::Relaxed);
         stats.candidates.fetch_add(candidates, Ordering::Relaxed);
         stats.rechecked.fetch_add(rechecked, Ordering::Relaxed);
@@ -366,6 +366,7 @@ impl Txn<'_> {
             });
         }
         self.engine
+            .reps
             .index_stats
             .store_fetches
             .fetch_add(1, Ordering::Relaxed);

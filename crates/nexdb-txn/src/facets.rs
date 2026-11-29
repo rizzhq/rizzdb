@@ -134,6 +134,7 @@ impl Txn<'_> {
             }
             roots.insert(*i, self.index_capture(def, wait)?);
             self.engine
+                .reps
                 .index_stats
                 .facet_root_captures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -232,6 +233,7 @@ impl Txn<'_> {
         for (i, def) in plan.indexes() {
             let root = self.index_capture(def, false).ok()?;
             self.engine
+                .reps
                 .index_stats
                 .estimate_captures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

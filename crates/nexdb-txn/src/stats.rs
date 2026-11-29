@@ -13,7 +13,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn reset_maxima(&self) {
         self.locks.reset_maxima();
-        self.sync_stats.reset_maxima();
+        self.reps.sync_stats.reset_maxima();
     }
 
     /// **Measurement only:** the commit-section anatomy of the window since the previous call
@@ -75,7 +75,7 @@ impl EngineInner {
 
     /// Run-wide counters of the synchronous framework (Phase 11).
     pub fn sync_stats(&self) -> &SyncStats {
-        &self.sync_stats
+        &self.reps.sync_stats
     }
 
     /// **Test only:** the table's last-mutation timestamp (Phase 14: the checkpoint capture's

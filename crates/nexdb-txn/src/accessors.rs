@@ -169,7 +169,7 @@ impl EngineInner {
 
     /// Run-wide index counters.
     pub fn index_stats(&self) -> &IndexStats {
-        &self.index_stats
+        &self.reps.index_stats
     }
 
     /// Begins a read-write transaction at the current snapshot (ADR 0017).
