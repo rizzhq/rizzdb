@@ -277,4 +277,29 @@ resource-bound defects found here are fixed here or go to the user.
 
 ## Outcome and retro
 
-Filled in at phase close.
+Closed 2026-11-29. Local checks only (GitHub Actions is refused for billing).
+
+| Criterion | Verdict |
+| --- | --- |
+| 1 Unattended default configuration | Met: `the_default_configuration_runs_unattended` (scaled-down sizes, real files); a 600 s local e-shop on the unchanged default: steady, 41 flushes, 40 compactions, 2 checkpoints, 588 GC passes, WAL retained ≤ 64 MiB. |
+| 2 Background failure as a typed error | Met for flush, compaction, checkpoint, spare; GC cannot fail; a task panic is `Error::TaskPanicked` (new variant, review D2). |
+| 3 No polling | Met (`an_idle_engine_steps_only_at_the_tick`, loom `loom_pool_wake_is_never_lost_without_the_tick`). |
+| 4 Close | Met with one clarification: after `close` no compaction *output* is orphaned; a reopen's scan still removes the finished compaction's retired inputs, which are deleted at the next checkpoint's cleanup by design. The parenthesis "removes nothing" is therefore not literally true. |
+| 5 Harness | Met. |
+| 6 Scripts | Met (items 9–12). |
+| 7 Close measurement | Done: one launch, `p3-close-1`, 3 h 32 min, about $1; [results](../experiments/phase-30b-results.md). Protocol deviations: e-shop 240 s (row 130), so closed-loop windows hold one checkpoint and half-load windows none ("not steady"); no current-DuckDB column (row 128). |
+
+Review: one independent review over the pool, wake points, background errors, close/settle and
+30a item 12's `try_attach`; three defects (one Major: a stale checkpoint error outlived a
+successful checkpoint), all fixed with tests (`b400a51`, `d97f8cd`, `73717d5`). Full checks and
+the crash campaign (seeds 3900–3949, 300/300) passed on `73717d5`.
+
+Accepted deviations: `SeededExecutor` kept although cut (built before the cut); two wakes beyond
+the list (`rebuild_index` wakes the index task, a stalling committer wakes the table's storage
+task); with a caller's `Maintenance::Executor` a failed step retries at the tick, not at its
+backoff end; the two interleavings of review D1 are fixed by reasoning, without a deterministic
+test.
+
+Regressions against P2 (reported, not tuned; no gate missed): half-load checkout p99 4.789 ms
+against 4.514 ms; equal-work ratio at 100 commits/s 4.451 against 4.159 (one seed). Commits/s
+are 1 568 against 1 341 and half-load p99.9 is 9.6 ms against 86.1 ms.
