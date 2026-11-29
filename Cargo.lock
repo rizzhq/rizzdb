@@ -325,6 +325,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexdb-index"
+version = "0.0.0"
+dependencies = [
+ "nexdb-seed",
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "roaring",
+]
+
+[[package]]
 name = "nexdb-log"
 version = "0.0.0"
 dependencies = [
@@ -398,6 +409,7 @@ dependencies = [
  "loom",
  "nexdb-base",
  "nexdb-core",
+ "nexdb-index",
  "nexdb-log",
  "nexdb-lsm",
  "nexdb-model",
