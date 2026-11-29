@@ -605,7 +605,7 @@ mod tests {
 
     use super::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use super::*;
-    use crate::root::Lifecycle;
+    use crate::root::{Lifecycle, Root};
     use crate::{Engine, EngineConfig, EngineInner};
     use nexdb_base::locks::in_commit_section;
 
@@ -770,10 +770,7 @@ mod tests {
         assert_eq!(failing.rebuilds(), 1);
         assert!(failing.covered(&e.locks, ts).is_err());
         assert!(failing.covered(&e.locks, before).is_err(), "empty root");
-        assert!(matches!(
-            &*failing.root.load(&e.locks),
-            crate::root::Root::Empty
-        ));
+        assert!(matches!(&*failing.root.load(&e.locks), Root::Empty));
         assert_eq!(
             reader.at(before),
             vec![(before, 0)],

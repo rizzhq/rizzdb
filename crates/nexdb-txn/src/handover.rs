@@ -542,6 +542,7 @@ mod tests {
     use super::testing::LogBuild;
     use super::*;
     use crate::clock::{Clock, SimClock};
+    use crate::root::Root;
     use crate::synchronous::testing::quiet_injected_panics;
     use crate::{Engine, EngineConfig};
 
@@ -1110,10 +1111,7 @@ mod tests {
         assert_eq!(e.handover_step(&b), Step::Progress);
         assert!(!e.poisoned());
         assert_eq!(b.shared.lifecycle(), Lifecycle::Disconnected);
-        assert!(matches!(
-            &*b.shared.root.load(&e.locks),
-            crate::root::Root::Empty
-        ));
+        assert!(matches!(&*b.shared.root.load(&e.locks), Root::Empty));
         assert!(b.shared.covered(&e.locks, e.visible_ts()).is_err());
         assert_eq!(b.shared.rebuilds(), 1);
         let s = e.sync_stats();
