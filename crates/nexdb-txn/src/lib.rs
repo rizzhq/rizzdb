@@ -461,24 +461,14 @@ pub struct EngineInner {
     pub(crate) wal_spare: Option<nexdb_log::wal::SpareMaker>,
     /// The durability leader and the sync-point cell (`LockClass::Durability`).
     pub(crate) leader: pipeline::DurabilityLeader<nexdb_log::wal::SyncPoint>,
-    /// The highest conflict horizon GC published; commits prune the recent-change table up to
-    /// it (ADR 0017). GC never takes the commit mutex.
-    pub(crate) conflict_horizon: AtomicU64,
-    /// The version horizon GC last pruned the authorities at (`fetch_max` after the prune,
-    /// Release); representation tasks load it fresh for their own prunes (Phase 11 spec, GC).
-    pub(crate) version_horizon: AtomicU64,
+    /// The snapshot registry, the GC horizons and mutex, the transaction ids (`Snapshots`).
+    pub(crate) snapshots: Snapshots,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
     pub(crate) catalog: nexdb_base::cell::RootCell<CatalogSnapshot>,
     /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
-    pub(crate) registry: Arc<SnapshotRegistry>,
-    /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
-    /// index lock at a time).
-    gc: std::sync::Mutex<()>,
-    retention: RetentionCounters,
-    next_txn_id: AtomicU64,
     /// What the recovery that opened the engine found and did (default after `create`).
     recovery: RecoveryReport,
     /// What the LSM authorities share (directory, retire queue, block cache).
@@ -496,6 +486,22 @@ pub struct EngineInner {
     /// session or transaction drops: another process cannot open the directory while a stale
     /// transaction still reads its files.
     dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
+}
+
+/// [`EngineInner`]'s snapshots, GC and retention (Phase 29c, criterion 7).
+struct Snapshots {
+    /// The highest conflict horizon GC published; commits prune the recent-change table up to
+    /// it (ADR 0017). GC never takes the commit mutex.
+    pub(crate) conflict_horizon: AtomicU64,
+    /// The version horizon GC last pruned the authorities at (`fetch_max` after the prune,
+    /// Release); representation tasks load it fresh for their own prunes (Phase 11 spec, GC).
+    pub(crate) version_horizon: AtomicU64,
+    pub(crate) registry: Arc<SnapshotRegistry>,
+    /// Serializes `gc()` (lock order: GC mutex, then one registry, authority or
+    /// index lock at a time).
+    gc: std::sync::Mutex<()>,
+    retention: RetentionCounters,
+    next_txn_id: AtomicU64,
 }
 
 /// [`EngineInner`]'s checkpoint state (Phase 29c, criterion 7).

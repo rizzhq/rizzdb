@@ -382,6 +382,7 @@ impl<'e> Txn<'e> {
                 .saturating_since(self.pin.created());
             if age > self.engine.config.pin_policy.read_write_limit {
                 self.engine
+                    .snapshots
                     .registry
                     .exclude(&self.pin, &self.engine.visible_ts);
                 return self.pin.check_live();
@@ -1754,7 +1755,7 @@ impl<'e> Txn<'e> {
         );
         prune_then_check_liveness(
             &mut section.conflicts,
-            &engine.conflict_horizon,
+            &engine.snapshots.conflict_horizon,
             budget,
             || self.enter(),
         )?;

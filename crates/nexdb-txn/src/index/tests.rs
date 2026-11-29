@@ -641,7 +641,7 @@ fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
     gc_without_the_index(&e);
     assert_eq!(e.index_stats.prunes_busy.load(StdRelaxed), 1);
     assert_eq!(
-        e.version_horizon.load(Ordering::Acquire),
+        e.snapshots.version_horizon.load(Ordering::Acquire),
         held.snapshot().read_ts.get()
     );
     // Only the 100 rows changed at or below the held horizon are prunable.
@@ -1240,7 +1240,7 @@ fn prunes_run_per_position_with_their_own_trigger() {
     for t in e.tables() {
         while t.gc.prune(horizon, 2).more {}
     }
-    e.version_horizon.store(horizon.get(), StdRelaxed);
+    e.snapshots.version_horizon.store(horizon.get(), StdRelaxed);
     let size_prunes = e.index_stats.size_prunes.load(StdRelaxed);
     assert!(e.maintain_index(&shared(&e)));
     assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), size_prunes + 1);

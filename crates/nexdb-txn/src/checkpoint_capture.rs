@@ -236,7 +236,7 @@ impl EngineInner {
             "the history follows the catalog"
         );
         let pin = SnapshotRegistry::pin_current(
-            &self.registry,
+            &self.snapshots.registry,
             &self.visible_ts,
             PinKind::Maintenance(MaintenancePurpose::Checkpoint),
             &*self.config.clock,
@@ -396,7 +396,7 @@ impl EngineInner {
         }
         let header = section.durable.meta().clone();
         let pin = SnapshotRegistry::pin_current(
-            &self.registry,
+            &self.snapshots.registry,
             &self.visible_ts,
             PinKind::Maintenance(purpose),
             &*self.config.clock,

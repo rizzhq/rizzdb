@@ -42,6 +42,7 @@ impl EngineInner {
         // Serialized: concurrent callers wait (Phase 10 spec, "GC, retention budget").
         let _rank = ranked(locks::rank::GC);
         let _gc = self
+            .snapshots
             .gc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -56,7 +57,7 @@ impl EngineInner {
             if retained <= policy.retention_budget.bytes(self.live_bytes()) {
                 break;
             }
-            match self.registry.revoke_horizon_holder(
+            match self.snapshots.registry.revoke_horizon_holder(
                 &self.visible_ts,
                 now,
                 policy.read_only_guarantee,
@@ -64,7 +65,8 @@ impl EngineInner {
                 Revocation::Revoked { .. } => {}
                 Revocation::HolderProtected => {
                     over_budget = true;
-                    self.retention
+                    self.snapshots
+                        .retention
                         .over_budget_passes
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     break;
@@ -73,11 +75,12 @@ impl EngineInner {
             }
             horizons = self.horizons();
         }
-        self.retention
+        self.snapshots
+            .retention
             .over_budget
             .store(over_budget, std::sync::atomic::Ordering::Relaxed);
         // 3. Publish the conflict horizon; commits prune the recent-change table up to it.
-        self.conflict_horizon.fetch_max(
+        self.snapshots.conflict_horizon.fetch_max(
             horizons.conflict.get(),
             std::sync::atomic::Ordering::Release,
         );
@@ -98,7 +101,8 @@ impl EngineInner {
                 }
             }
         }
-        self.version_horizon
+        self.snapshots
+            .version_horizon
             .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
         self.prune_indexes(horizon);
         stats
@@ -119,9 +123,9 @@ impl EngineInner {
 
     /// Retention metrics now (ADR 0017).
     pub fn retention(&self) -> RetentionStats {
-        let horizons = self.registry.current_horizons(&self.visible_ts);
+        let horizons = self.snapshots.registry.current_horizons(&self.visible_ts);
         let live_bytes = self.live_bytes();
-        let (expirations, revocations) = self.registry.exclusions();
+        let (expirations, revocations) = self.snapshots.registry.exclusions();
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         RetentionStats {
             horizons,
@@ -129,9 +133,9 @@ impl EngineInner {
             retained_bytes: self.retained_bytes(horizons),
             live_bytes,
             budget: self.config.pin_policy.retention_budget.bytes(live_bytes),
-            over_budget: self.retention.over_budget.load(relaxed),
+            over_budget: self.snapshots.retention.over_budget.load(relaxed),
             revocations,
-            over_budget_passes: self.retention.over_budget_passes.load(relaxed),
+            over_budget_passes: self.snapshots.retention.over_budget_passes.load(relaxed),
             expirations,
         }
     }

@@ -47,7 +47,7 @@ impl EngineInner {
             return Err(Error::Poisoned);
         };
         let pin = SnapshotRegistry::pin_current(
-            &self.registry,
+            &self.snapshots.registry,
             &self.visible_ts,
             PinKind::Maintenance(MaintenancePurpose::Build),
             &*self.config.clock,
@@ -188,7 +188,7 @@ impl EngineInner {
     /// at or above the version horizon.
     pub fn read_at(&self, ts: Timestamp) -> Result<ReadTxn<'_>> {
         let pin = SnapshotRegistry::pin_at(
-            &self.registry,
+            &self.snapshots.registry,
             ts,
             &self.visible_ts,
             PinKind::ReadOnly,
@@ -200,19 +200,19 @@ impl EngineInner {
     /// A read-write transaction's pin at the current snapshot and its id.
     fn read_write_pin(&self) -> (SnapshotPin, TxnId) {
         let pin = SnapshotRegistry::pin_current(
-            &self.registry,
+            &self.snapshots.registry,
             &self.visible_ts,
             PinKind::ReadWrite,
             &*self.config.clock,
         );
-        let txn_id = TxnId::new(self.next_txn_id.fetch_add(1, Ordering::Relaxed));
+        let txn_id = TxnId::new(self.snapshots.next_txn_id.fetch_add(1, Ordering::Relaxed));
         (pin, txn_id)
     }
 
     /// A read-only transaction's pin at the current snapshot.
     fn read_only_pin(&self) -> SnapshotPin {
         SnapshotRegistry::pin_current(
-            &self.registry,
+            &self.snapshots.registry,
             &self.visible_ts,
             PinKind::ReadOnly,
             &*self.config.clock,
@@ -221,7 +221,7 @@ impl EngineInner {
 
     /// Both GC horizons, computed now (ADR 0017).
     pub fn horizons(&self) -> Horizons {
-        self.registry.horizons(
+        self.snapshots.registry.horizons(
             &self.visible_ts,
             self.clock().now(),
             self.config.pin_policy.read_write_limit,
@@ -235,7 +235,7 @@ impl EngineInner {
 
     /// The oldest pin age and the pin count per kind and maintenance purpose (ADR 0017).
     pub fn pin_ages(&self) -> PinAges {
-        self.registry.ages(self.clock().now())
+        self.snapshots.registry.ages(self.clock().now())
     }
 
     /// The coverage of a table: `[lower, visible_ts]` (ADR 0024 decision 3: a table no commit
@@ -258,7 +258,7 @@ impl EngineInner {
     /// Number of pinned snapshots.
     #[cfg(feature = "testing")]
     pub fn pin_count(&self) -> usize {
-        self.registry.pin_count()
+        self.snapshots.registry.pin_count()
     }
 
     /// Heap of every attached index (Phase 14 spec, "Out": representations are resident,

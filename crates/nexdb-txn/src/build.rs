@@ -369,7 +369,7 @@ impl EngineInner {
         match std::mem::replace(&mut job.phase, Phase::Start) {
             Phase::Start => {
                 let pin = SnapshotRegistry::pin_current(
-                    &self.registry,
+                    &self.snapshots.registry,
                     &self.visible_ts,
                     PinKind::Maintenance(MaintenancePurpose::Build),
                     self.clock(),
@@ -552,7 +552,7 @@ impl EngineInner {
                         return Ok(Advance::Waiting);
                     }
                     None => SnapshotRegistry::pin_current(
-                        &self.registry,
+                        &self.snapshots.registry,
                         &self.visible_ts,
                         PinKind::Maintenance(MaintenancePurpose::Build),
                         self.clock(),
