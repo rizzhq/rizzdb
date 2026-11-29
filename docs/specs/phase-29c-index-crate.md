@@ -375,4 +375,51 @@ does not depend on ADR 0041 and may close after the rest. Stop rules for the coo
 
 ## Outcome and retro
 
-Filled in at phase close.
+Closed on 2026-11-29 (decision-log row 127). **Every claim rests on local checks only**
+(GitHub Actions still refuses jobs for billing).
+
+| Criterion | Verdict | Verified by |
+| --- | --- | --- |
+| 1 `nexdb-base` exists | Met | Moves `ba829e8`, `472a290` (MOVE, EQUAL with MIR inlining off); the dependency lint; review of items 4–5 |
+| 2 `nexdb-index` exists, names no engine type, no `nexdb-lsm` | Met | Moves I1–I4 (`1f56176`, `5c2536f`, `a93268a`, `9ba3834`), each MOVE and EQUAL; the dependency lint (79 edges); reviews of items 6 and 7, which planted edges and saw them flagged |
+| 3 The residue is the closed list, within its caps | Met | `index/maintain.rs` 279 of 320, `index/read.rs` 413 of 450, `facets.rs` 203 of 230, `ordered.rs` 284 of 290 (its `testing`-gated probe is a support file, row 126), `handover.rs` within 260: under 1 420 of 1 550; the `grep` finds `index/maintain.rs` only |
+| 4 No behaviour change beyond the named cuts | Met | The final gate (log, "Phase close"); every move commit passes `check-move.py`; seven independent reviews reverted or mutated each cut against its pins |
+| 5 The engine's public API is unchanged | Met | `git diff 79c9479 HEAD -- crates/nexdb-query crates/nexdb-bench` is empty; two methods that had become public were narrowed in the review of item 7 (F1) |
+| 6 The index crate tests its own file format | Met | `cargo test -p nexdb-index`: 34 tests, 20 of them the decode-rule tests (moved at I3, row 122) |
+| 7 `EngineInner`'s fields are grouped | Met | 9 top-level fields and 7 groups (6 without `testing`), `dir_lock` last; review of item 8 by a path-normalised diff. `Hooks` has seven members, not five (row 126) |
+| 8 `SyncWriter::as_any_mut` is gone | Met | `grep -rn as_any_mut crates/` is empty |
+| 9 Commit latency is reported before and after | **Met as a report; one figure not resolved** | Log: runs A–D and, on the final commit, E and F. No median outside its run's spread; the apply cost per mutation is above "before" in seven of eight runs (+2 to +16 %) |
+
+**What differed from the design.**
+
+- **The line count rose, as the user accepted (row 116):** production 58 422 → 58 979
+  (+557; the spec estimated about +700). `nexdb-txn` went from 21 289 to 16 124 production
+  lines; `nexdb-base` holds 804 and `nexdb-index` 4 918.
+- **Two moves were not equal as built, for reasons outside the moved code.** `check-mir`
+  read a closure inside a closure of another crate as a changed path (fixed in the tool with
+  self-tests, row 122); rustc prints a dependency's types differently once no library code of
+  the crate names it (a named use kept across the move, row 123). No verdict was waived.
+- **Criterion 6 was verified at item 7, not item 6:** the decode tests need the writer, which
+  moved at I3 (row 122).
+- **Twelve `#[inline]` attributes were added after the moves** (row 125), after four runs
+  with the reference `commit()` p50 above "before". Item 8 and the review fixes came after
+  that measurement, so the protocol was run again on the final commit.
+- **The spec's lists of what is `pub` in `nexdb-index` were wrong in both directions**
+  (row 126): 29 items were wider than any user, and two constructors listed as test-only are
+  called by recovery.
+- **Three tests were defective, none through 29c:** a fixed index id (row 122), a sim-clock
+  wait that could hang (rows 125, 126), and two device-halting suites with a 60 s stall
+  timeout (row 126 (d): 5 of 240 runs took minutes).
+
+**Retro.**
+
+- **Did CI run?** No.
+- **Did any required review not happen?** No. Items 1–7 at `ultra`, item 8 at `high`, each
+  by a fresh agent in its own clone. No review found a behaviour change in a move. The major
+  findings were two lint evasions (items 4–5) and, in items 1–3, tests that did not pin their
+  cut.
+- **Estimates against actuals.** Production +557 against about +700. Item 7 moved about
+  2 800 lines against 2 150 estimated. The phase took 122 commits.
+- **Suggestion box:** 27 entries from this phase; see the phase-close report.
+- **Not resolved, carried as a suggestion for P4:** the apply cost per mutation after the
+  moves, and whether the release profile should use LTO.

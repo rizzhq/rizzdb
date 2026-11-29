@@ -1505,3 +1505,56 @@ design. Not a change of 29c: the first seed takes 540 s at `79c9479` too. Fixed 
 `engine_recovers_after_crash_to_a_model_state`, which had the same setup; the five seeds pass
 in 0.3 to 0.5 s.
 
+## Phase close (2026-11-29, coordinator; row 127)
+
+**Full checks on `32f44c6`** (one run in a separate worktree, `--no-fail-fast`, the commands
+of `AGENTS.md` with `nexdb-base` and `nexdb-index` among the single-crate checks and
+`-p nexdb-index` in the loom command): format, both clippy runs, the lint script, the whole
+suite (1 424 of 1 424, 1 skipped), doctest, the release differentials (114 of 114), release
+clippy, loom (43: 4 + 3 + 36, warning-free), both documentation builds,
+`check-bench-plain.sh`, the tiny-LSM run (1 424 of 1 424), the column-primary run (1 424 of
+1 424), the six single-crate checks, the script lint (shellcheck run) and a crash campaign
+(seeds 3800–3849, 300 of 300) passed. The host's load average was 0.5–4.3 during the run.
+
+**Latency report on the final commit (criterion 9).** The tables above stop at `2c2dde7`,
+before item 8 and the review fixes, so the protocol was run again, unchanged (`run2.sh`,
+`summarize.py`; five interleaved rounds, smoke scales), with the "before" binary (`79c9479`,
+sha256 `57e24175…`) and a binary of `32f44c6` built the same way (sha256 `62967af5…`), twice
+(E and F), after the gate, with nothing else running (load average 0.4 at the start of E,
+1.4–1.8 during the runs, which the measurement itself produces on 4 cores). Median
+(min–max):
+
+| Figure | E before | E final | F before | F final |
+| --- | --- | --- | --- | --- |
+| commit-disk A W=1 commit p50 (µs) | 194.4 (186.0–203.2) | 180.2 (178.4–203.4) | 195.0 (142.2–221.3) | 194.8 (179.1–211.6) |
+| commit-disk A W=1 commit p99 (µs) | 652.3 (502.1–868.4) | 531.9 (509.2–567.4) | 635.4 (409.9–697.6) | 590.9 (550.5–627.5) |
+| commit-disk A W=1 section mean (µs) | 5.4 (5.0–6.4) | 6.0 (5.6–7.1) | 6.0 (4.3–8.0) | 5.9 (5.6–7.0) |
+| commit-disk A W=16 commit p50 (µs) | 948.0 (896.6–958.8) | 916.7 (819.9–956.0) | 914.4 (857.2–980.7) | 887.3 (841.0–965.0) |
+| commit-disk A W=16 commit p99 (µs) | 2 395.4 (2 081.0–2 877.8) | 2 435.4 (2 121.6–2 689.3) | 2 265.1 (2 008.1–2 624.9) | 2 408.1 (2 082.0–3 000.6) |
+| commit-disk A W=16 section mean (µs) | 19.2 (17.8–20.4) | 19.3 (17.4–20.1) | 18.0 (17.8–21.7) | 19.5 (16.9–20.8) |
+| commit-disk B commit p50 (µs) | 460.8 (424.7–497.6) | 457.1 (440.5–491.9) | 417.8 (403.2–504.7) | 432.0 (413.9–475.8) |
+| latency reference single-row commit p50 (µs) | 42.3 (36.0–47.5) | 41.0 (38.6–48.0) | 40.7 (34.0–44.5) | 41.0 (34.4–46.5) |
+| latency reference single-row commit p99 (µs) | 103.5 (95.4–138.1) | 110.4 (100.0–121.3) | 104.0 (79.5–121.2) | 94.8 (77.8–125.0) |
+| latency reference Commit hold mean (µs) | 14.6 (13.3–16.5) | 15.1 (14.5–16.1) | 14.9 (12.2–16.5) | 14.9 (12.2–16.0) |
+| latency reference apply ns/mutation | 6 578.2 (6 286.2–7 632.0) | 7 571.2 (6 977.4–7 967.8) | 7 037.2 (5 862.9–7 596.6) | 7 347.2 (6 350.3–7 697.0) |
+| latency lsm single-row commit p50 (µs) | 43.7 (40.0–51.6) | 49.7 (43.4–62.7) | 40.5 (38.7–58.1) | 43.8 (41.0–55.9) |
+| latency lsm single-row commit p99 (µs) | 104.3 (83.1–133.8) | 124.5 (99.4–138.7) | 86.2 (79.1–139.1) | 118.2 (83.4–149.1) |
+| latency lsm Commit hold mean (µs) | 16.8 (14.4–20.9) | 17.6 (16.7–18.7) | 15.1 (14.7–18.7) | 16.0 (15.2–19.2) |
+| latency lsm apply ns/mutation | 6 699.2 (5 954.4–14 258.8) | 7 439.5 (7 390.9–7 520.5) | 6 386.8 (5 975.4–7 258.7) | 7 436.4 (6 415.6–8 825.7) |
+
+Reading. No median differs by more than its run's spread. `commit()` on disk (W=1, W=16,
+paced) and the reference storage's `commit()` p50 are at or below "before" (−7 % to +3 %;
+the +10 to +13 % of runs A–C is gone with the `#[inline]` list of `2c2dde7`). Two figures
+are above "before" in both runs, each inside the spread: the apply cost per mutation
+(reference +15 % and +4 %; LSM with an index +11 % and +16 %; +2 to +8 % in runs A–D) and
+the LSM table's single-row `commit()` p50 (+14 %, +8 %) and p99 (+19 %, +37 %). Eight runs
+of five one-second rounds on a shared host cannot separate about 0.5 to 1 µs per mutation
+from noise, but the direction of the apply figure is the same in seven of the eight. A
+likely cause is calls that crossed a crate boundary with the moves and are no longer
+inlined: the release profile has no LTO, so a non-generic function without `#[inline]` is
+not inlined across crates, and the list of `2c2dde7` holds only the twelve functions tried.
+Not investigated further: P3 has no performance gate and does no performance work, and the
+close measurement of Phase 30b runs on its own host. Recorded as not resolved (row 127) and
+in `docs/suggestions.md` for P4. Raw outputs were in the session's scratch directory
+(`29c-final/`).
+
