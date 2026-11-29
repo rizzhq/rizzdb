@@ -1251,3 +1251,48 @@ To be confirmed by the coordinator's decision-log row 124.
 | N2. Non-generic per-row functions across the crate boundary without `#[inline]` | Note | Reported with the latency figures (item 7's notes); no `#[inline]` added (performance work, a decision) | none |
 | N3. An as-built `check-mir` run on `5bb7632` reports 31 differing bodies (6 dev, 14 release, 11 testing), not the trial's 23; all only the three `roaring` paths | Note | Recorded here | none |
 | N4. Doc links to `IndexWriter` and `LoadedIndexWriter` were made code spans for I2 | Note | Restored where the target is public (`codes.rs`, `file.rs`); spans kept for the crate-private `tables_bytes`, `VALUE_PAGE` and the gated `write_index_file` | `9933c0f` |
+
+Follow-ups of item 7 (2026-11-29, coordinator; rows 124, 125).
+
+*Latency investigation.* The reference storage's `commit()` p50 after the moves was above the
+"before" binary in every run (A +13 %, B +10 %, then C +11 %, D +2 %), apply per mutation
++8, +5, +2, +2 %: each inside its run's spread, the direction the same four times. Per the
+spec the `#[inline]` list was tried: a third binary ("trial", `239e303` with `#[inline]` on
+`LatestValues::{get, set}`, `ValueCodes::{code_of, intern, value}`,
+`IndexShared::{code_of, row_code}`, `insert_bit`, `remove_bit`, `PBitmap::{insert, remove}`
+and `SyncReps::apply`), the same protocol unchanged, before / after / trial interleaved, five
+rounds, twice. Median (min–max):
+
+| Figure | C before | C after | C trial | D before | D after | D trial |
+| --- | --- | --- | --- | --- | --- | --- |
+| commit-disk W=1 `commit()` p50 (µs) | 189.0 (183.2–217.6) | 189.2 (162.1–227.1) | 186.9 (169.0–209.0) | 186.3 (173.0–193.0) | 184.7 (176.2–201.3) | 187.3 (139.8–200.5) |
+| commit-disk W=1 section hold mean (µs) | 6.0 (5.9–8.6) | 6.4 (5.3–9.1) | 7.5 (5.2–10.5) | 5.8 (4.9–6.0) | 5.8 (5.7–6.1) | 6.5 (4.9–6.9) |
+| commit-disk W=16 section hold mean (µs) | 18.0 (17.6–20.2) | 19.0 (18.0–20.0) | 17.8 (16.8–20.0) | 18.8 (17.2–19.6) | 18.3 (18.1–19.0) | 18.8 (17.5–21.1) |
+| reference `commit()` p50 (µs) | 46.4 (40.3–51.8) | 51.6 (47.2–55.4) | 39.8 (38.4–44.3) | 50.5 (42.5–57.3) | 51.5 (45.7–55.9) | 50.5 (43.9–53.5) |
+| reference sync apply (ns/mutation) | 7 388 (6 688–7 673) | 7 519 (7 321–8 244) | 7 353 (6 669–7 657) | 7 488 (6 669–8 491) | 7 670 (7 249–8 217) | 7 532 (7 413–8 172) |
+| LSM `commit()` p50 (µs) | 49.0 (42.8–52.4) | 49.9 (42.5–53.0) | 45.3 (39.4–61.9) | 57.2 (45.6–60.6) | 49.7 (44.8–63.2) | 50.3 (42.2–59.9) |
+
+Reading: the trial is at or below "before" on the two figures that had moved (p50 −14 % and
+0 %, apply −0.5 % and +0.6 %). Not resolved: the trial's W=1 section hold is 0.7–1.5 µs above
+the other two in both runs, with overlapping ranges; which attribute matters was not
+separated. The host's load average was 1.5–3.5 with nothing else running, so none of these
+figures is a measurement to quote: P3 has no performance gate and the close measurement runs
+on its own host. The attributes are committed (`2c2dde7`, row 125) as an extension of B17's
+list. Binaries: before `79c9479` (sha256 `57e24175…`), after `9933c0f`, trial sha256
+`7166a67f…`; raw outputs were in the session's scratch directory (`29c-after/`, `29c-7/`).
+
+*A test that hung.* `tests::wait_until_covered_times_out_on_sim_clock` hung once for 24
+minutes inside a ci run. The waiter takes its deadline (`now + 3600 s`) from the sim clock
+when its thread starts; the test advanced the clock once after 20 ms of real time, so a waiter
+scheduled later than that computed its deadline from the advanced clock and nothing advanced
+it again. Reproduced with a temporary 50 ms sleep at the waiter's start (killed after 60 s);
+not reproduced by 50 672 plain runs under load. A defect of the test, identical at `79c9479`;
+the engine's wait is bounded by its timeout on its clock. Fixed in `34c1448` (advance until
+the waiter returns; 5 of 5 with the delay). Noticed and not changed: with a background
+executor the wait spins with `yield_now` for the whole timeout (CPU, not liveness).
+
+*`ordered.rs` over its cap.* The `testing`-gated read probe (20 counted lines) moved to
+`ordered/probe.rs` (`e517764`: `check-move.py` MOVE with `run_index_read_probe` `pub(super)`,
+`check-mir.sh` EQUAL as built, 10 382 items). `ordered.rs` counts 283 of 290; the five capped
+files 1 401 of 1 550. `count-lines.sh` still counts the probe file as production.
+
