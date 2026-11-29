@@ -273,6 +273,7 @@ impl EngineInner {
                 index_read_probe: std::sync::Mutex::new(None),
                 build_hook: std::sync::Mutex::new(None),
                 create_index_hook: std::sync::Mutex::new(None),
+                drop_index_hook: std::sync::Mutex::new(None),
                 backup_hook: std::sync::Mutex::new(None),
                 capture_probe: CaptureProbeCell::default(),
             },

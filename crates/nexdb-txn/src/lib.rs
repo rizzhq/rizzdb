@@ -652,6 +652,9 @@ struct Hooks {
     /// Phase 23, **test only:** run in an ordered create's drained section just before its
     /// `CreateIndex` append (review of items 10–11, M-1).
     create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Phase 30b, **test only:** run in an index drop after its section, before the index
+    /// leaves the maps (review of 30b, D3).
+    drop_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Phase 26, **test only:** run at each point of a backup (`crate::backup`).
     backup_hook: std::sync::Mutex<Option<BackupHook>>,
     /// **Test only:** called with `true` right after a checkpoint capture entered the commit
