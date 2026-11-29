@@ -22,11 +22,13 @@ use nexdb_core::{
     TableId, Timestamp, Value,
 };
 
-use crate::index::{IndexRoot, RowSource, merge_batch};
+use crate::index::merge_batch;
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp};
-use nexdb_index::pbitmap::Candidates;
+use nexdb_index::pbitmap::{Candidates, PBitmap};
 use nexdb_index::rep::LiveRoot;
+use nexdb_index::root::{IndexRoot, PositionRoot};
+use nexdb_index::source::RowSource;
 
 /// Phase 24b: one position of a bitmap index (ADR 0033: position `p` is the index's `p`-th
 /// column, `IndexDef::bitmap_positions`).
@@ -124,7 +126,7 @@ pub struct BitmapScan {
 
 impl BitmapScan {
     /// The conditions as a facet request's filters (the same validation).
-    fn as_request(&self) -> FacetRequest {
+    pub fn as_request(&self) -> FacetRequest {
         FacetRequest {
             table: self.table,
             filters: self.conds.clone(),
@@ -183,7 +185,7 @@ impl FacetPlan {
     ///
     /// # Errors
     ///
-    /// As [`Txn::facet_counts_filtered`]'s validation, and `index_def`'s.
+    /// As `Txn::facet_counts_filtered`'s validation, and `index_def`'s.
     pub fn new(
         table: &TableDef,
         r: &FacetRequest,
@@ -282,6 +284,12 @@ impl FacetPlan {
         })
     }
 
+    /// Every involved index with its definition, once (one capture each; the transaction's
+    /// root capture walks them; review of item 3, note 7).
+    pub fn indexes(&self) -> &BTreeMap<IndexId, IndexDef> {
+        &self.indexes
+    }
+
     fn column(&self, c: IndexColumn) -> ColumnId {
         self.positions[&c].column
     }
@@ -291,7 +299,7 @@ impl FacetPlan {
         self.positions[&c].code_of(v)
     }
 
-    /// Review of items 6a–6c, L2 (debug builds): the caller of [`Txn::facet_candidates`]
+    /// Review of items 6a–6c, L2 (debug builds): the caller of `Txn::facet_candidates`
     /// evaluates the conditions on the fetched `columns`, so they must be among them.
     pub fn debug_assert_fetches_conditions(&self, r: &FacetRequest, columns: &[ColumnId]) {
         debug_assert!(
@@ -437,7 +445,7 @@ impl<'p> FacetSets<'p> {
     }
 
     /// The captured state of position `c`.
-    fn position(&self, c: IndexColumn) -> &crate::index::PositionRoot {
+    fn position(&self, c: IndexColumn) -> &PositionRoot {
         self.roots[&c.index].position(usize::from(c.position))
     }
 
@@ -499,7 +507,7 @@ pub fn images<'a>(own: &[OwnRow<'a>]) -> Vec<(RowId, &'a Row)> {
         .collect()
 }
 
-/// Phase 29c (B13): the facet counts of `r` (the algebra of [`Txn::facet_counts_filtered`])
+/// Phase 29c (B13): the facet counts of `r` (the algebra of `Txn::facet_counts_filtered`)
 /// from its plan, its sets over the captured roots, the write set's rows of the table at the
 /// snapshot (`own`, ascending) and the table's committed rows at `read_ts`. `rows` yields the
 /// table's reader; it is called only when some committed row needs a recheck, once.
@@ -636,7 +644,7 @@ pub fn facet_counts<R: RowSource + ?Sized>(
     })
 }
 
-/// Phase 29c (B13): what [`Txn::bitmap_scan`] returns, before the fetch from the store.
+/// Phase 29c (B13): what `Txn::bitmap_scan` returns, before the fetch from the store.
 pub struct ScanRows<'a> {
     /// The committed rows that meet every condition at the snapshot, outside the write set,
     /// ascending: the exact candidates and the rechecked dirty ones that passed.
@@ -651,7 +659,7 @@ pub struct ScanRows<'a> {
     pub passed: u64,
 }
 
-/// Phase 29c (B13): the rows of `s` (the algebra of [`Txn::bitmap_scan`]) from its plan, its
+/// Phase 29c (B13): the rows of `s` (the algebra of `Txn::bitmap_scan`) from its plan, its
 /// sets over the captured roots and the write set's rows of the table at the snapshot (`own`,
 /// ascending). Rows of `C − ⋃D − W` are exact; those of `(C ∩ ⋃D) − W` are rechecked with one
 /// read of the condition columns at `read_ts`; `rows` yields the table's reader and is called
@@ -715,7 +723,7 @@ pub fn bitmap_scan<'a, R: RowSource + ?Sized>(
 }
 
 /// Phase 29c (B13): the committed candidates of `r` (the algebra of
-/// [`Txn::facet_candidates`]), the rows of `⋃_c E_c ∪ E_all` outside the write set (`own`),
+/// `Txn::facet_candidates`), the rows of `⋃_c E_c ∪ E_all` outside the write set (`own`),
 /// ascending; every row of the captured bitmaps when some `E` has no condition.
 pub fn facet_candidates(
     plan: &FacetPlan,
@@ -735,7 +743,7 @@ pub fn facet_candidates(
     reach.and_not(&w).iter().map(RowId::new).collect()
 }
 
-/// Phase 29c (B13): the estimate of [`Txn::bitmap_estimate`] from the captured roots and the
+/// Phase 29c (B13): the estimate of `Txn::bitmap_estimate` from the captured roots and the
 /// write set's rows of the table (`own`); `None` for a scan without a condition.
 pub fn bitmap_estimate(roots: &FacetRoots, s: &BitmapScan, own: &[OwnRow<'_>]) -> Option<Estimate> {
     let smallest = s.conds.iter().map(|c| cardinality(roots, c)).min()?;
@@ -746,7 +754,7 @@ pub fn bitmap_estimate(roots: &FacetRoots, s: &BitmapScan, own: &[OwnRow<'_>]) -
     })
 }
 
-/// Phase 29c (B13): the estimate of [`Txn::facet_candidates_estimate`] from its plan, the
+/// Phase 29c (B13): the estimate of `Txn::facet_candidates_estimate` from its plan, the
 /// captured roots and the write set's rows of the table (`own`).
 pub fn facet_candidates_estimate(
     plan: &FacetPlan,
@@ -801,7 +809,7 @@ impl Txn<'_> {
         let mut roots = BTreeMap::new();
         #[cfg(feature = "testing")]
         let hook = self.engine.config.test.facet_capture.as_ref();
-        for (i, def) in &plan.indexes {
+        for (i, def) in plan.indexes() {
             #[cfg(feature = "testing")]
             if let Some(hook) = hook {
                 hook.run(*i, crate::testing::FacetCapture::Before);
@@ -903,7 +911,7 @@ impl Txn<'_> {
     /// `IndexStats::estimate_captures`; `None` if one does not cover the snapshot now.
     fn estimate_roots(&self, plan: &FacetPlan) -> Option<FacetRoots> {
         let mut roots = BTreeMap::new();
-        for (i, def) in &plan.indexes {
+        for (i, def) in plan.indexes() {
             let root = self.index_capture(def, false).ok()?;
             self.engine
                 .index_stats
@@ -1041,6 +1049,6 @@ fn cardinality(roots: &FacetRoots, c: &FacetSelect) -> u64 {
     c.values
         .iter()
         .filter_map(|v| position.bitmaps.get(v))
-        .map(nexdb_index::pbitmap::PBitmap::len)
+        .map(PBitmap::len)
         .sum()
 }
