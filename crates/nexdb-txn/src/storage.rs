@@ -432,6 +432,9 @@ impl EngineInner {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
+        // Phase 30b: this step sees the table's new work; a later freeze or install marks it
+        // again (and wakes the task).
+        lsm.take_news();
         match self.storage_step_inner(lsm) {
             Ok(true) => Step::Progress,
             Ok(false) | Err(_) => Step::Idle,
@@ -440,9 +443,15 @@ impl EngineInner {
 
     fn storage_step_inner(&self, lsm: &LsmStorage) -> Result<bool> {
         let config = *lsm.config();
-        // (1) One step of the oldest frozen memtable's flush.
-        if lsm.flush_step(&self.checkpoint.manifest, true)? != FlushStep::Nothing {
-            return Ok(true);
+        // (1) One step of the oldest frozen memtable's flush. Phase 30b: an install wakes the
+        // checkpoint task (the flush's runs may be uninstalled, or its WAL released).
+        match lsm.flush_step(&self.checkpoint.manifest, true)? {
+            FlushStep::Nothing => {}
+            FlushStep::Stepped => return Ok(true),
+            FlushStep::Installed => {
+                self.wake_task(crate::StorageTask::Checkpoint);
+                return Ok(true);
+            }
         }
         // (2) A memtable run merge: computed outside every lock, installed with maintenance
         // priority (O(runs)).
@@ -519,6 +528,7 @@ impl EngineInner {
                 .counters
                 .checkpoint_requests
                 .fetch_add(1, RELAXED);
+            self.wake_task(crate::StorageTask::Checkpoint);
         }
         // A dead checkpoint task (it panicked; agent code review of item 7): the storage task
         // runs the due checkpoint itself (no LSM lock held here), so entry-less tables still
@@ -558,6 +568,34 @@ impl EngineInner {
         };
         // Drained: every sequenced commit is published and applied (P6, P7).
         lsm.freeze_at(self.drained_visible_ts(&section))
+    }
+
+    /// Whether more WAL bytes were appended since the last capture than
+    /// `checkpoint_wal_bytes` (the checkpoint task's volume rule; two atomic loads).
+    pub(crate) fn checkpoint_volume_due(&self) -> bool {
+        let appended = self.commit.wal_appended.load(RELAXED);
+        let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
+        appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes
+    }
+
+    /// When the table's storage task retries a failed flush or compaction (the earliest
+    /// backoff end), if one is backing off.
+    pub(crate) fn storage_retry_at(&self, lsm: &LsmStorage) -> Option<MonoTime> {
+        let trees = lsm.trees();
+        std::iter::once(lsm.flush_retry_at())
+            .chain(trees.into_iter().map(|t| lsm.compaction_retry_at(t)))
+            .flatten()
+            .min()
+    }
+
+    /// When the checkpoint task retries a failed checkpoint, if it is backing off.
+    pub(crate) fn checkpoint_retry_at(&self) -> Option<MonoTime> {
+        *self
+            .lsm_env
+            .counters
+            .checkpoint_retry_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
@@ -775,6 +813,14 @@ impl EngineInner {
         }
         let counters = &self.lsm_env.counters;
         counters.stalls.fetch_add(1, RELAXED);
+        // Phase 30b: a committer that waits for the tasks wakes the one that clears its stall
+        // (the budget rule's freeze has no other wake point); before the commit mutex, with no
+        // lock held.
+        if let Some(stall) = self.stall_of(lsm)
+            && !self.storage_task_dead(stall)
+        {
+            self.wake_task(crate::StorageTask::Table(stall.table()));
+        }
         let clock = self.config.clock.clone();
         let started = clock.now();
         let deadline = started.saturating_add(lsm.config().stall_timeout);

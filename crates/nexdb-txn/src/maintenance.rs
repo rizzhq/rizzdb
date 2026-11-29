@@ -140,7 +140,16 @@ impl EngineInner {
         crate::spawn_into(&self.tasks.tasks, rep, false, || {
             executor.spawn(
                 TaskName::Index(i),
-                Box::new(move || weak.upgrade().map_or(Step::Done, |e| e.maintain_one(rep))),
+                Box::new(move || {
+                    weak.upgrade().map_or(Step::Done, |e| {
+                        let step = e.maintain_one(rep);
+                        // Phase 30b: a rebuild backing off runs again at its retry time.
+                        if step == Step::Idle && e.backing_off(rep) {
+                            e.wake_rep(rep, e.rep_retry_at(rep));
+                        }
+                        step
+                    })
+                }),
             )
         });
     }
@@ -160,24 +169,8 @@ impl EngineInner {
                 executor.spawn(
                     TaskName::Checkpoint,
                     Box::new(move || {
-                        weak.upgrade().map_or(Step::Done, |e| {
-                            // A panicking checkpoint step ends the task: it is marked dead, and the
-                            // storage tasks run the checkpoints it would have (agent code review of
-                            // item 7).
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                e.checkpoint_step()
-                            })) {
-                                Ok(step) => step,
-                                Err(panic) => {
-                                    e.lsm_env
-                                        .counters
-                                        .checkpoint_task_dead
-                                        .store(true, std::sync::atomic::Ordering::Release);
-                                    e.lsm_env.progress.bump();
-                                    std::panic::resume_unwind(panic)
-                                }
-                            }
-                        })
+                        weak.upgrade()
+                            .map_or(Step::Done, |e| e.checkpoint_task_step())
                     }),
                 )
             },
@@ -191,27 +184,65 @@ impl EngineInner {
                 executor.spawn(
                     TaskName::Storage(table),
                     Box::new(move || {
-                        weak.upgrade().map_or(Step::Done, |e| {
-                            e.storage_of(table).map_or(Step::Done, |lsm| {
-                                // A panicking step ends the task (the executor reports it); the
-                                // table is marked so stalled committers help instead of waiting
-                                // for a task that never runs again (agent code review of item 6).
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    e.storage_step(&lsm)
-                                })) {
-                                    Ok(step) => step,
-                                    Err(panic) => {
-                                        lsm.mark_task_dead();
-                                        e.lsm_env.progress.bump();
-                                        std::panic::resume_unwind(panic)
-                                    }
-                                }
-                            })
-                        })
+                        weak.upgrade()
+                            .map_or(Step::Done, |e| e.storage_task_step(table))
                     }),
                 )
             },
         );
+    }
+
+    /// One step of the checkpoint task.
+    fn checkpoint_task_step(&self) -> Step {
+        // Phase 30b: from here on a commit crossing the WAL volume wakes the task again.
+        self.tasks
+            .checkpoint_woken
+            .store(false, std::sync::atomic::Ordering::Release);
+        // A panicking checkpoint step ends the task: it is marked dead, and the storage tasks
+        // run the checkpoints it would have (agent code review of item 7).
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.checkpoint_step())) {
+            Ok(step) => {
+                // Phase 30b: a checkpoint freezes and flushes outside the storage tasks; a
+                // failed one retries at its backoff's end.
+                self.wake_storage_news();
+                if step == Step::Idle {
+                    self.wake_task_at(StorageTask::Checkpoint, self.checkpoint_retry_at());
+                }
+                step
+            }
+            Err(panic) => {
+                self.lsm_env
+                    .counters
+                    .checkpoint_task_dead
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.lsm_env.progress.bump();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    /// One step of `table`'s storage task (`Done` once the table is gone).
+    fn storage_task_step(&self, table: TableId) -> Step {
+        let Some(lsm) = self.storage_of(table) else {
+            return Step::Done;
+        };
+        // A panicking step ends the task (the executor reports it); the table is marked so
+        // stalled committers help instead of waiting for a task that never runs again (agent
+        // code review of item 6).
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.storage_step(&lsm))) {
+            Ok(step) => {
+                // Phase 30b: a failed flush or compaction retries at its backoff's end.
+                if step == Step::Idle {
+                    self.wake_task_at(StorageTask::Table(table), self.storage_retry_at(&lsm));
+                }
+                step
+            }
+            Err(panic) => {
+                lsm.mark_task_dead();
+                self.lsm_env.progress.bump();
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     /// Stops and drains every maintenance and storage task (`Engine::drop`); no task is
@@ -258,9 +289,10 @@ impl EngineInner {
     }
 
     /// Resets an index (its writer leaves the commit section); maintenance rebuilds it through
-    /// the handover; clears `Failed`. Not DDL.
+    /// the handover; clears `Failed`. Not DDL. Phase 30b: wakes the index's task.
     pub fn rebuild_index(&self, i: IndexId) {
         self.request_rebuild(i);
+        self.wake_rep(RepId::Index(i), None);
     }
 
     /// Waits until `ts` is covered by index `i`. Returns `false` at once when `ts` is below the
@@ -338,6 +370,12 @@ impl EngineInner {
     /// Whether `rep`'s next rebuild attempt waits for its backoff deadline: a registered
     /// representation whose `retry_at` is in the future, after a failed attempt or an attach
     /// overflow (which counts no rebuild; Phase 30a item 17).
+    /// When `rep`'s next rebuild attempt may start (its backoff deadline).
+    pub(crate) fn rep_retry_at(&self, rep: RepId) -> Option<crate::clock::MonoTime> {
+        let RepId::Index(i) = rep;
+        self.index_state(i).map(|s| s.rep.control().retry_at())
+    }
+
     pub(crate) fn backing_off(&self, rep: RepId) -> bool {
         let backoff = |ctl: &nexdb_index::rep::RepControl| {
             ctl.lifecycle() == Lifecycle::Registered && self.clock().now() < ctl.retry_at()

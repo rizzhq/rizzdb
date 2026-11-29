@@ -117,6 +117,11 @@ impl TaskHandle {
             stop();
         }
     }
+
+    /// A waker of this task, to wake it with no map lock held (the pool's lock is a leaf).
+    pub(crate) fn waker(&self) -> TaskWaker {
+        self.wake.clone()
+    }
 }
 
 impl std::fmt::Debug for TaskHandle {
@@ -127,7 +132,7 @@ impl std::fmt::Debug for TaskHandle {
     }
 }
 
-/// The wake side of a [`TaskHandle`].
+/// The wake side of a [`TaskHandle`], cloned out of the engine's task maps.
 #[derive(Clone, Default)]
 pub(crate) struct TaskWaker(Option<std::sync::Arc<WakeFn>>);
 

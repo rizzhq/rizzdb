@@ -203,6 +203,7 @@ impl LsmAuthority {
         self.env.counters.memtable_delta(added, old.mem.bytes);
         drop(old);
         if froze {
+            self.note_storage_news();
             self.env.progress.bump();
         }
     }

@@ -1520,6 +1520,17 @@ impl<'e> Txn<'e> {
             Err(e) => return (Err(e), None),
         };
         let prepared_at = now();
+        // Phase 30b (wake points): the written LSM tables, whose storage tasks this commit
+        // wakes after publishing if a memtable froze (only with background maintenance).
+        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
+            prepared
+                .tables
+                .iter()
+                .filter_map(|t| t.storage().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let Some(mut section) = engine.txn_section() else {
             return (Err(Error::Poisoned), None);
         };
@@ -1589,6 +1600,8 @@ impl<'e> Txn<'e> {
         }
         drop(self.pin);
         if visible {
+            // Outside the commit section and every tree lock (the pool's lock is a leaf).
+            engine.wake_after_commit(&written);
             (Ok(Some(commit_ts)), Some(trace))
         } else {
             (Err(Error::CommitOutcomeUnknown), Some(trace))

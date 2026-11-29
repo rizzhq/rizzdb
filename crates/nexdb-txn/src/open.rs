@@ -219,6 +219,8 @@ impl EngineInner {
                 background,
                 storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
                 _clock_wake: clock_wake,
+                checkpoint_woken: AtomicBool::new(false),
+                spares_seen: AtomicU64::new(0),
             },
             reps: crate::Representations {
                 maintenance: std::sync::Mutex::new(maintenance),

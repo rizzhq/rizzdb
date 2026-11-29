@@ -564,6 +564,12 @@ struct Tasks {
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    /// Phase 30b (wake points): a commit woke the checkpoint task for the WAL-volume rule and
+    /// its step has not started since (so only the commit that crosses the volume wakes it).
+    checkpoint_woken: AtomicBool,
+    /// Phase 30b: rollovers that used a WAL spare when a commit last looked (a change wakes the
+    /// spare task).
+    spares_seen: AtomicU64,
 }
 
 /// [`EngineInner`]'s ordered-index builds (Phase 23, `crate::build`; Phase 29c, criterion 7).
@@ -992,6 +998,103 @@ impl EngineInner {
                 )
             },
         );
+    }
+
+    /// The waker of storage-side task `key`, cloned out of its map (the map's lock is released
+    /// before the wake: the pool's lock is a leaf). `None` under `Maintenance::Manual`.
+    fn storage_waker(&self, key: StorageTask) -> Option<executor::TaskWaker> {
+        self.tasks.executor.as_ref()?;
+        self.tasks
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()?
+            .get(&key)
+            .map(TaskHandle::waker)
+    }
+
+    /// Phase 30b (wake points): wakes storage-side task `key` (nothing without it).
+    pub(crate) fn wake_task(&self, key: StorageTask) {
+        if let Some(w) = self.storage_waker(key) {
+            w.wake();
+        }
+    }
+
+    /// Phase 30b: a failing step's retry: wakes task `key` at `at` (the engine's clock), if it
+    /// is in the future. Only on the engine's own pool, which reads the engine's clock; another
+    /// executor's clock may have another origin, so its tick retries instead.
+    pub(crate) fn wake_task_at(&self, key: StorageTask, at: Option<MonoTime>) {
+        let Some(at) = at.filter(|t| *t > self.clock().now()) else {
+            return;
+        };
+        if self.tasks.owned_executor
+            && let Some(w) = self.storage_waker(key)
+        {
+            w.wake_at(at);
+        }
+    }
+
+    /// Phase 30b: wakes representation `rep`'s maintenance task (now, or at `at`).
+    pub(crate) fn wake_rep(&self, rep: RepId, at: Option<MonoTime>) {
+        if self.tasks.executor.is_none() || (at.is_some() && !self.tasks.owned_executor) {
+            return;
+        }
+        let waker = self
+            .tasks
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|m| m.get(&rep).map(TaskHandle::waker));
+        match (waker, at) {
+            (Some(w), None) => w.wake(),
+            (Some(w), Some(t)) if t > self.clock().now() => w.wake_at(t),
+            _ => {}
+        }
+    }
+
+    /// Phase 30b: wakes the storage task of every LSM table that has new storage work since its
+    /// last step (a freeze, an install: [`table::LsmStorage::take_news`]); one atomic load per
+    /// table without. Called with no lock held, after a checkpoint, a DDL statement or a build
+    /// step (which freeze and install outside the table's own task).
+    pub(crate) fn wake_storage_news(&self) {
+        if self.tasks.executor.is_none() {
+            return;
+        }
+        for lsm in self.storage_tables() {
+            if lsm.take_news() {
+                self.wake_task(StorageTask::Table(lsm.table()));
+            }
+        }
+    }
+
+    /// Phase 30b (spec "Wake points", commit): after a commit published, with no lock held:
+    /// wakes the storage task of each written table whose memtable was frozen (by this or an
+    /// earlier publish), the checkpoint task once the WAL appended since the last capture
+    /// crossed `checkpoint_wal_bytes`, and the spare task once a rollover took the spare.
+    /// Atomic loads when nothing is due.
+    pub(crate) fn wake_after_commit(&self, written: &[table::LsmStorage]) {
+        if self.tasks.executor.is_none() {
+            return;
+        }
+        for lsm in written {
+            if lsm.take_news() {
+                self.wake_task(StorageTask::Table(lsm.table()));
+            }
+        }
+        if self.checkpoint_volume_due()
+            && !self.tasks.checkpoint_woken.load(Ordering::Acquire)
+            && !self.tasks.checkpoint_woken.swap(true, Ordering::AcqRel)
+        {
+            self.wake_task(StorageTask::Checkpoint);
+        }
+        if let Some(maker) = &self.commit.wal_spare {
+            let used = maker.spares_used();
+            if used != self.tasks.spares_seen.load(Ordering::Relaxed) {
+                self.tasks.spares_seen.store(used, Ordering::Relaxed);
+                self.wake_task(StorageTask::WalSpare);
+            }
+        }
     }
 
     /// Rollovers that used a prepared spare segment (measurement; takes the commit mutex
