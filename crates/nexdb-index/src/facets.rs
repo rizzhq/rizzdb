@@ -112,7 +112,10 @@ pub struct BitmapScan {
 }
 
 impl BitmapScan {
-    /// The conditions as a facet request's filters (the same validation).
+    /// The conditions as a facet request's filters (the same validation). Hidden: the
+    /// engine's scan and estimate call it; `nexdb_txn::BitmapScan` carries it to the crates
+    /// above, which may not call it (ADR 0041 decision 7, `scripts/check_foundation_names.py`).
+    #[doc(hidden)]
     pub fn as_request(&self) -> FacetRequest {
         FacetRequest {
             table: self.table,

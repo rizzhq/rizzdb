@@ -544,9 +544,9 @@ echo "check-disallowed: model uses ok (${#model_files[@]} files; fixture: $fixtu
 #     0041 decision 7's residual): no code of `nexdb-query` or `nexdb-bench` (every `.rs` file,
 #     tests included) names `Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed`
 #     or `subscribe_at_current`, or calls a distinctive hidden method (`cancel`, `with_locks`,
-#     `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait`) on any
-#     receiver (`scripts/check_foundation_names.py hidden`: comments and literals are not code,
-#     paths may span lines). Neither crate names those types today; a value of them cannot be
+#     `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait`,
+#     `BitmapScan::as_request`) on any receiver (`scripts/check_foundation_names.py hidden`:
+#     comments and literals are not code, paths may span lines). Neither crate names those types today; a value of them cannot be
 #     obtained from the engine's API without naming one of them or that function.
 # (c) `nexdb_txn::locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
 #     `LockStatsSnapshot`, `WORK_BOUND` and `rank`, and no other file of `nexdb-txn` re-exports
