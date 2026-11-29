@@ -17,6 +17,8 @@ use nexdb_core::{CatalogVersion, IndexId, Key, Row, RowId, TableDef, TableId, Va
 use crate::catalog::Catalog;
 use nexdb_index::ordered::{IndexKeep, OrderedIx};
 
+mod probe;
+
 /// The table's ordered indexes at `version` that are not dropped there (id order), with their
 /// columns as `def` (the table at `version`) encodes them (Phase 29c, B14: the engine's, as it
 /// names the catalog; formerly `OrderedIx::of_table`).
@@ -366,31 +368,5 @@ impl crate::Txn<'_> {
                 },
             })
             .collect()
-    }
-}
-
-#[cfg(feature = "testing")]
-impl crate::EngineInner {
-    /// **Test only** (Phase 30a item 15): sets a probe that the next ordered-index read runs
-    /// once, between its entry read and its row fetch, with no engine lock held (the probe may
-    /// run GC and the storage task's steps, standing in for them running concurrently).
-    #[doc(hidden)]
-    pub fn set_index_read_probe(&self, probe: Option<crate::CheckpointHook>) {
-        *self
-            .index_read_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
-    }
-
-    /// Takes and runs the index-read probe, if set.
-    fn run_index_read_probe(&self) {
-        let probe = self
-            .index_read_probe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(probe) = probe {
-            probe(self);
-        }
     }
 }
