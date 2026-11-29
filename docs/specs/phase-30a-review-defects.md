@@ -298,7 +298,7 @@ commit holds its test; the log shows the test failing on the parent.
 | 9 | Conflict-table budget (amended by row 110) | 24 | 10 / 30 | — | Reviewed | `62ca9c6`, `0579f63` |
 | 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Reviewed | `5376a22`, `f474b81` |
 | 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Reviewed | `dd1b570`, `c304501` |
-| 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Pending | |
+| 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Implemented | `1ace3f6`, `59db263` |
 | 13 | Model `insert_as` | 31 | 1 / 15 | — | Reviewed | `5d0480a` |
 | 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Reviewed | `5eba859`, `1609352` |
 | 15 | Ordered-read recheck | 33 | 25 / 30 | — | Reviewed | `2f3f082`, `d360a0f` |

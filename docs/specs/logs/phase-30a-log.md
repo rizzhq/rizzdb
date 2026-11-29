@@ -694,6 +694,31 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     (no script changed). Run besides the per-commit checks: `cargo doc` with and without
     `--all-features` (`-D warnings`) and the changed tests under `NEXDB_LSM_TINY=1` and
     `NEXDB_STORAGE=column` (14 tests each, all passed). shellcheck not run.
+- **2026-11-29, item 12 (implementer).** Local checks only. Before each commit: `fmt`, both
+  clippy lines, `check-disallowed.sh`, `cargo doc --workspace --no-deps` (`-D warnings`),
+  `nextest --profile ci` (1 368 of 1 368 before `1ace3f6`, 1 370 of 1 370 before `59db263`;
+  57 skipped each time) and `cargo check -p nexdb-index --all-targets`.
+  - **Item 12** (`1ace3f6`, `59db263`). `1ace3f6` adds `SyncStats::max_attach_mutations`
+    (the mutations of an attach of at most N records; reset by `reset_maxima`), with no
+    change in behaviour, so the test compiles on the fix's parent. Tests (`sync_tests.rs`,
+    `handover` module, `work_batch: 3`): `one_large_commit_is_caught_up_outside_the_section`
+    (the `before_attach` hook commits one record of 13 mutations before the first attempt)
+    failed on `1ace3f6` with `attached under the section with 13 mutations`;
+    `a_large_commit_before_the_last_attempt_restarts_the_handover` (such a record before every
+    attempt) failed there with `nothing attached` (`left: 13`, `right: 0`). Fix (`59db263`): `try_attach` checks the cap of `4 × N` queued mutations
+    on every attempt, not only with more than N records queued; above it a non-final attempt
+    (`max` = `bound`) returns `Retry` and the handover catches up outside the section, the last
+    one returns `Overflow` (the existing restart after `rebuild_backoff`). After the fix the
+    first test attaches on the second attempt with nothing queued (one retry, no forced
+    attach, no overflow, exact), the second retries twice and overflows. Besides the
+    per-commit checks: the two tests 50 of 50 in a loop; the `nexdb-txn` lib tests under
+    `NEXDB_LSM_TINY=1` and under `NEXDB_STORAGE=column` (186 of 186 each); the loom command
+    (43 of 43, warning-free; `loom_handover_attach_misses_no_commit` calls `try_attach`). ADRs unchanged: ADR 0019 states the attach bound as "at most N
+    records" and the forced attach's 4 N mutations, and neither statement changes. The new
+    counter is not added to the bench's `SyncLine` (which prints `max_attach_records`): that
+    would change a report format, which the item does not name. Lines: production about 5
+    code lines in `try_attach` plus the counter (+14 −11 and +4, docs included) against 15;
+    test +62 against 40.
 
 ## Review log
 
