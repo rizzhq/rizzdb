@@ -178,6 +178,9 @@ pub struct SyncStats {
     pub attach_retries: StdAtomicU64,
     /// Most records an attach applied under the commit section (≤ N).
     pub max_attach_records: StdAtomicU64,
+    /// Most mutations an attach of at most N records applied under the commit section (Phase
+    /// 30a item 12).
+    pub max_attach_mutations: StdAtomicU64,
     /// Attaches that applied more than N records: the last of 3 attach attempts applies the
     /// whole queue, so a handover cannot retry forever behind queued commits (code review of
     /// items 6 and 7, finding 2).
@@ -253,6 +256,7 @@ impl SyncStats {
     pub fn reset_maxima(&self) {
         for m in [
             &self.max_attach_records,
+            &self.max_attach_mutations,
             &self.max_forced_attach_records,
             &self.max_forced_attach_mutations,
             &self.max_prune_install,
