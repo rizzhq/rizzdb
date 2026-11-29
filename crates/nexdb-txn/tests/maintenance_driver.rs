@@ -487,6 +487,49 @@ fn a_coverage_wait_sleeps_until_the_clock_passes_its_deadline() {
     assert!(e.wait_for_index(i, ts, Duration::ZERO));
 }
 
+/// Review of 30b (D3): a coverage wait on an index that is dropped meanwhile ends with
+/// `false` at the drop (the removal notifies the index's waits), not at its deadline: the
+/// engine's clock never moves here, so only the drop's notification ends it. The drop's hook
+/// pauses between the index's reset (which notifies) and its removal from the maps, so the
+/// waiter is back asleep before the removal.
+#[test]
+#[allow(clippy::disallowed_methods)] // the waiter's thread, its real-time bound
+fn a_coverage_wait_ends_when_the_index_is_dropped() {
+    let clock = SimClock::new();
+    let e = Arc::new(
+        Engine::create(
+            Arc::new(SimVfs::new(11)),
+            EngineConfig {
+                row_storage: RowStorage::Reference,
+                maintenance: Maintenance::Executor(Arc::new(Never)),
+                clock: clock.clone(),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (t, _) = e.create_table(items()).unwrap();
+    insert(&e, t, 1);
+    let (i, _) = e.create_index("cat", t, ColumnId::new(1)).unwrap();
+    let ts = e.visible_ts();
+    let e2 = e.clone();
+    let waiter = std::thread::spawn(move || e2.wait_for_index(i, ts, WAIT));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!waiter.is_finished(), "the wait sleeps");
+    e.set_drop_index_hook(Some(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(50));
+    })));
+    e.drop_index(i).unwrap();
+    let start = std::time::Instant::now();
+    while !waiter.is_finished() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let ended = waiter.is_finished();
+    clock.advance(WAIT); // ends a wait the drop did not
+    assert!(!waiter.join().unwrap(), "a dropped index is not covered");
+    assert!(ended, "the drop ends the wait");
+}
+
 /// Criterion 1 (ADR 0042 decision 1): an engine on real files (which prefer WAL
 /// preallocation) with `EngineConfig::default()`, only its LSM sizes, checkpoint volume and
 /// WAL segment scaled down so that a short run reaches every kind of work, sees only commits

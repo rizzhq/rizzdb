@@ -219,6 +219,18 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
+    /// **Test only:** a hook run in an index drop after its section, before the index leaves
+    /// the engine's maps (a coverage wait racing the drop).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_drop_index_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .hooks
+            .drop_index_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
     /// **Test only:** the state of index `i`'s build (`None`: no build runs).
     #[doc(hidden)]
     pub fn index_build_state(&self, i: IndexId) -> Option<IndexBuildState> {

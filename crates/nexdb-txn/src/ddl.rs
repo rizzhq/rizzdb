@@ -721,8 +721,25 @@ impl EngineInner {
         );
         drop(section);
         drop(previous);
-        // Outside the section: the maps, the task and the build.
-        write(&self.reps.indexes).remove(&i);
+        #[cfg(feature = "testing")]
+        {
+            let hook = self
+                .hooks
+                .drop_index_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Outside the section: the maps, the task and the build. The removal notifies the
+        // index's waits (`wait_for_index` answers `false` for an index no longer in the map;
+        // review of 30b, D3).
+        let removed = write(&self.reps.indexes).remove(&i);
+        if let Some(shared) = removed {
+            shared.rep.control().notify();
+        }
         self.remove_rep(rep);
         self.end_dropped_build(i);
         self.lsm_env.progress.bump();
