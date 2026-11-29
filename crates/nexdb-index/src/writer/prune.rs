@@ -35,7 +35,6 @@ impl PruneCursor {
     /// **Test support** (Phase 29c, B16): whether the cursor stops inside a row (an install
     /// handled only some of its codes).
     #[cfg(all(feature = "testing", not(loom)))]
-    #[cfg_attr(not(test), allow(dead_code))] // tests
     pub fn in_row(&self) -> bool {
         self.in_row.is_some()
     }
@@ -341,7 +340,6 @@ impl IndexWriter {
 /// **Test support** (Phase 29c item 7, the spec's "none outside the gate"): the tests that
 /// drive the prune install directly, without the install step.
 #[cfg(feature = "testing")]
-#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
 impl IndexWriter {
     /// [`install_step`]'s install of the examined `rows` against `keeps` from `cursor` (at most
     /// `max_codes` codes and `max_containers` containers), without the step's epoch check,

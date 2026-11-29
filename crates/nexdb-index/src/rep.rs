@@ -117,7 +117,6 @@ impl<T> std::ops::Deref for LiveRoot<T> {
 impl<T> LiveRoot<T> {
     /// **Test support**: the published root itself (tests: `Weak` reclamation checks).
     #[cfg(all(feature = "testing", not(loom)))]
-    #[cfg_attr(not(test), allow(dead_code))] // tests
     pub fn arc(&self) -> &Arc<Root<T>> {
         &self.0
     }

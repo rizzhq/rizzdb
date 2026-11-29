@@ -285,7 +285,6 @@ impl<K, V> Default for PMap<K, V> {
 
 impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     /// An empty map.
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // map API; the index uses `default`
     pub fn new() -> Self {
         Self::default()
     }
@@ -399,7 +398,6 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     }
 
     /// Whether the map is empty.
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // map API; the index uses `len`
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
