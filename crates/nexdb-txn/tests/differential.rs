@@ -1007,8 +1007,12 @@ fn representations_load_after_crash() {
         }
         loaded += r.derived_loaded.len();
         let k = recovered.visible_ts();
-        let i = common::ITEMS_INDEX;
         let tx = recovered.begin_read_only();
+        // By name: a history that never uses the category index does not create it, and the
+        // `id` index then has the first id.
+        let i = tx
+            .index("items_category")
+            .filter(|i| r.derived_loaded.contains(&RepKey::Index(*i)));
         if let Some(j) = tx
             .index(common::ITEMS_ID_INDEX)
             .filter(|j| r.derived_loaded.contains(&RepKey::Index(*j)))
@@ -1030,10 +1034,10 @@ fn representations_load_after_crash() {
                 let v = nexdb_core::Value::Int64(key);
                 assert_eq!(tx.index_lookup(j, &v).unwrap(), expected, "seed {s} at {k}");
             }
-            both += usize::from(r.derived_loaded.contains(&RepKey::Index(i)));
+            both += usize::from(i.is_some());
             checked += 1;
         }
-        if r.derived_loaded.contains(&RepKey::Index(i)) {
+        if let Some(i) = i {
             for category in nexdb_model::history::CATEGORIES {
                 let v = nexdb_core::Value::Text(Arc::from(category));
                 let expected: Vec<_> = model
