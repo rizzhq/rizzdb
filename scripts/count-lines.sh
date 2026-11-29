@@ -62,6 +62,7 @@ test_files=(
   crates/nexdb-txn/src/lsm/publish/loom_tests.rs
   crates/nexdb-txn/src/lsm/tests.rs
   crates/nexdb-txn/src/pipeline_loom.rs
+  crates/nexdb-txn/src/sync_tests.rs
 )
 
 support_files=(

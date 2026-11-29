@@ -1103,4 +1103,7 @@ mod derived_tests;
 mod index_file_tests;
 
 #[cfg(all(test, not(loom)))]
+mod sync_tests;
+
+#[cfg(all(test, not(loom)))]
 mod index_file_engine_tests;
