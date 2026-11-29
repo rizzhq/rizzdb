@@ -2,7 +2,7 @@
 
 One file per phase from Phase 28 on: `phase-N-log.md`. It holds what used to grow inside the
 specs: implementation notes, the review log and measurements in progress
-([process](../../development-process.md#spec-size)). Earlier phases keep these sections in
+([process](../../development-process.md#documents)). Earlier phases keep these sections in
 their specs.
 
 ```markdown
