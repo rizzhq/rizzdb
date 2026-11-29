@@ -250,8 +250,10 @@ impl EngineInner {
             recovery,
             lsm_env,
             storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
-            builds: std::sync::Mutex::default(),
-            build_failures: std::sync::Mutex::default(),
+            builds: crate::IndexBuilds {
+                builds: std::sync::Mutex::default(),
+                build_failures: std::sync::Mutex::default(),
+            },
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]

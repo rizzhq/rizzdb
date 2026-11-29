@@ -133,6 +133,7 @@ impl EngineInner {
     pub(crate) fn register_build(&self, def: &IndexDef, table: &TableDef, t0: Timestamp) {
         let job = Arc::new(std::sync::Mutex::new(BuildJob::new(def, table, t0)));
         self.builds
+            .builds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(def.id, job);
@@ -142,6 +143,7 @@ impl EngineInner {
     /// The registered builds (a leaf map lock).
     pub(crate) fn build_ids(&self) -> Vec<IndexId> {
         self.builds
+            .builds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
@@ -151,6 +153,7 @@ impl EngineInner {
 
     fn build_job(&self, i: IndexId) -> Option<Arc<std::sync::Mutex<BuildJob>>> {
         self.builds
+            .builds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&i)
@@ -159,6 +162,7 @@ impl EngineInner {
 
     fn end_build(&self, i: IndexId) {
         self.builds
+            .builds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&i);
@@ -337,7 +341,8 @@ impl EngineInner {
 
     /// Records the failure of index `i`'s build for `wait_index_ready` and wakes its waiters.
     pub(crate) fn record_build_failure(&self, i: IndexId, e: Error) {
-        self.build_failures
+        self.builds
+            .build_failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(i, e);
@@ -662,6 +667,7 @@ impl EngineInner {
                 return Ok(t1);
             }
             if let Some(e) = self
+                .builds
                 .build_failures
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
