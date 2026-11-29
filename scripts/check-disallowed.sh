@@ -61,14 +61,15 @@ fixture_verify() {
   fixture_hits=$hits
 }
 
-# Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn, nexdb-query and
-# nexdb-lsm (all of `nexdb-lsm/src` since Phase 29b, which moved the column scan there) go
+# Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn, nexdb-query,
+# nexdb-lsm (all of `nexdb-lsm/src` since Phase 29b, which moved the column scan there) and
+# nexdb-index (since Phase 29c's I2, which moved index code there; review of item 6, F1) go
 # through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
 # `.values()[` is allowed only on a line marked `// slot: <why the row has the slot>` (or the
 # line after such a marker). Test code (test files and an inline `#[cfg(test)]` /
 # `#[cfg(all(test, …))]` module, to the end of the file) is exempt. The fixture (Phase 28)
 # proves that the check fires: it must report exactly its lines marked `// VIOLATION:`; the
-# check fails if one of its three source directories does not exist.
+# check fails if one of its four source directories does not exist.
 slot_reads() {
   awk '
     FNR == 1 { done = 0; marked = 0; cfg = 0 }
@@ -86,7 +87,8 @@ slot_fixture="$root/tests/fixtures/slot/reads.rs"
 fixture_expected=$(fixture_count slot "$slot_fixture") || exit 1
 fixture_report=$(slot_reads "$slot_fixture")
 fixture_verify slot "$fixture_expected" "$fixture_report" || exit 1
-slot_dirs=("$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" "$root/crates/nexdb-lsm/src")
+slot_dirs=("$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" "$root/crates/nexdb-lsm/src"
+  "$root/crates/nexdb-index/src")
 for d in "${slot_dirs[@]}"; do
   if [ ! -d "$d" ]; then
     echo "check-disallowed: the slot check's directory ${d#"$root"/} does not exist (moved? update its scope)" >&2
