@@ -44,6 +44,8 @@ Normalisations (each is a difference of location only):
   body is compared under its own key `f::{closure#N}`. So does `{closure@PATH::{closure#N}}`
   when PATH is in a crate of the workspace: rustc prints a closure of another crate by its
   path, so one that was local before a move between crates is printed that way after.
+  A closure inside a closure ends in more than one `::{closure#N}`
+  (`{closure@nexdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}`) and is the same.
 - In a test descriptor (the `TestDesc` constant of a `#[test]`), `source_file` and the four
   line and column fields: where a test is written. The descriptor's name string is a module
   path and follows the path map below.
@@ -489,7 +491,8 @@ CLOSURE_RE = re.compile(r"\{(closure|coroutine|async block|async fn body|async c
                         r"@[^{}<>@]+\.rs:\d+:\d+: \d+:\d+\}")
 CLOSURE_PATH_RE = re.compile(r"\{(closure|coroutine|async block|async fn body|async closure|"
                              r"async gen block|gen block|static coroutine|coroutine witness)"
-                             r"@((?:[A-Za-z_]\w*::)+\{(?:closure|coroutine)#\d+\})\}")
+                             r"@((?:[A-Za-z_]\w*::)+\{(?:closure|coroutine)#\d+\}"
+                             r"(?:::\{(?:closure|coroutine)#\d+\})*)\}")
 SPAN_RE = re.compile(r"(?<![\w./-])[\w./-]+\.rs:\d+:\d+(?:: \d+:\d+)?")
 PANIC_FMT_RE = re.compile(r"(?<![\w:])std::rt::panic_fmt(?![\w])")
 TESTPATH_RE = re.compile(r"(?<![\w:'#])(?:[A-Za-z_]\w*::)*test::(?=(?:TestDescAndFn|TestDesc|"
@@ -1637,6 +1640,14 @@ EVENS = ("\n/// Evens.\npub fn evens() -> impl Iterator<Item = u32> {\n    (0..1
          "\n}\n\n/// Odds.\npub fn odds() -> impl Iterator<Item = u32> {\n    (0..10u32).filter(|x| x % 2 == 1)"
          "\n}\n")
 TOTAL = "\n/// Total.\npub fn total() -> u32 {{\n    {evens}().sum()\n}}\n"
+# A closure inside a closure: its path ends `::{closure#0}::{closure#0}`.
+PAIRS = ("\n/// Pairs.\npub fn pairs() -> impl Iterator<Item = u32> {\n"
+         "    (0..3u32).flat_map(|a| (0..3u32).map(move |b| a + b))\n}\n\n"
+         "/// Products.\npub fn products() -> impl Iterator<Item = u32> {\n"
+         "    (0..3u32).flat_map(|a| (0..3u32).map(move |b| a * b))\n}\n")
+NEST_BASE = dict(FOLD_BASE, **{"crates/zeta/src/lib.rs": ZLIB + PAIRS + TOTAL.format(evens="pairs")})
+NEST_MOVE = {"crates/zeta/src/lib.rs": ZLIB + PAIRS,
+             D + "b.rs": FOLD_BASE[D + "b.rs"] + TOTAL.format(evens="zeta::pairs")}
 CL_BASE = dict(FOLD_BASE, **{"crates/zeta/src/lib.rs": ZLIB + EVENS + TOTAL.format(evens="evens")})
 CL_MOVE = {"crates/zeta/src/lib.rs": ZLIB + EVENS,
            D + "b.rs": FOLD_BASE[D + "b.rs"] + TOTAL.format(evens="zeta::evens")}
@@ -1714,6 +1725,10 @@ SELF_CASES = [
     ("closure_of_other_crate", 0, CL_BASE, CL_MOVE, ""),
     ("closure_of_other_crate_changed", 1, CL_BASE,
      dict(CL_MOVE, **{D + "b.rs": FOLD_BASE[D + "b.rs"] + TOTAL.format(evens="zeta::odds")}), ""),
+    ("nested_closure_of_other_crate", 0, NEST_BASE, NEST_MOVE, ""),
+    ("nested_closure_of_other_crate_changed", 1, NEST_BASE,
+     dict(NEST_MOVE, **{D + "b.rs": FOLD_BASE[D + "b.rs"] + TOTAL.format(evens="zeta::products")}),
+     ""),
     ("bin_exe_path_in_test", 0, EXE_BASE,
      {"crates/demo/tests/it.rs": IT_SWAPPED.format(exe=EXE)}, ""),
     ("bin_exe_path_beside_changed_text", 1, EXE_CAT_BASE,
