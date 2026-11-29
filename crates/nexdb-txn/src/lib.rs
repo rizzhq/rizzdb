@@ -56,6 +56,10 @@ mod table;
 pub mod testing;
 mod txn;
 
+pub use crate::root::Lifecycle;
+/// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
+/// callers of Phase 11 item 7).
+pub use crate::root::Lifecycle as SyncLifecycle;
 #[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
@@ -91,10 +95,6 @@ pub use registry::{
 pub use repr::RepId;
 pub(crate) use retention::RetentionCounters;
 pub use retention::RetentionStats;
-pub use root::Lifecycle;
-/// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
-/// callers of Phase 11 item 7).
-pub use root::Lifecycle as SyncLifecycle;
 pub use storage::LsmStats;
 pub use synchronous::SyncStats;
 #[cfg(feature = "testing")]
@@ -1101,3 +1101,9 @@ mod tests;
 #[cfg(all(test, not(loom)))]
 #[path = "checkpoint_capture_tests.rs"]
 mod derived_tests;
+
+#[cfg(all(test, not(loom)))]
+mod index_file_tests;
+
+#[cfg(all(test, not(loom)))]
+mod index_file_engine_tests;

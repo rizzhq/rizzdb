@@ -9,14 +9,16 @@
 
 use std::collections::BTreeMap;
 
-use nexdb_log::SimVfs;
-use nexdb_log::codec::{Writer as TagWriter, put_data_type};
-use nexdb_log::files::{HEADER_LEN, file_name};
+use nexdb_core::{
+    ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableId, Timestamp, Value,
+};
+use nexdb_log::codec::{Writer, Writer as TagWriter, put_data_type, put_value};
+use nexdb_log::files::{FileId, FileKind, FileRef, HEADER_LEN, SmallFileWriter, file_name};
+use nexdb_log::{SimVfs, Vfs};
+use roaring::RoaringBitmap;
 
-use nexdb_core::{Row, RowId};
-
-use super::*;
 use crate::index::{LoadedIndexWriter, exact_root};
+use crate::index_file::*;
 
 /// The one-byte codec tag of a P0 data type (the index file's column type).
 pub(super) fn p0_type_tag(t: DataType) -> u8 {
