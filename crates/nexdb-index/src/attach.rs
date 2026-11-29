@@ -102,24 +102,27 @@ pub fn try_attach(
         return Attach::Failed;
     }
     let n = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    let mutations: usize = records
+        .iter()
+        .map(|r| match &r.record {
+            Record::Commit(c) => c.mutations.len(),
+            Record::Catalog(_) => 0,
+        })
+        .sum();
+    let mutations = u64::try_from(mutations).unwrap_or(u64::MAX);
     if n > u64::try_from(stats_bound).unwrap_or(u64::MAX) {
         stats.forced_attaches.fetch_add(1, StdOrdering::Relaxed);
         stats
             .max_forced_attach_records
             .fetch_max(n, StdOrdering::Relaxed);
-        let mutations: usize = records
-            .iter()
-            .map(|r| match &r.record {
-                Record::Commit(c) => c.mutations.len(),
-                Record::Catalog(_) => 0,
-            })
-            .sum();
-        stats.max_forced_attach_mutations.fetch_max(
-            u64::try_from(mutations).unwrap_or(u64::MAX),
-            StdOrdering::Relaxed,
-        );
+        stats
+            .max_forced_attach_mutations
+            .fetch_max(mutations, StdOrdering::Relaxed);
     } else {
         stats.max_attach_records.fetch_max(n, StdOrdering::Relaxed);
+        stats
+            .max_attach_mutations
+            .fetch_max(mutations, StdOrdering::Relaxed);
     }
     // A panic here may come after the root was published: disconnect (code review of items
     // 1–5b, finding 4) instead of unwinding into the commit section, which would poison.
