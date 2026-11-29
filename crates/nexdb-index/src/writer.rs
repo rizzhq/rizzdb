@@ -8,7 +8,7 @@ use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value}
 use nexdb_log::files::{FileKind, FileRef, corrupted};
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation, Vfs};
 
-use crate::file::{IndexFileExpect, IndexFileHeader, read_index_file};
+use crate::file::{IndexFileExpect, IndexFileHeader, read_index_file_inner};
 use crate::pbitmap::PBitmap;
 use crate::pmap::PMap;
 use crate::rep::{Lifecycle, RepControl, RepId, Root};
@@ -156,7 +156,7 @@ impl IndexWriter {
             shared,
             stats,
             table,
-            root: IndexRoot::empty(positions.len(), lower),
+            root: IndexRoot::empty_inner(positions.len(), lower),
             positions,
             #[cfg(feature = "testing")]
             install_panic: false,
@@ -269,7 +269,7 @@ impl IndexWriter {
     /// columns reads no image and changes nothing; otherwise each position is applied in
     /// turn by `Self::apply_position`, a position whose column the patch does not name
     /// being skipped with no comparison.
-    pub fn apply_mutation(
+    fn apply_mutation_inner(
         &mut self,
         ts: Timestamp,
         m: &nexdb_log::RowMutation,
@@ -703,7 +703,7 @@ impl IndexWriter {
     /// [`IndexRoot::heap_bytes`] plus `Self::tables_bytes`. O(values + chunks).
     #[cfg(all(feature = "testing", not(loom)))]
     #[cfg_attr(not(test), allow(dead_code))] // tests
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.root.heap_bytes() + self.tables_bytes()
     }
 
@@ -792,6 +792,18 @@ impl IndexWriter {
         self.settle_loaded_inner(authority, visible_ts, work_batch, path)
     }
 
+    /// **Test support** (review of item 7, F2): the live apply of one mutation at `ts` with its
+    /// after-image `row` (`apply_mutation_inner`, which the commit-path apply calls); returns
+    /// the containers copied.
+    pub fn apply_mutation(
+        &mut self,
+        ts: Timestamp,
+        m: &nexdb_log::RowMutation,
+        row: Option<&Row>,
+    ) -> u64 {
+        self.apply_mutation_inner(ts, m, row)
+    }
+
     /// The writer's state per position, in the definition's order.
     pub fn positions(&self) -> &[PositionState] {
         &self.positions
@@ -819,7 +831,7 @@ impl IndexWriter {
 /// apply would overwrite the loaded dirty codes, a prune never visits the loaded rows of D,
 /// and a settle of an attached writer would clear D rows that older snapshots need (code
 /// review of item 4, L1). The type allows only the recovery steps: `Self::apply_replay`
-/// while replaying, then [`Self::settle`], which consumes it and returns the [`IndexWriter`]
+/// while replaying, then `Self::settle_inner`, which consumes it and returns the [`IndexWriter`]
 /// that recovery attaches. It does not implement [`SyncWriter`] (no publish, attach, commit
 /// apply or prune install), and an [`IndexWriter`] has no replay-exact apply or settle.
 pub struct LoadedIndexWriter {
@@ -976,7 +988,7 @@ impl LoadedIndexWriter {
     /// # Errors
     ///
     /// As `Self::apply_replay`.
-    pub fn apply_replay_commit(
+    pub(crate) fn apply_replay_commit(
         &mut self,
         record: &CommitRecord,
         images: &[Option<Row>],
@@ -999,7 +1011,7 @@ impl LoadedIndexWriter {
     /// An authority read error, or `Unsupported` ("engine limit") when a value read would
     /// exceed the index's code limit (no panic, L3); the writer is dropped and the caller
     /// rebuilds the index (P3).
-    pub fn settle<R: RowSource + ?Sized>(
+    pub(crate) fn settle_inner<R: RowSource + ?Sized>(
         mut self,
         authority: &R,
         visible_ts: Timestamp,
@@ -1018,8 +1030,24 @@ impl LoadedIndexWriter {
 #[cfg(all(feature = "testing", not(loom)))]
 #[cfg_attr(not(test), allow(dead_code))] // tests
 impl LoadedIndexWriter {
+    /// **Test support** (review of item 7, F2): the end-of-replay settle (`settle_inner`,
+    /// which recovery calls), consuming the loaded writer.
+    ///
+    /// # Errors
+    ///
+    /// As recovery's settle: the authority's read errors, the code limit.
+    pub fn settle<R: RowSource + ?Sized>(
+        self,
+        authority: &R,
+        visible_ts: Timestamp,
+        work_batch: usize,
+        path: SettlePath,
+    ) -> Result<(IndexWriter, Settled)> {
+        self.settle_inner(authority, visible_ts, work_batch, path)
+    }
+
     /// Heap bytes ([`IndexWriter::heap_bytes`]).
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.writer.heap_bytes()
     }
 
@@ -1055,7 +1083,8 @@ impl LoadedIndexWriter {
 /// row has no bit beyond its codes (the check walks the value map).
 pub const ROW_CHECK_VALUES: usize = 256;
 
-/// How [`LoadedIndexWriter::settle`] resolves unresolved latest values.
+/// How the loaded writer's end-of-replay settle (`LoadedIndexWriter::settle_inner`)
+/// resolves unresolved latest values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettlePath {
     /// Point reads up to `max(work_batch, rows / 64)` rows, else one ordered scan.
@@ -1068,7 +1097,7 @@ pub enum SettlePath {
     Scan,
 }
 
-/// What [`LoadedIndexWriter::settle`] did (`RecoveryReport::settle_rows`).
+/// What the end-of-replay settle did (`RecoveryReport::settle_rows`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settled {
     /// Rows of the loaded D settled.
@@ -1113,7 +1142,7 @@ impl SyncWriter for IndexWriter {
             .zip(images)
             .filter(|(m, _)| m.table == table)
         {
-            containers += self.apply_mutation(ts, m, after_image(m, image.as_ref()));
+            containers += self.apply_mutation_inner(ts, m, after_image(m, image.as_ref()));
             if first {
                 injection_point(); // after the first path copy (`inject_rep_panic`)
                 first = false;
@@ -1162,10 +1191,10 @@ impl SyncWriter for IndexWriter {
 
 impl LoadedIndexWriter {
     /// `IndexWriter::from_file` of the spec (Phase 14 item 4): reads index file `file` (rules
-    /// X1–X8, [`read_index_file`]) and reconstructs the writer from it (inversion, X9, X10;
+    /// X1–X8, `read_index_file`) and reconstructs the writer from it (inversion, X9, X10;
     /// [`LoadedIndexWriter::from_loaded`]). The writer is private (not attached, nothing
     /// published) and of its own type, so it can only be replayed into
-    /// (`LoadedIndexWriter::apply_replay`) and settled ([`LoadedIndexWriter::settle`], which
+    /// (`LoadedIndexWriter::apply_replay`) and settled (`LoadedIndexWriter::settle_inner`, which
     /// returns the [`IndexWriter`] to attach; code review of item
     /// 4, L1). Returns the file's
     /// fixed fields with it (the caller checks `next_sequence` against the recovered table
@@ -1183,7 +1212,7 @@ impl LoadedIndexWriter {
         file: &FileRef,
         expect: &IndexFileExpect,
     ) -> Result<(Self, IndexFileHeader)> {
-        let loaded = read_index_file(vfs, names, file, expect)?;
+        let loaded = read_index_file_inner(vfs, names, file, expect)?;
         let header = loaded.header.clone();
         let name = nexdb_log::files::file_name(file.id, FileKind::Index);
         let writer = Self::from_loaded(shared, stats, expect.max_codes, loaded)

@@ -38,7 +38,7 @@ pub struct RetainedBatch {
 /// version is the one visible at the horizon (`settled`, Phase 7c spec "Dirty set"). A row
 /// the authority no longer holds (reclaimed) has no entry; a row whose retained chain was too
 /// long to walk in one hold is `None` and is left as it is (bits and dirty entry kept).
-pub type RowKeeps = BTreeMap<u64, Option<RetainedValues>>;
+pub(crate) type RowKeeps = BTreeMap<u64, Option<RetainedValues>>;
 
 /// The keep-sets of a prefix of a batch of dirty rows, captured under one authority hold.
 pub struct Keeps {

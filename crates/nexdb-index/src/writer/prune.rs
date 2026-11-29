@@ -79,9 +79,9 @@ pub struct Installed {
     /// Codes handled (≤ the code bound).
     pub codes: usize,
     /// Bitmap containers copied (≤ the container bound, after the first item).
-    pub containers: u64,
+    pub(crate) containers: u64,
     /// `PMap` nodes copied.
-    pub nodes: u64,
+    pub(crate) nodes: u64,
     /// Whether anything changed (a new root must be published).
     pub changed: bool,
     /// Whether a bit was removed or a row left D (the index task's progress).
@@ -140,7 +140,7 @@ pub fn install_step(
     let mut retired = sync.take_retired();
     let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let writer = (shared.rep.epoch() == epoch)
-            .then(|| sync.get_mut(rep))
+            .then(|| sync.get_mut_inner(rep))
             .flatten()
             .and_then(|w| w.index_writer())?;
         let (next, done) = writer.install_prune_inner(
@@ -168,7 +168,7 @@ pub fn install_step(
             InstallOutcome::Skipped
         }
         Err(_) => {
-            if let Some(writer) = sync.get_mut(rep) {
+            if let Some(writer) = sync.get_mut_inner(rep) {
                 writer.disconnect(locks, &mut retired);
             }
             sync.retired = retired;

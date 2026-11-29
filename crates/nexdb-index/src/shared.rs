@@ -113,7 +113,7 @@ impl IndexShared {
     /// Phase 24b (M5): the code a value of position `p`'s column has at `p`, its band if `p`
     /// is banded (borrowed when unbanded).
     #[inline]
-    pub fn code_of<'v>(&self, p: usize, v: &'v Value) -> Cow<'v, Value> {
+    pub(crate) fn code_of<'v>(&self, p: usize, v: &'v Value) -> Cow<'v, Value> {
         match &self.positions[p].bands {
             None => Cow::Borrowed(v),
             Some(b) => Cow::Owned(b.band_value(v)),
@@ -123,14 +123,15 @@ impl IndexShared {
     /// Phase 24b (M5): the code of a stored row at position `p`: its column's value or band,
     /// the default's code for a row too short to hold the column (Phase 16).
     #[inline]
-    pub fn row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
+    pub(crate) fn row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
         match row.values().get(self.positions[p].column.index()) {
             Some(v) => self.code_of(p, v),
             None => Cow::Borrowed(&self.default_codes[p]),
         }
     }
 
-    /// **Test support** (Phase 29c, B16): [`Self::row_code`].
+    /// **Test support** (Phase 29c, B16): `Self::row_code`, the code of `row` at position
+    /// `p` (its value, or its band).
     #[cfg(feature = "testing")]
     #[cfg_attr(not(test), allow(dead_code))] // tests and loom models
     pub fn test_row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {

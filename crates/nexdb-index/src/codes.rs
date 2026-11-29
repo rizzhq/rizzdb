@@ -63,7 +63,7 @@ impl ValueCodes {
     }
 
     /// Heap bytes (estimate): value pages, strings, and about 64 bytes per hash-map entry.
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.pages.len() * VALUE_PAGE * std::mem::size_of::<Value>()
             + self.string_bytes
             + self.by_hash.len() * 64
@@ -71,7 +71,7 @@ impl ValueCodes {
 
     /// The code of `v`, if interned.
     #[inline]
-    pub fn code_of(&self, v: &Value) -> Option<u32> {
+    pub(crate) fn code_of(&self, v: &Value) -> Option<u32> {
         match self.by_hash.get(&value_hash(v))? {
             Codes::One(c) => (self.value(*c) == v).then_some(*c),
             Codes::Many(cs) => cs.iter().copied().find(|c| self.value(*c) == v),
@@ -84,7 +84,7 @@ impl ValueCodes {
     ///
     /// If `limit` distinct values are interned already (caught as a failed apply or build).
     #[inline]
-    pub fn intern(&mut self, v: &Value) -> u32 {
+    pub(crate) fn intern(&mut self, v: &Value) -> u32 {
         self.try_intern(v).unwrap_or_else(|| {
             panic!(
                 "engine limit: an index interns at most {} distinct values",
@@ -96,7 +96,7 @@ impl ValueCodes {
     /// The code of `v`, interning it; `None` (nothing interned) if `limit` distinct values are
     /// interned already (the end-of-replay settle returns an error instead of panicking, code
     /// review of item 4, L3).
-    pub fn try_intern(&mut self, v: &Value) -> Option<u32> {
+    pub(crate) fn try_intern(&mut self, v: &Value) -> Option<u32> {
         if let Some(code) = self.code_of(v) {
             return Some(code);
         }
@@ -138,8 +138,8 @@ impl ValueCodes {
 const NONE: u32 = u32::MAX;
 /// The "not resolved yet" code (Phase 14, "Index file"): the latest value of a row of a loaded
 /// D before the end-of-replay settle. Only a writer loaded from a file holds it, and only until
-/// [`LoadedIndexWriter::settle`](crate::writer::LoadedIndexWriter::settle); [`ValueCodes`]
-/// never hands it out.
+/// [`LoadedIndexWriter::settle_inner`](crate::writer::LoadedIndexWriter::settle_inner);
+/// [`ValueCodes`] never hands it out.
 const UNKNOWN: u32 = u32::MAX - 1;
 /// Rows per page of [`LatestValues`].
 const PAGE: usize = 4_096;
@@ -177,20 +177,20 @@ impl LatestValues {
     }
 
     /// Whether `seq`'s latest value is unresolved (a loaded D row before the settle).
-    pub fn is_unknown(&self, seq: u64) -> bool {
+    pub(crate) fn is_unknown(&self, seq: u64) -> bool {
         self.raw(seq) == UNKNOWN
     }
 
     /// Sets (`Some`) or clears (`None`) the code of `seq`'s latest value; either resolves an
     /// unresolved one.
     #[inline]
-    pub fn set(&mut self, seq: u64, code: Option<u32>) {
+    pub(crate) fn set(&mut self, seq: u64, code: Option<u32>) {
         debug_assert!(code.is_none_or(|c| c < UNKNOWN), "a code, not a sentinel");
         self.put(seq, code.unwrap_or(NONE));
     }
 
     /// Marks `seq`'s latest value unresolved (the index file loader).
-    pub fn set_unknown(&mut self, seq: u64) {
+    pub(crate) fn set_unknown(&mut self, seq: u64) {
         self.put(seq, UNKNOWN);
     }
 
@@ -218,14 +218,14 @@ impl LatestValues {
     }
 
     /// Heap bytes: the pages and the page map (about 32 bytes per entry).
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.pages.len() * (PAGE * 4 + 32)
     }
 
     /// **Test support** (Phase 29c, B16): one past the last row of the highest page (0 with no
     /// page), a bound for walking every row the table may hold.
     #[cfg(feature = "testing")]
-    pub fn page_bound(&self) -> u64 {
+    pub(crate) fn page_bound(&self) -> u64 {
         self.pages
             .keys()
             .next_back()

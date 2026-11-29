@@ -127,7 +127,7 @@ impl<T> LiveRoot<T> {
 /// the commit section, the handover and forced queries coordinate on.
 pub struct RepControl {
     /// Coverage upper bound; stored (Release) after the root it covers is published.
-    pub applied: AtomicU64,
+    pub(crate) applied: AtomicU64,
     /// [`Lifecycle`], Release/Acquire; stored through [`RepControl::set_lifecycle`] only.
     lifecycle: AtomicU8,
     /// Bumped by every disconnect and rebuild request; builds and installs check it.
@@ -190,7 +190,7 @@ impl RepControl {
     }
 
     /// Raises `applied` to `ts` after the root holding commit `ts` was published (Release).
-    pub fn advance(&self, ts: Timestamp) {
+    pub(crate) fn advance(&self, ts: Timestamp) {
         self.applied.store(ts.get(), Ordering::Release);
     }
 
@@ -353,7 +353,7 @@ impl<T: HasLower> RepShared<T> {
     /// `Disconnected`, then swaps in [`Root::Empty`], then `epoch += 1`. `applied` stays at
     /// the last commit published. Returns the old root (dropped outside the commit mutex).
     #[must_use]
-    pub fn disconnect(&self, locks: &LockStats) -> Arc<Root<T>> {
+    pub(crate) fn disconnect(&self, locks: &LockStats) -> Arc<Root<T>> {
         self.ctl.rebuilds.fetch_add(1, Ordering::AcqRel);
         self.empty(locks, Lifecycle::Disconnected)
     }

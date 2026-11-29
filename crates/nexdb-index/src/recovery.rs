@@ -273,7 +273,7 @@ pub fn derived_replay_from(
 }
 
 /// The [`RepId`] of a manifest key.
-pub fn rep_id(key: RepKey) -> RepId {
+pub(crate) fn rep_id(key: RepKey) -> RepId {
     let RepKey::Index(i) = key;
     RepId::Index(i)
 }
@@ -349,7 +349,7 @@ pub fn end_replay<R: RowSource + ?Sized>(
         let writer: Box<dyn SyncWriter> = match l.writer {
             Writer::Index(w) => {
                 let started = now();
-                let settled = (*w).settle(
+                let settled = (*w).settle_inner(
                     &*authority(l.table),
                     visible_ts,
                     opts.work_batch,
