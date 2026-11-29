@@ -221,6 +221,7 @@ impl EngineInner {
                 _clock_wake: clock_wake,
                 checkpoint_woken: AtomicBool::new(false),
                 spares_seen: AtomicU64::new(0),
+                gc_task: nexdb_base::sync::Mutex::default(),
             },
             reps: crate::Representations {
                 maintenance: std::sync::Mutex::new(maintenance),

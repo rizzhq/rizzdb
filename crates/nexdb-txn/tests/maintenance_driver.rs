@@ -37,7 +37,7 @@ fn settle(pool: &WorkerPool) {
 }
 
 /// Criterion 3: an idle engine's tasks (a bitmap index, an LSM table's storage task, the
-/// checkpoint task, the WAL spare task) run once per tick and not between, over a simulated
+/// checkpoint task, the WAL spare task, the GC task) run once per tick and not between, over a simulated
 /// second; an ordered index's build task, once finished, has left the pool; a dropped index's
 /// task leaves it; the dropped engine leaves no task and no timer in it.
 #[test]
@@ -49,6 +49,8 @@ fn an_idle_engine_steps_only_at_the_tick() {
         maintenance: nexdb_txn::Maintenance::Executor(pool.clone()),
         clock: clock.clone(),
         wal_preallocation: WalPreallocation::On,
+        // The GC task's pass after the inserts runs at the first tick.
+        gc_interval: Duration::ZERO,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
@@ -68,12 +70,12 @@ fn an_idle_engine_steps_only_at_the_tick() {
     let stats = pool.stats();
     assert_eq!(
         (stats.tasks, stats.parked, stats.timers),
-        (4, 4, 0),
-        "index, storage, checkpoint and spare tasks; the build has left: {stats:?}"
+        (5, 5, 0),
+        "index, storage, checkpoint, spare and GC tasks; the build has left: {stats:?}"
     );
     assert_eq!(
         e.task_count(),
-        5,
+        6,
         "the engine's maps still hold the build's handle"
     );
     // Work left from before (here, compactions the build's end allows, which nothing woke the
@@ -84,7 +86,7 @@ fn an_idle_engine_steps_only_at_the_tick() {
         clock.advance(TICK);
         settle(&pool);
         let now = pool.stats().steps;
-        if now - before == 4 {
+        if now - before == 5 {
             before = now;
             break;
         }
@@ -96,10 +98,10 @@ fn an_idle_engine_steps_only_at_the_tick() {
         settle(&pool);
     }
     let steps = pool.stats().steps - before;
-    assert_eq!(steps, 4 * 10, "one step per task and tick, none between");
+    assert_eq!(steps, 5 * 10, "one step per task and tick, none between");
     e.drop_index(bitmap).unwrap();
     settle(&pool);
-    assert_eq!(pool.stats().tasks, 3, "the dropped index's task left");
+    assert_eq!(pool.stats().tasks, 4, "the dropped index's task left");
     drop(e);
     let stats = pool.stats();
     assert_eq!((stats.tasks, stats.timers), (0, 0), "{stats:?}");
@@ -126,7 +128,11 @@ fn the_default_configuration_maintains_itself_and_committers_do_not_help() {
     ));
     let e = Engine::create(Arc::new(SimVfs::new(2)), config).unwrap();
     let (t, _) = e.create_table(items()).unwrap();
-    assert_eq!(e.task_count(), 2, "a storage task and the checkpoint task");
+    assert_eq!(
+        e.task_count(),
+        3,
+        "a storage task, the checkpoint task and the GC task"
+    );
     for k in 0..300 {
         let mut tx = e.begin();
         tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k % 7)]))
@@ -149,6 +155,84 @@ fn the_default_configuration_maintains_itself_and_committers_do_not_help() {
     .unwrap();
     manual.create_table(items()).unwrap();
     assert_eq!(manual.task_count(), 0, "nothing runs in the background");
+}
+
+/// Item 4 (ADR 0042 decision 3, spec "GC task"): with a background executor GC runs by
+/// itself: no pass before `gc_interval` has passed since the start, one pass after it that
+/// prunes the updated rows' old versions, no pass while nothing changed, and `gc()` called
+/// concurrently with the task keeps working (both count in `RetentionStats::gc_passes`).
+#[test]
+#[allow(clippy::disallowed_methods)] // a second `gc()` caller, outside the engine
+fn the_gc_task_prunes_versions_after_its_interval() {
+    let clock = SimClock::new();
+    let pool = WorkerPool::with_clock(2, clock.clone(), TICK);
+    let e = Arc::new(
+        Engine::create(
+            Arc::new(SimVfs::new(6)),
+            EngineConfig {
+                // Versions are pruned in the reference authority's chains.
+                row_storage: RowStorage::Reference,
+                maintenance: Maintenance::Executor(pool.clone()),
+                clock: clock.clone(),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let (t, _) = e.create_table(items()).unwrap();
+    let mut tx = e.begin();
+    let ids: Vec<_> = (0..20)
+        .map(|k| {
+            tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(0)]))
+                .unwrap()
+        })
+        .collect();
+    tx.commit().unwrap();
+    for round in 1..=5 {
+        let mut tx = e.begin();
+        for (k, id) in ids.iter().enumerate() {
+            let row = Row::new(vec![Value::Int64(k as i64), Value::Int64(round)]);
+            tx.update(t, *id, row).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let passes = || e.retention().gc_passes;
+    for _ in 0..9 {
+        clock.advance(TICK);
+        settle(&pool);
+    }
+    assert_eq!(passes(), 0, "no pass before the interval");
+    clock.advance(TICK);
+    settle(&pool);
+    let r = e.retention();
+    assert_eq!(r.gc_passes, 1, "one pass at the interval's end");
+    assert!(
+        r.gc_versions_removed >= 20 * 5,
+        "the old versions were pruned: {r:?}"
+    );
+    for _ in 0..30 {
+        clock.advance(TICK);
+        settle(&pool);
+    }
+    assert_eq!(passes(), 1, "nothing changed: no pass");
+    // `gc()` concurrently with the task, while commits give the task work.
+    let e2 = e.clone();
+    let caller = std::thread::spawn(move || {
+        for _ in 0..50 {
+            e2.gc();
+        }
+    });
+    for round in 6..=25 {
+        let mut tx = e.begin();
+        let row = Row::new(vec![Value::Int64(0), Value::Int64(round)]);
+        tx.update(t, ids[0], row).unwrap();
+        tx.commit().unwrap();
+        clock.advance(Duration::from_millis(500));
+        settle(&pool);
+    }
+    caller.join().unwrap();
+    let r = e.retention();
+    assert!(r.gc_passes >= 1 + 50 + 5, "the task kept running: {r:?}");
 }
 
 /// A tick that never comes in these tests: only wakes and timers run the tasks.

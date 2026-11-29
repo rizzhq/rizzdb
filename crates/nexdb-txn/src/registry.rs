@@ -192,6 +192,8 @@ pub struct SnapshotRegistry {
     expirations: std::sync::atomic::AtomicU64,
     /// Read-only pins revoked over budget.
     revocations: std::sync::atomic::AtomicU64,
+    /// Phase 30b (ADR 0042 decision 3): pins released (dropped), for the GC task's due rule.
+    releases: std::sync::atomic::AtomicU64,
     /// Lock statistics of the owning engine (disabled for a standalone registry).
     locks: std::sync::Arc<LockStats>,
 }
@@ -249,6 +251,9 @@ impl Drop for SnapshotPin {
         // An excluded pin is no longer registered.
         let mut pins = self.registry.pins();
         let removed = pins.remove(self.kind, self.ts.get(), self.id);
+        self.registry
+            .releases
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         debug_assert!(
             removed.is_some() || self.excluded(),
             "a live pin is registered"
@@ -268,6 +273,7 @@ impl SnapshotRegistry {
             pins: Mutex::default(),
             expirations: std::sync::atomic::AtomicU64::new(0),
             revocations: std::sync::atomic::AtomicU64::new(0),
+            releases: std::sync::atomic::AtomicU64::new(0),
             locks,
         })
     }
@@ -480,6 +486,11 @@ impl SnapshotRegistry {
             self.expirations.load(std::sync::atomic::Ordering::Relaxed),
             self.revocations.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Pins released so far (Phase 30b: the GC task runs after a release).
+    pub fn releases(&self) -> u64 {
+        self.releases.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Both horizons without excluding anything (metrics).

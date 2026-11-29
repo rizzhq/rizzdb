@@ -43,6 +43,8 @@ pub enum TaskName {
     WalSpare,
     /// The online build of an ordered index (Phase 23).
     Build(IndexId),
+    /// Version garbage collection (ADR 0042 decision 3).
+    Gc,
 }
 
 impl std::fmt::Display for TaskName {
@@ -53,6 +55,7 @@ impl std::fmt::Display for TaskName {
             TaskName::Checkpoint => f.write_str("checkpoint"),
             TaskName::WalSpare => f.write_str("WAL spare"),
             TaskName::Build(i) => write!(f, "build of index {i}"),
+            TaskName::Gc => f.write_str("GC"),
         }
     }
 }

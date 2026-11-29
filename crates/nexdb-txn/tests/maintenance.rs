@@ -102,10 +102,10 @@ fn each_representation_has_its_own_task() {
         .unwrap();
     assert_eq!(
         (x.spawned(), e.task_count()),
-        (2, 2),
-        "one task per representation"
+        (3, 3),
+        "the GC task (spawned at the start) and one task per representation"
     );
-    let (first_task, index_task) = (0, 1);
+    let (first_task, index_task) = (1, 2);
     run_until_idle(&x, first_task, 10);
     run_until_idle(&x, index_task, 10);
     assert_eq!(e.index_lifecycle(h), Some(Lifecycle::Attached));
@@ -136,14 +136,14 @@ fn each_representation_has_its_own_task() {
 
     // New DDL gets its own task.
     let (j, _) = e.create_index("j", TableId::ZERO, ColumnId::ZERO).unwrap();
-    assert_eq!((x.spawned(), e.task_count()), (3, 3));
-    run_until_idle(&x, 2, 10);
+    assert_eq!((x.spawned(), e.task_count()), (4, 4));
+    run_until_idle(&x, 3, 10);
     assert!(e.index_coverage(j).unwrap().contains(e.visible_ts()));
 
     drop(e);
     let mut stopped = x.stopped.lock().unwrap().clone();
     stopped.sort_unstable();
-    assert_eq!(stopped, vec![0, 1, 2], "drop stops every task");
+    assert_eq!(stopped, vec![0, 1, 2, 3], "drop stops every task");
     assert_eq!(x.step(index_task), Step::Done);
 }
 
@@ -173,7 +173,8 @@ fn reopen_spawns_a_task_per_existing_representation() {
         },
     )
     .unwrap();
-    assert_eq!((x.spawned(), e.task_count()), (3, 3));
+    // The representations' tasks, then the GC task.
+    assert_eq!((x.spawned(), e.task_count()), (4, 4));
     for t in 0..3 {
         run_until_idle(&x, t, 10);
     }

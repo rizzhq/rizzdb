@@ -324,6 +324,7 @@ impl Engine {
             inner.spawn_task(rep);
         }
         inner.spawn_wal_spare_task();
+        inner.spawn_gc_task();
         // After recovery's re-persist (review 13b-3.2): one storage task per LSM table.
         for storage in inner.storage_tables() {
             inner.spawn_storage_task(storage.table());
@@ -570,6 +571,9 @@ struct Tasks {
     /// Phase 30b: rollovers that used a WAL spare when a commit last looked (a change wakes the
     /// spare task).
     spares_seen: AtomicU64,
+    /// Phase 30b (ADR 0042 decision 3): the GC task's due rule (a leaf lock, never held
+    /// across a pass).
+    gc_task: nexdb_base::sync::Mutex<retention::GcTaskState>,
 }
 
 /// [`EngineInner`]'s ordered-index builds (Phase 23, `crate::build`; Phase 29c, criterion 7).
@@ -621,6 +625,8 @@ enum StorageTask {
     WalSpare,
     /// Phase 23: the online build of an ordered index (`crate::build`).
     Build(nexdb_core::IndexId),
+    /// Phase 30b: version garbage collection (ADR 0042 decision 3).
+    Gc,
 }
 
 /// Spawns a task into `map` under `key` (Phase 30b): nothing once the map is stopped (`None`,
