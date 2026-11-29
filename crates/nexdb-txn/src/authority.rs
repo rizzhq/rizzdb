@@ -19,7 +19,7 @@ use nexdb_base::locks::{WORK_BOUND, rank};
 /// Phase 29c (B4): defined beside the index code that consumes them (the keep-sets and the
 /// ordered deltas); the storage traits and the storages keep naming them here.
 pub use crate::index::{RetainedBatch, RetainedValues};
-pub use crate::ordered::IndexDelta;
+pub use nexdb_index::ordered::IndexDelta;
 
 /// One mutation as applied, with what the engine knows about the version it supersedes
 /// (Phase 13a spec, "Authority trait") and, from Phase 22, its full after-image.

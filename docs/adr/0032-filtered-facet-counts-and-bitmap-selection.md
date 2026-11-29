@@ -101,3 +101,17 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-27, Phase 29b
 
 - `nexdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/nexdb-txn/src/index/read.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+
+### 2026-11-29, Phase 29c I4: the facet algebra is in `nexdb-index`
+
+In the commit that moves it (Phase 29c item 7, I4; this amendment cites symbols instead of
+line numbers, ADR 0041's header). The request types (`FacetRequest`, `FacetSelect`,
+`IndexColumn`, `FacetCounts`, `BitmapScan`, `Estimate`) and the algebra of decisions 1–4 (the
+validated `FacetPlan`, the sets `FacetSets` over the captured roots, `facet_counts`,
+`bitmap_scan`, `facet_candidates`, `bitmap_estimate`, `facet_candidates_estimate`; separated
+from the transaction by Phase 29c's cut B13) are the module `nexdb_index::facets`, unchanged;
+`nexdb_txn` re-exports the request types at the same paths. The transaction's entry points
+(the Context's `Txn::facet_counts`, now `Txn::facet_counts_filtered` and its `try_` and
+`_unguarded` forms, `Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates) stay
+in `crates/nexdb-txn/src/facets.rs`: the read guard, the catalog lookups, the root capture,
+the write-set walk, the fetch from the store and the merge.

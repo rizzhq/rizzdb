@@ -60,7 +60,7 @@ struct RecoveredTable {
     /// storage (`ApplySink::index_added`). A replayed record writes the entries of those
     /// created before it (review round 2, finding 4: attachment follows the catalog's `T0`,
     /// not the replay meeting the record).
-    indexes: Vec<(crate::ordered::OrderedIx, Timestamp)>,
+    indexes: Vec<(nexdb_index::ordered::OrderedIx, Timestamp)>,
     /// Phase 23 ("Recovery", attachment by `T0` against `replay_from`): the checkpoint
     /// catalog's ordered indexes created above `replay_from`, each with the table's definition
     /// at its creation. Each is attached when replay passes its `T0` (before the first
@@ -89,7 +89,7 @@ impl RecoveredTable {
             let (def, table, created) = self.pending.remove(at);
             self.table.sink.index_added(&def, &table, created)?;
             self.indexes
-                .push((crate::ordered::OrderedIx::new(&def, &table), created));
+                .push((nexdb_index::ordered::OrderedIx::new(&def, &table), created));
         }
         Ok(())
     }
@@ -463,7 +463,7 @@ impl ReplayTarget for EngineReplay<'_> {
         table.table.sink.index_added(def, &table.def, ts)?;
         table
             .indexes
-            .push((crate::ordered::OrderedIx::new(def, &table.def), ts));
+            .push((nexdb_index::ordered::OrderedIx::new(def, &table.def), ts));
         Ok(())
     }
 
@@ -535,7 +535,7 @@ impl ReplayTarget for EngineReplay<'_> {
                 let Some(t) = self.tables.get(&m.table) else {
                     return Vec::new();
                 };
-                let live: Vec<crate::ordered::OrderedIx> = t
+                let live: Vec<nexdb_index::ordered::OrderedIx> = t
                     .indexes
                     .iter()
                     .filter(|(_, created)| *created < ts)
@@ -552,7 +552,7 @@ impl ReplayTarget for EngineReplay<'_> {
                     m.table
                 );
                 let before = prev.as_ref().and_then(|p| p.row.as_ref());
-                crate::ordered::replay_deltas(&live, &t.def, m.row_id, before, after)
+                nexdb_index::ordered::replay_deltas(&live, &t.def, m.row_id, before, after)
             })
             .collect();
         let mut at = 0;

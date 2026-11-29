@@ -70,19 +70,21 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use config::TestHooks;
 pub use config::{EngineConfig, PinPolicy, RetentionBudget, WalPreallocation};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
-pub use facets::{BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
 pub use nexdb_base::locks::WaitHistogram;
 pub use nexdb_base::stream::{Published, Subscription};
+pub use nexdb_index::facets::{
+    BitmapScan, Estimate, FacetCounts, FacetRequest, FacetSelect, IndexColumn,
+};
+pub use nexdb_index::ordered::IndexKeep;
 pub use nexdb_index::rep::Lifecycle;
 /// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
 /// callers of Phase 11 item 7).
 pub use nexdb_index::rep::Lifecycle as SyncLifecycle;
 pub use nexdb_index::sync_rep::SyncStats;
 pub use nexdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
-pub use ordered::IndexKeep;
 pub use pipeline::Durability;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,

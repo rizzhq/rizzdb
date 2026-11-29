@@ -170,3 +170,14 @@ is unchanged.
 
 - `run.rs` is split by ownership: `Tree` (the Context's `crates/nexdb-lsm/src/run.rs:63`) is in `crates/nexdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
 - `nexdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/nexdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/nexdb-txn/src/lsm/read.rs`, both unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+
+### 2026-11-29, Phase 29c I4: the ordered core is in `nexdb-index`
+
+In the commit that moves it (Phase 29c item 7, I4). The write path's ordered-index core
+(decisions 4 and 5: `OrderedIx`, the entry and prefix keys, the transaction's bookkeeping
+`TxnIndexes` with its old entries, own tuples and probes, `IndexWrite`, `Taken`,
+`WriteIndexes`, the commit's `IndexDelta`s, `old_entries`, `replay_deltas` and `IndexKeep`;
+formerly in `crates/nexdb-txn/src/ordered.rs`) is the module `nexdb_index::ordered`,
+unchanged. The engine keeps what names the catalog and the LSM index trees
+(`ordered_of_table`, the transaction's ordered reads, the commit path's writes, recovery's
+replay of the deltas), in `ordered.rs`, `txn.rs` and `recovery.rs` (ADR 0041 decision 4).

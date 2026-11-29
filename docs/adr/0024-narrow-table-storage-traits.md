@@ -213,3 +213,9 @@ In the commit that moves them (Phase 29c item 7, I3). `RowSource`, `RowChunks` a
 `Gc::retained_values` returns) are `nexdb_index::keep`, unchanged; `authority` keeps
 re-exporting the two data types, so the storage traits and the three storages that build
 them are unchanged. `IndexDelta` follows with the ordered core (I4).
+
+### 2026-11-29, Phase 29c I4: `IndexDelta` changes crate
+
+In the commit that moves it (Phase 29c item 7, I4): `IndexDelta`, which `ApplySink::apply`
+names through `Applied`, is `nexdb_index::ordered::IndexDelta`, unchanged; `authority` keeps
+re-exporting it, so the trait and the three storages are unchanged.
