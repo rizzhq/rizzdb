@@ -242,7 +242,7 @@ fn load(
 ) -> Result<(LoadedIndexWriter, IndexFileHeader)> {
     LoadedIndexWriter::from_file(
         e.index_state(i).unwrap(),
-        e.index_stats.clone(),
+        e.reps.index_stats.clone(),
         files,
         &names(files),
         file,
@@ -895,7 +895,7 @@ fn fixture_index_files_load_as_the_model() {
     assert_eq!(shared.def.bitmap_column(), index.bitmap_column());
     let (w, header) = LoadedIndexWriter::from_file(
         shared,
-        e.index_stats.clone(),
+        e.reps.index_stats.clone(),
         &vfs,
         &names(&vfs),
         &entry.file,
@@ -1156,7 +1156,7 @@ fn a_seven_position_index_file_round_trips_replays_and_settles() {
     let load = || {
         LoadedIndexWriter::from_file(
             e.index_state(i).unwrap(),
-            e.index_stats.clone(),
+            e.reps.index_stats.clone(),
             &files,
             &names(&files),
             &file,

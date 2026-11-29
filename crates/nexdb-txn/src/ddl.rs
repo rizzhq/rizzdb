@@ -399,7 +399,7 @@ impl EngineInner {
             },
             |section| {
                 // Inserted before publication, so a snapshot that sees the index finds it.
-                write(&self.indexes).insert(id, Arc::new(shared));
+                write(&self.reps.indexes).insert(id, Arc::new(shared));
                 section.publish(&record, &[]);
             },
         );
@@ -708,7 +708,7 @@ impl EngineInner {
         drop(section);
         drop(previous);
         // Outside the section: the maps, the task and the build.
-        write(&self.indexes).remove(&i);
+        write(&self.reps.indexes).remove(&i);
         self.remove_rep(rep);
         self.end_dropped_build(i);
         self.lsm_env.progress.bump();

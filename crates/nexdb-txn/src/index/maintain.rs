@@ -42,7 +42,7 @@ impl IndexBuild {
     pub(crate) fn for_tests(e: &EngineInner, i: IndexId) -> Self {
         Self {
             shared: e.index_state(i).expect("an index"),
-            stats: e.index_stats.clone(),
+            stats: e.reps.index_stats.clone(),
             limit: u32::MAX - 1,
         }
     }
@@ -87,7 +87,7 @@ impl EngineInner {
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
         let build = IndexBuild {
             shared: shared.clone(),
-            stats: self.index_stats.clone(),
+            stats: self.reps.index_stats.clone(),
             limit: self.config.test_max_index_codes(),
         };
         if self.handover_step(&build) == crate::Step::Progress {
@@ -110,7 +110,7 @@ impl EngineInner {
         if large.is_empty() {
             return false;
         }
-        bump(&self.index_stats.size_prunes, 1);
+        bump(&self.reps.index_stats.size_prunes, 1);
         let horizon = Timestamp::new(self.snapshots.version_horizon.load(Ordering::Acquire));
         let mut pruned = false;
         for p in large {
@@ -131,7 +131,7 @@ impl EngineInner {
                 Ok(guard) => guard,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    bump(&self.index_stats.prunes_busy, 1);
+                    bump(&self.reps.index_stats.prunes_busy, 1);
                     continue;
                 }
             };
@@ -221,7 +221,7 @@ impl EngineInner {
                 &ids,
                 max,
             ) else {
-                bump(&self.index_stats.prune_read_errors, 1);
+                bump(&self.reps.index_stats.prune_read_errors, 1);
                 return pruned;
             };
             let keeps = keeps_of(retained, position);
@@ -229,7 +229,7 @@ impl EngineInner {
             let rows = &batch[..keeps.examined.clamp(1, batch.len())];
             // 3. The install.
             if episode.is_none() {
-                episode = Some(Episode::start(&self.sync_stats));
+                episode = Some(Episode::start(&self.reps.sync_stats));
             }
             // Maintenance priority (code review of items 6 and 7, finding 2).
             let Some(mut guard) = self.maintenance_section() else {
@@ -248,7 +248,7 @@ impl EngineInner {
                 cursor,
                 max,
                 &self.locks,
-                &self.sync_stats,
+                &self.reps.sync_stats,
             ) {
                 InstallOutcome::Installed { next, done } => {
                     pruned |= done.pruned;
@@ -260,7 +260,7 @@ impl EngineInner {
                     between();
                 }
                 InstallOutcome::Skipped => {
-                    bump(&self.index_stats.prunes_skipped, 1);
+                    bump(&self.reps.index_stats.prunes_skipped, 1);
                     return pruned; // rebuilt or disconnected meanwhile: the rebuild starts clean
                 }
                 InstallOutcome::Disconnected => return pruned,
@@ -273,13 +273,13 @@ impl EngineInner {
     pub(crate) fn request_rebuild(&self, i: IndexId) {
         if let Some(shared) = self.index_state(i) {
             if shared.rep.lifecycle() == Lifecycle::Attached {
-                bump(&self.index_stats.resets, 1);
+                bump(&self.reps.index_stats.resets, 1);
             }
             if self
                 .request_sync_rebuild(RepId::Index(i), &shared.rep)
                 .is_ok()
             {
-                bump(&self.index_stats.rebuilds, 1);
+                bump(&self.reps.index_stats.rebuilds, 1);
             }
         }
     }
@@ -312,12 +312,12 @@ impl EngineInner {
 
     pub(crate) fn index_states(&self) -> Vec<Arc<IndexShared>> {
         // The map lock is not an ADR 0019 subject: untimed.
-        read(&self.indexes).values().cloned().collect()
+        read(&self.reps.indexes).values().cloned().collect()
     }
 
     pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<IndexShared>> {
         // The map lock is not an ADR 0019 subject: untimed.
-        read(&self.indexes).get(&i).cloned()
+        read(&self.reps.indexes).get(&i).cloned()
     }
 }
 

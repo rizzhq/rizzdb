@@ -268,6 +268,7 @@ impl crate::Txn<'_> {
                     r => r?,
                 };
             self.engine
+                .reps
                 .index_stats
                 .ordered_entries_asked
                 .fetch_add(max, std::sync::atomic::Ordering::Relaxed);

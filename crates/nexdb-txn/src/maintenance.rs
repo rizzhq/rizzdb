@@ -82,7 +82,8 @@ impl EngineInner {
 
     /// The maintenance mutex of `rep` (map lock: a leaf).
     pub(crate) fn rep_mutex(&self, rep: RepId) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
-        self.maintenance
+        self.reps
+            .maintenance
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&rep)
@@ -91,7 +92,8 @@ impl EngineInner {
 
     /// Every representation, in id order (map lock: a leaf).
     pub(crate) fn rep_ids(&self) -> Vec<RepId> {
-        self.maintenance
+        self.reps
+            .maintenance
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
@@ -101,7 +103,8 @@ impl EngineInner {
 
     /// Registers a new representation's maintenance mutex (before it is published).
     pub(crate) fn add_rep(&self, rep: RepId) {
-        self.maintenance
+        self.reps
+            .maintenance
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(rep, std::sync::Arc::default());
@@ -119,7 +122,8 @@ impl EngineInner {
         if let Some(mut task) = task {
             task.stop();
         }
-        self.maintenance
+        self.reps
+            .maintenance
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&rep);

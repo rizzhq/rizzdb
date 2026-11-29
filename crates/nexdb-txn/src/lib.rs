@@ -414,17 +414,8 @@ pub struct EngineInner {
     config: EngineConfig,
     /// The executor, the engine's own weak reference and the tasks it spawns (`Tasks`).
     tasks: Tasks,
-    /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
-    /// `maintain()` never maintain the same representation at once; the only structural
-    /// setter of index bits holds it.
-    maintenance:
-        std::sync::Mutex<std::collections::BTreeMap<RepId, std::sync::Arc<std::sync::Mutex<()>>>>,
-    /// Bitmap indexes (map lock is a leaf).
-    pub(crate) indexes: index::Indexes,
-    /// Run-wide index counters (shared with the index writers).
-    pub(crate) index_stats: std::sync::Arc<IndexStats>,
-    /// Run-wide counters of the synchronous framework (Phase 11).
-    pub(crate) sync_stats: std::sync::Arc<SyncStats>,
+    /// The bitmap indexes, their counters and maintenance mutexes (`Representations`).
+    pub(crate) reps: Representations,
     /// Commit-section anatomy (Phase 13b item 2a; recorded with lock statistics on).
     anatomy: anatomy::AnatomyStats,
     /// The slowest commits per window (Phase 20 item 4; recorded with lock statistics on).
@@ -486,6 +477,21 @@ pub struct EngineInner {
     /// session or transaction drops: another process cannot open the directory while a stale
     /// transaction still reads its files.
     dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
+}
+
+/// [`EngineInner`]'s representations (Phase 29c, criterion 7).
+struct Representations {
+    /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
+    /// `maintain()` never maintain the same representation at once; the only structural
+    /// setter of index bits holds it.
+    maintenance:
+        std::sync::Mutex<std::collections::BTreeMap<RepId, std::sync::Arc<std::sync::Mutex<()>>>>,
+    /// Bitmap indexes (map lock is a leaf).
+    pub(crate) indexes: index::Indexes,
+    /// Run-wide index counters (shared with the index writers).
+    pub(crate) index_stats: std::sync::Arc<IndexStats>,
+    /// Run-wide counters of the synchronous framework (Phase 11).
+    pub(crate) sync_stats: std::sync::Arc<SyncStats>,
 }
 
 /// [`EngineInner`]'s snapshots, GC and retention (Phase 29c, criterion 7).
@@ -753,7 +759,7 @@ impl EngineInner {
                 section.mark(anatomy::CommitPhase::Authority);
                 section
                     .sync
-                    .apply(&record, &images, &self.locks, &self.sync_stats);
+                    .apply(&record, &images, &self.locks, &self.reps.sync_stats);
                 section.mark(anatomy::CommitPhase::SyncApply);
                 section.publish(&record, &images);
                 section.mark(anatomy::CommitPhase::Subscription);
@@ -949,7 +955,7 @@ impl EngineInner {
     fn install_section(&self) -> Option<CommitGuard<'_>> {
         let mut section = self.commit_section()?;
         section.set_kind(anatomy::SectionKind::Maintenance);
-        let holds = &self.sync_stats.maintenance_holds;
+        let holds = &self.reps.sync_stats.maintenance_holds;
         holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         section.maintenance = Some(holds);
         Some(section)
@@ -964,7 +970,8 @@ impl EngineInner {
             .load(std::sync::atomic::Ordering::Acquire)
             > 0
         {
-            self.sync_stats
+            self.reps
+                .sync_stats
                 .priority_waits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let deadline = self
@@ -1019,7 +1026,7 @@ impl EngineInner {
     /// (`maintenance_holds` odd before the wait, or changed during it; measurement only).
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
     fn timed_committer_section(&self, drain: bool) -> Option<CommitGuard<'_>> {
-        let holds = &self.sync_stats.maintenance_holds;
+        let holds = &self.reps.sync_stats.maintenance_holds;
         let before = holds.load(std::sync::atomic::Ordering::Acquire);
         let started = std::time::Instant::now();
         let section = if drain {
@@ -1029,9 +1036,9 @@ impl EngineInner {
         };
         let wait = started.elapsed();
         let after = holds.load(std::sync::atomic::Ordering::Acquire);
-        self.sync_stats.commit_waits.record_wait(wait);
+        self.reps.sync_stats.commit_waits.record_wait(wait);
         if before % 2 == 1 || after != before {
-            self.sync_stats.maintenance_waits.record_wait(wait);
+            self.reps.sync_stats.maintenance_waits.record_wait(wait);
         }
         section
     }

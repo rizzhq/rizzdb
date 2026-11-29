@@ -81,7 +81,10 @@ impl EngineInner {
         let k = ctl.rebuilds();
         if k >= self.config.max_rebuilds {
             ctl.set_lifecycle(Lifecycle::Failed);
-            self.sync_stats.failed.fetch_add(1, StdOrdering::Relaxed);
+            self.reps
+                .sync_stats
+                .failed
+                .fetch_add(1, StdOrdering::Relaxed);
             return;
         }
         let backoff = self
@@ -103,14 +106,16 @@ impl EngineInner {
             return; // poisoned
         };
         if ctl.epoch() != epoch {
-            self.sync_stats
+            self.reps
+                .sync_stats
                 .build_restarts
                 .fetch_add(1, StdOrdering::Relaxed);
             return;
         }
         ctl.rebuilds
             .fetch_add(1, nexdb_base::sync::Ordering::AcqRel);
-        self.sync_stats
+        self.reps
+            .sync_stats
             .build_failures
             .fetch_add(1, StdOrdering::Relaxed);
         self.schedule_retry(ctl);
@@ -123,7 +128,8 @@ impl EngineInner {
     /// start over after `rebuild_backoff` (not a failed attempt: it does not count towards
     /// `Failed`), counted in `SyncStats::attach_overflows`.
     pub(crate) fn restart_after_overflow(&self, ctl: &RepControl, epoch: u64) {
-        self.sync_stats
+        self.reps
+            .sync_stats
             .attach_overflows
             .fetch_add(1, StdOrdering::Relaxed);
         let Some(_section) = self.commit_section() else {
@@ -141,7 +147,8 @@ impl EngineInner {
     }
 
     fn restart(&self, ctl: &RepControl, epoch: u64) {
-        self.sync_stats
+        self.reps
+            .sync_stats
             .build_restarts
             .fetch_add(1, StdOrdering::Relaxed);
         let Some(_section) = self.commit_section() else {
@@ -245,7 +252,7 @@ impl EngineInner {
                     limit,
                     max,
                     &self.locks,
-                    &self.sync_stats,
+                    &self.reps.sync_stats,
                 )
             };
             drop(section);
@@ -253,7 +260,8 @@ impl EngineInner {
                 Attach::Attached => return,
                 Attach::Retry(w, a) => {
                     (writer, applied) = (w, a);
-                    self.sync_stats
+                    self.reps
+                        .sync_stats
                         .attach_retries
                         .fetch_add(1, StdOrdering::Relaxed);
                 }
@@ -272,7 +280,8 @@ impl EngineInner {
                 }
                 Attach::Disconnected => {
                     // Counted by the disconnect; the next step schedules the retry.
-                    self.sync_stats
+                    self.reps
+                        .sync_stats
                         .build_failures
                         .fetch_add(1, StdOrdering::Relaxed);
                     return;
