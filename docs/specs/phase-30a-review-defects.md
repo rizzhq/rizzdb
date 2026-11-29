@@ -298,7 +298,7 @@ commit holds its test; the log shows the test failing on the parent.
 | 9 | Conflict-table budget (amended by row 110) | 24 | 10 / 30 | — | Reviewed | `62ca9c6`, `0579f63` |
 | 10 | `SpareMaker` underflow | 25 | 5 / 25 | — | Reviewed | `5376a22`, `f474b81` |
 | 11 | `checkpoint_wal_mark` | 26 | 15 / 40 | — | Reviewed | `dd1b570`, `c304501` |
-| 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Implemented | `1ace3f6`, `59db263` |
+| 12 | Attach mutation cap | 23 | 15 / 40 | 29c closed | Implemented; read by the coordinator; its independent review is part of Phase 30b's one review (row 128) | `1ace3f6`, `59db263` |
 | 13 | Model `insert_as` | 31 | 1 / 15 | — | Reviewed | `5d0480a` |
 | 14 | Differentials in `release` | 32 | 0 / 30 (config) | — | Reviewed | `5eba859`, `1609352` |
 | 15 | Ordered-read recheck | 33 | 25 / 30 | — | Reviewed | `2f3f082`, `d360a0f` |
@@ -339,6 +339,8 @@ table bounded in steady state, drains a backlog geometrically and keeps a commit
 proportional to its own size. `owed` stays as the table's count.
 
 ## Outcome and retro
+
+**Closed on 2026-11-29** (prototype mode, row 128): item 12 is implemented (`1ace3f6`, `59db263`; the ci profile 1 370 of 1 370, loom 43), so criterion 1 is met; the full checks run once more at the close of Phase 30b. The earlier text below is of 2026-11-28.
 
 Items 1–11 and 13–26 closed on 2026-11-28 (decision-log row 112). **Item 12 is open and the
 phase with it:** it depends on Phase 29c, which waits for the user. **Every claim rests on
