@@ -30,7 +30,6 @@ mod executor;
 mod facets;
 mod handover;
 mod index;
-mod loaded;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
@@ -47,7 +46,6 @@ pub mod repr;
 mod retention;
 mod stats;
 mod storage;
-mod synchronous;
 mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -82,6 +80,7 @@ pub use nexdb_index::rep::Lifecycle;
 /// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
 /// callers of Phase 11 item 7).
 pub use nexdb_index::rep::Lifecycle as SyncLifecycle;
+pub use nexdb_index::sync_rep::SyncStats;
 pub use nexdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use ordered::IndexKeep;
 pub use pipeline::Durability;
@@ -93,7 +92,6 @@ pub use repr::RepId;
 pub(crate) use retention::RetentionCounters;
 pub use retention::RetentionStats;
 pub use storage::LsmStats;
-pub use synchronous::SyncStats;
 #[cfg(feature = "testing")]
 pub use table::SinkCalls;
 pub(crate) use table::Table;
@@ -123,7 +121,7 @@ pub(crate) struct CommitSection {
     /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR 0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
     /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
-    pub sync: crate::synchronous::SyncReps,
+    pub sync: nexdb_index::sync_rep::SyncReps,
     /// The catalog history (Phase 13a, review 13a-10): extended by every DDL commit after its
     /// WAL write (`Arc::make_mut`); a checkpoint's capture clones the `Arc`. A DDL commit while
     /// a checkpoint still holds the captured `Arc` deep-copies the history inside the commit
@@ -367,7 +365,7 @@ impl Engine {
                 config,
                 vfs,
                 env,
-                crate::loaded::Recovered::default(),
+                nexdb_index::recovery::Recovered::default(),
             ),
             dir_lock,
         ))
@@ -1098,9 +1096,6 @@ mod tests;
 #[cfg(all(test, not(loom)))]
 #[path = "checkpoint_capture_tests.rs"]
 mod derived_tests;
-
-#[cfg(all(test, not(loom)))]
-mod index_file_tests;
 
 #[cfg(all(test, not(loom)))]
 mod sync_tests;

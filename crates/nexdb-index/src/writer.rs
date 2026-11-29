@@ -8,19 +8,19 @@ use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value}
 use nexdb_log::files::{FileKind, FileRef, corrupted};
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation, Vfs};
 
-use crate::synchronous::{Retired, SyncWriter, injection_point};
+use crate::file::{IndexFileExpect, IndexFileHeader, read_index_file};
+use crate::pbitmap::PBitmap;
+use crate::pmap::PMap;
+use crate::rep::{Lifecycle, RepControl, RepId, Root};
+use crate::sync_rep::{Retired, SyncWriter, injection_point};
 use nexdb_base::locks::LockStats;
 use nexdb_base::sync::Arc;
-use nexdb_index::file::{IndexFileExpect, IndexFileHeader, read_index_file};
-use nexdb_index::pbitmap::PBitmap;
-use nexdb_index::pmap::PMap;
-use nexdb_index::rep::{Lifecycle, RepControl, RepId, Root};
 
-use nexdb_index::codes::{LatestValues, ValueCodes};
-use nexdb_index::root::{IndexRoot, insert_bit, position_mut, remove_bit};
-use nexdb_index::shared::{IndexShared, IndexStats};
+use crate::codes::{LatestValues, ValueCodes};
+use crate::root::{IndexRoot, insert_bit, position_mut, remove_bit};
+use crate::shared::{IndexShared, IndexStats};
 
-use super::source::{RowChunks, RowSource};
+use crate::source::{RowChunks, RowSource};
 
 mod prune;
 
@@ -844,9 +844,9 @@ impl LoadedIndexWriter {
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,
         limit: u32,
-        loaded: nexdb_index::file::LoadedIndex,
+        loaded: crate::file::LoadedIndex,
     ) -> std::result::Result<Self, String> {
-        let nexdb_index::file::LoadedIndex {
+        let crate::file::LoadedIndex {
             header,
             lower,
             rows,
@@ -861,8 +861,7 @@ impl LoadedIndexWriter {
             ));
         }
         // Phase 24b: the inversion per position (X6, X9, X10 per position).
-        for (p, nexdb_index::file::LoadedPosition { values, dirty }) in
-            positions.into_iter().enumerate()
+        for (p, crate::file::LoadedPosition { values, dirty }) in positions.into_iter().enumerate()
         {
             if values.len() > w.positions[p].codes.limit as usize {
                 return Err(format!(
@@ -923,7 +922,7 @@ impl LoadedIndexWriter {
         // rows, so a row clean with a bit at one position (live) has a bit or is in D at every
         // other. Set operations on whole containers: O(chunks), not O(rows).
         if w.root.positions.len() > 1 {
-            use nexdb_index::pbitmap::Candidates;
+            use crate::pbitmap::Candidates;
             let mut clean_somewhere = Candidates::new();
             let mut covered: Vec<Candidates> = Vec::with_capacity(w.root.positions.len());
             for p in 0..w.root.positions.len() {
@@ -1031,7 +1030,7 @@ impl LoadedIndexWriter {
     }
 
     /// [`IndexWriter::image`].
-    pub fn image(&self, upto: u64) -> super::check::WriterImage {
+    pub fn image(&self, upto: u64) -> crate::check::WriterImage {
         self.writer.image(upto)
     }
 
@@ -1041,7 +1040,7 @@ impl LoadedIndexWriter {
     }
 
     /// [`IndexWriter::image_at`].
-    pub fn writer_image_at(&self, p: usize, upto: u64) -> super::check::WriterImage {
+    pub fn writer_image_at(&self, p: usize, upto: u64) -> crate::check::WriterImage {
         self.writer.image_at(p, upto)
     }
 
@@ -1155,8 +1154,8 @@ impl SyncWriter for IndexWriter {
     }
 
     /// The root as `publish` last published it (persistent maps: an O(1) clone).
-    fn persist_root(&self) -> Option<nexdb_index::persist::RepRoot> {
-        Some(nexdb_index::persist::RepRoot::Index(std::sync::Arc::new(
+    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
+        Some(crate::persist::RepRoot::Index(std::sync::Arc::new(
             self.root.clone(),
         )))
     }

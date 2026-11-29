@@ -21,14 +21,14 @@ use nexdb_log::manifest::{DerivedState, RepKey};
 use nexdb_log::recovery::RecoveryPlan;
 use nexdb_log::{CommitRecord, DurableMeta, Vfs};
 
-use crate::index::source::RowSource;
-use crate::index::writer::{LoadedIndexWriter, SettlePath};
-use crate::synchronous::{SyncStats, SyncWriter, with_injection};
+use crate::file::IndexFileExpect;
+use crate::persist::PersistState;
+use crate::rep::RepId;
+use crate::shared::{IndexShared, IndexStats};
+use crate::source::RowSource;
+use crate::sync_rep::{SyncStats, SyncWriter, with_injection};
+use crate::writer::{LoadedIndexWriter, SettlePath};
 use nexdb_base::sync::Arc;
-use nexdb_index::file::IndexFileExpect;
-use nexdb_index::persist::PersistState;
-use nexdb_index::rep::RepId;
-use nexdb_index::shared::{IndexShared, IndexStats};
 
 /// The shared states of the representations recovery handles, created before the engine so the
 /// loaded writers (which hold them) and the engine's maps are the same objects; the engine

@@ -42,13 +42,13 @@ use nexdb_log::recovery::{
 use nexdb_log::{Checkpointer, CommitRecord, Durable, Vfs};
 
 use crate::authority::{Applied, Prev, lock_manifest};
-use crate::loaded::{DerivedReport, LoadOptions, LoadedRep, RepStates};
 use crate::lsm::LsmEnv;
 use crate::{
     CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table, write_and_install,
 };
 use nexdb_base::locks::LockStats;
 use nexdb_index::persist::{CapturedRep, PersistState, RepCapture};
+use nexdb_index::recovery::{DerivedReport, LoadOptions, LoadedRep, RepStates};
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
 /// for a table created in the replayed tail) and its storage (`Table::storage` spills).
@@ -265,7 +265,8 @@ impl<'a> EngineReplay<'a> {
         // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
         // representation rebuild, it never fails the open).
         let mut derived = DerivedReport::default();
-        let (states, loaded) = crate::loaded::load(plan, &load_options(config), vfs, &mut derived);
+        let (states, loaded) =
+            nexdb_index::recovery::load(plan, &load_options(config), vfs, &mut derived);
         Ok(Self {
             config,
             manifest,
@@ -403,7 +404,7 @@ impl ReplayTarget for EngineReplay<'_> {
     /// The lowest `replay_from` of the loaded representations over `table` (Phase 14 replay
     /// routing); a representation dropped by P3 holds nothing.
     fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
-        crate::loaded::derived_replay_from(&self.loaded, table)
+        nexdb_index::recovery::derived_replay_from(&self.loaded, table)
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
@@ -594,7 +595,7 @@ impl ReplayTarget for EngineReplay<'_> {
             }
         }
         // Phase 14 recovery step 3: the loaded writers whose own `replay_from` is below `ts`.
-        crate::loaded::apply(
+        nexdb_index::recovery::apply(
             &mut self.loaded,
             record,
             &rows.images,
@@ -667,7 +668,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let ready = {
         let tables = &target.tables;
         let authority = |t: TableId| tables[&t].table.reader.clone();
-        crate::loaded::end_replay(
+        nexdb_index::recovery::end_replay(
             std::mem::take(&mut target.loaded),
             &replayed.meta,
             &authority,
@@ -675,7 +676,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             &mut derived,
         )
     };
-    crate::loaded::finish_report(&plan, &replayed.meta, &mut derived);
+    nexdb_index::recovery::finish_report(&plan, &replayed.meta, &mut derived);
     let states = std::mem::take(&mut target.states);
     let history = Arc::new(std::mem::take(&mut plan.history));
 
@@ -706,7 +707,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         // Phase 14 recovery step 5: a loaded writer that replayed a mutation is written from
         // its private root at `visible_ts`, one that replayed none is raised; every other
         // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
-        let by_key: BTreeMap<RepKey, &crate::loaded::Ready> =
+        let by_key: BTreeMap<RepKey, &nexdb_index::recovery::Ready> =
             ready.iter().map(|r| (r.key, r)).collect();
         let reps = header
             .bitmap_indexes()
@@ -804,7 +805,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         config,
         vfs,
         env,
-        crate::loaded::Recovered {
+        nexdb_index::recovery::Recovered {
             states,
             attach: attach.into_iter().map(|(_, w, p)| (w, p)).collect(),
             last_mutation,
@@ -821,12 +822,12 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
 /// rebuilt through the handover instead of attaching a writer without an entry (code review of
 /// item 6, L1).
 fn attach_inputs(
-    ready: Vec<crate::loaded::Ready>,
+    ready: Vec<nexdb_index::recovery::Ready>,
     derived: &BTreeMap<RepKey, DerivedState>,
     rebuilt: &mut Vec<(RepKey, String)>,
 ) -> Vec<(
     RepKey,
-    Box<dyn crate::synchronous::SyncWriter>,
+    Box<dyn nexdb_index::sync_rep::SyncWriter>,
     PersistState,
 )> {
     let mut attach = Vec::with_capacity(ready.len());
@@ -854,9 +855,9 @@ mod tests {
     use nexdb_log::files::{FileId, FileRef};
     use nexdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
 
-    use crate::loaded::Ready;
     use crate::repr::RepId;
-    use crate::synchronous::testing::{LogWriter, shared};
+    use nexdb_index::recovery::Ready;
+    use nexdb_index::testing::{LogWriter, shared};
 
     /// Code review of item 6, L1: a loaded writer whose entry the re-persist's install turned
     /// into kind 4 (the release fallback of item 5a L4) is dropped and listed as rebuilt, in key
@@ -922,8 +923,8 @@ mod tests {
     /// engine's three accessors, the chunk size at least 1.
     #[test]
     fn load_options_are_the_configurations() {
-        use crate::loaded::LoadOptions;
         use crate::{EngineConfig, TestHooks};
+        use nexdb_index::recovery::LoadOptions;
         let config = |work_batch| EngineConfig {
             test: TestHooks {
                 load_representations: false,

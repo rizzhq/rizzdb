@@ -144,3 +144,8 @@ the framework's only synchronous representation; the framework and the index wri
 together to `nexdb-index` (ADR 0041), so the trait naming the writer creates no dependency
 between crates.
 
+### 2026-11-29, Phase 29c I3
+
+In the commit that moves it (Phase 29c item 7, I3): decision 4's framework and the bitmap
+index writer it names (`SyncWriter::index_writer`) are both in `nexdb-index`
+(`nexdb_index::sync_rep`, `nexdb_index::writer`), as the amendment of 2026-11-28 expected.

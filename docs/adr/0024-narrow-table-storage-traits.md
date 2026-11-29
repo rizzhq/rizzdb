@@ -205,3 +205,11 @@ implements it) but a view of `TableReader` for code that must not name the engin
 types that `Gc::retained_values` and `ApplySink::apply` name (`RetainedValues`,
 `RetainedBatch`, `IndexDelta`) are defined beside the index code since cut B4 and re-exported
 from `authority`; the amendment for their change of crate follows with the move.
+
+### 2026-11-29, Phase 29c I3: the read contract and the keep-set types change crate
+
+In the commit that moves them (Phase 29c item 7, I3). `RowSource`, `RowChunks` and
+`RowChunk` are `nexdb_index::source`, and `RetainedValues` and `RetainedBatch` (which
+`Gc::retained_values` returns) are `nexdb_index::keep`, unchanged; `authority` keeps
+re-exporting the two data types, so the storage traits and the three storages that build
+them are unchanged. `IndexDelta` follows with the ordered core (I4).

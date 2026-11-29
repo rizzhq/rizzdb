@@ -4,14 +4,14 @@ use std::ops::Bound;
 
 use nexdb_core::Timestamp;
 
-use crate::index::keep::{Keeps, RetainedValues};
+use crate::keep::{Keeps, RetainedValues};
+use crate::rep::RepId;
+use crate::root::{IndexRoot, position_mut};
+use crate::shared::IndexShared;
 #[cfg(feature = "testing")]
-use crate::synchronous::INJECTED_PANIC;
-use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
+use crate::sync_rep::INJECTED_PANIC;
+use crate::sync_rep::{SyncReps, SyncStats, SyncWriter};
 use nexdb_base::locks::LockStats;
-use nexdb_index::rep::RepId;
-use nexdb_index::root::{IndexRoot, position_mut};
-use nexdb_index::shared::IndexShared;
 
 use super::{IndexWriter, bump};
 
