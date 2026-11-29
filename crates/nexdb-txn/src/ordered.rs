@@ -34,8 +34,10 @@ pub struct IndexDelta {
 
 /// An ordered index of a written table, as the write path encodes it.
 #[derive(Clone, Debug)]
-pub(crate) struct OrderedIx {
+pub struct OrderedIx {
+    /// The index.
     pub id: IndexId,
+    /// Whether it is unique.
     pub unique: bool,
     columns: Vec<ColumnId>,
     cols: Vec<IndexColumn>,
@@ -93,8 +95,10 @@ impl OrderedIx {
 
 /// A superseded committed version's entry of one ordered index.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OldEntry {
+pub struct OldEntry {
+    /// The index.
     pub index: IndexId,
+    /// The entry key the version held.
     pub entry: Key,
     /// Whether its tuple has a NULL component.
     pub null: bool,
@@ -109,7 +113,7 @@ impl OldEntry {
 
 /// What a write's index check found, applied to the bookkeeping once the write is buffered.
 #[derive(Debug, Default)]
-pub(crate) struct IndexWrite {
+pub struct IndexWrite {
     /// The committed version's entries (first touch of a committed row only).
     pub old: Option<Vec<OldEntry>>,
     /// Per unique index probed, whether the index was complete when the probe ran.
@@ -121,17 +125,21 @@ pub(crate) struct IndexWrite {
 /// A unique-index tuple a write takes (ADR 0029 decision 4): checked against the
 /// recent-change table at commit.
 #[derive(Clone, Debug)]
-pub(crate) struct Taken {
+pub struct Taken {
+    /// The table.
     pub table: TableId,
+    /// The row that takes it.
     pub row: RowId,
+    /// The unique index.
     pub index: IndexId,
+    /// The tuple's key prefix.
     pub prefix: Key,
 }
 
 /// A transaction's ordered-index bookkeeping (empty for transactions that write no table with
 /// ordered indexes).
 #[derive(Debug, Default)]
-pub(crate) struct TxnIndexes {
+pub struct TxnIndexes {
     old: BTreeMap<(TableId, RowId), Vec<OldEntry>>,
     own: HashMap<(TableId, IndexId, Key), RowId>,
     tuples_of: HashMap<(TableId, RowId), Vec<(IndexId, Key)>>,
@@ -247,18 +255,15 @@ impl TxnIndexes {
 
 /// A commit's unique-index tuples.
 #[derive(Debug, Default)]
-pub(crate) struct WriteIndexes {
+pub struct WriteIndexes {
+    /// The tuples the commit takes.
     pub taken: Vec<Taken>,
+    /// The tuples it frees: `(table, index, prefix)`.
     pub freed: Vec<(TableId, IndexId, Key)>,
 }
 
 /// The old entries of committed version `row` (first touch).
-pub(crate) fn old_entries(
-    ixs: &[OrderedIx],
-    def: &TableDef,
-    row: &Row,
-    id: RowId,
-) -> Vec<OldEntry> {
+pub fn old_entries(ixs: &[OrderedIx], def: &TableDef, row: &Row, id: RowId) -> Vec<OldEntry> {
     ixs.iter()
         .map(|ix| OldEntry {
             index: ix.id,
@@ -272,7 +277,7 @@ pub(crate) fn old_entries(
 /// after-image `after` over the indexes `ixs` live at the record's timestamp. Equal to the live
 /// commit's, because a commit's index set is the one current at its timestamp (the
 /// `index_version` rule).
-pub(crate) fn replay_deltas(
+pub fn replay_deltas(
     ixs: &[OrderedIx],
     def: &TableDef,
     id: RowId,
