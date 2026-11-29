@@ -45,7 +45,7 @@ use nexdb_core::{
     ColumnDef, ColumnId, DataType, IndexId, Row, TableDefInput, TableId, Value, ValueRange,
 };
 use nexdb_log::StdVfs;
-use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, ThreadExecutor};
+use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, WorkerPool};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -401,7 +401,7 @@ fn key_of(row: &Row) -> u64 {
     u64::try_from(k).expect("key")
 }
 
-fn config(opts: &LtmOptions, executor: Option<Arc<ThreadExecutor>>) -> EngineConfig {
+fn config(opts: &LtmOptions, executor: Option<Arc<WorkerPool>>) -> EngineConfig {
     EngineConfig {
         row_storage: opts.storage,
         lsm: LsmConfig {
@@ -857,7 +857,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         samples: AtomicU64::new(0),
         metadata_max: AtomicU64::new(0),
     };
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let vfs = Arc::new(StdVfs::new(&opts.dir).expect("dir"));
     let engine = Engine::create(vfs.clone(), config(opts, Some(executor.clone()))).expect("create");
     report.lsm = format!("{:?}", config(opts, None).lsm);
@@ -1262,7 +1262,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     sampler.stage.store(REOPEN as u64, Ordering::Relaxed);
     let wal_bytes = dir_bytes(&opts.dir, "", "wal-");
     done.store(false, Ordering::Release);
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let started = Instant::now();
     let engine = std::thread::scope(|s| {
         let _stop = SetOnDrop(&done);

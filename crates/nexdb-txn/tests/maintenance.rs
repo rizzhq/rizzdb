@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, EngineConfig, Executor, Lifecycle, Step, TaskHandle};
+use nexdb_txn::{Engine, EngineConfig, Executor, Lifecycle, Step, TaskHandle, TaskName};
 
 type Task = Box<dyn FnMut() -> Step + Send>;
 
@@ -35,7 +35,7 @@ impl Manual {
 }
 
 impl Executor for Manual {
-    fn spawn(&self, task: Task) -> TaskHandle {
+    fn spawn(&self, _name: TaskName, task: Task) -> TaskHandle {
         let mut tasks = self.tasks.lock().unwrap();
         let i = tasks.len();
         tasks.push(Some(task));

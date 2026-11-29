@@ -15,7 +15,7 @@ use std::time::Instant;
 use nexdb_bench::workload::{WorkloadConfig, engine_config, run, setup};
 use nexdb_log::SimVfs;
 #[cfg(feature = "verify")]
-use nexdb_txn::{Engine, ThreadExecutor};
+use nexdb_txn::{Engine, WorkerPool};
 
 fn arg(name: &str, default: u64) -> u64 {
     let args: Vec<String> = std::env::args().collect();
@@ -38,7 +38,7 @@ fn needs_verify(run: &str) {
 fn correctness() {
     let rows = i64::try_from(arg("--rows", 1_000_000)).expect("rows");
     let seconds = arg("--seconds", 3_600);
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let engine = Engine::create(
         Arc::new(SimVfs::new(arg("--seed", 1))),
         engine_config(Some(executor.clone())),

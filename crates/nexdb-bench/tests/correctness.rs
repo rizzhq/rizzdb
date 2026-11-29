@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use nexdb_bench::workload::{Counters, WorkloadConfig, engine_config, run, setup};
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, ThreadExecutor};
+use nexdb_txn::{Engine, WorkerPool};
 
 /// The coverage a run must reach. The run lasts until it does (capped), because how much a
 /// 3 s debug run gets done depends on the machine and on the tests running beside it. A
@@ -26,7 +26,7 @@ fn covered(c: &Counters) -> bool {
 
 #[test]
 fn workload_matches_the_shadow_oracle() {
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let engine = Engine::create(
         Arc::new(SimVfs::new(7)),
         engine_config(Some(executor.clone())),

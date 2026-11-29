@@ -605,19 +605,18 @@ impl EngineInner {
         let Some(executor) = &self.tasks.executor else {
             return;
         };
-        let mut tasks = self
-            .tasks
-            .storage_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tasks) = tasks.as_mut() else {
-            return; // stopped
-        };
         let weak = self.tasks.weak.clone();
-        let handle = executor.spawn(Box::new(move || {
-            weak.upgrade().map_or(Step::Done, |e| e.build_step(i))
-        }));
-        tasks.insert(crate::StorageTask::Build(i), handle);
+        crate::spawn_into(
+            &self.tasks.storage_tasks,
+            crate::StorageTask::Build(i),
+            false,
+            || {
+                executor.spawn(
+                    crate::TaskName::Build(i),
+                    Box::new(move || weak.upgrade().map_or(Step::Done, |e| e.build_step(i))),
+                )
+            },
+        );
     }
 
     /// Phase 23 (recovery, ADR 0030 decision 6): at open, every ready ordered index is marked

@@ -27,7 +27,7 @@ use nexdb_core::{
 };
 use nexdb_log::{DurableConfig, StdVfs};
 use nexdb_model::seed;
-use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, ThreadExecutor};
+use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, WorkerPool};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -170,7 +170,7 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
     let vfs = Arc::new(StdVfs::new(root.join("db")).unwrap());
     let mut cfg = config(storage);
     if storage.is_lsm() {
-        cfg.executor = Some(ThreadExecutor::new());
+        cfg.executor = Some(WorkerPool::new(2));
     }
     let engine = match Engine::open(vfs.clone(), cfg.clone()) {
         Ok(engine) => engine,

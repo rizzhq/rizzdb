@@ -44,7 +44,7 @@ cargo nextest run --workspace
 cargo test --doc --workspace
 cargo nextest run --workspace --release --profile differentials   # the differentials in release (debug cross-checks off)
 cargo clippy --workspace --all-targets --release -- -D warnings
-RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib loom_   # 43 loom tests
+RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib loom_   # 45 loom tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 scripts/check-bench-plain.sh                         # the measurement build (no `verify`) runs

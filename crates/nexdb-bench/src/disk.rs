@@ -337,7 +337,7 @@ pub fn commit_disk(
     // checkpoints of the LSM tables) and prepares preallocated WAL segments, as a server would;
     // without one, committers help a stalled table themselves (p20-commit-1: 500 ms commits at
     // W = 16 on NVMe, every writer once).
-    let executor: Arc<dyn nexdb_txn::Executor> = nexdb_txn::ThreadExecutor::new();
+    let executor: Arc<dyn nexdb_txn::Executor> = nexdb_txn::WorkerPool::new(2);
     let mut config = nexdb_txn::EngineConfig {
         executor: Some(executor.clone()),
         lock_stats: true,

@@ -14,7 +14,7 @@ use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use super::CloseState;
 use crate::{
     Durability, Engine, EngineConfig, EngineInner, Executor, Lifecycle, LsmConfig, RepId,
-    RowStorage, SimClock, Step, TaskHandle, TestHooks,
+    RowStorage, SimClock, Step, TaskHandle, TaskName, TestHooks,
 };
 
 type Task = Box<dyn FnMut() -> Step + Send>;
@@ -26,7 +26,7 @@ struct Manual {
 }
 
 impl Executor for Manual {
-    fn spawn(&self, task: Task) -> TaskHandle {
+    fn spawn(&self, _name: TaskName, task: Task) -> TaskHandle {
         self.tasks.lock().unwrap().push(task);
         TaskHandle::new(|| {})
     }

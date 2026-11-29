@@ -83,7 +83,10 @@ to the tables it touches ([ADR 0024](docs/adr/0024-narrow-table-storage-traits.m
 **Maintenance today.** With the default `EngineConfig` (`executor: None`) nothing runs in the
 background: flushes, compactions, checkpoints, version GC and index builds advance only when
 the embedder calls `Engine::maintain`, `maintain_storage`, `gc` and `checkpoint`, and WAL
-preallocation is off. With an `Executor` the engine spawns these tasks. A default
+preallocation is off. With an `Executor` the engine spawns these tasks; the engine's own is
+`WorkerPool::new(n)` (Phase 30b, [ADR 0042](docs/adr/0042-maintenance-driver.md)): `n` threads
+run ready tasks, and an idle task parks until it is woken, its timer passes or the 100 ms
+fallback tick. A default
 configuration that maintains itself is P3 Phase 30b (exit criterion 4).
 
 **Table storage**, chosen when the table is created (`EngineConfig::row_storage`,
