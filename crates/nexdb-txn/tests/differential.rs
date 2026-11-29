@@ -36,6 +36,23 @@ fn config() -> EngineConfig {
     }
 }
 
+/// [`config`] for the two suites that halt the device under it: the write-stall timeout is
+/// 50 ms instead of the default 60 s, for the reason [`crash_config`] gives. A halt that left
+/// `max_frozen` frozen memtables and the engine not poisoned made every later commit wait the
+/// whole timeout on the real clock (`NEXDB_SEED=9609908163937462141` of
+/// `async_and_sync_histories_recover_to_a_prefix`: nine such commits, 544 s; about 2 runs in
+/// 100 drew such a seed). The history is unchanged: a commit after the halt fails either way.
+fn halted_config() -> EngineConfig {
+    let config = config();
+    EngineConfig {
+        lsm: nexdb_txn::LsmConfig {
+            stall_timeout: std::time::Duration::from_millis(50),
+            ..config.lsm
+        },
+        ..config
+    }
+}
+
 /// The reference authority (the oracle): suites that assert its physical GC effects.
 fn reference_config() -> EngineConfig {
     EngineConfig {
@@ -593,7 +610,7 @@ fn engine_recovers_after_crash_to_a_model_state() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+        let engine = Engine::create(Arc::new(vfs.clone()), halted_config()).unwrap();
         // Leave room for create_table (append + sync), then halt somewhere in the commits.
         vfs.halt_after(rng.random_range(10..200));
         // Whether the halt had been reached after each operation.
@@ -683,7 +700,7 @@ fn async_and_sync_histories_recover_to_a_prefix() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+        let engine = Engine::create(Arc::new(vfs.clone()), halted_config()).unwrap();
         vfs.halt_after(rng.random_range(10..200));
         let mut target = common::EngineTarget::new(&engine);
         target.async_ratio = 0.5;
