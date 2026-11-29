@@ -134,7 +134,6 @@ impl IndexShared {
     /// **Test support** (Phase 29c, B16): `Self::row_code`, the code of `row` at position
     /// `p` (its value, or its band).
     #[cfg(feature = "testing")]
-    #[cfg_attr(not(test), allow(dead_code))] // tests and loom models
     pub fn test_row_code<'r>(&'r self, p: usize, row: &'r Row) -> Cow<'r, Value> {
         self.row_code(p, row)
     }

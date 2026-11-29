@@ -99,7 +99,6 @@ impl Retired {
     /// **Test only:** whether nothing is retired (review of item 2, finding 3: the prune
     /// install step hands its old roots back to the set).
     #[cfg(feature = "testing")]
-    #[cfg_attr(any(not(test), loom), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

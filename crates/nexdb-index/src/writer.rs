@@ -93,7 +93,6 @@ pub struct PositionState {
 
 /// **Test support** (Phase 29c, B16): read accessors of a position's writer state.
 #[cfg(feature = "testing")]
-#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests and the gated checks
 impl PositionState {
     /// The position's value codes.
     pub fn codes(&self) -> &ValueCodes {
@@ -703,7 +702,7 @@ impl IndexWriter {
     /// `representation_bytes`): [`IndexRoot::heap_bytes`] plus `Self::tables_bytes`. O(values +
     /// chunks).
     #[cfg(all(feature = "testing", not(loom)))]
-    #[cfg_attr(not(test), allow(dead_code))] // tests
+    #[cfg_attr(not(test), allow(dead_code))] // the crate's own tests
     pub(crate) fn heap_bytes(&self) -> usize {
         self.root.heap_bytes() + self.tables_bytes()
     }
@@ -726,7 +725,6 @@ impl IndexWriter {
 
     /// **Test support**: the root the writer would publish (the checkpoint's index file source).
     #[cfg(feature = "testing")]
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests and the gated checks
     pub fn root(&self) -> &IndexRoot {
         &self.root
     }
@@ -734,7 +732,6 @@ impl IndexWriter {
     /// **Test only:** makes the next prune install panic after its first bit removal
     /// (`a_panic_in_a_prune_install_disconnects_the_index`).
     #[cfg(feature = "testing")]
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
     pub fn set_install_panic(&mut self, on: bool) {
         self.install_panic = on;
     }
@@ -743,7 +740,6 @@ impl IndexWriter {
 /// **Test support** (Phase 29c, B16): a constructor, read accessors and one mutator for the
 /// tests and loom models, which reach the writer from outside its module.
 #[cfg(feature = "testing")]
-#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests, loom models, the gated checks
 impl IndexWriter {
     /// An empty private writer of `shared` at `lower` with the code limit `limit` (what a
     /// build starts from; [`Self::load`] adds rows).
@@ -760,7 +756,6 @@ impl IndexWriter {
     /// The build's row `seq` at `Tb` (the build's own load, for the tests and the loom
     /// models that build a writer by hand; review of items 4-5, finding 8: production calls
     /// it only inside this module).
-    #[cfg_attr(not(loom), allow(dead_code))] // the loom models
     pub fn load(&mut self, seq: u64, row: &Row) {
         self.load_inner(seq, row);
     }
@@ -972,7 +967,6 @@ impl LoadedIndexWriter {
     /// reason "replay error"). Other panics (engine bugs, the `inject_rep_panic` hook) are
     /// caught by recovery's `catch_unwind` (reason "replay panic").
     #[cfg(all(feature = "testing", not(loom)))]
-    #[cfg_attr(not(test), allow(dead_code))] // tests
     pub fn apply_replay(&mut self, record: &Record) -> Result<()> {
         match record {
             Record::Commit(c) => self
@@ -1028,7 +1022,6 @@ impl LoadedIndexWriter {
 /// **Test support** (Phase 29c, B16; `image`, `check_rules`, `writer_image_at` and
 /// `set_code_limit` were in `check.rs`, beside the writer's own images).
 #[cfg(all(feature = "testing", not(loom)))]
-#[cfg_attr(not(test), allow(dead_code))] // tests
 impl LoadedIndexWriter {
     /// **Test support** (review of item 7, F2): the end-of-replay settle (`settle_inner`,
     /// which recovery calls), consuming the loaded writer.
@@ -1047,6 +1040,7 @@ impl LoadedIndexWriter {
     }
 
     /// Heap bytes ([`IndexWriter::heap_bytes`]).
+    #[cfg_attr(not(test), allow(dead_code))] // the crate's own tests
     pub(crate) fn heap_bytes(&self) -> usize {
         self.writer.heap_bytes()
     }
@@ -1090,10 +1084,8 @@ pub enum SettlePath {
     /// Point reads up to `max(work_batch, rows / 64)` rows, else one ordered scan.
     Auto,
     /// Point reads (tests).
-    #[cfg_attr(any(not(test), loom), allow(dead_code))]
     Points,
     /// One ordered scan (tests).
-    #[cfg_attr(any(not(test), loom), allow(dead_code))]
     Scan,
 }
 

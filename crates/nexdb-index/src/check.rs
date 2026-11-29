@@ -35,7 +35,6 @@ pub struct WriterImage {
 
 /// **Test support**: the writer's image at position 0.
 #[cfg(all(feature = "testing", not(loom)))]
-#[cfg_attr(not(test), allow(dead_code))] // tests
 impl IndexWriter {
     /// The writer's state by value at position 0, for rows below `upto`.
     pub fn image(&self, upto: u64) -> WriterImage {
@@ -84,7 +83,6 @@ impl IndexWriter {
 
 /// **Test support**: the writer's full row-rule checks.
 #[cfg(all(feature = "testing", not(loom)))]
-#[cfg_attr(not(test), allow(dead_code))] // tests
 impl IndexWriter {
     /// The writer's row rules (`debug_check_row`, the full form) for every row below `upto`,
     /// plus: D = `dirty_values`' keys, `dirty_since` empty or equal to D, a dirty row's known
@@ -152,7 +150,6 @@ impl IndexWriter {
 /// **Test support**: the root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the
 /// indexed value of every live row): exact bits, D empty (test fixtures and oracles).
 #[cfg(all(feature = "testing", not(loom)))]
-#[cfg_attr(not(test), allow(dead_code))] // tests
 pub fn exact_root<'a>(
     lower: Timestamp,
     rows: impl IntoIterator<Item = (u64, &'a Value)>,
@@ -167,7 +164,6 @@ pub fn exact_root<'a>(
 /// **Test support**: [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live
 /// row's code at every position (test fixtures and oracles).
 #[cfg(feature = "testing")]
-#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
 pub fn exact_root_codes(
     lower: Timestamp,
     positions: usize,
