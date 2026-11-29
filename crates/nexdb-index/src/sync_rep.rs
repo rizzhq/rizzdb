@@ -109,10 +109,6 @@ impl Retired {
 #[cfg(feature = "testing")]
 pub const INJECTED_PANIC: &str = "injected representation panic";
 
-/// **Test support**: installs the panic hook of `testing::quiet_injected_panics` once.
-#[cfg(feature = "testing")]
-pub(crate) static QUIET_ONCE: std::sync::Once = std::sync::Once::new();
-
 #[cfg(all(feature = "testing", not(loom)))]
 std::thread_local! {
     static INJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
