@@ -7,6 +7,7 @@
 
 use nexdb_core::{ColumnId, Key, Result, Row, TableDef, Timestamp};
 
+pub(crate) use crate::index::writer::put_row;
 use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
 use nexdb_log::files::{FileId, FileKind};
@@ -74,14 +75,6 @@ impl<'a> Applied<'a> {
             MutationOp::Patch { slots, .. } => Some(slots.iter().map(|(c, _)| *c)),
             MutationOp::Put(_) | MutationOp::Delete => None,
         }
-    }
-}
-
-/// A put's row (`None` for a delete or a patch).
-pub(crate) fn put_row(m: &RowMutation) -> Option<&Row> {
-    match &m.op {
-        MutationOp::Put(row) => Some(row),
-        MutationOp::Delete | MutationOp::Patch { .. } => None,
     }
 }
 
