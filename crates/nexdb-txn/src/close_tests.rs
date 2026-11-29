@@ -418,7 +418,10 @@ fn flush_during_close_syncs_first() {
     eventually("the close", || s.is_closed());
     let inner = s.inner();
     let lsm = inner.storage_of(t).unwrap();
-    assert!(lsm.flush_oldest(&inner.manifest).unwrap(), "flushed");
+    assert!(
+        lsm.flush_oldest(&inner.checkpoint.manifest).unwrap(),
+        "flushed"
+    );
     assert!(
         inner.durable_ts() >= visible,
         "the freeze point was made durable before the install"

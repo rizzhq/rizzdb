@@ -441,7 +441,7 @@ impl EngineInner {
     fn storage_step_inner(&self, lsm: &LsmStorage) -> Result<bool> {
         let config = *lsm.config();
         // (1) One step of the oldest frozen memtable's flush.
-        if lsm.flush_step(&self.manifest, true)? != FlushStep::Nothing {
+        if lsm.flush_step(&self.checkpoint.manifest, true)? != FlushStep::Nothing {
             return Ok(true);
         }
         // (2) A memtable run merge: computed outside every lock, installed with maintenance
@@ -540,7 +540,7 @@ impl EngineInner {
         // (4) One step of a compaction, tree by tree in list order (the row tree first).
         let mut first_error = None;
         for tree in lsm.trees() {
-            match lsm.compact_step(tree, &self.manifest, true) {
+            match lsm.compact_step(tree, &self.checkpoint.manifest, true) {
                 Ok(CompactStep::Nothing) => {}
                 Ok(_) => return Ok(true),
                 Err(e) => {
@@ -564,7 +564,7 @@ impl EngineInner {
     /// appended since the last capture than `checkpoint_wal_bytes` (ADR 0018).
     fn checkpoint_due(&self) -> bool {
         let appended = self.wal_appended.load(RELAXED);
-        let mark = self.checkpoint_wal_mark.load(RELAXED);
+        let mark = self.checkpoint.checkpoint_wal_mark.load(RELAXED);
         self.lsm_env
             .counters
             .checkpoint_requested
@@ -605,6 +605,7 @@ impl EngineInner {
         // `checkpoint()` takes it at, inside the close gate as before).
         let _rank = ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
+            .checkpoint
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -916,7 +917,7 @@ impl EngineInner {
     fn help_inner(&self, stall: Stall) -> Result<bool> {
         match stall {
             Stall::Frozen(t) => match self.storage_of(t) {
-                Some(lsm) => lsm.flush_oldest(&self.manifest),
+                Some(lsm) => lsm.flush_oldest(&self.checkpoint.manifest),
                 None => Ok(false),
             },
             Stall::LevelZero(t, tree) => {
@@ -926,7 +927,7 @@ impl EngineInner {
                 let stop = lsm.config().l0_stop.max(1);
                 let mut any = false;
                 while lsm.level0_runs(tree) >= stop {
-                    match lsm.compact_step(tree, &self.manifest, false)? {
+                    match lsm.compact_step(tree, &self.checkpoint.manifest, false)? {
                         CompactStep::Nothing => break,
                         CompactStep::Stepped => any = true,
                         CompactStep::Finished(_) => {
@@ -942,7 +943,7 @@ impl EngineInner {
                     return Ok(false);
                 };
                 let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&lsm);
-                Ok(lsm.flush_oldest(&self.manifest)? || froze)
+                Ok(lsm.flush_oldest(&self.checkpoint.manifest)? || froze)
             }
         }
     }

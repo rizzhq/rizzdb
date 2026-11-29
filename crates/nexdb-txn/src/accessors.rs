@@ -28,7 +28,7 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn use_up_file_id_lease(&self) -> Result<u64> {
-        let (mut m, _rank) = lock_manifest(&self.manifest);
+        let (mut m, _rank) = lock_manifest(&self.checkpoint.manifest);
         let n = m.lease_remaining();
         for _ in 0..n {
             m.allocate()?;
