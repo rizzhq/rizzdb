@@ -332,7 +332,7 @@ counts production lines that change file or crate; "prod" is net production line
 | 5 | `nexdb-base`: two move commits; the dependency lint | Criterion 1 | 770 / +40 / 0 | 4 | Reviewed | `042f673`, `96b6779`, `c6efb74`, `c58d94a`, `c242ddd`, `ba829e8`, `472a290`, `186dce6`, `e2cd671`; review fixes `ed722e2`, `c9c7338`, `09d2acf`, `51c83d7`, `eec1c8b` |
 | 6 | `nexdb-index`: I1, I2 | Criterion 2 in part (criterion 6 at item 7: the decode tests move with the writer, row 122) | 2 300 / +40 / 1 000 moved | 5 | Reviewed | `bfd85ea`, `48b76fe`, `8e5dd87`, `1f56176` (I1), `c85ce84`, `3f9a541`, `9a3be24`, `aaa4e69`, `8252a32`, `5c2536f` (I2), `5bb7632`, `8253825`, `a54168f`, `f8eb521`; review fixes (in item 7) `8da9065`, `adacf76`, `62d574f`, `544e5a5`, `35ab671`, `9933c0f` |
 | 7 | `nexdb-index`: I3 (with the loom command), I4; the closing commit; ADR amendments; the latency report | Criteria 2, 3, 5, 9 | 2 150 / +60 / 800 moved | 6 | Implemented | `bd3f1d8`, `fa46e98`, `dd50537`, `8ca98ed`, `6455a08`, `bb59d19`, `40ac2b9`, `a93268a` (I3), `ebd48e7`, `e48b7b3`, `544e5a5`, `35ab671`, `58731b7`, `da9197a`, `9ba3834` (I4), `bffc2b2`, `9933c0f` (closing) |
-| 8 | `EngineInner` grouping, seven commits | Criterion 7 | 0 / +60 / 0 | 7 | Pending | |
+| 8 | `EngineInner` grouping, seven commits | Criterion 7 | 0 / +60 / 0 | 7 | Implemented | `606f771`, `719da1b`, `ddd2b54`, `93a195e`, `aec000b`, `7d989ff`, `01929ae` |
 
 **Totals, reconciled with ADR 0041:** about 5 200 production lines change crate (770 to the
 foundation, 4 450 to the index crate); about +700 production lines are added by this phase.

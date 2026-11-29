@@ -1065,6 +1065,141 @@ checks only** until GitHub Actions starts jobs again (row 81).
   checks of the done gate (the batch's own: the full nextest, the release differentials, the
   tiny and column configurations, the crash campaign).
 
+### Item 8 (`EngineInner` grouping, seven commits), 2026-11-29
+
+- **Commits**, one per group, in the spec's order (smallest blast radius first); each changes
+  only the struct (and the new group struct beside it in `lib.rs`), its constructor in
+  `open.rs` and field paths (`self.x` -> `self.group.x`). The paths were rewritten from the
+  compiler's own errors (E0609 "no field", E0615 "method, not a field"), only at the reported
+  span, repeated until the workspace built in every target; a group whose name equals one of
+  its fields (`builds`, `tasks`, `commit`) was first built under a temporary name, then
+  renamed. No method moved, no logic changed.
+
+  | Commit | Group | Fields (declaration order) | Files |
+  | --- | --- | --- | --- |
+  | `606f771` | `hooks: Hooks` (`testing`) | `checkpoint_hook`, `checkpoint_step_probe`, `index_read_probe`, `build_hook`, `create_index_hook`, `backup_hook`, `capture_probe` | 7 |
+  | `719da1b` | `builds: IndexBuilds` | `builds`, `build_failures` | 3 |
+  | `ddd2b54` | `tasks: Tasks` | `executor`, `weak`, `tasks`, `background`, `storage_tasks`, `_clock_wake` | 6 |
+  | `93a195e` | `checkpoint: Checkpoints` | `checkpoint_run`, `manifest`, `checkpoint_wal_mark`, `capture_steps` (`testing`) | 10 |
+  | `aec000b` | `snapshots: Snapshots` | `conflict_horizon`, `version_horizon`, `registry`, `gc`, `retention`, `next_txn_id` | 11 |
+  | `7d989ff` | `reps: Representations` | `maintenance`, `indexes`, `index_stats`, `sync_stats` | 13 |
+  | `01929ae` | `commit: CommitPipeline` | `anatomy`, `commit_times`, `maintenance_waiting`, `priority_gate`, `section` (was `commit`), `visible_ts`, `assigned_ts`, `durable_ts`, `lowest_pending_sync`, `wal_spare`, `leader`, `wal_appended` | 13 |
+
+- **Final shape (criterion 7).** `EngineInner` in declaration (= drop) order: `config`,
+  `tasks`, `reps`, `commit`, `checkpoint`, `vfs`, `hooks` (`testing`), `poisoned`,
+  `snapshots`, `catalog`, `locks`, `recovery`, `lsm_env`, `builds`, `close`, `dir_lock`: 9
+  top-level fields (`config`, `vfs`, `poisoned`, `catalog`, `locks`, `recovery`, `lsm_env`,
+  `close`, `dir_lock`) and 7 groups, 6 without `testing`; `dir_lock` last. 50 fields before
+  (48 in the spec's count plus the two probes, deviation 1).
+- **Criterion 8.** `grep -rn as_any_mut crates/` is empty (B8, item 2);
+  `SyncWriter::index_writer` is the provided method.
+- **Checks.** Before each commit: `cargo fmt --all --check`, both clippy runs,
+  `scripts/check-disallowed.sh`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`,
+  the loom build (`RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test
+  -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib --no-run`, warning-free) and
+  `cargo nextest run --workspace --profile ci`: 1 368 passed, 57 skipped, after every commit.
+  After the last: `cargo doc --workspace --no-deps --all-features` (`-D warnings`),
+  `scripts/check-bench-plain.sh` (11 commands, `testing: off`), the loom command (43 tests:
+  4 + 3 + 36, warning-free), `cargo check --all-targets` of each crate alone (no warning).
+  Not run: the full checks of the done gate.
+- **`check-mir.sh REV` (as built), per commit.** A field-path change is expected to differ;
+  the verdict is evidence here, not a gate. The tool prints at most 30 diff lines per body, so
+  it was run through a wrapper (`scratchpad/29c-8/mirfull.py`) that replaces the module's
+  `difflib` to record both whole bodies of each difference as the tool normalised them and
+  otherwise calls `check_mir.main` unchanged; `classify2.py` then strips every projection
+  through the new group type (`(X.N: nexdb_txn::G)` -> `X`), masks field indices (the
+  projected field's type stays printed) and renumbers locals and blocks. A body equal after
+  that differs only by the regrouped fields' projections and the numbering they shift.
+
+  | Commit | Verdict | Bodies | Projections only | Other (all reviewed) |
+  | --- | --- | --- | --- | --- |
+  | `606f771` | NOT EQUAL (278) | 277 + the new struct | 273 | `Engine::start`, `from_parts` in `test`, `testing` (`dev`, `release` EQUAL: the group is gated) |
+  | `719da1b` | NOT EQUAL (169) | 168 + the new struct | 160 | `Engine::start`, `from_parts` in the 4 configurations |
+  | `ddd2b54` | NOT EQUAL (677) | 676 + the new struct | 668 | the same 8 |
+  | `93a195e` | NOT EQUAL (510) | 509 + the new struct | 501 | the same 8 |
+  | `aec000b` | NOT EQUAL (386) | 385 + the new struct | 377 | the same 8 |
+  | `7d989ff` | NOT EQUAL (641) | 640 + the new struct | 632 | the same 8 |
+  | `01929ae` | NOT EQUAL (538) | 537 + the new struct | 528 | the same 8, and one test (below) |
+
+  The other bodies, statement by statement (locals and blocks erased, as multisets):
+  - `from_parts`: the `EngineInner { … }` aggregate lists the group instead of its fields; one
+    new aggregate of the group; the cleanup drops of the moved temporaries on unwind paths
+    change with the evaluation order (one `drop` of the group temporary more, or fewer drops of
+    single fields), and in one configuration a `StorageLive`/`StorageDead` pair of the
+    temporary. The constructor, as the spec allows.
+  - `Engine::start`: its cleanup path drops the partially moved `EngineInner` field by field
+    (`inner.dir_lock` is assigned before `Arc::new_cyclic`); the group's per-field drops
+    become one drop of the group, and the flag switches between them go. This chain is the
+    compiler's printed drop order of the top-level fields, read out per commit
+    (`scratchpad/29c-8/dropord.py`), e.g. at `01929ae` (`testing`): `config tasks reps commit
+    checkpoint vfs hooks snapshots catalog locks recovery lsm_env builds dir_lock` (fields
+    without drop glue are not dropped), in each commit equal to the declaration order.
+  - `01929ae`, test `tests::read_only_transactions_reject_writes_and_skip_the_commit_mutex`:
+    the text of `assert!(e.commit.is_poisoned())`'s panic message, which `assert!` builds from
+    the source expression, is now `e.commit.section.is_poisoned()`.
+
+  Nothing else differs. Scratch removed after each run (3.6 GB each).
+- **Drop order.** Field declaration order is drop order; `Engine::drop` (close, `stop_tasks`,
+  `seal_on_close`) runs before any field drops and only its paths changed. Each group sits at
+  its first field's position and keeps its members' relative order; top-level fields keep
+  theirs; `dir_lock` stays last. What moves earlier, per commit (from the source, every pair
+  whose relative order changed), and why it cannot be observed. Every `Drop` impl of the
+  workspace was listed and those reachable from the fields read: `SimFile` (and a real file's
+  descriptor), `SimLock`/`StdLock` (only `dir_lock`), `RunHandle` (inside `catalog` and
+  `lsm_env`, which keep their order), `FileHold`, `SnapshotPin`, `ThreadExecutor` (the
+  executor stays second); none reads another field of `EngineInner`, and none is in a moved
+  field except as noted.
+  - `606f771`: the four later hooks drop before `poisoned` … `build_failures` (and
+    `capture_probe` before `wal_appended`, `checkpoint_wal_mark`, `capture_steps`). They hold
+    closures the tests installed (`Arc<dyn Fn>`); no `Drop` impl of a field calls a hook, and a
+    closure dropped earlier only releases its captures earlier, when nothing else of the
+    engine is alive.
+  - `719da1b`: no pair changes order.
+  - `ddd2b54`: `background` (an atomic), `storage_tasks` and `_clock_wake` drop before every
+    field between `executor` and their old positions. Both task maps are `None` once
+    `Engine::drop`'s `stop_tasks` ran (every `Engine` holds a strong reference, so this
+    precedes the last one's drop), and before `Engine::start` they are empty; `TaskHandle` has
+    no `Drop`. `_clock_wake` is an `Arc<dyn Fn>` that bumps `lsm_env`'s progress counter
+    through its own `Arc`; the clock holds only a `Weak` (`on_advance`), so a clock move during
+    or after the drop skips it either way. `tasks` still drops before `storage_tasks`.
+  - `93a195e`: only `checkpoint_wal_mark` and `capture_steps` (atomics, no drop glue) move.
+  - `aec000b`: `registry` (and `gc`, `retention`, `next_txn_id`, no drop glue) drops before
+    `catalog` and `locks`. `SnapshotRegistry` has no `Drop`; every `SnapshotPin` owns its own
+    `Arc<SnapshotRegistry>`, so the engine's reference going first never frees the registry
+    under a pin; the registry's `Arc<LockStats>` is its own clone.
+  - `7d989ff`: no pair changes order (the four fields were already adjacent).
+  - `01929ae`: the timestamps (atomics), `wal_spare` and `leader` drop before `checkpoint`,
+    `vfs`, `hooks`, `poisoned`; `wal_appended` also before `snapshots` … `builds`. `leader`'s
+    `SyncPoint` holds the current WAL segment's sync handle and the WAL's shared state,
+    `SpareMaker` a `vfs` clone and the shared state; neither type nor `WalShared` has a `Drop`.
+    They still drop after `section` (whose `Durable` holds the same segment), in the same
+    order as before, so the segment's last handle is released by the same field. A file
+    handle's drop concerns that file only (`SimFile`: the handle count and the freeing of a
+    deleted file's data, under the sim's own state through its own `Arc`; a real file: its
+    descriptor), independent of when the checkpointer's files or the `vfs` field drop.
+    `wal_appended` is an `Arc<AtomicU64>` shared with `lsm_env`, without drop glue beyond the
+    count.
+  No field's position mattered, so none stayed at the top level beyond the spec's nine.
+- **Deviations, to be confirmed by the coordinator.**
+  1. `Hooks` has seven fields, not five: `checkpoint_step_probe` (`dd1b570`) and
+     `index_read_probe` (`d360a0f`), both added on 2026-11-27 after the spec, are
+     `testing`-gated test probes of the same kind and are grouped with the hooks, so the
+     top-level count stays the spec's nine.
+  2. The group structs are private items of the crate root (visible crate-wide, like the
+     fields were); each member keeps its visibility, and a group field is `pub(crate)` where a
+     member was.
+  3. The constructor evaluates each group's initialisers where the group stands, so a few
+     side-effect-free initialisers run in another order (e.g. `SnapshotRegistry::with_locks`
+     now before `RootCell::new` of the catalog); visible only in the unwind cleanups of
+     `from_parts` (above).
+  4. One assertion message of a test changed with its expression (above).
+  5. `check-mir` was run through a wrapper that records whole bodies (the tool unchanged), and
+     the differences were classified by two scripts in the session scratch directory
+     (`scratchpad/29c-8/`: `mirfull.py`, `classify2.py`, `dropord.py`, and the per-commit
+     outputs `mirN/out.txt`, `mirN/classify.txt`).
+- **Item 8 status: `Implemented`.** Commits `606f771`, `719da1b`, `ddd2b54`, `93a195e`,
+  `aec000b`, `7d989ff`, `01929ae` and this log's commit; local only.
+
 ## Review log
 
 Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not acceptable
