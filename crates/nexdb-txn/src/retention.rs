@@ -86,7 +86,13 @@ impl EngineInner {
         crate::spawn_into(&self.tasks.storage_tasks, StorageTask::Gc, true, || {
             executor.spawn(
                 TaskName::Gc,
-                Box::new(move || weak.upgrade().map_or(Step::Done, |e| e.gc_task_step())),
+                Box::new(move || {
+                    weak.upgrade().map_or(Step::Done, |e| {
+                        let step = e.gc_task_step();
+                        e.note_step(TaskName::Gc, step, false);
+                        step
+                    })
+                }),
             )
         });
     }

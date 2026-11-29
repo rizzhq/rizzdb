@@ -1514,6 +1514,13 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
             commit(&[&f.lsm, &reference], &reference, ts(t), &[m]);
         }
         assert!(f.lsm.freeze());
+        // Phase 30b: a task step reports the flush another holder runs.
+        let held = std_lock(&f.lsm.flush);
+        assert_eq!(
+            f.lsm.flush_step(&f.manifest, true).unwrap(),
+            FlushStep::Busy
+        );
+        drop(held);
         // The task starts the flush; the helper (blocking, no backoff) finishes it.
         assert_eq!(
             f.lsm.flush_step(&f.manifest, true).unwrap(),
@@ -1536,8 +1543,8 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
     let held = std_lock(&slot);
     assert_eq!(
         f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
-        CompactStep::Nothing,
-        "a task step skips while another holder has the mutex"
+        CompactStep::Busy,
+        "a task step skips while another holder has the mutex (Phase 30b: and says so)"
     );
     drop(held);
     let mut steps = 1;
@@ -1548,7 +1555,7 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
                 assert!(installed);
                 break;
             }
-            CompactStep::Nothing => panic!("the compaction was lost"),
+            CompactStep::Nothing | CompactStep::Busy => panic!("the compaction was lost"),
         }
     }
     assert!(steps > 2, "{steps}");

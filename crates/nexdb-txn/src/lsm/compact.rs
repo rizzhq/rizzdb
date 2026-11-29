@@ -30,9 +30,11 @@ pub(super) struct CompactionState {
 /// What one compaction step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactStep {
-    /// Nothing to compact (or waiting: no entry, uninstalled runs, backoff, corrupt tree, or
-    /// another holder runs it).
+    /// Nothing to compact (or waiting: no entry, uninstalled runs, backoff, corrupt tree).
     Nothing,
+    /// Phase 30b (`Engine::settle`): a task step found the tree's compaction mutex held by
+    /// another holder, who runs its compaction.
+    Busy,
     /// One bounded step.
     Stepped,
     /// The compaction finished: installed (`true`), or stale and retired.
@@ -122,7 +124,7 @@ impl LsmAuthority {
         while self.compaction_in_progress(tree) {
             match self.compact_step(tree, manifest, false)? {
                 CompactStep::Stepped => {}
-                CompactStep::Nothing | CompactStep::Finished(_) => break,
+                CompactStep::Nothing | CompactStep::Busy | CompactStep::Finished(_) => break,
             }
         }
         Ok(())
@@ -143,7 +145,7 @@ impl LsmAuthority {
     ) -> Result<bool> {
         loop {
             match self.compact_step(tree, manifest, false)? {
-                CompactStep::Nothing => return Ok(false),
+                CompactStep::Nothing | CompactStep::Busy => return Ok(false),
                 CompactStep::Stepped => {}
                 CompactStep::Finished(installed) => return Ok(installed),
             }
@@ -301,7 +303,7 @@ impl LsmAuthority {
             match slot.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(CompactStep::Nothing),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(CompactStep::Busy),
             }
         } else {
             std_lock(&slot)

@@ -65,8 +65,11 @@ pub(crate) fn retry_after(now: MonoTime, backoff: std::time::Duration, failures:
 /// What one flush step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlushStep {
-    /// No frozen memtable (or, for a task step, the flush backs off or another holder runs it).
+    /// No frozen memtable (or, for a task step, the flush backs off).
     Nothing,
+    /// Phase 30b (`Engine::settle`): a task step found the flush mutex held by another
+    /// holder, who runs the flush.
+    Busy,
     /// One bounded step of the oldest frozen memtable's flush.
     Stepped,
     /// The flush finished and installed (durably or in memory).
@@ -154,7 +157,7 @@ impl LsmAuthority {
             match self.flush.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Ok(FlushStep::Nothing),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(FlushStep::Busy),
             }
         } else {
             std_lock(&self.flush)
@@ -200,7 +203,7 @@ impl LsmAuthority {
     ) -> Result<bool> {
         loop {
             match self.flush_step_locked(state, manifest)? {
-                FlushStep::Nothing => return Ok(false),
+                FlushStep::Nothing | FlushStep::Busy => return Ok(false),
                 FlushStep::Stepped => {}
                 FlushStep::Installed => return Ok(true),
             }

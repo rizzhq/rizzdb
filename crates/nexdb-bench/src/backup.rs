@@ -26,7 +26,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::data::{ITEMS, Zipf, gen_row};
-use crate::experiments::{percentile, settle_storage};
+use crate::experiments::{SETTLE, percentile};
 use crate::workload::{Representations, engine_config, setup_reps};
 
 /// The parameters of [`backup_bench`].
@@ -239,7 +239,7 @@ pub fn backup_bench(dir: &Path, dest: &Path, opts: &BackupBenchOpts) -> BackupBe
         .expect("create (the directory must be empty)");
     let t0 = Instant::now();
     setup_reps(&engine, opts.rows, opts.seed, Representations::IndexOnly);
-    settle_storage(&engine);
+    engine.settle(SETTLE).expect("the engine settles");
     engine.checkpoint().expect("checkpoint after the load");
     report.load = t0.elapsed();
     let done = AtomicBool::new(false);

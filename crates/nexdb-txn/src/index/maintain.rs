@@ -158,6 +158,9 @@ impl EngineInner {
         for p in 0..shared.positions.len() {
             pruned |= self.prune_position(shared, p, horizon, between);
         }
+        // Phase 30b: an install may have raised the index's lower bound (coverage changed):
+        // coverage waits re-check (`wait_until_covered`).
+        shared.rep.control().notify();
         pruned
     }
 

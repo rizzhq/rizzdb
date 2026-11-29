@@ -2474,7 +2474,9 @@ pub fn analytics(
         let t1 = Instant::now();
         engine.checkpoint_flushing().expect("flush");
         engine.gc();
-        crate::experiments::settle_storage(&engine);
+        engine
+            .settle(crate::experiments::SETTLE)
+            .expect("the engine settles");
         engine.lsm_compact_all(t).expect("compact");
         engine.checkpoint().expect("checkpoint");
         report.compact = t1.elapsed();

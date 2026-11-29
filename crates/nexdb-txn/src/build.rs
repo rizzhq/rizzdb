@@ -631,39 +631,43 @@ impl EngineInner {
             return;
         };
         let weak = self.tasks.weak.clone();
-        crate::spawn_into(
-            &self.tasks.storage_tasks,
-            crate::StorageTask::Build(i),
-            false,
-            || {
-                executor.spawn(
-                    crate::TaskName::Build(i),
-                    Box::new(move || {
-                        weak.upgrade().map_or(Step::Done, |e| {
-                            let step = e.build_step(i);
-                            // Phase 30b: a backfill install is new work for the table's
-                            // storage task; a failed attempt retries at its backoff's end.
-                            e.wake_storage_news();
-                            match step {
-                                Step::Idle => e.wake_task_at(
-                                    crate::StorageTask::Build(i),
-                                    e.build_retry_at(i),
-                                ),
-                                // Phase 30b: a finished build leaves the engine's map (its
-                                // handle drops; the pool removes the task).
-                                Step::Done => e.forget_storage_task(crate::StorageTask::Build(i)),
-                                Step::Progress => {}
-                            }
-                            step
-                        })
-                    }),
-                )
-            },
-        );
+        let tasks = self.tasks.storage_tasks.clone();
+        let key = crate::StorageTask::Build(i);
+        crate::spawn_into(&self.tasks.storage_tasks, key, false, || {
+            executor.spawn(
+                crate::TaskName::Build(i),
+                Box::new(move || {
+                    let step = weak.upgrade().map_or(Step::Done, |e| {
+                        let step = e.build_step(i);
+                        // Phase 30b: a backfill install is new work for the table's storage
+                        // task; a failed attempt retries at its backoff's end.
+                        e.wake_storage_news();
+                        if step == Step::Idle {
+                            e.wake_task_at(key, e.build_retry_at(i));
+                        }
+                        e.note_step(crate::TaskName::Build(i), step, false);
+                        step
+                    });
+                    // Phase 30b: a finished build's handle leaves the engine's map, with the
+                    // engine released first (a close that no longer finds the handle does not
+                    // wait for this step, which then holds no engine reference).
+                    if step == Step::Done {
+                        let handle = lock_map(&tasks).as_mut().and_then(|m| m.remove(&key));
+                        drop(handle);
+                    }
+                    step
+                }),
+            )
+        });
         // A build that ended before its handle was inserted (its last step's removal found
-        // nothing) leaves the map here: its job is gone before that step returns.
+        // nothing): the handle leaves here, stopped, so its last step has returned.
         if self.build_job(i).is_none() {
-            self.forget_storage_task(crate::StorageTask::Build(i));
+            let handle = lock_map(&self.tasks.storage_tasks)
+                .as_mut()
+                .and_then(|m| m.remove(&key));
+            if let Some(mut handle) = handle {
+                handle.stop();
+            }
         }
     }
 
@@ -824,4 +828,10 @@ mod loom_flag {
     fn loom_completion_flag_covers_every_commit_above_f_must_fail() {
         model(false);
     }
+}
+
+/// Locks a task map (a leaf), ignoring poisoning.
+fn lock_map<T>(map: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    map.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

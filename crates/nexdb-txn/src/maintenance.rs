@@ -57,7 +57,7 @@ impl EngineInner {
 
     /// Like [`EngineInner::maintain_one`], but waits for a concurrent caller instead of
     /// returning `Idle`, so `Idle` always means a genuine step without progress.
-    fn maintain_blocking(&self, rep: RepId) -> Step {
+    pub(crate) fn maintain_blocking(&self, rep: RepId) -> Step {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
@@ -147,6 +147,7 @@ impl EngineInner {
                         if step == Step::Idle && e.backing_off(rep) {
                             e.wake_rep(rep, e.rep_retry_at(rep));
                         }
+                        e.note_step(TaskName::Index(i), step, false);
                         step
                     })
                 }),
@@ -169,8 +170,11 @@ impl EngineInner {
                 executor.spawn(
                     TaskName::Checkpoint,
                     Box::new(move || {
-                        weak.upgrade()
-                            .map_or(Step::Done, |e| e.checkpoint_task_step())
+                        weak.upgrade().map_or(Step::Done, |e| {
+                            let step = e.checkpoint_task_step();
+                            e.note_step(TaskName::Checkpoint, step, false);
+                            step
+                        })
                     }),
                 )
             },
@@ -187,6 +191,7 @@ impl EngineInner {
                         weak.upgrade()
                             .map_or(Step::Done, |e| e.storage_task_step(table))
                     }),
+                    // (`storage_task_step` notes its step for `Engine::settle`.)
                 )
             },
         );
@@ -224,17 +229,21 @@ impl EngineInner {
     /// One step of `table`'s storage task (`Done` once the table is gone).
     fn storage_task_step(&self, table: TableId) -> Step {
         let Some(lsm) = self.storage_of(table) else {
+            self.note_step(TaskName::Storage(table), Step::Done, false);
             return Step::Done;
         };
         // A panicking step ends the task (the executor reports it); the table is marked so
         // stalled committers help instead of waiting for a task that never runs again (agent
         // code review of item 6).
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.storage_step(&lsm))) {
-            Ok(step) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.storage_step_outcome(&lsm)
+        })) {
+            Ok((step, busy)) => {
                 // Phase 30b: a failed flush or compaction retries at its backoff's end.
                 if step == Step::Idle {
                     self.wake_task_at(StorageTask::Table(table), self.storage_retry_at(&lsm));
                 }
+                self.note_step(TaskName::Storage(table), step, busy);
                 step
             }
             Err(panic) => {
@@ -318,7 +327,12 @@ impl EngineInner {
         )
     }
 
-    /// `coverage` returns `None` for an unknown representation, else its coverage.
+    /// `coverage` returns `None` for an unknown representation, else its coverage. With a
+    /// background executor (Phase 30b) it waits on the representation's notifications (every
+    /// lifecycle store, attach and prune install, the close and a move of the engine's clock
+    /// notify them) until `ts` is covered or the deadline; a rebuild backing off waits the same
+    /// way until its retry time. No `yield_now` loop. A poisoned engine is seen at the next
+    /// notification or at the deadline.
     fn wait_until_covered(
         &self,
         rep: RepId,
@@ -327,33 +341,50 @@ impl EngineInner {
         timeout: std::time::Duration,
     ) -> bool {
         let deadline = self.clock().now().saturating_add(timeout);
-        let mut idle = 0;
-        loop {
+        let RepId::Index(i) = rep;
+        // `Some(answer)` once it is decided, `None` while `ts` may still be covered.
+        let decided = || -> Option<bool> {
             if self.poisoned() || self.close.is_closed() || ts > self.visible_ts() {
-                return false; // a future snapshot cannot be covered
+                return Some(false); // a future snapshot cannot be covered
             }
             let Some(coverage) = coverage() else {
-                return false;
+                return Some(false); // an unknown representation
             };
             match coverage {
-                Some(c) if c.contains(ts) => return true,
-                Some(c) if ts < c.lower => return false,
-                _ => {}
+                Some(c) if c.contains(ts) => Some(true),
+                Some(c) if ts < c.lower => Some(false),
+                _ => None,
             }
+        };
+        let mut idle = 0;
+        loop {
+            if let Some(answer) = decided() {
+                return answer;
+            }
+            let Some(state) = self.index_state(i) else {
+                return false;
+            };
+            let control = state.rep.control();
             if self.tasks.background.load(Ordering::Acquire) {
-                if self.clock().now() >= deadline {
-                    return false;
-                }
-                std::thread::yield_now();
-                continue;
+                return control
+                    .wait_for(&*self.config.clock, deadline, decided)
+                    .unwrap_or(false);
             }
             match self.maintain_blocking(rep) {
                 Step::Idle if self.backing_off(rep) => {
-                    // A rebuild waits for its backoff (clock seam): idle until then.
-                    if self.clock().now() >= deadline {
-                        return false;
+                    // A rebuild waits for its backoff (clock seam) or a notification.
+                    let until = self.rep_retry_at(rep).map_or(deadline, |t| t.min(deadline));
+                    let retry = || {
+                        decided()
+                            .map(Some)
+                            .or_else(|| (!self.backing_off(rep)).then_some(None))
+                    };
+                    match control.wait_for(&*self.config.clock, until, retry) {
+                        Some(Some(answer)) => return answer,
+                        Some(None) => {}
+                        None if self.clock().now() >= deadline => return false,
+                        None => {}
                     }
-                    std::thread::yield_now();
                 }
                 Step::Idle => {
                     idle += 1;
