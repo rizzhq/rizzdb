@@ -196,6 +196,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn set_build_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self
+            .hooks
             .build_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
@@ -207,6 +208,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn set_create_index_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self
+            .hooks
             .create_index_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
@@ -389,6 +391,7 @@ impl EngineInner {
                 #[cfg(feature = "testing")]
                 {
                     let hook = self
+                        .hooks
                         .build_hook
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

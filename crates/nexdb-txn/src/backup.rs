@@ -134,6 +134,7 @@ impl EngineInner {
     fn backup_into(&self, dest: &dyn Vfs, created: &mut Vec<String>) -> Result<BackupReport> {
         #[cfg(feature = "testing")]
         let hook = self
+            .hooks
             .backup_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -251,6 +252,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn set_backup_hook(&self, hook: Option<BackupHook>) {
         *self
+            .hooks
             .backup_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;

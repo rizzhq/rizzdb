@@ -9,6 +9,7 @@ impl crate::EngineInner {
     #[doc(hidden)]
     pub fn set_index_read_probe(&self, probe: Option<crate::CheckpointHook>) {
         *self
+            .hooks
             .index_read_probe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
@@ -17,6 +18,7 @@ impl crate::EngineInner {
     /// Takes and runs the index-read probe, if set.
     pub(super) fn run_index_read_probe(&self) {
         let probe = self
+            .hooks
             .index_read_probe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

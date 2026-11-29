@@ -453,17 +453,9 @@ pub struct EngineInner {
     manifest: std::sync::Mutex<Checkpointer>,
     /// The database directory (component files are written in place).
     vfs: std::sync::Arc<dyn Vfs>,
-    /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
+    /// **Test only:** the test hooks and probes (`Hooks`).
     #[cfg(feature = "testing")]
-    checkpoint_hook: std::sync::Mutex<Option<CheckpointHook>>,
-    /// **Test only:** runs in the checkpoint task's step before it takes the checkpoint-run
-    /// mutex (`EngineInner::set_checkpoint_step_probe`).
-    #[cfg(feature = "testing")]
-    checkpoint_step_probe: std::sync::Mutex<Option<CheckpointHook>>,
-    /// **Test only:** runs once in an ordered-index read between its entry read and its row
-    /// fetch (`EngineInner::set_index_read_probe`).
-    #[cfg(feature = "testing")]
-    index_read_probe: std::sync::Mutex<Option<CheckpointHook>>,
+    hooks: Hooks,
     pub(crate) poisoned: AtomicBool,
     /// Every commit at or below it is applied, represented and published; snapshots read at it
     /// (ADR 0023 decision 1).
@@ -517,16 +509,6 @@ pub struct EngineInner {
     /// Phase 23: builds that failed, with the reason `wait_index_ready` returns.
     build_failures:
         std::sync::Mutex<std::collections::BTreeMap<nexdb_core::IndexId, nexdb_core::Error>>,
-    /// Phase 23, **test only:** run before every backfill scan chunk.
-    #[cfg(feature = "testing")]
-    build_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
-    /// Phase 23, **test only:** run in an ordered create's drained section just before its
-    /// `CreateIndex` append (review of items 10–11, M-1).
-    #[cfg(feature = "testing")]
-    create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
-    /// Phase 26, **test only:** run at each point of a backup (`crate::backup`).
-    #[cfg(feature = "testing")]
-    backup_hook: std::sync::Mutex<Option<BackupHook>>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
@@ -534,10 +516,6 @@ pub struct EngineInner {
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
     #[cfg(feature = "testing")]
     capture_steps: std::sync::atomic::AtomicU64,
-    /// **Test only:** called with `true` right after a checkpoint capture entered the commit
-    /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).
-    #[cfg(feature = "testing")]
-    capture_probe: CaptureProbeCell,
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -550,6 +528,30 @@ pub struct EngineInner {
     /// session or transaction drops: another process cannot open the directory while a stale
     /// transaction still reads its files.
     dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
+}
+
+/// [`EngineInner`]'s test hooks and probes (Phase 29c, criterion 7), in the order the fields
+/// had in it.
+#[cfg(feature = "testing")]
+struct Hooks {
+    /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
+    checkpoint_hook: std::sync::Mutex<Option<CheckpointHook>>,
+    /// **Test only:** runs in the checkpoint task's step before it takes the checkpoint-run
+    /// mutex (`EngineInner::set_checkpoint_step_probe`).
+    checkpoint_step_probe: std::sync::Mutex<Option<CheckpointHook>>,
+    /// **Test only:** runs once in an ordered-index read between its entry read and its row
+    /// fetch (`EngineInner::set_index_read_probe`).
+    index_read_probe: std::sync::Mutex<Option<CheckpointHook>>,
+    /// Phase 23, **test only:** run before every backfill scan chunk.
+    build_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Phase 23, **test only:** run in an ordered create's drained section just before its
+    /// `CreateIndex` append (review of items 10–11, M-1).
+    create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Phase 26, **test only:** run at each point of a backup (`crate::backup`).
+    backup_hook: std::sync::Mutex<Option<BackupHook>>,
+    /// **Test only:** called with `true` right after a checkpoint capture entered the commit
+    /// section and with `false` right before it leaves it (`EngineInner::set_capture_probe`).
+    capture_probe: CaptureProbeCell,
 }
 
 /// A storage-side task (Phase 13b).

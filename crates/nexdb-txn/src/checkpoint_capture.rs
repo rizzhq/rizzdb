@@ -185,6 +185,7 @@ impl EngineInner {
         }
         #[cfg(feature = "testing")]
         let hook = self
+            .hooks
             .checkpoint_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -208,7 +209,7 @@ impl EngineInner {
     fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
         let flushing = kind == CheckpointKind::Flushing;
         #[cfg(feature = "testing")]
-        let probe = self.capture_probe.get(); // its mutex is never taken under the section
+        let probe = self.hooks.capture_probe.get(); // its mutex is never taken under the section
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
@@ -344,7 +345,7 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_capture_probe(&self, probe: Option<CaptureProbe>) {
-        self.capture_probe.set(probe);
+        self.hooks.capture_probe.set(probe);
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
@@ -411,6 +412,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn set_checkpoint_hook(&self, hook: Option<CheckpointHook>) {
         *self
+            .hooks
             .checkpoint_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
@@ -425,6 +427,7 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn set_checkpoint_step_probe(&self, probe: Option<CheckpointHook>) {
         *self
+            .hooks
             .checkpoint_step_probe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
@@ -433,6 +436,7 @@ impl EngineInner {
     /// Runs the checkpoint step's probe, if set, without holding its mutex.
     pub(crate) fn run_checkpoint_step_probe(&self) {
         let probe = self
+            .hooks
             .checkpoint_step_probe
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
