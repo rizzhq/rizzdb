@@ -324,7 +324,7 @@ impl EngineInner {
     /// representation whose `retry_at` is in the future, after a failed attempt or an attach
     /// overflow (which counts no rebuild; Phase 30a item 17).
     pub(crate) fn backing_off(&self, rep: RepId) -> bool {
-        let backoff = |ctl: &crate::root::RepControl| {
+        let backoff = |ctl: &nexdb_index::rep::RepControl| {
             ctl.lifecycle() == Lifecycle::Registered && self.clock().now() < ctl.retry_at()
         };
         let RepId::Index(i) = rep;

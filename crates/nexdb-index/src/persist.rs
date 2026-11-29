@@ -15,13 +15,13 @@ use nexdb_log::files::{FileId, FileRef};
 use nexdb_log::manifest::RepKey;
 use nexdb_log::{DurableMeta, Vfs};
 
-use crate::index::root::IndexRoot;
-use crate::root::RepId;
+use crate::rep::RepId;
+use crate::root::IndexRoot;
 
 /// Describes a representation's entry in the **current manifest** (Phase 14 spec, "Types and
 /// interfaces"); written only under the manifest mutex (installs, and the engine start after
 /// recovery), read by the checkpoint capture. Shared per representation beside its root
-/// ([`crate::root::RepControl::persist`]), all atomics, no lock.
+/// ([`crate::rep::RepControl::persist`]), all atomics, no lock.
 #[derive(Debug, Default)]
 pub struct RepPersist {
     /// The persisted entry's `replay_from` (0: none, i.e. kind 4 or never written).
@@ -253,16 +253,16 @@ pub fn write_rep_file(
         (RepKey::Index(i), RepRoot::Index(root)) => {
             let (def, _) = &header.indexes[&i];
             let table = &header.tables[&def.table];
-            let file_header = crate::index_file::IndexFileHeader {
+            let file_header = crate::file::IndexFileHeader {
                 written_at: c,
                 index: i,
                 table: def.table,
                 next_sequence: table.next_sequence,
-                positions: crate::index_file::IndexFileHeader::positions_of(def, &table.def),
+                positions: crate::file::IndexFileHeader::positions_of(def, &table.def),
                 schema_columns: u32::try_from(table.def.columns.len())
                     .expect("column slots fit a u32"),
             };
-            crate::index_file::write_index_file_buffered(vfs, id, &file_header, root)
+            crate::file::write_index_file_buffered(vfs, id, &file_header, root)
         }
     }
 }

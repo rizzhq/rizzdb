@@ -832,15 +832,15 @@ pub fn write_derived_file(
             (id.sequence, codes)
         }),
     );
-    let header = crate::index_file::IndexFileHeader {
+    let header = nexdb_index::file::IndexFileHeader {
         written_at: state.visible_ts,
         index,
         table: def.table,
         next_sequence: table.next_sequence,
-        positions: crate::index_file::IndexFileHeader::positions_of(def, &table.def),
+        positions: nexdb_index::file::IndexFileHeader::positions_of(def, &table.def),
         schema_columns: u32::try_from(table.def.columns.len()).expect("column slots fit in u32"),
     };
-    crate::index_file::write_index_file(vfs, id, &header, &root)
+    nexdb_index::file::write_index_file(vfs, id, &header, &root)
 }
 
 /// What [`check_derived_files`] checked: per persisted entry its key, its file's `written_at`
@@ -901,7 +901,7 @@ pub fn check_derived_files_with(
             RepKey::Index(i) => {
                 let (def, _) = &state.indexes[&i];
                 let table = &state.tables[&def.table].def;
-                let expect = crate::index_file::IndexFileExpect {
+                let expect = nexdb_index::file::IndexFileExpect {
                     def: def.clone(),
                     data_types: def
                         .columns()
@@ -913,7 +913,7 @@ pub fn check_derived_files_with(
                     max_codes: u32::MAX - 1,
                 };
                 let loaded =
-                    crate::index_file::read_index_file(vfs.as_ref(), &names, &entry.file, &expect)
+                    nexdb_index::file::read_index_file(vfs.as_ref(), &names, &entry.file, &expect)
                         .map_err(|e| fail(e.to_string()))?;
                 let at = loaded.header.written_at;
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;

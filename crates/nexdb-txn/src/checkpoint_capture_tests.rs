@@ -9,7 +9,7 @@ use nexdb_log::files::{FileId, FileRef};
 use nexdb_log::manifest::{DerivedEntry, DerivedState, ManifestV2, RepKey, SystemEntry};
 
 use crate::checkpoint_capture::{check_derived_file, derived_entry};
-use crate::persist::{CapturedRep, PersistState, RepCapture};
+use nexdb_index::persist::{CapturedRep, PersistState, RepCapture};
 
 /// A second index (Phase 25b: in place of the projection the rules were tested with).
 const KP: RepKey = RepKey::Index(IndexId::new(1));
@@ -102,8 +102,8 @@ fn raise_and_keep_need_the_entry_the_capture_read() {
 }
 
 /// An index root for `Write` captures (its content is not read here).
-fn dummy_root() -> crate::persist::RepRoot {
-    crate::persist::RepRoot::Index(std::sync::Arc::new(crate::index::IndexRoot::empty(
+fn dummy_root() -> nexdb_index::persist::RepRoot {
+    nexdb_index::persist::RepRoot::Index(std::sync::Arc::new(crate::index::IndexRoot::empty(
         1,
         Timestamp::ZERO,
     )))

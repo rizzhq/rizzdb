@@ -23,10 +23,10 @@ use nexdb_core::{
 };
 
 use crate::index::{IndexRoot, RowSource, merge_batch};
-use crate::root::LiveRoot;
 use crate::table::{Projection, TableReader};
 use crate::txn::{Txn, WriteOp};
 use nexdb_index::pbitmap::Candidates;
+use nexdb_index::rep::LiveRoot;
 
 /// Phase 24b: one position of a bitmap index (ADR 0033: position `p` is the index's `p`-th
 /// column, `IndexDef::bitmap_positions`).

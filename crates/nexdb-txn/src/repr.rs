@@ -7,4 +7,4 @@
 //! dense commit order, so its coverage is a contiguous prefix.
 
 /// Phase 29c (B2): defined in `root.rs`; this module keeps the public path.
-pub use crate::root::RepId;
+pub use nexdb_index::rep::RepId;

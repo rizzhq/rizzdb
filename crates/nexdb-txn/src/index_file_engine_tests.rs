@@ -19,10 +19,10 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::index::{IndexWriter, LoadedIndexWriter, SettlePath, WriterImage, exact_root};
-use crate::index_file::*;
 use crate::index_file_tests::{Craft, INDEXES, SLOTS, T, bitmap, names, valid};
 use crate::repr::RepId;
 use crate::{Engine, EngineConfig, ReadTxn};
+use nexdb_index::file::*;
 
 fn engine(vfs: &std::sync::Arc<SimVfs>, work_batch: usize) -> Engine {
     let e = Engine::create(
@@ -159,7 +159,7 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
         index: i,
         table: def.table,
         next_sequence,
-        positions: vec![crate::index_file::PositionHeader {
+        positions: vec![nexdb_index::file::PositionHeader {
             column: def.bitmap_column().expect("a bitmap index").column,
             data_type,
             bands: def.bitmap_positions()[0].bands.clone(),

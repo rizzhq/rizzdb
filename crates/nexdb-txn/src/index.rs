@@ -42,10 +42,6 @@ use crate::authority::put_row;
 use crate::handover::SyncBuild;
 #[cfg(all(test, not(loom)))]
 use crate::repr::RepId;
-#[cfg(all(test, not(loom)))]
-use crate::root::Lifecycle;
-#[cfg(test)]
-use crate::root::Root;
 #[cfg(any(doc, all(test, loom)))]
 use crate::synchronous::SyncWriter;
 #[cfg(doc)]
@@ -56,28 +52,29 @@ use nexdb_base::locks::LockClass;
 use nexdb_base::locks::LockStats;
 #[cfg(test)]
 use nexdb_base::sync::{Arc, Ordering};
+#[cfg(all(test, not(loom)))]
+use nexdb_index::rep::Lifecycle;
+#[cfg(test)]
+use nexdb_index::rep::Root;
 
 mod check;
-mod codes;
 mod keep;
 mod maintain;
 mod read;
-pub(crate) mod root;
-mod shared;
 mod source;
 mod writer;
 
 #[cfg(feature = "testing")]
 pub(crate) use check::*;
-pub(crate) use codes::*;
 pub(crate) use keep::*;
 pub use keep::{RetainedBatch, RetainedValues};
 pub(crate) use maintain::Indexes;
 #[cfg(any(doc, feature = "testing"))]
 pub(crate) use maintain::*;
+pub(crate) use nexdb_index::codes::*;
+pub(crate) use nexdb_index::root::*;
+pub use nexdb_index::shared::*;
 pub(crate) use read::*;
-pub(crate) use root::*;
-pub use shared::*;
 pub use source::*;
 pub(crate) use writer::*;
 

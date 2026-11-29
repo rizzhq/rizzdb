@@ -23,11 +23,11 @@ use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
 use crate::repr::RepId;
-use crate::root::RepControl;
 /// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
 use nexdb_base::locks::{LockStats, WaitHistogram};
 #[cfg(test)]
 use nexdb_base::sync::Ordering;
+use nexdb_index::rep::RepControl;
 
 /// The single writer of one attached synchronous representation (Phase 11 spec, "Single-writer
 /// rule"): it changes the representation's published state only under the commit mutex.
@@ -76,7 +76,7 @@ pub(crate) trait SyncWriter: Send {
     /// The root this writer last published (its state between commits, so the root at
     /// `applied = visible_ts` in the commit section), for a checkpoint's write (Phase 14
     /// spec, "Checkpoint decisions"); O(1). `None` for test writers.
-    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
+    fn persist_root(&self) -> Option<nexdb_index::persist::RepRoot> {
         None
     }
     /// Whether [`Self::persist_root`] returns a root (the checkpoint capture decides with this
@@ -402,9 +402,9 @@ pub(crate) mod testing {
 
     use super::{Retired, SyncWriter, injection_point};
     use crate::repr::RepId;
-    use crate::root::{HasLower, RepControl, RepShared, Root};
     use nexdb_base::locks::{LockClass, LockStats};
     use nexdb_base::sync::Arc;
+    use nexdb_index::rep::{HasLower, RepControl, RepShared, Root};
 
     /// A published log root: the table's rows (column 0) at `lower`, then every mutation
     /// above it as `(commit_ts, row sequence, value or None for a delete)`.
@@ -605,9 +605,9 @@ mod tests {
 
     use super::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use super::*;
-    use crate::root::{Lifecycle, Root};
     use crate::{Engine, EngineConfig, EngineInner};
     use nexdb_base::locks::in_commit_section;
+    use nexdb_index::rep::{Lifecycle, Root};
 
     const A: TableId = TableId::ZERO;
     const B: TableId = TableId::new(1);
@@ -968,7 +968,10 @@ mod loom_tests {
                 );
             }
             writer.join().unwrap();
-            assert_eq!(shared.lifecycle(), crate::root::Lifecycle::Disconnected);
+            assert_eq!(
+                shared.lifecycle(),
+                nexdb_index::rep::Lifecycle::Disconnected
+            );
             assert!(shared.covered(&locks, Timestamp::new(1)).is_err());
         });
     }

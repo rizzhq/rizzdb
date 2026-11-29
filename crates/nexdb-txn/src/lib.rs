@@ -30,7 +30,6 @@ mod executor;
 mod facets;
 mod handover;
 mod index;
-mod index_file;
 mod loaded;
 pub mod locks;
 #[cfg(all(test, loom))]
@@ -40,14 +39,12 @@ mod lsm_control;
 mod maintenance;
 mod open;
 mod ordered;
-mod persist;
 mod pipeline;
 mod recovery;
 mod reference;
 pub mod registry;
 pub mod repr;
 mod retention;
-mod root;
 mod stats;
 mod storage;
 mod synchronous;
@@ -56,10 +53,6 @@ mod table;
 pub mod testing;
 mod txn;
 
-pub use crate::root::Lifecycle;
-/// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
-/// callers of Phase 11 item 7).
-pub use crate::root::Lifecycle as SyncLifecycle;
 #[cfg(feature = "testing")]
 pub(crate) use accessors::EngineSource;
 pub use accessors::{RepresentationBytes, Session};
@@ -85,6 +78,10 @@ pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
 pub use nexdb_base::locks::WaitHistogram;
 pub use nexdb_base::stream::{Published, Subscription};
+pub use nexdb_index::rep::Lifecycle;
+/// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
+/// callers of Phase 11 item 7).
+pub use nexdb_index::rep::Lifecycle as SyncLifecycle;
 pub use nexdb_lsm::scan_stats::{ScanStats, capture_scan_stats};
 pub use ordered::IndexKeep;
 pub use pipeline::Durability;

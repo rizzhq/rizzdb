@@ -6,10 +6,10 @@ use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{IndexDef, Row, SnapshotInterval, Timestamp, Value};
 
-use crate::root::{HasLower, Lifecycle, RepShared, Root};
+use crate::rep::{HasLower, Lifecycle, RepShared, Root};
 use nexdb_base::locks::{LockClass, LockStats};
 
-use super::root::IndexRoot;
+use crate::root::IndexRoot;
 
 impl HasLower for IndexRoot {
     fn lower(&self) -> Timestamp {

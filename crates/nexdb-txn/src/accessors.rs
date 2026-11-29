@@ -270,7 +270,7 @@ impl EngineInner {
     pub fn representation_bytes(&self) -> RepresentationBytes {
         let mut out = RepresentationBytes::default();
         for i in self.index_states() {
-            if let crate::root::Root::Live(r) = &*i.rep.root.load(&self.locks) {
+            if let nexdb_index::rep::Root::Live(r) = &*i.rep.root.load(&self.locks) {
                 let tables = i.tables_bytes.load(std::sync::atomic::Ordering::Relaxed);
                 out.indexes += r.heap_bytes() + usize::try_from(tables).unwrap_or(usize::MAX);
             }

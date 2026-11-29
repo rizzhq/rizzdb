@@ -18,7 +18,7 @@ use nexdb_log::{SimVfs, Vfs};
 use roaring::RoaringBitmap;
 
 use crate::index::{LoadedIndexWriter, exact_root};
-use crate::index_file::*;
+use nexdb_index::file::*;
 
 /// The one-byte codec tag of a P0 data type (the index file's column type).
 pub(super) fn p0_type_tag(t: DataType) -> u8 {
@@ -80,7 +80,7 @@ fn header(i: IndexId, data_type: DataType, next_sequence: u64) -> IndexFileHeade
         index: i,
         table: def.table,
         next_sequence,
-        positions: vec![crate::index_file::PositionHeader {
+        positions: vec![nexdb_index::file::PositionHeader {
             column: def.bitmap_column().expect("a bitmap index").column,
             data_type,
             bands: def.bitmap_positions()[0].bands.clone(),
