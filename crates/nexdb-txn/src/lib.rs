@@ -26,6 +26,7 @@ mod columnar;
 mod config;
 mod conflict;
 mod ddl;
+mod events;
 mod executor;
 mod facets;
 mod handover;
@@ -69,6 +70,7 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 #[cfg(feature = "testing")]
 pub use config::TestHooks;
 pub use config::{EngineConfig, Maintenance, PinPolicy, RetentionBudget, WalPreallocation};
+pub use events::{Event, EventSink, StderrSink};
 #[cfg(feature = "testing")]
 pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};

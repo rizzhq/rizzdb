@@ -228,6 +228,9 @@ pub struct EngineConfig {
     /// runs when at least this long has passed since the last pass ended and a commit, a pin
     /// release or a schema change happened since (default 1 s, clock seam).
     pub gc_interval: std::time::Duration,
+    /// Where the engine reports background failures, recoveries and a failed close by drop
+    /// (ADR 0042 decision 5); default [`StderrSink`](crate::StderrSink), one line each.
+    pub events: std::sync::Arc<dyn crate::EventSink>,
     /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
     /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
     /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
@@ -382,6 +385,7 @@ impl Default for EngineConfig {
             maintenance: Maintenance::default(),
             maintenance_tick: crate::executor::DEFAULT_TICK,
             gc_interval: std::time::Duration::from_secs(1),
+            events: std::sync::Arc::new(crate::StderrSink),
             wal_preallocation: WalPreallocation::default(),
             column_primary_tables: Vec::new(),
             lock_stats: false,
