@@ -208,6 +208,11 @@ impl Durable {
         self.wal.spare_maker()
     }
 
+    /// The WAL's segment list (Phase 30b: the retained segments, measurement).
+    pub fn wal_segment_list(&self) -> wal::SegmentList {
+        self.wal.segment_list()
+    }
+
     /// Rollovers that used a prepared spare segment (measurement).
     pub fn wal_spares_used(&self) -> u64 {
         self.wal.spares_used()

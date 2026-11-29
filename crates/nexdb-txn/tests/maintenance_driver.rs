@@ -486,3 +486,105 @@ fn a_coverage_wait_sleeps_until_the_clock_passes_its_deadline() {
     while e.maintain() == Step::Progress {}
     assert!(e.wait_for_index(i, ts, Duration::ZERO));
 }
+
+/// Criterion 1 (ADR 0042 decision 1): an engine on real files (which prefer WAL
+/// preallocation) with `EngineConfig::default()`, only its LSM sizes, checkpoint volume and
+/// WAL segment scaled down so that a short run reaches every kind of work, sees only commits
+/// and reads. Its statistics show flushes, compactions, checkpoints, WAL spares made and
+/// taken, and GC passes whose horizon lets compactions rewrite old versions away (an LSM
+/// table's versions leave in compactions; `gc_versions_removed` counts the reference
+/// authority's); the WAL retained stays under 16 segments, and the versions under 40 per row
+/// while every row is updated a hundred times and under 4 per row once quiet. Real time (the
+/// default clock): a few seconds.
+#[test]
+#[allow(clippy::disallowed_methods)] // a temporary directory; the run's real-time bound
+fn the_default_configuration_runs_unattended() {
+    let dir = std::env::temp_dir().join(format!("nexdb-unattended-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let vfs = Arc::new(nexdb_log::StdVfs::new(&dir).unwrap());
+    let segment = 64u64 << 10;
+    let config = EngineConfig {
+        durable: DurableConfig {
+            segment_size: segment,
+            ..DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            memory_budget: 1 << 20,
+            checkpoint_wal_bytes: 128 << 10,
+            ..LsmConfig::tiny()
+        },
+        ..EngineConfig::default()
+    };
+    assert!(matches!(config.maintenance, Maintenance::Background { .. }));
+    assert_eq!(config.wal_preallocation, WalPreallocation::Auto);
+    let e = Engine::create(vfs, config).unwrap();
+    let (t, _) = e.create_table(items()).unwrap();
+    let rows = 200;
+    let mut tx = e.begin();
+    let ids: Vec<_> = (0..rows)
+        .map(|k| {
+            tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(0)]))
+                .unwrap()
+        })
+        .collect();
+    tx.commit().unwrap();
+    let started = std::time::Instant::now();
+    let mut round = 0;
+    let mut max_versions = 0;
+    let mut max_wal = 0;
+    loop {
+        round += 1;
+        for chunk in ids.chunks(20) {
+            let mut tx = e.begin();
+            for id in chunk {
+                let row = tx.get(t, *id).unwrap().unwrap();
+                let k = row.values()[0].clone();
+                tx.update(t, *id, Row::new(vec![k, Value::Int64(round)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(e.begin_read_only().scan(t).unwrap().len(), ids.len());
+        max_versions = max_versions.max(e.version_count(t));
+        max_wal = max_wal.max(e.wal_retained_bytes());
+        std::thread::sleep(Duration::from_millis(10));
+        let (lsm, retention) = (e.lsm_stats(), e.retention());
+        let done = lsm.flushes > 0
+            && lsm.compactions > 0
+            && lsm.task_checkpoints > 0
+            && e.wal_spares_used().unwrap() > 0
+            && retention.gc_passes > 0
+            && lsm.compactions_by_kind[2] > 0 // GC rewrites: versions below the horizon
+            && round >= 100;
+        if done {
+            assert_eq!((lsm.help_calls, lsm.stall_timeouts), (0, 0), "{lsm:?}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "every kind of work within a minute: {lsm:?} {retention:?}"
+        );
+    }
+    assert!(
+        max_wal <= 16 * segment,
+        "WAL retained {max_wal} bytes at most, segments of {segment}"
+    );
+    assert!(
+        max_versions <= 40 * ids.len(),
+        "{max_versions} versions at most for {} rows updated {round} times",
+        ids.len()
+    );
+    // Quiet: the next GC pass and the compactions it allows bring the versions down to a few
+    // per row.
+    while e.version_count(t) > 4 * ids.len() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{} versions: {:?}",
+            e.version_count(t),
+            e.lsm_stats()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    e.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

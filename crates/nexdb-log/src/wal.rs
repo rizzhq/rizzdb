@@ -214,6 +214,11 @@ impl SegmentList {
         self.lock().clone()
     }
 
+    /// How many segments the list holds (Phase 30b: WAL retained, measurement).
+    pub fn count(&self) -> usize {
+        self.lock().len()
+    }
+
     fn push(&self, first_commit_ts: Timestamp) {
         let mut list = self.lock();
         let name = segment_name(first_commit_ts);

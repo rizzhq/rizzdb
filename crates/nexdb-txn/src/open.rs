@@ -68,6 +68,7 @@ impl EngineInner {
         let wal_spare = durable.wal_spare_maker();
         let recovery = durable.recovery_report().clone();
         let wal_appended = durable.appended_counter();
+        let wal_segments = durable.wal_segment_list();
         // The LSM authorities measure the WAL they hold back on this open's counter (work
         // item 9); every open builds its own environment.
         // A reused environment would measure against another open's WAL positions (rule A's
@@ -255,6 +256,7 @@ impl EngineInner {
                 leader: crate::pipeline::DurabilityLeader::new(sync_point),
                 wal_spare,
                 wal_appended,
+                wal_segments,
             },
             checkpoint: crate::Checkpoints {
                 checkpoint_run: std::sync::Mutex::new(()),
