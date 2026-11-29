@@ -10,16 +10,17 @@ use std::collections::BTreeMap;
 
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, Result, Row, RowId, TableDefInput,
-    Timestamp, Value,
+    TableId, Timestamp, Value,
 };
-use nexdb_log::SimVfs;
-use nexdb_log::files::{FileId, FileRef};
+use nexdb_log::codec::{Writer, Writer as TagWriter, put_data_type, put_value};
+use nexdb_log::files::{FileId, FileKind, FileRef, SmallFileWriter};
+use nexdb_log::{SimVfs, Vfs};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use roaring::RoaringBitmap;
 
 use crate::index::{IndexWriter, LoadedIndexWriter, SettlePath, WriterImage, exact_root};
-use crate::index_file_tests::{Craft, INDEXES, SLOTS, T, bitmap, names, valid};
 use crate::repr::RepId;
 use crate::{Engine, EngineConfig, ReadTxn};
 use nexdb_index::file::*;
@@ -573,10 +574,7 @@ fn test_engine() -> Engine {
 fn the_decode_fixture_is_the_engines_index_state() {
     let e = test_engine();
     for (i, _, _) in INDEXES {
-        let (engine, fixture) = (
-            e.index_state(i).unwrap(),
-            crate::index_file_tests::shared(i),
-        );
+        let (engine, fixture) = (e.index_state(i).unwrap(), shared(i));
         assert_eq!(engine.def, fixture.def, "{i:?}");
         assert_eq!(engine.defaults, fixture.defaults, "{i:?}");
         assert_eq!(engine.positions, fixture.positions, "{i:?}");
@@ -1207,5 +1205,188 @@ fn a_seven_position_index_file_round_trips_replays_and_settles() {
         for (p, fresh) in fresh.iter().enumerate() {
             assert_eq!(&w.image_at(p, upto), fresh, "{path:?} position {p}");
         }
+    }
+}
+
+// ---- The engine-free fixture of the decode tests (Phase 29c item 7: a copy of
+// `index_file_tests.rs`'s, so that the decode tests move to `nexdb-index` whole at I3; the
+// next commit after the move makes both files use one fixture in the index crate's
+// `testing` module) ----
+
+/// The one-byte codec tag of a P0 data type (the index file's column type).
+fn p0_type_tag(t: DataType) -> u8 {
+    let mut w = TagWriter::new();
+    put_data_type(&mut w, t);
+    w.into_bytes()[0]
+}
+
+const T: TableId = TableId::ZERO;
+
+/// The indexes: on `cat` (Int64), `tag` (Text), `flag` (Bool). Indexed columns are NOT NULL
+/// (ADR 0008), so NULL index values are covered by `null_values_round_trip_and_replay`.
+const INDEXES: [(IndexId, usize, DataType); 3] = [
+    (IndexId::new(0), 1, DataType::Int64),
+    (IndexId::new(1), 2, DataType::Text),
+    (IndexId::new(2), 3, DataType::Bool),
+];
+
+/// The table's column slots.
+const SLOTS: u32 = 4;
+
+fn names(vfs: &SimVfs) -> Vec<String> {
+    let mut names = vfs.list().unwrap();
+    names.sort();
+    names
+}
+
+/// The table of the engine-free fixture: `id`, `cat` (Int64), `tag` (Text), `flag` (Bool),
+/// as the engine tests' table (Phase 29c, B18).
+fn index_def(i: IndexId) -> IndexDef {
+    let (_, column, _) = INDEXES[usize::try_from(i.get()).unwrap()];
+    IndexDef {
+        id: i,
+        name: format!("i{column}"),
+        table: T,
+        kind: nexdb_core::IndexKind::Bitmap {
+            columns: vec![nexdb_core::BitmapColumn::plain(ColumnId::new(
+                column as u16,
+            ))],
+        },
+    }
+}
+
+/// Index `i`'s shared state as the engine registers it (Phase 29c, B18: no engine; the engine
+/// tests pin that the two agree).
+fn shared(i: IndexId) -> nexdb_base::sync::Arc<crate::index::IndexShared> {
+    nexdb_base::sync::Arc::new(crate::index::IndexShared::new(
+        index_def(i),
+        vec![Value::Null],
+    ))
+}
+
+/// The body of a crafted file.
+#[derive(Clone)]
+struct Craft {
+    written_at: u64,
+    index: u32,
+    table: u32,
+    next_sequence: u64,
+    column: u32,
+    type_tag: u8,
+    schema_columns: u32,
+    lower: u64,
+    rows: u64,
+    /// Phase 24b: `position_count` and the position's bounds (`band_count` is their number).
+    position_count: u8,
+    /// Bytes after `type_tag` (a decimal's precision and scale).
+    type_extra: Vec<u8>,
+    bounds: Vec<Value>,
+    /// `None`: `values.len()`.
+    value_count: Option<u32>,
+    values: Vec<(Value, Vec<u8>)>,
+    dirty: Vec<u8>,
+    trailing: Vec<u8>,
+    /// `None`: `value_count`.
+    footer_count: Option<u64>,
+}
+
+/// A bitmap in the file's layout from `(key, values)` chunks.
+fn bitmap(chunks: &[(u64, &[u32])]) -> Vec<u8> {
+    let raw: Vec<(u64, Vec<u8>)> = chunks
+        .iter()
+        .map(|(key, values)| {
+            let mut bytes = Vec::new();
+            values
+                .iter()
+                .copied()
+                .collect::<RoaringBitmap>()
+                .serialize_into(&mut bytes)
+                .unwrap();
+            (*key, bytes)
+        })
+        .collect();
+    raw_bitmap(&raw)
+}
+
+fn raw_bitmap(chunks: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = (chunks.len() as u32).to_le_bytes().to_vec();
+    for (key, bytes) in chunks {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// Index 1 (`tag`, Text) at `written_at` 5: rows 0 = "a", 1 = "b", 2 in D with bits for "a"
+/// and "b", `rows` 3, `next_sequence` 3.
+fn valid() -> Craft {
+    Craft {
+        written_at: 5,
+        index: 1,
+        table: 0,
+        next_sequence: 3,
+        column: 2,
+        type_tag: p0_type_tag(DataType::Text),
+        schema_columns: SLOTS,
+        lower: 4,
+        rows: 3,
+        position_count: 1,
+        type_extra: Vec::new(),
+        bounds: Vec::new(),
+        value_count: None,
+        values: vec![
+            (Value::text("a"), bitmap(&[(0, &[0, 2])])),
+            (Value::text("b"), bitmap(&[(0, &[1, 2])])),
+        ],
+        dirty: bitmap(&[(0, &[2])]),
+        trailing: Vec::new(),
+        footer_count: None,
+    }
+}
+
+impl Craft {
+    fn body(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(self.written_at);
+        w.u32(self.index);
+        w.u32(self.table);
+        w.u64(self.next_sequence);
+        w.u32(self.schema_columns);
+        w.u64(self.lower);
+        w.u64(self.rows);
+        w.u8(self.position_count);
+        w.u32(self.column);
+        w.u8(self.type_tag);
+        for b in &self.type_extra {
+            w.u8(*b);
+        }
+        w.u8(u8::try_from(self.bounds.len()).unwrap());
+        for b in &self.bounds {
+            put_value(&mut w, b);
+        }
+        w.u32(self.count());
+        let mut out = w.into_bytes();
+        for (v, b) in &self.values {
+            let mut w = Writer::new();
+            put_value(&mut w, v);
+            out.extend_from_slice(&w.into_bytes());
+            out.extend_from_slice(b);
+        }
+        out.extend_from_slice(&self.dirty);
+        out.extend_from_slice(&self.trailing);
+        out
+    }
+
+    fn count(&self) -> u32 {
+        self.value_count.unwrap_or(self.values.len() as u32)
+    }
+
+    /// Writes the file as id 7 with valid envelope and CRCs.
+    fn write(&self, vfs: &SimVfs) -> FileRef {
+        let mut f = SmallFileWriter::create(vfs, FileKind::Index, FileId(7)).unwrap();
+        f.append(&self.body()).unwrap();
+        f.finish(self.footer_count.unwrap_or(u64::from(self.count())))
+            .unwrap()
     }
 }
