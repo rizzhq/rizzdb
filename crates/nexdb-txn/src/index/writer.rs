@@ -8,30 +8,35 @@ use nexdb_core::{ColumnId, Error, Result, Row, RowId, TableId, Timestamp, Value}
 use nexdb_log::files::{FileKind, FileRef, corrupted};
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation, Vfs};
 
-use crate::repr::RepId;
 use crate::synchronous::{Retired, SyncWriter, injection_point};
 use nexdb_base::locks::LockStats;
 use nexdb_base::sync::Arc;
 use nexdb_index::file::{IndexFileExpect, IndexFileHeader, read_index_file};
 use nexdb_index::pbitmap::PBitmap;
 use nexdb_index::pmap::PMap;
-use nexdb_index::rep::{Lifecycle, RepControl, Root};
+use nexdb_index::rep::{Lifecycle, RepControl, RepId, Root};
 
-use super::{
-    IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, insert_bit,
-    position_mut, remove_bit,
-};
+use nexdb_index::codes::{LatestValues, ValueCodes};
+use nexdb_index::root::{IndexRoot, insert_bit, position_mut, remove_bit};
+use nexdb_index::shared::{IndexShared, IndexStats};
+
+use super::source::{RowChunks, RowSource};
 
 mod prune;
 
-pub(crate) use prune::*;
+pub use prune::{InstallOutcome, PRUNE_TRIGGER_MIN, PruneCursor, install_step, select_batch};
+// Phase 29c item 7: part of the install step's interface (the tests read them); used in
+// `nexdb-txn` only by its tests until I3 moves the writer.
+#[allow(unused_imports)]
+pub use prune::{Installed, PRUNE_INSTALL_CONTAINERS};
 
-pub(super) fn bump(counter: &AtomicUsize, n: usize) {
+/// Adds `n` to an index statistics counter (relaxed).
+pub fn bump(counter: &AtomicUsize, n: usize) {
     counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A put's row (`None` for a delete or a patch).
-pub(crate) fn put_row(m: &RowMutation) -> Option<&Row> {
+pub fn put_row(m: &RowMutation) -> Option<&Row> {
     match &m.op {
         MutationOp::Put(row) => Some(row),
         MutationOp::Delete | MutationOp::Patch { .. } => None,
@@ -161,7 +166,7 @@ impl IndexWriter {
 
     /// The handover build of an index at `tb` (Phase 29c, B7: the row loop of the engine's
     /// `IndexBuild`): every row of `rows` at `tb`, read in chunks of `work_batch` rows, each
-    /// loaded once for every position ([`Self::load`]: an exact bit, not dirty); D empty.
+    /// loaded once for every position (`Self::load`: an exact bit, not dirty); D empty.
     /// Counts the rows read and the build.
     ///
     /// # Errors
@@ -256,14 +261,14 @@ impl IndexWriter {
     /// its old value's code, moves to `ts` in the dirty order, and a put sets its bit and adds
     /// the code.
     /// Returns the containers copied. Phase 22: `row` is the mutation's after-image (a put's
-    /// row, or a patch's resolved image: [`after_image`]; `None` for a delete).
+    /// row, or a patch's resolved image: `after_image`; `None` for a delete).
     ///
-    /// Phase 24 (ADR 0031): a mutation that keeps the row's value ([`Self::unchanged`])
+    /// Phase 24 (ADR 0031): a mutation that keeps the row's value (`Self::unchanged`)
     /// changes nothing (not D, not the codes, not `dirty_inserts`).
     ///
     /// Phase 24b (spec "Apply", review round 1 H2): a patch that names none of the index's
     /// columns reads no image and changes nothing; otherwise each position is applied in
-    /// turn by [`Self::apply_position`], a position whose column the patch does not name
+    /// turn by `Self::apply_position`, a position whose column the patch does not name
     /// being skipped with no comparison.
     pub fn apply_mutation(
         &mut self,
@@ -696,7 +701,7 @@ impl IndexWriter {
     }
 
     /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
-    /// [`IndexRoot::heap_bytes`] plus [`Self::tables_bytes`]. O(values + chunks).
+    /// [`IndexRoot::heap_bytes`] plus `Self::tables_bytes`. O(values + chunks).
     #[cfg(all(feature = "testing", not(loom)))]
     #[cfg_attr(not(test), allow(dead_code))] // tests
     pub fn heap_bytes(&self) -> usize {
@@ -814,7 +819,7 @@ impl IndexWriter {
 /// latest values may be `UNKNOWN`, so it must not be used like an attached writer: a commit
 /// apply would overwrite the loaded dirty codes, a prune never visits the loaded rows of D,
 /// and a settle of an attached writer would clear D rows that older snapshots need (code
-/// review of item 4, L1). The type allows only the recovery steps: [`Self::apply_replay`]
+/// review of item 4, L1). The type allows only the recovery steps: `Self::apply_replay`
 /// while replaying, then [`Self::settle`], which consumes it and returns the [`IndexWriter`]
 /// that recovery attaches. It does not implement [`SyncWriter`] (no publish, attach, commit
 /// apply or prune install), and an [`IndexWriter`] has no replay-exact apply or settle.
@@ -967,12 +972,12 @@ impl LoadedIndexWriter {
         }
     }
 
-    /// [`Self::apply_replay`] of a commit record (recovery's replay target receives commit
+    /// `Self::apply_replay` of a commit record (recovery's replay target receives commit
     /// records, Phase 14 recovery step 3).
     ///
     /// # Errors
     ///
-    /// As [`Self::apply_replay`].
+    /// As `Self::apply_replay`.
     pub fn apply_replay_commit(
         &mut self,
         record: &CommitRecord,
@@ -1026,7 +1031,7 @@ impl LoadedIndexWriter {
     }
 
     /// [`IndexWriter::image`].
-    pub fn image(&self, upto: u64) -> super::WriterImage {
+    pub fn image(&self, upto: u64) -> super::check::WriterImage {
         self.writer.image(upto)
     }
 
@@ -1036,7 +1041,7 @@ impl LoadedIndexWriter {
     }
 
     /// [`IndexWriter::image_at`].
-    pub fn writer_image_at(&self, p: usize, upto: u64) -> super::WriterImage {
+    pub fn writer_image_at(&self, p: usize, upto: u64) -> super::check::WriterImage {
         self.writer.image_at(p, upto)
     }
 
@@ -1048,11 +1053,11 @@ impl LoadedIndexWriter {
     }
 }
 
-/// Most values an index may hold for [`IndexWriter::debug_check_row`] to also check that a
+/// Most values an index may hold for `IndexWriter::debug_check_row` to also check that a
 /// row has no bit beyond its codes (the check walks the value map).
 pub const ROW_CHECK_VALUES: usize = 256;
 
-/// How [`IndexWriter::settle`] resolves unresolved latest values.
+/// How [`LoadedIndexWriter::settle`] resolves unresolved latest values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettlePath {
     /// Point reads up to `max(work_batch, rows / 64)` rows, else one ordered scan.
@@ -1065,7 +1070,7 @@ pub enum SettlePath {
     Scan,
 }
 
-/// What [`IndexWriter::settle`] did (`RecoveryReport::settle_rows`).
+/// What [`LoadedIndexWriter::settle`] did (`RecoveryReport::settle_rows`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settled {
     /// Rows of the loaded D settled.
@@ -1162,8 +1167,8 @@ impl LoadedIndexWriter {
     /// X1–X8, [`read_index_file`]) and reconstructs the writer from it (inversion, X9, X10;
     /// [`LoadedIndexWriter::from_loaded`]). The writer is private (not attached, nothing
     /// published) and of its own type, so it can only be replayed into
-    /// ([`LoadedIndexWriter::apply_replay`]) and settled ([`LoadedIndexWriter::settle`], which
-    /// returns the [`IndexWriter`](crate::index::IndexWriter) to attach; code review of item
+    /// (`LoadedIndexWriter::apply_replay`) and settled ([`LoadedIndexWriter::settle`], which
+    /// returns the [`IndexWriter`] to attach; code review of item
     /// 4, L1). Returns the file's
     /// fixed fields with it (the caller checks `next_sequence` against the recovered table
     /// after replay, X8).

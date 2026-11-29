@@ -4,13 +4,16 @@ use std::ops::Bound;
 
 use nexdb_core::Timestamp;
 
-use crate::authority::RetainedValues;
-use crate::repr::RepId;
+use crate::index::keep::{Keeps, RetainedValues};
+#[cfg(feature = "testing")]
+use crate::synchronous::INJECTED_PANIC;
 use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
 use nexdb_base::locks::LockStats;
+use nexdb_index::rep::RepId;
+use nexdb_index::root::{IndexRoot, position_mut};
+use nexdb_index::shared::IndexShared;
 
-use super::IndexWriter;
-use crate::index::{IndexRoot, IndexShared, Keeps, bump, position_mut};
+use super::{IndexWriter, bump};
 
 /// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
 /// prune at `H`").
@@ -109,7 +112,7 @@ pub enum InstallOutcome {
 /// everything a prune pass does between taking the maintenance section and leaving it, on the
 /// section's synchronous set `sync`. Takes the retired list out of the set; under
 /// `catch_unwind`, the writer of `rep` if the index's epoch is still `epoch`
-/// ([`SyncWriter::index_writer`]), its [`IndexWriter::install_prune`] of the examined `rows`
+/// ([`SyncWriter::index_writer`]), its install (`install_prune`) of the examined `rows`
 /// against `keeps` from `cursor` (at most `max` codes and [`PRUNE_INSTALL_CONTAINERS`]
 /// containers), and a publication if the install changed the root; then puts the retired list
 /// back. On success it records the install in `sync_stats`. A panic disconnects the writer,
@@ -140,7 +143,7 @@ pub fn install_step(
             .then(|| sync.get_mut(rep))
             .flatten()
             .and_then(|w| w.index_writer())?;
-        let (next, done) = writer.install_prune(
+        let (next, done) = writer.install_prune_inner(
             position,
             horizon,
             rows,
@@ -187,7 +190,7 @@ impl IndexWriter {
     /// `dirty_values`; a row leaves D only when all its codes were handled in this pass with
     /// `dirty_since` unchanged, it is settled or reclaimed, and `dirty_since ≤ H'`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_prune(
+    fn install_prune_inner(
         &mut self,
         p: usize,
         horizon: Timestamp,
@@ -272,11 +275,7 @@ impl IndexWriter {
                 done.changed = true;
                 done.pruned = true;
                 #[cfg(feature = "testing")]
-                assert!(
-                    !self.install_panic,
-                    "{}",
-                    crate::synchronous::INJECTED_PANIC
-                );
+                assert!(!self.install_panic, "{INJECTED_PANIC}");
             }
             // Codes kept by an earlier install of this pass (the in-row cursor split the row)
             // were judged against an older keep-set: the row is clean only if this keep-set
@@ -336,5 +335,28 @@ impl IndexWriter {
             bump(&self.stats.prune_rounds_kept_for_older, 1);
         }
         done
+    }
+}
+
+/// **Test support** (Phase 29c item 7, the spec's "none outside the gate"): the tests that
+/// drive the prune install directly, without the install step.
+#[cfg(feature = "testing")]
+#[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
+impl IndexWriter {
+    /// [`install_step`]'s install of the examined `rows` against `keeps` from `cursor` (at most
+    /// `max_codes` codes and `max_containers` containers), without the step's epoch check,
+    /// publication and `catch_unwind`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_prune(
+        &mut self,
+        p: usize,
+        horizon: Timestamp,
+        rows: &[(Timestamp, u64)],
+        keeps: &Keeps,
+        cursor: PruneCursor,
+        max_codes: usize,
+        max_containers: u64,
+    ) -> (PruneCursor, Installed) {
+        self.install_prune_inner(p, horizon, rows, keeps, cursor, max_codes, max_containers)
     }
 }

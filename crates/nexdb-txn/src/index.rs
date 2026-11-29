@@ -55,11 +55,11 @@ use nexdb_index::rep::Lifecycle;
 #[cfg(test)]
 use nexdb_index::rep::Root;
 
-mod check;
-mod keep;
+pub(crate) mod check;
+pub(crate) mod keep;
 mod maintain;
 mod read;
-mod source;
+pub(crate) mod source;
 pub(crate) mod writer;
 
 #[cfg(feature = "testing")]
@@ -69,7 +69,6 @@ pub use keep::{RetainedBatch, RetainedValues};
 pub(crate) use maintain::Indexes;
 #[cfg(any(doc, all(test, not(loom))))]
 pub(crate) use maintain::*;
-pub(crate) use nexdb_index::codes::*;
 pub(crate) use nexdb_index::root::*;
 pub use nexdb_index::shared::*;
 pub(crate) use read::*;

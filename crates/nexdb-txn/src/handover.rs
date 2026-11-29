@@ -44,7 +44,7 @@ pub(crate) trait SyncBuild: Send + Sync {
 
 /// Applies `records` (the next ones after `applied`, in commit order) to a private writer and
 /// advances `applied`: the handover's catch-up and attach tail. May unwind.
-pub(crate) fn catch_up(
+pub fn catch_up(
     writer: &mut dyn SyncWriter,
     applied: &mut Timestamp,
     records: &[std::sync::Arc<nexdb_base::stream::Published>],
@@ -76,7 +76,7 @@ const CATCH_UP_ROUNDS: u32 = 8;
 const FORCED_ATTACH_FACTOR: usize = 4;
 
 /// The outcome of [`try_attach`].
-pub(crate) enum Attach {
+pub enum Attach {
     /// Attached: the writer is in the commit section.
     Attached,
     /// More than N records are queued: catch up outside the section and try again.
@@ -101,7 +101,7 @@ pub(crate) enum Attach {
 /// subscription and inserts the writer. Removes and cancels `sub` unless it returns
 /// [`Attach::Retry`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_attach(
+pub fn try_attach(
     sync: &mut SyncReps,
     subscriptions: &mut Vec<std::sync::Arc<Subscription>>,
     mut writer: Box<dyn SyncWriter>,
@@ -435,7 +435,7 @@ impl EngineInner {
     }
 }
 
-/// A test-only build of the test writer ([`crate::synchronous::testing::LogWriter`]): its base
+/// A test-only build of the test writer (the framework's `testing::LogWriter`): its base
 /// is the table's rows at `Tb`, read in chunks from the authority.
 #[cfg(test)]
 #[cfg_attr(loom, allow(dead_code))] // used by the std tests only
@@ -447,8 +447,8 @@ pub(crate) mod testing {
     use super::SyncBuild;
     use crate::EngineInner;
     use crate::repr::RepId;
-    use crate::synchronous::SyncWriter;
-    use crate::synchronous::testing::{LogShared, LogWriter};
+    use crate::synchronous::testing::{LogShared, LogWriter, shared};
+    use crate::synchronous::{INJECTED_PANIC, SyncWriter};
     use nexdb_index::rep::RepControl;
 
     /// A hook run with the engine (and, for builds, `Tb`).
@@ -473,7 +473,7 @@ pub(crate) mod testing {
             Self {
                 rep,
                 table,
-                shared: crate::synchronous::testing::shared(),
+                shared: shared(),
                 panics: AtomicU32::new(0),
                 during_build: std::sync::Mutex::new(None),
                 before_attach: std::sync::Mutex::new(None),
@@ -508,7 +508,7 @@ pub(crate) mod testing {
                 if panics != u32::MAX {
                     self.panics.store(panics - 1, Ordering::Release);
                 }
-                panic!("{}", crate::synchronous::INJECTED_PANIC);
+                panic!("{INJECTED_PANIC}");
             }
             let table = engine.table(self.table).expect("table exists");
             engine.debug_assert_readable(tb);
@@ -537,11 +537,16 @@ mod loom_tests {
     use nexdb_core::{CatalogVersion, RowId, TableId, TxnId};
     use nexdb_log::{CommitRecord, MutationOp, RowMutation};
 
-    use super::*;
+    use nexdb_core::Timestamp;
+    use nexdb_log::Record;
+
+    use super::{Attach, catch_up, try_attach};
     use crate::synchronous::testing::{Log, LogShared, LogWriter, shared};
+    use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
     use nexdb_base::locks::LockStats;
+    use nexdb_base::stream::Subscription;
     use nexdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
-    use nexdb_index::rep::Root;
+    use nexdb_index::rep::{RepId, Root};
 
     const T: TableId = TableId::ZERO;
 

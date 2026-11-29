@@ -123,7 +123,7 @@ pub(crate) struct CommitSection {
     /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR 0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
     /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
-    pub sync: synchronous::SyncReps,
+    pub sync: crate::synchronous::SyncReps,
     /// The catalog history (Phase 13a, review 13a-10): extended by every DDL commit after its
     /// WAL write (`Arc::make_mut`); a checkpoint's capture clones the `Arc`. A DDL commit while
     /// a checkpoint still holds the captured `Arc` deep-copies the history inside the commit
@@ -367,7 +367,7 @@ impl Engine {
                 config,
                 vfs,
                 env,
-                loaded::Recovered::default(),
+                crate::loaded::Recovered::default(),
             ),
             dir_lock,
         ))
