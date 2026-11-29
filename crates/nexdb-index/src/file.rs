@@ -191,9 +191,9 @@ fn put_bitmap(out: &mut Vec<u8>, bitmap: &PBitmap) {
     }
 }
 
-/// Writes index file `id` from `root` (Phase 14, "Checkpoint decisions", write: values in
-/// `PMap` order, each bitmap's chunks serialized, D the same way; no authority read and no
-/// writer access) and syncs it; the caller syncs the directory before a manifest names it.
+/// **Test support**: writes index file `id` from `root` (Phase 14, "Checkpoint decisions", write:
+/// values in `PMap` order, each bitmap's chunks serialized, D the same way; no authority read and
+/// no writer access) and syncs it; the caller syncs the directory before a manifest names it.
 /// Buffers at most about 1 MiB plus one bitmap.
 ///
 /// # Errors

@@ -105,11 +105,12 @@ impl Retired {
     }
 }
 
-/// The message of an injected representation panic (`TestHooks::inject_rep_panic`).
+/// **Test support**: the message of an injected representation panic
+/// (`TestHooks::inject_rep_panic`).
 #[cfg(feature = "testing")]
 pub const INJECTED_PANIC: &str = "injected representation panic";
 
-/// Installs the panic hook of `testing::quiet_injected_panics` once.
+/// **Test support**: installs the panic hook of `testing::quiet_injected_panics` once.
 #[cfg(feature = "testing")]
 pub(crate) static QUIET_ONCE: std::sync::Once = std::sync::Once::new();
 
@@ -285,7 +286,7 @@ pub struct SyncReps {
     writers: BTreeMap<RepId, Box<dyn SyncWriter>>,
     /// Retired during the current section; taken by `CommitGuard::drop`.
     pub retired: Retired,
-    /// `TestHooks::inject_rep_panic`.
+    /// **Test support**: `TestHooks::inject_rep_panic`.
     #[cfg(feature = "testing")]
     inject: Option<(RepId, Timestamp)>,
 }

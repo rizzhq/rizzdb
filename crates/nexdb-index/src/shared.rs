@@ -16,7 +16,8 @@ impl HasLower for IndexRoot {
         self.lower
     }
 }
-/// A prune hook as the index holds it: called with a batch's row sequences (Phase 29c, B9).
+/// **Test support**: a prune hook as the index holds it: called with a batch's row sequences
+/// (Phase 29c, B9).
 #[cfg(feature = "testing")]
 pub type BatchHook = Box<dyn FnMut(&[u64]) + Send>;
 

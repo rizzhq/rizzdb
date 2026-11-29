@@ -488,6 +488,28 @@ if [ -n "$cfg_violations" ]; then
 fi
 echo "check-disallowed: testing feature ok (cargo tree no-dev, all targets: none; fixture: $tree_hits flagged; testing gates: ${#gate_files[@]} files, fixture: $gate_hits/$gate_expected flagged; test-and-feature cfgs: fixture: $fixture_hits/$fixture_expected flagged)"
 
+# Phase 29c (review of item 7, F3): the index crate's test hooks are `pub` items of a library, so
+# an ungated one is not caught by `dead_code` as it was in `nexdb-txn`. In
+# `crates/nexdb-index/src`, an item whose doc comment starts with `**Test support**` or
+# `**Test only**` must have a `cfg` requiring `feature = "testing"` on itself or on an enclosing
+# block (`scripts/check_index_gates.py`; `src/testing.rs` and `src/testing/`, gated in `lib.rs`,
+# are skipped). The fixture must report exactly its lines marked `// VIOLATION:`.
+index_gates_fixture="$root/tests/fixtures/index_gates/gates.rs"
+fixture_expected=$(fixture_count index-gate "$index_gates_fixture") || exit 1
+fixture_report=$(python3 "$root/scripts/check_index_gates.py" "$index_gates_fixture")
+fixture_verify index-gate "$fixture_expected" "$fixture_report" || exit 1
+mapfile -d '' index_gate_files < <(find "$root/crates/nexdb-index/src" -name '*.rs' -print0)
+if [ "${#index_gate_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the index-gate check" >&2
+  exit 1
+fi
+if ! index_gate_violations=$(python3 "$root/scripts/check_index_gates.py" "${index_gate_files[@]}"); then
+  echo "check-disallowed: a test-support item of nexdb-index without a 'feature = \"testing\"' gate:" >&2
+  echo "$index_gate_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: index test gates ok (${#index_gate_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
+
 # Phase 29b (M4, step Q3): `nexdb_model` is not named under `crates/*/src` outside
 # `nexdb-bench`, test code included. The model depends on `nexdb-query` (from Q5), so a unit test
 # that used the model's query types would see two instances of `nexdb-query` (the model's and
