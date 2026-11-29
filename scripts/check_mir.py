@@ -164,7 +164,10 @@ moved to an `impl` with other bounds, a constant pattern that becomes a binding,
 that resolves through another trait after the move (`check-move.py` does not resolve method
 calls), changed text beside a `file!()` location (ASCII, and non-ASCII in a `&str`) and a
 changed `include!` file; a `panic_fmt` call printed through `std::rt` after a move out of a
-crate that names `core` is EQUAL, a `panic_display` call is not. The moved and split cases
+crate that names `core` is EQUAL, a `panic_display` call is not. Three unit checks run the
+nested-closure rule on literal MIR lines (review of Phase 29c item 6, F3): a workspace crate's
+nested closure path is erased, another crate's and one with a non-closure segment after a
+`{closure#N}` stay as printed. The moved and split cases
 carry `file!()`, `line!()` and `module_path!()` strings in assertions. It also checks the command line: `--configs ,` and a
 `--work` inside the checkout are refused (the caller's `target/` stays), a relative `--work`
 from a subdirectory works and leaves no worktree. About 25 s; `scripts/check-scripts.sh` runs
@@ -1921,6 +1924,43 @@ def _third_crate_cases():
     return out
 
 
+def _closure_rule_checks():
+    """Review of Phase 29c item 6, F3: the nested-closure rule decided on literal MIR lines (no
+    fixture can print a closure of a crate outside the workspace offline, or a closure path
+    with a segment after a `{closure#N}` that is not a closure). Each case runs `Side.pre` on
+    two lines and compares: a workspace crate's nested closure path is erased (equal), another
+    crate's stays as printed (two such paths that differ stay different), and so does a path
+    with a non-closure segment after `{closure#0}`."""
+    side = Side.__new__(Side)
+    side.counts, side._headers, side.workspace = Counter(), {}, {"demo", "zeta"}
+
+    def norm(ty):
+        item = Item("fn", ["fn demo::f() -> () {", f"    let _1: {ty};", "}"])
+        side.pre(item, "dev")
+        return item.text
+
+    cases = [
+        ("closure_rule_workspace_nested_erased", True,
+         "{closure@zeta::pairs::{closure#0}::{closure#0}}",
+         "{closure@demo::b::pairs::{closure#0}::{closure#1}}"),
+        ("closure_rule_outside_workspace_kept", False,
+         "{closure@regex::Regex::new::{closure#0}::{closure#0}}",
+         "{closure@regex::Regex::new::{closure#0}::{closure#1}}"),
+        ("closure_rule_non_closure_segment_kept", False,
+         "{closure@zeta::f::{closure#0}::g::{closure#0}}",
+         "{closure@zeta::f::{closure#0}::h::{closure#0}}"),
+    ]
+    out = []
+    for name, equal, a, b in cases:
+        got = norm(a) == norm(b)
+        kept = equal or (a in norm(a) and b in norm(b))
+        ok = got == equal and kept
+        shown = (f"{a} -> {norm(a).splitlines()[1].strip()}; {b} -> "
+                 f"{norm(b).splitlines()[1].strip()}")
+        out.append((name, 0, 0 if ok else 1, shown))
+    return out
+
+
 def self_test(verbose=False):
     t0 = time.monotonic()
     tmp = tempfile.mkdtemp(prefix="check-mir-self-")
@@ -1930,6 +1970,7 @@ def self_test(verbose=False):
             results = list(pool.map(lambda c: _self_case(tmp, c),
                                     SELF_CASES + _third_crate_cases()))
         results += _cli_checks(tmp)
+        results += _closure_rule_checks()
         for name, code, rc, out in results:
             ok = rc == code
             if not ok:
