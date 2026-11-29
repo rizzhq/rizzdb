@@ -699,8 +699,9 @@ impl IndexWriter {
         })
     }
 
-    /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
-    /// [`IndexRoot::heap_bytes`] plus `Self::tables_bytes`. O(values + chunks).
+    /// **Test support**: heap bytes of the writer and its root (estimate, Phase 14
+    /// `representation_bytes`): [`IndexRoot::heap_bytes`] plus `Self::tables_bytes`. O(values +
+    /// chunks).
     #[cfg(all(feature = "testing", not(loom)))]
     #[cfg_attr(not(test), allow(dead_code))] // tests
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -723,7 +724,7 @@ impl IndexWriter {
             .sum()
     }
 
-    /// The root the writer would publish (the checkpoint's index file source).
+    /// **Test support**: the root the writer would publish (the checkpoint's index file source).
     #[cfg(feature = "testing")]
     #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests and the gated checks
     pub fn root(&self) -> &IndexRoot {
@@ -956,14 +957,13 @@ impl LoadedIndexWriter {
         Ok(Self { writer: w })
     }
 
-    /// Replay-exact apply of one record (Phase 14 recovery step 3; no snapshot below the
-    /// recovered `visible_ts` exists, so nothing needs the old bits): for a row outside D, a
-    /// put of `v` removes the bit of its latest value (if any and not `v`), sets `v`'s bit and
-    /// `latest = v`, a delete removes the latest bit and clears `latest`; a row in D (loaded
-    /// dirty) gets the bit and the dirty code added and its latest value set (resolved),
-    /// without `dirty_since`/`dirty_by_ts`. No row enters D. `rows` and `lower` are left to the
-    /// settle. Calls the `inject_rep_panic` hook after the first mutation, as the commit-path
-    /// apply does.
+    /// **Test support**: replay-exact apply of one record (Phase 14 recovery step 3; no snapshot
+    /// below the recovered `visible_ts` exists, so nothing needs the old bits): for a row outside
+    /// D, a put of `v` removes the bit of its latest value (if any and not `v`), sets `v`'s bit and
+    /// `latest = v`, a delete removes the latest bit and clears `latest`; a row in D (loaded dirty)
+    /// gets the bit and the dirty code added and its latest value set (resolved), without
+    /// `dirty_since`/`dirty_by_ts`. No row enters D. `rows` and `lower` are left to the settle.
+    /// Calls the `inject_rep_panic` hook after the first mutation, as the commit-path apply does.
     ///
     /// # Errors
     ///

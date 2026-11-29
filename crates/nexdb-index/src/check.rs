@@ -12,8 +12,8 @@ use crate::root::{IndexRoot, insert_bit, position_mut};
 
 use crate::writer::IndexWriter;
 
-/// A writer's state by value, comparable across writers whose codes differ (tests, and the
-/// crash loop's loaded-equals-fresh-build check, Phase 24b item 6).
+/// **Test support**: a writer's state by value, comparable across writers whose codes differ
+/// (tests, and the crash loop's loaded-equals-fresh-build check, Phase 24b item 6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg(feature = "testing")]
 pub struct WriterImage {
@@ -33,6 +33,7 @@ pub struct WriterImage {
     pub rows: u64,
 }
 
+/// **Test support**: the writer's image at position 0.
 #[cfg(all(feature = "testing", not(loom)))]
 #[cfg_attr(not(test), allow(dead_code))] // tests
 impl IndexWriter {
@@ -43,7 +44,8 @@ impl IndexWriter {
 }
 
 impl IndexWriter {
-    /// The writer's state by value at position `p` (Phase 24b), for rows below `upto`.
+    /// **Test support**: the writer's state by value at position `p` (Phase 24b), for rows below
+    /// `upto`.
     #[cfg(feature = "testing")]
     pub fn image_at(&self, p: usize, upto: u64) -> WriterImage {
         let (root, position) = (self.root(), &self.positions()[p]);
@@ -80,6 +82,7 @@ impl IndexWriter {
     }
 }
 
+/// **Test support**: the writer's full row-rule checks.
 #[cfg(all(feature = "testing", not(loom)))]
 #[cfg_attr(not(test), allow(dead_code))] // tests
 impl IndexWriter {
@@ -146,8 +149,8 @@ impl IndexWriter {
     }
 }
 
-/// The root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the indexed value
-/// of every live row): exact bits, D empty (test fixtures and oracles).
+/// **Test support**: the root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the
+/// indexed value of every live row): exact bits, D empty (test fixtures and oracles).
 #[cfg(all(feature = "testing", not(loom)))]
 #[cfg_attr(not(test), allow(dead_code))] // tests
 pub fn exact_root<'a>(
@@ -161,8 +164,8 @@ pub fn exact_root<'a>(
     )
 }
 
-/// [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live row's code at
-/// every position (test fixtures and oracles).
+/// **Test support**: [`exact_root`] of `positions` positions (Phase 24b): `rows` gives each live
+/// row's code at every position (test fixtures and oracles).
 #[cfg(feature = "testing")]
 #[cfg_attr(any(not(test), loom), allow(dead_code))] // tests
 pub fn exact_root_codes(
