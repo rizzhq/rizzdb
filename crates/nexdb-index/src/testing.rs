@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use nexdb_core::{Row, TableId, Timestamp, Value};
 use nexdb_log::{MutationOp, Record};
 
-use super::{INJECTED_PANIC, QUIET_ONCE, Retired, SyncWriter, injection_point};
+use crate::rep::{HasLower, RepControl, RepId, RepShared, Root};
+use crate::sync_rep::{INJECTED_PANIC, QUIET_ONCE, Retired, SyncWriter, injection_point};
 use nexdb_base::locks::{LockClass, LockStats};
 use nexdb_base::sync::Arc;
-use nexdb_index::rep::{HasLower, RepControl, RepId, RepShared, Root};
 
 /// A published log root: the table's rows (column 0) at `lower`, then every mutation
 /// above it as `(commit_ts, row sequence, value or None for a delete)`.

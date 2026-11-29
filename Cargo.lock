@@ -329,6 +329,7 @@ name = "nexdb-index"
 version = "0.0.0"
 dependencies = [
  "crc32c",
+ "loom",
  "nexdb-base",
  "nexdb-core",
  "nexdb-index",

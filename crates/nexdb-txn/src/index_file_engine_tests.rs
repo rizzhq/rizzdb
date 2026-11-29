@@ -433,7 +433,7 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
 /// counted, a put changing it enters D.
 #[test]
 fn a_loaded_writer_replays_unchanged_puts_then_skips_after_settle() {
-    use crate::synchronous::SyncWriter;
+    use nexdb_index::sync_rep::SyncWriter;
     let vfs = std::sync::Arc::new(SimVfs::new(1));
     let e = engine(&vfs, 4);
     let (i, column, data_type) = INDEXES[0]; // `cat`
@@ -716,7 +716,7 @@ fn a_loaded_index_replays_patches_without_images() {
 /// attach); the settled writer then applies commits like an attached one.
 #[test]
 fn a_settled_writer_applies_commits_like_a_built_one() {
-    use crate::synchronous::SyncWriter;
+    use nexdb_index::sync_rep::SyncWriter;
     let e = test_engine();
     three_rows(&e, "a");
     let authority = e.table(T).unwrap().reader.clone();

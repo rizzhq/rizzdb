@@ -40,8 +40,6 @@ use crate::EngineInner;
 use crate::handover::SyncBuild;
 #[cfg(all(test, not(loom)))]
 use crate::repr::RepId;
-#[cfg(any(doc, all(test, loom)))]
-use crate::synchronous::SyncWriter;
 #[cfg(doc)]
 use crate::txn::Txn;
 #[cfg(all(test, not(loom)))]
@@ -54,26 +52,24 @@ use nexdb_base::sync::{Arc, Ordering};
 use nexdb_index::rep::Lifecycle;
 #[cfg(test)]
 use nexdb_index::rep::Root;
+#[cfg(any(doc, all(test, loom)))]
+use nexdb_index::sync_rep::SyncWriter;
 
-pub(crate) mod check;
-pub(crate) mod keep;
 mod maintain;
 mod read;
-pub(crate) mod source;
-pub(crate) mod writer;
 
-#[cfg(feature = "testing")]
-pub(crate) use check::*;
-pub(crate) use keep::*;
-pub use keep::{RetainedBatch, RetainedValues};
 pub(crate) use maintain::Indexes;
 #[cfg(any(doc, all(test, not(loom))))]
 pub(crate) use maintain::*;
+#[cfg(feature = "testing")]
+pub(crate) use nexdb_index::check::*;
+pub(crate) use nexdb_index::keep::*;
+pub use nexdb_index::keep::{RetainedBatch, RetainedValues};
 pub(crate) use nexdb_index::root::*;
 pub use nexdb_index::shared::*;
+pub use nexdb_index::source::*;
+pub(crate) use nexdb_index::writer::*;
 pub(crate) use read::*;
-pub use source::*;
-pub(crate) use writer::*;
 
 #[cfg(all(test, not(loom)))]
 #[allow(clippy::unwrap_used)]

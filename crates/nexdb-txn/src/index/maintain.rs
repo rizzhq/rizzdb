@@ -8,9 +8,9 @@ use nexdb_core::{IndexId, Result, RowId, Timestamp};
 use crate::EngineInner;
 use crate::handover::SyncBuild;
 use crate::repr::RepId;
-use crate::synchronous::{Episode, SyncWriter};
 use nexdb_base::sync::{Arc, Ordering, RwLock, read};
 use nexdb_index::rep::{Lifecycle, RepControl, Root};
+use nexdb_index::sync_rep::{Episode, SyncWriter};
 
 #[cfg(feature = "testing")]
 use super::{BatchHook, compare_with_fresh};

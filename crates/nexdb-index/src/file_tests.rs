@@ -17,9 +17,9 @@ use nexdb_log::files::{FileId, FileKind, FileRef, HEADER_LEN, SmallFileWriter, f
 use nexdb_log::{SimVfs, Vfs};
 use roaring::RoaringBitmap;
 
-use crate::index::check::exact_root;
-use crate::index::writer::LoadedIndexWriter;
-use nexdb_index::file::*;
+use crate::check::exact_root;
+use crate::file::*;
+use crate::writer::LoadedIndexWriter;
 
 /// The one-byte codec tag of a P0 data type (the index file's column type).
 pub(super) fn p0_type_tag(t: DataType) -> u8 {
@@ -65,8 +65,8 @@ fn index_def(i: IndexId) -> IndexDef {
 
 /// Index `i`'s shared state as the engine registers it (Phase 29c, B18: no engine; the engine
 /// tests pin that the two agree).
-pub(super) fn shared(i: IndexId) -> nexdb_base::sync::Arc<nexdb_index::shared::IndexShared> {
-    nexdb_base::sync::Arc::new(nexdb_index::shared::IndexShared::new(
+pub(super) fn shared(i: IndexId) -> nexdb_base::sync::Arc<crate::shared::IndexShared> {
+    nexdb_base::sync::Arc::new(crate::shared::IndexShared::new(
         index_def(i),
         vec![Value::Null],
     ))
@@ -81,7 +81,7 @@ fn header(i: IndexId, data_type: DataType, next_sequence: u64) -> IndexFileHeade
         index: i,
         table: def.table,
         next_sequence,
-        positions: vec![nexdb_index::file::PositionHeader {
+        positions: vec![crate::file::PositionHeader {
             column: def.bitmap_column().expect("a bitmap index").column,
             data_type,
             bands: def.bitmap_positions()[0].bands.clone(),
@@ -146,13 +146,13 @@ fn a_large_index_file_round_trips_across_read_slices() {
     );
     let mut original_dirty = BTreeMap::new();
     for seq in (0..20_000_u64).step_by(7) {
-        nexdb_index::root::position_mut(&mut root.positions, 0)
+        crate::root::position_mut(&mut root.positions, 0)
             .dirty
             .insert(seq);
         let extra = &values[((seq + 1) % 10_000) as usize];
         let mut b = root.position(0).bitmaps.get(extra).unwrap().clone();
         b.insert(seq);
-        nexdb_index::root::position_mut(&mut root.positions, 0)
+        crate::root::position_mut(&mut root.positions, 0)
             .bitmaps
             .insert(extra.clone(), b);
         original_dirty.insert(
@@ -1147,7 +1147,7 @@ fn two_position_files_and_their_rules() {
     );
     assert_eq!(loaded.positions[1].values.len(), 2);
     let shared = || {
-        nexdb_base::sync::Arc::new(nexdb_index::shared::IndexShared::new(
+        nexdb_base::sync::Arc::new(crate::shared::IndexShared::new(
             expect.def.clone(),
             vec![Value::Null, Value::Null],
         ))

@@ -12,12 +12,12 @@ mod synchronous {
     };
 
     use crate::repr::RepId;
-    use crate::synchronous::SyncWriter;
-    use crate::synchronous::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use crate::{Engine, EngineConfig, EngineInner};
     use nexdb_base::locks::in_commit_section;
     use nexdb_base::sync::Ordering;
     use nexdb_index::rep::{Lifecycle, Root};
+    use nexdb_index::sync_rep::SyncWriter;
+    use nexdb_index::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
 
     const A: TableId = TableId::ZERO;
     const B: TableId = TableId::new(1);
@@ -278,10 +278,10 @@ mod handover {
     use crate::executor::Step;
     use crate::handover::testing::LogBuild;
     use crate::repr::RepId;
-    use crate::synchronous::testing::quiet_injected_panics;
     use crate::{Engine, EngineConfig};
     use nexdb_index::rep::Lifecycle;
     use nexdb_index::rep::Root;
+    use nexdb_index::testing::quiet_injected_panics;
 
     const A: TableId = TableId::ZERO;
 

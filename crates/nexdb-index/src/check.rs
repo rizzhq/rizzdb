@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use nexdb_core::{IndexId, Timestamp, Value};
 
 #[cfg(feature = "testing")]
-use nexdb_index::root::{IndexRoot, insert_bit, position_mut};
+use crate::root::{IndexRoot, insert_bit, position_mut};
 
-use super::writer::IndexWriter;
+use crate::writer::IndexWriter;
 
 /// A writer's state by value, comparable across writers whose codes differ (tests, and the
 /// crash loop's loaded-equals-fresh-build check, Phase 24b item 6).

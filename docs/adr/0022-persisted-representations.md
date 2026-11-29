@@ -96,3 +96,13 @@ with the checkpoint's decisions (`decide`, `decide_capture`, `write_rep_file`; f
 engine's checkpoint capture (which pins the snapshot and takes the commit section) calls
 them. The load, the exact replay and the settle at open move with the index writer (I3).
 
+### 2026-11-29, Phase 29c I3: load, exact replay and settle are in `nexdb-index`
+
+In the commit that moves them (Phase 29c item 7, I3). The loading of persisted
+representations at recovery (`load`, `apply`, `end_replay`, `finish_report`; formerly
+`crates/nexdb-txn/src/loaded.rs`) is the module `nexdb_index::recovery`, and the loaded
+writer's inversion, exact replay and end-of-replay settle (`LoadedIndexWriter`) are in
+`nexdb_index::writer`, unchanged; they read the recovered tables through `RowSource` (ADR
+0024's amendment of 2026-11-28). The engine's recovery builds their options from its
+configuration (`LoadOptions`), calls them at the same points of replay and attaches the
+survivors. The decode tests of the index file run in `nexdb-index` (`file_tests`).

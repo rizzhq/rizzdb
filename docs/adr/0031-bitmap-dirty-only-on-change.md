@@ -68,3 +68,12 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-27, Phase 29b
 
 - `nexdb-txn`'s `index.rs` is split by ownership: the bitmap index's writer (the Context's `crates/nexdb-txn/src/index.rs:463`) is `IndexWriter` in `crates/nexdb-txn/src/index/writer.rs`, unchanged; the Context's `affected_by` (`index.rs:927`) had no function of that name before the split either, and the Phase 22 patch rule it describes is `IndexWriter::names_column` in the same file ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+
+### 2026-11-29, Phase 29c I3
+
+The bitmap index's writer (the Context's `crates/nexdb-txn/src/index.rs:463`) is
+`nexdb_index::writer::IndexWriter` (`crates/nexdb-index/src/writer.rs`) since Phase 29c's I3,
+unchanged; the dirty-on-change rule is `IndexWriter::unchanged` and the Phase 22 patch rule
+(the Context's `affected_by`, `index.rs:927`) `IndexWriter::names_column`, in the same file
+([Phase 29c spec](../specs/phase-29c-index-crate.md); this amendment cites symbols instead of
+line numbers, ADR 0041's header).

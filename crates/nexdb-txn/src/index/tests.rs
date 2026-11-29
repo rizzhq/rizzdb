@@ -1,7 +1,7 @@
 use super::*;
-use crate::synchronous::testing::quiet_injected_panics;
 use crate::{Engine, EngineConfig, ReadTxn};
 use nexdb_core::{ColumnDef, ColumnId, DataType, TableDefInput};
+use nexdb_index::testing::quiet_injected_panics;
 use nexdb_log::SimVfs;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;

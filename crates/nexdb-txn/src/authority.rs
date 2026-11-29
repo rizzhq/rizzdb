@@ -7,8 +7,8 @@
 
 use nexdb_core::{ColumnId, Key, Result, Row, TableDef, Timestamp};
 
-pub(crate) use crate::index::writer::put_row;
 use crate::table::TableReader;
+pub(crate) use nexdb_index::writer::put_row;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
 use nexdb_log::files::{FileId, FileKind};
 pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};

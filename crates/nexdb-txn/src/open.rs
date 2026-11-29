@@ -51,9 +51,9 @@ impl EngineInner {
         mut config: EngineConfig,
         vfs: std::sync::Arc<dyn Vfs>,
         lsm_env: std::sync::Arc<lsm::LsmEnv>,
-        recovered: crate::loaded::Recovered,
+        recovered: nexdb_index::recovery::Recovered,
     ) -> Self {
-        let crate::loaded::Recovered {
+        let nexdb_index::recovery::Recovered {
             states,
             attach,
             last_mutation,
@@ -159,7 +159,7 @@ impl EngineInner {
         let next_txn = meta.next_txn_id.get();
         // The shared states recovery created (the loaded writers hold them), and new ones for
         // representations created in the replayed tail (or every one after `create`).
-        let crate::loaded::RepStates {
+        let nexdb_index::recovery::RepStates {
             indexes: mut recovered_indexes,
             sync_stats,
             index_stats,
@@ -179,7 +179,7 @@ impl EngineInner {
         // anything can commit, in the Phase 11 attach order (root → `Attached` → `applied =
         // visible_ts`), with its `RepPersist` describing its entry in the current manifest
         // (`replay_wal = 0`, the current epoch); no subscription, no catch-up.
-        let mut sync = crate::synchronous::SyncReps::new(inject_rep_panic);
+        let mut sync = nexdb_index::sync_rep::SyncReps::new(inject_rep_panic);
         for (mut writer, persisted) in attach {
             let control = writer.control();
             control.persist.set(nexdb_index::persist::PersistState {

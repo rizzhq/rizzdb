@@ -13,6 +13,12 @@ nexdb-core.workspace = true
 nexdb-log.workspace = true
 roaring.workspace = true
 
+# Phase 29c (I3): the framework's loom models drive the loom switch (`nexdb_base::sync`) and
+# the injection flag's `loom::thread_local!`; the dev-dependency on itself below builds the
+# plain library under `--cfg loom` too.
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 # Phase 29c (the spec's "Features and tests"): test support (the prune hook, gated accessors
 # and constructors) is compiled only with this feature; `nexdb-txn/testing` enables it, and
 # this crate's own tests get it through the dev-dependency on itself.

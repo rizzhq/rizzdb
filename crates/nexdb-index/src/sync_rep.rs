@@ -22,12 +22,12 @@ use std::sync::atomic::AtomicU64 as StdAtomicU64;
 use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
+use crate::rep::RepControl;
+use crate::rep::RepId;
 /// Phase 29c (B2): moved to the crate root; the path is kept for the engine's callers.
 use nexdb_base::locks::{LockStats, WaitHistogram};
 #[cfg(all(test, loom))]
 use nexdb_base::sync::Ordering;
-use nexdb_index::rep::RepControl;
-use nexdb_index::rep::RepId;
 
 /// The single writer of one attached synchronous representation (Phase 11 spec, "Single-writer
 /// rule"): it changes the representation's published state only under the commit mutex.
@@ -66,17 +66,17 @@ pub trait SyncWriter: Send {
     /// Attach (handover): publishes the private state, then `Attached`, then `applied`.
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp);
     /// The concrete bitmap-index writer, for the prune install step
-    /// ([`crate::index::writer::install_step`]) and the engine's gated test support (Phase 29c, B8:
+    /// ([`crate::writer::install_step`]) and the engine's gated test support (Phase 29c, B8:
     /// replaces a downcast through `Any`). `None` for every other writer; only the index
     /// writer overrides it.
     #[doc(hidden)]
-    fn index_writer(&mut self) -> Option<&mut crate::index::writer::IndexWriter> {
+    fn index_writer(&mut self) -> Option<&mut crate::writer::IndexWriter> {
         None
     }
     /// The root this writer last published (its state between commits, so the root at
     /// `applied = visible_ts` in the commit section), for a checkpoint's write (Phase 14
     /// spec, "Checkpoint decisions"); O(1). `None` for test writers.
-    fn persist_root(&self) -> Option<nexdb_index::persist::RepRoot> {
+    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
         None
     }
     /// Whether [`Self::persist_root`] returns a root (the checkpoint capture decides with this
@@ -395,21 +395,14 @@ impl SyncReps {
     }
 }
 
-/// A test-only representation: per commit, the `(commit_ts, row sequence)` of every mutation
-/// of one table, in the order applied (Phase 11 spec, item 5a's test-only `SyncWriter`).
-/// Phase 29c (I3): behind the `testing` feature, as the index crate's `testing` module.
-#[cfg(feature = "testing")]
-#[cfg_attr(not(test), allow(dead_code))] // tests and the loom models
-pub(crate) mod testing;
-
 #[cfg(all(test, loom))]
 #[allow(clippy::unwrap_used)]
 mod loom_tests {
     use nexdb_core::{CatalogVersion, RowId, TableId, TxnId};
     use nexdb_log::{CommitRecord, MutationOp, RowMutation};
 
-    use super::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use super::*;
+    use crate::testing::{LogShared, LogWriter, quiet_injected_panics, shared};
     use nexdb_base::sync::{Arc, AtomicU64};
 
     const T: TableId = TableId::ZERO;
@@ -517,10 +510,7 @@ mod loom_tests {
                 );
             }
             writer.join().unwrap();
-            assert_eq!(
-                shared.lifecycle(),
-                nexdb_index::rep::Lifecycle::Disconnected
-            );
+            assert_eq!(shared.lifecycle(), crate::rep::Lifecycle::Disconnected);
             assert!(shared.covered(&locks, Timestamp::new(1)).is_err());
         });
     }

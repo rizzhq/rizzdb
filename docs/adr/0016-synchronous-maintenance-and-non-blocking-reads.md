@@ -169,3 +169,16 @@ stream are in `nexdb-base` (ADR 0041 decision 1). The entry points that were `pu
 one crate (`RepShared`'s attach, disconnect and reset) are `pub` between the crates and kept
 inside `nexdb-index` and `nexdb-txn` by the dependency lint (ADR 0041 decision 7).
 
+### 2026-11-29, Phase 29c I3: the framework is in `nexdb-index`
+
+In the commit that moves it (Phase 29c item 7, I3). The synchronous framework this ADR decides
+(`SyncWriter`, `SyncReps` with its apply under `catch_unwind`, `Retired`, `SyncStats`,
+`Episode`, the injection hook) is the module `nexdb_index::sync_rep` (formerly
+`crates/nexdb-txn/src/synchronous.rs`), and the handover's catch-up and attach under the
+commit section (`catch_up`, `try_attach`, `Attach`) the module `nexdb_index::attach`; both
+unchanged, with their four loom models (the fresh snapshot's coverage, the disconnect, the
+attach that misses no commit, the re-attach that never mixes roots), which run in the loom
+command with `-p nexdb-index`. The handover's state machine (its retries, restarts and
+backoff, `SyncBuild`), the prune pass and the commit path that calls `SyncReps::apply` stay
+in the engine (ADR 0041 decision 4); the test writer (`LogWriter`) is `nexdb_index::testing`,
+behind the `testing` feature.
