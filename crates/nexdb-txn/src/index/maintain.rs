@@ -294,7 +294,7 @@ impl EngineInner {
         if let Some(shared) = self.index_state(i) {
             // Every caller of the pass holds the engine, so the upgrade succeeds; a silent
             // skip could make a hook test vacuous.
-            let weak = self.weak.clone();
+            let weak = self.tasks.weak.clone();
             let hook = hook.map(|mut hook| -> BatchHook {
                 Box::new(move |seqs: &[u64]| {
                     let engine = weak

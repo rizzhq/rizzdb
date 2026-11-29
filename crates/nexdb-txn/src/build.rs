@@ -185,6 +185,7 @@ impl EngineInner {
         }
         self.end_build(i);
         let task = self
+            .tasks
             .storage_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -600,17 +601,18 @@ impl EngineInner {
     /// Spawns index `i`'s build task if there is an executor and the engine is not being
     /// dropped.
     pub(crate) fn spawn_build_task(&self, i: IndexId) {
-        let Some(executor) = &self.executor else {
+        let Some(executor) = &self.tasks.executor else {
             return;
         };
         let mut tasks = self
+            .tasks
             .storage_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(tasks) = tasks.as_mut() else {
             return; // stopped
         };
-        let weak = self.weak.clone();
+        let weak = self.tasks.weak.clone();
         let handle = executor.spawn(Box::new(move || {
             weak.upgrade().map_or(Step::Done, |e| e.build_step(i))
         }));
@@ -694,7 +696,7 @@ impl EngineInner {
             // Review of 6b/7a (3): sleep on the progress generation (bumped by builds, drops
             // and `IndexReady`) instead of spinning.
             let seen = self.lsm_env.progress.generation();
-            if self.background.load(Ordering::Acquire) || self.build_step(i) == Step::Idle {
+            if self.tasks.background.load(Ordering::Acquire) || self.build_step(i) == Step::Idle {
                 self.lsm_env
                     .progress
                     .wait_unchanged(seen, std::time::Duration::from_millis(10));

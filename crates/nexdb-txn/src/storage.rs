@@ -528,7 +528,7 @@ impl EngineInner {
             .counters
             .checkpoint_task_dead
             .load(std::sync::atomic::Ordering::Acquire)
-            && self.executor.is_some()
+            && self.tasks.executor.is_some()
             && self.checkpoint_step() == Step::Progress
         {
             self.lsm_env
@@ -825,7 +825,7 @@ impl EngineInner {
             }
             // Without an executor, or when the stalled table's storage task died (it
             // panicked; agent code review of item 6), the committer helps.
-            if (self.executor.is_none() || self.storage_task_dead(stall))
+            if (self.tasks.executor.is_none() || self.storage_task_dead(stall))
                 && help_not_before.is_none_or(|t| clock.now() >= t)
             {
                 help_not_before = None;

@@ -296,7 +296,7 @@ impl Engine {
     fn start(mut inner: EngineInner, dir_lock: Box<dyn nexdb_log::VfsLock>) -> Self {
         inner.dir_lock = Some(dir_lock);
         let inner = std::sync::Arc::new_cyclic(|weak| {
-            inner.weak = weak.clone();
+            inner.tasks.weak = weak.clone();
             inner
         });
         // Phase 20: an LSM flush makes its memtable's `freeze_ts` durable before it installs.
@@ -412,13 +412,8 @@ impl Engine {
 /// The engine's shared state; reached through [`Engine`].
 pub struct EngineInner {
     config: EngineConfig,
-    /// The executor running one maintenance task per representation (taken from the config).
-    executor: Option<std::sync::Arc<dyn Executor>>,
-    /// This state itself, for the tasks it spawns (`Arc::new_cyclic`).
-    weak: std::sync::Weak<EngineInner>,
-    /// One maintenance task per representation (Phase 10 spec, F4); emptied by
-    /// `Engine::drop`, after which no task is spawned.
-    tasks: std::sync::Mutex<Option<std::collections::BTreeMap<RepId, TaskHandle>>>,
+    /// The executor, the engine's own weak reference and the tasks it spawns (`Tasks`).
+    tasks: Tasks,
     /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
     /// `maintain()` never maintain the same representation at once; the only structural
     /// setter of index bits holds it.
@@ -439,8 +434,6 @@ pub struct EngineInner {
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
     /// Notified when a waiting maintenance install got the commit mutex.
     priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
-    /// Whether a background executor runs maintenance.
-    background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) commit: std::sync::Mutex<CommitSection>,
     /// The checkpoint-run mutex (rank 1, Phase 13a spec, "Engine checkpoint"): serializes
@@ -496,9 +489,6 @@ pub struct EngineInner {
     recovery: RecoveryReport,
     /// What the LSM authorities share (directory, retire queue, block cache).
     pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
-    /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
-    /// LSM table); emptied by `Engine::drop`.
-    storage_tasks: std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>,
     /// Phase 23: the ordered-index builds (`IndexBuilds`).
     builds: IndexBuilds,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
@@ -508,9 +498,6 @@ pub struct EngineInner {
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
     #[cfg(feature = "testing")]
     capture_steps: std::sync::atomic::AtomicU64,
-    /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
-    /// committers so they re-read the clock.
-    _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// The close's `closed` flag and storage gate (Phase 26, ADR 0039 decision 3;
     /// `crate::close`).
     pub(crate) close: close::CloseState,
@@ -520,6 +507,25 @@ pub struct EngineInner {
     /// session or transaction drops: another process cannot open the directory while a stale
     /// transaction still reads its files.
     dir_lock: Option<Box<dyn nexdb_log::VfsLock>>,
+}
+
+/// [`EngineInner`]'s executor and background tasks (Phase 29c, criterion 7).
+struct Tasks {
+    /// The executor running one maintenance task per representation (taken from the config).
+    executor: Option<std::sync::Arc<dyn Executor>>,
+    /// This state itself, for the tasks it spawns (`Arc::new_cyclic`).
+    weak: std::sync::Weak<EngineInner>,
+    /// One maintenance task per representation (Phase 10 spec, F4); emptied by
+    /// `Engine::drop`, after which no task is spawned.
+    tasks: std::sync::Mutex<Option<std::collections::BTreeMap<RepId, TaskHandle>>>,
+    /// Whether a background executor runs maintenance.
+    background: AtomicBool,
+    /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
+    /// LSM table); emptied by `Engine::drop`.
+    storage_tasks: std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>,
+    /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
+    /// committers so they re-read the clock.
+    _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
 /// [`EngineInner`]'s ordered-index builds (Phase 23, `crate::build`; Phase 29c, criterion 7).
@@ -883,10 +889,11 @@ impl EngineInner {
     /// The task preparing preallocated WAL segments, with a background executor and
     /// preallocation on.
     fn spawn_wal_spare_task(&self) {
-        let (Some(executor), Some(_)) = (&self.executor, &self.wal_spare) else {
+        let (Some(executor), Some(_)) = (&self.tasks.executor, &self.wal_spare) else {
             return;
         };
         let mut tasks = self
+            .tasks
             .storage_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -894,7 +901,7 @@ impl EngineInner {
             return;
         };
         tasks.entry(StorageTask::WalSpare).or_insert_with(|| {
-            let weak = self.weak.clone();
+            let weak = self.tasks.weak.clone();
             executor.spawn(Box::new(move || {
                 weak.upgrade().map_or(executor::Step::Done, |e| {
                     if e.wal_spare_step() {
