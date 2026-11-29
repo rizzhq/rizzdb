@@ -224,6 +224,45 @@ sharing the clock would need an interface change (not made). (2) Two wakes beyon
 storage task (the budget rule's freeze has no other wake point). (3) Index tasks otherwise keep
 `Progress` and the tick. (4) The WAL spare's failure backoff counts calls, so it now counts ticks.
 
+### Items 4–8 and 13 (2026-11-29)
+
+**Item 4** (`b12130f`). `retention.rs`: the GC task (`TaskName::Gc`, `StorageTask::Gc`) passes when `gc_interval` has
+passed since the last pass ended and `(assigned_ts, registry releases, catalog version)` changed since the last pass
+started; else `Idle` with a timer at the interval's end (own pool). `RetentionStats::{gc_passes, gc_versions_removed}`
+count every `gc()`. An LSM table's versions leave in GC compactions, so `gc_versions_removed` counts the reference
+authority's prunes only. Test `maintenance_driver::the_gc_task_prunes_versions_after_its_interval` (reference storage).
+
+**Item 6** (`553ef10`). `events.rs`: `EventSink`, `Event::{TaskFailed, TaskRecovered, Closed}` only, `StderrSink`
+(one line each; `Closed` without an error prints nothing), `EngineConfig::events`. Unit test `events_read_as_one_line`.
+
+**Item 5** (`f238423`). Recorded before the step returns (I3): `storage_step` (further trees' compaction errors add to
+`failures`), `checkpoint_step` (after releasing the checkpoint-run mutex), `wal_spare_step`, a build's retried attempt
+and its `NeedsCheckpoint` failure. Cleared by a success of the same task: storage once no flush or compaction backs off
+and no tree is corrupt; spare once `SpareMaker::failures()` is 0. `WriteStalled.cause`: the stalled table's storage
+error, else the checkpoint's, else the last help error. GC cannot fail. Tests `background_errors::*` (flush with the
+stall cause on a pool, compaction with the stall cause without an executor, checkpoint, spare). **Not done:** a panic
+is not recorded (no `Error` variant fits; a new one is beyond the spec's contract list): the pool keeps its message.
+
+**Item 7** (`954ffb5`; the build-handle race fixed in `2066969`). `Engine::close` / `shut_down` per "Close"; `Drop`
+sends `Event::Closed`. A poisoned engine's close returns `Poisoned`. A finished build removes its own handle after
+releasing the engine (the first version removed it with the engine held: a reopen right after a drop could find the
+directory locked; seen once in `lsm_reads_unsettled_updates_completes`). Tests `engine_close::*`. **To be confirmed:**
+after the close the reopen's orphan scan still finds the finished compaction's retired *inputs* (deleted at the next
+install's cleanup, decision row 22's deferral, which `lsm.rs` and `manifest_log.rs` test); the test asserts that no
+*output* is orphaned. A cleanup at close would empty the scan but change that tested behaviour (not made).
+
+**Item 8** (`2066969`). `FlushStep::Busy`, `CompactStep::Busy` at the task `try_lock`s. `settle.rs`: stepping rounds
+without an executor; with one, `note_step` after every task step and a work generation; settled answers the first
+background error. Coverage waits: `RepControl::wait_for` on the index's condvar; notified by lifecycle stores and
+attach (existing), a prune pass (new, `prune_index`), the close (existing) and a clock move (new hook in `Engine::start`).
+A poisoned engine is seen at the next notification or the deadline. Tests `maintenance_driver::settle_runs_until_no_task_has_work`,
+`a_coverage_wait_sleeps_until_the_clock_passes_its_deadline`, `lsm::tests::task_and_helper_steps_*` (Busy).
+
+**Item 13** (`bb12ef1`, `12225b6`). `Engine::wal_retained_bytes` (segments × segment size). `eshop` on the default
+configuration, settle and close timed after the run; window line gains GC passes and WAL bytes retained; the analytics
+load on the default configuration (the GC task replaces its `gc()` calls) closes before the queries. Criterion 1:
+`maintenance_driver::the_default_configuration_runs_unattended` (StdVfs, real clock, LSM sizes scaled down, ~4 s).
+
 ## Review of items 9–12, `high`, at 67c8fb2
 
 Independent reviewer, own copy, no access to the notes above. Verdict: accept with changes;

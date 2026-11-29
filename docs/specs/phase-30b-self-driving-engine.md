@@ -223,16 +223,16 @@ Status: `Pending` → `Implemented` → `Reviewed`. Trailer `Work-Item: phase-30
 | 1 | `WorkerPool`, `TaskHandle::wake`/`wake_at`, tick; `ThreadExecutor` removed; `SeededExecutor` | I1, I2; criterion 3; loom model | 260 / 350 | 29c | Implemented | `0278fa4` |
 | 2 | `Maintenance` in `EngineConfig`, default `Background`; tests state `Manual` | I5; suite green in the default, tiny and column runs | 60 / 250 (mechanical) | 1 | Implemented | `28b51c0` |
 | 3 | Wake points in commit, flush, DDL, retry | criterion 3 with work arriving; no step lost in the unattended test | 60 / 80 | 1 | Implemented | `87145c2` |
-| 4 | GC task | criterion 1's GC part; `gc()` still callable concurrently with the task | 50 / 80 | 2 | Pending | |
-| 5 | `BackgroundError`, recording at every swallowed error, stall cause | criterion 2 | 110 / 200 | 2 | Pending | |
-| 6 | `EventSink`, `Event`, stderr default | events asserted in items 4, 5, 7 tests | 80 / 40 | 2 | Pending | |
-| 7 | `Engine::close`, `Drop`, compaction job finished; finished build tasks pruned | criterion 4, I4 | 90 / 150 | 5, 6 | Pending | |
-| 8 | `Busy`, `Engine::settle`, `wait_until_covered` waits | bench `settle_storage` deleted; no `yield_now` loop | 70 / 80 | 7 | Pending | |
+| 4 | GC task | criterion 1's GC part; `gc()` still callable concurrently with the task | 50 / 80 | 2 | Implemented | `b12130f` |
+| 5 | `BackgroundError`, recording at every swallowed error, stall cause | criterion 2 | 110 / 200 | 2 | Implemented | `f238423` |
+| 6 | `EventSink`, `Event`, stderr default | events asserted in items 4, 5, 7 tests | 80 / 40 | 2 | Implemented | `553ef10` |
+| 7 | `Engine::close`, `Drop`, compaction job finished; finished build tasks pruned | criterion 4, I4 | 90 / 150 | 5, 6 | Implemented | `954ffb5`, `2066969` |
+| 8 | `Busy`, `Engine::settle`, `wait_until_covered` waits | bench `settle_storage` deleted; no `yield_now` loop | 70 / 80 | 7 | Implemented | `2066969` |
 | 9 | Full-result cross-check: CSV output, `compare-results.py`, cold queries really cold | criterion 5's cross-check | 60 / 120 (+150 Python) | — | Reviewed | `a49bc3f`, `10a03d2`, `78f05f2` |
 | 10 | Seeds varied; per-window report fields with "not steady" (counts read from existing statistics) | criterion 5 | 80 / 60 | — | Reviewed | `f79b554` |
 | 11 | Gateway fixes | criterion 6 | 60 Python | — | Reviewed | `75e8473` |
 | 12 | Startup-script fixes | criterion 6 | 80 shell | — | Reviewed | `1be0fd4` |
-| 13 | E-shop on the default configuration, settle and close reported | criterion 5; `check-bench-plain.sh` | 40 / 30 | 8, 10 | Pending | |
+| 13 | E-shop on the default configuration, settle and close reported | criterion 5; `check-bench-plain.sh` | 40 / 30 | 8, 10 | Implemented | `bb12ef1`, `12225b6` |
 | 14 | Close measurement and results document | criterion 7 | 0 | 1–13 reviewed, gate | Pending | |
 
 Expected net: about +900 production lines (the driver is new code; `ThreadExecutor`, the

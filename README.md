@@ -87,7 +87,10 @@ tasks; an idle task parks until it is woken, its timer passes or the fallback ti
 (`maintenance_tick`, 100 ms). `Maintenance::Executor` runs the tasks on a caller's executor;
 `Maintenance::Manual` runs nothing in the background (the embedder calls `Engine::maintain`,
 `maintain_storage`, `gc` and `checkpoint`; stalled committers help, and WAL preallocation is
-off). Version GC is not a task yet (Phase 30b item 4).
+off). With a background executor version GC is a task too (`gc_interval`, 1 s). A failing
+task's error is kept (`Engine::background_errors`), sent to `EngineConfig::events` and given
+as a stalled write's `WriteStalled` cause; `Engine::close` returns it or the WAL seal's error,
+and `Engine::settle` runs until no task has work.
 
 **Table storage**, chosen when the table is created (`EngineConfig::row_storage`,
 `column_primary_tables`):
