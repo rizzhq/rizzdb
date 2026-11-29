@@ -115,3 +115,15 @@ from the transaction by Phase 29c's cut B13) are the module `nexdb_index::facets
 `_unguarded` forms, `Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates) stay
 in `crates/nexdb-txn/src/facets.rs`: the read guard, the catalog lookups, the root capture,
 the write-set walk, the fetch from the store and the merge.
+
+### 2026-11-29, Phase 29c item 7 review: a correction of the amendment above
+
+Review of item 7, F6 ([phase log](../specs/logs/phase-29c-log.md)). The amendment above says
+that the Context's `Txn::facet_counts` is "now `Txn::facet_counts_filtered`". It is not a
+renaming: the Context's `Txn::facet_counts` (one index) still exists under that name in
+`crates/nexdb-txn/src/txn.rs`, with its body `Txn::facet_counts_unguarded` in
+`crates/nexdb-txn/src/index/read.rs`, as the amendment of 2026-11-27 says. What stays in
+`crates/nexdb-txn/src/facets.rs` is decision 2's call, `Txn::facet_counts_filtered`, with
+`Txn::try_facet_counts_filtered` and `Txn::facet_counts_filtered_unguarded`, beside
+`Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates.
+
