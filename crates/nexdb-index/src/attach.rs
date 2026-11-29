@@ -42,7 +42,8 @@ const FORCED_ATTACH_FACTOR: usize = 4;
 pub enum Attach {
     /// Attached: the writer is in the commit section.
     Attached,
-    /// More than N records are queued: catch up outside the section and try again.
+    /// More than N records, or more than `FORCED_ATTACH_FACTOR × N` mutations, are queued:
+    /// catch up outside the section and try again.
     Retry(Box<dyn SyncWriter>, Timestamp),
     /// The last attempt found more than `FORCED_ATTACH_FACTOR × N` mutations queued: start
     /// over after a backoff.
@@ -57,9 +58,11 @@ pub enum Attach {
 }
 
 /// Step 5 of the handover, under the commit section (`sync` and `subscriptions` are the
-/// section's): if `epoch` is current and at most `max` records are queued, applies them
-/// (more than `bound`, N, only on a handover's last attempt: counted as a forced attach,
-/// and refused with [`Attach::Overflow`] above `FORCED_ATTACH_FACTOR × bound` mutations),
+/// section's): if `epoch` is current, at most `max` records and at most
+/// `FORCED_ATTACH_FACTOR × bound` mutations are queued, applies them (more than `bound`, N,
+/// records only on a handover's last attempt, `max` > `bound`: counted as a forced attach;
+/// above the mutation cap a non-final attempt returns [`Attach::Retry`], the last one
+/// [`Attach::Overflow`]),
 /// publishes the root, stores `Attached`, then `applied` (= `visible`), cancels the
 /// subscription and inserts the writer. Removes and cancels `sub` unless it returns
 /// [`Attach::Retry`].
@@ -86,8 +89,13 @@ pub fn try_attach(
     if sub.len() > max {
         return Attach::Retry(writer, applied);
     }
+    // The mutation cap holds on every attempt, also with at most N records queued (Phase 30a
+    // item 12): a non-final attempt (`max` = `bound`) catches up outside the section.
     let cap = u64::try_from(bound.saturating_mul(FORCED_ATTACH_FACTOR)).unwrap_or(u64::MAX);
-    if sub.len() > bound && sub.queued_mutations() > cap {
+    if sub.queued_mutations() > cap {
+        if max <= bound {
+            return Attach::Retry(writer, applied);
+        }
         sync.retired.push(writer);
         return Attach::Overflow; // the caller cancels `sub` and restarts after a backoff
     }

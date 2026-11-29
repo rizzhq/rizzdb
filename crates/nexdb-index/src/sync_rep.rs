@@ -174,12 +174,13 @@ pub struct SyncStats {
     pub build_restarts: StdAtomicU64,
     /// Handover attaches.
     pub attaches: StdAtomicU64,
-    /// Attaches retried because more than N records were queued (Phase 11 spec, step 5).
+    /// Attaches retried because more than N records (or, Phase 30a item 12, more than 4 N
+    /// mutations) were queued (Phase 11 spec, step 5).
     pub attach_retries: StdAtomicU64,
     /// Most records an attach applied under the commit section (≤ N).
     pub max_attach_records: StdAtomicU64,
-    /// Most mutations an attach of at most N records applied under the commit section (Phase
-    /// 30a item 12).
+    /// Most mutations an attach of at most N records applied under the commit section (≤ 4 N;
+    /// Phase 30a item 12).
     pub max_attach_mutations: StdAtomicU64,
     /// Attaches that applied more than N records: the last of 3 attach attempts applies the
     /// whole queue, so a handover cannot retry forever behind queued commits (code review of
