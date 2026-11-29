@@ -74,11 +74,17 @@ impl EngineInner {
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.checkpoint_holding_run(if flushing {
+        let (result, recovered) = self.checkpoint_holding_run(if flushing {
             CheckpointKind::Flushing
         } else {
             CheckpointKind::Plain
-        })
+        });
+        drop(_run);
+        drop(_rank);
+        if let Some(event) = recovered {
+            self.send_event(&event);
+        }
+        result
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
@@ -139,17 +145,29 @@ impl EngineInner {
         };
         // Ranked once held: a thread holding the mutex already never gets here.
         let rank = ranked(locks::rank::CHECKPOINT_RUN);
-        let result = still_needed().then(|| self.checkpoint_holding_run(CheckpointKind::Help));
+        let outcome = still_needed().then(|| self.checkpoint_holding_run(CheckpointKind::Help));
         drop(run);
         drop(rank);
-        result
+        outcome.map(|(result, recovered)| {
+            if let Some(event) = recovered {
+                self.send_event(&event);
+            }
+            result
+        })
     }
 
     /// [`Self::checkpoint`] with the checkpoint-run mutex held (asserted in debug builds:
     /// the mutex is held, by this caller since it is not reentrant). A failed run restores the
     /// WAL mark its capture moved, so the checkpoint task's volume rule stays due (Phase 30a
-    /// item 26; the mutex keeps any other capture from moving the mark meanwhile).
-    pub(crate) fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
+    /// item 26; the mutex keeps any other capture from moving the mark meanwhile). A
+    /// successful run, of any kind, clears the checkpoint task's recorded failure and its
+    /// backoff (review of 30b, D1: the task may find nothing due afterwards); the returned
+    /// [`Event::TaskRecovered`](crate::Event::TaskRecovered) is for the caller to send once
+    /// the mutex is released.
+    pub(crate) fn checkpoint_holding_run(
+        &self,
+        kind: CheckpointKind,
+    ) -> (Result<()>, Option<crate::Event>) {
         debug_assert!(
             matches!(
                 self.checkpoint.checkpoint_run.try_lock(),
@@ -166,8 +184,17 @@ impl EngineInner {
             self.checkpoint
                 .checkpoint_wal_mark
                 .store(mark, std::sync::atomic::Ordering::Relaxed);
+            return (result, None);
         }
-        result
+        let counters = &self.lsm_env.counters;
+        counters
+            .checkpoint_failures
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        *counters
+            .checkpoint_retry_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        (result, self.note_success(crate::TaskName::Checkpoint))
     }
 
     /// [`Self::checkpoint_holding_run`] without the WAL mark's restore.

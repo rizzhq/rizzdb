@@ -288,3 +288,46 @@ fn a_failing_spare_is_recorded_and_cleared() {
     assert_eq!(recorded(&e, task), None, "the made spare clears it");
     assert!(events.recovered(task));
 }
+
+/// Review of 30b (D1): an explicit checkpoint that succeeds after a failed task checkpoint
+/// clears the recorded failure and the task's backoff, although the task then has nothing
+/// due (its step never runs a checkpoint to clear it); `settle` and `close` succeed.
+#[test]
+fn an_explicit_checkpoint_clears_a_failed_task_checkpoint() {
+    let clock = SimClock::new();
+    let events = Arc::new(Events::default());
+    let vfs = SimVfs::new(3);
+    let mut cfg = config(&clock, &events, Maintenance::Manual);
+    cfg.lsm.checkpoint_wal_bytes = 1 << 10;
+    cfg.lsm = cfg.lsm.with_memtable_bytes(1 << 20);
+    let e = Engine::create(Arc::new(vfs.clone()), cfg).unwrap();
+    let (t, _) = e.create_table(items()).unwrap();
+    e.checkpoint().unwrap();
+    for k in 0..20 {
+        insert(&e, t, k * 10..k * 10 + 10);
+    }
+    vfs.fail_syncs_matching("0000");
+    e.maintain_storage();
+    let task = TaskName::Checkpoint;
+    assert!(
+        recorded(&e, task).is_some(),
+        "the checkpoint failure is recorded"
+    );
+    vfs.clear_faults();
+    e.checkpoint().unwrap();
+    assert_eq!(
+        recorded(&e, task),
+        None,
+        "the explicit checkpoint clears it"
+    );
+    assert!(events.recovered(task));
+    clock.advance(Duration::from_secs(60));
+    while e.maintain_storage() {}
+    assert!(
+        e.background_errors().is_empty(),
+        "{:?}",
+        e.background_errors()
+    );
+    assert_eq!(e.settle(Duration::from_secs(1)), Ok(true));
+    e.close().unwrap();
+}

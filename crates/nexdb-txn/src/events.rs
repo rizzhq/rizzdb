@@ -86,8 +86,75 @@ pub struct BackgroundError {
 
 /// The engine's unresolved background failures, by task (a leaf lock: no engine lock is
 /// taken under it, and events are sent after it is released).
-pub(crate) type BackgroundErrors =
-    nexdb_base::sync::Mutex<std::collections::BTreeMap<TaskName, BackgroundError>>;
+pub(crate) type BackgroundErrors = nexdb_base::sync::Mutex<ErrorMap>;
+
+/// The recorded failures, each with the number of the record that last changed it (review
+/// of 30b, D1: a success clears only the record it checked).
+#[derive(Default)]
+pub(crate) struct ErrorMap {
+    by_task: std::collections::BTreeMap<TaskName, (BackgroundError, u64)>,
+    next_seq: u64,
+}
+
+impl ErrorMap {
+    /// The first recorded failure's error, if any.
+    pub(crate) fn first_error(&self) -> Option<Error> {
+        self.by_task.values().next().map(|(b, _)| b.error.clone())
+    }
+
+    /// Records a failed step of `task`; returns the record's number and the event.
+    fn note_failure(
+        &mut self,
+        task: TaskName,
+        error: Error,
+        extra: u32,
+        now: MonoTime,
+    ) -> (u64, Event) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let (entry, entry_seq) = self.by_task.entry(task).or_insert_with(|| {
+            (
+                BackgroundError {
+                    task,
+                    error: error.clone(),
+                    failures: 0,
+                    since: now,
+                },
+                seq,
+            )
+        });
+        *entry_seq = seq;
+        entry.error = error.clone();
+        entry.failures = entry.failures.saturating_add(1).saturating_add(extra);
+        let failures = entry.failures;
+        (
+            seq,
+            Event::TaskFailed {
+                task,
+                error,
+                failures,
+            },
+        )
+    }
+
+    /// The number of `task`'s record, if it has one.
+    fn seq_of(&self, task: TaskName) -> Option<u64> {
+        self.by_task.get(&task).map(|(_, seq)| *seq)
+    }
+
+    /// Removes `task`'s record if it is still record `seq` (none to `seq: None`: any).
+    fn clear(&mut self, task: TaskName, seq: Option<u64>) -> Option<Event> {
+        if seq.is_some_and(|seq| self.seq_of(task) != Some(seq)) {
+            return None;
+        }
+        self.by_task
+            .remove(&task)
+            .map(|(b, _)| Event::TaskRecovered {
+                task,
+                failures: b.failures,
+            })
+    }
+}
 
 impl EngineInner {
     /// The background tasks' unresolved failures, by task name (ADR 0042 decision 4): each
@@ -95,61 +162,88 @@ impl EngineInner {
     /// task. GC cannot fail (`gc` returns no error).
     pub fn background_errors(&self) -> Vec<BackgroundError> {
         nexdb_base::sync::lock(&self.tasks.errors)
+            .by_task
             .values()
-            .cloned()
+            .map(|(b, _)| b.clone())
             .collect()
     }
 
     /// Task `task`'s unresolved error, if any.
     pub(crate) fn background_error(&self, task: TaskName) -> Option<Error> {
         nexdb_base::sync::lock(&self.tasks.errors)
+            .by_task
             .get(&task)
-            .map(|b| b.error.clone())
+            .map(|(b, _)| b.error.clone())
     }
 
     /// Records a failed step of `task` (I3: before the step returns): `error`, and `extra`
     /// further errors the same step met; sends [`Event::TaskFailed`].
     pub(crate) fn record_failure(&self, task: TaskName, error: Error, extra: u32) {
+        let event = self.note_failure(task, error, extra);
+        self.send_event(&event);
+    }
+
+    /// [`Self::record_failure`], then [`Self::record_success`] with `resolved` for the record
+    /// just made: a step whose failure a concurrent step of the same task already resolved
+    /// (that step's success cleared before this record was made) leaves no stale record
+    /// (review of 30b, D1).
+    pub(crate) fn record_failure_unless(
+        &self,
+        task: TaskName,
+        error: Error,
+        extra: u32,
+        resolved: impl FnOnce() -> bool,
+    ) {
         let now = self.clock().now();
-        let failures = {
-            let mut errors = nexdb_base::sync::lock(&self.tasks.errors);
-            let entry = errors.entry(task).or_insert_with(|| BackgroundError {
-                task,
-                error: error.clone(),
-                failures: 0,
-                since: now,
-            });
-            entry.error = error.clone();
-            entry.failures = entry.failures.saturating_add(1).saturating_add(extra);
-            entry.failures
-        };
-        self.config.events.event(&Event::TaskFailed {
-            task,
-            error,
-            failures,
-        });
+        let (seq, event) =
+            nexdb_base::sync::lock(&self.tasks.errors).note_failure(task, error, extra, now);
+        self.send_event(&event);
+        if resolved()
+            && let Some(event) = nexdb_base::sync::lock(&self.tasks.errors).clear(task, Some(seq))
+        {
+            self.send_event(&event);
+        }
+    }
+
+    /// Records a failed step of `task` without sending the event (a caller holding an engine
+    /// lock sends it with [`Self::send_event`] once released).
+    pub(crate) fn note_failure(&self, task: TaskName, error: Error, extra: u32) -> Event {
+        let now = self.clock().now();
+        nexdb_base::sync::lock(&self.tasks.errors)
+            .note_failure(task, error, extra, now)
+            .1
+    }
+
+    /// Clears `task`'s recorded failure without sending the event (see
+    /// [`Self::note_failure`]).
+    pub(crate) fn note_success(&self, task: TaskName) -> Option<Event> {
+        nexdb_base::sync::lock(&self.tasks.errors).clear(task, None)
+    }
+
+    /// Sends `event` (no engine lock held).
+    pub(crate) fn send_event(&self, event: &Event) {
+        self.config.events.event(event);
     }
 
     /// A successful step of `task`: clears its recorded failure, if any, when `resolved`
     /// confirms that nothing of it is pending (evaluated only then), and sends
-    /// [`Event::TaskRecovered`].
+    /// [`Event::TaskRecovered`]. A failure recorded while `resolved` is evaluated is kept.
     pub(crate) fn record_success(&self, task: TaskName, resolved: impl FnOnce() -> bool) {
-        let recorded = nexdb_base::sync::lock(&self.tasks.errors).contains_key(&task);
-        if !recorded || !resolved() {
+        let Some(seq) = nexdb_base::sync::lock(&self.tasks.errors).seq_of(task) else {
+            return;
+        };
+        if !resolved() {
             return;
         }
-        let removed = nexdb_base::sync::lock(&self.tasks.errors).remove(&task);
-        if let Some(b) = removed {
-            self.config.events.event(&Event::TaskRecovered {
-                task,
-                failures: b.failures,
-            });
+        let removed = nexdb_base::sync::lock(&self.tasks.errors).clear(task, Some(seq));
+        if let Some(event) = removed {
+            self.send_event(&event);
         }
     }
 
     /// Forgets `task`'s recorded failure without an event (a task that ended for good).
     pub(crate) fn forget_failure(&self, task: TaskName) {
-        nexdb_base::sync::lock(&self.tasks.errors).remove(&task);
+        nexdb_base::sync::lock(&self.tasks.errors).clear(task, None);
     }
 }
 

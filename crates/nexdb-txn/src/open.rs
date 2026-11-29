@@ -225,7 +225,7 @@ impl EngineInner {
                 checkpoint_woken: AtomicBool::new(false),
                 spares_seen: AtomicU64::new(0),
                 gc_task: nexdb_base::sync::Mutex::new(crate::retention::GcTaskState::default()),
-                errors: nexdb_base::sync::Mutex::new(std::collections::BTreeMap::new()),
+                errors: nexdb_base::sync::Mutex::new(crate::events::ErrorMap::default()),
                 coverage_clock_wake: None,
                 settle: crate::settle::SettleState::default(),
             },
