@@ -52,6 +52,13 @@ impl EngineInner {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The WAL bytes the database retains (Phase 30b, measurement): the segments not yet
+    /// deleted by a checkpoint's cleanup, each counted at the segment size (an upper bound for
+    /// the last one when segments are not preallocated). Takes the segment list's leaf lock.
+    pub fn wal_retained_bytes(&self) -> u64 {
+        self.commit.wal_segments.count() as u64 * self.config.durable.segment_size
+    }
+
     /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
     /// commit mutex without draining; `None` if it is poisoned.
     #[doc(hidden)]

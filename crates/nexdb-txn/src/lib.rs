@@ -529,6 +529,8 @@ struct CommitPipeline {
     pub(crate) leader: pipeline::DurabilityLeader<nexdb_log::wal::SyncPoint>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Phase 30b: the WAL's segment list (`Durable::wal_segment_list`; WAL retained).
+    pub(crate) wal_segments: nexdb_log::wal::SegmentList,
 }
 
 /// [`EngineInner`]'s representations (Phase 29c, criterion 7).
