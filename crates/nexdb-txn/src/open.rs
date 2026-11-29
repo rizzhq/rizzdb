@@ -198,9 +198,14 @@ impl EngineInner {
             .collect();
         Self {
             config,
-            executor,
-            weak: std::sync::Weak::new(),
-            tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
+            tasks: crate::Tasks {
+                executor,
+                weak: std::sync::Weak::new(),
+                tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
+                background,
+                storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
+                _clock_wake: clock_wake,
+            },
             maintenance: std::sync::Mutex::new(maintenance),
             indexes: RwLock::new(indexes),
             index_stats,
@@ -209,7 +214,6 @@ impl EngineInner {
             commit_times: anatomy::CommitTimes::default(),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
-            background,
             commit: std::sync::Mutex::new(CommitSection {
                 durable,
                 conflicts: conflict::ConflictTable::default(),
@@ -249,7 +253,6 @@ impl EngineInner {
             next_txn_id: AtomicU64::new(next_txn),
             recovery,
             lsm_env,
-            storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
             builds: crate::IndexBuilds {
                 builds: std::sync::Mutex::default(),
                 build_failures: std::sync::Mutex::default(),
@@ -258,7 +261,6 @@ impl EngineInner {
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             capture_steps: std::sync::atomic::AtomicU64::new(0),
-            _clock_wake: clock_wake,
             close: crate::close::CloseState::default(),
             dir_lock: None,
         }

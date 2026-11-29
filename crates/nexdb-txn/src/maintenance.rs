@@ -111,6 +111,7 @@ impl EngineInner {
     pub(crate) fn remove_rep(&self, rep: RepId) {
         let task = self
             .tasks
+            .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
@@ -127,17 +128,18 @@ impl EngineInner {
     /// Spawns the maintenance task of `rep` if there is an executor and the engine is not
     /// being dropped. A task step is `weak.upgrade().map_or(Done, |e| e.maintain_one(rep))`.
     pub(crate) fn spawn_task(&self, rep: RepId) {
-        let Some(executor) = &self.executor else {
+        let Some(executor) = &self.tasks.executor else {
             return;
         };
         let mut tasks = self
+            .tasks
             .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(tasks) = tasks.as_mut() else {
             return; // stopped
         };
-        let weak = self.weak.clone();
+        let weak = self.tasks.weak.clone();
         let handle = executor.spawn(Box::new(move || {
             weak.upgrade().map_or(Step::Done, |e| e.maintain_one(rep))
         }));
@@ -147,10 +149,11 @@ impl EngineInner {
     /// Spawns the storage task of LSM table `table` (and the checkpoint task with the first
     /// LSM table) if there is an executor and the engine is not being dropped (Phase 13b).
     pub(crate) fn spawn_storage_task(&self, table: TableId) {
-        let Some(executor) = &self.executor else {
+        let Some(executor) = &self.tasks.executor else {
             return;
         };
         let mut tasks = self
+            .tasks
             .storage_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -158,7 +161,7 @@ impl EngineInner {
             return; // stopped
         };
         tasks.entry(StorageTask::Checkpoint).or_insert_with(|| {
-            let weak = self.weak.clone();
+            let weak = self.tasks.weak.clone();
             executor.spawn(Box::new(move || {
                 weak.upgrade().map_or(Step::Done, |e| {
                     // A panicking checkpoint step ends the task: it is marked dead, and the
@@ -180,7 +183,7 @@ impl EngineInner {
                 })
             }))
         });
-        let weak = self.weak.clone();
+        let weak = self.tasks.weak.clone();
         let handle = executor.spawn(Box::new(move || {
             weak.upgrade().map_or(Step::Done, |e| {
                 e.storage_of(table).map_or(Step::Done, |lsm| {
@@ -208,6 +211,7 @@ impl EngineInner {
     pub(crate) fn stop_tasks(&self) {
         let tasks = self
             .tasks
+            .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -215,6 +219,7 @@ impl EngineInner {
             task.stop();
         }
         let storage = self
+            .tasks
             .storage_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -229,12 +234,14 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     pub fn task_count(&self) -> usize {
         let storage = self
+            .tasks
             .storage_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, std::collections::BTreeMap::len);
         self.tasks
+            .tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
@@ -293,7 +300,7 @@ impl EngineInner {
                 Some(c) if ts < c.lower => return false,
                 _ => {}
             }
-            if self.background.load(Ordering::Acquire) {
+            if self.tasks.background.load(Ordering::Acquire) {
                 if self.clock().now() >= deadline {
                     return false;
                 }
