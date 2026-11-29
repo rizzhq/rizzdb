@@ -69,7 +69,9 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 #[cfg(feature = "testing")]
 pub use config::TestHooks;
 pub use config::{EngineConfig, PinPolicy, RetentionBudget, WalPreallocation};
-pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
+#[cfg(feature = "testing")]
+pub use executor::SeededExecutor;
+pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
@@ -605,6 +607,38 @@ enum StorageTask {
     Build(nexdb_core::IndexId),
 }
 
+/// Spawns a task into `map` under `key` (Phase 30b): nothing once the map is stopped (`None`,
+/// `Engine::drop`) or, with `once`, while it holds `key`. The executor's lock is taken with the
+/// map's lock released (the pool's lock is a leaf, spec "Concurrency"); a task spawned while
+/// the map was stopped, or for a `once` key another thread inserted meanwhile, is stopped again.
+fn spawn_into<K: Ord>(
+    map: &std::sync::Mutex<Option<std::collections::BTreeMap<K, TaskHandle>>>,
+    key: K,
+    once: bool,
+    spawn: impl FnOnce() -> TaskHandle,
+) {
+    let lock = || {
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    match lock().as_ref() {
+        None => return,
+        Some(m) if once && m.contains_key(&key) => return,
+        Some(_) => {}
+    }
+    let mut handle = spawn();
+    {
+        let mut m = lock();
+        if let Some(m) = m.as_mut()
+            && !(once && m.contains_key(&key))
+        {
+            m.insert(key, handle);
+            return;
+        }
+    }
+    handle.stop();
+}
+
 impl std::fmt::Debug for EngineInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
@@ -928,26 +962,26 @@ impl EngineInner {
         let (Some(executor), Some(_)) = (&self.tasks.executor, &self.commit.wal_spare) else {
             return;
         };
-        let mut tasks = self
-            .tasks
-            .storage_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tasks) = tasks.as_mut() else {
-            return;
-        };
-        tasks.entry(StorageTask::WalSpare).or_insert_with(|| {
-            let weak = self.tasks.weak.clone();
-            executor.spawn(Box::new(move || {
-                weak.upgrade().map_or(executor::Step::Done, |e| {
-                    if e.wal_spare_step() {
-                        executor::Step::Progress
-                    } else {
-                        executor::Step::Idle
-                    }
-                })
-            }))
-        });
+        let weak = self.tasks.weak.clone();
+        spawn_into(
+            &self.tasks.storage_tasks,
+            StorageTask::WalSpare,
+            true,
+            || {
+                executor.spawn(
+                    TaskName::WalSpare,
+                    Box::new(move || {
+                        weak.upgrade().map_or(executor::Step::Done, |e| {
+                            if e.wal_spare_step() {
+                                executor::Step::Progress
+                            } else {
+                                executor::Step::Idle
+                            }
+                        })
+                    }),
+                )
+            },
+        );
     }
 
     /// Rollovers that used a prepared spare segment (measurement; takes the commit mutex

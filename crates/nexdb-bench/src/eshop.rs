@@ -2417,7 +2417,7 @@ pub fn analytics(
     // horizon, so commits prune the recent-change table; without it the 50 M line load grew
     // ~175 B of RSS per line). The query phase reopens without an executor and runs no GC.
     const GC_COMMITS: i64 = 10;
-    let executor = nexdb_txn::ThreadExecutor::new();
+    let executor = nexdb_txn::WorkerPool::new(2);
     {
         let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
         let cfg = config(nexdb_txn::EngineConfig {

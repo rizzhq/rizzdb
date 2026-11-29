@@ -20,7 +20,7 @@ use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_model::seed;
 use nexdb_txn::{
     BackupOptions, BackupPoint, BackupReport, Engine, EngineConfig, EngineInner, LsmConfig,
-    OwnedTxn, RowStorage, TestHooks, ThreadExecutor, WalPreallocation,
+    OwnedTxn, RowStorage, TestHooks, WalPreallocation, WorkerPool,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -139,7 +139,7 @@ fn assert_restore_equals(
 }
 
 /// One iteration of `backup_equals_snapshot`.
-fn equals_snapshot(executor: &Arc<ThreadExecutor>, seed: u64) {
+fn equals_snapshot(executor: &Arc<WorkerPool>, seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let vfs = SimVfs::new(seed);
     let mut cfg = config();
@@ -246,7 +246,7 @@ fn equals_snapshot(executor: &Arc<ThreadExecutor>, seed: u64) {
 /// Exit 8's equivalence: 50 seeds (`NEXDB_SEED` reruns one).
 #[test]
 fn backup_equals_snapshot() {
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     seed::for_each_seed(50, |s| equals_snapshot(&executor, s));
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
 }

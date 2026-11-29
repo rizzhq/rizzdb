@@ -17,7 +17,7 @@ use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, Table
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_model::seed;
 use nexdb_txn::{
-    Engine, EngineConfig, EngineInner, LsmConfig, OwnedTxn, Session, TestHooks, ThreadExecutor,
+    Engine, EngineConfig, EngineInner, LsmConfig, OwnedTxn, Session, TestHooks, WorkerPool,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -148,7 +148,7 @@ const WRITERS: usize = 8;
 /// `Engine`'s drop. Every commit acknowledged before the close is recovered after a crash, no
 /// commit refused with `Closed` is, and nothing is appended, created or removed after the
 /// close returned.
-fn close_iteration(executor: &Arc<ThreadExecutor>, seed: u64) {
+fn close_iteration(executor: &Arc<WorkerPool>, seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let vfs = SimVfs::new(seed);
     let config = || EngineConfig {
@@ -266,7 +266,7 @@ fn close_iteration(executor: &Arc<ThreadExecutor>, seed: u64) {
 /// write stall (`NEXDB_SEED` reruns one).
 #[test]
 fn close_stress() {
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     seed::for_each_seed(1_000, |s| close_iteration(&executor, s));
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
 }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use nexdb_core::Value;
 use nexdb_log::{StdVfs, Vfs};
-use nexdb_txn::{BackupOptions, BackupReport, Engine, RowStorage, ThreadExecutor};
+use nexdb_txn::{BackupOptions, BackupReport, Engine, RowStorage, WorkerPool};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -168,7 +168,7 @@ impl BackupBenchReport {
 }
 
 /// The engine of the run and of its restore: LSM storage, lock statistics on (the seal's hold).
-fn config(executor: Option<Arc<ThreadExecutor>>) -> nexdb_txn::EngineConfig {
+fn config(executor: Option<Arc<WorkerPool>>) -> nexdb_txn::EngineConfig {
     nexdb_txn::EngineConfig {
         lock_stats: true,
         row_storage: RowStorage::Lsm,
@@ -233,7 +233,7 @@ fn window(samples: &[(Instant, Duration, bool)], from: Instant, to: Instant) -> 
 pub fn backup_bench(dir: &Path, dest: &Path, opts: &BackupBenchOpts) -> BackupBenchReport {
     assert!(opts.backups > 0, "--backups must be positive");
     let mut report = BackupBenchReport::default();
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let vfs: Arc<dyn Vfs> = Arc::new(StdVfs::new(dir).expect("dir"));
     let engine = Engine::create(vfs, config(Some(executor.clone())))
         .expect("create (the directory must be empty)");

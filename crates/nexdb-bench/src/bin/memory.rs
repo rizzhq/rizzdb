@@ -43,7 +43,7 @@ use nexdb_bench::peak::CountingAlloc;
 use nexdb_bench::workload::{INDEX, WorkloadConfig, engine_config, setup};
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, ThreadExecutor};
+use nexdb_txn::{Engine, WorkerPool};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -59,7 +59,7 @@ fn live() -> i128 {
 fn workload(rows: i64, seconds: u64) {
     let base = live();
     let vfs = Arc::new(SimVfs::new(1));
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let engine =
         Engine::create(vfs.clone(), engine_config(Some(executor.clone()))).expect("create");
     let commits = setup(&engine, rows, 1);

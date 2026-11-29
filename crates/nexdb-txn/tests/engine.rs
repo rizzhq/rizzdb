@@ -610,8 +610,8 @@ fn commit_stream_delivers_dense_records_and_disconnects_when_full() {
 
 #[test]
 fn engine_with_thread_executor_shuts_down_cleanly() {
-    use nexdb_txn::ThreadExecutor;
-    let executor = ThreadExecutor::new();
+    use nexdb_txn::WorkerPool;
+    let executor = WorkerPool::new(2);
     let vfs = SimVfs::new(1);
     let e = Engine::create(
         Arc::new(vfs),
@@ -964,7 +964,7 @@ fn preallocated_segments_on_real_files() {
     let dir = std::env::temp_dir().join(format!("nexdb-prealloc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let cfg = || EngineConfig {
-        executor: Some(nexdb_txn::ThreadExecutor::new()),
+        executor: Some(nexdb_txn::WorkerPool::new(2)),
         wal_preallocation: nexdb_txn::WalPreallocation::Auto,
         ..config()
     };

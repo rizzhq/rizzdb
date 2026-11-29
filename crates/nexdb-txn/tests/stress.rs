@@ -492,7 +492,7 @@ fn readers_never_see_a_partial_transfer() {
 #[test]
 fn index_reads_at_fresh_snapshots_under_concurrency() {
     use nexdb_core::ColumnId;
-    use nexdb_txn::ThreadExecutor;
+    use nexdb_txn::WorkerPool;
     let (mut index_answered, mut prune_installs) = (0usize, 0u64);
     // At least 20 seeds, then more until the coverage asserted below is reached (capped): how
     // much maintenance runs between the writers' commits depends on the machine's load.
@@ -500,7 +500,7 @@ fn index_reads_at_fresh_snapshots_under_concurrency() {
         if seed >= MIN_SEEDS && prune_installs >= 20 {
             break;
         }
-        let executor = ThreadExecutor::new();
+        let executor = WorkerPool::new(2);
         let config = EngineConfig {
             executor: Some(executor.clone()),
             test: TestHooks {
@@ -600,7 +600,7 @@ fn index_reads_at_fresh_snapshots_under_concurrency() {
 #[test]
 fn index_queries_under_concurrency() {
     use nexdb_core::ColumnId;
-    use nexdb_txn::ThreadExecutor;
+    use nexdb_txn::WorkerPool;
     const CATS: [&str; 4] = ["a", "b", "c", "d"];
     let (mut answered, mut not_covered) = (0usize, 0usize);
     let (mut skipped, mut discarded, mut pruned, mut resets) = (0usize, 0usize, 0usize, 0usize);
@@ -609,7 +609,7 @@ fn index_queries_under_concurrency() {
         if seed >= MIN_SEEDS && pruned >= 250 && resets >= 20 && answered >= 1_000 {
             break;
         }
-        let executor = ThreadExecutor::new();
+        let executor = WorkerPool::new(2);
         let config = EngineConfig {
             stream_capacity: 64,
             executor: Some(executor.clone()),

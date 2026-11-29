@@ -11,7 +11,7 @@ use nexdb_core::{DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_query::{FacetPath, FacetQuery, Trace, execute, execute_traced};
-use nexdb_txn::{Engine, ThreadExecutor};
+use nexdb_txn::{Engine, WorkerPool};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -486,7 +486,7 @@ pub fn v2(engine: &Engine, rows: i64, rate: f64, window: Duration, seed: u64) ->
 }
 
 /// A loaded 1M-row engine with a maintenance thread, for V2 and the latency run.
-pub fn background_engine(rows: i64, seed: u64) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+pub fn background_engine(rows: i64, seed: u64) -> (Engine, Arc<WorkerPool>, Arc<SimVfs>) {
     background_engine_with(rows, seed, true)
 }
 
@@ -495,7 +495,7 @@ pub fn background_engine_with(
     rows: i64,
     seed: u64,
     lock_stats: bool,
-) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+) -> (Engine, Arc<WorkerPool>, Arc<SimVfs>) {
     background_engine_opts(rows, seed, lock_stats, true)
 }
 
@@ -505,7 +505,7 @@ pub fn background_engine_opts(
     seed: u64,
     lock_stats: bool,
     representations: bool,
-) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+) -> (Engine, Arc<WorkerPool>, Arc<SimVfs>) {
     background_engine_for(
         rows,
         seed,
@@ -522,7 +522,7 @@ pub fn background_engine_for(
     lock_stats: bool,
     representations: bool,
     opts: &LatencyOptions,
-) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+) -> (Engine, Arc<WorkerPool>, Arc<SimVfs>) {
     background_engine_reps(
         rows,
         seed,
@@ -543,8 +543,8 @@ pub fn background_engine_reps(
     lock_stats: bool,
     reps: crate::workload::Representations,
     opts: &LatencyOptions,
-) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
-    let executor = ThreadExecutor::new();
+) -> (Engine, Arc<WorkerPool>, Arc<SimVfs>) {
+    let executor = WorkerPool::new(2);
     let vfs = Arc::new(SimVfs::new(seed));
     let mut config = nexdb_txn::EngineConfig {
         lock_stats,
@@ -2185,7 +2185,7 @@ pub fn lsm_reads_with(
 ) -> Vec<ReadsReport> {
     let vfs = Arc::new(SimVfs::new(seed));
     let config = || {
-        let executor = ThreadExecutor::new();
+        let executor = WorkerPool::new(2);
         (
             nexdb_txn::EngineConfig {
                 row_storage: storage,
@@ -2636,7 +2636,7 @@ pub fn lsm_reads_with(
 /// index kinds'.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn fixed_cost_kinds(
-    config: &dyn Fn() -> (nexdb_txn::EngineConfig, Arc<ThreadExecutor>),
+    config: &dyn Fn() -> (nexdb_txn::EngineConfig, Arc<WorkerPool>),
     vfs: &Arc<SimVfs>,
     index: nexdb_core::IndexId,
     rows: i64,
@@ -3043,7 +3043,7 @@ fn column_scan_side(
     path: AccessPath,
 ) -> (ColumnScanSide, Vec<Vec<Vec<Value>>>) {
     let vfs = Arc::new(SimVfs::new(seed));
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let engine = Engine::create(
         vfs,
         nexdb_txn::EngineConfig {
@@ -3206,11 +3206,11 @@ pub fn drop_column(rows: i64, seed: u64) -> Vec<DropColumnSide> {
     for storage in [nexdb_txn::RowStorage::Lsm, nexdb_txn::RowStorage::Column] {
         let vfs = Arc::new(SimVfs::new(seed));
         let shared: Arc<dyn nexdb_log::Vfs> = vfs.clone();
-        let config = |executor: &Arc<ThreadExecutor>| nexdb_txn::EngineConfig {
+        let config = |executor: &Arc<WorkerPool>| nexdb_txn::EngineConfig {
             row_storage: storage,
             ..engine_config(Some(executor.clone()))
         };
-        let executor = ThreadExecutor::new();
+        let executor = WorkerPool::new(2);
         let engine = Engine::create(shared.clone(), config(&executor)).expect("create");
         engine
             .create_table(crate::data::items_table())
@@ -3223,7 +3223,7 @@ pub fn drop_column(rows: i64, seed: u64) -> Vec<DropColumnSide> {
         // Runs are read with no engine running (no install can retire them meanwhile).
         let baseline = holding(&nexdb_txn::testing::lsm_run_rows(&shared, ITEMS).expect("runs"));
         assert!(baseline > 0, "{storage:?}: payload values before the drop");
-        let executor = ThreadExecutor::new();
+        let executor = WorkerPool::new(2);
         let engine = Engine::open(shared.clone(), config(&executor)).expect("reopen");
         engine.drop_column(ITEMS, column).expect("drop payload");
         let (after, rewrite) = rewrite_settled(&engine);
@@ -3381,7 +3381,7 @@ pub fn facet_sel(
         (SEL_PROJ_KIND, "sel_proj"),
         ("column", "sel_col"),
     ];
-    let executor = ThreadExecutor::new();
+    let executor = WorkerPool::new(2);
     let engine = Engine::create(
         Arc::new(SimVfs::new(seed)),
         nexdb_txn::EngineConfig {

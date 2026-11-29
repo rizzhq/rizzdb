@@ -7,7 +7,7 @@
 
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)] // real threads in the stall tests
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 mod common;
@@ -17,40 +17,9 @@ use nexdb_log::manifest::{LsmEntry, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_txn::testing::ReadFaults;
 use nexdb_txn::{
-    Engine, EngineConfig, EngineInner, Executor, LsmConfig, RowStorage, SimClock, Step, TaskHandle,
+    Engine, EngineConfig, EngineInner, LsmConfig, RowStorage, SeededExecutor, SimClock, Step,
     TestHooks,
 };
-
-type Task = Box<dyn FnMut() -> Step + Send>;
-
-/// An executor whose tasks run only when the test steps them (a held storage task).
-#[derive(Default)]
-struct Manual {
-    tasks: Mutex<Vec<Task>>,
-}
-
-impl Executor for Manual {
-    fn spawn(&self, task: Task) -> TaskHandle {
-        self.tasks.lock().unwrap().push(task);
-        TaskHandle::new(|| {})
-    }
-    fn shutdown(&self) {}
-}
-
-impl Manual {
-    /// Steps every task until none progresses.
-    fn run_all(&self) {
-        loop {
-            let mut progress = false;
-            for t in self.tasks.lock().unwrap().iter_mut() {
-                progress |= t() == Step::Progress;
-            }
-            if !progress {
-                return;
-            }
-        }
-    }
-}
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
@@ -190,14 +159,19 @@ fn crash_at_every_operation(
 // Stalls and help
 // ---------------------------------------------------------------------------------------------
 
-/// Spec "Write stall": with the storage task held (a manual executor that is never stepped),
-/// a commit to a table with `max_frozen` frozen memtables waits, and with a `SimClock` it
-/// fails with `WriteStalled` once the clock passes `stall_timeout` (the clock's wake hook
-/// ends the wait at once); nothing was written. Stepping the tasks clears the stall.
+/// Spec "Write stall": with the storage task held (a seeded executor that is not run), a
+/// commit to a table with `max_frozen` frozen memtables waits, and with a `SimClock` it fails
+/// with `WriteStalled` once the clock passes `stall_timeout` (the clock's wake hook ends the
+/// wait at once); nothing was written. Running the tasks (in the seed's order; Phase 30b: the
+/// `SeededExecutor` replaced this file's hand-written one) clears the stall.
 #[test]
 fn a_held_storage_task_stalls_commits_until_the_timeout() {
+    nexdb_seed::for_each_seed(1, held_storage_task_stalls);
+}
+
+fn held_storage_task_stalls(seed: u64) {
     let clock = SimClock::new();
-    let x = Arc::new(Manual::default());
+    let x = SeededExecutor::new(seed, clock.clone());
     let mut cfg = config(1_024);
     cfg.clock = clock.clone();
     cfg.executor = Some(x.clone());
@@ -232,7 +206,7 @@ fn a_held_storage_task_stalls_commits_until_the_timeout() {
     assert_eq!((stats.stall_timeouts, stats.help_calls), (1, 0));
     assert!(stats.stall_nanos >= 60_000_000_000, "{stats:?}");
     // The tasks run: the stall clears and a new transaction commits.
-    x.run_all();
+    x.run_until_idle();
     assert_eq!(e.lsm_status(t).unwrap().frozen, 0);
     insert(&e, t, -1..0);
     assert_eq!(keys_of(&e, t).len() as i64, k + 1);
@@ -1026,7 +1000,7 @@ fn a_slow_frozen_flush_does_not_make_the_budget_rule_freeze_tiny_memtables() {
 /// table is marked so stalled committers help instead of waiting for it until the timeout.
 #[test]
 fn a_panicked_storage_task_makes_committers_help() {
-    let x = nexdb_txn::ThreadExecutor::new();
+    let x = nexdb_txn::WorkerPool::new(2);
     let mut cfg = config(1_024);
     cfg.executor = Some(x.clone());
     let e = Engine::create(Arc::new(SimVfs::new(22)), cfg).unwrap();
@@ -1511,7 +1485,7 @@ fn a_helping_commit_inside_a_checkpoint_skips_the_helper_checkpoint() {
 /// named (its entry created) and its WAL released.
 #[test]
 fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
-    let x = nexdb_txn::ThreadExecutor::new();
+    let x = nexdb_txn::WorkerPool::new(2);
     let mut cfg = config(1_024);
     cfg.executor = Some(x.clone());
     let e = Engine::create(Arc::new(SimVfs::new(29)), cfg).unwrap();

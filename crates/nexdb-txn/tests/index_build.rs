@@ -292,7 +292,7 @@ fn commits_proceed_during_a_held_backfill() {
         let e = Engine::create(
             Arc::new(vfs.clone()),
             EngineConfig {
-                executor: Some(nexdb_txn::ThreadExecutor::new()),
+                executor: Some(nexdb_txn::WorkerPool::new(2)),
                 ..config(storage)
             },
         )

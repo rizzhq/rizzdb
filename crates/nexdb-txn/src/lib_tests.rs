@@ -135,7 +135,7 @@ fn wait_until_covered_times_out_on_sim_clock() {
     #[derive(Default)]
     struct Never;
     impl Executor for Never {
-        fn spawn(&self, _task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+        fn spawn(&self, _name: TaskName, _task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
             TaskHandle::new(|| ())
         }
         fn shutdown(&self) {}

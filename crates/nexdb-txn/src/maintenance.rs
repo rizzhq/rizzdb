@@ -3,7 +3,7 @@
 
 use nexdb_core::{IndexId, TableId, Timestamp};
 
-use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks};
+use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, TaskName, locks};
 use nexdb_base::locks::ranked;
 use nexdb_base::sync::Ordering;
 
@@ -135,19 +135,14 @@ impl EngineInner {
         let Some(executor) = &self.tasks.executor else {
             return;
         };
-        let mut tasks = self
-            .tasks
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tasks) = tasks.as_mut() else {
-            return; // stopped
-        };
+        let RepId::Index(i) = rep;
         let weak = self.tasks.weak.clone();
-        let handle = executor.spawn(Box::new(move || {
-            weak.upgrade().map_or(Step::Done, |e| e.maintain_one(rep))
-        }));
-        tasks.insert(rep, handle);
+        crate::spawn_into(&self.tasks.tasks, rep, false, || {
+            executor.spawn(
+                TaskName::Index(i),
+                Box::new(move || weak.upgrade().map_or(Step::Done, |e| e.maintain_one(rep))),
+            )
+        });
     }
 
     /// Spawns the storage task of LSM table `table` (and the checkpoint task with the first
@@ -156,58 +151,67 @@ impl EngineInner {
         let Some(executor) = &self.tasks.executor else {
             return;
         };
-        let mut tasks = self
-            .tasks
-            .storage_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tasks) = tasks.as_mut() else {
-            return; // stopped
-        };
-        tasks.entry(StorageTask::Checkpoint).or_insert_with(|| {
-            let weak = self.tasks.weak.clone();
-            executor.spawn(Box::new(move || {
-                weak.upgrade().map_or(Step::Done, |e| {
-                    // A panicking checkpoint step ends the task: it is marked dead, and the
-                    // storage tasks run the checkpoints it would have (agent code review of
-                    // item 7).
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        e.checkpoint_step()
-                    })) {
-                        Ok(step) => step,
-                        Err(panic) => {
-                            e.lsm_env
-                                .counters
-                                .checkpoint_task_dead
-                                .store(true, std::sync::atomic::Ordering::Release);
-                            e.lsm_env.progress.bump();
-                            std::panic::resume_unwind(panic)
-                        }
-                    }
-                })
-            }))
-        });
         let weak = self.tasks.weak.clone();
-        let handle = executor.spawn(Box::new(move || {
-            weak.upgrade().map_or(Step::Done, |e| {
-                e.storage_of(table).map_or(Step::Done, |lsm| {
-                    // A panicking step ends the task (the executor reports it); the table is
-                    // marked so stalled committers help instead of waiting for a task that
-                    // never runs again (agent code review of item 6).
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        e.storage_step(&lsm)
-                    })) {
-                        Ok(step) => step,
-                        Err(panic) => {
-                            lsm.mark_task_dead();
-                            e.lsm_env.progress.bump();
-                            std::panic::resume_unwind(panic)
-                        }
-                    }
-                })
-            })
-        }));
-        tasks.insert(StorageTask::Table(table), handle);
+        crate::spawn_into(
+            &self.tasks.storage_tasks,
+            StorageTask::Checkpoint,
+            true,
+            || {
+                executor.spawn(
+                    TaskName::Checkpoint,
+                    Box::new(move || {
+                        weak.upgrade().map_or(Step::Done, |e| {
+                            // A panicking checkpoint step ends the task: it is marked dead, and the
+                            // storage tasks run the checkpoints it would have (agent code review of
+                            // item 7).
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                e.checkpoint_step()
+                            })) {
+                                Ok(step) => step,
+                                Err(panic) => {
+                                    e.lsm_env
+                                        .counters
+                                        .checkpoint_task_dead
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    e.lsm_env.progress.bump();
+                                    std::panic::resume_unwind(panic)
+                                }
+                            }
+                        })
+                    }),
+                )
+            },
+        );
+        let weak = self.tasks.weak.clone();
+        crate::spawn_into(
+            &self.tasks.storage_tasks,
+            StorageTask::Table(table),
+            false,
+            || {
+                executor.spawn(
+                    TaskName::Storage(table),
+                    Box::new(move || {
+                        weak.upgrade().map_or(Step::Done, |e| {
+                            e.storage_of(table).map_or(Step::Done, |lsm| {
+                                // A panicking step ends the task (the executor reports it); the
+                                // table is marked so stalled committers help instead of waiting
+                                // for a task that never runs again (agent code review of item 6).
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    e.storage_step(&lsm)
+                                })) {
+                                    Ok(step) => step,
+                                    Err(panic) => {
+                                        lsm.mark_task_dead();
+                                        e.lsm_env.progress.bump();
+                                        std::panic::resume_unwind(panic)
+                                    }
+                                }
+                            })
+                        })
+                    }),
+                )
+            },
+        );
     }
 
     /// Stops and drains every maintenance and storage task (`Engine::drop`); no task is
