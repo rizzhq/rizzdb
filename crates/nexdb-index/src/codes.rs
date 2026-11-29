@@ -135,7 +135,8 @@ impl ValueCodes {
 const NONE: u32 = u32::MAX;
 /// The "not resolved yet" code (Phase 14, "Index file"): the latest value of a row of a loaded
 /// D before the end-of-replay settle. Only a writer loaded from a file holds it, and only until
-/// `IndexWriter::settle`; [`ValueCodes`] never hands it out.
+/// [`LoadedIndexWriter::settle`](crate::writer::LoadedIndexWriter::settle); [`ValueCodes`]
+/// never hands it out.
 const UNKNOWN: u32 = u32::MAX - 1;
 /// Rows per page of [`LatestValues`].
 const PAGE: usize = 4_096;
