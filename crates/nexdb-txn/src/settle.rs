@@ -42,6 +42,9 @@ struct Steps {
     /// Per task, the generation at which its last step found nothing to do; a task whose last
     /// step did work, or found its tree busy, has none.
     idle_at: BTreeMap<TaskName, u64>,
+    /// Tasks whose step panicked (review of 30b, D2): the executor removed them, their
+    /// handles stay in the engine's maps, and settle no longer waits for them.
+    dead: std::collections::BTreeSet<TaskName>,
 }
 
 impl EngineInner {
@@ -66,6 +69,28 @@ impl EngineInner {
             }
         }
         self.tasks.settle.changed.notify_all();
+    }
+
+    /// Runs a step of background task `task` (`step`, which notes itself); a panic is
+    /// recorded as the task's background error ([`Error::TaskPanicked`], kept by later
+    /// successes), the task is noted dead for `Engine::settle`, and the panic unwinds on to
+    /// the executor, which ends the task (review of 30b, D2).
+    pub(crate) fn guarded_step(&self, task: TaskName, step: impl FnOnce() -> Step) -> Step {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+            Ok(step) => step,
+            Err(panic) => {
+                let message = crate::executor::panic_message(&*panic);
+                self.record_failure(task, Error::TaskPanicked { message }, 0);
+                {
+                    let mut s = lock(&self.tasks.settle.state);
+                    s.steps += 1;
+                    s.idle_at.remove(&task);
+                    s.dead.insert(task);
+                }
+                self.tasks.settle.changed.notify_all();
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     /// Runs until no background task has work (ADR 0042 decision 6): `Ok(true)` once every
@@ -96,7 +121,7 @@ impl EngineInner {
                 let s = lock(&self.tasks.settle.state);
                 let pending: Vec<TaskName> = live
                     .into_iter()
-                    .filter(|t| s.idle_at.get(t) != Some(&s.generation))
+                    .filter(|t| !s.dead.contains(t) && s.idle_at.get(t) != Some(&s.generation))
                     .collect();
                 (pending, s.generation, s.steps)
             };

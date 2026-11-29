@@ -1087,13 +1087,15 @@ impl EngineInner {
                     TaskName::WalSpare,
                     Box::new(move || {
                         weak.upgrade().map_or(executor::Step::Done, |e| {
-                            let step = if e.wal_spare_step() {
-                                executor::Step::Progress
-                            } else {
-                                executor::Step::Idle
-                            };
-                            e.note_step(TaskName::WalSpare, step, false);
-                            step
+                            e.guarded_step(TaskName::WalSpare, || {
+                                let step = if e.wal_spare_step() {
+                                    executor::Step::Progress
+                                } else {
+                                    executor::Step::Idle
+                                };
+                                e.note_step(TaskName::WalSpare, step, false);
+                                step
+                            })
                         })
                     }),
                 )

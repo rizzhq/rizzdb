@@ -638,15 +638,17 @@ impl EngineInner {
                 crate::TaskName::Build(i),
                 Box::new(move || {
                     let step = weak.upgrade().map_or(Step::Done, |e| {
-                        let step = e.build_step(i);
-                        // Phase 30b: a backfill install is new work for the table's storage
-                        // task; a failed attempt retries at its backoff's end.
-                        e.wake_storage_news();
-                        if step == Step::Idle {
-                            e.wake_task_at(key, e.build_retry_at(i));
-                        }
-                        e.note_step(crate::TaskName::Build(i), step, false);
-                        step
+                        e.guarded_step(crate::TaskName::Build(i), || {
+                            let step = e.build_step(i);
+                            // Phase 30b: a backfill install is new work for the table's
+                            // storage task; a failed attempt retries at its backoff's end.
+                            e.wake_storage_news();
+                            if step == Step::Idle {
+                                e.wake_task_at(key, e.build_retry_at(i));
+                            }
+                            e.note_step(crate::TaskName::Build(i), step, false);
+                            step
+                        })
                     });
                     // Phase 30b: a finished build's handle leaves the engine's map, with the
                     // engine released first (a close that no longer finds the handle does not
