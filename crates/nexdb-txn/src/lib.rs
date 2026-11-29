@@ -70,7 +70,7 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 #[cfg(feature = "testing")]
 pub use config::TestHooks;
 pub use config::{EngineConfig, Maintenance, PinPolicy, RetentionBudget, WalPreallocation};
-pub use events::{Event, EventSink, StderrSink};
+pub use events::{BackgroundError, Event, EventSink, StderrSink};
 #[cfg(feature = "testing")]
 pub use executor::SeededExecutor;
 pub use executor::{DEFAULT_TICK, Executor, PoolStats, Step, TaskHandle, TaskName, WorkerPool};
@@ -576,6 +576,8 @@ struct Tasks {
     /// Phase 30b (ADR 0042 decision 3): the GC task's due rule (a leaf lock, never held
     /// across a pass).
     gc_task: nexdb_base::sync::Mutex<retention::GcTaskState>,
+    /// Phase 30b (ADR 0042 decision 4): the tasks' unresolved failures.
+    errors: events::BackgroundErrors,
 }
 
 /// [`EngineInner`]'s ordered-index builds (Phase 23, `crate::build`; Phase 29c, criterion 7).
@@ -968,16 +970,27 @@ impl EngineInner {
     }
 
     /// Prepares the next preallocated WAL segment if none is ready (outside every lock;
-    /// Phase 20 item 4). Returns whether it made one; errors are left to the rollover, which
-    /// then creates its segment itself. A storage entry point (nothing after the close).
+    /// Phase 20 item 4). Returns whether it made one; an error is recorded (Phase 30b) and left
+    /// to the rollover, which then creates its segment itself. A storage entry point (nothing after the close).
     pub(crate) fn wal_spare_step(&self) -> bool {
         let Ok(_gate) = self.close.enter() else {
             return false;
         };
-        self.commit
-            .wal_spare
-            .as_ref()
-            .is_some_and(|m| m.make().unwrap_or(false))
+        let Some(maker) = &self.commit.wal_spare else {
+            return false;
+        };
+        // Phase 30b (I3): a failure is recorded; a call after which no failure counts clears
+        // it (one skipped by the backoff does not).
+        match maker.make() {
+            Ok(made) => {
+                self.record_success(TaskName::WalSpare, || maker.failures() == 0);
+                made
+            }
+            Err(e) => {
+                self.record_failure(TaskName::WalSpare, e, 0);
+                false
+            }
+        }
     }
 
     /// The task preparing preallocated WAL segments, with a background executor and

@@ -1328,10 +1328,20 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     assert!(!committer.is_finished(), "the failure is waited out");
     clock.advance(Duration::from_secs(61));
     let err = committer.join().unwrap().unwrap_err();
-    let Error::WriteStalled { table, reason } = &err else {
+    let Error::WriteStalled {
+        table,
+        reason,
+        cause,
+    } = &err
+    else {
         panic!("{err:?}");
     };
     assert_eq!(*table, t);
+    // Phase 30b: without a task the cause is the last failed help step's error.
+    assert!(
+        matches!(cause.as_deref(), Some(Error::Io { .. })),
+        "{cause:?}"
+    );
     assert!(
         reason.starts_with(&format!("table {t} has the maximum of frozen memtables")),
         "{reason}"

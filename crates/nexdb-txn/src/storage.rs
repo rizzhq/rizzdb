@@ -435,13 +435,28 @@ impl EngineInner {
         // Phase 30b: this step sees the table's new work; a later freeze or install marks it
         // again (and wakes the task).
         lsm.take_news();
-        match self.storage_step_inner(lsm) {
-            Ok(true) => Step::Progress,
-            Ok(false) | Err(_) => Step::Idle,
+        // Phase 30b (I3): a failed step records its error before it returns; a step without
+        // an error clears it once no flush or compaction of the table backs off and no tree
+        // is corrupt.
+        let task = crate::TaskName::Storage(lsm.table());
+        let mut extra = 0;
+        match self.storage_step_inner(lsm, &mut extra) {
+            Ok(progress) => {
+                self.record_success(task, || {
+                    lsm.corruption().is_none() && self.storage_retry_at(lsm).is_none()
+                });
+                if progress { Step::Progress } else { Step::Idle }
+            }
+            Err(e) => {
+                self.record_failure(task, e, extra);
+                Step::Idle
+            }
         }
     }
 
-    fn storage_step_inner(&self, lsm: &LsmStorage) -> Result<bool> {
+    /// One storage step; `extra` counts the compaction errors of further trees after the
+    /// returned one.
+    fn storage_step_inner(&self, lsm: &LsmStorage, extra: &mut u32) -> Result<bool> {
         let config = *lsm.config();
         // (1) One step of the oldest frozen memtable's flush. Phase 30b: an install wakes the
         // checkpoint task (the flush's runs may be uninstalled, or its WAL released).
@@ -554,7 +569,11 @@ impl EngineInner {
                 Ok(CompactStep::Nothing) => {}
                 Ok(_) => return Ok(true),
                 Err(e) => {
-                    first_error.get_or_insert(e);
+                    if first_error.is_some() {
+                        *extra += 1;
+                    } else {
+                        first_error = Some(e);
+                    }
                 }
             }
         }
@@ -652,37 +671,46 @@ impl EngineInner {
         if !requested && !self.checkpoint_due() {
             return Step::Idle;
         }
-        match self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain) {
-            Ok(()) => {
-                counters.task_checkpoints.fetch_add(1, RELAXED);
-                counters.checkpoint_failures.store(0, RELAXED);
-                *counters
-                    .checkpoint_retry_at
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                Step::Progress
-            }
-            Err(_) => {
-                counters.task_checkpoint_failures.fetch_add(1, RELAXED);
-                // The failed run restored the WAL mark: the volume rule stays due (retried
-                // after the backoff).
-                if requested {
-                    counters
-                        .checkpoint_requested
-                        .store(true, std::sync::atomic::Ordering::Release);
+        let (step, outcome) =
+            match self.checkpoint_holding_run(crate::checkpoint_capture::CheckpointKind::Plain) {
+                Ok(()) => {
+                    counters.task_checkpoints.fetch_add(1, RELAXED);
+                    counters.checkpoint_failures.store(0, RELAXED);
+                    *counters
+                        .checkpoint_retry_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    (Step::Progress, None)
                 }
-                let failures = counters.checkpoint_failures.fetch_add(1, RELAXED) + 1;
-                *counters
-                    .checkpoint_retry_at
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retry_after(
-                    self.config.clock.now(),
-                    self.config.rebuild_backoff,
-                    failures,
-                ));
-                Step::Idle
-            }
+                Err(e) => {
+                    counters.task_checkpoint_failures.fetch_add(1, RELAXED);
+                    // The failed run restored the WAL mark: the volume rule stays due (retried
+                    // after the backoff).
+                    if requested {
+                        counters
+                            .checkpoint_requested
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let failures = counters.checkpoint_failures.fetch_add(1, RELAXED) + 1;
+                    *counters
+                        .checkpoint_retry_at
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retry_after(
+                        self.config.clock.now(),
+                        self.config.rebuild_backoff,
+                        failures,
+                    ));
+                    (Step::Idle, Some(e))
+                }
+            };
+        // Phase 30b (I3): recorded with the checkpoint-run mutex released.
+        drop(_run);
+        drop(_rank);
+        match outcome {
+            None => self.record_success(crate::TaskName::Checkpoint, || true),
+            Some(e) => self.record_failure(crate::TaskName::Checkpoint, e, 0),
         }
+        step
     }
 
     /// Without an executor: storage steps of every LSM table, and checkpoint steps, until none
@@ -868,7 +896,17 @@ impl EngineInner {
                 if let Some(e) = &help_error {
                     reason = format!("{reason}; last help error: {e}");
                 }
-                return Err(Error::WriteStalled { table, reason });
+                // Phase 30b (ADR 0042 decision 4): the failing task's error is the cause.
+                let cause = self
+                    .background_error(crate::TaskName::Storage(stall.table()))
+                    .or_else(|| self.background_error(crate::TaskName::Checkpoint))
+                    .or(help_error)
+                    .map(Box::new);
+                return Err(Error::WriteStalled {
+                    table,
+                    reason,
+                    cause,
+                });
             }
             // Without an executor, or when the stalled table's storage task died (it
             // panicked; agent code review of item 6), the committer helps.

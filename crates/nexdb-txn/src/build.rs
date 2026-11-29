@@ -253,24 +253,40 @@ impl EngineInner {
         let Ok(_gate) = self.close.enter() else {
             return Step::Done;
         };
+        // Phase 30b (I3): a failed attempt records its error; a step that advances clears it,
+        // and an ended build forgets it (a permanent failure goes to `wait_index_ready`).
+        let task = crate::TaskName::Build(i);
+        let (step, failure) = self.build_step_inner(i);
+        match (step, failure) {
+            (_, Some(e)) => self.record_failure(task, e, 0),
+            (Step::Progress, None) => self.record_success(task, || true),
+            (Step::Done, None) => self.forget_failure(task),
+            (Step::Idle, None) => {}
+        }
+        step
+    }
+
+    /// [`EngineInner::build_step`] without the recording: the step, and the error of a failed
+    /// attempt that will be retried.
+    fn build_step_inner(&self, i: IndexId) -> (Step, Option<Error>) {
         let Some(job) = self.build_job(i) else {
-            return Step::Done;
+            return (Step::Done, None);
         };
         let _rank = ranked(locks::rank::MAINTENANCE);
         let mut job = match job.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Step::Idle,
+            Err(std::sync::TryLockError::WouldBlock) => return (Step::Idle, None),
         };
         if self.poisoned() {
-            return Step::Done;
+            return (Step::Done, None);
         }
         let latest = self.catalog_snapshot();
         let version = latest.catalog.latest_catalog_version();
         if latest.catalog.index_ready(version, i).is_some() {
             drop(job);
             self.end_build(i);
-            return Step::Done;
+            return (Step::Done, None);
         }
         if latest.catalog.index_dropped(version, i) {
             let files = std::mem::take(&mut job.files);
@@ -279,20 +295,20 @@ impl EngineInner {
             }
             drop(job);
             self.end_build(i);
-            return Step::Done;
+            return (Step::Done, None);
         }
         drop(latest);
         if job.failures > 0 && self.clock().now() < job.retry_at {
-            return Step::Idle;
+            return (Step::Idle, None);
         }
         match self.build_advance(&mut job) {
             Ok(Advance::Ready) => {
                 drop(job);
                 self.end_build(i);
-                Step::Done
+                (Step::Done, None)
             }
-            Ok(Advance::Stepped) => Step::Progress,
-            Ok(Advance::Waiting) => Step::Idle,
+            Ok(Advance::Stepped) => (Step::Progress, None),
+            Ok(Advance::Waiting) => (Step::Idle, None),
             Ok(Advance::Failed(e)) => {
                 // ADR 0030 decision 5: the failure is recorded, then the index dropped
                 // (`DropIndex`), outside the job's mutex and the maintenance rank.
@@ -300,19 +316,19 @@ impl EngineInner {
                 drop(_rank);
                 self.record_build_failure(i, e);
                 let _ = self.drop_index(i);
-                Step::Done
+                (Step::Done, None)
             }
             Ok(Advance::NeedsCheckpoint) => {
                 // Outside the job's mutex and the maintenance rank (a checkpoint ranks first).
                 drop(job);
                 drop(_rank);
                 match self.checkpoint_flushing() {
-                    Ok(()) => Step::Progress,
-                    Err(Error::Poisoned | Error::Closed) => Step::Done,
-                    Err(_) => Step::Idle,
+                    Ok(()) => (Step::Progress, None),
+                    Err(Error::Poisoned | Error::Closed) => (Step::Done, None),
+                    Err(e) => (Step::Idle, Some(e)),
                 }
             }
-            Err(Error::Poisoned | Error::Closed) => Step::Done,
+            Err(Error::Poisoned | Error::Closed) => (Step::Done, None),
             Err(e) if !retryable(&e) => {
                 // Review of 6b/7a (4): a permanent error ends the build; `wait_index_ready`
                 // returns it. The index stays `Building` until it is dropped.
@@ -323,9 +339,9 @@ impl EngineInner {
                 drop(job);
                 self.record_build_failure(i, e);
                 self.end_build(i);
-                Step::Done
+                (Step::Done, None)
             }
-            Err(_) => {
+            Err(e) => {
                 // Restart the whole build after the backoff (ADR 0030 consequences).
                 let files = std::mem::take(&mut job.files);
                 if let Some(lsm) = self.storage_of(job.table) {
@@ -335,7 +351,8 @@ impl EngineInner {
                 job.failures = job.failures.saturating_add(1);
                 job.retry_at =
                     crate::lsm::retry_after(self.clock().now(), self.lsm_env.backoff, job.failures);
-                Step::Idle
+                drop(job);
+                (Step::Idle, Some(e))
             }
         }
     }
