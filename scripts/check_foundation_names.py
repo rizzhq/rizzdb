@@ -14,7 +14,8 @@ literals are blanked first, line numbers kept, so a statement or path may span l
   (`Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed`) or
   `subscribe_at_current`, the one engine function that hands out a subscription, as an
   identifier (raw identifiers included), or a distinctive hidden method after `.` or `::` on
-  any receiver. A generic method name (`push`, `read`, `lock`) needs a value of such a type,
+  any receiver (among them `BitmapScan::as_request`, the one hidden method of an index type
+  `nexdb-txn` re-exports; review of Phase 29c item 7, F1). A generic method name (`push`, `read`, `lock`) needs a value of such a type,
   which code that never names the types or that function cannot obtain from the engine's
   API.
 - `reexports`: reports every `pub use` of `nexdb_base::locks` (directly or inside a brace
@@ -48,6 +49,7 @@ METHODS = {
     "lock_ranked",
     "lock_std",
     "record_wait",
+    "as_request",
 }
 
 

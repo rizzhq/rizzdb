@@ -19,6 +19,7 @@ fn f(sub: &S, stats: &nexdb_txn::locks::LockStats, record: Record) { // VIOLATIO
     let _ = stats.lock_ranked(&m, class, 3); // VIOLATION: a lock function
     let _ = stats.lock_std(&m, class); // VIOLATION: likewise
     s.commit_waits.record_wait(d); // VIOLATION: the histogram's hidden recorder
+    let r = scan.as_request(); // VIOLATION: `BitmapScan`'s hidden conversion (review of item 7, F1)
     let _ = sub
         .r#cancel(); // VIOLATION: a raw identifier, on a continued line
     let _ = sub. /* a block comment between */ cancel(); // VIOLATION: a comment in the path

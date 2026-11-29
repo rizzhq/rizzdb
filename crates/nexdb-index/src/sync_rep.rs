@@ -267,7 +267,7 @@ impl SyncStats {
     }
 
     /// Records one index prune install: codes handled, containers and nodes copied.
-    pub fn record_prune_install(&self, codes: usize, containers: u64, nodes: u64) {
+    pub(crate) fn record_prune_install(&self, codes: usize, containers: u64, nodes: u64) {
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let codes = u64::try_from(codes).unwrap_or(u64::MAX);
         self.prune_installs.fetch_add(1, relaxed);
