@@ -328,6 +328,11 @@ dependencies = [
 name = "nexdb-index"
 version = "0.0.0"
 dependencies = [
+ "crc32c",
+ "nexdb-base",
+ "nexdb-core",
+ "nexdb-index",
+ "nexdb-log",
  "nexdb-seed",
  "proptest",
  "rand 0.9.5",

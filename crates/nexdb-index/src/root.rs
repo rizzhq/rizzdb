@@ -3,8 +3,8 @@
 
 use nexdb_core::{Timestamp, Value};
 
-use nexdb_index::pbitmap::PBitmap;
-use nexdb_index::pmap::PMap;
+use crate::pbitmap::PBitmap;
+use crate::pmap::PMap;
 
 /// One position's state in a root (Phase 24b, ADR 0033 decision 2): its bitmaps, D and D's
 /// timestamp order, as one index's were before.

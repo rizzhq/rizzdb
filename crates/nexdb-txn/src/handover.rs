@@ -18,10 +18,10 @@ use nexdb_log::Record;
 use crate::EngineInner;
 use crate::executor::Step;
 use crate::repr::RepId;
-use crate::root::{HasLower, Lifecycle, RepControl, RepShared};
 use crate::synchronous::{SyncReps, SyncStats, SyncWriter};
 use nexdb_base::locks::LockStats;
 use nexdb_base::stream::Subscription;
+use nexdb_index::rep::{HasLower, Lifecycle, RepControl, RepShared};
 
 /// How a synchronous representation is built for the handover (Phase 11 spec, item 5b).
 pub(crate) trait SyncBuild: Send + Sync {
@@ -447,9 +447,9 @@ pub(crate) mod testing {
     use super::SyncBuild;
     use crate::EngineInner;
     use crate::repr::RepId;
-    use crate::root::RepControl;
     use crate::synchronous::SyncWriter;
     use crate::synchronous::testing::{LogShared, LogWriter};
+    use nexdb_index::rep::RepControl;
 
     /// A hook run with the engine (and, for builds, `Tb`).
     pub(crate) type Hook = Box<dyn FnMut(&EngineInner, Timestamp) + Send>;
@@ -542,9 +542,9 @@ mod tests {
     use super::testing::LogBuild;
     use super::*;
     use crate::clock::{Clock, SimClock};
-    use crate::root::Root;
     use crate::synchronous::testing::quiet_injected_panics;
     use crate::{Engine, EngineConfig};
+    use nexdb_index::rep::Root;
 
     const A: TableId = TableId::ZERO;
 
@@ -1167,10 +1167,10 @@ mod loom_tests {
     use nexdb_log::{CommitRecord, MutationOp, RowMutation};
 
     use super::*;
-    use crate::root::Root;
     use crate::synchronous::testing::{Log, LogShared, LogWriter, shared};
     use nexdb_base::locks::LockStats;
     use nexdb_base::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
+    use nexdb_index::rep::Root;
 
     const T: TableId = TableId::ZERO;
 

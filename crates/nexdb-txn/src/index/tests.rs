@@ -2853,7 +2853,7 @@ fn bitmap_only_constructors_refuse_an_ordered_definition() {
     refused(&|| drop(IndexShared::new(def.clone(), Vec::new())));
     refused(&|| drop(IndexShared::of(def.clone(), &table)));
     refused(&|| {
-        drop(crate::index_file::IndexFileHeader::positions_of(
+        drop(nexdb_index::file::IndexFileHeader::positions_of(
             &def, &table,
         ))
     });

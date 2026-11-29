@@ -182,7 +182,7 @@ impl EngineInner {
         let mut sync = synchronous::SyncReps::new(inject_rep_panic);
         for (mut writer, persisted) in attach {
             let control = writer.control();
-            control.persist.set(crate::persist::PersistState {
+            control.persist.set(nexdb_index::persist::PersistState {
                 epoch: control.epoch(),
                 ..persisted
             });

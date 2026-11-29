@@ -8,14 +8,14 @@ use nexdb_log::files::{FileKind, FileRef, corrupted};
 use nexdb_log::{CommitRecord, MutationOp, Record, Vfs};
 
 use crate::authority::put_row;
-use crate::index_file::{IndexFileExpect, IndexFileHeader, read_index_file};
 use crate::repr::RepId;
-use crate::root::{Lifecycle, RepControl, Root};
 use crate::synchronous::{Retired, SyncWriter, injection_point};
 use nexdb_base::locks::LockStats;
 use nexdb_base::sync::Arc;
+use nexdb_index::file::{IndexFileExpect, IndexFileHeader, read_index_file};
 use nexdb_index::pbitmap::PBitmap;
 use nexdb_index::pmap::PMap;
+use nexdb_index::rep::{Lifecycle, RepControl, Root};
 
 use super::{
     IndexRoot, IndexShared, IndexStats, LatestValues, RowChunks, RowSource, ValueCodes, bump,
@@ -827,9 +827,9 @@ impl LoadedIndexWriter {
         shared: Arc<IndexShared>,
         stats: std::sync::Arc<IndexStats>,
         limit: u32,
-        loaded: crate::index_file::LoadedIndex,
+        loaded: nexdb_index::file::LoadedIndex,
     ) -> std::result::Result<Self, String> {
-        let crate::index_file::LoadedIndex {
+        let nexdb_index::file::LoadedIndex {
             header,
             lower,
             rows,
@@ -844,7 +844,7 @@ impl LoadedIndexWriter {
             ));
         }
         // Phase 24b: the inversion per position (X6, X9, X10 per position).
-        for (p, crate::index_file::LoadedPosition { values, dirty }) in
+        for (p, nexdb_index::file::LoadedPosition { values, dirty }) in
             positions.into_iter().enumerate()
         {
             if values.len() > w.positions[p].codes.limit as usize {
@@ -1138,8 +1138,8 @@ impl SyncWriter for IndexWriter {
     }
 
     /// The root as `publish` last published it (persistent maps: an O(1) clone).
-    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
-        Some(crate::persist::RepRoot::Index(std::sync::Arc::new(
+    fn persist_root(&self) -> Option<nexdb_index::persist::RepRoot> {
+        Some(nexdb_index::persist::RepRoot::Index(std::sync::Arc::new(
             self.root.clone(),
         )))
     }
