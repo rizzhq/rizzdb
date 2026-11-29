@@ -254,7 +254,7 @@ impl<K, V> PMap<K, V> {
     /// allocation (two counters and the node) and its key and value (or child) vectors by
     /// capacity, so the entries' inline sizes are counted; their own heap is not. A node shared
     /// with another map is counted in both. O(nodes).
-    pub fn node_bytes(&self) -> usize {
+    pub(crate) fn node_bytes(&self) -> usize {
         fn walk<K, V>(node: &Node<K, V>) -> usize {
             let own = 16 + std::mem::size_of::<Node<K, V>>();
             match node {

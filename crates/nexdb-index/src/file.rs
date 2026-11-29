@@ -121,21 +121,60 @@ pub struct IndexFileExpect {
 /// A decoded index file that passed X1–X8 and X11 (X9 and X10 are checked by the inversion).
 pub struct LoadedIndex {
     /// The fixed fields.
-    pub header: IndexFileHeader,
+    pub(crate) header: IndexFileHeader,
     /// The root's coverage lower bound.
-    pub lower: Timestamp,
+    pub(crate) lower: Timestamp,
     /// The root's row count.
-    pub rows: u64,
+    pub(crate) rows: u64,
     /// Per position (Phase 24b), its values and D.
-    pub positions: Vec<LoadedPosition>,
+    pub(crate) positions: Vec<LoadedPosition>,
 }
 
 /// One position of a decoded index file.
 pub struct LoadedPosition {
     /// Values (codes) in ascending order with their bitmaps (each non-empty).
-    pub values: Vec<(Value, PBitmap)>,
+    pub(crate) values: Vec<(Value, PBitmap)>,
     /// `D_p`.
-    pub dirty: PBitmap,
+    pub(crate) dirty: PBitmap,
+}
+
+/// **Test support** (Phase 29c, the spec's "Features and tests": the loaded types' fields
+/// through accessors): the engine's gated checks read a decoded file.
+#[cfg(feature = "testing")]
+impl LoadedIndex {
+    /// The fixed fields.
+    pub fn header(&self) -> &IndexFileHeader {
+        &self.header
+    }
+
+    /// The root's coverage lower bound.
+    pub fn lower(&self) -> Timestamp {
+        self.lower
+    }
+
+    /// The root's row count.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Per position, its values and D.
+    pub fn positions(&self) -> &[LoadedPosition] {
+        &self.positions
+    }
+}
+
+/// **Test support**: a decoded position's values and D ([`LoadedIndex::positions`]).
+#[cfg(feature = "testing")]
+impl LoadedPosition {
+    /// Values (codes) in ascending order with their bitmaps.
+    pub fn values(&self) -> &[(Value, PBitmap)] {
+        &self.values
+    }
+
+    /// `D_p`.
+    pub fn dirty(&self) -> &PBitmap {
+        &self.dirty
+    }
 }
 
 /// Appends `bitmap` in the file's layout.
@@ -172,7 +211,7 @@ pub fn write_index_file(
 
 /// `write_index_file` (test support), also returning the largest buffer it held (its
 /// capacity before each append; `CheckpointStats::max_buffered`, code review of item 5b, L6).
-pub fn write_index_file_buffered(
+pub(crate) fn write_index_file_buffered(
     vfs: &dyn Vfs,
     id: FileId,
     header: &IndexFileHeader,
