@@ -115,7 +115,11 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
 /// `sel` stably sorted by the sort keys (output position → `outputs[position]`) with the typed
 /// slot comparator; unchanged without keys. Ties keep their order in `sel` (`RowId` order, or
 /// group-key order for aggregates).
-fn order_rows(outputs: &[&Column], order_by: &[(usize, Order)], mut sel: Vec<usize>) -> Vec<usize> {
+pub(crate) fn order_rows(
+    outputs: &[&Column],
+    order_by: &[(usize, Order)],
+    mut sel: Vec<usize>,
+) -> Vec<usize> {
     if order_by.is_empty() {
         return sel;
     }
@@ -214,7 +218,7 @@ fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Colum
 /// the typed sums and the running `MIN`/`MAX`. Folding the batches of a scan in order equals
 /// aggregating their concatenation in one batch: sums add in row order, and the running
 /// extremes keep the first minimum and the last maximum, as `Iterator::min`/`max` do.
-struct Aggregator<'q> {
+pub(crate) struct Aggregator<'q> {
     q: &'q BoundQuery,
     /// Group key → group index (indexes in first-seen order).
     index: BTreeMap<Vec<Value>, u32>,
@@ -236,7 +240,7 @@ struct Aggregator<'q> {
 }
 
 impl<'q> Aggregator<'q> {
-    fn new(q: &'q BoundQuery) -> Self {
+    pub(crate) fn new(q: &'q BoundQuery) -> Self {
         let mut a = Self {
             q,
             index: BTreeMap::new(),
@@ -312,7 +316,7 @@ impl<'q> Aggregator<'q> {
 
     /// Folds every row of `batch` (no residual filter): the kernel, then today's fold for the
     /// rows it left (a NULL, another type, a key beyond the typed array's span).
-    fn fold_all(&mut self, layout: &Layout<'_>, batch: &Batch) {
+    pub(crate) fn fold_all(&mut self, layout: &Layout<'_>, batch: &Batch) {
         let n = batch.len();
         let mut flushed: Vec<Vec<SlotTotals>> = Vec::new();
         let done = match &mut self.kernel {
@@ -430,7 +434,7 @@ impl<'q> Aggregator<'q> {
     }
 
     /// The output: groups in key order, then `ORDER BY` and `LIMIT`; one slot per group.
-    fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
+    pub(crate) fn finish(mut self) -> Result<(Option<ResultBatch>, Moves)> {
         self.merge_kernel();
         let q = self.q;
         let n = self.keys.len();

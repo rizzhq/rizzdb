@@ -271,6 +271,14 @@ pub enum Error {
         /// What is not supported.
         message: String,
     },
+    /// Phase 33: a query operator (such as a hash join build side) exceeded its memory budget.
+    #[error("memory budget exceeded: {used} bytes > {budget} bytes")]
+    MemoryBudgetExceeded {
+        /// Bytes required so far.
+        used: usize,
+        /// Configured budget in bytes.
+        budget: usize,
+    },
     /// Phase 29a: a file of a format this binary does not read, older or newer (ADR 0018 and
     /// 0036 as amended: one check per kind, on the format byte; an older format is never a
     /// fallback and never a leftover). The file itself was not modified. (For

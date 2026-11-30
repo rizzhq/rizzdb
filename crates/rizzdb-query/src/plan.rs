@@ -859,7 +859,7 @@ fn collect_logical_filters(plan: &LogicalPlan, out: &mut Vec<BoundExpr>) {
 
 /// Physical access-path selection over a bound single-table query. Fetches `Reader::indexes_of`
 /// lazily only when primary-key rules do not already decide the scan.
-fn plan_bound(
+pub(crate) fn plan_bound(
     reader: &impl Reader,
     table: TableId,
     def: TableDef,
