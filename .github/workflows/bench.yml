@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "Suite of scripts/bench/gce-startup.sh (smoke, commit, ...)"
+        description: "Suite of scripts/bench/gce_startup.py (smoke, commit, ...)"
         required: true
         default: smoke
       commit:
@@ -83,7 +83,7 @@ jobs:
 
       - name: Fetch the raw output
         if: always() && steps.ids.outputs.run != ''
-        run: scripts/bench/fetch-run.sh "${{ steps.ids.outputs.run }}" "raw/${{ steps.ids.outputs.run }}"
+        run: scripts/bench/fetch-run.py "${{ steps.ids.outputs.run }}" "raw/${{ steps.ids.outputs.run }}"
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.ids.outputs.run != ''

@@ -30,4 +30,4 @@ jobs:
       - run: rustup toolchain install
       - run: rustfmt --version
       - run: shellcheck --version
-      - run: scripts/check-scripts.sh
+      - run: scripts/check-scripts.py

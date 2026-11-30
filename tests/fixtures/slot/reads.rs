@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 16, "Reading paths"; fixture since Phase
+// Fixture of `cargo xtask check-disallowed` (Phase 16, "Reading paths"; fixture since Phase
 // 28): positional slot reads (`values` indexed by position) in engine code. The script expects
 // exactly the lines that end with a VIOLATION comment to be reported. This file is never
 // compiled.
@@ -27,5 +27,5 @@ mod tests {
 }
 
 fn after_the_test_module(row: &Row) -> Value {
-    row.values()[0].clone() // exempt: the test module runs to the end of the file
+    row.values()[0].clone() // VIOLATION: the test module ends at its closing brace
 }

@@ -146,7 +146,7 @@ Limits (what the script cannot see; the reviewer reads these by eye):
 - Editions are compared only where a file is renamed into another package (and for a package
   the commit creates); an item moved by editing two files of packages with different editions
   in place is not compared (`check-mir` does not see it either when the item's MIR is the same).
-- It is not a compiler, and a move or split commit is accepted only if `scripts/check-mir.sh
+- It is not a compiler, and a move or split commit is accepted only if `scripts/check_mir.py
   REV` (MIR equality) passes too. Name resolution is approximate: globs are followed through
   modules of the workspace only (a glob of another crate is a name "through the glob of
   `x::y`", compared by that module, not by item), the 2018 rule "a local item shadows an extern

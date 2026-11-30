@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 28, "Check commands"): a loom file (its name
+// Fixture of `cargo xtask check-disallowed` (Phase 28, "Check commands"): a loom file (its name
 // ends in `_loom.rs`), whose declaring `mod` carries the cfg(loom) gate, so `loom_` names are
 // allowed anywhere in it. This file is never compiled.
 

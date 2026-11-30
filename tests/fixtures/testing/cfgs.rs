@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 29a, criterion 4): under `crates/*/src` no
+// Fixture of `cargo xtask check-disallowed` (Phase 29a, criterion 4): under `crates/*/src` no
 // `cfg(…)`, `cfg!(…)` or `cfg_attr(…)` names both `test` and `feature = "testing"`, except
 // `cfg(all(feature = "testing", not(loom)))`. The script expects exactly the lines that end
 // with a VIOLATION comment to be reported. This file is never compiled.

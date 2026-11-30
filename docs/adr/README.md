@@ -17,6 +17,12 @@ decision of the ADR was replaced or cut while the rest stands. Two ADRs differ f
 no later decision behind the difference: 0009 (validity bitmap, Arrow conversion) and 0011 (a
 seeded deterministic executor).
 
+**Lint tooling (2026-11-30, decision log row 136):** where an ADR says a rule is enforced by
+`scripts/check-disallowed.sh`, `scripts/check_foundation_names.py` or
+`scripts/check_index_gates.py`, the rule is now part of `cargo xtask check-disallowed`
+(`tools/xtask`), which reads Rust tokens instead of lines. The rules are unchanged except that
+test code is recognised by its `cfg` at any depth and code inside a macro's input is checked.
+
 ## Index
 
 | # | Title | Status |

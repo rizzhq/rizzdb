@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 29a, criterion 6): `Column::raw_parts_mut`
+// Fixture of `cargo xtask check-disallowed` (Phase 29a, criterion 6): `Column::raw_parts_mut`
 // is named only in `rizzdb-core/src/batch.rs` and `rizzdb-lsm/src/encoding.rs`. The script
 // expects exactly the lines that end with a VIOLATION comment to be reported. This file is
 // never compiled.

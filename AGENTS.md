@@ -18,7 +18,7 @@
   resource-bound defect, spending above the plan's limits.
 - Independent reviews: `docs/reviews/` — do not read existing files there when writing your own
   review unless explicitly asked.
-- Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.sh`)
+- Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.py`)
 - Mainline development: commit and push directly to `main`, also from cloud sessions (no
   feature or session branches). Docs are in English.
 
@@ -34,7 +34,7 @@ Before every push (a few minutes; CI runs the same on code pushes):
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --workspace --lib --bins -- -D warnings   # no dev-dependency, so no `testing` feature
-scripts/check-disallowed.sh
+cargo xtask check-disallowed
 cargo nextest run --workspace --profile ci   # leaves out tests of 10 s or more (.config/nextest.toml)
 ```
 
@@ -49,7 +49,7 @@ cargo clippy --workspace --all-targets --release -- -D warnings
 RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_   # 45 loom tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-scripts/check-bench-plain.sh                         # the measurement build (no `verify`) runs
+scripts/check-bench-plain.py                         # the measurement build (no `verify`) runs
 cargo check -p rizzdb-base --all-targets && cargo check -p rizzdb-index --all-targets && cargo check -p rizzdb-log --all-targets \
   && cargo check -p rizzdb-lsm --all-targets && cargo check -p rizzdb-txn --all-targets \
   && cargo check -p rizzdb-model --all-targets   # each crate alone (warnings accepted)
@@ -57,10 +57,14 @@ RIZZDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everyw
 RIZZDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
 ```
 
-When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -n`, `shellcheck`,
+When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.py` (`bash -n`, `shellcheck`,
 `ruff`, `py_compile`).
 
-Optional, for a move or split commit: `scripts/check-move.py REV` and `scripts/check-mir.sh REV`
+Source lints and the line count are Rust (`tools/xtask`, tested with the workspace):
+`cargo xtask check-disallowed`, `cargo xtask count-lines`. Scripts are Python; the only shell
+file is the bench VM's entry shim.
+
+Optional, for a move or split commit: `scripts/check-move.py REV` and `scripts/check_mir.py REV`
 (for a move between crates add `--no-mir-inline --inlined-release-report`).
 
 Reproduce a randomized failure: `RIZZDB_SEED=<seed> cargo nextest run <test>`.

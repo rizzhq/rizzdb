@@ -4,7 +4,7 @@ Open-source databases we study when designing a phase. They are shallow clones i
 (gitignored), fetched or updated with:
 
 ```bash
-./scripts/fetch-refs.sh
+./scripts/fetch-refs.py
 ```
 
 **Study, don't copy.** RizzDB has no license yet. Read these for ideas and for failure modes we
@@ -63,6 +63,6 @@ the spec or ADR.
 Candidates for later, not cloned yet: FoundationDB (simulation testing at scale), CockroachDB
 and Pebble (distributed MVCC, a Go LSM; M8), Lance (versioned columnar format).
 
-In cloud sessions the environment's setup script runs `scripts/fetch-refs.sh`, so `refs/` is
+In cloud sessions the environment's setup script runs `scripts/fetch-refs.py`, so `refs/` is
 present when a session starts (P2 decision log row 68). Until then P2's specs cited several of
 these from memory; a citation is checked against `refs/` before it goes into a spec.

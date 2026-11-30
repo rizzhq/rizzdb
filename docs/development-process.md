@@ -52,7 +52,7 @@ the code does not do.
 ## Definition of done
 
 - **Before every push** (a few minutes): format, both clippy lines,
-  `scripts/check-disallowed.sh` and the `ci` profile of the suite, as listed in `AGENTS.md`.
+  `cargo xtask check-disallowed` and the `ci` profile of the suite, as listed in `AGENTS.md`.
 - **At phase close, once:** the full checks of `AGENTS.md` and a crash campaign.
 - **Say which gate a claim rests on:** the hosted run (short CI or full matrix) or "local
   checks only".

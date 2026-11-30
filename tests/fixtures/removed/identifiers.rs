@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 25b exit 10): identifiers of retired column
+// Fixture of `cargo xtask check-disallowed` (Phase 25b exit 10): identifiers of retired column
 // projections. The script expects exactly the lines that end with a VIOLATION comment to be
 // reported. This file is never compiled.
 

@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 29b, M4 step Q3): `rizzdb_model` is not named
+// Fixture of `cargo xtask check-disallowed` (Phase 29b, M4 step Q3): `rizzdb_model` is not named
 // under `crates/*/src` outside `rizzdb-bench`, test code included. The script expects exactly
 // the lines that end with a VIOLATION comment to be reported. This file is never compiled.
 

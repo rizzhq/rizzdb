@@ -11,7 +11,8 @@ on:
     paths:
       - "crates/**"
       - "tests/**"
-      - "scripts/check-disallowed.sh"
+      - "tools/**"
+      - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "clippy.toml"
@@ -44,7 +45,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Phase 29a: builds no dev-dependency, so no `testing` feature.
       - run: cargo clippy --workspace --lib --bins -- -D warnings
-      - run: scripts/check-disallowed.sh
+      - run: cargo xtask check-disallowed
       # The `ci` profile leaves out the slowest tests (`.config/nextest.toml`).
       - run: cargo nextest run --workspace --profile ci
 
@@ -63,11 +64,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --lib --bins -- -D warnings
-      - run: scripts/check-disallowed.sh
+      - run: cargo xtask check-disallowed
       - run: cargo nextest run --workspace
       - run: cargo test --doc --workspace
       - run: cargo clippy --workspace --all-targets --release -- -D warnings
-      # `loom_` selects exactly the loom tests (`scripts/check-disallowed.sh` keeps other names
+      # `loom_` selects exactly the loom tests (`cargo xtask check-disallowed` keeps other names
       # from matching it).
       - name: loom
         run: cargo test -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_
@@ -81,7 +82,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       # Phase 29a (criterion 5): the bench's measurement build (no `verify`) runs.
-      - run: scripts/check-bench-plain.sh
+      - run: scripts/check-bench-plain.py
       # Phase 29b (M4): single-crate test builds mix feature settings no workspace build has
       # (`rizzdb-log` with `testing`, the engine above it without); a compile check, warnings
       # accepted.

@@ -3,7 +3,7 @@
 //! build's peak heap is exact (no polling thread). The accounting is `stats_alloc`'s
 //! (allocated minus deallocated bytes, `realloc` growth and shrinkage included), so the
 //! binary's other live-heap figures are what earlier phases measured. The only `unsafe` code
-//! of the repository (`scripts/check-disallowed.sh` checks it).
+//! of the repository (`cargo xtask check-disallowed` checks it).
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

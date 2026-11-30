@@ -6,7 +6,7 @@ image pinned by digest.
 
 `flask` and `google-auth` are replaced by small fakes (neither is needed, nothing is sent
 anywhere): the fake session records each request and the thread that made it. Run by
-`scripts/check-scripts.sh`; alone: `python3 scripts/tests/gateway_test.py [-v]`.
+`scripts/check-scripts.py`; alone: `python3 scripts/tests/gateway_test.py [-v]`.
 """
 
 from __future__ import annotations

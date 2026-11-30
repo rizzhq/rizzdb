@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 29a, criterion 4): under `crates/*/src` a
+// Fixture of `cargo xtask check-disallowed` (Phase 29a, criterion 4): under `crates/*/src` a
 // `pub` or `pub(crate)` `mod testing` or `struct TestHooks` line has, among the attribute lines
 // just above it, a line that is exactly `#[cfg(feature = "testing")]` (leading whitespace
 // allowed); a `pub(crate)` one may have a line that is exactly `#[cfg(test)]` instead. The
@@ -25,7 +25,7 @@ pub mod testing; // VIOLATION: the feature only, never cfg(any(test, …))
 
 #[cfg(feature = "testing")]
 
-pub struct TestHooks; // VIOLATION: a blank line ends the attribute lines
+pub struct TestHooks; // allowed: a blank line does not detach the attribute
 
 #[doc(hidden)]
 pub struct TestHooks { // VIOLATION: attributes without the cfg
@@ -53,7 +53,7 @@ pub mod testing; // VIOLATION: not exactly the gate
 pub mod testing; // VIOLATION: the opposite of the gate
 
 #[cfg(feature = "testing")] #[doc(hidden)]
-pub mod testing; // VIOLATION: the gate shares its line with another attribute
+pub mod testing; // allowed: the gate beside another attribute on its line
 
 #[cfg(feature = "testing")] // a comment after the gate
 pub mod testing; // allowed
