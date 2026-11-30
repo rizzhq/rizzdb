@@ -62,7 +62,8 @@ When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.py` (`bash -
 
 Source lints and the line count are Rust (`tools/xtask`, tested with the workspace):
 `cargo xtask check-disallowed`, `cargo xtask count-lines`. Scripts are Python; the only shell
-file is the bench VM's entry shim.
+file is the bench VM's entry shim. **Do not add shell scripts or awk/sed over source code**
+([process, "Tooling"](docs/development-process.md#tooling)).
 
 Optional, for a move or split commit: `scripts/check-move.py REV` and `scripts/check_mir.py REV`
 (for a move between crates add `--no-mir-inline --inlined-release-report`).

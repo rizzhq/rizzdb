@@ -65,6 +65,24 @@ the code does not do.
 - Targets and the protocol are fixed before the data; a missed target is reported, not moved.
 - The engine is measured as it would be deployed (maintenance, preallocation and GC on).
 
+## Tooling
+
+Decided on 2026-11-30 (decision log row 136), after lints written in bash and awk were evaded
+twice and one refused to run at a milestone close.
+
+- **No new shell scripts, and no awk, sed or grep over source code.** `scripts/check-scripts.py`
+  fails on a tracked `*.sh` file that is not a listed entry shim.
+- **A check that reads Rust sources is Rust:** a rule in `tools/xtask`, over tokens
+  (`cargo xtask ...`), with a fixture whose marked lines it must report exactly and a unit test.
+- **Everything else is Python:** standard library only, a unit test under `scripts/tests/` for
+  its logic, external commands through `subprocess` with their exit status checked.
+- **Shell only as an entry shim:** when something outside the repository executes a path, that
+  file starts the real program and does nothing else (at most 40 lines). One older exception
+  is listed beside the shim in `scripts/check-scripts.py`: the permission hook under
+  `.claude/hooks/`, which an agent does not rewrite on its own.
+- **Before adding a tool or a rule, ask whether it is needed.** A check nobody would miss is
+  deleted, not ported.
+
 ## Conventions
 
 Documents and commits are in English. Commit subjects follow the repository's style
