@@ -11,7 +11,7 @@ and the phase results they link; every decision is in the [P2 decision log](p2-d
 ## What P2 delivered
 
 - **Measurement host and e-shop benchmark** (Phase 18): GCE `c3-standard-4-lssd` Spot VMs
-  created per run through a Cloud Run gateway (D1, row 1); `nexdb-bench eshop` (checkout, carts,
+  created per run through a Cloud Run gateway (D1, row 1); `rizzdb-bench eshop` (checkout, carts,
   price and stock changes, filtered facets, order history, analytics) with a DuckDB 1.1.3
   comparison; the baseline and the targets ([results](experiments/phase-18-results.md)).
 - **Engine decomposition and legacy removal** (Phase 19): `lib.rs` split, test hooks separated,
@@ -74,7 +74,7 @@ the misses of individual phases and the open findings are in the
 
 | Ref | Decision | Recorded in |
 | --- | --- | --- |
-| D1 | Measurement host: a separate GCP project used only for NexDB, its own service account, a budget alert | [P2 plan](p2-plan.md#decisions-the-user-2026-11-14) |
+| D1 | Measurement host: a separate GCP project used only for RizzDB, its own service account, a budget alert | [P2 plan](p2-plan.md#decisions-the-user-2026-11-14) |
 | D2 | No compatibility: P0, format 1 and full-state checkpoints deleted (Phase 19) | P2 plan |
 | D3 | P3 query engine: our own design, inspired by DataFusion, Arrow and DuckDB, with a comparison | P2 plan |
 | D4 | Resident projections retired if the Phase 18 and Phase 25 measurements support it | P2 plan |

@@ -1,9 +1,9 @@
-# NexDB
+# RizzDB
 
 **An experimental single-node storage and transaction engine in Rust, built around one MVCC
 core and per-table physical storage.**
 
-> **Status: a working Rust library, not a database product.** NexDB has a single-node storage
+> **Status: a working Rust library, not a database product.** RizzDB has a single-node storage
 > and transaction engine: snapshot-isolated transactions, a write-ahead log with group commit,
 > row-primary and column-primary LSM tables, ordered and bitmap/facet secondary indexes, a
 > rule-based query core, crash recovery and online backup. Milestones P0–P2 are closed; P3
@@ -51,26 +51,26 @@ consequences leave the covering index open.
 
 The workspace ([Cargo.toml](Cargo.toml)) has eight crates under `crates/` plus the reference
 model under `tests/model` and the test seeds under `tests/seed`. Phase 29 moves these
-boundaries (in 29b `nexdb-column` folded into `nexdb-lsm` as `nexdb_lsm::memtable`, and the
-query AST moved from `nexdb-core` to `nexdb-query`; in 29c the engine's concurrency foundation
-left `nexdb-txn` as `nexdb-base`, and indexes and facets left it as `nexdb-index`;
+boundaries (in 29b `rizzdb-column` folded into `rizzdb-lsm` as `rizzdb_lsm::memtable`, and the
+query AST moved from `rizzdb-core` to `rizzdb-query`; in 29c the engine's concurrency foundation
+left `rizzdb-txn` as `rizzdb-base`, and indexes and facets left it as `rizzdb-index`;
 [P3 plan](docs/p3-plan.md)).
 
 | Crate | What it holds |
 | --- | --- |
-| `nexdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, query results (`ResultSet`), errors |
-| `nexdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
-| `nexdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
-| `nexdb-base` | The concurrency foundation below the engine and its indexes (ADR 0041): the loom switch (`sync`), lock classes, statistics, rank checks and the commit-section flag with the WAL-rollover state it resets (`locks`), the clock seam (`clock`), the published-root cell (`RootCell`) and the commit stream (`Subscription`, `Published`, `publish_to`). Only `nexdb-txn` (and `nexdb-index`) depend on it |
-| `nexdb-index` | Secondary indexes below the engine (ADR 0041; Phase 29c): the persistent structures of bitmap indexes, the path-copied B-tree map (`pmap`) and the chunked bitmap (`pbitmap`); the published roots and the representation contract (`rep`: `RepId`, `Root`, `RepControl`, `RepShared`); the synchronous framework (`sync_rep`: `SyncWriter`, `SyncReps` and the apply under `catch_unwind`, `SyncStats`) and the handover's catch-up and attach (`attach`); the bitmap index's root, value codes, shared state, writer with its prune install step, keep sets and row-source contract (`root`, `codes`, `shared`, `writer`, `keep`, `source`); the index file (`file`), the checkpoint decisions (`persist`) and the loading of persisted indexes at recovery (`recovery`); the facet request types and their set algebra (`facets`); the ordered-index key encoding, bookkeeping and deltas (`ordered`); gated checks and test support (`check`, `testing`). It names no engine type and does not depend on `nexdb-lsm`; only `nexdb-txn` depends on it |
-| `nexdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, the engine glue of secondary indexes (the prune pass, the handover state machine, the transaction's index and facet reads, the online ordered-index build; ADR 0041 decision 4), checkpoints, backup |
-| `nexdb-query` | The query core: the logical query AST and its binder (`Query`, `Expr`, `BoundQuery`), rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
-| `nexdb-bench` | The experiment harness (`nexdb-experiment`, `nexdb-memory`): data generators, workloads, crash loops and measurements |
-| `tests/model` (`nexdb-model`) | The reference MVCC model the engine is checked against; it evaluates bound queries and re-exports the AST |
-| `tests/seed` (`nexdb-seed`) | Seeds for randomized tests (`NEXDB_SEED`, ADR 0011), used by unit tests; the model re-exports it as `seed` |
+| `rizzdb-core` | Identifiers (`RowId`, `Snapshot`, timestamps), schemas, data types, values, encoded keys, batches, query results (`ResultSet`), errors |
+| `rizzdb-log` | Durability: the `Vfs` I/O seam and the simulated file system `SimVfs`, the logical WAL, component files, the manifest, the checkpointer and recovery |
+| `rizzdb-lsm` | The LSM tree: key encodings, run files (row and column formats), Bloom filters, block cache, levels, flushes and leveled compaction; the delta log (`memtable`), the chunked, append-only row-tree memtable of every LSM table (the key tree's memtable is the key log); the table-columns scan of an LSM table (`colscan`). It knows no transactions |
+| `rizzdb-base` | The concurrency foundation below the engine and its indexes (ADR 0041): the loom switch (`sync`), lock classes, statistics, rank checks and the commit-section flag with the WAL-rollover state it resets (`locks`), the clock seam (`clock`), the published-root cell (`RootCell`) and the commit stream (`Subscription`, `Published`, `publish_to`). Only `rizzdb-txn` (and `rizzdb-index`) depend on it |
+| `rizzdb-index` | Secondary indexes below the engine (ADR 0041; Phase 29c): the persistent structures of bitmap indexes, the path-copied B-tree map (`pmap`) and the chunked bitmap (`pbitmap`); the published roots and the representation contract (`rep`: `RepId`, `Root`, `RepControl`, `RepShared`); the synchronous framework (`sync_rep`: `SyncWriter`, `SyncReps` and the apply under `catch_unwind`, `SyncStats`) and the handover's catch-up and attach (`attach`); the bitmap index's root, value codes, shared state, writer with its prune install step, keep sets and row-source contract (`root`, `codes`, `shared`, `writer`, `keep`, `source`); the index file (`file`), the checkpoint decisions (`persist`) and the loading of persisted indexes at recovery (`recovery`); the facet request types and their set algebra (`facets`); the ordered-index key encoding, bookkeeping and deltas (`ordered`); gated checks and test support (`check`, `testing`). It names no engine type and does not depend on `rizzdb-lsm`; only `rizzdb-txn` depends on it |
+| `rizzdb-txn` | The engine (`Engine`, `Session`, `Txn`): table storage traits, the commit pipeline, snapshot pins and GC, DDL, the engine glue of secondary indexes (the prune pass, the handover state machine, the transaction's index and facet reads, the online ordered-index build; ADR 0041 decision 4), checkpoints, backup |
+| `rizzdb-query` | The query core: the logical query AST and its binder (`Query`, `Expr`, `BoundQuery`), rule-based access-path selection, batch operators with typed kernels, facet queries, plan printing |
+| `rizzdb-bench` | The experiment harness (`rizzdb-experiment`, `rizzdb-memory`): data generators, workloads, crash loops and measurements |
+| `tests/model` (`rizzdb-model`) | The reference MVCC model the engine is checked against; it evaluates bound queries and re-exports the AST |
+| `tests/seed` (`rizzdb-seed`) | Seeds for randomized tests (`RIZZDB_SEED`, ADR 0011), used by unit tests; the model re-exports it as `seed` |
 
 **Commit pipeline** ([ADR 0023](docs/adr/0023-group-commit-and-watermarks.md), code in
-`crates/nexdb-txn/src/pipeline.rs`). A transaction prepares its record outside any lock. In the
+`crates/rizzdb-txn/src/pipeline.rs`). A transaction prepares its record outside any lock. In the
 commit section it is validated against the recent-change table (first-committer-wins), gets
 `commit_ts = assigned_ts + 1`, and its record is appended to the WAL without a sync. The fsync
 runs outside the section: the first waiting commit becomes the leader, syncs, and raises
@@ -95,7 +95,7 @@ and `Engine::settle` runs until no task has work.
 **Table storage**, chosen when the table is created (`EngineConfig::row_storage`,
 `column_primary_tables`):
 
-- **Row-primary:** an LSM tree implemented in NexDB with a row tree keyed by `RowId` and a key
+- **Row-primary:** an LSM tree implemented in RizzDB with a row tree keyed by `RowId` and a key
   tree for the primary key ([ADR 0014](docs/adr/0014-lsm-row-store.md)).
 - **Column-primary:** the same LSM, whose row-tree runs store row groups column-wise with typed
   encodings and zone maps; a scan merges only overlapping ranges
@@ -138,7 +138,7 @@ Every decision is an ADR: see the [ADR index](docs/adr/README.md) with each ADR'
 4. **Stable logical identity.** `RowId` does not depend on file offset, page address, or column-segment position.
 5. **Explicit representation coverage.** A representation declares which partitions, columns, and snapshot interval it can answer, and how to reconcile missing changes.
    Since ADR 0035 the derived representations it governs are bitmap/facet indexes (`RepId::Index`
-   in `crates/nexdb-index/src/rep.rs`, re-exported as `nexdb_txn::repr::RepId`), which answer `NotCovered` outside their coverage; a
+   in `crates/rizzdb-index/src/rep.rs`, re-exported as `rizzdb_txn::repr::RepId`), which answer `NotCovered` outside their coverage; a
    table's storage and its ordered-index trees are authority, covering from the table's lower
    bound up to `visible_ts` (ADR 0024, ADR 0029).
 6. **Safe reclamation.** Compaction and version GC never discard data needed by an active supported snapshot, backup, replica, or index build.
@@ -198,19 +198,19 @@ What runs (commands in [AGENTS.md](AGENTS.md); gates in the
 [development process](docs/development-process.md#definition-of-done)):
 
 - **The reference model** (`tests/model`): a naive single-threaded MVCC model whose semantics are
-  normative; randomized histories are checked against it, seeds reproducible with `NEXDB_SEED`.
+  normative; randomized histories are checked against it, seeds reproducible with `RIZZDB_SEED`.
 - **Differentials:** the LSM and column-primary engines against the reference authority and each
   other, and every access path (row, column-primary, bitmap, ordered index) at the same snapshot.
 - **Crash loops:** deterministic crash, recover and continue cycles on `SimVfs`, and crash
-  campaigns in `nexdb-bench`.
+  campaigns in `rizzdb-bench`.
 - **Loom** models of the commit pipeline and concurrent structures.
-- The whole suite also runs with tiny LSM settings (`NEXDB_LSM_TINY=1`) and with new tables
-  column-primary (`NEXDB_STORAGE=column`); both switches are read only by builds with the
+- The whole suite also runs with tiny LSM settings (`RIZZDB_LSM_TINY=1`) and with new tables
+  column-primary (`RIZZDB_STORAGE=column`); both switches are read only by builds with the
   `testing` feature (tests, the bench's `verify` build), never by a production build.
 
 ## Not built: direction
 
-- **Query engine and SQL.** What exists is `nexdb-query`: a rule-based planner that picks a
+- **Query engine and SQL.** What exists is `rizzdb-query`: a rule-based planner that picks a
   key point or range, a full or columnar table scan, an ordered-index path or a bitmap path (by a
   selectivity fraction, [ADR 0032](docs/adr/0032-filtered-facet-counts-and-bitmap-selection.md)),
   a scan-based executor with typed filter and aggregate kernels, and facet queries, through a builder API. A logical plan,
@@ -268,16 +268,21 @@ Answered by an ADR:
 Open:
 
 8. Which indexing contracts allow safe untrusted extensions?
-9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? NexDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is an open question on the [roadmap](docs/roadmap.md#1-query-engine).
+9. Which parts of Arrow/DataFusion can be adopted without constraining the storage model? RizzDB has its own batch type for now ([ADR 0009](docs/adr/0009-own-batch-type-arrow-later.md)); Arrow is an open question on the [roadmap](docs/roadmap.md#1-query-engine).
 10. How can embedded transaction semantics carry forward to sharded distributed operation?
 11. Can one column-primary layout serve point access and analytics on the same table (see [Core thesis](#core-thesis))?
 
 ## Project stage
 
-NexDB is private and experimental. An implementation exists as a Rust workspace; it has no
+RizzDB is private and experimental. An implementation exists as a Rust workspace; it has no
 releases and no install instructions, and its APIs and on-disk formats change without
 migration (an older database is refused at open). No license or contribution policy has been
 chosen yet.
 
 How work is done: [AGENTS.md](AGENTS.md) and the [development process](docs/development-process.md).
 The storage design before P1 is in [RFC 0001](docs/rfcs/0001-storage-engine.md) (historical).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option.

@@ -165,7 +165,7 @@ settle points and a close that settles, moved to [P3 Phase 30b](p3-plan.md) (P2 
 
 ### Phase 37 — server and protocol
 
-- **Facade crate:** an embedding crate (`nexdb`) that hides the engine's internals, built here
+- **Facade crate:** an embedding crate (`rizzdb`) that hides the engine's internals, built here
   with the server's session API (P2 row 71).
 - **Server mode:** a standalone process serving one engine, sessions per connection, clean close
   (P3 Phase 30b's settle points), backup through the server (Phase 26). `Session::read_at` and

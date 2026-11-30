@@ -11,8 +11,8 @@
 - **RFC:** [0001](../rfcs/0001-storage-engine.md) section 8.6
 - **Inputs:** specs of Phases 8–11 (authority trait, `DurableMeta`, `Checkpointer::write_from`,
   shadow validator, chunked reads, incremental GC); [Phase 10 results](../experiments/phase-10-results.md);
-  [Phase 11 results](../experiments/phase-11-results.md); `crates/nexdb-log` (`checkpoint.rs`,
-  `recovery.rs`, `wal.rs`, `meta.rs`, `state.rs`, `vfs.rs`, `sim.rs`) and `crates/nexdb-txn`
+  [Phase 11 results](../experiments/phase-11-results.md); `crates/rizzdb-log` (`checkpoint.rs`,
+  `recovery.rs`, `wal.rs`, `meta.rs`, `state.rs`, `vfs.rs`, `sim.rs`) and `crates/rizzdb-txn`
   (`lib.rs` open and checkpoint paths, `authority.rs`, `reference.rs`, `columnar.rs`)
 - **Size:** L (Phase 13 is XL; split decision below)
 
@@ -123,12 +123,12 @@ the authority trait's durability methods; the split of the checkpoint mutex; cra
 
 - LevelDB `doc/impl.md` (manifest and `CURRENT`, file numbers), `db/version_set.cc`
   (`VersionSet::Recover`, `next_file_number_`), `db/db_impl.cc` (`RemoveObsoleteFiles`: live
-  files are the union of every live version plus `pending_outputs_`; deletion by number). NexDB
+  files are the union of every live version plus `pending_outputs_`; deletion by number). RizzDB
   keeps full-snapshot manifests (ADR 0012's new file per manifest) and replaces
   `pending_outputs_` by an id lease recorded in the manifest, so recovery can tell orphans by id
   alone.
 - TigerBeetle `src/vsr/superblock.zig` (copies, sequence numbers, a torn newest copy falls back
-  to the previous one): the fallback rule NexDB already has for `MANIFEST-n`.
+  to the previous one): the fallback rule RizzDB already has for `MANIFEST-n`.
 - PostgreSQL `access/transam/xlogrecovery.c` (`recovery_target_*`, stop before a target record,
   promote with the rest archived): the shape of the operator option (stop before, keep the rest
   aside, never replay it again).
@@ -141,7 +141,7 @@ the authority trait's durability methods; the split of the checkpoint mutex; cra
 
 | Component | Files | `replay_from` | Written by | Recovered by |
 | --- | --- | --- | --- | --- |
-| System | one `<id>.sys` | the checkpoint timestamp `C` of the last `Engine::checkpoint()` | every checkpoint | `nexdb-log` (catalog history, `next_txn_id`) |
+| System | one `<id>.sys` | the checkpoint timestamp `C` of the last `Engine::checkpoint()` | every checkpoint | `rizzdb-log` (catalog history, `next_txn_id`) |
 | Table, full-state (kind 2) | one `<id>.tbl` | `C` of the checkpoint that wrote or carried it | a checkpoint, if changed since `replay_from`; else carried | the authority factory: rows streamed into the reference or columnar test authority |
 | Table, LSM (kind 3) | `<id>.run` files (13b) | the last flushed freeze point | 13b flushes, compactions, checkpoints | 13b |
 | Derived (kind 4) | none in Phase 13 | none (`rebuild-required`) | every checkpoint, one per projection and index of the catalog | the Phase 11 handover (rebuilt) |
@@ -153,7 +153,7 @@ entries never hold the WAL (ADR 0018).
 ### File ids and id-named files
 
 ```rust
-// nexdb_log::files
+// rizzdb_log::files
 /// A data file's identity; the file is named `<id:020>.<ext>`. Ids are never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u64);
@@ -209,7 +209,7 @@ pub const FILE_ID_LEASE: u64 = 1_024;
 
 ### System component file (`<id>.sys`)
 
-Body (little-endian, `nexdb_log::codec` primitives):
+Body (little-endian, `rizzdb_log::codec` primitives):
 
 ```text
 replay_from     u64      must equal the manifest's checkpoint_ts
@@ -230,7 +230,7 @@ count × {
   `validate_meta` catalog rules, applied record by record).
 
 ```rust
-// nexdb_log::history
+// rizzdb_log::history
 /// Every catalog record with its commit timestamp; answers "the catalog at ts".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogHistory { records: Vec<CatalogRecord> }
@@ -317,7 +317,7 @@ meaning of the fields is 13b's (its "Manifest entry" section), the codec and the
 rules below are 13a's.
 
 ```rust
-// nexdb_log::manifest
+// rizzdb_log::manifest
 pub struct ManifestV2 {
     pub n: u64, pub checkpoint_ts: Timestamp, pub next_file_id: FileId,
     pub system: SystemEntry,                                  // { replay_from, file }
@@ -365,7 +365,7 @@ stay **invalid** (fallback). `AnyManifest::decode_outcome` returns `Valid`, `Inv
 
 Format 1 manifests stay decodable forever (P1 compatibility: "P1 binaries open P0 databases").
 
-### Checkpointer v2 (`nexdb_log::checkpoint`)
+### Checkpointer v2 (`rizzdb_log::checkpoint`)
 
 ADR 0012's single writer of manifests and the only component that deletes durable files. In the
 engine it sits behind the **manifest mutex** (`EngineInner::manifest`, the former checkpoint
@@ -592,12 +592,12 @@ or manifest mutex. GC, representation and registry edges unchanged (Phase 11).
 
 ### Recovery v2
 
-`nexdb-log` plans and replays; the engine opens authorities and re-persists. No full
+`rizzdb-log` plans and replays; the engine opens authorities and re-persists. No full
 `DurableState` is built (ADR 0013: the engine holds no second copy of the rows; 13b's tables do
 not fit in memory).
 
 ```rust
-// nexdb_log::recovery
+// rizzdb_log::recovery
 pub struct RecoveryPlan {
     pub manifest: ManifestV2,              // a format 1 database: synthesized, see "Upgrade"
     pub history: CatalogHistory,           // from the system file
@@ -786,10 +786,10 @@ today); `upgraded: bool`, `min_replay_from`, `components: usize`, `orphans_delet
   No commit is accepted before `attach_durable` (the fresh segment exists); the re-persist
   checkpoint's capture reads the meta from `replayed` instead of `Durable`. Names other than
   `plan`, `replay`, `finish` and the trait methods are the implementer's.
-- `MirroredDurable` (the P0 facade for `nexdb-log`'s own tests) keeps its API; its `DurableState`
+- `MirroredDurable` (the P0 facade for `rizzdb-log`'s own tests) keeps its API; its `DurableState`
   implements `ReplayTarget` (validation = today's `DurableState::validate`), and its checkpoint
   writes full-state components for every table (no carry-forward: it has no dirty tracking).
-  The `nexdb-log` recovery and crash tests keep asserting what they assert through it.
+  The `rizzdb-log` recovery and crash tests keep asserting what they assert through it.
 - `Opened::state` disappears; the shadow validator already seeds itself from the engine (Phase
   10 item 6b).
 
@@ -858,15 +858,15 @@ section in the approval commit):
 | Failed install whose removal fails (`SimVfs` faults on `remove` and `sync_dir`): the attempt's files are not retired, deletions stay suspended until the next successful install, a restart choosing the failed manifest opens consistently | unit + crash | 7 |
 | Reports: two truncations give distinct `lost-*-<k>.report` names; a crash during the quarantine keeps the pending report and the next recovery completes it; `.done` reports are listed, not reported as new | integration + crash | 5 |
 | Retire semantics: a `remove` or `sync_dir` failure (`SimVfs` faults) keeps the file queued and suspends deletions until the next successful install; manifests above the chosen one survive the recovery and the process | unit | 7 |
-| Recovery matrix (engine, `SimVfs`; fixtures from the test-only `FixtureBuilder` in `nexdb-log::testing`, which writes a `ManifestV2` with chosen components at chosen `replay_from`s, their files and WAL segments from a record list, review 13a-9): for each of {system ahead of every table, two tables at different points, table created after the manifest, idle carried table, torn tail, empty tail}, crash and recover; state equals the model at the recovered `visible_ts`; `RecoveryReport` fields as expected | integration | 3 |
+| Recovery matrix (engine, `SimVfs`; fixtures from the test-only `FixtureBuilder` in `rizzdb-log::testing`, which writes a `ManifestV2` with chosen components at chosen `replay_from`s, their files and WAL segments from a record list, review 13a-9): for each of {system ahead of every table, two tables at different points, table created after the manifest, idle carried table, torn tail, empty tail}, crash and recover; state equals the model at the recovered `visible_ts`; `RecoveryReport` fields as expected | integration | 3 |
 | Replay contiguity: a gap after `min_replay_from`, a WAL ending before a component's `replay_from`, a catalog record differing from the history, a commit with a wrong `catalog_version` → `WalCorrupted` with the reason | unit | 3, 4 |
 | Row-level validation: WALs with a delete of a missing row, a changed key, a duplicate key (written with `break_uniqueness` or crafted) → `WalCorrupted` naming ts, kind, table, `RowId`, key, rule; the same records replayed into a table whose `replay_from` is above them are skipped and recovery succeeds | integration | 4 |
 | Operator option: the bad-record WAL with `StopBefore` → state at `ts − 1`, `Truncation` exact (first, last, count, rule), `lost-*.wal` present, reopen with `Fail` succeeds; a bad record older than a component's `replay_from` → `WalCorrupted` even with `StopBefore`; crash at every operation of the stop-before recovery (including each rename and the side file) → reopen with `StopBefore` yields the same truncated state; with `Fail` either the same `WalCorrupted` (bad segment not yet renamed) or the truncated state (renamed), always with `truncated` reported from the side file once it is durable; two successive truncations produce distinct `lost-*` names | integration + crash | 5 |
 | Upgrade: fixtures written by test-only format 1 writers (`write_manifest_v1` + the P0 checkpoint encoder kept in tests, format 1 and format 2 WAL segments, tables, projections, indexes): open → state equal to the model; manifest format 2; P0 files gone after cleanup; representations rebuilt; crash at every operation of the upgrading recovery → reopen gives the same state | integration + crash | 6 |
 | Checkpoint crash at every operation (`SimVfs`, 3 tables of which 1 idle, a projection, an index, `work_batch = 2`, 256-byte segments, a commit and a GC before every chunk read and file operation, Phase 10's interleaving harness): recovery equals the model at the recovered `visible_ts`, every acknowledged commit present; a **second** recovery leaves exactly the referenced files, the current manifest and the needed segments; with a torn newer manifest the first recovery deletes nothing (`orphans_kept`) and the second does | crash | 3, 7 |
 | Content equality replaces byte equality: after every checkpoint of the crash loop and of the interleaving tests, decoding the manifest's system and table files gives exactly the shadow validator's state at `checkpoint_ts` (for carried tables: their file equals the state at the new `replay_from`). Must fail with the checkpoint pin dropped before the chunk reads (checked once by hand, Phase 10 retro) | differential | 2, 10 |
-| Crash loop (`nexdb-experiment crash --iterations 20`, reference authority) and process-kill test (20 iterations), both with the shadow validator | crash | 10 |
-| `MirroredDurable`: the existing `nexdb-log` recovery and crash tests pass unchanged in what they assert | existing | 10 |
+| Crash loop (`rizzdb-experiment crash --iterations 20`, reference authority) and process-kill test (20 iterations), both with the shadow validator | crash | 10 |
+| `MirroredDurable`: the existing `rizzdb-log` recovery and crash tests pass unchanged in what they assert | existing | 10 |
 | Work bound: the checkpoint capture reports no row work; `max_work ≤ 1 024` for every class but `Commit` (unchanged test, now with carried and dirty tables) | CI | 10 |
 
 ## Open questions
@@ -919,18 +919,18 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Reviewed | e83011d, e934256 |
-| 2 | `nexdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Reviewed | 96f1eb6, 6ad7151 |
+| 1 | `rizzdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Reviewed | e83011d, e934256 |
+| 2 | `rizzdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Reviewed | 96f1eb6, 6ad7151 |
 | 3 | `Checkpointer` v2: current `ManifestV2`, `allocate` with lease extension, `install`, `RetireQueue`, `cleanup` (retired, manifests, P0 files, segments by `min_replay_from`), bootstrap in format 2, extended `holds_data`; `write`/`write_from` as full-state wrappers; crash-at-every-op unit tests with synthetic components (`checkpoint.rs`) | Exit criteria 7 (lease part), 8 | 1, 2 | Reviewed | cf51619, 6ad7151 |
-| 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Reviewed | b277c8e, ded1783 |
-| 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Reviewed | 3efa725, e5b86f4 |
+| 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `rizzdb-log` tests pass | 3 | Reviewed | b277c8e, ded1783 |
+| 5a | Engine checkpoint v2 (`rizzdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Reviewed | 3efa725, e5b86f4 |
 | 5b | Engine recovery v2: authority `open` from components (streamed load), `ReplayTarget` over authorities (validation reads at `ts − 1`, `create_table`, apply with `prev`s), `end_replay`, re-persist, `finish`; `restore`/`finish_recovery`/`Opened::state` removed; `DurableConfig::invalid_record` surfaced | Exit criteria 3, 4, 5, 6 | 5a | Reviewed | 26b248d, dc76939 |
 | 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Reviewed | e5cf868, 75c2fd4 |
 
-**Parallelism.** Items 1–4 are sequential in `nexdb-log` but touch different files after item 1
+**Parallelism.** Items 1–4 are sequential in `rizzdb-log` but touch different files after item 1
 (2: `history.rs`, `components.rs`; 3: `checkpoint.rs`; 4: `recovery.rs`, `wal.rs`), so 2 and the
 codec-independent half of 3 can be written in parallel once 1 is reviewed. 13b items 2 and 3
-(new crate `nexdb-lsm`, `nexdb-column` additions) may run in parallel with 13a items 2–6: they
+(new crate `rizzdb-lsm`, `rizzdb-column` additions) may run in parallel with 13a items 2–6: they
 touch no 13a file and depend only on item 1's `FileRef` and envelope.
 
 ## Implementation notes
@@ -941,7 +941,7 @@ Clarifications made during implementation (added by implementation commits).
 
 1. **Placement.** The format 1 `Manifest`, `manifest_name`/`parse_manifest_name`,
    `checkpoint_name`/`parse_checkpoint_name` and `newest_valid_manifest` moved to
-   `nexdb_log::manifest` (re-exported from `checkpoint` so existing paths keep working).
+   `rizzdb_log::manifest` (re-exported from `checkpoint` so existing paths keep working).
    `newest_valid_manifest` returns `AnyManifest`; until item 4 the P1 recovery path returns
    `Unsupported` for a format 2 manifest (unreachable: nothing writes one before item 3).
    `newest_valid_manifest` skips a manifest longer than 64 MiB without reading it.
@@ -956,14 +956,14 @@ Clarifications made during implementation (added by implementation commits).
    encoding of a manifest unique.
 5. **Id 0 is invalid for every `FileRef`**, run files included (the spec states it for system and
    full-state entries; no file is ever named 0).
-6. **`ComponentEdit` lives in `nexdb_log::manifest`** with `apply(table, current) ->
+6. **`ComponentEdit` lives in `rizzdb_log::manifest`** with `apply(table, current) ->
    Result<TableComponent, String>`: it is pure entry logic shared by the engine (item 5a) and
-   13b's `nexdb-lsm`. Within one `AddL0Runs`, `rows` and `keys` list runs **oldest first** (13b's
+   13b's `rizzdb-lsm`. Within one `AddL0Runs`, `rows` and `keys` list runs **oldest first** (13b's
    freeze order), so the newest ends up first in level 0. `apply` rejects a `Replace` with another
    table, with an LSM entry or over an LSM entry, a `RaiseReplayFrom` without an entry, and
    `AddL0Runs` on a full-state entry, and re-checks the entry's rules (for example a run's
    `max_ts` above the new `replay_from`). `LsmTree::default()` is one empty level 0.
-7. **Envelope API** (`nexdb_log::files`): `encode_header`/`check_header`, `SmallFooter`
+7. **Envelope API** (`rizzdb_log::files`): `encode_header`/`check_header`, `SmallFooter`
    (`encode`/`decode`; the reserved bytes must be 0), `SmallFileWriter` (header, body appends with
    an incremental `body_crc`, footer, `sync`; it buffers nothing, item 2's `TableFileWriter`
    buffers), `open_small_file(vfs, names, kind, &FileRef)` (the checks in the spec's order, then
@@ -1012,7 +1012,7 @@ Clarifications made during implementation (added by implementation commits).
    catalog at `ts` is that catalog restricted to objects created at or before `ts` (P1 DDL only
    creates). `meta_at(ts)` sets `visible_ts = ts`. Added helpers: `records_through(ts)`,
    `record_at(ts)` (replay's "catalog record equals the history's"), `last_ts()`.
-2. **System file API** (`nexdb_log::components`): `encode_system_body`/`decode_system_body`
+2. **System file API** (`rizzdb_log::components`): `encode_system_body`/`decode_system_body`
    (pure), `write_system_file(vfs, id, replay_from, next_txn_id, &history) -> FileRef` (writes the
    records with `commit_ts ≤ replay_from`, a prefix of the history) and
    `read_system_file(vfs, names, &FileRef, checkpoint_ts) -> SystemFile { replay_from,
@@ -1042,17 +1042,17 @@ Clarifications made during implementation (added by implementation commits).
    `Checkpointer`, its bootstrap and the chunked P0 encoder are gone; `CheckpointerV2` and
    `bootstrap_v2` are now `Checkpointer` and `bootstrap`; `Durable::create` writes `<1>.sys` and
    `MANIFEST-1` in format 2. `load_checkpoint`, `CHECKPOINT_MAGIC` and the format 1 manifest
-   decoder stay for the upgrade; the P0 writers are test-only (`nexdb_log::testing::
+   decoder stay for the upgrade; the P0 writers are test-only (`rizzdb_log::testing::
    write_p0_checkpoint`, `write_manifest_v1`). `write`/`write_from` use `ComponentFileWriters`
    (item 2's system file, from `CatalogHistory::from_meta(header)` until 5a keeps the history
    incrementally, and `TableFileWriter`); `write_with`/`write_from_with` take an encoder (tests).
 2. **Transitional engine path until 5a/5b:** `Durable::open` keeps `Opened { durable,
    checkpointer, state }` and drives `plan` → `FullStateTarget::open` → pre-replay lease →
    `replay` → re-persist (`Checkpointer::write`) → `finish` (`recovery::recover_full_state`,
-   shared with `MirroredDurable`), so `nexdb-txn` is unchanged except its tests: the engine
+   shared with `MirroredDurable`), so `rizzdb-txn` is unchanged except its tests: the engine
    opens format 2 databases from a full state and checkpoints every table through the
    full-state wrapper (no carry-forward before 5a). `Durable::from_recovered(meta, wal, report)`
-   is the constructor 5b uses. The byte-equality checks (`nexdb-txn` `tests/checkpoint.rs`,
+   is the constructor 5b uses. The byte-equality checks (`rizzdb-txn` `tests/checkpoint.rs`,
    the bench crash loop) became content equality (`testing::manifest_state`; the crash loop also
    checks the manifest and its files are durable); the crash loop's seed moved from 22 to 1
    (operation counts changed); the write-amplification experiment counts id-named files.
@@ -1110,10 +1110,10 @@ Clarifications made during implementation (added by implementation commits).
 
 **Item 5a** (decided by agent judgment (delegated 2026-11-02)):
 
-1. **Trait and types** (`nexdb_txn::authority`): `Applied`/`Prev`, `CheckpointTicket` (`token`
+1. **Trait and types** (`rizzdb_txn::authority`): `Applied`/`Prev`, `CheckpointTicket` (`token`
    is 0 for full-state authorities), `ComponentFiles` and the durability methods as specified;
    `ComponentEdit`, `TableComponent` and `FullStateEntry` are re-exported from
-   `nexdb_log::manifest`. `end_replay` is 5b's (it replaces `finish_recovery`). Both
+   `rizzdb_log::manifest`. `end_replay` is 5b's (it replaces `finish_recovery`). Both
    authorities share `DurableComponent` (installed entry in a rank-7 `std` mutex, O(1) holds;
    `last_mutation_ts` set by `apply` for a non-empty slice) and `write_full_state` (allocate
    first, then `TableFileWriter` over `scan_chunk` at the pin in chunks of `work_batch`).
@@ -1128,7 +1128,7 @@ Clarifications made during implementation (added by implementation commits).
    in debug builds when its apply checks are on.
 4. **Incremental catalog history** lives in `CommitSection::history` (`Arc`, `make_mut` +
    `push` after each DDL's WAL write). `DurableMeta` keeps its catalog maps (the "`CatalogView`
-   over the history" refactor of `nexdb-log` is not needed for the O(DDL) goal; the capture
+   over the history" refactor of `rizzdb-log` is not needed for the O(DDL) goal; the capture
    clones the meta as Phase 10 did). Until 5b the engine seeds the history at open with
    `CatalogHistory::from_meta` (exact for P1's create-only DDL).
 5. **Install** (`EngineInner::write_and_install`): the next manifest is built from the current
@@ -1154,13 +1154,13 @@ Clarifications made during implementation (added by implementation commits).
 
 **Item 5b** (decided by agent judgment (delegated 2026-11-02)):
 
-1. **Driver** (`nexdb_txn::recovery`): `open` runs `plan` → `EngineReplay::open` (every table's
+1. **Driver** (`rizzdb_txn::recovery`): `open` runs `plan` → `EngineReplay::open` (every table's
    authority from its component) → `extend_lease_before_replay` → `replay` (policy
    `EngineConfig::durable.invalid_record`) → `end_replay` → re-persist → `finish` →
    `EngineInner::from_parts`. `Durable::open` and `Opened` are gone (`Opened::state` with them);
    `MirroredDurable::open` calls the full-state driver directly and gains `checkpointer()` and
-   `into_parts()` for `nexdb-log`'s tests. `Engine::recovery_report()` exposes the report;
-   `nexdb_txn` re-exports `InvalidRecordPolicy` and `Truncation`.
+   `into_parts()` for `rizzdb-log`'s tests. `Engine::recovery_report()` exposes the report;
+   `rizzdb_txn` re-exports `InvalidRecordPolicy` and `Truncation`.
 2. **One row-rule implementation:** `recovery::RowLookup` (`def`, `live` → `OwnedPrev`,
    `key_taken`, `supports_updates`) and `validate_commit_rows` are used by
    `DurableState::validate`, `FullStateTarget` and `EngineReplay`, so the engine's verdicts are
@@ -1197,8 +1197,8 @@ Clarifications made during implementation (added by implementation commits).
 **Item 6** (decided by agent judgment (delegated 2026-11-02)):
 
 1. **Where the campaign lives.** The log-level matrix, stop-before, lease and upgrade crash tests
-   of item 4 (`nexdb-log/tests/recovery_v2.rs`) and the checkpointer crash tests of item 3 were
-   already complete; item 6 extends the **engine-level** tests (`nexdb-txn/tests/recovery_v2.rs`,
+   of item 4 (`rizzdb-log/tests/recovery_v2.rs`) and the checkpointer crash tests of item 3 were
+   already complete; item 6 extends the **engine-level** tests (`rizzdb-txn/tests/recovery_v2.rs`,
    `checkpoint.rs`, `carry_forward.rs`) and the bench crash loop rather than duplicating them.
 2. **"Second recovery" means the next recovery that writes a manifest** (item 4, note 8): a
    recovery that writes none deletes nothing. Every engine crash-at-every-operation test
@@ -1229,9 +1229,9 @@ Commands and logs on `main`; harness HEADs as stated (`git rev-parse HEAD` recor
 
 | Run | HEAD | Result |
 | --- | --- | --- |
-| Crash loop `nexdb-experiment crash --iterations 20 --seed S`, `release-checked`, 20 000 rows, projection and index checked after every recovery, content equality after every checkpoint and re-persist | c534025 | **20/20 for each of seeds 1–10** (200 recoveries): 191 at the last acknowledged commit, 9 including the in-flight one; 6 997–10 593 commits, 11–31 checkpoints and 700–2 008 interleaved commits per seed; every recovery re-persisted (`repersists` 20). About 3 s per run |
-| Process-kill `process_kill_keeps_acknowledged_commits` (20 `SIGKILL`s on `StdVfs`, projection and index checked) | c534025 | **20/20**, debug and `--release`, default seed and `NEXDB_SEED` 1, 2, 3; 1.6–1.9 s per run |
-| Correctness `nexdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000`, `release-checked`, shadow validator | e5cf868 (later commits change recovery and test harnesses only; this run never reopens) | 1 165 892 commits, 5 200 292 rows written, 19 checkpoints, 31 conflicts; shadow oracle 19 861 observations, **0 divergences**, exit 0; 0 `fetch_fallbacks`; forced column executions 8 050 answered, 0 refused; index 5 947 answered, 65 refused during the 9 requested rebuilds (as Phase 11). RSS 2 253 MiB (63 s) → 2 859 MiB (544 s), max 3 093 MiB: the Phase 11 trend, unchanged |
+| Crash loop `rizzdb-experiment crash --iterations 20 --seed S`, `release-checked`, 20 000 rows, projection and index checked after every recovery, content equality after every checkpoint and re-persist | c534025 | **20/20 for each of seeds 1–10** (200 recoveries): 191 at the last acknowledged commit, 9 including the in-flight one; 6 997–10 593 commits, 11–31 checkpoints and 700–2 008 interleaved commits per seed; every recovery re-persisted (`repersists` 20). About 3 s per run |
+| Process-kill `process_kill_keeps_acknowledged_commits` (20 `SIGKILL`s on `StdVfs`, projection and index checked) | c534025 | **20/20**, debug and `--release`, default seed and `RIZZDB_SEED` 1, 2, 3; 1.6–1.9 s per run |
+| Correctness `rizzdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000`, `release-checked`, shadow validator | e5cf868 (later commits change recovery and test harnesses only; this run never reopens) | 1 165 892 commits, 5 200 292 rows written, 19 checkpoints, 31 conflicts; shadow oracle 19 861 observations, **0 divergences**, exit 0; 0 `fetch_fallbacks`; forced column executions 8 050 answered, 0 refused; index 5 947 answered, 65 refused during the 9 requested rebuilds (as Phase 11). RSS 2 253 MiB (63 s) → 2 859 MiB (544 s), max 3 093 MiB: the Phase 11 trend, unchanged |
 | Full suite and DoD (`cargo nextest run --workspace` and the rest of the definition of done) | c534025 | 553 tests pass (76–103 s; the slower run shared the machine with the correctness run) |
 
 Crash-point coverage of the engine-level campaign (debug, single run):
@@ -1269,7 +1269,7 @@ The hand check "content equality fails with the checkpoint pin dropped" was done
 | spec | agent review 1 | 13a-6 (medium) recovery allocations could collide with orphans on disk before a durable lease covers them | Re-persist first installs a lease-extension manifest above the highest id on disk |
 | spec | agent review 1 | 13a-7 (medium) the same recovery's cleanup could delete manifests numbered above the chosen one | `kept_manifests` fixed at plan time, never deleted by this process; ADR 0012 unchanged |
 | spec | agent review 1 | 13a-8 (medium) `allocate` (a manifest write) could run under a store or authority lock | Rule and lock-order edge stated; debug lock-rank assertion in the timed helpers |
-| spec | agent review 1 | 13a-9 (medium) the recovery matrix needs fixtures with components at different points | Test-only `FixtureBuilder` (`nexdb-log::testing`), named in items 4 and 6 |
+| spec | agent review 1 | 13a-9 (medium) the recovery matrix needs fixtures with components at different points | Test-only `FixtureBuilder` (`rizzdb-log::testing`), named in items 4 and 6 |
 | spec | agent review 1 | 13a-10 (low) catalog history rebuilt from `DurableMeta` at each checkpoint | Kept incrementally in the commit section (`Arc<CatalogHistory>`, pushed per DDL); `CatalogView` over it |
 | spec | agent review 2 | 13a-2.1 (high) the lease extension on the upgrade path durably writes a format 2 manifest whose synthesized entries have no files | No extension on the upgrade path (the synthesized `next_file_id` is already above disk); `FullStateEntry::file` is `Option` only in memory, `encode` refuses `None`, decode rule: every system and full-state entry has a `FileRef` with id ≥ 1; tests |
 | spec | agent review 2 | 13a-2.2 (partial, old 5) a failed install whose manifest removal fails retired the attempt's files | Not retired; deletions suspended until a later install succeeds; test |

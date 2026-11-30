@@ -22,7 +22,7 @@ listed here for the spend.
   changed only `colscan.rs` and the decode and check code of `encoding.rs` under the engine
   crates. `p2-wa` was not launched.
 - **Statistics:** "median" is the median of the three runs; ratio gates are taken within a run,
-  then the median (decision 3). NexDB warm is the bench's median of 5 warm runs; DuckDB warm is
+  then the median (decision 3). RizzDB warm is the bench's median of 5 warm runs; DuckDB warm is
   the median of the three rounds of `== warm threads=1 (3 rounds)` (decision 6).
 
 ## Headline
@@ -95,7 +95,7 @@ is the closest gate of P2 (4.35 × in run 2; Phase 20: 4.74 ×).
 
 ## Criterion 4 — analytics against DuckDB 1.1.3, one thread
 
-| Size | Run | NexDB Q1 / Q2 / Q3 ms | DuckDB Q1 / Q2 / Q3 ms | Q2 × | Q3 × |
+| Size | Run | RizzDB Q1 / Q2 / Q3 ms | DuckDB Q1 / Q2 / Q3 ms | Q2 × | Q3 × |
 | --- | --- | --- | --- | --- | --- |
 | 10 M | 1 | 58.3 / 98.5 / 75.7 | 9 / 36 / 32 | 2.74 | 2.37 |
 | 10 M | 2 | 59.6 / 99.7 / 76.0 | 10 / 36 / 32 | 2.77 | 2.38 |
@@ -107,7 +107,7 @@ is the closest gate of P2 (4.35 × in run 2; Phase 20: 4.74 ×).
 Results equal DuckDB's in all six crosschecks (`crosscheck.txt`, `crosscheck-50m.txt`).
 
 **DuckDB's resolution (decision 6, reported only).** DuckDB prints whole milliseconds, so each
-ratio has a band NexDB ÷ (d ± 0.5 ms). The widest bands are at 10 M, where d is smallest: Q2's
+ratio has a band RizzDB ÷ (d ± 0.5 ms). The widest bands are at 10 M, where d is smallest: Q2's
 median run (2) is 2.73–2.81 ×, Q2's worst run (3, d = 35) is 2.82–2.91 ×, Q3 is 2.33–2.41 × in
 every run. At 50 M the bands are under ± 0.01 ×. Every band is below 3 ×.
 
@@ -118,7 +118,7 @@ every run. At 50 M the bands are under ± 0.01 ×. Every band is below 3 ×.
 
 DuckDB's CPU time matches its wall time on Q2 and Q3, so its figures are single-thread compute.
 The extra rounds' means are ≈ 1–5 % slower than the gated medians on Q2 and Q3 (their first
-round includes a slower Q1), so the gated reading is the stricter one for NexDB.
+round includes a slower Q1), so the gated reading is the stricter one for RizzDB.
 
 **Q3 after 27a/2.** Q3 is 2.37 × at 10 M against 3.14 × in `p25b-post-1..3` and 3.16 × in
 `p27-profile-1`; 27a/1's prediction was 2.40 × and `p27-q3check-1` measured 2.41 × (notes 1, 2).
@@ -143,7 +143,7 @@ code these runs exercise (the write, checkpoint, compaction and `gc()` paths) is
   `builds` 0 in every run.
 - **P1 8, correctness** (600 s). 1 026, 986 and 940 observations checked by the shadow oracle,
   0 divergences, 0 maintenance panics.
-- **P1 2, larger than memory** (`nexdb-memory larger-than-memory --budget-mib 64 --seconds
+- **P1 2, larger than memory** (`rizzdb-memory larger-than-memory --budget-mib 64 --seconds
   300`, NVMe; decision 16's proxy for "order tables with secondary indexes"). Verdict `within
   bounds` and full verification in all six runs. Heap: 0 violations of 352, 355, 354 samples
   (LSM, `--representations --ordered`) and of 432, 686, 743 (column, `--ordered`). Metadata

@@ -49,7 +49,7 @@ Each item: the defect, the failing test, the fix. Paths are as of `03e8871`.
 
 ### Data safety
 
-**Item 2 — `create` deletes foreign files** (`nexdb-log` `checkpoint.rs` `bootstrap`).
+**Item 2 — `create` deletes foreign files** (`rizzdb-log` `checkpoint.rs` `bootstrap`).
 Everything `holds_data` does not recognise is removed as a leftover.
 *Test:* a directory with `notes.txt`; `bootstrap` (and `Engine::create`) must fail and the
 file must remain, byte for byte. A second case: each leftover shape an interrupted `create`
@@ -59,7 +59,7 @@ one case per shape).
 id ≤ 1, a manifest name, `checkpoint_name(0)`, a segment name without data, a spare, and
 the temporary name of each where the writer uses one (the implementer lists the writers'
 names from the code; each has a test case). Any
-other name: `Error::DirectoryNotEmpty { name }` (new variant in `nexdb-core`), returned
+other name: `Error::DirectoryNotEmpty { name }` (new variant in `rizzdb-core`), returned
 before anything is removed.
 
 **Item 3 — no parent-directory fsync** (`StdVfs::new`). A created database directory can
@@ -71,7 +71,7 @@ none when the directory exists.
 *Fix:* `StdVfs::new` calls it with `File::open(parent)?.sync_all()`. A sync error fails
 `new`. `backup.rs`'s comment and `Engine::create`'s doc say the engine does it.
 
-**Item 4 — torn-tail safety rests on a caller convention** (`nexdb-log` `recovery.rs`
+**Item 4 — torn-tail safety rests on a caller convention** (`rizzdb-log` `recovery.rs`
 `finish`). After a torn tail the caller must persist a manifest that covers the replay
 before `finish` creates the next segment; only the truncation case checks it.
 Both callers already persist whenever `torn_tail` is set, also with nothing replayed
@@ -96,14 +96,14 @@ nothing else. The doc comment says a failed backup may then leave a complete bac
 ### Wrong results and panics
 
 **Item 6 — a retained `Plan` reads the wrong column after drop and re-add**
-(`nexdb-query` `exec.rs` `run_counted`).
+(`rizzdb-query` `exec.rs` `run_counted`).
 *Test:* the review's reproduction in `tests/query.rs`: plan, drop `payload`, add `payload`
 with a default, run the old plan in a new transaction. Today: `[[Null]]`.
 *Fix:* `run_counted` compares the reader's `TableDef` with `plan.def` and returns the
 existing `Error::SchemaChanged { table }` on any difference. One `TableDef` comparison per
 run; a rename also invalidates a plan.
 
-**Item 7 — `Decimal` precision above 18 panics** (`nexdb-core` `types.rs`). Engine paths
+**Item 7 — `Decimal` precision above 18 panics** (`rizzdb-core` `types.rs`). Engine paths
 validate; public pure functions index `POW10` out of bounds.
 *Test:* `DataType::Decimal { precision: 19, scale: 0 }` through `admits`, `i64_range`,
 `Key::encode_typed`: no panic.
@@ -111,7 +111,7 @@ validate; public pure functions index `POW10` out of bounds.
 type; `encode_typed` returns its existing type error.
 
 **Item 8 — `IndexDef::bitmap_positions` panics on an ordered index** (`schema.rs`).
-*Test:* an ordered `IndexDef`: `bitmap_positions()` is `&[]`; `nexdb_query::BitmapCond`
+*Test:* an ordered `IndexDef`: `bitmap_positions()` is `&[]`; `rizzdb_query::BitmapCond`
 built over it fails planning with an error, not a panic.
 *Fix:* `&[]`, as `ordered_columns` does for a bitmap index. `bitmap_column` returns
 `Option<&BitmapColumn>`; its guarded callers `expect` with the guard's reason.
@@ -145,7 +145,7 @@ the backoff no checkpoint may run while the WAL appended since is below the thre
 it (`checkpoint_holding_run`). Same rank as `checkpoint()`, after the close gate as today.
 
 **Item 12 — one large commit bypasses the attach work bound** (`handover.rs` `try_attach`;
-**after 29c**, where it moves to `nexdb-index`). With N or fewer records queued, the
+**after 29c**, where it moves to `rizzdb-index`). With N or fewer records queued, the
 mutation cap `4 × N` is never checked, and no counter records the work.
 *Test:* `work_batch: 3`; `before_attach` commits one record of 13 mutations. Today: attached
 under the section, no counter shows 13. Expected: not applied under the section.
@@ -287,7 +287,7 @@ commit holds its test; the log shows the test failing on the parent.
 
 | # | Item | Triage line | Est. prod / test | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `ultra` review of `0766432` (done: no defect; log). Its test-adequacy findings: the reviewer's three tests (fused check abandoned after a gap; a G7 and a G12 violation at a dropped value; structural chunks at all widths) join `encoding/tests.rs`, each shown to kill its mutant (M13, M16, M21); a colscan case for a slice after a tombstone on the select path; the three `proptest!` blocks take `nexdb_seed::proptest_config()`; the docs name `select_i64` and the real condition of the select path; one of the two equivalent guards goes | 34 | 2 / 150 | — | Reviewed | `ce5bc28` |
+| 1 | `ultra` review of `0766432` (done: no defect; log). Its test-adequacy findings: the reviewer's three tests (fused check abandoned after a gap; a G7 and a G12 violation at a dropped value; structural chunks at all widths) join `encoding/tests.rs`, each shown to kill its mutant (M13, M16, M21); a colscan case for a slice after a tombstone on the select path; the three `proptest!` blocks take `rizzdb_seed::proptest_config()`; the docs name `select_i64` and the real condition of the select path; one of the two equivalent guards goes | 34 | 2 / 150 | — | Reviewed | `ce5bc28` |
 | 2 | `create` and foreign files | 20 | 20 / 40 | — | Reviewed | `c268f22` |
 | 3 | Parent-directory fsync | 29 | 15 / 25 | — | Reviewed | `03d7648`, `86e5e70`, `9dbc373`, `8610575` |
 | 4 | Torn tail checked in `finish` | 30 | 5 / 30 | — | Reviewed | `fc3a26a` |

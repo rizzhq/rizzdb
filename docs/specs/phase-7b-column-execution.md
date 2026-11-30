@@ -27,7 +27,7 @@ Exit criteria:
 2. Only the columns a query needs are decoded.
 3. `GROUP BY` on a single `Int64` or `Text` column, and `COUNT`/`SUM`/`AVG`, run without a
    per-row `Value` or `Vec<Value>` key, on both the row and the column path (structurally:
-   the typed grouping functions in `nexdb-query::kernels` read typed slices only).
+   the typed grouping functions in `rizzdb-query::kernels` read typed slices only).
 4. Results are unchanged: every existing differential, property and stress test passes
    unmodified in what it asserts (column results equal row-store results, `RowId` order,
    NULL semantics, float sums in `RowId` order).
@@ -57,7 +57,7 @@ Arrow. A dictionary variant (Arrow's `DictionaryArray`) is a new member of that 
 decision, so no new ADR; a dated amendment note in ADR 0009 records that `Text` now has two
 physical forms and that `Column` equality is logical. The ADR's consequences are unchanged.
 
-### Batch columns (`nexdb-core::batch`)
+### Batch columns (`rizzdb-core::batch`)
 
 ```rust
 pub enum ColumnVec {
@@ -87,7 +87,7 @@ pub struct Dict {
   slot; for `Dict` sources into a `Dict` target with the same `dict` it copies the code,
   otherwise it falls back to `push(&get(i))`).
 
-### Segment access (`nexdb-column::segment`)
+### Segment access (`rizzdb-column::segment`)
 
 - The text dictionary is stored as `Arc<[Arc<str>]>`.
 - `Segment::position(id: RowId) -> Option<usize>`: binary search in `row_ids`.
@@ -108,7 +108,7 @@ pub struct Dict {
   sorted dictionary by two binary searches; other types compare `Value`s.
 - `Segment::value` and `Segment::row` stay (tests, builds).
 
-### Merge scan (`nexdb-column::delta`)
+### Merge scan (`rizzdb-column::delta`)
 
 ```rust
 pub type Overlay = BTreeMap<RowId, Option<Vec<Value>>>;   // projected; None = removed
@@ -144,7 +144,7 @@ The result equals today's merge scan followed by today's overlay, by constructio
 output iff its newest visible version (overlay, then delta in `(T0, ts]`, then segment) exists
 and passes the filter.
 
-### Transaction API (`nexdb-txn`)
+### Transaction API (`rizzdb-txn`)
 
 - `Txn::scan_projection_columns(p, columns: &[ColumnId], filter)` and the same on `ReadTxn`:
   returns a `Batch` with exactly `columns` in the given order (a repeated id is returned twice;
@@ -158,7 +158,7 @@ and passes the filter.
   held for the merge scan, as today.
 - `scan_projected` (the row-store reference) is unchanged.
 
-### Query execution (`nexdb-query`)
+### Query execution (`rizzdb-query`)
 
 - `Reader` gains `scan_projection_columns`; the `Column` scan asks for `plan.needed` only.
 - Row-path batches: `rows_to_batch` keeps its sort by `RowId` (range scans return key order,
@@ -186,20 +186,20 @@ taken.
 
 ## Test plan
 
-- `nexdb-core`: `Dict` push/get round trip with NULLs and extras; logical `Column` equality
+- `rizzdb-core`: `Dict` push/get round trip with NULLs and extras; logical `Column` equality
   (`Dict` vs `Text`); `push_from` across variants.
-- `nexdb-column`: property test — for random segments (all five types, NULLs, block sizes 1, 4,
+- `rizzdb-column`: property test — for random segments (all five types, NULLs, block sizes 1, 4,
   1024), random delta chains, random overlays, random snapshots, random column subsets and
   random filters, `merge_scan` equals a reference computed row by row from `Segment::row`,
   the delta chains and the overlay (the current algorithm, kept as a test oracle). The existing
   merge tests are kept, adapted to the new signature.
-- `nexdb-txn`: the existing projection, differential and stress tests (column path equals the
+- `rizzdb-txn`: the existing projection, differential and stress tests (column path equals the
   row-store path, with and without write sets, across compactions) pass unchanged; new tests
   for `scan_projection_columns` (subset, order, unknown column).
-- `nexdb-query`: the differential test against the reference evaluator passes unchanged; new
+- `rizzdb-query`: the differential test against the reference evaluator passes unchanged; new
   unit tests for typed grouping (NULL group, `Dict` extras equal to dictionary strings via the
   delta path, `Int64` and `Text` keys, MIN/MAX with grouping).
-- Measurement: V1 re-run (`nexdb-experiment v1`) with both micro-measurements, V3 re-run (its
+- Measurement: V1 re-run (`rizzdb-experiment v1`) with both micro-measurements, V3 re-run (its
   column side changes), the 10-minute correctness run with the automatic path.
 
 ## Open questions
@@ -219,8 +219,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Dict` batch column, segment block decoding, block-wise merge scan with overlay and column subsets, txn and reader API | Exit criteria 1, 2, 4; `nexdb-core`, `nexdb-column`, `nexdb-txn` tests | — | Reviewed | a719b96 |
-| 2 | Typed grouping and row-path batch construction | Exit criteria 3, 4; `nexdb-query` tests | 1 | Reviewed | a719b96 |
+| 1 | `Dict` batch column, segment block decoding, block-wise merge scan with overlay and column subsets, txn and reader API | Exit criteria 1, 2, 4; `rizzdb-core`, `rizzdb-column`, `rizzdb-txn` tests | — | Reviewed | a719b96 |
+| 2 | Typed grouping and row-path batch construction | Exit criteria 3, 4; `rizzdb-query` tests | 1 | Reviewed | a719b96 |
 | 3 | V1 / V3 / C2 re-runs, results and findings update | Exit criterion 5 | 2 | Implemented | `git log --grep phase-7b/3` |
 
 ## Implementation notes
@@ -265,7 +265,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1–2 | code review | 4 `codes` doc says NULL holds 0 | Fixed: unspecified, check validity |
 | 1–2 | code review | 5 work items not updated | Fixed |
 | 1–2 | code review | 6 statistics under an overlay untested | Fixed: merge property test checks `delta_rows` and `hidden_by_tombstone` |
-| 1–2 | code review | 7 duplicate column ids untested in `nexdb-txn` | Fixed: test added |
+| 1–2 | code review | 7 duplicate column ids untested in `rizzdb-txn` | Fixed: test added |
 | 1–2 | code review | 8 dense/hashed boundary and hasher untested | Fixed: randomized `group` vs `group_values` test plus the exact boundary |
 | 1–2 | code review | 9 spec names `empty_column(c)` | Fixed: `empty_column(c, capacity)` |
 

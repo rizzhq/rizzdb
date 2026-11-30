@@ -14,13 +14,13 @@
 - **Inputs:** 13a; specs of Phases 8–11; [Phase 10 results](../experiments/phase-10-results.md)
   and [Phase 11 results](../experiments/phase-11-results.md) (open items: `Commit` hold maxima of
   15–38 ms in every mode, unattributed; forced follower-registration tail without a fixed cap);
-  `crates/nexdb-column` (delta log), `crates/nexdb-txn` (`authority.rs`, `reference.rs`,
-  `synchronous.rs`, `root.rs`, `lib.rs`), `crates/nexdb-bench`
+  `crates/rizzdb-column` (delta log), `crates/rizzdb-txn` (`authority.rs`, `reference.rs`,
+  `synchronous.rs`, `root.rs`, `lib.rs`), `crates/rizzdb-bench`
 - **Size:** L
 
 ## Goal and exit criteria
 
-The row-primary authority becomes an **LSM tree implemented in NexDB** (ADR 0014): a
+The row-primary authority becomes an **LSM tree implemented in RizzDB** (ADR 0014): a
 synchronous memtable on the Phase 11 delta log, immutable sorted runs with Bloom filters and
 block indexes named in the manifest, leveled compaction in bounded steps, a second LSM for the
 primary key, a decoded-block cache, and flushes that are the table component's checkpoints. The
@@ -37,7 +37,7 @@ than memory.
    (`get`, `get_by_key`, `key_owner`, `scan_chunk` with `max` 1–5, `scan_key_range`,
    `retained_values`) at every covered snapshot is equal, and `retained_bytes` and `live_bytes`
    are equal (below the bucket cap).
-3. **Crash loop 20/20 with LSM tables** (`nexdb-experiment crash --storage lsm`): flushes,
+3. **Crash loop 20/20 with LSM tables** (`rizzdb-experiment crash --storage lsm`): flushes,
    compactions, lease extensions and checkpoints interleaved with commits and GC; and the
    **process-kill test 20/20** with LSM tables on a real directory.
 4. **Crash at every operation.** A `SimVfs` crash at every operation index of a flush, a
@@ -61,7 +61,7 @@ than memory.
    stays within its bound.
 7. **Loom models** of the new publication protocols pass, each with its must-fail check done
    once by hand.
-8. **Latency run with LSM tables** (`nexdb-experiment latency --storage lsm`, the L1 workload,
+8. **Latency run with LSM tables** (`rizzdb-experiment latency --storage lsm`, the L1 workload,
    `SimVfs`, 60 s, three runs): p99.9 hold ≤ 1 ms for every class but `Commit`; single-row
    `commit()` p99 ≤ 5 ms; and the `Commit` hold maxima attributed with the run's own evidence
    (commit-section anatomy, below) and fixed if their cause is engine or `SimVfs` code. **Every
@@ -78,9 +78,9 @@ than memory.
     correctness run shows 0 divergences; a P0 or 13a database opens with its existing tables on the
     reference authority (full-state files) and new tables as LSM tables, and such **mixed
     databases** pass the differential suites and the crash tests. A CI job runs the whole workspace
-    test suite, threaded stress tests included, with tiny LSM settings (`NEXDB_LSM_TINY=1`).
+    test suite, threaded stress tests included, with tiny LSM settings (`RIZZDB_LSM_TINY=1`).
 11. **Write amplification with checkpoints (P1 exit criterion 5; work item 9).** The item 8
-    latency run with LSM tables and its 10-s harness checkpoints (`nexdb-experiment latency
+    latency run with LSM tables and its 10-s harness checkpoints (`rizzdb-experiment latency
     --seconds 600 --storage lsm`, `LsmConfig::standard()`, release, three runs): the
     **debt-inclusive** (WAL + component files + manifests) / logical bytes (the work the window
     left owed added, below) ≤ 10 × the WAL-only figure in every run; item 8's 60-s command re-run
@@ -90,9 +90,9 @@ than memory.
 
 ## Scope
 
-**In:** the `nexdb-lsm` crate (key encoding, run format, Bloom filter with an in-house XXH64,
+**In:** the `rizzdb-lsm` crate (key encoding, run format, Bloom filter with an in-house XXH64,
 block cache, key log, levels, read paths, flush and compaction); delta-log read additions in
-`nexdb-column`; `LsmAuthority` in `nexdb-txn` with its root, writer, freeze, flush-as-checkpoint,
+`rizzdb-column`; `LsmAuthority` in `rizzdb-txn` with its root, writer, freeze, flush-as-checkpoint,
 retained and live bytes; fallible authority reads; storage tasks, write stalls, the flushing
 rule; mixed databases (full-state and LSM tables); `RowStorage` and `LsmConfig`; the checking
 `Vfs`; crash, differential, memory and latency runs; the Phase 11 `Commit`-maxima open item.
@@ -121,7 +121,7 @@ rule; mixed databases (full-state and LSM tables); `RowStorage` and `LsmConfig`;
   trailer CRC, index of last keys, footer with handles and a magic): the run layout, without
   restart points and compression.
 - LevelDB `util/bloom.cc` (double hashing, `k = bits_per_key × ln 2`, `k` stored in the
-  filter): the Bloom filter; NexDB keeps one filter per run, not per 2 KiB of data.
+  filter): the Bloom filter; RizzDB keeps one filter per run, not per 2 KiB of data.
 - LevelDB `db/version_set.cc` (`Finalize` scores, `PickCompaction`, `compact_pointer_`,
   `SetupOtherInputs`, `IsTrivialMove`, `MaxBytesForLevel`) and `db/db_impl.cc`
   (`DoCompactionWork`: drop rules against `smallest_snapshot` and `IsBaseLevelForKey`;
@@ -141,19 +141,19 @@ rule; mixed databases (full-state and LSM tables); `RowStorage` and `LsmConfig`;
 
 | Part | Crate, module | Notes |
 | --- | --- | --- |
-| Key encoding, XXH64, Bloom filter | `nexdb-lsm`: `key.rs`, `hash.rs`, `bloom.rs` | in-house, persisted formats |
-| Run writer and reader, `RunHandle` | `nexdb-lsm`: `run.rs` | format below; per-block CRC |
-| Block cache | `nexdb-lsm`: `cache.rs` | data blocks only |
-| Key log (memtable of the key tree) | `nexdb-lsm`: `keylog.rs` | the delta log's discipline for byte keys |
-| Row memtable | `nexdb-column` delta log (Phase 11) + read additions in `view.rs` | `DeltaWriter` over an empty segment projecting every column |
-| Levels, `Version`, read and merge iterators | `nexdb-lsm`: `version.rs`, `iter.rs` | |
-| Flush and compaction (planning, steps, GC rules) | `nexdb-lsm`: `flush.rs`, `compact.rs` | pure: files in, files out |
-| `LsmAuthority` (root, writer, freeze, durability, retained bytes) | `nexdb-txn`: `lsm.rs` | implements `Authority` |
-| Storage tasks, stalls, checking `Vfs` | `nexdb-txn`: `storage.rs`, `checked_vfs.rs` | |
+| Key encoding, XXH64, Bloom filter | `rizzdb-lsm`: `key.rs`, `hash.rs`, `bloom.rs` | in-house, persisted formats |
+| Run writer and reader, `RunHandle` | `rizzdb-lsm`: `run.rs` | format below; per-block CRC |
+| Block cache | `rizzdb-lsm`: `cache.rs` | data blocks only |
+| Key log (memtable of the key tree) | `rizzdb-lsm`: `keylog.rs` | the delta log's discipline for byte keys |
+| Row memtable | `rizzdb-column` delta log (Phase 11) + read additions in `view.rs` | `DeltaWriter` over an empty segment projecting every column |
+| Levels, `Version`, read and merge iterators | `rizzdb-lsm`: `version.rs`, `iter.rs` | |
+| Flush and compaction (planning, steps, GC rules) | `rizzdb-lsm`: `flush.rs`, `compact.rs` | pure: files in, files out |
+| `LsmAuthority` (root, writer, freeze, durability, retained bytes) | `rizzdb-txn`: `lsm.rs` | implements `Authority` |
+| Storage tasks, stalls, checking `Vfs` | `rizzdb-txn`: `storage.rs`, `checked_vfs.rs` | |
 
-`nexdb-lsm` depends on `nexdb-core`, `nexdb-log` (`Vfs`, codec, `FileId`/`FileRef`/envelope,
-`RetireQueue`) and `nexdb-column` (delta log). It knows no transactions, locks or pins: it reads
-immutable files and memtable roots and writes files; the authority in `nexdb-txn` owns
+`rizzdb-lsm` depends on `rizzdb-core`, `rizzdb-log` (`Vfs`, codec, `FileId`/`FileRef`/envelope,
+`RetireQueue`) and `rizzdb-column` (delta log). It knows no transactions, locks or pins: it reads
+immutable files and memtable roots and writes files; the authority in `rizzdb-txn` owns
 publication and horizons.
 
 Each table has two **trees** in one authority component: the **row tree** (`RowId → row image`,
@@ -171,7 +171,7 @@ entry of `k` at or below `T`" is the first entry at or after the position `(k, T
 | row | `RowId.sequence` as 8 bytes big-endian (partition 0 only) | the row (`put_row` encoding) | every put and delete |
 | key | the primary key, order-preserving (below) | `RowId.sequence` (u64 LE) | insert (put), delete (tombstone, with the key from `Applied::prev`); not at updates (the key is unchanged, `PrimaryKeyChanged` forbids otherwise) |
 
-**Primary-key encoding** (`nexdb_lsm::key::encode_pk`; one table has one PK type, so no type tag
+**Primary-key encoding** (`rizzdb_lsm::key::encode_pk`; one table has one PK type, so no type tag
 is needed): `Int64` → 8 bytes big-endian of `(v as u64) ^ (1 << 63)`; `Bool` → one byte 0 or 1;
 `Text` → its UTF-8 bytes (byte order is code-point order, which is `Value`'s text order, ADR
 0010). Byte comparison of encodings equals `Value` comparison (proptest). PK values are not
@@ -180,10 +180,10 @@ is needed): `Int64` → 8 bytes big-endian of `(v as u64) ^ (1 << 63)`; `Bool` �
 ### Memtable (ADR 0016 structures, single writer)
 
 ```rust
-// nexdb-txn::lsm
+// rizzdb-txn::lsm
 struct MemWriter {
-    rows: nexdb_column::DeltaWriter,     // over Segment::build(no rows, t0 = 0, table types), all columns
-    keys: nexdb_lsm::KeyLogWriter,       // (encoded key, ts, Option<seq>)
+    rows: rizzdb_column::DeltaWriter,     // over Segment::build(no rows, t0 = 0, table types), all columns
+    keys: rizzdb_lsm::KeyLogWriter,       // (encoded key, ts, Option<seq>)
     first_ts: Option<Timestamp>,         // oldest entry (age rule)
 }
 #[derive(Clone)]
@@ -193,7 +193,7 @@ pub(crate) struct Frozen { mem: MemRoot, freeze_ts: Timestamp, next_sequence: u6
 pub(crate) struct LsmRoot {
     mem: MemRoot,
     frozen: Arc<[Arc<Frozen>]>,          // newest first; at most `max_frozen` (2) per table
-    version: Arc<nexdb_lsm::Version>,    // rows and keys levels of `Arc<RunHandle>`
+    version: Arc<rizzdb_lsm::Version>,    // rows and keys levels of `Arc<RunHandle>`
 }
 pub(crate) struct LsmShared {
     root: RootCell<LsmRoot>,             // LockClass::Lsm, O(1) holds
@@ -210,7 +210,7 @@ pub(crate) struct LsmShared {
   of atomics, an overflow dictionary arena for text and an arena for JSON, a `RowId` index of
   sorted runs plus a tail of at most N entries sealed by the writer, tiered run merges installed
   in O(runs). The memtable segment is empty, so every text value is an overflow code (stored once
-  per memtable). Additions in `nexdb-column` (`view.rs`), each a read of the published root:
+  per memtable). Additions in `rizzdb-column` (`view.rs`), each a read of the published root:
   - `newest_at(seq, ts) -> Option<(Timestamp, Option<u32>)>`: the newest entry of `seq` with
     `ts ≤ T`: `None` = no entry, `Some((t, None))` = tombstone, `Some((t, Some(e)))` = entry `e`
     (the tri-state an LSM needs: a tombstone stops the search in older sources);
@@ -220,9 +220,9 @@ pub(crate) struct LsmShared {
     after `after` (a k-way merge of the runs and the sorted copy of the tail, as `merge_scan`
     reads them);
   - `heap_bytes() -> usize` (chunks, arenas, runs, tail; counted against the write buffer).
-- **The key memtable** (`KeyLogWriter`/`KeyLogRoot`, `nexdb-lsm::keylog`) applies the same
+- **The key memtable** (`KeyLogWriter`/`KeyLogRoot`, `rizzdb-lsm::keylog`) applies the same
   discipline to byte keys: set-once chunks of `(Arc<[u8]>, ts, owner: u64 | TOMBSTONE)` (the
-  `SetOnce` and `Arena` types of `nexdb-column` made public), runs sorted by `(key, ts desc)` and
+  `SetOnce` and `Arena` types of `rizzdb-column` made public), runs sorted by `(key, ts desc)` and
   sealed by the writer at N entries, tiered merges with the same `RunMergePolicy`, readers that
   read only below the published length. Reads: `newest_at(key, ts)`, `cursor(from: Bound<&[u8]>)`.
 - **Apply** (commit section, inside the authority apply of Phase 11's step 2, under
@@ -373,7 +373,7 @@ impl Authority for LsmAuthority {
 
 ### Block cache
 
-`nexdb_lsm::BlockCache`: 16 shards, each a `Mutex<Shard>` with `HashMap<(FileId, u64), (Arc<Block>,
+`rizzdb_lsm::BlockCache`: 16 shards, each a `Mutex<Shard>` with `HashMap<(FileId, u64), (Arc<Block>,
 u64 tick)>` and a `BTreeMap<u64, (FileId, u64)>` for LRU order; capacity in bytes (`charge` =
 the decoded block's heap bytes, computed by `Block::decode` from the real sizes, measured against
 real allocations in a unit test within ±50 %), split evenly across shards. `get` and `insert` hold a shard for
@@ -658,7 +658,7 @@ working on both `Vfs` implementations without depending on unlink semantics.
 - **Storage kind in the catalog** (review 13b-3.3): from 13b on, `CatalogChange::CreateTable`
   records the table's storage kind (`TableStorage { Reference, Lsm }`, chosen from
   `EngineConfig::row_storage` at creation) with `kind_version` 2 of the catalog record (Phase 9's
-  scheme; `nexdb-log` codec). A `CreateTable` with `kind_version` 1 (P0 and 13a WALs and system
+  scheme; `rizzdb-log` codec). A `CreateTable` with `kind_version` 1 (P0 and 13a WALs and system
   files) means the reference authority. Replay of a `CreateTable` creates the authority its record
   names, whatever the current configuration, so a table created in a replayed WAL tail keeps its
   kind. The system file stores the records as written, so the kind survives checkpoints. No
@@ -674,7 +674,7 @@ never fail): `get`, `get_by_key`, `key_owner`, `scan_chunk`, `scan` (provided), 
 read guard's leave check (an excluded pin still reports `SnapshotTooOld` first); representation
 builds count an error as a failed attempt (Phase 11 backoff); an index prune pass ends at an error
 (retried next pass); the checkpoint source returns it (the checkpoint fails, nothing installed).
-A read error never poisons the engine. New `nexdb_core::Error` variants:
+A read error never poisons the engine. New `rizzdb_core::Error` variants:
 
 - `StorageCorrupted { file: String, offset: u64, reason: String }`: a run block or meta region
   that fails its CRC or decode, or a key-tree entry without its row. Permanent: the same read fails
@@ -953,7 +953,7 @@ merges that the window's bytes will cause later is not charged. **Start phase** 
 after the setup's settle every run starts with three level-0 runs per tree, so the 600-s runs
 shared one point of the level-0 cycle; the latency run's `--l0-phase K` (K flushing rounds before
 the window) varies it, and the criterion is re-measured with K = 1, 2, 3. The criterion is judged on the
-debt-inclusive figure over 600-s windows (2.5 level-0 cycles per tree), `nexdb-experiment latency
+debt-inclusive figure over 600-s windows (2.5 level-0 cycles per tree), `rizzdb-experiment latency
 --seconds 600 --storage lsm` (the item 8 harness and workload, 10-s harness checkpoints,
 `LsmConfig::standard()`, release), three runs, each **≤ 10 × WAL / logical**. Item 8's 60-s
 command is re-run three times and reported with both figures (its debt-inclusive figure charges
@@ -1004,7 +1004,7 @@ commit section takes `install` only for O(frozen) work.
 
 **What the commit section does for an LSM table:** memtable appends, a seal of ≤ N entries, at
 most one freeze (O(frozen ≤ 2)), one root publication (O(1)) — **no I/O and no reads**. Enforced in
-debug test builds by `CheckedVfs` (`nexdb-txn::checked_vfs`), which wraps the engine's `Vfs` and
+debug test builds by `CheckedVfs` (`rizzdb-txn::checked_vfs`), which wraps the engine's `Vfs` and
 panics on any operation inside the commit section (Phase 10's thread-local flag) on a file whose
 name does not start with `wal-` (the WAL append, sync and rollover are the commit section's only
 I/O by design; ADR 0003). Release builds count such operations in `LsmStats::section_io`
@@ -1046,7 +1046,7 @@ reports no work). Cache shards and the retire queue are untimed leaves.
   (`current` and `durable`), so appending to a 64 MiB WAL segment reallocates and copies up to
   32 MiB inside the WAL append, and a sync extends `durable` the same way; if the anatomy puts the
   maxima in the append or sync and a run with 1 MiB segments removes them, `SimVfs` stores file
-  contents in fixed 64 KiB pages (no whole-file copies), a `nexdb-log` change made in item 2b. Other
+  contents in fixed 64 KiB pages (no whole-file copies), a `rizzdb-log` change made in item 2b. Other
   causes found by the anatomy are fixed if they are engine code, else recorded with their evidence.
 - **Forced follower-registration tail** (projections; Phase 11 measured at most 3 300 entries,
   test bound 20 400): unchanged here. The LSM authority has no generation swaps, followers or
@@ -1083,7 +1083,7 @@ pub struct LsmConfig {                                 // EngineConfig::lsm
 - **Hash:** the Bloom filter is a persisted format, so its hash must never change across
   versions or platforms. `std`'s `DefaultHasher` is explicitly unstable; `xxhash-rust` or
   `twox-hash` would pin a crate for 60 lines of a public, frozen algorithm. XXH64 is implemented
-  in `nexdb-lsm::hash` and tested against the specification's vectors.
+  in `rizzdb-lsm::hash` and tested against the specification's vectors.
 - **Bloom filter:** `bloomfilter` hashes with randomly keyed SipHash (not persistable);
   `fastbloom` does not specify a stable serialized format. The filter is about 150 lines.
 - **Cache:** `lru`/`moka` would work, but the cache needs byte charges, file eviction and loom-free
@@ -1156,10 +1156,10 @@ With work item 9 (agent judgment, delegated 2026-11-02; recorded in the ADR's am
 | `CheckedVfs`: a test-only hook that reads a run in the commit section panics in debug builds; every other test runs with the wrapper | unit + all | 6 |
 | Work bound with LSM tables (flushes, compactions, run merges, a checkpoint, reopen): `max_work ≤ 1 024` for every class but `Commit`; `Lsm` install work ≤ N; freezes O(frozen) | CI | 6 |
 | Loom models 1–4 | loom | 7 |
-| Larger than memory (`nexdb-experiment larger-than-memory --dir <dir> --budget 64MiB`): rows are a deterministic function of `(key, version)`, so the expected row of every read is recomputed (a 16-byte digest per key in a file outside the database for deletions and versions, streamed, not in memory); heap sampled every second; reopen and full verification | manual + nightly | 5 |
+| Larger than memory (`rizzdb-experiment larger-than-memory --dir <dir> --budget 64MiB`): rows are a deterministic function of `(key, version)`, so the expected row of every read is recomputed (a 16-byte digest per key in a file outside the database for deletions and versions, streamed, not in memory); heap sampled every second; reopen and full verification | manual + nightly | 5 |
 | Latency run `--storage lsm` (three runs, commit anatomy) | manual + nightly | 8 |
-| LSM vs reference reads (`nexdb-experiment lsm-reads`): point by key and by `RowId`, `RowId` ranges of 100 and 10 000, key ranges of 100, warm and cold cache | manual | 9 |
-| Existing suites with `RowStorage::Lsm` default; correctness run (10 min); CI job with `NEXDB_LSM_TINY=1` (every `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2) over the whole workspace, threaded stress tests included | existing + CI | 10 |
+| LSM vs reference reads (`rizzdb-experiment lsm-reads`): point by key and by `RowId`, `RowId` ranges of 100 and 10 000, key ranges of 100, warm and cold cache | manual | 9 |
+| Existing suites with `RowStorage::Lsm` default; correctness run (10 min); CI job with `RIZZDB_LSM_TINY=1` (every `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2) over the whole workspace, threaded stress tests included | existing + CI | 10 |
 | Table created after the manifest: freeze it, crash at every operation of the forced checkpoint and its flush; no flush install edits a missing entry | crash | 4 |
 | Replay spill: a long WAL tail spills runs during replay; `StopBefore` on a later bad record leaves the pre-recovery manifest until the re-persist; crash during replay → orphans only | integration + crash | 4 |
 | Mixed database: a P0 fixture and a 13a database opened with `RowStorage::Lsm`, new LSM tables beside the full-state ones; the model differential suite and the reference engine on identical histories; crash at every operation of a checkpoint that writes both kinds; reopen | differential + crash | 1, 4, 10 |
@@ -1192,8 +1192,8 @@ the reopen. Every other harness keeps the validator (Phase 10 rule).
 
 None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 
-1. **New crate `nexdb-lsm`** for files, trees and compaction, free of transactions and locks; the
-   authority adapter in `nexdb-txn`.
+1. **New crate `rizzdb-lsm`** for files, trees and compaction, free of transactions and locks; the
+   authority adapter in `rizzdb-txn`.
 2. **Row memtable = the Phase 11 delta log** over an empty segment (typed values, deduplicated
    text) rather than a map of `Row`s: one structure, already loom-modelled and proven against an
    oracle; four read methods added.
@@ -1290,24 +1290,24 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Fallible authority reads (`Result` on every read method and caller: `txn.rs`, `authority.rs`, `reference.rs`, `columnar.rs`, `handover.rs`, `index.rs`, `projection.rs`, `lib.rs`, query crate adapters), `Error::StorageCorrupted`, `Error::WriteStalled` in `nexdb-core`; `Txn::prepare`'s error paths | Existing tests pass; a test authority that fails a read surfaces the error through `Txn`, a build and an index prune without poisoning | 13a/6 | Reviewed | 8f3f042, b3834e2 |
-| 2 | `nexdb-lsm` crate: `key.rs`, `hash.rs` (XXH64), `bloom.rs`, `run.rs` (writer, reader, `RunHandle` with pinned meta), `Vfs::open_read` on both `Vfs` implementations with the contract test (`nexdb-log` `vfs.rs`, `sim.rs`, `tests/vfs_contract.rs`) | Key, hash, Bloom and run-format rows of the test plan | 13a/1 | Reviewed | db81f75, 6e9220c |
+| 1 | Fallible authority reads (`Result` on every read method and caller: `txn.rs`, `authority.rs`, `reference.rs`, `columnar.rs`, `handover.rs`, `index.rs`, `projection.rs`, `lib.rs`, query crate adapters), `Error::StorageCorrupted`, `Error::WriteStalled` in `rizzdb-core`; `Txn::prepare`'s error paths | Existing tests pass; a test authority that fails a read surfaces the error through `Txn`, a build and an index prune without poisoning | 13a/6 | Reviewed | 8f3f042, b3834e2 |
+| 2 | `rizzdb-lsm` crate: `key.rs`, `hash.rs` (XXH64), `bloom.rs`, `run.rs` (writer, reader, `RunHandle` with pinned meta), `Vfs::open_read` on both `Vfs` implementations with the contract test (`rizzdb-log` `vfs.rs`, `sim.rs`, `tests/vfs_contract.rs`) | Key, hash, Bloom and run-format rows of the test plan | 13a/1 | Reviewed | db81f75, 6e9220c |
 | 2a | Commit-section anatomy (longest hold per window, per pipeline phase) in the commit guard and the latency run; latency runs record the segment size; the `SimVfs` reallocation hypothesis tested with a 1 MiB-segment control run on the reference authority | The Phase 11 `Commit` maxima attributed with evidence (or the hypothesis rejected with it), recorded in the results draft | 13a/6 | Reviewed | 2798e1d, faa54dd, 9acf2d8 (docs); review a483104, a4b28bf, docs commit "Phase 13b items 2a, 2b and 8 reviewed" |
 | 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Reviewed | 07587dd, 9acf2d8 (docs); review a483104, docs commit "Phase 13b items 2a, 2b and 8 reviewed" |
-| 3 | `nexdb-lsm` `cache.rs` (block cache) and `keylog.rs`; `nexdb-column` delta-log additions (`newest_at`, `values`, `versions_of`, `cursor`, `heap_bytes`; `SetOnce`/`Arena` public) | Cache, delta-log and key-log rows | 13a/1 | Reviewed | e87ac31..04a4f25, 6e9220c |
-| 4 | `nexdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Reviewed | 269b1d1, be12169 |
-| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted; `AddL0Runs` skips runs the entry already names and keeps `live_bytes`/`next_sequence` at `ts <` the entry's `replay_from`); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass; the dirty rule (`needs_write`, frozen, uninstalled; an empty entry-less table is dirty) and the **lost-run scenario** through the test hooks (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, checkpoint C2 with T otherwise clean returns `AddL0Runs { [R2], ts: C2 }`, reopen after WAL truncation reads R2's rows) | 1, 4 | Reviewed | 8c7c055, 3debe40 |
+| 3 | `rizzdb-lsm` `cache.rs` (block cache) and `keylog.rs`; `rizzdb-column` delta-log additions (`newest_at`, `values`, `versions_of`, `cursor`, `heap_bytes`; `SetOnce`/`Arena` public) | Cache, delta-log and key-log rows | 13a/1 | Reviewed | e87ac31..04a4f25, 6e9220c |
+| 4 | `rizzdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Reviewed | 269b1d1, be12169 |
+| 5 | `LsmAuthority` (`rizzdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`rizzdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted; `AddL0Runs` skips runs the entry already names and keeps `live_bytes`/`next_sequence` at `ts <` the entry's `replay_from`); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass; the dirty rule (`needs_write`, frozen, uninstalled; an empty entry-less table is dirty) and the **lost-run scenario** through the test hooks (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, checkpoint C2 with T otherwise clean returns `AddL0Runs { [R2], ts: C2 }`, reopen after WAL truncation reads R2's rows) | 1, 4 | Reviewed | 8c7c055, 3debe40 |
 | 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Reviewed | 2604807, 904b1f2 |
-| 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Reviewed | fbe7f31..f9e8ca3, 096d184 |
+| 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `RIZZDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Reviewed | fbe7f31..f9e8ca3, 096d184 |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Reviewed | 82769b9..a8f29d2, c572656 (docs), 9921ee8; review f1385e8, a4b28bf, 4a136c0, docs commit "Phase 13b items 2a, 2b and 8 reviewed" |
-| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `Frozen::freeze_wal`, `replay_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`/`installed`, the engine's carry-forward, `Engine::checkpoint_flushing`), rule B (`Picker::pick_with`, the authority's traffic flag); the harness's debt-inclusive figure (`Picker::level0`, `lsm_drain_level0`); `lsm-reads` and the post-load checkpoint (V4 memory run; the 4× run has none) flushing; tests adjusted where they relied on checkpoint flushes (asserting the flushes); re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `NEXDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Reviewed | 72f8261..4d4da8b, 2a0787a (docs); review e0d561a..7113fd6, docs commit "Phase 13b item 9 reviewed" |
+| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `Frozen::freeze_wal`, `replay_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`/`installed`, the engine's carry-forward, `Engine::checkpoint_flushing`), rule B (`Picker::pick_with`, the authority's traffic flag); the harness's debt-inclusive figure (`Picker::level0`, `lsm_drain_level0`); `lsm-reads` and the post-load checkpoint (V4 memory run; the 4× run has none) flushing; tests adjusted where they relied on checkpoint flushes (asserting the flushes); re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `RIZZDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Reviewed | 72f8261..4d4da8b, 2a0787a (docs); review e0d561a..7113fd6, docs commit "Phase 13b item 9 reviewed" |
 
-**Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
-and `nexdb-log` `vfs.rs`/`sim.rs`; 3: `nexdb-lsm` `cache`/`keylog` and `nexdb-column`) and need
+**Parallelism.** Items 2 and 3 touch disjoint files (2: `rizzdb-lsm` `key`/`hash`/`bloom`/`run`
+and `rizzdb-log` `vfs.rs`/`sim.rs`; 3: `rizzdb-lsm` `cache`/`keylog` and `rizzdb-column`) and need
 only 13a item 1, so they can run beside 13a items 2–6. Item 2a (anatomy) touches only the commit
-guard (`nexdb-txn` `lib.rs`, `locks.rs`) and the bench's latency run and needs no LSM code; it
+guard (`rizzdb-txn` `lib.rs`, `locks.rs`) and the bench's latency run and needs no LSM code; it
 runs first after 13a, so its finding (a `SimVfs` artifact or not) is known before the LSM
-latency runs. Item 2b touches `sim.rs` after item 2. Item 1 touches `nexdb-txn`, `nexdb-core`
+latency runs. Item 2b touches `sim.rs` after item 2. Item 1 touches `rizzdb-txn`, `rizzdb-core`
 and the query crate's adapters, so it can run beside items 2–4 (not beside 2a: both touch
 `lib.rs`). Items 5–8 are sequential.
 
@@ -1317,7 +1317,7 @@ Clarifications made during implementation (added by implementation commits).
 
 **Item 2** (decided by agent judgment (delegated 2026-11-02)):
 
-1. **`Error::StorageCorrupted { file, offset, reason }` is added to `nexdb-core` with item 2**
+1. **`Error::StorageCorrupted { file, offset, reason }` is added to `rizzdb-core` with item 2**
    (the run reader needs it); item 1 keeps the rest (`WriteStalled`, fallible reads). Every run
    check failure is `StorageCorrupted`, including 13a's `FileRef` checks (length, footer CRC,
    footer id: offset 0 or the footer's), as this spec's "Any failure" says; a missing file is the
@@ -1377,7 +1377,7 @@ Clarifications made during implementation (added by implementation commits).
    loop on `Step::Progress`. An index prune pass ends at a keep-set read error
    (new `IndexStats::prune_read_errors`; the next pass reselects the batch). The checkpoint
    source and `write_full_state` propagate (the checkpoint fails, its files are retired).
-   Recovery's `RowLookup::Error` is `nexdb_core::Error`: a validation read error fails
+   Recovery's `RowLookup::Error` is `rizzdb_core::Error`: a validation read error fails
    `Engine::open` with it whatever the invalid-record policy (13a's outer error). The query
    crate reads only through `Txn`, whose methods already returned `Result`: no change there.
 3. **`Txn::prepare` returns `Result`**: the liveness check (`enter`: excluded or past the
@@ -1434,13 +1434,13 @@ Clarifications made during implementation (added by implementation commits).
    `RunHandle::block(i)` (`read_block` bypasses the cache); the handle's `Drop` evicts its blocks
    by the index's offsets, one shard hold per block. The ±50 % charge check
    (`tests/block_charge.rs`) uses `stats_alloc` as a dev-dependency (already in the workspace
-   through `nexdb-bench`, no new crate): decoded/charge = 1.32 for five-column rows, 0.67 for
+   through `rizzdb-bench`, no new crate): decoded/charge = 1.32 for five-column rows, 0.67 for
    integer keys. (Review of items 2–3: the charge is now the decoded heap bytes computed at
    decode; decoded/charge = 0.98–1.00 for five-column, wide all-NULL, bool and short-text rows
    and for integer and text keys.)
 6. **Loom:** the spec names no key-log model; `loom_key_log_publishes_whole_commits` (a commit
    with a delete-insert pair across an arena chunk and a seal, published through a mutex, is
-   seen whole) is added and runs with `cargo test -p nexdb-lsm --release --lib loom` under
+   seen whole) is added and runs with `cargo test -p rizzdb-lsm --release --lib loom` under
    `--cfg loom`.
 
 **Item 4** (decided by agent judgment (delegated 2026-11-02)):
@@ -1497,7 +1497,7 @@ Clarifications made during implementation (added by implementation commits).
    most one block; finishing a run (its last block and meta region) counts as the step's block,
    and an output split happens at a key boundary before the next key's first entry is read.
    `MergeCursor` takes a linear minimum over its sources (at most a few dozen).
-8. **Tests** (`crates/nexdb-lsm/tests/tree.rs`): the tree-level proptest (both trees, random
+8. **Tests** (`crates/rizzdb-lsm/tests/tree.rs`): the tree-level proptest (both trees, random
    commits including put/tombstone mixes and increasing-key appends, freezes, stepped flushes
    and compactions, horizons; after every install the full source order invariant; at every
    check point reads and three scans at up to eight `T ∈ [H, now]` against the model; the
@@ -1523,7 +1523,7 @@ Clarifications made during implementation (added by implementation commits).
 **Item 5** (decided by agent judgment (delegated 2026-11-02)):
 
 1. **Compaction edit:** a new `ComponentEdit::ApplyLevelEdit { tree, removed, level, added }` in
-   `nexdb-log` (pure entry logic); `nexdb-lsm`'s `LevelEdit::is_current`, with its deep
+   `rizzdb-log` (pure entry logic); `rizzdb-lsm`'s `LevelEdit::is_current`, with its deep
    fingerprint, is checked first under the same manifest mutex.
 2. **The storage kind is a `TableDef` field** (`TableDef::storage`); catalog `kind_version` 2 is
    written only for LSM tables, so databases without LSM tables stay byte-identical to 13a.
@@ -1543,7 +1543,7 @@ Clarifications made during implementation (added by implementation commits).
    whole log in windows of `2 × max` entries, removing the smallest-delta entries (never two
    adjacent ones nor the newest) instead of always merging the front pair, and `prune` reports
    `more` while it runs, so a GC pass ends with at most `RETAINED_CAP` entries under a stuck
-   horizon. `ComponentEdit::apply` checks the shape `nexdb_lsm::Levels` builds (level 0
+   horizon. `ComponentEdit::apply` checks the shape `rizzdb_lsm::Levels` builds (level 0
    strictly ordered by timestamps, no run named twice) before an install; an `AddL0Runs`
    below the entry's `replay_from` drops its runs at or below it as covered (a flush install
    named them, a compaction may have removed them since). Replay checks the id lease before
@@ -1552,7 +1552,7 @@ Clarifications made during implementation (added by implementation commits).
 
 **Item 6** (decided by agent judgment (delegated 2026-11-02)):
 
-1. **Storage module** (`nexdb-txn/src/storage.rs`): `StorageProgress` (generation + condvar,
+1. **Storage module** (`rizzdb-txn/src/storage.rs`): `StorageProgress` (generation + condvar,
    bumped by every flush, compaction and freeze install and by a corrupt-tree discovery),
    `LsmStats` (`EngineInner::lsm_stats`: flushes, compactions, run merges, age and budget
    freezes, checkpoint requests and task checkpoints, stalls, timeouts, stall and help time
@@ -1607,12 +1607,12 @@ Clarifications made during implementation (added by implementation commits).
 1. **Default switched:** `RowStorage::Lsm` is the default for new tables. `LsmConfig::standard()`
    holds the spec's defaults, `LsmConfig::tiny()` the tiny settings (memtable 4 KiB, run target
    16 KiB, L0 trigger 2, plus 1 KiB blocks and a 64 KiB L1 so deeper levels occur), and
-   `LsmConfig::default()` is `tiny()` when `NEXDB_LSM_TINY=1` (read once per process,
-   `nexdb_txn::lsm_tiny`; **debug builds only** since the agent code review of item 7, so a
+   `LsmConfig::default()` is `tiny()` when `RIZZDB_LSM_TINY=1` (read once per process,
+   `rizzdb_txn::lsm_tiny`; **debug builds only** since the agent code review of item 7, so a
    release measurement never runs tiny by accident). Tests whose seeds or sizes are tuned to the
    standard settings use `standard()` explicitly (the crash loop's config, the configuration
-   test). The bench (`nexdb-bench` `engine_config`, `commit-disk`) uses
-   `nexdb_bench::workload::bench_lsm()`: `LsmConfig::standard()` unless `nexdb-experiment --lsm
+   test). The bench (`rizzdb-bench` `engine_config`, `commit-disk`) uses
+   `rizzdb_bench::workload::bench_lsm()`: `LsmConfig::standard()` unless `rizzdb-experiment --lsm
    tiny` asks otherwise; every run prints the settings (`lsm config: …`).
 2. **Tests pinned to `RowStorage::Reference`** (they assert the reference authority's physical
    effects or 13a's full-state component, not behavior): `carry_forward.rs` and `checkpoint.rs`
@@ -1655,7 +1655,7 @@ Clarifications made during implementation (added by implementation commits).
    executor now returns a read's error as the operation's result (`OpResult::Failed`) instead of
    unwrapping it: after a crash halt an LSM read of a run fails with `Io` (the reference
    authority read memory), which only crash histories meet.
-4. **Crash loop `--storage lsm`** (`nexdb-experiment crash --storage lsm|reference`, default
+4. **Crash loop `--storage lsm`** (`rizzdb-experiment crash --storage lsm|reference`, default
    reference): tiny settings (memtable 4 KiB, run target 16 KiB, L0 trigger 2), `maintain()` and
    `maintain_storage()` steps between commits (so commits and GC land between flush and
    compaction steps; the checkpoint hook still commits between a checkpoint's tables), stall
@@ -1663,7 +1663,7 @@ Clarifications made during implementation (added by implementation commits).
    `20..20 000` operations (LSM commits do about ten times the operations). **Install content
    check:** after every driver step that installed a manifest (flushes, compactions, lease
    extensions, checkpoints) and at every re-persist, the newest durable manifest of a crash copy is
-   read with `nexdb_txn::testing::manifest_contents` (full-state files; an LSM entry's runs alone,
+   read with `rizzdb_txn::testing::manifest_contents` (full-state files; an LSM entry's runs alone,
    without memtable or WAL, at its `replay_from`, checking also that no run holds an entry above
    it and that the key tree maps exactly the visible rows' keys) and each table equals
    `ShadowValidator::state_at(replay_from)` (the validator keeps per-row version chains from its
@@ -1695,12 +1695,12 @@ Clarifications made during implementation (added by implementation commits).
    `recovery_v2.rs` `p0_database_upgrades_and_mixes_with_new_tables` (its new tables are LSM
    tables now). The work-bound row is item 6's `lsm_holds_are_bounded` (with and without the
    block cache).
-7. **CI:** a job `lsm-tiny` runs `cargo nextest run --workspace` with `NEXDB_LSM_TINY=1`, and the
+7. **CI:** a job `lsm-tiny` runs `cargo nextest run --workspace` with `RIZZDB_LSM_TINY=1`, and the
    definition of done in `AGENTS.md` lists it.
 
 8. **Results** (2026-11-03; `SimVfs`; release builds of `f9e8ca3`, the crash loops at
    `f9e8ca31e8fdf84a1180636a1511b9c4a8e7428e`). Crash loops, seeds 1–10, 20 iterations each, 20 000
-   rows: `nexdb-experiment crash --storage lsm|reference --iterations 20 --seed <s>`. Every run
+   rows: `rizzdb-experiment crash --storage lsm|reference --iterations 20 --seed <s>`. Every run
    recovered 20/20, with every content check equal (columns: recoveries at `A` / at `A + 1`,
    acknowledged commits, checkpoints before a halt, re-persists, installs whose durable content
    was checked, LSM components compared with `state_at`, flushes / compactions):
@@ -1732,14 +1732,14 @@ Clarifications made during implementation (added by implementation commits).
    reached `A + 1` at this scale (a halt rarely lands in the WAL append among the flush and
    compaction operations); the CI test (`crash_loop_recovers_every_time_with_lsm`, 5 000 rows,
    8 iterations, seed 10) does: 7 at `A`, 1 at `A + 1`. Process kill with LSM
-   (`cargo nextest run -p nexdb-txn --test process_kill
+   (`cargo nextest run -p rizzdb-txn --test process_kill
    process_kill_keeps_acknowledged_commits_with_lsm`, three runs at `f9e8ca3`, random seeds
    2016139139569477977, 2527814409160893086, 7357304002572288515): 20/20 each, 1.9–2.2 s, the
    reopened table holding 4–5 row runs. Correctness run (exit criterion 10, LSM tables by default,
-   standard settings, thread executor): `nexdb-experiment correctness --seconds 600` (1 M rows,
+   standard settings, thread executor): `rizzdb-experiment correctness --seconds 600` (1 M rows,
    commit rate 2 000/s) on the item-7 tree before `fbe7f31` (same engine code; only test hooks
    were added after): 1 181 766 commits, 1 624 shadow-oracle observations, **0 divergences**, 18
-   checkpoints, no maintenance panic. Full definition of done and `NEXDB_LSM_TINY=1 cargo nextest
+   checkpoints, no maintenance panic. Full definition of done and `RIZZDB_LSM_TINY=1 cargo nextest
    run --workspace` at `f9e8ca3`: 640/640 each. Items 6–7 found **no engine bug**; the fixes in
    this item are test harness and test-tuning changes (listed above, and `ae09c72`: the crash
    loop accepted `WriteStalled` from an interleaved commit only after the halt; `f9e8ca3`: an index
@@ -1747,7 +1747,7 @@ Clarifications made during implementation (added by implementation commits).
 9. **Re-runs after the agent code review of item 7** (2026-11-03; release builds of
    `096d1848091a02a7248d2ab733c75892a9260a1b`, the final code: only this documentation commit
    follows; `SimVfs`). Crash loops
-   `nexdb-experiment crash --storage lsm --iterations 20 --seed <s>`, seeds 1–10, 20 000 rows,
+   `rizzdb-experiment crash --storage lsm --iterations 20 --seed <s>`, seeds 1–10, 20 000 rows,
    with M1's halt-only error acceptance: every seed recovered 20/20 (all at `A`), every content
    check equal, no install check that compared nothing (`installs_not_compared` 0), 32–50 s each (the
    `lsm config` line these runs print is the bench default; the crash loop uses its own tiny
@@ -1771,9 +1771,9 @@ Clarifications made during implementation (added by implementation commits).
 
    Correctness run (exit criterion 10; LSM tables by default, `lsm config` printed: the standard
    settings; thread executor; run beside the crash loops on a 10-core machine):
-   `nexdb-experiment correctness --seconds 600` (1 M rows, commit rate 2 000/s): 1 166 595
+   `rizzdb-experiment correctness --seconds 600` (1 M rows, commit rate 2 000/s): 1 166 595
    commits, 1 719 shadow-oracle observations, **0 divergences**, 17 checkpoints, no maintenance
-   panic. Definition of done incl. `NEXDB_LSM_TINY=1 cargo nextest run --workspace` at `096d184`:
+   panic. Definition of done incl. `RIZZDB_LSM_TINY=1 cargo nextest run --workspace` at `096d184`:
    649/649 each. The review's fixes changed engine behavior only in the help path (backoff,
    try-locked helper checkpoint), the dead checkpoint task and the retained log's coarsening;
    none of the review's findings was a correctness bug in recovery or reads.
@@ -1781,7 +1781,7 @@ Clarifications made during implementation (added by implementation commits).
 **Items 2a and 2b** (decided by agent judgment (delegated 2026-11-02); results in
 [Phase 13 results](../experiments/phase-13-results.md)):
 
-1. **Anatomy** (`nexdb-txn` `anatomy.rs`, the commit guard): recorded only with lock statistics
+1. **Anatomy** (`rizzdb-txn` `anatomy.rs`, the commit guard): recorded only with lock statistics
    on (a `Recorder` in the guard; one branch per mark otherwise). Phases: `validate`,
    `wal_append`, `wal_sync`, `record` (recent-change table, split from the spec's "publication"),
    `authority`, `sync_apply`, `subscription`, `publication`; each hold also carries its kind
@@ -1814,13 +1814,13 @@ Clarifications made during implementation (added by implementation commits).
    after it); a sync of an append-only file shares new pages and copies the tail's new bytes.
    Failed syncs (lost bytes), crash copies, `read_all` and `overwrite` still copy, as they did.
    `heap_bytes` counts a shared page once. The allocation test needs `stats_alloc` as a
-   dev-dependency of `nexdb-log` (already in the workspace).
+   dev-dependency of `rizzdb-log` (already in the workspace).
 
 **Item 8** (decided by agent judgment (delegated 2026-11-02); results in
 [Phase 13 results](../experiments/phase-13-results.md)):
 
-1. **The 4× run is `nexdb-memory larger-than-memory`**, not `nexdb-experiment`: it needs the
-   counting global allocator (`stats_alloc`), and putting that into `nexdb-experiment` would
+1. **The 4× run is `rizzdb-memory larger-than-memory`**, not `rizzdb-experiment`: it needs the
+   counting global allocator (`stats_alloc`), and putting that into `rizzdb-experiment` would
    add an atomic per allocation to every latency measurement. Its digest file holds 16 bytes
    per key (version with deleted and previously-deleted flags, check value), read and written
    with `pread`/`pwrite`; each key has one writer, which stores the new state before it
@@ -1867,7 +1867,7 @@ Clarifications made during implementation (added by implementation commits).
 8. **Test race fixed:** `lsm_storage.rs`
    `a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks` asserted the table
    still entry-less right after the checkpoint task's panic, but a storage task may already
-   have run the handed-over checkpoint (1 failure in 30 runs with `NEXDB_LSM_TINY=1`, found in
+   have run the handed-over checkpoint (1 failure in 30 runs with `RIZZDB_LSM_TINY=1`, found in
    this item's definition-of-done run); the assertion is removed, the hand-over is still
    asserted (30/30 after the fix).
 
@@ -1925,7 +1925,7 @@ Clarifications made during implementation (added by implementation commits).
    (`traffic` in the harness and the op mix, the termination proptest under traffic then
    without, `under_traffic_level_zero_tombstones_wait_for_the_score`). The recovery row (a bad
    record between a held table's `replay_from` and `checkpoint_ts`) is 13a's rule, already tested
-   at the log level by `nexdb-log` `recovery_v2.rs`
+   at the log level by `rizzdb-log` `recovery_v2.rs`
    `stop_before_cannot_drop_a_record_a_component_holds`; no new path. Hand-checked must-fail:
    the picker ignoring `traffic` fails four `tree.rs` tests; the authority's flag forced off fails
    the authority test; the WAL bound disabled fails the bound, unit and crash tests; the engine
@@ -1980,7 +1980,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | 13b-14 (high) the 4× criterion ignores reopen memory and run metadata | Segment size capped at `max(1 MiB, budget / 16)` with LSM tables (agent's call over streaming frames: keeps 13a's reader); heap bound checked during replay; metadata ceiling `budget / 4` asserted and recorded |
 | spec | agent review 1 | 13b-15 (medium) the narrowing of P1 exit criterion 2 (no representations in the 4× run) is not recorded | Recorded in `docs/p1-plan.md` (Phase 13 note); Phase 14's exit gains a 4× run with one projection and one index |
 | spec | agent review 1 | 13b-16 (medium) help path undocumented and unbounded; compaction steps bounded only by output | Documented on `EngineConfig::executor`; a help call is one flush plus steps to get below `l0_stop`; help-path tail measured; steps bounded by entries read too |
-| spec | agent review 1 | 13b-17 (medium) tiny LSM settings exercised only by selected tests | CI job running the workspace with `NEXDB_LSM_TINY=1`, threaded stress included |
+| spec | agent review 1 | 13b-17 (medium) tiny LSM settings exercised only by selected tests | CI job running the workspace with `RIZZDB_LSM_TINY=1`, threaded stress included |
 | spec | agent review 1 | 13b-18 (medium) automatic conversion at open is irreversible | New tables default to LSM; converting existing full-state and P0 tables is opt-in (`LsmConfig::convert_full_state`); no LSM → full-state export in 13b (agent's call) |
 | spec | agent review 1 | 13b-19 (low-medium) `Txn::prepare`'s new error paths unstated | Stated: stall, corrupt table, help I/O; nothing written, `Io`/`WriteStalled` retryable, no poisoning |
 | spec | agent review 1 | 13b-20 (medium) tests for the findings; acceptance placement; anatomy investigation late | Test rows added; LSM-vs-reference differential in item 5 and flush crash-at-every-op in item 6 acceptance; anatomy and `SimVfs` paging split into early item 2a |
@@ -1998,8 +1998,8 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 3 | 13b-3.2 (medium) storage work could run between `end_replay` and the re-persist install | Tasks, `maintain_storage` and help start only after the re-persist; crash test in that window |
 | spec | agent review 3 | 13b-3.3 (medium) storage kind of tables created in a replayed tail; budget freezes during replay break the lease formula | `CreateTable` `kind_version` 2 records the storage kind (version 1 = reference); budget and age freezes disabled during replay; tests |
 | spec | 13a item 5b review | (low) 13a's `AddL0Runs` creates a missing entry, while `plan`'s `check_entries` and `EngineReplay::open` require entries for exactly the tables of the catalog at `checkpoint_ts` | Resolved (agent judgment, delegated 2026-11-02): `AddL0Runs` edits existing entries only; an entry-less table's first entry is a checkpoint's `Replace(LsmEntry)` at `C ≥ created_at` naming runs with `freeze_ts ≤ C`; later in-memory runs stay uninstalled until the next install names them; `ComponentEdit::apply` changed in item 5; items 5–6 acceptance extended |
-| 2–3 | agent code review | (high) the delta-log and key-log loom models never ran in CI or the definition of done (`.github/workflows/ci.yml:27`, `AGENTS.md:23`: `-p nexdb-txn` only) | Fixed in 6e9220c: the loom step and the DoD command run `cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom` |
-| 3 | agent code review | (high) `RowSet` (`nexdb-column` `log.rs:57-136`) assumed dense sequences: an LSM memtable over an empty segment gets sparse updates of old rows, each first-touched leaf allocated ~24 KiB, so `heap_bytes` (`view.rs:368`) froze memtables after ~700 distinct-leaf updates; the top-array copy was O(max_seq / 1 Mi) in the commit section | Fixed in 6e9220c: a radix tree grown at the top (inner nodes of 16 set-once slots, pages of 256 bits; 2 slots and 64 bits in tests and loom): a new root takes the old one as slot 0, O(1), nothing copied; lookups walk `height` levels (≤ 7 for 2³² rows); memory per touched row ≤ a page (48 B) plus an inner node (400 B) per level, shared by dense rows (~50 B per 256). Publication rule unchanged (every slot on the path set before the root). Test `row_set_heap_follows_rows_touched` (sparse strides 10⁶ and 10⁸: ≤ page + node per level per row, linear in rows); oracle proptests and the loom model (now growing the tree after publication; hand-checked again) pass |
+| 2–3 | agent code review | (high) the delta-log and key-log loom models never ran in CI or the definition of done (`.github/workflows/ci.yml:27`, `AGENTS.md:23`: `-p rizzdb-txn` only) | Fixed in 6e9220c: the loom step and the DoD command run `cargo test -p rizzdb-txn -p rizzdb-column -p rizzdb-lsm --release --lib loom` |
+| 3 | agent code review | (high) `RowSet` (`rizzdb-column` `log.rs:57-136`) assumed dense sequences: an LSM memtable over an empty segment gets sparse updates of old rows, each first-touched leaf allocated ~24 KiB, so `heap_bytes` (`view.rs:368`) froze memtables after ~700 distinct-leaf updates; the top-array copy was O(max_seq / 1 Mi) in the commit section | Fixed in 6e9220c: a radix tree grown at the top (inner nodes of 16 set-once slots, pages of 256 bits; 2 slots and 64 bits in tests and loom): a new root takes the old one as slot 0, O(1), nothing copied; lookups walk `height` levels (≤ 7 for 2³² rows); memory per touched row ≤ a page (48 B) plus an inner node (400 B) per level, shared by dense rows (~50 B per 256). Publication rule unchanged (every slot on the path set before the root). Test `row_set_heap_follows_rows_touched` (sparse strides 10⁶ and 10⁸: ≤ page + node per level per row, linear in rows); oracle proptests and the loom model (now growing the tree after publication; hand-checked again) pass |
 | 3 | agent code review | (medium) block-cache charge = 2 × encoded length (`cache.rs:25`) underestimated wide, NULL, bool and short-text rows ~4× | Fixed in 6e9220c: `Block::decode` computes the charge from the decoded sizes (`Arc<Block>`, key/offset/ts/value arrays, each row's `Arc<[Value]>` and text/JSON `Arc<str>`s); `tests/block_charge.rs` adds wide all-NULL, bool and short-text rows: decoded/charge 0.98–1.00 for all six shapes |
 | 2 | agent code review | (low-medium) open-time checks did not tie the skipping properties to the data (`run.rs:994-1022`) | Fixed in 6e9220c: `read_block(0)` checks its first key is `min_key` (the last key is `max_key` through the index, checked at open); open checks `blocks ≤ entries ≤ blocks × 1 024` and `filter.bits() ≥ distinct_keys`; debug builds check a full scan's entry count against `props.entries`; all `StorageCorrupted`; test `properties_are_tied_to_the_data` with CRC-valid recrafted runs |
 | 3 | agent code review | (low) the key-log loom model (`keylog.rs:629-657`) explored almost nothing | Fixed in 6e9220c: chunks of 2 slots, a root published mid-chunk, an append into the shared chunk after it, then a new chunk and a seal; the reader loads two roots and checks both against the model; hand-checked: fails (unset slot) when a root covering an entry is published before the append |
@@ -2037,7 +2037,7 @@ Clarifications made during implementation (added by implementation commits).
 | 7 | agent code review | M2 (medium) a failing help flush was retried every 10 ms wait slice (`storage.rs` `admit_lsm_write`; `flush_step`/`flush_oldest` skip `retry_at` for helpers) | Fixed in 096d184: after a failed help step the committer helps again only at the failed job's `retry_at` (`LsmAuthority::flush_retry_at` / `compaction_retry_at`), sleeping on `storage_progress` meanwhile; test `a_failing_help_flush_is_retried_only_after_its_backoff` (counts `.run` creations: 1, 2 after 10 ms, still 2 after 20 ms, 3 after 30 ms; hand-checked: fails without the gate) |
 | 7 | agent code review | M3 (medium) `CheckedVfs`'s `sync_dir` test was vacuous (`list()` panicked first with a message matching "the directory") and `LAST_WAL` was never reset | Fixed in 096d184: a per-thread rollover state armed only by a WAL segment's `create` (+ header append) and `sync`, disarmed by `sync_dir` and by any other operation, reset at commit-section entry and exit (`locks::enter`, `SectionGuard::drop`); tests split: `listing_the_directory_in_the_commit_section_is_an_engine_bug` and `a_directory_sync_not_after_a_new_wal_segment_is_an_engine_bug` (distinct messages; the latter passes the rollover's `sync_dir`, then flags one after an old segment's append and sync, so it fails if the rule is removed), plus `the_rollover_state_is_reset_between_sections` |
 | 7 | agent code review | LM1 (low-medium) the helper checkpoint (amendment 12) blocked on the checkpoint-run mutex (self-deadlock when a checkpoint hook's commit helps) and its cost was understated | Fixed in 096d184: `EngineInner::try_checkpoint` try-locks the mutex (skips while a checkpoint runs; the helper waits on progress) and re-checks `uninstalled ≥ l0_stop` under it; spec "Write stall" and ADR 0014 amendment 12 state the cost (a full engine checkpoint, incl. dirty full-state tables of a mixed database); test `a_helping_commit_inside_a_checkpoint_skips_the_helper_checkpoint` (hand-checked: the old call fails the lock-rank assertion, a deadlock in release builds) |
-| 7 | agent code review | L1 (low) `NEXDB_LSM_TINY` was read by `LsmConfig::default()` in release builds, so a measurement could run tiny | Fixed in 096d184, decided by agent judgment (delegated 2026-11-02): the variable applies in debug builds only (`cfg!(debug_assertions)`; the CI `lsm-tiny` job runs debug nextest); the bench uses `bench_lsm()` = `LsmConfig::standard()` unless `nexdb-experiment --lsm tiny`, and every run prints `lsm config: …` |
+| 7 | agent code review | L1 (low) `RIZZDB_LSM_TINY` was read by `LsmConfig::default()` in release builds, so a measurement could run tiny | Fixed in 096d184, decided by agent judgment (delegated 2026-11-02): the variable applies in debug builds only (`cfg!(debug_assertions)`; the CI `lsm-tiny` job runs debug nextest); the bench uses `bench_lsm()` = `LsmConfig::standard()` unless `rizzdb-experiment --lsm tiny`, and every run prints `lsm config: …` |
 | 7 | agent code review | L2 (low) `process_kill.rs` `runs_seen` could come from the parent's replay spills | Fixed in 096d184: the parent counts the row runs named by the child's durable manifest (`manifest_state_without_lsm_rows`) before the reopen |
 | 7 | agent code review | L3 (low) two horizon tests ran on the reference only; no LSM counterpart of the checkpoint/WAL interleaving crash test | Fixed in 096d184: `gc_excludes_expired_read_write_pins_with_lsm`, `read_only_guarantee_then_revocation_over_budget_with_lsm` (only `version_count` gated; retained bytes equal); `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm` (289 operations, 56 interleaved commits, 4 flushes, 21 torn-newer crash points; the halt-free run compares every LSM entry at its replay point) |
 | 7 | agent code review | L4 (low) "at least one flush per history" was asserted only in aggregate; `installs_checked` counted checks that compared nothing | Notes claim fixed in 096d184 (94 of 10 000 histories have no flush; the suite now also asserts ≤ 2 % without one and reports the count); the crash loop counts `installs_checked` only when a table was compared (`installs_not_compared` the rest) and `lsm_components_checked` (now also at checkpoints and re-persists) is the headline metric |
@@ -2115,4 +2115,4 @@ Clarifications made during implementation (added by implementation commits).
   reopen heap 154 MB with 64 MiB segments; the help-path tail for an L0→L1 merge help was not
   measured (insert-only workload).
 - **CI note:** `engine_recovers_after_crash_to_a_model_state` takes 420–480 s under
-  `NEXDB_LSM_TINY=1` on the agent VM; watch the CI timeout.
+  `RIZZDB_LSM_TINY=1` on the agent VM; watch the CI timeout.

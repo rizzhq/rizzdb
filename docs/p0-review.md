@@ -96,17 +96,17 @@ limitation, a torn frame embedding a valid frame).
    review, 2026-11-01): should each semantic boundary (transaction core, each representation,
    query engine, recovery) have a fixed logical interface with two implementations, a naive
    reference that states the intent and an optimized one, both tested through the interface
-   and against each other? P0 already does this informally (`nexdb-model`, `scan_projected`,
+   and against each other? P0 already does this informally (`rizzdb-model`, `scan_projected`,
    `lookup_by_scan`, the reference query evaluator, the shadow oracle). Open points: keep
    interfaces logical rather than physical, compare only answered queries (`NotCovered`), the
    reference must not share logic with the optimized path, maintenance cost, and where a
    second implementation is not worth it (codecs, sync primitives).
 8. **RFC 0001 not drafted**: the next document to write, from the Phase 7 findings and the ADRs.
 9. **Review depth**: Phases 2–7 had agent reviews only; the human review should sample the
-   riskiest code — snapshot coverage and delta merge (`nexdb-txn/src/projection.rs`,
-   `nexdb-column/src/delta.rs`), the index prune and dirty set (`nexdb-txn/src/index.rs`; the
+   riskiest code — snapshot coverage and delta merge (`rizzdb-txn/src/projection.rs`,
+   `rizzdb-column/src/delta.rs`), the index prune and dirty set (`rizzdb-txn/src/index.rs`; the
    Phase 7c spec review found a real exactness bug in the first design) and recovery
-   (`nexdb-log`).
+   (`rizzdb-log`).
 
 ## Review decisions (joint review, 2026-11-02)
 

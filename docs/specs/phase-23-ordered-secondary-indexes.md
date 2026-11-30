@@ -35,9 +35,9 @@ history emulation.
 
 The targets below are fixed in this draft, before the `p23-pre` runs (P2 decision log row 6).
 
-1. **One mechanism (ADR 0029).** `nexdb_lsm::Tree` has the variants `Rows`, `Keys` and
+1. **One mechanism (ADR 0029).** `rizzdb_lsm::Tree` has the variants `Rows`, `Keys` and
    `Index(IndexId)`. Flush, compaction, install, the manifest's `LsmEntry` and the storage view
-   iterate a table's trees. `rg -n 'Tree::Keys' crates/nexdb-txn/src` finds only the
+   iterate a table's trees. `rg -n 'Tree::Keys' crates/rizzdb-txn/src` finds only the
    primary-key read paths (`owner_in`, the key cursor) and tree construction, no flush,
    compaction or install code (the check is listed in item 6a's notes).
 2. **Index keys (ADR 0029 decision 2, ADR 0025's reserved forms).** Proptest over random index
@@ -77,7 +77,7 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
    - **Bounded memory:** the backfill of 1 M rows with a 4 MiB sort buffer holds at most
      **buffer + 8 MiB** of heap above the engine's level measured just before the build
      starts, with the block cache disabled for the measurement (`block_cache: false`), so the
-     cache's fill is not counted (counting allocator, `nexdb-memory`, ADR 0028). This is
+     cache's fill is not counted (counting allocator, `rizzdb-memory`, ADR 0028). This is
      deterministic, and the 8 MiB covers one block per merged chunk and the run writer.
 5. **Drops.** `drop_index` (bitmap and ordered) and `drop_projection`. After them, reads of the
    dropped representation answer `NotCovered` at every snapshot (older snapshots included,
@@ -96,7 +96,7 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
      plan's (property test with ties at the cut, in both directions, and with `ORDER BY`
      covering only some of the remaining columns), and `explain` names `OrderedIndex`.
 7. **Larger than memory** (P2 exit criterion 7 for tables with secondary indexes). The
-   `nexdb-memory` 4× run (`ltm`) with an ordered index built by backfill after the load, and
+   `rizzdb-memory` 4× run (`ltm`) with an ordered index built by backfill after the load, and
    an index reader checked against the digest, stays under its ceiling (`budget + 96 MiB`, as
    Phase 14's run with representations) with 0 samples above. Its verification scans the
    whole index (count equals live keys, every entry's tuple equals the digest's). Run on the
@@ -126,7 +126,7 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
    - **Closed loop:** ops/s ≥ 0.95 × pre. The history p99 ratio and the other operations'
      latencies are reported, not gated.
 9. **Correctness:**
-   - the full definition of done, including loom and `NEXDB_LSM_TINY`;
+   - the full definition of done, including loom and `RIZZDB_LSM_TINY`;
    - the model differential with unique and non-unique, composite, nullable and `Float64`
      indexes, `CreateIndex` / `DropIndex` / `DropProjection` in histories, index reads and
      uniqueness errors, on all three storages;
@@ -199,30 +199,30 @@ storage's absent-key point read and LSM `multi_get` notes of Phase 22 item 12 (u
 
 | Today | Phase 23 | Notes |
 | --- | --- | --- |
-| `IndexDef { id, name, table, column }` (`crates/nexdb-core/src/schema.rs:419`), `validate` (`:432`): one NOT NULL column of an index type | `IndexDef { id, name, table, kind: IndexKind }`, `IndexKind::Bitmap { column }` and `IndexKind::Ordered { columns: Vec<ColumnId>, unique: bool }`; `validate` per kind | Bitmap call sites read `def.bitmap_column()` (mechanical, item 3). Ordered: 1–16 distinct live columns of `DataType::is_ordered_index_type` (key types plus `Float64`), nullable allowed |
-| `CatalogChange::{CreateTable, CreateProjection, CreateIndex, AlterTable}` (`crates/nexdb-log/src/record.rs:116`) | plus `DropIndex { index }`, `DropProjection { projection }`, `IndexReady { index }`; `CreateIndex` encodes the kind | Codec tags in `codec.rs`; payload `FORMAT_VERSION` 4 |
-| `IndexEntry`, `ProjectionEntry { commit_ts, version, def }` (`crates/nexdb-txn/src/catalog.rs:53`), `add_index` (`:150`), `add_projection` (`:176`) | plus `ready: Option<(Timestamp, CatalogVersion)>` (ordered indexes) and `dropped: Option<(Timestamp, CatalogVersion)>`; `indexes_of` / `projections_of` filter by the snapshot's version | Ids stay `len()`-allocated: dropped entries remain |
+| `IndexDef { id, name, table, column }` (`crates/rizzdb-core/src/schema.rs:419`), `validate` (`:432`): one NOT NULL column of an index type | `IndexDef { id, name, table, kind: IndexKind }`, `IndexKind::Bitmap { column }` and `IndexKind::Ordered { columns: Vec<ColumnId>, unique: bool }`; `validate` per kind | Bitmap call sites read `def.bitmap_column()` (mechanical, item 3). Ordered: 1–16 distinct live columns of `DataType::is_ordered_index_type` (key types plus `Float64`), nullable allowed |
+| `CatalogChange::{CreateTable, CreateProjection, CreateIndex, AlterTable}` (`crates/rizzdb-log/src/record.rs:116`) | plus `DropIndex { index }`, `DropProjection { projection }`, `IndexReady { index }`; `CreateIndex` encodes the kind | Codec tags in `codec.rs`; payload `FORMAT_VERSION` 4 |
+| `IndexEntry`, `ProjectionEntry { commit_ts, version, def }` (`crates/rizzdb-txn/src/catalog.rs:53`), `add_index` (`:150`), `add_projection` (`:176`) | plus `ready: Option<(Timestamp, CatalogVersion)>` (ordered indexes) and `dropped: Option<(Timestamp, CatalogVersion)>`; `indexes_of` / `projections_of` filter by the snapshot's version | Ids stay `len()`-allocated: dropped entries remain |
 | `ddl.rs`: `create_index` (`:382`), `create_projection` (`:169`); the `ColumnInUse` check in `alter_table` (`:342`) | plus `create_ordered_index`, `drop_index`, `drop_projection`, and `index_ready` (builder only); `ColumnInUse` ignores dropped representations | All in drained sections (ADR 0023) |
-| `Key::encode_typed(&[DataType], &[Value])` (`crates/nexdb-core/src/key.rs:72`), components of key types only | `IndexKey` encoding over `&[IndexColumn { data_type, nullable }]`: NULL and `Float64` components, `‖ seq`; `decode_index`; `IndexKeyRange` built from an equality prefix and one range (`range.rs:53` pattern) | `Key`'s primary-key forms are unchanged |
-| `ConflictTable.keys: HashMap<TableId, HashMap<Key, Timestamp>>` (`crates/nexdb-txn/src/conflict.rs:32`), `record(.., (TableId, RowId, Key))` | keyed by `(TableId, KeySpace)`, `KeySpace::{Primary, Index(IndexId)}`; `record` takes each write's primary key plus its unique-index tuples taken and freed | `prune_budget` counts recorded entries |
+| `Key::encode_typed(&[DataType], &[Value])` (`crates/rizzdb-core/src/key.rs:72`), components of key types only | `IndexKey` encoding over `&[IndexColumn { data_type, nullable }]`: NULL and `Float64` components, `‖ seq`; `decode_index`; `IndexKeyRange` built from an equality prefix and one range (`range.rs:53` pattern) | `Key`'s primary-key forms are unchanged |
+| `ConflictTable.keys: HashMap<TableId, HashMap<Key, Timestamp>>` (`crates/rizzdb-txn/src/conflict.rs:32`), `record(.., (TableId, RowId, Key))` | keyed by `(TableId, KeySpace)`, `KeySpace::{Primary, Index(IndexId)}`; `record` takes each write's primary key plus its unique-index tuples taken and freed | `prune_budget` counts recorded entries |
 | `Txn::insert_check` (`txn.rs:998`), `update_check` (`:1141`), `update_columns`, `delete_check` (`:1176`), `find_conflict` (`:1186`), `prepare` (`:1399`), the `SchemaChanged` rule (`:1536`), `conflicts.record` (`:1611`) | uniqueness probes per unique index; `Prepared.index_deltas`; key conflicts of taken tuples; the completion-flag rule | See "Write path" |
 | `WriteOp::{Insert, Update, Delete, Patch}` (`txn.rs:24`) and `Prev { len, key }` (`authority.rs:74`): no old values | for tables with ordered indexes, the write set keeps the superseded version's entry key per ordered index, recorded when the write reads that version | No re-read in `prepare` (review round 1, finding 3) |
-| `Applied { mutation, row, prev }` (`crates/nexdb-txn/src/authority.rs:22`) | `Applied::index: &[IndexDelta]` | Built in `prepare`; in replay, from `ResolvedRows` at the record's index set |
+| `Applied { mutation, row, prev }` (`crates/rizzdb-txn/src/authority.rs:22`) | `Applied::index: &[IndexDelta]` | Built in `prepare`; in replay, from `ResolvedRows` at the record's index set |
 | The shape rule (`txn.rs:1536`): `SchemaChanged` when a put's table changed shape after the snapshot, checked only when the catalog version moved | plus the `index_version` rule (ADR 0029 decision 5) in the same place, and the completion-flag rule on every commit (ADR 0030 decision 4) | `Catalog::index_version(version, table)`: the catalog version of the table's latest `CreateIndex` or `DropIndex` of an ordered index at or below `version`, from the index entries (no new `TableDef` entry); `IndexReady` and bitmap DDL do not count |
-| `TableReader` (`crates/nexdb-txn/src/table.rs:125`): `get_by_key`, `key_owner`, `key_range` | plus `index_probe(ts, index, prefix) -> Option<RowId>`, `index_range(ts, index, range, projection) -> ChunkedRead` | Entries in index order; rows through `multi_get` |
+| `TableReader` (`crates/rizzdb-txn/src/table.rs:125`): `get_by_key`, `key_owner`, `key_range` | plus `index_probe(ts, index, prefix) -> Option<RowId>`, `index_range(ts, index, range, projection) -> ChunkedRead` | Entries in index order; rows through `multi_get` |
 | `ApplySink::schema_changed` (`table.rs:325`), `allocate_sequence` (`:294`) | plus `index_added(&IndexDef, &TableDef, ts)`, `index_dropped(IndexId, ts)`, `sequence_allocated() -> bool` (the test-only empty create's O(1) check) | Called in the DDL's drained section, like `schema_changed` |
 | `TableStorage` (`table.rs:521`): flush, compaction, freeze | plus `build_step(index, ..) -> BuildStep`, `complete(index) -> bool` | Driven by the table's storage task; reference tables by a build task |
 | LSM: `MemWriter { rows, keys }` (`lsm.rs:669`), `MemRoot { rows, keys }` (`:678`), `key_mems` (`:733`), `Uninstalled { rows, keys }` (`:743`), `Version::new(rows, keys)` (`:1177`, `:1869`), `apply` (`:2617`) | per-index `KeyLogWriter`/`KeyLogRoot` beside `keys`; `Uninstalled.indexes`; `Version` gains `indexes: Vec<(IndexId, Levels)>`; `apply` appends each `IndexDelta` | Item 6a makes the pair a tree list with no behavior change |
-| `nexdb_lsm::Tree { Rows, Keys }` (`crates/nexdb-lsm/src/run.rs:63`), run header 24 bytes (`:47`), `decode_value` (`:143`) | `Tree::Index(IndexId)` (tag 3); run header 32 bytes with the index id; index trees' Bloom filter over entry prefixes | See "Data formats" |
-| `LsmEntry { .., rows, keys }` (`crates/nexdb-log/src/manifest.rs:204`) | plus `indexes: Vec<IndexTreeEntry { index, state, tree }>` | Manifest v4 |
+| `rizzdb_lsm::Tree { Rows, Keys }` (`crates/rizzdb-lsm/src/run.rs:63`), run header 24 bytes (`:47`), `decode_value` (`:143`) | `Tree::Index(IndexId)` (tag 3); run header 32 bytes with the index id; index trees' Bloom filter over entry prefixes | See "Data formats" |
+| `LsmEntry { .., rows, keys }` (`crates/rizzdb-log/src/manifest.rs:204`) | plus `indexes: Vec<IndexTreeEntry { index, state, tree }>` | Manifest v4 |
 | Reference authority `keys: BTreeMap<Key, BTreeSet<RowId>>` (`reference.rs:49`), `owner` (`:231`) | plus per-index `BTreeMap<Vec<u8>, ()>` of entry keys ever written, read with a visibility check | The oracle; derived from rows at load |
-| `Reader` (`crates/nexdb-query/src/reader.rs`): `index_lookup`, `index_scan` (bitmap) | plus `index_range` (and `try_index_range`) | Overlay in `Txn` |
+| `Reader` (`crates/rizzdb-query/src/reader.rs`): `index_lookup`, `index_scan` (bitmap) | plus `index_range` (and `try_index_range`) | Overlay in `Txn` |
 | `plan.rs`: `Scan::{RowPoint, RowRange, RowFull, Column, Index, ..}` (`:17`), `pk_range` (`:156`) | plus `Scan::OrderedIndex { index, range, keep }`; the index rule after the primary-key rules | See "Planner" |
 | `eshop.rs`: `EMULATIONS` (`:25`), bitmap `orders_customer` (`:568`), `history` (`:793`) | ordered index `(customer, created)`, history as a query, report line | Item 13 |
 
 ### Types and interfaces
 
-#### Index definitions (`crates/nexdb-core/src/schema.rs`)
+#### Index definitions (`crates/rizzdb-core/src/schema.rs`)
 
 ```rust
 pub enum IndexKind {
@@ -242,7 +242,7 @@ the key tree enforces it; review round 1, finding 10). `DataType::is_ordered_ind
 `is_key_type() || self == Float64` (the dispatch point of ADR 0026, `types.rs:511`). `drop_column`
 refuses a column of a live (not dropped) index or projection with `ColumnInUse`, as today.
 
-#### Index keys (`crates/nexdb-core/src/key.rs`, ADR 0029 decision 2)
+#### Index keys (`crates/rizzdb-core/src/key.rs`, ADR 0029 decision 2)
 
 ```rust
 pub struct IndexColumn { pub data_type: DataType, pub nullable: bool }
@@ -270,7 +270,7 @@ prefixes. A range bound never matches NULL: an `Unbounded` lower side on a nulla
 starts at `prefix ‖ 0x01`. `eq` never holds NULL (`= NULL` is unknown, and the planner does not
 push it).
 
-#### Write-path types (`crates/nexdb-txn/src/authority.rs`, `txn.rs`)
+#### Write-path types (`crates/rizzdb-txn/src/authority.rs`, `txn.rs`)
 
 ```rust
 /// One write's change to one ordered index (ADR 0029 decision 5).
@@ -327,7 +327,7 @@ impl Txn<'_> {
 the new reads answer `Unsupported` for a bitmap index. `Reader` gains `index_range`
 (`try_index_range` for the planner, `NotCovered` without waiting).
 
-#### Errors and conflicts (`crates/nexdb-core/src/error.rs`)
+#### Errors and conflicts (`crates/rizzdb-core/src/error.rs`)
 
 - `Error::UniqueViolation { table: TableId, index: IndexId }` (new). `DuplicateKey` stays the
   primary key's.
@@ -357,7 +357,7 @@ is refused with `Unsupported` at open, and nothing is deleted.
   state. An index whose `CreateIndex` is above the entry's `replay_from` may be missing, and
   replay adds it.
 - **Temporary backfill files** (`<id>.run`, origin tag 4 `Backfill`) are never referenced by
-  the manifest. The orphan scan (`crates/nexdb-log/src/files.rs`) deletes them at open.
+  the manifest. The orphan scan (`crates/rizzdb-log/src/files.rs`) deletes them at open.
 - **Reference tables:** full-state `.tbl` checkpoints are unchanged. The reference indexes are
   rebuilt from the rows at load (derived; the oracle need not persist them).
 - **Bitmap index files** (ADR 0022) are unchanged except that `drop_index` retires them.
@@ -432,12 +432,12 @@ Each step does bounded work (ADR 0019):
 4. **Install:** one manifest edit adds the runs as the tree's last level and sets the state to
    `Backfilled`. The temporary files are then deleted. During steps 1–3 the tree's
    compactions stop above the last level and **elide no tombstone**: `at_base`
-   (`crates/nexdb-lsm/src/compact.rs:132`) is treated as false for a `Building` tree, and
+   (`crates/rizzdb-lsm/src/compact.rs:132`) is treated as false for a `Building` tree, and
    `droppable` counts no tombstones for it (review round 1, finding 2). Otherwise a tombstone
    at `c > S` of a tuple the scan saw at `S` could vanish into the reserved, empty last level,
    leaving the backfilled entry visible. The compaction picker also **skips level
    `LEVELS − 2`** of a `Building` tree (review round 2, finding 2): `score()`
-   (`crates/nexdb-lsm/src/compact.rs:114`) would keep choosing it once it is over target,
+   (`crates/rizzdb-lsm/src/compact.rs:114`) would keep choosing it once it is over target,
    but its output level is reserved, so it would be a busy loop. The level grows past its
    target by the write volume of the build, which `index_build_state` reports (bytes above the
    last level), and the first compaction after the install catches up.
@@ -616,7 +616,7 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
 
 ## Test plan
 
-- **Index keys** (`nexdb-core`, exit 2): the order, prefix, round-trip and never-panic
+- **Index keys** (`rizzdb-core`, exit 2): the order, prefix, round-trip and never-panic
   proptests of exit 2. `IndexKeyRange::from_values` for every bound kind × prefix length,
   against a brute-force filter over sorted entries, with NULLs present (never matched by a
   range); the all-`0xFF` successor cases.
@@ -624,7 +624,7 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
   dropped columns, `Float64`, nullable, primary-key overlap); goldens for the four catalog
   changes, the run header and the manifest entry; format-gate fixtures (v3 manifest, format 4
   segment).
-- **Engine, per storage** (`crates/nexdb-txn/tests/ordered_indexes.rs`, new):
+- **Engine, per storage** (`crates/rizzdb-txn/tests/ordered_indexes.rs`, new):
   - reads equal a filtered sorted scan after random writes; own-write overlay; `limit`;
     key-only entries; `get_by_unique`;
   - uniqueness (exit 3): insert, update and patch violations; own-row violations; NULL
@@ -648,34 +648,34 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
     index; a read open across the drop finishes on its root; a probe of a dropped index is
     skipped and its writer refused by `index_version`; planner fallback; `drop_column` after
     drop; files retired; reopen after a drop.
-- **LSM** (`crates/nexdb-txn/src/lsm/tests.rs`, `nexdb-lsm`): index trees flush and compact
+- **LSM** (`crates/rizzdb-txn/src/lsm/tests.rs`, `rizzdb-lsm`): index trees flush and compact
   with the table; prefix Bloom filters skip runs (counter); the last level is not written
-  during a build; under `NEXDB_LSM_TINY`, a build held across several flushes and
+  during a build; under `RIZZDB_LSM_TINY`, a build held across several flushes and
   compactions of the table never picks level `LEVELS − 2` of the building tree, the storage
   task does not spin (a step counter), and `index_build_state` reports the upper bytes; a 32-byte header with a wrong `(tree, table, index)` is `StorageCorrupted`;
-  `NEXDB_LSM_TINY`.
+  `RIZZDB_LSM_TINY`.
 - **Recovery** (`recovery_v2.rs`, `lsm_checkpoint_wal.rs`): an index created above
   `replay_from` (replay attaches it), below it (manifest has it), in each build state; drops
   replayed; temporary backfill files deleted by the orphan scan.
-- **Query** (`nexdb-query`, exit 6): the planner rule's choices; `ORDER BY … LIMIT` pushdown
+- **Query** (`rizzdb-query`, exit 6): the planner rule's choices; `ORDER BY … LIMIT` pushdown
   ascending and descending with ties at the cut, where the ties differ in later index columns
   (so index order is not `RowId` order) and where `ORDER BY` covers only part of the
   remaining columns; a property test that the index plan equals the residual plan over random
   filters, orders and limits; `explain`.
-- **Model differential** (`tests/model`, `crates/nexdb-txn/tests/differential.rs`, exit 9): ops
+- **Model differential** (`tests/model`, `crates/rizzdb-txn/tests/differential.rs`, exit 9): ops
   `CreateIndex { table, columns, unique }` (followed by `WaitIndexReady`), `DropIndex`,
   `DropProjection`, `IndexRange`, `IndexEntries`, `GetByUnique`, on `items` (nullable `value`)
   and `lines`/`codes` (composite, `Text` and `Date`). The model evaluates them from its rows,
   and the engine must return the same rows, errors and `UniqueViolation`s. All three storages
-  and `NEXDB_LSM_TINY`.
-- **Crash loop** (`crates/nexdb-bench/src/crash.rs`, exit 9): the workload gains an ordered
+  and `RIZZDB_LSM_TINY`.
+- **Crash loop** (`crates/rizzdb-bench/src/crash.rs`, exit 9): the workload gains an ordered
   unique and a non-unique index, index DDL during the run, and crash points in every build
   step (the build's file writes go through `SimVfs`). After every recovery, each `Ready`
   index equals a fresh build of the recovered table (entries and owners), so replayed deltas
   are checked against live ones.
 - **Memory** (exits 4 and 7): the backfill bound with the counting allocator, block cache
   disabled for that test; the `ltm` run, where the build's sort buffer is counted against the
-  `nexdb-memory` ceiling (decision 15).
+  `rizzdb-memory` ceiling (decision 15).
 - **Loom:** DDL atomicity with `index_added` and the completion flag (a probe that loads the
   flag before or after the section's store).
 - **Work bound** (`tests/work_bound.rs`): an index probe and an index-range chunk report
@@ -728,7 +728,7 @@ approval.
     `ColumnInUse`; the bitmap call sites change mechanically in item 3.
 15. **The sort buffer is a separate setting** (`LsmConfig::backfill_buffer_bytes`, default 4
     MiB; draft open question 5). It is not charged to the memtable budget, but it is counted
-    against the `nexdb-memory` ceiling of exit 7.
+    against the `rizzdb-memory` ceiling of exit 7.
 16. **Index trees are authority** (finding 10): they share the table's `replay_from`, a
     corrupt run is `StorageCorrupted` for the table, and no `content_fallbacks` rebuild
     exists for them.
@@ -751,12 +751,12 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | `7cdae20` |
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6; review fixes note 7) | `83b08c8`; review fixes `phase-23/review-1-5` |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Implemented (note 8) | `phase-23/6a` |
-| 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Implemented (note 9) | `phase-23/6b` |
+| 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `RIZZDB_LSM_TINY` | 5, 6a | Implemented (note 9) | `phase-23/6b` |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Implemented (note 10) | `phase-23/7a` |
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Implemented (note 12; after item 8) | `phase-23/7b` |
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Implemented (note 11; done before 7b, which needs `drop_index` for a failed build) | `phase-23/8` |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Implemented (note 13) | `phase-23/9` |
-| 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Implemented (note 14) | `phase-23/10` |
+| 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `RIZZDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Implemented (note 14) | `phase-23/10` |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Implemented (note 15) | `phase-23/11` |
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Implemented (note 17; exit 7 met) | `phase-23/12` |
 | 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Implemented (note 18) | `phase-23/13` |
@@ -779,8 +779,8 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    the history gate of exit 8 reads its `history` row and its count (≥ 2 000). `history`
    returns the rows its read fetched (pre: every order of the customer, before the client's
    truncation), reported as `history rows fetched/op: mean M, max X`. The suite `indexes`
-   (`scripts/bench/gce-startup.sh`) is `suite_reads` plus `eshop --rate ${NEXDB_RATE:-180}
-   --seconds ${NEXDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`. A developer-VM run
+   (`scripts/bench/gce-startup.sh`) is `suite_reads` plus `eshop --rate ${RIZZDB_RATE:-180}
+   --seconds ${RIZZDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`. A developer-VM run
    (5 000 products, 5 s at 100 ops/s) showed both lines: history rows fetched mean 51.0, max
    282; history service p50 52 µs against 198 µs from the scheduled start (the paced client's
    wake-up delay).
@@ -812,7 +812,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    `is_ordered()`, `is_unique()` and `bitmap_column()` (panics for an ordered index; the bitmap
    code paths call it, mechanically replacing `.column` at 31 sites, and the planner's bitmap
    rule skips ordered indexes). `MAX_INDEX_COLUMNS = MAX_KEY_COLUMNS`.
-   - **Durable catalog** (`nexdb-log`): the three changes are records with tags 6–8 and validated
+   - **Durable catalog** (`rizzdb-log`): the three changes are records with tags 6–8 and validated
      by `meta::validate_lifecycle`: the object exists and is not dropped, and `IndexReady` needs
      an ordered index not yet ready. Dropped objects stay in `indexes` / `projections`, so ids
      stay dense, and their drops and readiness are in a new
@@ -823,7 +823,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
      manifest check, `loaded::load`, `finish_report`, the engine's representation maps and its
      maintenance list use them. So an ordered index never gets a derived entry or a `RepId`
      (ADR 0029 decision 1), and a dropped one is never rebuilt.
-   - **Engine catalog** (`nexdb-txn/src/catalog.rs`): a `lifecycle: Vec<LifecycleEntry>` counted
+   - **Engine catalog** (`rizzdb-txn/src/catalog.rs`): a `lifecycle: Vec<LifecycleEntry>` counted
      in `catalog_version_at` / `latest_catalog_version`, with `index_dropped`,
      `projection_dropped` and `index_ready` at a version. `Txn::indexes_of` / `projections_of`
      leave out what is dropped at the snapshot. Availability against the latest catalog
@@ -833,7 +833,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    - The spec's change table names catalog fields `ready`/`dropped` on the entries; they are a
      separate lifecycle vector instead, because each record has its own catalog version and
      the version computations need them.
-5. **Item 4.** The write path lives in `crates/nexdb-txn/src/ordered.rs`:
+5. **Item 4.** The write path lives in `crates/rizzdb-txn/src/ordered.rs`:
    - `OrderedIx` is an index as the write path encodes it.
    - `TxnIndexes` holds the old entries (first touch only, never overwritten), the own tuples
      (a hash of `(table, index, prefix) → row`, plus each row's tuples so that a rewrite or
@@ -897,7 +897,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    `missing_index_row`. `get_by_unique` builds the full-tuple range (`KeyRange::index`, which
    refuses NULL) with `limit = 1`, and refuses a non-unique index.
 
-   `Reader::index_range` (`nexdb-query`) has a default `Unsupported` and the `Txn`
+   `Reader::index_range` (`rizzdb-query`) has a default `Unsupported` and the `Txn`
    implementation; `try_index_range` (`NotCovered` without waiting) is left to item 9, which
    is its first user. Tests: a seeded randomized comparison with a filtered, sorted scan
    (inserts, updates, deletes, NULLs, inside the transaction and after commits or aborts,
@@ -917,13 +917,13 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    `index_entries` is `StorageCorrupted`, and an index the storage no longer holds during a
    read is `NotCovered`.
 8. **Item 6a.** A table's trees are a list, the row tree first and the key tree second:
-   - `nexdb-lsm`: `Version { trees: Vec<Levels> }` (`from_trees`, `trees`, `get`, `tree`;
+   - `rizzdb-lsm`: `Version { trees: Vec<Levels> }` (`from_trees`, `trees`, `get`, `tree`;
      `with_tree` replaces or appends; `Version::new(rows, keys)` and `rows()`/`keys()` stay
      for the two primary trees, all `#[inline]`). `Tree` is `Ord`, with `PRIMARY`,
      `kind()`/`of_kind()` (the manifest's `LsmTreeKind`) and `is_key_form()`.
      `FlushJob::of_trees` flushes the row log and a list of key logs (`FlushJob::new` stays for
      the pair), and `FlushOutput::runs` lists one run per tree with entries.
-   - `nexdb-txn` LSM authority: `MemWriter`/`MemRoot` hold the row tree's delta log and
+   - `rizzdb-txn` LSM authority: `MemWriter`/`MemRoot` hold the row tree's delta log and
      `logs: Vec<(Tree, KeyLog…)>`, the key tree first; `MemMerge`, `Uninstalled` and the flush
      install list runs per tree; the `Version` builds of flush, install and open iterate the
      trees. The compaction state and the corrupt flags are per-tree maps
@@ -932,13 +932,13 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
      `StorageView::l0` (`[rows, keys]`) became `l0_full`, the first tree in list order whose
      level 0 is at `l0_stop` (the stall rule as before), and help loops on
      `TableStorage::level0_runs(tree)`. `LsmStatus` keeps its fields.
-   - `nexdb-log`: `LsmEntry` keeps its fields and encoding (the format changes in item 6b) and
+   - `rizzdb-log`: `LsmEntry` keeps its fields and encoding (the format changes in item 6b) and
      gains `trees()`, `tree(kind)`, `tree_mut(kind)`, `runs()` and `empty(..)`; the
      component rules iterate `trees()`. **`ComponentEdit::AddL0Runs` takes one list `runs:
      Vec<(LsmTreeKind, RunRef)>`** (oldest first per tree) in place of `rows` and `keys`.
    - Tests changed only mechanically: two `AddL0Runs` constructions and two destructurings,
      one `FlushOutput` access, one compaction-mutex access.
-   - Exit 1's check: `rg -n 'Tree::Keys' crates/nexdb-txn/src` finds `key_mems` (the key
+   - Exit 1's check: `rg -n 'Tree::Keys' crates/rizzdb-txn/src` finds `key_mems` (the key
      cursor's and `owner_in`'s memtables), the test verifier in `testing.rs` and the unit
      tests; no flush, compaction or install code.
    - `lsm-reads --rows 200000` locally, three interleaved runs of each binary, warm medians
@@ -948,7 +948,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
      shapes) are identical. A first build without `#[inline]` on the `Version` accessors
      measured 1.2–1.4 × on point by key and key range, hence the attribute.
 9. **Item 6b.** Index trees of LSM (row- and column-primary) tables:
-   - `nexdb-lsm`: `Tree::Index(IndexId)` (tag 3, `index_id()`, `from_tag(tag, index)`,
+   - `rizzdb-lsm`: `Tree::Index(IndexId)` (tag 3, `index_id()`, `from_tag(tag, index)`,
      `filter_key`). The run header is 32 bytes for every tree (`index: u32` at 24, 4 bytes
      0); a run opened for another `(tree, table, index)` is `StorageCorrupted`. Index trees
      are entries-format like the key tree; an entry's owner value must equal its key's last 8
@@ -957,7 +957,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
      `RunHandle::may_contain_prefix` (key range, then the filter, counted as a filter probe)
      and `MergeCursor::with_prefix` (only runs that pass) serve the probe.
      `Version::with_trees_of(current)` adds the trees an install's version lacks.
-   - `nexdb-log`: `LsmEntry::indexes: Vec<IndexTreeEntry { index, state, tree }>` (ascending
+   - `rizzdb-log`: `LsmEntry::indexes: Vec<IndexTreeEntry { index, state, tree }>` (ascending
      ids; `IndexTreeState::{Building = 1, Backfilled = 2}`), encoded after the key tree as the
      spec's "Data formats" says; `trees()` / `tree` / `tree_mut` include them.
      **`ComponentEdit::AddL0Runs` gains `indexes`**, the table's index trees and states when
@@ -986,7 +986,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    - Tests: `tests/ordered_indexes.rs` runs every test on reference, LSM and column-primary
      storage (`on_storages!`), so the randomized read comparison, uniqueness, first touch,
      the index-version rule and the reopens are the LSM-vs-reference harness; under
-     `NEXDB_LSM_TINY` they flush and compact as they go. On LSM the review-6a M1 test takes
+     `RIZZDB_LSM_TINY` they flush and compact as they go. On LSM the review-6a M1 test takes
      the pending-attach path (the kept WAL leaves `replay_from` below `T0`; the end-of-replay
      attach is not reachable with the empty create, whose table has no record below `T0`).
      `lsm_index_trees_flush_compact_and_reopen` (several level-0 runs per tree, a compaction,
@@ -1021,7 +1021,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       tombstones as droppable, and its plans (also `level0`) keep every tombstone. A test with
       `keep_tombstones` disabled fails `tombstones_written_after_the_scan_snapshot_survive_compactions`.
       The level `LEVELS − 2` rule has no test of its own (the engine tests do not reach level
-      5); item 7b's `index_build_state` upper bytes and the `NEXDB_LSM_TINY` build test of the
+      5); item 7b's `index_build_state` upper bytes and the `RIZZDB_LSM_TINY` build test of the
       test plan will cover it.
     - **Failure:** any step error retires the attempt's files, releases the pin and restarts
       the build after the storage backoff. `wait_index_ready` answers `NotCovered` at its
@@ -1036,7 +1036,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       install; restart from `Building` (scan half done, tree flushed) and from `Backfilled`;
       the refusals and the `index_version` rule; a backfill held by the build hook with a
       thread executor while 1 000 writes commit (3 000 rows, not 100 000: debug-build time).
-      `nexdb-bench/tests/backfill_memory.rs`: the exit-4 bound with the counting allocator on
+      `rizzdb-bench/tests/backfill_memory.rs`: the exit-4 bound with the counting allocator on
       a real directory (the `SimVfs` would count file bytes as heap), block cache off, 4 MiB
       buffer, 150 000 rows in debug and 1 M in release: a peak of about 4.8 MiB above the
       level before the build at 200 000 rows, against the 12 MiB bound.
@@ -1098,7 +1098,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       tuples never duplicates); a duplicate committed during the scan (LSM storages: the
       oracle's probe refuses it at once); a writer probed before the flag retries with
       `SchemaChanged` while one taking no tuple commits; a `Backfilled` unique index resumes
-      at the flag after a reopen. The test plan's `NEXDB_LSM_TINY` build across many
+      at the flag after a reopen. The test plan's `RIZZDB_LSM_TINY` build across many
       compactions with a step counter is not separate: the picker rule has its direct test
       (item 8) and the CI job runs these tests with tiny settings.
 13. **Item 9.** `Scan::OrderedIndex { index, range, eq, lower, upper, keep }` (its
@@ -1107,7 +1107,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
     considers only indexes the snapshot can read (`Reader::index_readable`: ready at it, not
     dropped since); the `NotCovered` fallback stays for a plan run after a drop. The residual
     filter is the whole filter (an index read is a superset of the matches).
-    - **`keep`** is `nexdb_txn::IndexKeep::{All, First { n, tie }, Last { n, tie }}`, read by
+    - **`keep`** is `rizzdb_txn::IndexKeep::{All, First { n, tie }, Last { n, tie }}`, read by
       `Txn::index_range_keep` (`Reader::index_range_keep`): the overlaid entries are walked
       without rows, the cut and its tie group on the `ORDER BY` columns (`tie`, decoded from
       the entries) are kept, and only their rows are fetched. `First` reads `n + 1` entries
@@ -1122,7 +1122,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       snapshot cannot read (not ready, or dropped since) is `AccessPathUnavailable`, since the
       planner skips unreadable indexes; a plan made while the index was readable and run after
       its drop answers `NotCovered` (and an automatic run falls back to the row store).
-    - Tests (`nexdb-query/tests/ordered_planner.rs`): the choices and `explain` on three
+    - Tests (`rizzdb-query/tests/ordered_planner.rs`): the choices and `explain` on three
       storages; 300 random queries per storage (equality prefix, ranges, `ORDER BY` of one or
       two later index columns in either direction, limits 0–11, ties at the cut that differ in
       the later columns) equal to the forced row-store plan (a test with the tie extension
@@ -1160,12 +1160,12 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       sixteenth of it the DDL per step, and narrows `items.value` to `-8..8` (most values) so
       unique tuples collide; with `query_ratio` a share of the queries is shaped for the
       ordered-index rule (`gen_ordered_query`). With 0 the generator draws as before.
-    - Tests: `nexdb-txn/tests/differential.rs`
+    - Tests: `rizzdb-txn/tests/differential.rs`
       `ordered_index_histories_match_the_model_on_every_storage` (300 histories per storage,
       half with projections, the bitmap index and `items` DDL; every result kind — creates,
       failed unique builds, drops, entries, rows, reads of a dropped index, unique hits,
       `UniqueViolation`, index-key conflicts — seen at least 5 times per storage) and
-      `nexdb-query/tests/differential.rs` `ordered_index_queries_match_the_reference_on_every_storage`
+      `rizzdb-query/tests/differential.rs` `ordered_index_queries_match_the_reference_on_every_storage`
       (200 histories per storage; every query on every path equals the reference evaluator,
       with ordered-index plans and pushed-down limits counted). `gen_ordered_query` also
       draws NaN, −0.0 and ±∞ literals and `Float64` equality conjuncts (L-b).
@@ -1175,7 +1175,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       being atomic and the history would depend on the build's timing. Engine tests cover them:
       `index_build.rs` (`a_build_with_writes_and_compactions_equals_a_fresh_build` reads
       `NotCovered` before `IndexReady`; `a_duplicate_committed_during_the_build_fails_it`).
-15. **Item 11.** The crash loop (`crates/nexdb-bench/src/crash.rs`) and a build crash-point
+15. **Item 11.** The crash loop (`crates/rizzdb-bench/src/crash.rs`) and a build crash-point
     sweep; one engine fix.
     - **Workload:** the setup creates and waits for a non-unique `items(category, value)`
       (nullable `value`) and a unique `lines(price)`; a separate stream (so the driver's
@@ -1217,7 +1217,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       `Backfilled` unique resume, `drops.rs` reopen after drops); the orphan-scan deletion of
       backfill files is the sweep's check above.
     - Pinned seeds moved (the workload's operation counts), searched again with
-      `release-checked` `nexdb-experiment crash`: `crash_loop_recovers_every_time` 29 → 31,
+      `release-checked` `rizzdb-experiment crash`: `crash_loop_recovers_every_time` 29 → 31,
       `SEED_LSM` 584 → 597, async pins reference 32 → 19, reference preallocated 11 → 5, LSM
       72 → 81, LSM preallocated 21 → 26 (each the first qualifying seed of its search); the
       two long pins also assert creates, drops and the per-recovery checks.
@@ -1251,7 +1251,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       Unbounded)`, which starts above them.
     - M-2, L-a, L-b: note 14.
 
-17. **Item 12.** `nexdb-memory larger-than-memory --ordered` (`LtmOptions::ordered`):
+17. **Item 12.** `rizzdb-memory larger-than-memory --ordered` (`LtmOptions::ordered`):
     - after the load (in the build stage, before the representations when both are on), the
       ordered index `big_ver_k (ver, k)` is built by backfill to `IndexReady`. `(ver, k)` and
       not `(ver)`: an entry then names its key, so the verification checks every entry
@@ -1364,7 +1364,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       do. The gate stays exit 10's in the post runs (point by key cold and warm ≤ 1.05 ×
       pre), where the warm pass reads after the reopen with the memtables the tail scan
       walks.
-    - Tests: `nexdb-core` key tests (inline/shared equality, hash, order); `nexdb-column`
+    - Tests: `rizzdb-core` key tests (inline/shared equality, hash, order); `rizzdb-column`
       `arena_tests::borrowed_reads_equal_get` (chunk boundaries, empty ranges); the key-log
       tests and the full suite unchanged.
 
@@ -1405,12 +1405,12 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | spec | agent review round 1 (L10) | Own-write uniqueness was quadratic; the crash loop did not compare ready indexes with fresh builds; NaN semantics unstated; a unique list containing the primary key not refused; index trees' authority status and corruption handling unstated; `ColumnInUse` cite | `own_tuples` hash; crash-loop equality check after every recovery; NaN equals NaN (ADR 0029 decision 3); unique lists including every primary-key column refused; trees are authority, corrupt runs `StorageCorrupted` (decision 16, "Recovery"); cite fixed to `ddl.rs:342` |
 | spec | agent review round 1 (open questions 1–5) | The draft's five open questions | Decided: decisions 11–15 |
 | spec | agent review round 2 (1, medium) | `overlaid_with_prev` returns the own image once a row is in the write set (`txn.rs:845–848`), so update-after-update, patch-after-patch (merge at `txn.rs:1066`) and delete-after-update would record the own image as the old entry; `own_tuples` kept a deleted own insert (`txn.rs:1163`) | `old_entries` recorded only in the committed-version branch at first touch, never overwritten; `own_tuples` follows updates and deletes, including the delete of an own insert ("Write-path types"); first-touch tests |
-| spec | agent review round 2 (2, medium) | With the last level reserved, `score()` (`compact.rs:114`) keeps picking `LEVELS − 2` of a building tree: a busy loop, or unbounded growth | The picker skips that level while `Building`; `index_build_state` reports the upper bytes; `NEXDB_LSM_TINY` test of a build across several compactions (build step 4; ADR 0030 decision 3) |
+| spec | agent review round 2 (2, medium) | With the last level reserved, `score()` (`compact.rs:114`) keeps picking `LEVELS − 2` of a building tree: a busy loop, or unbounded growth | The picker skips that level while `Building`; `index_build_state` reports the upper bytes; `RIZZDB_LSM_TINY` test of a build across several compactions (build step 4; ADR 0030 decision 3) |
 | spec | agent review round 2 (3, medium) | Item 4 needed `index_added`/`index_dropped` and the reference maps (item 5); the "empty table" check was undefined | Those move into item 4. Empty means the row sequence was never allocated, one atomic load in the drained section, no scan (ADR 0019) |
 | spec | agent review round 2 (4, low) | Attachment depended on meeting the `CreateIndex` record, which can lie below the table's `replay_from` | Attachment by the catalog's `T0` against `replay_from` ("Recovery") |
 | spec | agent review round 2 (5, low) | The planner text did not say fetched rows are re-sorted by `RowId` before `order_rows` | Stated ("Planner" 3; `exec.rs:43`) |
 | spec | agent review round 2 (6, low) | The paced scheduled-start p99 includes a client's earlier operations; sample size unchecked | Item 0 records the service time from execution start, pre and post; the gate is its p99 ≤ 0.5 ×; scheduled-start p99 and sample count reported; ≥ 2 000 samples per run (≈ 4 300 expected), else a longer run; cost unchanged |
-| 1–5 | review of items 1–5 (H1, high) | `validate_commit_rows` clears `old.row` for every non-patch mutation (`nexdb-log/src/recovery.rs:314`) and `EngineReplay::apply` takes the old image from it (`nexdb-txn/src/recovery.rs:382`), so replayed updates had only the new entry and deletes no delta; hidden on reference storage, stale entries on LSM | `RowLookup::keep_row`, true for tables with ordered indexes (note 7); also attachment of indexes above `replay_from` at their `T0` (commit `phase-23/review-1-5`) |
+| 1–5 | review of items 1–5 (H1, high) | `validate_commit_rows` clears `old.row` for every non-patch mutation (`rizzdb-log/src/recovery.rs:314`) and `EngineReplay::apply` takes the old image from it (`rizzdb-txn/src/recovery.rs:382`), so replayed updates had only the new entry and deletes no delta; hidden on reference storage, stale entries on LSM | `RowLookup::keep_row`, true for tables with ordered indexes (note 7); also attachment of indexes above `replay_from` at their `T0` (commit `phase-23/review-1-5`) |
 | 1–5 | review of items 1–5 (M2, medium) | No test compared applied deltas with the versions they replace, which hid H1 | `RefAuthority::apply` debug check of every delta against the chain; first-touch test with a delete of an own insert and kept tuples, replayed after a reopen (fails without the H1 fix) (commit `phase-23/review-1-5`) |
 | 1–5 | review of items 1–5 (L3, low) | `Txn::index_entries` panicked on an undecodable entry | `StorageCorrupted` (commit `phase-23/review-1-5`) |
 | 1–5 | review of items 1–5 (L4, low) | `create_ordered_index_empty` attached the index before `ddl_append` (`ddl.rs:510`): a failed append left it attached | A failed append calls `index_dropped` (commit `phase-23/review-1-5`) |
@@ -1425,7 +1425,7 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | 6b, 7a | review (3) | `wait_index_ready` spun on `yield_now` | Sleeps on the storage progress generation, bumped by `IndexReady`, drops and build failures (commit `phase-23/review-6b-7a`) |
 | 6b, 7a | review (4) | Every build error was retried forever; `build_failures` was never filled | Only `Io`, `SnapshotTooOld` and `WriteStalled` retry; any other error ends the build and `wait_index_ready` returns it (no test: no permanent error can be injected without a fault hook; the index stays `Building` until dropped) (commit `phase-23/review-6b-7a`) |
 | 6b, 7a | review (5) | Backfill files retired twice (spill handles' retire hook plus `retire_files`; install errors plus the builder's) | The merge opens spills without the retire hook; `install_backfill` retires its runs on every error and the builder forgets them (commit `phase-23/review-6b-7a`) |
-| 6b, 7a | review (6, 7) | A misplaced doc comment; magic `2..` slices | Moved; `nexdb_lsm::version::PRIMARY_TREES` and `Version::index_trees` (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (6, 7) | A misplaced doc comment; magic `2..` slices | Moved; `rizzdb_lsm::version::PRIMARY_TREES` and `Version::index_trees` (commit `phase-23/review-6b-7a`) |
 | 6b, 7a | review (question) | Can `DROP COLUMN` of an indexed column land between `T0` and the scan? | No: `ColumnInUse` counts every index not dropped, `Building` ones included, in the drained section; test `a_building_index_keeps_its_columns` (commit `phase-23/review-6b-7a`) |
 | 8, 7b, 9 | review of fd7b7d3..f4fbdbc (H1, high) | After item 8 a plain flush after a drop leaves the tree out of the entry and raises `replay_from`; both recovery checks ("no tree in the entry": open-time and replayed `CreateIndex`) refused the valid database | The checks are deferred to the end of replay (`RecoveredTable::missing_trees`), and a replayed `DropIndex` clears them; test `a_flush_after_a_drop_reopens` (created below and above the checkpoint, LSM and column-primary; fails without the fix) (commit `phase-23/review-8-7b-9`) |
 | 8, 7b, 9 | review (H2, high) | An equality prefix alone used `KeyRange::index` with unbounded sides, which starts above a nullable next column's NULLs: `customer = 1` missed `(1, NULL)` | The prefix alone is the plain prefix range; ranges keep `KeyRange::index` (a range conjunct excludes NULL, as SQL). The random planner test has nullable non-leading columns with 30 % NULLs (fails without the fix) (commit `phase-23/review-8-7b-9`) |

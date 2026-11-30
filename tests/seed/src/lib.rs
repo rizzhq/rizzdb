@@ -1,6 +1,6 @@
 //! Seeds for randomized tests (ADR 0011).
 //!
-//! `NEXDB_SEED` is always the seed of **one** history. Without it, a run picks a random master
+//! `RIZZDB_SEED` is always the seed of **one** history. Without it, a run picks a random master
 //! seed and history `i` uses `splitmix64(master ^ i)`. A failing history prints its own seed.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use proptest::test_runner::{Config, RngSeed};
 
 /// Environment variable holding a seed to reproduce.
-pub const SEED_VAR: &str = "NEXDB_SEED";
+pub const SEED_VAR: &str = "RIZZDB_SEED";
 
 /// SplitMix64 mixing function.
 pub fn splitmix64(x: u64) -> u64 {
@@ -18,7 +18,7 @@ pub fn splitmix64(x: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The seed from `NEXDB_SEED`, if set. Accepts decimal or `0x`-prefixed hex.
+/// The seed from `RIZZDB_SEED`, if set. Accepts decimal or `0x`-prefixed hex.
 ///
 /// # Panics
 ///
@@ -32,7 +32,7 @@ pub fn env_seed() -> Option<u64> {
     Some(parsed.unwrap_or_else(|_| panic!("{SEED_VAR}={raw:?} is not a u64")))
 }
 
-/// Seeds for `count` histories: just the `NEXDB_SEED` one if set, otherwise derived from a
+/// Seeds for `count` histories: just the `RIZZDB_SEED` one if set, otherwise derived from a
 /// random master seed.
 pub fn history_seeds(count: usize) -> Vec<u64> {
     if let Some(seed) = env_seed() {
@@ -45,7 +45,7 @@ pub fn history_seeds(count: usize) -> Vec<u64> {
 }
 
 /// Phase 24 item 1: `count` seeds derived from a fixed `master` as [`history_seeds`] derives
-/// them from a random one (`splitmix64(master ^ i)`), ignoring `NEXDB_SEED`: a set that is
+/// them from a random one (`splitmix64(master ^ i)`), ignoring `RIZZDB_SEED`: a set that is
 /// the same on every run, for assertions about what a set of histories covers.
 pub fn fixed_seeds(count: usize, master: u64) -> Vec<u64> {
     (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
@@ -58,7 +58,7 @@ pub fn for_each_seed(count: usize, f: impl FnMut(u64)) {
 }
 
 /// Runs `f` for each of `seeds` (Phase 24 item 1: also a [`fixed_seeds`] set). On a panic,
-/// prints how to reproduce the failing seed (`NEXDB_SEED`) and re-raises the panic.
+/// prints how to reproduce the failing seed (`RIZZDB_SEED`) and re-raises the panic.
 pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
     for seed in seeds {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(seed))) {
@@ -69,7 +69,7 @@ pub fn for_seeds(seeds: impl IntoIterator<Item = u64>, mut f: impl FnMut(u64)) {
     }
 }
 
-/// A proptest configuration seeded from `NEXDB_SEED` when it is set.
+/// A proptest configuration seeded from `RIZZDB_SEED` when it is set.
 pub fn proptest_config() -> Config {
     let mut config = Config::default();
     if let Some(seed) = env_seed() {

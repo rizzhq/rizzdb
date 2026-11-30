@@ -1,0 +1,1359 @@
+//! The checkpointer and bootstrap (ADR 0002, 0012, 0018; Phase 13a spec, "Checkpointer v2"),
+//! the checkpoint source trait, and [`holds_data`], which tells a directory without a valid
+//! manifest that holds a database's data. The full-state writer path is test support
+//! (`crate::testing`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rizzdb_core::{Error, Result, RowChunk, RowId, TableId, Timestamp};
+
+use crate::codec::Writer;
+use crate::files::{
+    FILE_ID_LEASE, FileId, FileKind, FileRef, SmallFileWriter, corrupted, file_name,
+    parse_file_name,
+};
+use crate::manifest::{
+    DerivedState, EditOp, EditUndo, FullStateEntry, MAX_MANIFEST_LEN, ManifestEdit, ManifestV2,
+    SystemEntry, TableComponent, edit_frame,
+};
+pub use crate::manifest::{
+    manifest_name, newest_valid_manifest, parse_checkpoint_name, parse_manifest_name,
+};
+#[cfg(feature = "testing")]
+use crate::probe::{Phase, PhaseProbe, mark};
+use crate::vfs::{Vfs, VfsFile};
+use crate::wal::{SegmentList, list_segments, segment_holds_data};
+
+/// Rows for a checkpoint, read in bounded chunks (Phase 10 spec, "Checkpoints from a pinned
+/// snapshot"): the engine reads them from a maintenance pin, recovery and tests from a
+/// `DurableState`.
+pub trait CheckpointSource {
+    /// Rows of `table` at the header's `visible_ts` after `after`, in `RowId` order.
+    fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk>;
+}
+
+/// Whether a directory without a valid manifest still holds data the protocol could have
+/// acknowledged: a WAL segment with a valid frame or with an invalid header that is not a torn
+/// empty segment (conservative, as in `read_wal`); an older (format byte 2 to 5) or newer
+/// (above 6) segment, whatever follows its header, a header-only one too, and a P0 segment
+/// (byte 1) with a non-zero byte after its 16-byte header (Phase 29a, by the segment's class);
+/// a P0 checkpoint above timestamp 0, or an id-named file with an id above 1 (only a completed
+/// bootstrap followed by a checkpoint writes either; the format 2 bootstrap writes `<1>.sys`
+/// only, Phase 13a spec), a leftover `.seg` file among them (an older database's projection
+/// file, no longer an id-named file since Phase 25b; review of B4, M1). The lock file
+/// [`crate::LOCK_FILE`] is not data (Phase 26).
+pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
+    if names.iter().any(|n| {
+        parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO)
+            || parse_file_name(n).is_some_and(|(id, _)| id > FileId(1))
+            || leftover_seg_id(n).is_some_and(|id| id > 1)
+    }) {
+        return Ok(true);
+    }
+    for (_, segment) in list_segments(vfs)? {
+        if segment_holds_data(&vfs.open(&segment)?.read_all()?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The id of a `<id:020>.seg` name: a column projection's file before Phase 25b, which is no
+/// longer an id-named file ([`parse_file_name`] does not recognize it), but still an older
+/// database's data for [`holds_data`].
+fn leftover_seg_id(name: &str) -> Option<u64> {
+    let digits = name.strip_suffix(".seg")?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The checkpointer (Phase 13a spec, "Checkpointer v2"; Phase 26 spec, "Install", ADR 0036)
+// ---------------------------------------------------------------------------------------------
+
+/// Files no longer used in memory, deleted by [`Checkpointer::cleanup`] once the current
+/// manifest (and no [`FileHold`]) references them. Each is queued with its kind, so cleanup
+/// names it without listing the directory (Phase 26, ADR 0036 decision 6). Cloned into
+/// components that drop files later (13b runs). A leaf lock (rank 10): every hold is O(1) or
+/// O(ids pushed), and nothing is locked under it.
+#[derive(Clone, Debug, Default)]
+pub struct RetireQueue(Arc<Mutex<Vec<(FileId, FileKind)>>>);
+
+impl RetireQueue {
+    fn lock(&self) -> MutexGuard<'_, Vec<(FileId, FileKind)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues file `id` of `kind` for deletion. The owner calls this once memory no longer
+    /// uses the file; the file is deleted only after a durable manifest no longer references
+    /// it.
+    pub fn retire(&self, id: FileId, kind: FileKind) {
+        self.lock().push((id, kind));
+    }
+
+    /// Queues every file of `files`.
+    pub fn retire_all(&self, files: impl IntoIterator<Item = (FileId, FileKind)>) {
+        self.lock().extend(files);
+    }
+
+    /// The queued files, in queue order (tests and reports).
+    pub fn queued(&self) -> Vec<(FileId, FileKind)> {
+        self.lock().clone()
+    }
+
+    fn take(&self) -> Vec<(FileId, FileKind)> {
+        std::mem::take(&mut *self.lock())
+    }
+}
+
+/// What the checkpointer wrote and deleted (exit criteria 2 and 9 measure through it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointStats {
+    /// Manifest changes installed (edits appended or rolled, whole manifests, lease extensions
+    /// included; the bootstrap's manifest counts as one).
+    pub installs: u64,
+    /// Lease extensions among `installs`.
+    pub lease_extensions: u64,
+    /// Install attempts that failed after the manifest file was created or appended to.
+    pub failed_installs: u64,
+    /// Bytes written to manifest files: snapshots and edit frames.
+    pub manifest_bytes: u64,
+    /// Phase 26: bytes of the edit frames appended (the rest of `manifest_bytes` is snapshots).
+    pub edit_bytes: u64,
+    /// Phase 26: new manifest files written with a snapshot (rolls; the bootstrap's included).
+    pub rolls: u64,
+    /// Bytes of system files first referenced by an install.
+    pub system_bytes: u64,
+    /// Bytes of full-state table files first referenced by an install.
+    pub table_bytes: u64,
+    /// Bytes of run files first referenced by an install (13b).
+    pub run_bytes: u64,
+    /// Bytes of index files (persisted indexes) first referenced by an install (Phase 14).
+    pub index_bytes: u64,
+    /// The largest buffer a component writer reported ([`Checkpointer::note_buffered`]).
+    pub max_buffered: usize,
+    /// Files deleted by cleanup and the orphan scan.
+    pub deleted: u64,
+    /// Derived entries an engine install could not build from its decision (an engine bug:
+    /// the release fallback installs `rebuild-required` instead; Phase 14, code review of
+    /// item 5b, L2). Tests and the crash loop assert it stays 0.
+    pub derived_mismatches: u64,
+    /// Phase 25a (item A1; landed by item A0 so A1's tests fail on an assertion): names of
+    /// recovery's frozen `orphans_kept` set deleted at this process's first successful install
+    /// (the runtime orphan scan). 0 until item A1.
+    pub runtime_orphans_deleted: u64,
+}
+
+impl CheckpointStats {
+    fn add_file(&mut self, kind: FileKind, len: u64) {
+        match kind {
+            FileKind::System => self.system_bytes += len,
+            FileKind::Table => self.table_bytes += len,
+            FileKind::Run => self.run_bytes += len,
+            FileKind::Index => self.index_bytes += len,
+        }
+    }
+}
+
+/// What an install did (Phase 26 spec, "Checkpointer").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallOutcome {
+    /// The files the install stopped referencing, with their kinds: the caller retires them
+    /// once memory no longer uses them (the checkpoint's replaced files at once; an LSM
+    /// table's runs when their handles drop).
+    pub unreferenced: Vec<(FileId, FileKind)>,
+    /// Whether the install wrote a new manifest file (a roll) rather than appending an edit.
+    pub rolled: bool,
+}
+
+/// The default of [`Checkpointer::set_roll_min`]: a file rolls once its edits reach
+/// `max(1 MiB, snapshot bytes)` (ADR 0036 decision 3).
+pub const MANIFEST_ROLL_MIN: u64 = 1 << 20;
+
+/// The current manifest file while edits are appended to it.
+struct OpenLog {
+    /// Its number.
+    n: u64,
+    salt: u64,
+    file: Box<dyn VfsFile>,
+    /// The last frame's `seq` (0: the snapshot alone).
+    seq: u64,
+    /// The file's length.
+    len: u64,
+    /// The snapshot frame's length.
+    snapshot: u64,
+    /// Bytes of the edit frames after it.
+    edits: u64,
+}
+
+/// One registered hold (ADR 0040; Phase 26 spec, "Checkpointer"): the held manifest's files
+/// and the WAL it needs.
+#[derive(Clone, Debug)]
+struct Held {
+    files: std::collections::HashSet<FileId>,
+    min_replay_from: Timestamp,
+}
+
+/// The holds of one checkpointer, shared with each [`FileHold`] (a leaf lock: O(1) per
+/// registration and release, O(holds) per cleanup read; nothing is locked under it).
+#[derive(Clone, Debug, Default)]
+struct Holds(Arc<Mutex<(u64, BTreeMap<u64, Held>)>>);
+
+impl Holds {
+    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Held>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// While alive, no file the held manifest references is deleted and no WAL segment its
+/// `min_replay_from` needs is deleted (ADR 0040). Taken by [`Checkpointer::hold`] under the
+/// manifest mutex; dropping it releases the hold (item 26b/3's backup is its user).
+#[derive(Debug)]
+pub struct FileHold {
+    id: u64,
+    manifest: ManifestV2,
+    min_replay_from: Timestamp,
+    holds: Holds,
+}
+
+impl FileHold {
+    /// The held manifest.
+    pub fn manifest(&self) -> &ManifestV2 {
+        &self.manifest
+    }
+
+    /// The oldest replay point of the held manifest: WAL after it is kept.
+    pub fn min_replay_from(&self) -> Timestamp {
+        self.min_replay_from
+    }
+}
+
+impl Drop for FileHold {
+    fn drop(&mut self) {
+        self.holds.lock().1.remove(&self.id);
+    }
+}
+
+/// The checkpointer (format 8): ADR 0012's single writer of manifests and the only component
+/// that deletes durable files (Phase 13a spec, "Checkpointer v2"; Phase 26, ADR 0036). In the
+/// engine it sits behind the manifest mutex (rank 6); nothing may hold a store or authority
+/// lock while calling [`Checkpointer::allocate`] or [`Checkpointer::install_edit`].
+///
+/// Invariants (README invariants 3 and 6):
+/// - every id it hands out is below the `next_file_id` of a durable manifest (the id lease,
+///   ADR 0018 amendment 1);
+/// - a change becomes current only after it is durable: an edit frame appended and synced
+///   (`sync_data`) to the current file, or a new file holding the snapshot (a roll) synced with
+///   the directory; every new file it references was allocated here and has the recorded
+///   length (writers synced it and the directory before the install);
+/// - no edit is appended after a failed append or roll, nor after open (the first install
+///   rolls), so a restart never sees an acknowledged edit after a tear;
+/// - no file the current manifest or a [`FileHold`] references is deleted; superseded
+///   manifests are deleted (and the directory synced) before any retired file or WAL segment,
+///   so no older manifest that can still be chosen references a deleted file; no deletion
+///   happens while a failed install's manifest or frame may still be chosen by a restart, or
+///   after a failed deletion, until a later install succeeds (review 13a-2.2, 13a-5; ADR 0036
+///   decision 5); manifests numbered above the one chosen at recovery (`kept_manifests`) are
+///   never deleted by this process (review 13a-7);
+/// - no install or cleanup lists the directory (Phase 26 exit 1).
+pub struct Checkpointer {
+    vfs: Arc<dyn Vfs>,
+    current: ManifestV2,
+    /// Whether `current` is known to be durable: this process wrote and synced it (bootstrap
+    /// or an install). False for the manifest recovery chose (it may be readable but not
+    /// durable, P0 rule), until the first install: [`Checkpointer::cleanup`] and
+    /// [`Checkpointer::remove_orphans`] delete nothing before.
+    durable: bool,
+    /// The next id to hand out.
+    allocated: u64,
+    /// The first id this checkpointer handed out: new files of an install must lie in
+    /// `[first_id, allocated)`, and the orphan scan never touches them.
+    first_id: u64,
+    /// The `next_file_id` of the manifest this checkpointer started from (the one recovery
+    /// chose): the orphan scan never deletes a file at or above it, even after a lease
+    /// extension raised `current.next_file_id` (such a file is reported and left by this
+    /// process, code review of item 4).
+    chosen_next_file_id: u64,
+    retired: RetireQueue,
+    kept_manifests: BTreeSet<String>,
+    /// Deletions are suspended until the next successful install.
+    suspended: bool,
+    /// Files of failed installs whose manifest or frame may survive a restart: never deleted
+    /// at runtime (orphans for the next recovery).
+    stranded: BTreeSet<FileId>,
+    /// Phase 25a (item A1; the runtime orphan scan, ADR 0018 amendment note): the names
+    /// recovery kept as orphans because it wrote no manifest and saw no newer one, frozen
+    /// there and deleted (each re-checked) at this process's first successful install. Never
+    /// recomputed: a run this process retires is never in it.
+    deferred: BTreeSet<String>,
+    /// Phase 26: the file edits are appended to; `None` (closed) after open and after a failed
+    /// append or roll: the next install rolls.
+    log: Option<OpenLog>,
+    /// Phase 26: the number of the next roll attempt: above every `MANIFEST-*` recovery listed
+    /// and every attempt of this process, failed ones included (ADR 0036 decision 5).
+    next_number: u64,
+    /// Phase 26: the manifest numbers this process knows of (recovery's listing, its own rolls
+    /// and failed attempts): cleanup deletes those below the current one, never listing.
+    known: BTreeSet<u64>,
+    /// Phase 26: every file the current manifest references, with its kind and reference (the
+    /// "referenced once" and "same reference" rules in O(edit)).
+    referenced: HashMap<FileId, (FileKind, FileRef)>,
+    /// Phase 26: a file rolls once its edits reach `max(roll_min, snapshot bytes)`.
+    roll_min: u64,
+    /// Phase 26: the WAL writer's segments ([`Checkpointer::set_segments`]); cleanup deletes no
+    /// segment without it.
+    segments: Option<SegmentList>,
+    /// Phase 26 (ADR 0040): the live [`FileHold`]s.
+    holds: Holds,
+    #[cfg(feature = "testing")]
+    probe: Option<PhaseProbe>,
+    stats: CheckpointStats,
+}
+
+/// The highest id among the id-named files in `names`.
+pub fn highest_file_id(names: &[String]) -> Option<FileId> {
+    names
+        .iter()
+        .filter_map(|n| parse_file_name(n).map(|(id, _)| id))
+        .max()
+}
+
+/// `remove`, with a name that is already gone counting as removed (review 13a-2.6). Phase 26
+/// (finding L3): after a failed remove, [`Vfs::exists`] answers instead of a listing; a
+/// failing `exists` counts as present.
+fn remove_tolerant(vfs: &dyn Vfs, name: &str) -> Result<()> {
+    remove_counted(vfs, name).map(|_| ())
+}
+
+/// [`remove_tolerant`], telling whether the file was removed (`false`: it was not there).
+fn remove_counted(vfs: &dyn Vfs, name: &str) -> Result<bool> {
+    match vfs.remove(name) {
+        Ok(()) => Ok(true),
+        Err(_) if vfs.exists(name).is_ok_and(|exists| !exists) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The reference index of `m`.
+fn index_of(m: &ManifestV2) -> HashMap<FileId, (FileKind, FileRef)> {
+    m.files().map(|(kind, f)| (f.id, (kind, f))).collect()
+}
+
+impl Checkpointer {
+    fn with(vfs: Arc<dyn Vfs>, current: ManifestV2, first_id: u64) -> Self {
+        let first_id = first_id.max(1);
+        Self {
+            vfs,
+            durable: false,
+            chosen_next_file_id: current.next_file_id.0,
+            referenced: index_of(&current),
+            next_number: current.n + 1,
+            known: BTreeSet::from([current.n]),
+            current,
+            allocated: first_id,
+            first_id,
+            retired: RetireQueue::default(),
+            kept_manifests: BTreeSet::new(),
+            suspended: false,
+            stranded: BTreeSet::new(),
+            deferred: BTreeSet::new(),
+            log: None,
+            roll_min: MANIFEST_ROLL_MIN,
+            segments: None,
+            holds: Holds::default(),
+            #[cfg(feature = "testing")]
+            probe: None,
+            stats: CheckpointStats::default(),
+        }
+    }
+
+    /// The checkpointer of a recovered database whose chosen (durable) manifest is `current`,
+    /// with the directory listing `names` (recovery's; the last listing this checkpointer
+    /// sees). Allocations start at `max(next_file_id, highest id on disk + 1)`, so the first
+    /// one extends the lease above every file on disk (ADR 0018 amendment 1). The manifests of
+    /// the listing are the known ones, and the first roll is numbered above all of them.
+    /// Nothing is deleted before the first install of this checkpointer, which rolls: the
+    /// chosen manifest may be readable but not durable (P0 rule), and its tail may be torn.
+    pub fn recovered(vfs: Arc<dyn Vfs>, current: ManifestV2, names: &[String]) -> Self {
+        let first = Self::first_free(&current, names);
+        let mut c = Self::with(vfs, current, first);
+        c.known
+            .extend(names.iter().filter_map(|n| parse_manifest_name(n)));
+        c.next_number = c.known.last().map_or(1, |n| n + 1).max(c.next_number);
+        c
+    }
+
+    fn first_free(current: &ManifestV2, names: &[String]) -> u64 {
+        let above_disk = highest_file_id(names).map_or(1, |id| id.0.saturating_add(1));
+        current.next_file_id.0.max(above_disk)
+    }
+
+    /// Manifests that recovery found numbered above the one it chose (`kept_manifests`, fixed
+    /// at plan time): this process never deletes them (review 13a-7).
+    pub fn set_kept_manifests(&mut self, names: impl IntoIterator<Item = String>) {
+        self.kept_manifests = names.into_iter().collect();
+    }
+
+    /// The WAL writer's segment list ([`crate::wal::WalWriter::segment_list`]): cleanup deletes
+    /// covered segments from it, never listing (Phase 26, ADR 0036 decision 6).
+    pub fn set_segments(&mut self, segments: SegmentList) {
+        self.segments = Some(segments);
+    }
+
+    /// A file rolls once its edits reach `max(roll_min, snapshot bytes)` (ADR 0036 decision 3;
+    /// 1 MiB by default, `LsmConfig::manifest_roll_min`).
+    pub fn set_roll_min(&mut self, bytes: u64) {
+        self.roll_min = bytes;
+    }
+
+    /// Recovery kept `names` as orphans because it wrote no manifest and saw no newer manifest
+    /// (Phase 25a item A1; Phase 25 spec, "The runtime orphan scan"): delete exactly these at
+    /// this process's first successful install, each re-checked then; never recomputed. Names
+    /// already deferred stay.
+    pub fn defer_orphans(&mut self, names: BTreeSet<String>) {
+        self.deferred.extend(names);
+    }
+
+    /// Review of A1–A2 (M2): when frozen names wait, installs an empty edit (which runs the
+    /// runtime orphan scan) and cleans up, so a quiet reopen's orphans go at the first
+    /// checkpoint even with nothing else to install. A no-op without frozen names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Checkpointer::install_edit`].
+    pub fn install_for_deferred(&mut self) -> Result<()> {
+        if self.deferred.is_empty() {
+            return Ok(());
+        }
+        self.install_edit(&ManifestEdit::default())?;
+        self.cleanup();
+        Ok(())
+    }
+
+    /// The frozen orphan names still waiting for a successful install (tests).
+    #[cfg(feature = "testing")]
+    pub fn deferred_orphans(&self) -> &BTreeSet<String> {
+        &self.deferred
+    }
+
+    /// Replaces the phase probe.
+    #[cfg(feature = "testing")]
+    pub fn set_probe(&mut self, probe: Option<PhaseProbe>) {
+        self.probe = probe;
+    }
+
+    /// Removes and returns the phase probe (recovery reports its cleanup as its own phase).
+    #[cfg(feature = "testing")]
+    pub fn take_probe(&mut self) -> Option<PhaseProbe> {
+        self.probe.take()
+    }
+
+    /// The directory (the full-state writer path of `crate::testing`).
+    #[cfg(feature = "testing")]
+    pub(crate) fn vfs(&self) -> &Arc<dyn Vfs> {
+        &self.vfs
+    }
+
+    /// The phase probe (the full-state writer path of `crate::testing`).
+    #[cfg(feature = "testing")]
+    pub(crate) fn probe(&self) -> Option<&PhaseProbe> {
+        self.probe.as_ref()
+    }
+
+    /// The current manifest (`n` is the number of the file holding it).
+    pub fn current(&self) -> &ManifestV2 {
+        &self.current
+    }
+
+    /// The id the next [`Checkpointer::allocate`] hands out.
+    pub fn next_id(&self) -> FileId {
+        FileId(self.allocated)
+    }
+
+    /// Whether the current manifest is known to be durable (this process wrote and synced it:
+    /// bootstrap or an install).
+    pub fn is_durable(&self) -> bool {
+        self.durable
+    }
+
+    /// Whether deletions are suspended (a failed deletion, or a failed install whose manifest
+    /// or frame may survive) until the next successful install.
+    pub fn deletions_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Whether the next install appends to the current file (it rolls otherwise: after open,
+    /// after a failure; the volume rules are checked at the install).
+    pub fn log_open(&self) -> bool {
+        self.log.is_some()
+    }
+
+    /// Closes the log, so the next install rolls (test support: the roll paths of the engine's
+    /// fault tests; a closed log is otherwise only the state after open or a failure).
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn close_log(&mut self) {
+        self.log = None;
+    }
+
+    /// The files of failed installs this process never deletes (tests).
+    #[cfg(feature = "testing")]
+    pub fn stranded(&self) -> &BTreeSet<FileId> {
+        &self.stranded
+    }
+
+    /// The manifest numbers this process knows of (tests).
+    #[cfg(feature = "testing")]
+    pub fn known_manifests(&self) -> &BTreeSet<u64> {
+        &self.known
+    }
+
+    /// The retire queue, for components that drop files later.
+    pub fn retire_queue(&self) -> RetireQueue {
+        self.retired.clone()
+    }
+
+    /// Bytes written per kind, installs, `max_buffered`, deletions.
+    pub fn stats(&self) -> &CheckpointStats {
+        &self.stats
+    }
+
+    /// Records a component writer's largest buffer in [`CheckpointStats::max_buffered`].
+    pub fn note_buffered(&mut self, bytes: usize) {
+        self.stats.max_buffered = self.stats.max_buffered.max(bytes);
+    }
+
+    /// Counts a derived entry the engine's install replaced by its fallback
+    /// (`CheckpointStats::derived_mismatches`).
+    pub fn note_derived_mismatch(&mut self) {
+        self.stats.derived_mismatches += 1;
+    }
+
+    /// Holds the current manifest's files and the WAL it needs (ADR 0040), O(files), until the
+    /// returned guard drops (item 26b/3's backup).
+    pub fn hold(&mut self) -> FileHold {
+        let min_replay_from = self.current.min_replay_from();
+        let files = self.referenced.keys().copied().collect();
+        let mut holds = self.holds.lock();
+        holds.0 += 1;
+        let id = holds.0;
+        holds.1.insert(
+            id,
+            Held {
+                files,
+                min_replay_from,
+            },
+        );
+        drop(holds);
+        FileHold {
+            id,
+            manifest: self.current.clone(),
+            min_replay_from,
+            holds: self.holds.clone(),
+        }
+    }
+
+    /// The next id of the lease; if the lease is used up, first extends it by
+    /// [`FILE_ID_LEASE`] (one manifest edit) and hands the id out only after that edit is
+    /// durable.
+    ///
+    /// # Errors
+    ///
+    /// The lease extension's error; no id is handed out then.
+    pub fn allocate(&mut self) -> Result<FileId> {
+        if self.allocated >= self.current.next_file_id.0 {
+            self.extend_lease(FILE_ID_LEASE)?;
+        }
+        let id = FileId(self.allocated);
+        self.allocated += 1;
+        Ok(id)
+    }
+
+    /// Ids left in the durable lease before the next allocation extends it (tests).
+    #[cfg(feature = "testing")]
+    pub fn lease_remaining(&self) -> u64 {
+        self.current.next_file_id.0.saturating_sub(self.allocated)
+    }
+
+    /// Installs a `NextFileId` edit raising `next_file_id` to `max(next_file_id, next id) +
+    /// ids` (a lease extension). Recovery calls it before replay with a lease sized for its
+    /// spills (review 13a-2.4); [`Checkpointer::allocate`] calls it with [`FILE_ID_LEASE`].
+    ///
+    /// # Errors
+    ///
+    /// The install's errors.
+    pub fn extend_lease(&mut self, ids: u64) -> Result<()> {
+        let next = FileId(
+            self.current
+                .next_file_id
+                .0
+                .max(self.allocated)
+                .saturating_add(ids),
+        );
+        // R2-M4 of Phase 25: an extension does not run the runtime orphan scan.
+        self.install_edit_with(&ManifestEdit::new(vec![EditOp::NextFileId { next }]), false)?;
+        self.stats.lease_extensions += 1;
+        Ok(())
+    }
+
+    /// The name an install's error names: the file the edit would go to.
+    fn target_name(&self) -> String {
+        manifest_name(self.log.as_ref().map_or(self.next_number, |l| l.n))
+    }
+
+    /// Validates `edit` against the current manifest, makes it durable (an appended frame and
+    /// `sync_data`, or a roll) and applies it (Phase 26 spec, "Install"). Returns the files
+    /// the edit stopped referencing, which the caller retires once memory no longer uses them.
+    /// No directory listing; O(edit) work and I/O, except a roll's snapshot.
+    ///
+    /// Checked before anything is written (release builds too): every op applies
+    /// ([`ManifestEdit::apply_to`]'s rules, `checkpoint_ts` never going back among them); a
+    /// file the current manifest references keeps its kind and reference and is not
+    /// referenced twice; every new file was allocated by this checkpointer, lies below
+    /// `next_file_id` and exists with the recorded length; a touched derived entry's
+    /// `replay_from` is at most `checkpoint_ts`. "Allocated by this checkpointer", not "by this
+    /// attempt": LSM flushes allocate run ids between installs.
+    ///
+    /// A roll happens when the log is closed (after open, after a failure), when the file's
+    /// edits reach `max(roll_min, snapshot bytes)`, or when the frame would take the file above
+    /// [`MAX_MANIFEST_LEN`] (ADR 0036 decision 3).
+    ///
+    /// # Errors
+    ///
+    /// `CheckpointCorrupted` naming the manifest for a violated check; I/O errors. After an
+    /// error the current manifest is unchanged and the log is closed if anything was written.
+    /// A failed append strands the edit's new files and suspends deletions until the next
+    /// successful install (the frame may be durable); a failed roll does the same if its file
+    /// could not be removed (ADR 0036 decision 5).
+    pub fn install_edit(&mut self, edit: &ManifestEdit) -> Result<InstallOutcome> {
+        self.install_edit_with(edit, true)
+    }
+
+    /// [`Checkpointer::install_edit`]; `scan`: run the runtime orphan scan after it.
+    fn install_edit_with(&mut self, edit: &ManifestEdit, scan: bool) -> Result<InstallOutcome> {
+        let name = self.target_name();
+        let undo = edit
+            .apply_undoable(&mut self.current)
+            .map_err(|reason| corrupted(&name, reason))?;
+        let (unreferenced, new_files) = match self.check_applied(&undo) {
+            Ok(delta) => delta,
+            Err(e) => {
+                undo.restore(&mut self.current);
+                return Err(e);
+            }
+        };
+        debug_assert_eq!(
+            self.current.check(),
+            Ok(()),
+            "a validated edit keeps every rule"
+        );
+        let new_ids: Vec<FileId> = new_files.iter().map(|(_, f)| f.id).collect();
+        let written = match self.append_frame(edit, &new_ids) {
+            Some(appended) => appended.map(|()| false),
+            None => self.roll(&new_ids).map(|()| true),
+        };
+        let rolled = match written {
+            Ok(rolled) => rolled,
+            Err(e) => {
+                undo.restore(&mut self.current);
+                return Err(e);
+            }
+        };
+        for (id, _) in &unreferenced {
+            self.referenced.remove(id);
+        }
+        for (kind, f) in undo.files_after(&self.current) {
+            self.referenced.insert(f.id, (kind, f));
+        }
+        for (kind, f) in &new_files {
+            self.stats.add_file(*kind, f.len);
+        }
+        self.installed(scan);
+        Ok(InstallOutcome {
+            unreferenced,
+            rolled,
+        })
+    }
+
+    /// The checks of [`Checkpointer::install_edit`] on the applied edit: the files it stopped
+    /// referencing and its new files.
+    fn check_applied(&self, undo: &EditUndo) -> Result<FilesDelta> {
+        let name = self.target_name();
+        let fail = |reason: String| Err(corrupted(&name, reason));
+        let before: HashMap<FileId, (FileKind, FileRef)> = undo
+            .files_before()
+            .into_iter()
+            .map(|(k, f)| (f.id, (k, f)))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut new_files = Vec::new();
+        for (kind, f) in undo.files_after(&self.current) {
+            if !seen.insert(f.id) {
+                return fail(format!("file id {} referenced twice", f.id.0));
+            }
+            let known = before.get(&f.id).or_else(|| self.referenced.get(&f.id));
+            match known {
+                Some(&(k, o)) if k == kind && o == f => {
+                    if !before.contains_key(&f.id) {
+                        return fail(format!("file id {} referenced twice", f.id.0));
+                    }
+                }
+                Some(&(k, _)) if k != kind => {
+                    return fail(format!(
+                        "file {} referenced as {} but the current manifest's reference is {}",
+                        f.id.0,
+                        kind.ext(),
+                        k.ext()
+                    ));
+                }
+                Some(_) => {
+                    return fail(format!(
+                        "file {} differs from the current manifest's reference",
+                        f.id.0
+                    ));
+                }
+                None => {
+                    self.check_new_file(&name, kind, f)?;
+                    new_files.push((kind, f));
+                }
+            }
+        }
+        for key in undo.touched_derived() {
+            if let Some(r) = self
+                .current
+                .derived
+                .get(&key)
+                .and_then(DerivedState::replay_from)
+                && r > self.current.checkpoint_ts
+            {
+                return fail(format!(
+                    "derived entry {key:?}: replay_from {r} above checkpoint_ts {}",
+                    self.current.checkpoint_ts
+                ));
+            }
+        }
+        let unreferenced = before
+            .into_iter()
+            .filter(|(id, _)| !seen.contains(id))
+            .map(|(id, (kind, _))| (id, kind))
+            .collect();
+        Ok((unreferenced, new_files))
+    }
+
+    /// A file the current manifest does not reference: allocated by this checkpointer, below
+    /// `next_file_id`, present with the recorded length (`exists`, then `open_read`: O(1) I/O,
+    /// no listing; Phase 26 spec, "Checkpointer"). A broken rule is `CheckpointCorrupted`
+    /// naming `manifest`; I/O errors are returned as they are.
+    fn check_new_file(&self, manifest: &str, kind: FileKind, f: FileRef) -> Result<()> {
+        let fail = |reason: String| Err(corrupted(manifest, reason));
+        if !(self.first_id..self.allocated).contains(&f.id.0) {
+            return fail(format!(
+                "file {} was not allocated by this checkpointer",
+                f.id.0
+            ));
+        }
+        if f.id >= self.current.next_file_id {
+            return fail(format!(
+                "file id {} not below next_file_id {}",
+                f.id.0, self.current.next_file_id.0
+            ));
+        }
+        let file = file_name(f.id, kind);
+        if !self.vfs.exists(&file)? {
+            return fail(format!("file {file} missing"));
+        }
+        let len = self.vfs.open_read(&file)?.len()?;
+        if len != f.len {
+            return fail(format!(
+                "file {file} has {len} bytes, the reference {}",
+                f.len
+            ));
+        }
+        Ok(())
+    }
+
+    /// Appends `edit` to the open log and syncs it: `None` if the install must roll instead
+    /// (the log is closed, its edits reached `max(roll_min, snapshot)`, or the frame would take
+    /// the file above [`MAX_MANIFEST_LEN`]). A failed append closes the log, strands `new` and
+    /// suspends deletions.
+    fn append_frame(&mut self, edit: &ManifestEdit, new: &[FileId]) -> Option<Result<()>> {
+        let log = self.log.as_mut()?;
+        if log.edits >= self.roll_min.max(log.snapshot) {
+            return None;
+        }
+        let frame = edit_frame(log.salt, log.seq + 1, edit).ok()?;
+        if log.len + frame.len() as u64 > MAX_MANIFEST_LEN as u64 {
+            return None;
+        }
+        #[cfg(feature = "testing")]
+        mark(self.probe.as_ref(), Phase::ManifestWrite);
+        let written = log.file.append(&frame).and_then(|()| log.file.sync_data());
+        if let Err(e) = written {
+            // The frame may be durable: nothing the edit removed is deleted (it stays current
+            // here) and nothing it added is deleted (stranded), and no frame follows a tear.
+            self.stats.failed_installs += 1;
+            self.log = None;
+            self.stranded.extend(new.iter().copied());
+            self.suspended = true;
+            return Some(Err(e));
+        }
+        log.seq += 1;
+        log.len += frame.len() as u64;
+        log.edits += frame.len() as u64;
+        self.stats.edit_bytes += frame.len() as u64;
+        self.stats.manifest_bytes += frame.len() as u64;
+        Some(Ok(()))
+    }
+
+    /// A roll (ADR 0036 decision 3): `MANIFEST-<next_number>` (the counter counts every
+    /// attempt) is created with the current manifest's snapshot under a new salt, synced, and
+    /// the directory synced; it is then the open log. Any failure closes the log. If the failed
+    /// file cannot be removed (it may be chosen by a restart), `new` is stranded and deletions
+    /// are suspended, and its name stays known, so cleanup removes a surviving one after a
+    /// later roll succeeds; once removed and the directory synced, it is forgotten.
+    fn roll(&mut self, new: &[FileId]) -> Result<()> {
+        self.log = None;
+        let n = self.next_number;
+        self.next_number += 1;
+        let name = manifest_name(n);
+        let vfs = self.vfs.clone();
+        let previous_n = std::mem::replace(&mut self.current.n, n);
+        let bytes = match self.current.encode(vfs.random_u64()) {
+            Ok(bytes) => bytes,
+            Err(rule) => {
+                self.current.n = previous_n;
+                return Err(corrupted(&name, rule));
+            }
+        };
+        #[cfg(feature = "testing")]
+        mark(self.probe.as_ref(), Phase::ManifestWrite);
+        self.known.insert(n);
+        let written = vfs.create(&name).and_then(|mut file| {
+            file.append(&bytes)
+                .and_then(|()| file.sync())
+                .and_then(|()| vfs.sync_dir())
+                .map(|()| file)
+        });
+        let file = match written {
+            Ok(file) => file,
+            Err(e) => {
+                self.current.n = previous_n;
+                self.stats.failed_installs += 1;
+                // A restart must not choose a manifest whose bytes may not be durable.
+                let removed = remove_tolerant(vfs.as_ref(), &name).and_then(|()| vfs.sync_dir());
+                if removed.is_err() {
+                    self.stranded.extend(new.iter().copied());
+                    self.suspended = true;
+                } else {
+                    self.known.remove(&n);
+                }
+                return Err(e);
+            }
+        };
+        let salt = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+        self.log = Some(OpenLog {
+            n,
+            salt,
+            file,
+            seq: 0,
+            len: bytes.len() as u64,
+            snapshot: bytes.len() as u64,
+            edits: 0,
+        });
+        self.stats.rolls += 1;
+        self.stats.manifest_bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// After a successful install: durable, deletions resumed, the runtime orphan scan if
+    /// `scan`.
+    fn installed(&mut self, scan: bool) {
+        self.stats.installs += 1;
+        self.durable = true;
+        self.suspended = false;
+        if scan {
+            // Phase 25a (item A1): the install is durable, so the scan's errors are swallowed.
+            self.remove_deferred();
+        }
+    }
+
+    /// Installs a whole manifest as a roll (recovery's tests and the full-state writer path of
+    /// `crate::testing`; the engine installs edits). The checkpointer sets `n` and
+    /// `next_file_id`. Checked as [`Checkpointer::install_edit`] checks an edit, over the whole
+    /// manifest (O(manifest)), and the system entry and every full-state entry must name a
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Checkpointer::install_edit`].
+    pub fn install(&mut self, mut next: ManifestV2) -> Result<InstallOutcome> {
+        let name = manifest_name(self.next_number);
+        let fail = |reason: String| Err(corrupted(&name, reason));
+        if next.checkpoint_ts < self.current.checkpoint_ts {
+            return fail(format!(
+                "checkpoint_ts {} below the current {}",
+                next.checkpoint_ts, self.current.checkpoint_ts
+            ));
+        }
+        if next.system.file.is_none() {
+            return fail("system entry without a file".to_owned());
+        }
+        for (table, c) in &next.tables {
+            if let TableComponent::FullState(FullStateEntry { file: None, .. }) = c {
+                return fail(format!("table {table}: full-state entry without a file"));
+            }
+        }
+        next.next_file_id = self.current.next_file_id;
+        let mut new_files = Vec::new();
+        for (kind, f) in next.files() {
+            match self.referenced.get(&f.id) {
+                Some(&(k, o)) if k == kind && o == f => {}
+                Some(&(k, _)) if k != kind => {
+                    return fail(format!(
+                        "file {} referenced as {} but the current manifest's reference is {}",
+                        f.id.0,
+                        kind.ext(),
+                        k.ext()
+                    ));
+                }
+                Some(_) => {
+                    return fail(format!(
+                        "file {} differs from the current manifest's reference",
+                        f.id.0
+                    ));
+                }
+                None => {
+                    self.check_new_file(&name, kind, f)?;
+                    new_files.push((kind, f));
+                }
+            }
+        }
+        let next_index = index_of(&next);
+        let unreferenced = self
+            .referenced
+            .iter()
+            .filter(|(id, _)| !next_index.contains_key(id))
+            .map(|(id, (kind, _))| (*id, *kind))
+            .collect();
+        next.n = self.current.n;
+        let previous = std::mem::replace(&mut self.current, next);
+        let new_ids: Vec<FileId> = new_files.iter().map(|(_, f)| f.id).collect();
+        if let Err(e) = self.roll(&new_ids) {
+            self.current = previous;
+            return Err(e);
+        }
+        self.referenced = next_index;
+        for (kind, f) in new_files {
+            self.stats.add_file(kind, f.len);
+        }
+        self.installed(true);
+        Ok(InstallOutcome {
+            unreferenced,
+            rolled: true,
+        })
+    }
+
+    /// The runtime orphan scan (Phase 25 spec, "The runtime orphan scan", steps 2–4): after a
+    /// successful install (which lifted any suspension), deletes each frozen name that is still
+    /// id-named, unreferenced by the current manifest, not stranded and below
+    /// `min(current.next_file_id, first_id, chosen_next_file_id)`; names that fail a check
+    /// leave the set undeleted. Then `sync_dir`, the set cleared and the count added to
+    /// [`CheckpointStats::runtime_orphans_deleted`]. The scan is attempted once (review of
+    /// A1–A2, M1): a failed remove or `sync_dir` drops the remaining names, which the next
+    /// recovery reports again, and does **not** suspend the general deletions: the frozen names
+    /// belong to no manifest a restart could choose, so the cleanup's guarantees do not depend
+    /// on them. No listing (Phase 26).
+    fn remove_deferred(&mut self) {
+        if self.deferred.is_empty() || self.suspended || !self.durable {
+            return;
+        }
+        #[cfg(feature = "testing")]
+        mark(self.probe.as_ref(), Phase::RuntimeOrphanScan);
+        let below = self
+            .current
+            .next_file_id
+            .0
+            .min(self.first_id)
+            .min(self.chosen_next_file_id);
+        let names = std::mem::take(&mut self.deferred);
+        let doomed: Vec<String> = names
+            .into_iter()
+            .filter(|n| {
+                parse_file_name(n).is_some_and(|(id, _)| {
+                    // `stranded` ids were allocated by this checkpointer, so they are at or
+                    // above `first_id` and the bound already excludes them; the check stays as
+                    // defense in depth.
+                    id.0 < below
+                        && !self.referenced.contains_key(&id)
+                        && !self.stranded.contains(&id)
+                })
+            })
+            .collect();
+        let vfs = self.vfs.clone();
+        if doomed.is_empty() {
+            return;
+        }
+        // Removes up to the first failure; the names from it on are dropped (the set is already
+        // empty), left on disk for the next recovery's orphan scan.
+        let removed = doomed
+            .iter()
+            .take_while(|n| remove_tolerant(vfs.as_ref(), n).is_ok())
+            .count();
+        // Removed but not followed by a successful `sync_dir`: possibly back after a crash,
+        // and then the next recovery's orphans again; not counted.
+        if removed > 0 && vfs.sync_dir().is_ok() {
+            self.stats.deleted += removed as u64;
+            self.stats.runtime_orphans_deleted += removed as u64;
+        }
+    }
+
+    /// Deletes, unless deletions are suspended or the current manifest is not durable yet, in
+    /// this order (Phase 26 finding M9; ADR 0036 decision 6), without listing the directory:
+    /// 1. the manifests this process knows of numbered below the current one, except
+    ///    `kept_manifests`, then `sync_dir`; nothing below runs unless this succeeded;
+    /// 2. retired files the current manifest and every [`FileHold`] do not reference
+    ///    (re-checked here, under the manifest mutex; a referenced one stays queued), named by
+    ///    their queued kind, then `sync_dir`;
+    /// 3. WAL segments of [`Checkpointer::set_segments`]'s list whose successor starts at or
+    ///    below `min_replay_from + 1` over the current manifest and every hold (ADR 0018;
+    ///    persisted derived entries hold the WAL, `rebuild-required` ones never do: Phase 14
+    ///    invariant P2), then `sync_dir`.
+    ///
+    /// A file or segment is removed only once no older manifest that references it remains. A
+    /// retired file leaves the queue only after its `remove` (or a "not found") and the
+    /// following `sync_dir` succeeded. Errors are not returned: the failed file stays queued
+    /// and deletions are suspended until the next successful install (review 13a-5). P0
+    /// checkpoints and `.tmp` files are removed by recovery only
+    /// ([`Checkpointer::remove_leftovers`]).
+    pub fn cleanup(&mut self) {
+        if self.suspended || !self.durable {
+            return;
+        }
+        #[cfg(feature = "testing")]
+        mark(self.probe.as_ref(), Phase::CheckpointCleanup);
+        if self.try_cleanup().is_err() {
+            self.suspended = true;
+        }
+    }
+
+    fn try_cleanup(&mut self) -> Result<()> {
+        let vfs = self.vfs.clone();
+        let vfs = vfs.as_ref();
+
+        // 1. Superseded manifests, first.
+        let superseded: Vec<u64> = self
+            .known
+            .range(..self.current.n)
+            .copied()
+            .filter(|&n| !self.kept_manifests.contains(&manifest_name(n)))
+            .collect();
+        if !superseded.is_empty() {
+            // Only actual removals count: a known name may already be gone.
+            let mut removed = 0;
+            for &n in &superseded {
+                removed += u64::from(remove_counted(vfs, &manifest_name(n))?);
+            }
+            vfs.sync_dir()?;
+            for n in &superseded {
+                self.known.remove(n);
+            }
+            self.stats.deleted += removed;
+        }
+
+        let (held, held_replay) = {
+            let holds = self.holds.lock();
+            let files: std::collections::HashSet<FileId> = holds
+                .1
+                .values()
+                .flat_map(|h| h.files.iter().copied())
+                .collect();
+            let replay = holds.1.values().map(|h| h.min_replay_from).min();
+            (files, replay)
+        };
+
+        // 2. Retired files.
+        let mut queued = self.retired.take();
+        queued.sort_unstable();
+        queued.dedup();
+        let mut keep = Vec::new();
+        let mut removed = Vec::new();
+        let mut result = Ok(());
+        for (id, kind) in queued {
+            if self.stranded.contains(&id) {
+                continue;
+            }
+            if self.referenced.contains_key(&id) || held.contains(&id) || result.is_err() {
+                keep.push((id, kind));
+                continue;
+            }
+            match remove_tolerant(vfs, &file_name(id, kind)) {
+                Ok(()) => removed.push((id, kind)),
+                Err(e) => {
+                    keep.push((id, kind));
+                    result = Err(e);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            match result.as_ref().map(|_| vfs.sync_dir()) {
+                Ok(Ok(())) => self.stats.deleted += removed.len() as u64,
+                Ok(Err(e)) => {
+                    keep.append(&mut removed);
+                    result = Err(e);
+                }
+                // Removed but not followed by a successful `sync_dir`: still queued.
+                Err(_) => keep.append(&mut removed),
+            }
+        }
+        self.retired.retire_all(keep);
+        result?;
+
+        // 3. Covered WAL segments, from the writer's list.
+        let Some(segments) = &self.segments else {
+            return Ok(());
+        };
+        let replay = held_replay.map_or(self.current.min_replay_from(), |h| {
+            h.min(self.current.min_replay_from())
+        });
+        let covered = segments.covered(replay.next());
+        if covered.is_empty() {
+            return Ok(());
+        }
+        for name in &covered {
+            remove_tolerant(vfs, name)?;
+        }
+        vfs.sync_dir()?;
+        segments.remove(&covered);
+        self.stats.deleted += covered.len() as u64;
+        Ok(())
+    }
+
+    /// Recovery's removal of P0 checkpoints and their temporary files
+    /// (`checkpoint-<ts:020>.ckpt.tmp`) in its listing `names` (Phase 26: no runtime cleanup
+    /// lists the directory, so only recovery finds them), then `sync_dir`. Any other `.tmp`
+    /// name is not the engine's and stays (Phase 30a item 25). Nothing happens unless the
+    /// current manifest is durable and deletions are not suspended.
+    ///
+    /// # Errors
+    ///
+    /// A failed `remove` or `sync_dir` (deletions are then suspended).
+    pub fn remove_leftovers(&mut self, names: &[String]) -> Result<()> {
+        if self.suspended || !self.durable {
+            return Ok(());
+        }
+        let leftovers: Vec<&String> = names
+            .iter()
+            .filter(|n| parse_checkpoint_name(n).is_some() || is_p0_temporary(n))
+            .collect();
+        if leftovers.is_empty() {
+            return Ok(());
+        }
+        let removed = leftovers
+            .iter()
+            .try_for_each(|n| remove_tolerant(self.vfs.as_ref(), n))
+            .and_then(|()| self.vfs.sync_dir());
+        if let Err(e) = removed {
+            self.suspended = true;
+            return Err(e);
+        }
+        self.stats.deleted += leftovers.len() as u64;
+        Ok(())
+    }
+
+    /// The orphan scan of recovery (Phase 13a spec, recovery step 6.4): deletes id-named files
+    /// with an id below the current manifest's `next_file_id` that it does not reference,
+    /// except ids this checkpointer handed out (their owners retire them) and stranded files,
+    /// and returns their names. Files with ids at or above `next_file_id` are left. The caller
+    /// runs it only after this recovery installed a manifest and only if no manifest numbered
+    /// above the chosen one exists (ADR 0018 amendment 2); nothing happens while deletions are
+    /// suspended. Recovery's only: it lists the directory.
+    ///
+    /// # Errors
+    ///
+    /// A failed `remove` or `sync_dir` (deletions are then suspended); listing errors.
+    pub fn remove_orphans(&mut self) -> Result<Vec<String>> {
+        if self.suspended || !self.durable {
+            return Ok(Vec::new());
+        }
+        let orphans = self.orphans()?;
+        let vfs = self.vfs.as_ref();
+        if orphans.is_empty() {
+            return Ok(orphans);
+        }
+        let removed = orphans
+            .iter()
+            .try_for_each(|n| remove_tolerant(vfs, n))
+            .and_then(|()| vfs.sync_dir());
+        if let Err(e) = removed {
+            self.suspended = true;
+            return Err(e);
+        }
+        self.stats.deleted += orphans.len() as u64;
+        Ok(orphans)
+    }
+
+    /// The names [`Checkpointer::remove_orphans`] would delete now, without deleting anything
+    /// (recovery reports them as `orphans_kept` when it may not delete). Lists the directory
+    /// (recovery's only).
+    ///
+    /// # Errors
+    ///
+    /// The listing's I/O error.
+    pub fn orphans(&self) -> Result<Vec<String>> {
+        let below = self
+            .current
+            .next_file_id
+            .0
+            .min(self.first_id)
+            .min(self.chosen_next_file_id);
+        Ok(self
+            .vfs
+            .list()?
+            .into_iter()
+            .filter(|n| {
+                parse_file_name(n).is_some_and(|(id, _)| {
+                    id.0 < below
+                        && !self.referenced.contains_key(&id)
+                        && !self.stranded.contains(&id)
+                })
+            })
+            .collect())
+    }
+}
+
+/// The files an applied edit stopped referencing and its new files.
+type FilesDelta = (Vec<(FileId, FileKind)>, Vec<(FileKind, FileRef)>);
+
+/// The body of the empty system file the bootstrap writes (Phase 13a spec, "System component
+/// file"): `replay_from = 0`, `next_txn_id = 0`, no catalog records (footer `count = 0`).
+fn empty_system_body() -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u64(0);
+    w.u64(0);
+    w.into_bytes()
+}
+
+/// Whether `name` is a file an interrupted `create` can leave (Phase 30a item 2), in a
+/// directory [`holds_data`] found without data. The writers on the create path, none of which
+/// uses a temporary name: the lock file [`crate::LOCK_FILE`] (`Vfs::lock`); `<1>.sys`
+/// ([`SmallFileWriter::create`], in place; `<0>.sys` too); a manifest (`MANIFEST-1`, in
+/// place, any number accepted); the WAL writer's first segment (`new_segment`, in place,
+/// without data once `holds_data` said so) and a spare (`wal-spare-<n:020>.spare`, in place;
+/// a rollover renames it to a segment name); and a P0 checkpoint at timestamp 0 (an older
+/// binary's empty bootstrap checkpoint).
+fn is_create_leftover(name: &str) -> bool {
+    name == crate::LOCK_FILE
+        || parse_file_name(name)
+            .is_some_and(|(id, kind)| kind == FileKind::System && id <= FileId(1))
+        || parse_manifest_name(name).is_some()
+        || parse_checkpoint_name(name) == Some(Timestamp::ZERO)
+        || crate::wal::parse_segment_name(name).is_some()
+        || crate::wal::is_spare_name(name)
+}
+
+/// Whether `name` is the temporary name of a P0 checkpoint (`checkpoint-<ts:020>.ckpt.tmp`,
+/// the Phase 1 checkpointer's): the only `.tmp` name an engine writes (Phase 30a item 25).
+fn is_p0_temporary(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .is_some_and(|base| parse_checkpoint_name(base).is_some())
+}
+
+/// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database
+/// (a valid manifest, a manifest of another format, a corrupted one, or [`holds_data`]) or a
+/// file no interrupted `create` writes (Phase 30a item 2), removes leftovers of an interrupted
+/// bootstrap (never [`crate::LOCK_FILE`], Phase 26), and durably writes `<1>.sys` (empty
+/// history, `replay_from = 0`, `next_txn_id = 0`) and `MANIFEST-1` with
+/// `next_file_id = 1 + FILE_ID_LEASE`.
+///
+/// # Errors
+///
+/// `DatabaseExists` (an older manifest format among the reasons); `UnsupportedFormat` for a
+/// newer manifest format and `Unsupported` for a newer binary's manifest; `DirectoryNotEmpty`
+/// naming the first file that is not a leftover of an interrupted `create`, before anything is
+/// removed; I/O errors (the leftovers are removed by the next attempt).
+pub fn bootstrap(vfs: Arc<dyn Vfs>) -> Result<Checkpointer> {
+    let names = vfs.list()?;
+    // A valid manifest first (cheap); a manifest of an older format (Phase 29a: on the magic
+    // alone, format byte 0 only CRC-valid) counts as a database too. Only a manifest-less
+    // directory reads the WAL segments (`holds_data`).
+    match newest_valid_manifest(vfs.as_ref(), &names) {
+        Ok(Some(_)) => return Err(Error::DatabaseExists),
+        Ok(None) => {}
+        Err(Error::UnsupportedFormat {
+            kind: rizzdb_core::FormatKind::Manifest,
+            found,
+            expected,
+            ..
+        }) if found < expected => return Err(Error::DatabaseExists),
+        // Phase 26 (ADR 0036 decision 4): a CRC-valid snapshot whose file is corrupted is a
+        // database too (`open` reports the corruption).
+        Err(Error::CheckpointCorrupted { .. }) => return Err(Error::DatabaseExists),
+        Err(e) => return Err(e),
+    }
+    if holds_data(vfs.as_ref(), &names)? {
+        return Err(Error::DatabaseExists);
+    }
+    // Phase 30a item 2: only a name an interrupted `create` writes is a leftover; anything
+    // else refuses the directory before a file is removed.
+    if let Some(name) = names.iter().find(|n| !is_create_leftover(n)) {
+        return Err(Error::DirectoryNotEmpty { name: name.clone() });
+    }
+    // Phase 26 (ADR 0038): the lock file is never deleted.
+    let leftovers: Vec<&String> = names.iter().filter(|n| *n != crate::LOCK_FILE).collect();
+    for name in &leftovers {
+        vfs.remove(name)?;
+    }
+    if !leftovers.is_empty() {
+        vfs.sync_dir()?;
+    }
+    let id = FileId(1);
+    let mut writer = SmallFileWriter::create(vfs.as_ref(), FileKind::System, id)?;
+    writer.append(&empty_system_body())?;
+    let system = writer.finish(0)?;
+    vfs.sync_dir()?;
+    let manifest = ManifestV2 {
+        n: 1,
+        checkpoint_ts: Timestamp::ZERO,
+        next_file_id: FileId(1 + FILE_ID_LEASE),
+        system: SystemEntry {
+            replay_from: Timestamp::ZERO,
+            file: Some(system),
+        },
+        tables: BTreeMap::new(),
+        derived: BTreeMap::new(),
+    };
+    let name = manifest_name(1);
+    let bytes = manifest
+        .encode(vfs.random_u64())
+        .map_err(|rule| corrupted(&name, rule))?;
+    let mut file = vfs.create(&name)?;
+    file.append(&bytes)?;
+    file.sync()?;
+    vfs.sync_dir()?;
+    let mut checkpointer = Checkpointer::with(vfs, manifest, 2);
+    // Phase 26: this process wrote `MANIFEST-1` and synced it, so edits append to it (no
+    // other process's tear can follow its snapshot).
+    checkpointer.log = Some(OpenLog {
+        n: 1,
+        salt: u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")),
+        file,
+        seq: 0,
+        len: bytes.len() as u64,
+        snapshot: bytes.len() as u64,
+        edits: 0,
+    });
+    checkpointer.durable = true;
+    checkpointer.stats.system_bytes = system.len;
+    checkpointer.stats.manifest_bytes = bytes.len() as u64;
+    checkpointer.stats.installs = 1;
+    checkpointer.stats.rolls = 1;
+    Ok(checkpointer)
+}
+
+#[cfg(test)]
+mod edit_log_tests;
+#[cfg(test)]
+mod v2_tests;

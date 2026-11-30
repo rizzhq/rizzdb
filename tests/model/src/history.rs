@@ -7,16 +7,16 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
-use nexdb_core::{
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use rizzdb_core::{
     ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableDef, TableId,
     Timestamp, Value,
 };
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 
 use crate::query::{Expected, evaluate, matches};
 use crate::{Model, ModelTxn, TableDefInput};
-use nexdb_query::{
+use rizzdb_query::{
     Agg, Expr, Order, Query, ResultSet, avg, col, count, count_star, lit, max, min, sum,
 };
 
@@ -134,7 +134,7 @@ impl RowSpec {
     /// # Panics
     ///
     /// As [`RowSpec::to_row`].
-    pub fn to_row_for(&self, def: Option<&nexdb_core::TableDef>, key: i64) -> Row {
+    pub fn to_row_for(&self, def: Option<&rizzdb_core::TableDef>, key: i64) -> Row {
         let base = self.to_row(key);
         let Some(def) = def else {
             return base;
@@ -436,7 +436,7 @@ pub enum Op {
     /// Garbage-collect old versions (a no-op for the model).
     Gc,
     /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `items` (auto-commit DDL).
-    AlterItems { change: nexdb_core::SchemaChange },
+    AlterItems { change: rizzdb_core::SchemaChange },
     /// Phase 21: a batched point read of the `RowId`s every earlier `Insert` result of the
     /// history returned (live, deleted, updated, aborted) plus one never allocated, every
     /// `step`-th of them; with `columns`, projected to `id` and `category`. Results in `RowId`
@@ -627,7 +627,7 @@ impl IndexBounds<'_> {
     /// # Errors
     ///
     /// As `KeyRange::index`.
-    pub fn key_range(&self, cols: &[nexdb_core::IndexColumn]) -> Result<KeyRange, Error> {
+    pub fn key_range(&self, cols: &[rizzdb_core::IndexColumn]) -> Result<KeyRange, Error> {
         KeyRange::index(cols, self.eq, self.lower, self.upper)
     }
 }
@@ -1032,7 +1032,7 @@ fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
             slots: gen_line_patch(rng),
         },
         // `items` patches only in histories without schema changes (a dropped slot's patch
-        // is refused; its rule is tested in `nexdb-txn` `patch.rs`).
+        // is refused; its rule is tested in `rizzdb-txn` `patch.rs`).
         72..85 if cfg.ddl_ratio == 0.0 => Op::UpdateColumns {
             txn,
             target: PatchTarget::Items {
@@ -1164,8 +1164,8 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
 
 /// The columns [`Op::GetMany`] projects to: `id` and `category` (never dropped: the history's
 /// index uses `category`).
-pub const ITEMS_ID_CATEGORY: [nexdb_core::ColumnId; 2] =
-    [nexdb_core::ColumnId::ZERO, nexdb_core::ColumnId::new(1)];
+pub const ITEMS_ID_CATEGORY: [rizzdb_core::ColumnId; 2] =
+    [rizzdb_core::ColumnId::ZERO, rizzdb_core::ColumnId::new(1)];
 
 /// A `Scan`, or one of the other read ops by their ratios (no draw when a ratio is 0).
 /// Phase 23: a non-NULL value of column `pos` of `slot`'s index, from the domain its table's
@@ -1565,7 +1565,7 @@ pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
 }
 
 fn agg_name(agg: &Agg) -> &'static str {
-    use nexdb_query::AggFunc;
+    use rizzdb_query::AggFunc;
     match agg.func {
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",
@@ -1894,7 +1894,7 @@ pub trait HistoryTarget {
         txn: &Self::Txn,
         table: TableId,
         ids: &[RowId],
-        columns: &[nexdb_core::ColumnId],
+        columns: &[rizzdb_core::ColumnId],
     ) -> Result<Vec<(RowId, Row)>, Error> {
         Ok(self
             .get_many(txn, table, ids)?
@@ -1907,7 +1907,7 @@ pub trait HistoryTarget {
     }
     /// Phase 16: the definition of `table` the transaction reads and writes with (`None`: the
     /// target has no schema changes; rows have the creation's slots).
-    fn table_def(&self, _txn: &Self::Txn, _table: TableId) -> Option<nexdb_core::TableDef> {
+    fn table_def(&self, _txn: &Self::Txn, _table: TableId) -> Option<rizzdb_core::TableDef> {
         None
     }
     /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` (auto-commit DDL).
@@ -1918,7 +1918,7 @@ pub trait HistoryTarget {
     fn alter_table(
         &mut self,
         _table: TableId,
-        _change: &nexdb_core::SchemaChange,
+        _change: &rizzdb_core::SchemaChange,
     ) -> Result<Timestamp, Error> {
         panic!("this history target has no schema changes")
     }
@@ -2149,13 +2149,13 @@ impl HistoryTarget for Model {
         Model::abort(self, txn);
     }
     fn gc(&mut self) {}
-    fn table_def(&self, txn: &ModelTxn, table: TableId) -> Option<nexdb_core::TableDef> {
+    fn table_def(&self, txn: &ModelTxn, table: TableId) -> Option<rizzdb_core::TableDef> {
         self.table_def_at(table, txn.snapshot().read_ts)
     }
     fn alter_table(
         &mut self,
         table: TableId,
-        change: &nexdb_core::SchemaChange,
+        change: &rizzdb_core::SchemaChange,
     ) -> Result<Timestamp, Error> {
         Model::alter_table(self, table, change)
     }
@@ -2337,8 +2337,8 @@ impl GenSchema {
 
     /// A valid change: add (half the time, or when nothing else applies), rename or drop of a
     /// live added column or `payload` (never `id`, `category`, `value`).
-    fn next_change(&mut self, rng: &mut ChaCha8Rng) -> nexdb_core::SchemaChange {
-        use nexdb_core::SchemaChange;
+    fn next_change(&mut self, rng: &mut ChaCha8Rng) -> rizzdb_core::SchemaChange {
+        use rizzdb_core::SchemaChange;
         let mut live: Vec<u16> = self
             .added
             .iter()

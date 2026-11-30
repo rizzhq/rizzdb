@@ -13,7 +13,7 @@ Measure the P1 engine against the P1 exit criteria and the P0 value hypotheses, 
 findings, and write the brief for the P1 joint review, including every decision taken by agent
 judgment.
 
-1. **V1–V4 re-run** on the P1 engine (`nexdb-experiment v1|v2|v3`, `nexdb-memory`), 1 M rows,
+1. **V1–V4 re-run** on the P1 engine (`rizzdb-experiment v1|v2|v3`, `rizzdb-memory`), 1 M rows,
    against their thresholds (Phase 7 spec) and the last recorded figures (P1 exit criterion 7).
 2. **Latency and lock holds** (`latency --seconds 60`, reference and LSM storage) against P1
    exit criterion 4.

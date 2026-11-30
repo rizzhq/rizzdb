@@ -37,7 +37,7 @@ but `Commit` meets the ADR 0019 targets, including `Projection` and `Index`.
    one `Arc` clone); no projection or index state is behind a `RwLock`; a reader holding a root
    for the whole test does not delay 10 000 commits, GC, a compaction or a rewrite
    (deterministic test with a parked reader).
-3. **Delta log.** The chunked append-only delta (`nexdb_column::DeltaWriter`/`DeltaRoot`)
+3. **Delta log.** The chunked append-only delta (`rizzdb_column::DeltaWriter`/`DeltaRoot`)
    answers every scan and fetch like the P0 `DeltaStore` (kept as the test oracle) on random
    histories with seals, run merges, compactions and rewrites at random points, for every
    snapshot in coverage.
@@ -72,7 +72,7 @@ but `Commit` meets the ADR 0019 targets, including `Projection` and `Index`.
    and, new, that every commit-section install (handover tail, follower catch-up tail, tail
    seal, run-merge install, prune install in codes and in containers copied) handled at most
    N items, including for a hot row with 50 000 distinct indexed values.
-9. **Latency run.** `nexdb-experiment latency` (L1, `SimVfs`, 60 s): p99.9 hold ≤ 1 ms for every
+9. **Latency run.** `rizzdb-experiment latency` (L1, `SimVfs`, 60 s): p99.9 hold ≤ 1 ms for every
    class but `Commit`, **including `Projection` and `Index`**; single-row `commit()` p99 ≤ 5 ms;
    0 `NotCovered` refusals on the forced paths after attach. A second run (`--maintenance
    heavy`) forces a rewrite and a compaction every second and an index prune pass every
@@ -118,13 +118,13 @@ loom models for every publication protocol.
 
 - LevelDB `db/skiplist.h` (single writer under external synchronization, readers without
   locks, nodes never freed while readers may hold them) and `util/arena.h` (append-only
-  arena): the single-writer, readers-never-block discipline of the delta log; NexDB uses
+  arena): the single-writer, readers-never-block discipline of the delta log; RizzDB uses
   atomics and `Arc` instead of raw pointers (no `unsafe`).
 - LevelDB `db/version_set.h` (reference-counted `Version`s, readers pin the version they
   started on): `Arc` roots and generations.
 - TiFlash `Storages/DeltaMerge/DeltaIndex/DeltaIndex.h` (`cloneWithUpdates`: readers get a
   shared copy of the delta tree, updates make a new one; `placed_rows` as a published length):
-  an index over an append-only delta, published by length. NexDB sorts immutable runs instead
+  an index over an append-only delta, published by length. RizzDB sorts immutable runs instead
   of mutating a tree.
 - DuckDB `storage/table/update_segment.cpp` (shared lock for readers, exclusive lock for
   updates and cleanup on the same segment): the reader/writer coupling this phase removes.
@@ -178,7 +178,7 @@ generation or path-copied nodes never happens under the commit mutex.
 projection or index types and items 6 and 7 do not edit it:
 
 ```rust
-// nexdb_txn::synchronous
+// rizzdb_txn::synchronous
 pub(crate) trait SyncWriter: Send {
     fn rep(&self) -> RepId;
     /// Whether `record` touches this representation's table (catalog records: never).
@@ -209,7 +209,7 @@ seal (sorting ≤ N entries, amortized O(log N) per entry).
 ### Publication: root cells, `applied_through`, lifecycle
 
 ```rust
-// nexdb_txn::root
+// rizzdb_txn::root
 /// One published root: a mutex held only to clone or swap the `Arc` (ADR 0016 reclamation;
 /// RFC question 5). Leaf lock; timed as `class`; reports no work (O(1)).
 pub(crate) struct RootCell<T> { cell: crate::sync::Mutex<Arc<T>>, class: LockClass }
@@ -345,13 +345,13 @@ starts every representation in `Registered` (rebuilt as in P0 until Phase 14);
 `wait_for_coverage`/`wait_for_index` return once the representation is `Attached` and covers
 `ts`.
 
-### Delta log (`nexdb-column`; ADR 0016, RFC 8.4)
+### Delta log (`rizzdb-column`; ADR 0016, RFC 8.4)
 
 New modules `sync.rs` (std/loom shim: `AtomicU64`, `AtomicUsize`, and `SetOnce<T>` =
 `std::sync::OnceLock<T>`, under loom a `loom::sync::Mutex<Option<T>>`), `log.rs`, `runs.rs`,
 `view.rs`, `generation.rs`. `delta.rs` (`DeltaStore`) stays, unchanged, as the test oracle
-(`#[doc(hidden)] pub mod oracle`). `nexdb-column` gets `loom` under
-`[target.'cfg(loom)'.dependencies]`; the models live in `nexdb-txn` (CI command unchanged).
+(`#[doc(hidden)] pub mod oracle`). `rizzdb-column` gets `loom` under
+`[target.'cfg(loom)'.dependencies]`; the models live in `rizzdb-txn` (CI command unchanged).
 
 ```rust
 /// Entries per chunk (N in production; tests and loom use 2–8).
@@ -451,7 +451,7 @@ impl DeltaRoot {
   merges in flight (about 12 at 125 000 entries), instead of "merge everything when more than
   8". A fetch costs one binary search per run plus one pass over the tail.
 - **Memory:** `AtomicU64` columns cost what `Vec<i64>` did; validity and tombstones are bits;
-  overflow strings are stored once per generation. Reported by `nexdb-memory` (item 8).
+  overflow strings are stored once per generation. Reported by `rizzdb-memory` (item 8).
 
 ### Projections on the delta log
 
@@ -503,7 +503,7 @@ impl SnapshotRegistry {
         kind: PinKind, clock: &dyn Clock) -> SnapshotPin;
 }
 
-// nexdb_column::generation
+// rizzdb_column::generation
 pub enum SwapKind { Compact { segment: Arc<Segment> }, Rewrite }
 pub struct GenerationBuild { /* new DeltaWriter, source generation, horizon, copied: usize */ }
 #[derive(Debug)] pub struct Stale;          // the source generation is gone
@@ -583,7 +583,7 @@ last reader. No generation list is kept for derived projections.
 ### Index on a persistent root
 
 ```rust
-// nexdb_txn::pmap — persistent B+tree, fanout 16 (min 8), `Arc` nodes, path copying.
+// rizzdb_txn::pmap — persistent B+tree, fanout 16 (min 8), `Arc` nodes, path copying.
 #[derive(Clone)]
 pub(crate) struct PMap<K, V> { root: Option<Arc<Node<K, V>>>, len: usize }
 impl<K: Ord + Clone, V: Clone> PMap<K, V> {
@@ -597,7 +597,7 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     pub fn len(&self) -> usize;
 }
 
-// nexdb_txn::pbitmap — u64 set chunked by 2^16: one roaring container per chunk.
+// rizzdb_txn::pbitmap — u64 set chunked by 2^16: one roaring container per chunk.
 #[derive(Clone, Default)]
 pub(crate) struct PBitmap { chunks: PMap<u64, Arc<RoaringBitmap>>, len: u64 }
 impl PBitmap {
@@ -741,7 +741,7 @@ subscription queues, root cells, projection and index map locks. Readers take on
 
 **No new dependency.** The persistent map is in-house (`PMap`, about 400 lines with tests):
 
-- `im`/`imbl` and `rpds` (persistent ordered maps) are MPL-2.0 while NexDB's license is not yet
+- `im`/`imbl` and `rpds` (persistent ordered maps) are MPL-2.0 while RizzDB's license is not yet
   chosen; their node size and copy counts are not observable, and the work-bound and cost
   figures need both (containers and nodes copied per commit).
 - `roaring` (already a dependency) cannot share containers between bitmaps, so a dependency
@@ -830,7 +830,7 @@ ADR 0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed an
 | Existing suites, crash loop (20/20), process-kill test, 10-minute correctness run | existing | 11 |
 | Latency runs (default and `--maintenance heavy`) | manual / nightly | 9 |
 
-**Loom models** (`--cfg loom`, in `nexdb-txn`, through the shims; tiny chunks, `N = 2`). Each
+**Loom models** (`--cfg loom`, in `rizzdb-txn`, through the shims; tiny chunks, `N = 2`). Each
 lists the change that must make it fail, checked once by hand:
 
 - `loom_delta_append_is_published_whole` — writer appends a two-entry commit (crossing a chunk
@@ -872,7 +872,7 @@ lists the change that must make it fail, checked once by hand:
   `src/loom_read_guard/index.rs` (against a prune install), so the two items do not edit the
   same file.
 
-**Latency run** (`nexdb-experiment latency --seconds 60 --lock-stats 1`, the Phase 10
+**Latency run** (`rizzdb-experiment latency --seconds 60 --lock-stats 1`, the Phase 10
 configuration: `SimVfs`, 1 M rows, 1 000 commits/s, 2 read-only readers with point reads,
 forced index facet counts and forced column aggregates, GC every 100 ms, compaction and
 checkpoint every 10 s, shadow validator drained every 100 ms). The harness waits until every
@@ -941,7 +941,7 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 15. **`Pending` compactions removed**: a compaction pin lives only during its build within one
     task step; cancellation becomes a flag the build checks between chunks, counted on
     `false → true` only, effective on the next GC pass (review 1, finding 3).
-16. **Loom models stay in `nexdb-txn`** (CI command unchanged); `nexdb-column` gets a loom shim
+16. **Loom models stay in `rizzdb-txn`** (CI command unchanged); `rizzdb-column` gets a loom shim
     and a `cfg(loom)` dependency so the models drive the real log types.
 17. **Narrowed fresh-snapshot guarantee** (review 1, finding 5): never `NotCovered` while
     `Attached`; during a rebuild forced queries wait up to `reattach_wait` (100 ms), then
@@ -963,25 +963,25 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `nexdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; test-only `check_invariants`; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Reviewed | 4696ea9 |
-| 2 | Delta log in `nexdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk` (with `shadows` bits), `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `reclaimable_at`, tiered `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Reviewed | cd5beb6 |
-| 3 | Generation build (`nexdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/`into_follower` for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Reviewed | 952bd11 |
+| 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `rizzdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; test-only `check_invariants`; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Reviewed | 4696ea9 |
+| 2 | Delta log in `rizzdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk` (with `shadows` bits), `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `reclaimable_at`, tiered `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Reviewed | cd5beb6 |
+| 3 | Generation build (`rizzdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/`into_follower` for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Reviewed | 952bd11 |
 | 4 | Read-path split, no behavior change: projection and index read paths of `txn.rs` move to `impl Txn` blocks in `projection.rs` and `index.rs`; GC's representation steps behind `prune_projections`/`prune_indexes` | Existing tests unchanged | — | Reviewed | c1b803d |
 | 5a | Synchronous framework, failure semantics: `root.rs` (`RootCell`, `RepShared`, new `Lifecycle` incl. `Failed`), `synchronous.rs` (`SyncWriter` trait objects, `SyncReps` in `CommitSection`, `catch_unwind`, disconnect with empty root, `Retired` dropped after the mutex), `PoisonOnUnwind`, `SyncStats`, framework config (`inject_rep_panic`, `reattach_wait`, `rebuild_backoff`, `max_rebuilds`); read-guard loom model moved to `src/loom_read_guard/`; tested with a test-only `SyncWriter`; projections and indexes stay asynchronous; loom `fresh_snapshot_is_covered`, `disconnect_never_claims_coverage` | Exit criterion 5 (framework part) | 4 | Reviewed | 32463dc, 2d7b021 |
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Reviewed | 5b9f66b, 2d7b021 |
 | 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Reviewed | f4eb227, 4ae6d0d, 6ddf16f |
 | 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Reviewed | 49d82f3, 3658c33, 5dd5a21, 6ddf16f |
-| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Reviewed | 4f57745, 477b3de, 9c73c92 |
+| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`rizzdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Reviewed | 4f57745, 477b3de, 9c73c92 |
 
 **Parallelism** (file-disjoint sets; the review gate of development process step 3 still
 reviews items one at a time in the table's order):
 
 - **1, 2 and 4** in parallel: new `pmap.rs`/`pbitmap.rs` plus one `mod` line in `lib.rs`;
-  `nexdb-column` only; `txn.rs`/`projection.rs`/`index.rs`.
-- **3** beside 4, 5a and 5b once 2 is done (`nexdb-column/src/generation.rs` only).
+  `rizzdb-column` only; `txn.rs`/`projection.rs`/`index.rs`.
+- **3** beside 4, 5a and 5b once 2 is done (`rizzdb-column/src/generation.rs` only).
 - **5a → 5b** are sequential (same files: `root.rs`, `synchronous.rs`, `lib.rs`).
 - **6 and 7** in parallel after 5b: `SyncReps` holds trait objects and the read-guard models
-  live in separate files, so 6 touches `projection.rs`, `nexdb-column`,
+  live in separate files, so 6 touches `projection.rs`, `rizzdb-column`,
   `loom_read_guard/projection.rs`, `registry.rs` and `gc()`'s projection step; 7 touches
   `index.rs`, `pmap.rs`, `pbitmap.rs`, `loom_read_guard/index.rs`. The one shared edit is
   `EngineInner::version_horizon` (owned by item 6, two lines in `lib.rs`); item 7's
@@ -1017,13 +1017,13 @@ Clarifications made during implementation (added by implementation commits).
 - An overflow text code is the dictionary length plus an index into one arena shared by all
   text columns.
 - Reads ignore entries at or below `t0`, as the oracle does.
-- One loom smoke model lives in `nexdb-column`; the publication models stay with items 6
+- One loom smoke model lives in `rizzdb-column`; the publication models stay with items 6
   and 7.
 - `GenerationBuild::catch_up` returns the entries handled.
 - An entry at or below the horizon arriving after `start` is kept by a rewrite and skipped by
   a compaction (exact; the protocol never produces it). The follower keeps the source chunk
   size. `Stale` implements `Display` and `Error`.
-- The old `DeltaStore` is the oracle at `nexdb_column::oracle`, still re-exported
+- The old `DeltaStore` is the oracle at `rizzdb_column::oracle`, still re-exported
   (`#[doc(hidden)]`) at the crate root until item 6 drops it.
 - **Against the test plan's claim:** the creeping-horizon test's bound "rewrites ≤ log2 of the
   entries appended" holds only with cold inserts; a hot row alone gives about entries / N
@@ -1229,8 +1229,8 @@ Clarifications made during implementation (added by implementation commits).
 - A panic in a prune install (an engine bug; the install changes only the writer's private
   root before it publishes) disconnects the index like a failed apply instead of poisoning
   the commit mutex, as the attach does since the code review of items 1–5b (finding 4).
-- `index_lifecycle` returns the synchronous `Lifecycle`, exported as `nexdb_txn::SyncLifecycle`
-  until item 6 switches `nexdb_txn::Lifecycle` (both names then denote the same type).
+- `index_lifecycle` returns the synchronous `Lifecycle`, exported as `rizzdb_txn::SyncLifecycle`
+  until item 6 switches `rizzdb_txn::Lifecycle` (both names then denote the same type).
 - The `Txn` index reads are the forced path (`covered_or_wait`). The automatic planner uses
   `Txn::try_index_scan` (`try_index_lookup` beside it, `Reader::try_index_scan`), which return
   `NotCovered` at once and fall back, as `try_scan_projection_columns` does (code review of
@@ -1341,7 +1341,7 @@ the work item becomes `Reviewed`.
   the size trigger `max(4 096, rows / 8)` never fires, so GC's 100 ms passes are the prune
   passes). Control run: `--representations 0` (no projection, no index; readers do point
   reads only).
-- `nexdb-experiment new-values --commits N`: single-row inserts with a new indexed value each,
+- `rizzdb-experiment new-values --commits N`: single-row inserts with a new indexed value each,
   for finding 3 of the code review of items 6 and 7.
 - The process-kill test's child now creates a projection and an index (timestamps 2 and 3)
   and waits for both to attach in every run, and the parent checks the rebuilt

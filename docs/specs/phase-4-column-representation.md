@@ -37,7 +37,7 @@ Exit criteria:
 **In scope:** `Batch`/`ColumnVec` (ADR 0009); the commit stream (ADR 0003) and the `Executor`
 trait with a manual (deterministic) and a thread executor (ADR 0011); `create_projection` DDL end
 to end (record, codec, `DurableState`, checkpoint, recovery, engine catalog); crate
-`nexdb-column` with segments, encodings, zone maps, delta store, merge-on-read, coverage,
+`rizzdb-column` with segments, encodings, zone maps, delta store, merge-on-read, coverage,
 lifecycle, delta retention and compaction; projection scans on `Txn`/`ReadTxn` with the
 write-set overlay; a single-column `ValueRange` filter used for zone-map pruning; the tests above.
 
@@ -49,7 +49,7 @@ sort orders; bitmap indexes (Phase 5).
 
 - `refs/duckdb/src/storage/table/row_group.cpp`, `row_version_manager.cpp`,
   `update_segment.cpp`: column segments with per-row version information and updates kept
-  beside the base data; NexDB keeps the base segment immutable and puts every newer version in
+  beside the base data; RizzDB keeps the base segment immutable and puts every newer version in
   a delta store merged by `RowId` (ADR 0007).
 - `refs/duckdb/src/storage/compression/` (RLE, bit-packing, dictionary): encoding shapes; P0
   uses the three simplest (frame-of-reference bit-packing, dictionary, plain).
@@ -58,7 +58,7 @@ sort orders; bitmap indexes (Phase 5).
 
 ## Design
 
-### Batches (ADR 0009, `nexdb-core`)
+### Batches (ADR 0009, `rizzdb-core`)
 
 ```rust
 pub enum ColumnVec {
@@ -119,7 +119,7 @@ built.
 ### Projection DDL (ADR 0012)
 
 ```rust
-pub struct ProjectionId(u32);                      // nexdb-core, assigned sequentially from 0
+pub struct ProjectionId(u32);                      // rizzdb-core, assigned sequentially from 0
 pub struct ProjectionDef { pub id: ProjectionId, pub name: String, pub table: TableId, pub columns: Vec<ColumnId> }
 CatalogChange::CreateProjection(ProjectionDef)     // codec tag 1
 ```
@@ -140,7 +140,7 @@ CatalogChange::CreateProjection(ProjectionDef)     // codec tag 1
   `created_at` distinct and `<= visible_ts`; `catalog_version == tables + projections`. The engine's
   catalog history becomes a list of `Table` / `Projection` entries sorted by version.
 
-### Segments (`nexdb-column`)
+### Segments (`rizzdb-column`)
 
 A segment holds, for one projection, the projected columns of every row visible at `T0`, in
 `RowId` order, split into **blocks** of `block_rows` rows (`EngineConfig::block_rows`, default
@@ -216,8 +216,8 @@ struct ProjectionState {
 
 ### Lifecycle (shared with Phase 5)
 
-Every transition happens inside `maintain()`. Crate split: `nexdb-column` holds `Segment` and
-`DeltaStore` (apply, prune, merge-scan); `nexdb-txn` holds the lifecycle, subscription, `pending`
+Every transition happens inside `maintain()`. Crate split: `rizzdb-column` holds `Segment` and
+`DeltaStore` (apply, prune, merge-scan); `rizzdb-txn` holds the lifecycle, subscription, `pending`
 compaction and epoch, because they need the engine's commit stream, registry and row store.
 
 - `Registered`: subscribe (`subscribe_at_current` → `Tb`, pin, subscription), build the segment
@@ -318,8 +318,8 @@ impl Engine {
 
 None. Resolved on 2026-11-01 by agent judgment (decisions delegated by the user):
 
-1. **Crate placement.** `nexdb-column` holds the pure data structures (`Segment`, `DeltaStore`);
-   the lifecycle and engine wiring stay in `nexdb-txn` (no dependency cycle).
+1. **Crate placement.** `rizzdb-column` holds the pure data structures (`Segment`, `DeltaStore`);
+   the lifecycle and engine wiring stay in `rizzdb-txn` (no dependency cycle).
 2. **Projection name collisions** reuse `TableExists { name }`; a dedicated error is not worth it
    in P0.
 3. **Maintenance granularity:** one maintenance entry point for all projections and the only
@@ -335,7 +335,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1 | `Batch`, `ColumnVec`, `ProjectionId`, `ProjectionDef`, `ValueRange` in core | Unit tests | — | Reviewed | aba9d87 |
 | 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog; `UnknownProjection` | Codec/state tests; recovery test | 1 | Reviewed | d98e9b5 |
 | 3 | Engine handle (`Arc`/`Weak`, executor ownership), commit stream pushed before publication, `Executor`/`ThreadExecutor`, `maintain()` skeleton (projection states and their insertion at DDL time arrive in item 5) | Unit tests incl. disconnect, density, panic capture | 2 | Reviewed | 145a6b6 |
-| 4 | `nexdb-column`: segments, encodings, zone maps (configurable block size) | Exit criterion 4 | 1 | Reviewed | 3a9de14 (block size parameter added with item 3) |
+| 4 | `rizzdb-column`: segments, encodings, zone maps (configurable block size) | Exit criterion 4 | 1 | Reviewed | 3a9de14 (block size parameter added with item 3) |
 | 5 | Delta store, merge-on-read, coverage, lifecycle, engine projection scans, `wait_for_coverage` | Exit criterion 2 | 3, 4 | Reviewed | 54934ff |
 | 6 | Retention and two-step compaction with epoch check | Exit criterion 3 | 5 | Reviewed | 54934ff |
 | 7 | History ops and differential | Exit criterion 1 | 6 | Reviewed | 760ad3d |
@@ -389,7 +389,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 2 | M5 epoch-mismatch metric unreachable | Metric is "pending discarded by a reset"; epoch check is a `debug_assert` |
 | spec | agent round 2 | M6 `ThreadExecutor` joining itself on drop | Handle owns the executor and stops it first; drop never joins the current thread |
 | spec | agent round 2 | M7 block size not configurable | Parameter added to `Segment::build` |
-| spec | agent round 2 | M8 crate dependency cycle | Data structures in `nexdb-column`, lifecycle in `nexdb-txn` |
+| spec | agent round 2 | M8 crate dependency cycle | Data structures in `rizzdb-column`, lifecycle in `rizzdb-txn` |
 | spec | agent round 2 | L1 contradictory coverage text; empty interval | `max(T0, H)` only; empty interval is legal |
 | spec | agent round 2 | L2 registry-leaf rule | Registry may be taken under any lock |
 | 3, 5 | code review | `wait_for_coverage` panicked when another thread held the maintenance mutex (`try_lock` → `Idle` counted as idle) | Waiters use a blocking `maintain` round; `Idle` now means a genuine round. Deterministic in-crate test holding the mutex; fails on the old code |

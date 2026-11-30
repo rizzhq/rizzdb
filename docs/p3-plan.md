@@ -110,14 +110,14 @@ and is placed in Phase 30a (row 88).
   `SyncWriter::as_any_mut`; the unused `Reader` methods; `DurableState`.
 - **Single-implementor traits:** `TableStorage` and `LsmProbe` have one implementation; keep the
   traits that give a real seam and retire the rest (ADR 0024 amended).
-- **Crates:** `nexdb-column` folds into `nexdb-lsm`; the column scan (no transaction dependency)
-  moves to `nexdb-lsm`; indexes and facets leave `nexdb-txn` as `nexdb-index`;
-  `nexdb_core::query` moves to `nexdb-query`.
+- **Crates:** `rizzdb-column` folds into `rizzdb-lsm`; the column scan (no transaction dependency)
+  moves to `rizzdb-lsm`; indexes and facets leave `rizzdb-txn` as `rizzdb-index`;
+  `rizzdb_core::query` moves to `rizzdb-query`.
 - **`EngineInner`:** its 48 fields are grouped into owned subsystem structs; `index.rs`, `lsm.rs`
   and `run.rs` are split by ownership, not by length.
 - **Test machinery:** `TestHooks`, the `testing` modules, the merge-all oracle and the hot-path
   thread-local counters move behind a `testing` cargo feature.
-- **Facade:** the embedding crate (`nexdb`) that hides the internals is built with P4's server,
+- **Facade:** the embedding crate (`rizzdb`) that hides the internals is built with P4's server,
   not here (row 71).
 
 **29a (deletion) closed on 2026-11-26** (row 97; [spec](specs/phase-29a-deletion.md),
@@ -126,8 +126,8 @@ shadow, `Representation` and `Reader` vestiges and the two single-implementor tr
 test machinery behind a `testing` feature and benchmarks built without it; validated
 constructors. Local checks only. **29b (moves and splits) closed on 2026-11-27** (row 106;
 [spec](specs/phase-29b-crate-boundaries.md), [log](specs/logs/phase-29b-log.md)):
-`nexdb-column` folded into `nexdb-lsm`, the column scan in `nexdb-lsm`, the query AST in
-`nexdb-query`, four files split, the probe lint replaced by visibility; every move checked by
+`rizzdb-column` folded into `rizzdb-lsm`, the column scan in `rizzdb-lsm`, the query AST in
+`rizzdb-query`, four files split, the probe lint replaced by visibility; every move checked by
 `check-move.py` and `check-mir.sh`. Production lines 57 913 (+540 against the P3 baseline).
 Local checks only. **29c** (the foundation and index crates,
 [spec](specs/phase-29c-index-crate.md), ADR 0041) follows; its expected total is about

@@ -56,7 +56,7 @@ kept only within a retention budget; checkpoints no longer run under the commit 
    index's catch-up (deterministic test with a manual executor).
 9. **CI work bound.** A test asserts `max_work ≤ 1 024` for every lock class except `Commit`
    over a workload that exercises every bounded operation on tables larger than 3 N rows.
-10. **Latency run.** `nexdb-experiment latency` (L1 workload, `SimVfs`, 60 s) records p99.9
+10. **Latency run.** `rizzdb-experiment latency` (L1 workload, `SimVfs`, 60 s) records p99.9
     hold per lock class and single-row commit p99 against the targets (≤ 1 ms, ≤ 5 ms). A
     missed target is recorded with its attribution and either fixed in this phase or revised in
     `docs/p1-plan.md` with the reason (P1 exit criterion 4 allows this once, after Phase 10).
@@ -98,7 +98,7 @@ split into named phases (RFC question 8).
   different classes of data, computed together) — the model for computing both horizons under
   one registry lock.
 - PostgreSQL `src/backend/tcop/postgres.c` (`IdleInTransactionSessionTimeout`): a time limit
-  that ends the transaction rather than blocking cleanup; NexDB ends only the snapshot.
+  that ends the transaction rather than blocking cleanup; RizzDB ends only the snapshot.
 - TiKV `src/server/gc_worker/gc_manager.rs` (safe point from the minimum start timestamp,
   published to GC): horizon published once per GC pass, GC never waits for readers.
 - DuckDB `src/storage/checkpoint_manager.cpp` (the checkpoint runs inside its own
@@ -112,7 +112,7 @@ split into named phases (RFC question 8).
 ### Clock seam (ADR 0017, amends ADR 0011)
 
 ```rust
-// nexdb_txn::clock
+// rizzdb_txn::clock
 /// Monotonic time in nanoseconds since the clock's origin. Never decreases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MonoTime(pub u64);
@@ -162,7 +162,7 @@ pub type ReadTxn<'e> = Txn<'e>;
   crate's two `impl_reader!` collapse into one). `insert`, `update` and `delete` on a read-only
   transaction return `Error::ReadOnlyTransaction` before any other check; `commit()` of a
   read-only transaction returns `Ok(None)` without taking the commit mutex (ADR 0005).
-- New error in `nexdb-core`: `#[error("write in a read-only transaction")] ReadOnlyTransaction`.
+- New error in `rizzdb-core`: `#[error("write in a read-only transaction")] ReadOnlyTransaction`.
 - **Maintenance pins:** subscription pins (`subscribe_at_current`, used by builds), compaction
   pins (`Pending`), checkpoint pins. They hold the version horizon only, are never revoked or
   expired by the registry, and count toward the oldest-pin metrics, reported per kind and per
@@ -315,7 +315,7 @@ fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId>;
 ### Authority trait changes (ADR 0013, Phase 10 shape)
 
 ```rust
-// nexdb_core
+// rizzdb_core
 /// A bounded slice of a table at a snapshot, in `RowId` order: each live row with the
 /// `commit_ts` of its visible version. `resume_after: None` means the scan is complete.
 pub struct RowChunk { pub rows: Vec<(RowId, Timestamp, Row)>, pub resume_after: Option<RowId> }
@@ -351,7 +351,7 @@ pub struct PruneStep { pub stats: GcStats, pub more: bool }
 - Chunked reads are consistent: a reader holds a pin at `ts ≥` the version horizon, versions at
   or below `ts` are never changed by apply, and GC keeps the version visible at any horizon
   `≤ ts`, so reading chunk by chunk returns exactly the snapshot (loom model and proptest).
-- `WORK_BOUND = 1 024` lives in `nexdb_txn::locks`; `EngineConfig::work_batch`
+- `WORK_BOUND = 1 024` lives in `rizzdb_txn::locks`; `EngineConfig::work_batch`
   (`#[doc(hidden)]`, default `WORK_BOUND`) lets tests lower every batch size (GC, chunked reads,
   prunes, checkpoint reads) at once.
 - `AppendOnlyColumnar`: `scan_chunk` over its `RowId` map; `prune` raises `lower` and reports
@@ -379,7 +379,7 @@ struct Change { commit_ts: Timestamp, row: RowId, cum: u64 }   // cum = Σ super
 - **Apply:** for an update or delete of row `r` at `t`, the superseded version is `r`'s
   previous version (always a row: a `RowId` is never reused after a delete). Push `Change {
   t, r, cum: last_cum + size(prev) }`. `live_bytes += size(new) − size(prev)` (a delete adds
-  nothing). `size(row)` = `nexdb_log::codec::row_len(row)`, the length `put_row` would write
+  nothing). `size(row)` = `rizzdb_log::codec::row_len(row)`, the length `put_row` would write
   (new helper, tested equal); a tombstone has size 0.
 - **Prune step at `H`:** `lower = max(lower, H)`; pop up to `max` entries with `commit_ts ≤ H`
   from the front; for each, apply P0's per-row rule to `r`'s chain at `H` (keep the version
@@ -449,7 +449,7 @@ counter; the bench prints them.
 
 ### Incremental representation prunes
 
-**Projection delta** (`nexdb-column::DeltaStore`):
+**Projection delta** (`rizzdb-column::DeltaStore`):
 
 - `apply` pushes `(ts, RowId)` onto a new `shadowed: VecDeque` when the row's chain was not
   empty (only chains with two or more versions can lose one).
@@ -483,7 +483,7 @@ counter; the bench prints them.
 
 ### Checkpoints from a pinned snapshot (amends ADR 0012's P0 practice; ADR 0002 deviation ends)
 
-**`nexdb-log` split.** `Durable` keeps the WAL writer and a row-free **meta state**; the
+**`rizzdb-log` split.** `Durable` keeps the WAL writer and a row-free **meta state**; the
 checkpointer becomes a separate object the engine locks on its own:
 
 ```rust
@@ -520,7 +520,7 @@ impl Checkpointer {
     pub fn cleanup(&self);                   // unchanged
 }
 /// The P0 facade (`Durable` + full `DurableState` mirror + checkpoints from the mirror), kept
-/// for `nexdb-log`'s own tests and as the reference of the checkpoint byte-equality test. The
+/// for `rizzdb-log`'s own tests and as the reference of the checkpoint byte-equality test. The
 /// engine does not use it.
 pub struct MirroredDurable { .. }            // create, open, commit, checkpoint, state()
 ```
@@ -536,7 +536,7 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
   a dropped rule would now be appended and acknowledged, and the next recovery would fail with
   `WalCorrupted`: the database would not open. Debug assertions do not cover release builds
   and run after the append. Therefore:
-  - **Shadow validator** (`nexdb_txn::testing::ShadowValidator`, test and bench support): a
+  - **Shadow validator** (`rizzdb_txn::testing::ShadowValidator`, test and bench support): a
     `DurableState` fed from a commit-stream subscription taken at engine start (or after
     recovery, seeded from `Opened::state`), which runs `validate_and_apply` on every record
     and panics with the record's description on the first violation. It is enabled in the
@@ -577,7 +577,7 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
 
 **Recovery:** `Engine::open` builds authorities from `Opened::state` and drops it; the
 engine holds no second copy of the rows (the mirror cost about one row image per live row,
-F7; the change is measured with `nexdb-bench`'s `memory` binary and recorded).
+F7; the change is measured with `rizzdb-bench`'s `memory` binary and recorded).
 
 ### One maintenance task per asynchronous representation (F4)
 
@@ -639,7 +639,7 @@ run records them with their attribution, and the targets are enforced for these 
 Phase 11. For `Store`, `Authority`, `Registry` and `Subscription` (the commit path) they apply
 now.
 
-**CI assertion** (`crates/nexdb-txn/tests/work_bound.rs`, every CI run, deterministic, no
+**CI assertion** (`crates/rizzdb-txn/tests/work_bound.rs`, every CI run, deterministic, no
 executor, `lock_stats: true`): a table of 3 N + 17 rows with a projection and an index; two
 update rounds over every row and deletes of a third; read-only and read-write scans
 (`scan`, full `scan_range`, projection scans, index lookups and facets); builds and pumps
@@ -649,7 +649,7 @@ delta and index); compaction; a checkpoint; reopen and a second checkpoint. Asse
 1 000 (the batches were full, so the test exercises the bound), and, with `work_batch = 7`,
 `max_work ≤ 7` for `Authority`, `Projection` and `Index`.
 
-**Latency run** (manual or nightly; `nexdb-experiment latency --seconds 60 --lock-stats 1`;
+**Latency run** (manual or nightly; `rizzdb-experiment latency --seconds 60 --lock-stats 1`;
 `SimVfs`, 1 M rows, 1 000 commits/s paced, GC every 100 ms, compaction and checkpoint every
 10 s): readers switch to `begin_read_only()`; the run reports per class holds, p99 and p99.9
 hold, max hold, max work and max exempt work; **single-row commit latency** = duration of the
@@ -668,7 +668,7 @@ apply, push, publish). Group commit, if adopted, changes only how `write` is bat
 
 ### Group commit decision (RFC question 8)
 
-**Measurement** (`nexdb-experiment commit-disk --dir <path>`, `StdVfs` on a real directory,
+**Measurement** (`rizzdb-experiment commit-disk --dir <path>`, `StdVfs` on a real directory,
 not tmpfs; the report records CPU, device and file system):
 
 - WAL sync timing: `WalWriter` records the duration of each `sync_data` (count, total, log2
@@ -754,8 +754,8 @@ Phase 13 follow-up).
 | Checkpoint byte equality: random histories (DDL, updates, deletes, reopen); a subscription feeds every record into a `DurableState` via `validate_and_apply`; each checkpoint file equals its `encode` at `checkpoint_ts` | differential | 6 |
 | Checkpoint concurrency: commits interleave between chunks (`work_batch = 3`, deterministic interleaving hook); the checkpoint equals the state at its `visible_ts`; recovery after it equals the model | integration | 6 |
 | Commit-section hold of a checkpoint reports no row work; `Durable` has no row state (type-level) | unit | 6 |
-| `MirroredDurable` runs the existing `nexdb-log` recovery and crash tests unchanged in what they assert | existing | 6, 12 |
-| Crash loop (`nexdb-experiment crash`, 20 iterations) and process-kill test, both with the shadow validator | crash | 6 |
+| `MirroredDurable` runs the existing `rizzdb-log` recovery and crash tests unchanged in what they assert | existing | 6, 12 |
+| Crash loop (`rizzdb-experiment crash`, 20 iterations) and process-kill test, both with the shadow validator | crash | 6 |
 | Checkpoint/WAL interleaving crash test: `SimVfs`, `segment_size` of a few hundred bytes, commits issued between every `next_chunk`, between `write_from`'s file operations and during `cleanup` (deterministic interleaving hook), so rollovers land inside cleanup; a `SimVfs` crash at every operation index of that interleaving; recovery equals the model at the recovered `visible_ts` and every acknowledged commit is present. Also added as extra iterations of the crash loop | crash | 6 |
 | Shadow validator: a deliberately broken commit (test hook skipping the uniqueness check) makes the validator panic naming the record; replaying such a WAL fails with `WalCorrupted` naming ts, kind, table, `RowId` and key | unit | 6 |
 | Pending compaction cancelled: never-stepped projection task holds a compaction pin; after `read_only_guarantee` (sim clock) GC cancels it and the horizon advances; over budget with the compaction pin as holder, it is cancelled at once; a later compaction request succeeds | integration (`SimClock`) | 4 |
@@ -805,7 +805,7 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 5. **Checkpoint format unchanged** (per-table buffering for the row count) instead of a chunked
    format 3: no recovery change, and byte equality makes a strong differential. Bounded-memory
    checkpoints come with Phase 13.
-6. **`MirroredDurable`** keeps the P0 facade for `nexdb-log` tests and as the checkpoint
+6. **`MirroredDurable`** keeps the P0 facade for `rizzdb-log` tests and as the checkpoint
    reference, instead of rewriting those tests.
 7. **Exempt work for projection and index whole-structure operations** until Phase 11, which
    replaces those structures; bounding them now would be discarded work. They are off the
@@ -840,7 +840,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Reviewed | 095f0c9, b388deb |
 | 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Reviewed | acdbda7, b388deb |
 | 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Reviewed | 2b3a467, b388deb |
-| 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Reviewed | d4a5078 |
+| 6a | `rizzdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Reviewed | d4a5078 |
 | 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; shadow validator wired into the suites, crash loop, process-kill test, correctness run and bench; byte-equality, interleaving crash and concurrency tests; memory figure | Exit criterion 6 | 1, 3, 6a | Reviewed | 08ce674, b95b2a2 |
 | 7 | Incremental representation prunes: `DeltaStore` change list and `prune_step`, index `dirty_by_ts` and per-row prune with `retained_rows`, `retained_at` removed, `Timed::exempt_work` with units (incl. projection scan merge); proptests; loom index-prune port; read-guard loom model extended to prune steps | Exit criterion 7 | 2, 4 | Reviewed | 7ec5916, b95b2a2 |
 | 8 | One maintenance task per representation: task map, per-representation maintenance mutex, spawn on DDL, drop; manual-executor test | Exit criterion 8 | 3 | Reviewed | 8a8cc73 |
@@ -871,13 +871,13 @@ Clarifications made during implementation (added by implementation commits).
   `begin`) is used by `execute` for every transaction of the history that has no `Insert`,
   `Update` or `Delete`. This includes the generator's read-only transactions and read-write
   ones that happen not to write; both are read-only by behavior.
-- The bench binary `nexdb-experiment` gets a crate-level `allow(clippy::disallowed_methods)`
+- The bench binary `rizzdb-experiment` gets a crate-level `allow(clippy::disallowed_methods)`
   like the bench library already had (measurement code); `Instant::now` in the lock
   statistics and `ProjectionStats::build_nanos` carry local `allow`s naming this spec.
 
 **Item 3** (decided by agent judgment (delegated 2026-11-02)):
 
-- `RowChunk` lives in `nexdb-core/src/chunk.rs` (re-exported from the crate root), the
+- `RowChunk` lives in `rizzdb-core/src/chunk.rs` (re-exported from the crate root), the
   location item 6a uses too; it derives `Clone, Debug, Default, PartialEq, Eq`.
 - The provided `Authority::scan` loops `scan_chunk` with `WORK_BOUND` as specified; engine
   reads (`Txn` scans, the scan references, segment and bitmap builds) call
@@ -925,8 +925,8 @@ Clarifications made during implementation (added by implementation commits).
 
 **Item 4** (decided by agent judgment (delegated 2026-11-02)):
 
-- `nexdb_log::codec::row_len` (with `value_len`) computes `put_row`'s length without
-  encoding; a proptest checks it against `put_row`. It is the only `nexdb-log` change.
+- `rizzdb_log::codec::row_len` (with `value_len`) computes `put_row`'s length without
+  encoding; a proptest checks it against `put_row`. It is the only `rizzdb-log` change.
 - `PruneStep` lives beside `GcStats` in `store.rs` and is re-exported. The P0 full walk is
   kept as the test-only `RefAuthority::prune_full`, sharing the per-row rule
   (`Versions::prune_row`) with the incremental step.
@@ -957,10 +957,10 @@ Clarifications made during implementation (added by implementation commits).
   budget are covered by the simulated-clock tests in `tests/horizons.rs`, which also check
   `retained_bytes` on a known history.
 
-**Item 6a** (`nexdb-log` split). Each point decided by agent judgment (delegated 2026-11-02):
+**Item 6a** (`rizzdb-log` split). Each point decided by agent judgment (delegated 2026-11-02):
 
-- `RowChunk` lives in `nexdb_core::chunk` (re-exported as `nexdb_core::RowChunk`), added by
-  6a because `nexdb-log` cannot depend on `nexdb-txn`; item 3's `scan_chunk` returns the same
+- `RowChunk` lives in `rizzdb_core::chunk` (re-exported as `rizzdb_core::RowChunk`), added by
+  6a because `rizzdb-log` cannot depend on `rizzdb-txn`; item 3's `scan_chunk` returns the same
   type.
 - `Durable::commit` takes `&Record` (the spec sketch takes it by value): the caller keeps the
   record for publication and the shadow validator without a clone. `MirroredDurable::commit`
@@ -985,12 +985,12 @@ Clarifications made during implementation (added by implementation commits).
   size (default 1 024 rows; tests use 1–5); `impl CheckpointSource for DurableState` uses the
   default.
 - Until item 6b the engine keeps the P0 behavior through `MirroredDurable`, imported as
-  `Durable` in `nexdb-txn` (a one-line change); 6b replaces it with `Durable` + `Checkpointer`.
+  `Durable` in `rizzdb-txn` (a one-line change); 6b replaces it with `Durable` + `Checkpointer`.
 
 **Item 6b** (engine checkpoints from a maintenance pin). Each point decided by agent judgment
 (delegated 2026-11-02):
 
-- The engine holds `nexdb_log::Durable` in the commit section and the `Checkpointer` behind
+- The engine holds `rizzdb_log::Durable` in the commit section and the `Checkpointer` behind
   `EngineInner::checkpointer` (the checkpoint mutex). `EngineInner::capture_header` is the
   commit-section hold of the protocol (poison checks, `durable.meta().clone()`, a maintenance
   pin at `visible_ts`, optionally a subscription); the checkpoint and the shadow validator
@@ -1004,7 +1004,7 @@ Clarifications made during implementation (added by implementation commits).
   from the engine itself, not from `Opened::state` (which the engine consumes): under the
   commit section it captures the header and subscribes (capacity `usize::MAX`), then reads
   the rows from a maintenance pin through the checkpoint source. After recovery the
-  authorities hold exactly the recovered state, so this is the same seed. New in `nexdb-log`:
+  authorities hold exactly the recovered state, so this is the same seed. New in `rizzdb-log`:
   `DurableState::from_source(header, source)` (the state a checkpoint of `header` + `source`
   holds; tested against the P0 encoding in the chunked-encoding proptest).
 - The validator is pull-based: harnesses call `drain()` (each history commit, each control
@@ -1018,7 +1018,7 @@ Clarifications made during implementation (added by implementation commits).
   `key_owner` check and the reference authority's apply checks) and
   `EngineInner::set_checkpoint_hook` (`#[doc(hidden)]`; runs before every chunk read with only
   the checkpoint mutex held). The hook between `write_from`'s file operations and inside
-  `cleanup` is a test-side `Vfs` wrapper (`tests/checkpoint.rs`, `HookVfs`), so `nexdb-log`
+  `cleanup` is a test-side `Vfs` wrapper (`tests/checkpoint.rs`, `HookVfs`), so `rizzdb-log`
   needs no hook.
 - **Crash-loop interleaving.** Rather than separate extra iterations, every checkpoint of the
   crash loop now runs with a hook that commits a single-row update before a chunk read with
@@ -1027,9 +1027,9 @@ Clarifications made during implementation (added by implementation commits).
   `crash_at_every_operation_of_a_checkpoint_wal_interleaving` (256-byte segments,
   `work_batch = 2`, a commit before every chunk read and every checkpoint file operation:
   127 file operations, 27 interleaved commits, a crash at each of the 128 halt points).
-- Figures (2026-11-03): `nexdb-experiment crash --iterations 20` (release): 20/20, 18
+- Figures (2026-11-03): `rizzdb-experiment crash --iterations 20` (release): 20/20, 18
   recoveries at `A`, 2 at `A + 1`, 8 251 commits of which 965 interleaved with 14
-  checkpoints. Memory (`nexdb-memory --rows 1000000`, release): row store 951 B/row before
+  checkpoints. Memory (`rizzdb-memory --rows 1000000`, release): row store 951 B/row before
   (authorities plus the `DurableState` mirror) → 795 B/row after (−156 B/row, −16 %);
   projection 48 B/row and index 3 B/row unchanged; V4 ratio 1.065.
 
@@ -1063,7 +1063,7 @@ Clarifications made during implementation (added by implementation commits).
   changed after the horizon. `prunes_skipped` now counts batches skipped by a reset.
 - `Authority::retained_rows` reports one item per requested row; `retained_at` and
   `KeepSets` are gone.
-- Tests: `prune_steps_equal_the_full_prune` (proptest, `nexdb-column`; reads at and above
+- Tests: `prune_steps_equal_the_full_prune` (proptest, `rizzdb-column`; reads at and above
   the horizon unchanged after every step), `per_row_prune_matches_p0_dirty_set` (60 seeds,
   batches 1–3, superset and exactness after every step at every pin, D equal to P0's rule
   after every complete pass), `a_row_pumped_after_its_keep_set_is_skipped`, the ported loom
@@ -1082,7 +1082,7 @@ Clarifications made during implementation (added by implementation commits).
   representation's mutex is registered and its task spawned after the DDL's commit section
   is released (it is already published; a `maintain()` round in between simply does not see
   it yet).
-- `RepId` is public (`nexdb_txn::RepId`, beside `Representation`), and so is
+- `RepId` is public (`rizzdb_txn::RepId`, beside `Representation`), and so is
   `EngineInner::maintain_one(rep)` (the task step). `EngineInner::tasks` is an
   `Option<BTreeMap<RepId, TaskHandle>>`: `Engine::drop` takes it (stopping and draining every
   task), after which no task is spawned. `task_count()` is a `#[doc(hidden)]` test accessor.
@@ -1130,12 +1130,12 @@ judgment (delegated 2026-11-02):
 **Item 10** (real-disk commit measurement). Each point decided by agent judgment (delegated
 2026-11-02):
 
-- `WalWriter` times each `sync_data` into `nexdb_log::wal::SyncStats` (count, total, max and a
+- `WalWriter` times each `sync_data` into `rizzdb_log::wal::SyncStats` (count, total, max and a
   log2 histogram with 16 linear sub-buckets per power of two, so the gate's 10 % comparison
   is meaningful; quantiles within about 6 %), exposed as `Durable::wal_sync_stats` and
   `EngineInner::wal_sync_stats()` (takes the commit mutex).
-- `nexdb-experiment commit-disk --dir <dir> [--seconds 20] [--paced-seconds 60]`
-  (`nexdb_bench::disk`): a `kv(k, v, pad)` table of 100 000 rows plus a 100-row table with
+- `rizzdb-experiment commit-disk --dir <dir> [--seconds 20] [--paced-seconds 60]`
+  (`rizzdb_bench::disk`): a `kv(k, v, pad)` table of 100 000 rows plus a 100-row table with
   16 KiB pads for the gate's control run (so checkpoints stay small); the gate's two W = 1
   runs last `min(seconds, 5)` s; one engine serves all runs, figures are deltas per run; paced
   writers start staggered by `interval / W` (the first runs without the stagger arrived in

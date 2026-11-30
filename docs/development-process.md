@@ -1,6 +1,6 @@
 # Development Process
 
-NexDB is built by coding agents under delegation: write the code, test it, review what is
+RizzDB is built by coding agents under delegation: write the code, test it, review what is
 risky once, and tell the user what happened.
 
 ## Delegation and the user's checkpoints
@@ -42,7 +42,7 @@ the code does not do.
 - **Implementation** by the coordinator or by subagents, with the cheapest model and effort
   that does the job. Briefs and reports are short.
 - **Tests:** new behaviour has a test; a defect's fix has a test in the same commit.
-  Randomized tests print their seed (`NEXDB_SEED` reproduces it). Timing tests use the
+  Randomized tests print their seed (`RIZZDB_SEED` reproduces it). Timing tests use the
   simulated clock where they can.
 - **Review:** once per phase, by a fresh agent that has not seen the author's reasoning, and
   only over code that touches concurrency, durability or recovery. A phase without such code

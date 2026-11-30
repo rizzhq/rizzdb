@@ -12,7 +12,7 @@
   - ADR 0004: a `RowId` sequence is allocated at insert time, before the commit section, and is
     consumed even if the transaction aborts. (ADR 0003's commit step 1 prepares buffers and
     the encoded record; it does not allocate `RowId`s.)
-  - ADR 0011: randomized tests take their seed from `NEXDB_SEED`; engine code must not use
+  - ADR 0011: randomized tests take their seed from `RIZZDB_SEED`; engine code must not use
     `std::fs` or spawn threads (enforced by clippy).
   - ADR 0012: DDL is auto-commit; P0 has no `alter_table` or `drop_table`; a transaction binds
     tables against its snapshot's catalog.
@@ -27,19 +27,19 @@ Exit criteria:
 
 1. CI on `main` runs fmt, clippy (`-D warnings`), the disallowed-methods fixture check, tests
    and docs, and is green.
-2. `nexdb-core` provides the identifier, snapshot, schema, value and row types defined below,
+2. `rizzdb-core` provides the identifier, snapshot, schema, value and row types defined below,
    with `Value` semantics covered by property tests.
 3. The reference model implements the semantics section exactly.
 4. The **anomaly catalogue** (see Test plan) passes: every listed case has a test asserting the
    expected outcome, including write skew being *allowed*.
 5. At least 10 000 seeded random histories pass the **independent** checks in the test plan,
    and the run reaches the outcome-coverage minimums. A failing history prints its own seed
-   and is reproducible with `NEXDB_SEED`.
+   and is reproducible with `RIZZDB_SEED`.
 6. `AGENTS.md` lists the setup, build and test commands.
 
 ## Scope
 
-**In scope:** workspace skeleton, toolchain, lints, CI; `nexdb-core` types; reference model
+**In scope:** workspace skeleton, toolchain, lints, CI; `rizzdb-core` types; reference model
 crate; history generator and executor; anomaly catalogue; value property tests.
 
 **Out of scope:**
@@ -54,7 +54,7 @@ crate; history generator and executor; anomaly catalogue; value property tests.
 ## References studied
 
 - `refs/toydb/src/storage/mvcc.rs`: compact MVCC with SI over a KV store. toydb assigns the
-  version at *begin* and tracks an active set. NexDB assigns `commit_ts` at commit (ADR 0003),
+  version at *begin* and tracks an active set. RizzDB assigns `commit_ts` at commit (ADR 0003),
   so the model needs no active set. Its comments are a good checklist of visibility cases.
 - `refs/toydb/src/storage/testscripts/mvcc/anomaly_*`: dirty read/write, fuzzy read, lost
   update, phantom, read skew, write skew. Starting point for the anomaly catalogue.
@@ -66,16 +66,16 @@ crate; history generator and executor; anomaly catalogue; value property tests.
 ### Workspace
 
 ```text
-nexdb/
+rizzdb/
 ├── Cargo.toml              # [workspace], members, [workspace.lints], [workspace.dependencies]
 ├── rust-toolchain.toml     # channel = "1.99.1", components = ["rustfmt", "clippy"]
 ├── clippy.toml             # disallowed-methods (ADR 0011)
 ├── .github/workflows/ci.yml
 ├── scripts/check-disallowed.sh
 ├── crates/
-│   └── nexdb-core/
+│   └── rizzdb-core/
 └── tests/
-    ├── model/              # crate `nexdb-model`
+    ├── model/              # crate `rizzdb-model`
     └── fixtures/disallowed/  # tiny crate outside the workspace that must fail clippy
 ```
 
@@ -86,7 +86,7 @@ phase that first needs them.
   chosen yet).
 - Workspace lints: `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::all = "deny"`,
   `clippy::dbg_macro`, `clippy::todo`, `clippy::unwrap_used` (all deny).
-  `clippy.toml` sets `allow-unwrap-in-tests = true`. `nexdb-model` is test infrastructure
+  `clippy.toml` sets `allow-unwrap-in-tests = true`. `rizzdb-model` is test infrastructure
   whose panics are assertion failures, so it allows `clippy::unwrap_used` at crate level.
   Engine crates never do.
 - `clippy.toml` `disallowed-methods`, each with the reason "use Vfs / Executor (ADR 0011)":
@@ -111,7 +111,7 @@ phase that first needs them.
   `cargo doc --workspace --no-deps` with
   `RUSTDOCFLAGS=-D warnings`. Cache with `Swatinem/rust-cache`.
 
-### Types and interfaces (`nexdb-core`)
+### Types and interfaces (`rizzdb-core`)
 
 All identifiers are `Copy` newtypes with `Debug`, `Eq`, `Ord` and `Hash`. Raw integers appear
 only as fields inside identifier types (ADR 0004).
@@ -224,7 +224,7 @@ pub enum ConflictTarget { Row(RowId), Key(Value) }
 Later phases add variants (`CommitOutcomeUnknown`, `NotCovered`, …). `#[non_exhaustive]` keeps
 that additive.
 
-### Reference model (`nexdb-model`)
+### Reference model (`rizzdb-model`)
 
 The model is the oracle. It is **single-threaded and naive on purpose**: clarity beats speed,
 and it must be obviously correct by reading. It keeps every version forever and has **one
@@ -423,12 +423,12 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult>;
   one fully deterministic sequence.
 - `OpResult` is fully comparable, including `RowId`s. Phase 2 runs the same `Op`s through the
   engine on the deterministic executor in the same order, so allocation order is identical.
-- **Seeds.** `NEXDB_SEED` is always the seed of **one** history. Without it, the run picks a
+- **Seeds.** `RIZZDB_SEED` is always the seed of **one** history. Without it, the run picks a
   random master seed and history `i` uses `splitmix64(master ^ i)`. On failure the test
-  prints the failing history's seed. With `NEXDB_SEED` set, the test runs exactly that one
-  history. The helper lives in `nexdb_model::seed` and is reused by later phases.
+  prints the failing history's seed. With `RIZZDB_SEED` set, the test runs exactly that one
+  history. The helper lives in `rizzdb_model::seed` and is reused by later phases.
 - Property tests use proptest. The same helper builds their `Config` with
-  `rng_seed = RngSeed::Fixed(NEXDB_SEED)` when it is set. proptest's regression files
+  `rng_seed = RngSeed::Fixed(RIZZDB_SEED)` when it is set. proptest's regression files
   (`proptest-regressions/`, committed) are kept as well.
 
 ## Test plan
@@ -465,8 +465,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Workspace with `nexdb-core` (one smoke test), toolchain, lints, `clippy.toml`, fixture check, CI, `AGENTS.md` commands | CI green; `scripts/check-disallowed.sh` passes because the fixture fails clippy | — | Implemented, agent-reviewed | cbbb833, 681b77b |
-| 2 | `nexdb-core` identifiers, `Snapshot`, `Error` | Types as specified; unit tests for `Timestamp` ordering and increment | 1 | Implemented, agent-reviewed | 2a65c68 |
+| 1 | Workspace with `rizzdb-core` (one smoke test), toolchain, lints, `clippy.toml`, fixture check, CI, `AGENTS.md` commands | CI green; `scripts/check-disallowed.sh` passes because the fixture fails clippy | — | Implemented, agent-reviewed | cbbb833, 681b77b |
+| 2 | `rizzdb-core` identifiers, `Snapshot`, `Error` | Types as specified; unit tests for `Timestamp` ordering and increment | 1 | Implemented, agent-reviewed | 2a65c68 |
 | 3 | Schema, `Value`, `F64`, `Json`, `Row`, validation | Exit criterion 2 tests pass | 2 | Implemented, agent-reviewed | d919163, 957d9fb |
 | 4 | Reference model: catalog, write set, reads, writes, commit/abort, invariants | Semantics section implemented; a unit test for each write-set transition and commit step | 3 | Implemented, agent-reviewed | a456d27, 504cc57 |
 | 5 | Anomaly catalogue | Every case in the test plan has a passing test | 4 | Implemented, agent-reviewed | b6c65f5, b41ca6b |
@@ -493,13 +493,13 @@ Clarifications made during implementation (added by implementation commits).
   magnitudes and subnormals occur. The special-value set is `NaN, -0.0, +0.0, +inf, -inf`.
 - **Invariant hook (item 6).** `check_invariants` runs after every commit (successful, read-only
   or failed) and every abort. The history test takes about 45 s in a debug build.
-- **Seeding proptests (item 3).** `nexdb-core` has a test-only dev-dependency on
-  `nexdb-model` for `seed::proptest_config()`. Cargo allows this cycle; the test build
+- **Seeding proptests (item 3).** `rizzdb-core` has a test-only dev-dependency on
+  `rizzdb-model` for `seed::proptest_config()`. Cargo allows this cycle; the test build
   contains two copies of the core types, which is harmless because only the proptest
   `Config` crosses the boundary.
 - **`create_table` order (item 4).** Validation runs before the duplicate-name check, so an
   invalid definition with an existing name returns `InvalidSchema`.
-- **Unwrap in test code.** `nexdb-model` and the integration test files allow
+- **Unwrap in test code.** `rizzdb-model` and the integration test files allow
   `clippy::unwrap_used` at crate level, because `allow-unwrap-in-tests` does not cover helper
   functions outside `#[test]`.
 
@@ -521,7 +521,7 @@ the work item becomes `Reviewed`.
 | spec | agent round 1 | M5 op row content underspecified | `RowSpec` with explicit distributions |
 | spec | agent round 1 | M6 `get_by_pk` overlay unspecified; redundant PK map | PK map removed; all reads defined via the overlaid `scan()` |
 | spec | agent round 1 | M7 seed semantics and proptest unclear | Master seed with per-history seeds; proptest regression files are its repro mechanism |
-| spec | agent round 1 | M8 empty workspace, nextest, `unwrap_used` scope | Item 1 includes `nexdb-core` with a smoke test; nextest install documented; `nexdb-model` allows `unwrap_used` |
+| spec | agent round 1 | M8 empty workspace, nextest, `unwrap_used` scope | Item 1 includes `rizzdb-core` with a smoke test; nextest install documented; `rizzdb-model` allows `unwrap_used` |
 | spec | agent round 1 | M9 anomaly catalogue gaps | Seven cases added |
 | spec | agent round 1 | M10 vacuous JSON property | Generate JSON trees with permuted key order and whitespace |
 | spec | agent round 1 | L1 incomplete disallowed list, one-off check | List extended; permanent fixture check in CI |
@@ -531,7 +531,7 @@ the work item becomes `Reviewed`.
 | spec | agent round 1 | L5 `TxnId`, `insert_as` not needed in Phase 0 | `TxnId` type only; `insert_as` moved to Phase 2 |
 | spec | agent round 2 | H1 PK rules contradict ADR 0005 wording (PK change, `DuplicateKey` after own delete) | ADR 0005 reworded: `DuplicateKey` uses the overlaid view; storage `update` rejects key changes, callers do delete plus insert |
 | spec | agent round 2 | M1 shadow checks trust the model's snapshots, `RowId`s and read-only detection | Checks (f), (g), (h) added; (d) also checks the conflict target |
-| spec | agent round 2 | M2 seed rules contradictory; proptest not seeded from `NEXDB_SEED` | `NEXDB_SEED` is a per-history seed; proptest seeded from it when set |
+| spec | agent round 2 | M2 seed rules contradictory; proptest not seeded from `RIZZDB_SEED` | `RIZZDB_SEED` is a per-history seed; proptest seeded from it when set |
 | spec | agent round 2 | M3 `RowId` allocation timing ambiguous between ADR 0003 and 0004 | Rule quoted (allocated at insert time); ADR 0003 step 1 reworded |
 | spec | agent round 2 | M4 op mix unspecified; minimums too low and missing for rare paths | Op weights, key distribution and interleaving specified; minimums raised and added for key conflicts, cancellations and delete-then-reinsert |
 | spec | agent round 2 | M5 fixture crate, `-D warnings`, resolver, toolchain components | Settings stated in the workspace section (verified by the reviewer with clippy 1.99.1) |
@@ -545,7 +545,7 @@ the work item becomes `Reviewed`.
 | 1–4 | agent code review | L2 `create_table` checks name before validating | Validate first (504cc57); recorded in Implementation notes |
 | 1–4 | agent code review | L3 `Json` missing from the same-type `Value` property | Added (957d9fb) |
 | 1–4 | agent code review | L4 no positive Text/Bool PK test; none→update/delete transitions not asserted | Added (957d9fb, 504cc57) |
-| 1–4 | agent code review | L5 proptests not seeded from `NEXDB_SEED` | Seeded via `nexdb_model::seed::proptest_config()` (957d9fb) |
+| 1–4 | agent code review | L5 proptests not seeded from `RIZZDB_SEED` | Seeded via `rizzdb_model::seed::proptest_config()` (957d9fb) |
 | 5–6 | agent code review | M1 read-only minimum counts no-write transactions; broken read-only choice undetected | Counter renamed; statistical generator test added (dad09d9) |
 | 5–6 | agent code review | M2 minimums and observed counts not recorded; work-item table stale | Recorded in Implementation notes; table updated |
 | 5–6 | agent code review | L1 invariant hook only after writing commits | Hook after every commit and abort (dad09d9) |

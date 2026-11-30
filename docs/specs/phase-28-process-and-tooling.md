@@ -53,26 +53,26 @@ suggestion-box entry, left for the user's triage).
 
   ```bash
   RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom \
-    cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom_
+    cargo test -p rizzdb-txn -p rizzdb-column -p rizzdb-lsm --release --lib loom_
   ```
 
   The item records the selected test list and its count (43 expected) in the log. To keep the
   filter exact, `check-disallowed.sh` gains a textual rule with a fixture: no `fn` or `mod`
   name under `crates/*/src` contains `loom_` preceded by an identifier character (a test named
-  `bloom_x` would match the filter). The loom build has 16 warnings today (14 in `nexdb-txn`,
-  2 in `nexdb-lsm`: dead code that only non-loom builds use, two unused variables); each is
+  `bloom_x` would match the filter). The loom build has 16 warnings today (14 in `rizzdb-txn`,
+  2 in `rizzdb-lsm`: dead code that only non-loom builds use, two unused variables); each is
   fixed by the narrowest `cfg` on the item, no blanket `allow`.
 - **Release warnings.** The full tier gains
   `cargo clippy --workspace --all-targets --release -- -D warnings`, and
   `docs/development-process.md`'s definition of done names it (a decision-log row: the
-  process document changes). It fails today in `nexdb-lsm` (a variant constructed only under
+  process document changes). It fails today in `rizzdb-lsm` (a variant constructed only under
   `debug_assertions`); the count in later crates is unknown until that is fixed. Findings are
   fixed the same way (the narrowest `cfg`). The `release-checked` profile has debug assertions
   on, so the debug clippy covers its code paths; it gets no separate lint run.
-- **Doctest.** `nexdb-query`'s crate example (` ```ignore `) becomes a compiling, running
+- **Doctest.** `rizzdb-query`'s crate example (` ```ignore `) becomes a compiling, running
   example on `SimVfs` (no files, nothing to clean up, and a reopen works on the same `SimVfs`):
   create an engine, create a table, commit rows, run one query, drop the engine (drop is the
-  close), reopen, query again. If `nexdb-log` is not yet a dev-dependency of `nexdb-query`, it
+  close), reopen, query again. If `rizzdb-log` is not yet a dev-dependency of `rizzdb-query`, it
   is added as one and the commit message says so.
 - **`Engine::open` documentation** states exactly the refusals the function implements (the
   sentence in question is "`Unsupported` for an LSM component (Phase 13b)"). The item reads
@@ -112,7 +112,7 @@ suggestion-box entry, left for the user's triage).
 ### Crash campaign (criterion 3)
 
 `scripts/crash-campaign.sh [FIRST_SEED] [OUT_DIR]` (defaults: seed 1, `target/crash-campaign`,
-which git ignores) builds `nexdb-experiment` with `--profile release-checked` and runs its
+which git ignores) builds `rizzdb-experiment` with `--profile release-checked` and runs its
 `crash` subcommand over the matrix of Phase 26 note 63: 50 seeds from `FIRST_SEED` ×
 {reference, LSM, column-primary} × {0 %, 50 % `Async`}, `--rows 300 --iterations 2`, backup
 stream on, with the flags the binary has today. Runs are sequential. It writes one output file
@@ -131,7 +131,7 @@ triage row "output is not archived" closes only with the workflow's first hosted
 
 - `scripts/bench/fetch-run.sh RUN [DEST]` downloads a run's files through the gateway
   (`GET /runs/<run>` for the list, `GET /runs/<run>/files/<name>` for each) into `DEST`
-  (default `docs/experiments/raw/<run>/`, ignored by git). The gateway needs the `nexdb`
+  (default `docs/experiments/raw/<run>/`, ignored by git). The gateway needs the `rizzdb`
   environment's injected key; on 401/403 the scripts say so.
 - `scripts/bench/manifest.sh` writes `docs/experiments/runs.tsv`: one line per file,
   `run<TAB>file<TAB>bytes<TAB>sha256`, sorted, for every run the gateway lists (the three runs
@@ -189,7 +189,7 @@ replaces; the README and the ADRs are current.
 `docs/experiments/comparison-table.md` defines the table; it holds no figures until Phase 30b.
 Reported, never gated. Host: `c3-standard-4-lssd`, local NVMe, as P2.
 
-| Comparison | Workload | NexDB | Competitor |
+| Comparison | Workload | RizzDB | Competitor |
 | --- | --- | --- | --- |
 | OLTP | One table `accounts(id BIGINT PK, balance BIGINT, filler TEXT(100))`, 1 M rows. 4 client threads, 120 s after 30 s warm-up, each transaction durable on commit: 50 % point read by key, 40 % update of one row by key, 10 % insert. Keys uniform from a seeded generator | Row-primary table, engine as deployed (executor, preallocation, GC on), in-process, `Sync` durability | PostgreSQL (the Debian 12 `postgresql` package; version recorded), `synchronous_commit = on`, `fsync = on`, `shared_buffers = 4GB`, otherwise defaults; 4 connections over the Unix socket, prepared statements |
 | Embedded | The same table and mix, 1 thread, 120 s after 30 s warm-up | The same engine, 1 thread | SQLite (bundled by the driver; version recorded), `journal_mode = WAL`, `synchronous = FULL`, in-process, prepared statements |
@@ -198,18 +198,18 @@ Reported, never gated. Host: `c3-standard-4-lssd`, local NVMe, as P2.
 The document must also fix, before it is committed, every parameter a run needs, so that
 nothing is decided after data exists (changing a protocol after its data is a stop-and-ask):
 how the table is loaded, the filler's content and how insert keys are chosen; the number of
-runs per cell (three) and how their seeds differ; NexDB's cache and memory budget against
+runs per cell (three) and how their seeds differ; RizzDB's cache and memory budget against
 `shared_buffers`; a steady-state rule (how the run is extended if no flush and compaction
 completed inside the measured window); whether on-disk size is taken before or after
 settling; that "current stable DuckDB" is resolved once per dated column and recorded with
 its SHA-256. It lists the asymmetries: in-process against a socket; PostgreSQL's
-`READ COMMITTED` default against snapshot isolation; each system's own group commit; NexDB's
+`READ COMMITTED` default against snapshot isolation; each system's own group commit; RizzDB's
 single-threaded scans. Criterion 6's check is the reviewer's: no open parameter.
 
 Reported per row: throughput (commits/s or transactions/s), p50, p99 and p99.9 latency for the
 first two; per-query time and the ratio to each DuckDB configuration for the third; the on-disk
 size after the run for all three. The document states the known asymmetries (in-process against
-a socket for PostgreSQL; NexDB single-threaded scans) instead of hiding them. Every later phase
+a socket for PostgreSQL; RizzDB single-threaded scans) instead of hiding them. Every later phase
 that measures on the host adds a dated column; figures are never edited.
 
 ### First hosted CI run (criterion 7)
@@ -283,7 +283,7 @@ runs `45840343208` and `45832718182` of this day failed with no step started).
 commits of the phase touch scripts and documents only and were checked by the script lints):
 format, clippy, lint script, the whole suite (default profile), doctest, release clippy, loom,
 docs and the column-primary run passed. **The tiny-LSM run had one failure in 1 330:**
-`eshop_paced_analytics_skips_above_its_capacity` (`nexdb-bench`), a wall-clock assertion with
+`eshop_paced_analytics_skips_above_its_capacity` (`rizzdb-bench`), a wall-clock assertion with
 1 ms of slack, twice in two full runs while the host's load average was 9–11 on 4 vCPUs, and
 0 of 24 alone. It is a load-sensitive test of the harness, not of the engine; it is placed in
 Phase 30a beside the other wall-clock-coupled test (row 88) and not hidden.

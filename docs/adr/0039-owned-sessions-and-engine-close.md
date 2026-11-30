@@ -11,7 +11,7 @@
 
 ## Context
 
-`Txn<'e>` holds `&'e EngineInner` (`crates/nexdb-txn/src/txn.rs:88-89`), and `Engine::begin`
+`Txn<'e>` holds `&'e EngineInner` (`crates/rizzdb-txn/src/txn.rs:88-89`), and `Engine::begin`
 returns `Txn<'_>` (`accessors.rs:168-203`). A transaction cannot outlive a borrow of the
 `Engine`, so it cannot be stored in a connection object, moved to a spawned thread, or held
 across calls of a server. The rest of the transaction state is already owned: the snapshot pin

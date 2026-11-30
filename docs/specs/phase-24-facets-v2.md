@@ -45,14 +45,14 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
    - A put (full row or patch) whose value in the indexed column equals the row's latest value
      there leaves the index's dirty set D, its codes and `dirty_inserts` unchanged. A delete and
      an insert always change it. A row already in D is applied as today. Phase 22's patch rule
-     (`IndexWriter::affected_by`, `crates/nexdb-txn/src/index.rs:927`) is the image-free case of
+     (`IndexWriter::affected_by`, `crates/rizzdb-txn/src/index.rs:927`) is the image-free case of
      this rule, and no separate rule remains.
    - Unit test, per storage: updates that keep the value, patches that name the column and keep
      it, patches of another column, value changes, deletes and re-inserts; D equals a model of
      the rule exactly, and the row-rule debug checks (`IndexWriter::check_rules`) pass after
      every commit, so reads at every covered snapshot stay exact.
    - **E-shop:** `price_band` is a stored column that `price_stock` patches with the price
-     (`crates/nexdb-bench/src/eshop.rs:719–722`), so the rule applies to it: price-band
+     (`crates/rizzdb-bench/src/eshop.rs:719–722`), so the rule applies to it: price-band
      `facet dirty inserts` post median **≤ 0.85 ×** pre median (cost model ≈ 0.74 ×, ["Cost model
      of the dirty counts"](#cost-model-of-the-dirty-counts)). Brand, category, color, size and
      material stay at **0** in every post run: they are already 0 since Phase 22 (Phase 22
@@ -89,7 +89,7 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
      Otherwise the plan is as today. The primary-key and ordered-index
      rules keep their priority, and a query they answer captures no bitmap root (counter test
      on `IndexStats::estimate_captures`, a new counter).
-   - `nexdb_query::facets(&reader, &FacetQuery)` plans a facet query: `FacetPath::Bitmap` when
+   - `rizzdb_query::facets(&reader, &FacetQuery)` plans a facet query: `FacetPath::Bitmap` when
      every filter conjunct and selection is bitmap-answerable, `FacetPath::Fetch` (bitmap
      candidates, then the residual on fetched columns) when the candidates are within the
      fraction (`Txn::facet_candidates`), else `FacetPath::Scan`; a counted or selected column
@@ -111,7 +111,7 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
 4. **E-shop facets** (gateway host, suite `facets`, post median of three against pre median
    of three; ["Measurement"](#measurement)):
    - The six bitmap indexes stay (`eshop.rs:550–562`). The facet operation (v2 shape, ["E-shop
-     facet v2"](#e-shop-facet-v2)) is one `nexdb_query::facets` call on the bitmap path;
+     facet v2"](#e-shop-facet-v2)) is one `rizzdb_query::facets` call on the bitmap path;
      `facet_global` is one `facet_counts_filtered` with no filter or selection. `EMULATIONS`
      has no `facet` entry.
    - **Deterministic, the main gate:** the new line `facet rows fetched/op` has a post mean
@@ -133,12 +133,12 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
 5. **The fixed per-query cost, measured** (open item from Phase 23; decision 14: measured,
    not reduced). Item 0 adds to `lsm-reads`, warm and cold, pre and post:
    - `query point by key`: `Query::table("items").filter(col("id").eq(lit(k)))` through
-     `nexdb_query::execute`, against the same run's `point by key` (`Txn::get_by_pk`);
+     `rizzdb_query::execute`, against the same run's `point by key` (`Txn::get_by_pk`);
    - `query first entry of a category`: `category = c ORDER BY id LIMIT 1` through the ordered
      index `items_category_id`, against the direct `Txn::index_range_keep` with `First { n: 1 }`;
-   - `plan only`: `nexdb_query::plan` of the point query;
-   - the bench times `nexdb_query::plan` and `nexdb_query::run` separately for `query point by
-     key` (no change to `nexdb-query`; review round 1, L3);
+   - `plan only`: `rizzdb_query::plan` of the point query;
+   - the bench times `rizzdb_query::plan` and `rizzdb_query::run` separately for `query point by
+     key` (no change to `rizzdb-query`; review round 1, L3);
    - the same `query point by key` on a copy of `items` with a bitmap index on `category`
      (which captures no bitmap root, exit 3).
 
@@ -147,14 +147,14 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
    carried to the end-of-P2 review as P3 query-engine input. **Phase 23's paced history p50
    miss stays open** until Phase 25 and P3 (decision 14).
 6. **Correctness:**
-   - the full definition of done, including loom and `NEXDB_LSM_TINY`;
+   - the full definition of done, including loom and `RIZZDB_LSM_TINY`;
    - the model differential with `FacetCounts` (filters, selections, several indexes, own
      writes) and bitmap-scan queries, on all three storages; the second and third bitmap
      indexes are `lines(sku)` and `lines(day)` on the model's `lines` table
      (`tests/model/src/history.rs:626`, NOT NULL `Text` and `Date`), so no schema change;
    - the crash loop, 200 seeds per storage, sync and 50 % async, in a `release-checked`
      campaign: after every recovery, `facet_counts_filtered` over the side table's index
-     `side_v` (`crates/nexdb-bench/src/crash.rs:358`) and the main workload's `category` index,
+     `side_v` (`crates/rizzdb-bench/src/crash.rs:358`) and the main workload's `category` index,
      each with a random filter and a random selection on its own index, equals the row
      store's;
    - loom: the per-row prune model with a same-value commit (["Concurrency"](#concurrency)).
@@ -163,13 +163,13 @@ The targets below are fixed in this draft, before the `p24-pre` runs (P2 decisio
      ≤ pre + 0.5; the Phase 23 index kinds warm p50 ≤ 1.1 × pre;
    - `latency --storage lsm --seconds 60`: commit p50 ≤ 1.1 × pre;
    - analytics: not re-run on the gateway (decision 11). `explain` of Q1–Q3
-     (`crates/nexdb-bench/src/eshop.rs:1329`) is unchanged (golden test), and the e-shop's
+     (`crates/rizzdb-bench/src/eshop.rs:1329`) is unchanged (golden test), and the e-shop's
      analytics thread p50 is reported.
 
 ## Scope
 
 **In:** exits 1–7; ADRs 0031 and 0032; dirty on change for every bitmap index;
-`facet_counts_filtered`, `bitmap_scan`, `nexdb_query::facets` and `Scan::Bitmap`; the per-storage
+`facet_counts_filtered`, `bitmap_scan`, `rizzdb_query::facets` and `Scan::Bitmap`; the per-storage
 selectivity rule; the e-shop facet v2 and its emulation removal; the suite `facets` and the
 `facet-sel` experiment; the fixed-cost kinds in `lsm-reads`; the carried review lows and the
 flaky coverage count (item 1). No persisted format changes, so no format generation.
@@ -198,20 +198,20 @@ flaky coverage count (item 1). No persisted format changes, so no format generat
 | Item | Source | Where handled |
 | --- | --- | --- |
 | Paced history p50 2.15 × pre service time: the query layer's fixed per-query cost (plan, index seek, batch build) on light queries | Phase 23 exit 8, results; P2 decision log row 18; Phase 23 retro | Exit 5 (own measure), exit 4 (history p50 ≤ 1.1 × pre); decision 14: not reduced, stays open until Phase 25 and P3 |
-| `facet` emulation: "no filtered facet counts and no index intersection: one index lookup on the more selective filter, the other filter and all counts in the client over fetched rows" (`EMULATIONS`, `crates/nexdb-bench/src/eshop.rs:25`) | Phase 18 results, emulation list | Exit 4, item 10 |
+| `facet` emulation: "no filtered facet counts and no index intersection: one index lookup on the more selective filter, the other filter and all counts in the client over fetched rows" (`EMULATIONS`, `crates/rizzdb-bench/src/eshop.rs:25`) | Phase 18 results, emulation list | Exit 4, item 10 |
 | P2 exit criterion 3: filtered facet p99 ≤ 338 ms as one engine call; price/stock leaves five facets clean | Phase 18 targets | Exits 1 and 4 |
 | V3: index against column scan by selectivity; "falsified narrowly" (lookup 8.2 × at 0.97 %, 12 × at 0.5 %, 55 × at 0.1 %) | P0 review (`docs/p0-review.md:18`); P1 review brief | Exit 3's sweep and rule, items 8–9 |
-| L1: a limited ordered-index read doubles its ask after a short chunk and never shrinks it after a full one (`crates/nexdb-txn/src/ordered.rs:537–549`) | Phase 23 review of items 12–13 (low) | Item 1 |
-| L2: `verify_ordered`'s doc says "every version, stale entries included", but `Txn::index_entries` (`ordered.rs:421`) returns the visible entries only (`crates/nexdb-bench/src/ltm.rs:808–809`) | Phase 23 review (low) | Item 1 |
-| L3: `Arena::with` (`crates/nexdb-column/src/log.rs:326`) is unused outside its test | Phase 23 review (low) | Item 1 |
-| `lines_histories_match_the_model_on_every_storage` once failed "every kind seen ≥ 5 times" under `NEXDB_LSM_TINY=1`, passed on rerun | Phase 23 close | Item 1; cause below |
+| L1: a limited ordered-index read doubles its ask after a short chunk and never shrinks it after a full one (`crates/rizzdb-txn/src/ordered.rs:537–549`) | Phase 23 review of items 12–13 (low) | Item 1 |
+| L2: `verify_ordered`'s doc says "every version, stale entries included", but `Txn::index_entries` (`ordered.rs:421`) returns the visible entries only (`crates/rizzdb-bench/src/ltm.rs:808–809`) | Phase 23 review (low) | Item 1 |
+| L3: `Arena::with` (`crates/rizzdb-column/src/log.rs:326`) is unused outside its test | Phase 23 review (low) | Item 1 |
+| `lines_histories_match_the_model_on_every_storage` once failed "every kind seen ≥ 5 times" under `RIZZDB_LSM_TINY=1`, passed on rerun | Phase 23 close | Item 1; cause below |
 | Phase 22's warm point-by-key regression; Phase 21's row materialization | Decision log rows 14, 16, 18 | Not carried: Phase 25; exit 7 guards the point path |
 
-**The flaky coverage count.** The test (`crates/nexdb-txn/tests/differential.rs:181`) runs 300
+**The flaky coverage count.** The test (`crates/rizzdb-txn/tests/differential.rs:181`) runs 300
 histories per storage from `seed::history_seeds` (`tests/model/src/seed.rs:37`), which derives
 them from a fresh random master seed on every run and prints a seed only when a history fails.
 The kind counts are computed from the generated ops and the **model's** results, so they do not
-depend on the storage or on `NEXDB_LSM_TINY`; the failure under tiny settings was a draw of the
+depend on the storage or on `RIZZDB_LSM_TINY`; the failure under tiny settings was a draw of the
 master seed with fewer than five histories of one kind, and it cannot be reproduced because the
 master is not printed. Item 1 makes the coverage count deterministic: the test counts kinds
 over a fixed set of 300 histories per storage (`seed::fixed_seeds(count, master)` with a
@@ -225,18 +225,18 @@ fails.
 
 | Today | Phase 24 | Notes |
 | --- | --- | --- |
-| `apply_mutation` (`crates/nexdb-txn/src/index.rs:663`): every put or delete enters D, a patch only if it names the column (`affected_by`, `:927`) | an unchanged value is skipped; else as today | Exit 1. `replay_exact` (`:945`) is unchanged (["Apply"](#apply-with-dirty-on-change)) |
+| `apply_mutation` (`crates/rizzdb-txn/src/index.rs:663`): every put or delete enters D, a patch only if it names the column (`affected_by`, `:927`) | an unchanged value is skipped; else as today | Exit 1. `replay_exact` (`:945`) is unchanged (["Apply"](#apply-with-dirty-on-change)) |
 | `IndexShared::dirty_inserts` | plus `unchanged_skips` (Relaxed counter); `Engine::index_unchanged_skips(i)` | Measurement |
 | `Txn::facet_counts` (`txn.rs:762`, body `index.rs:2183`): one index, no filter | plus `facet_counts_filtered(&FacetRequest) -> FacetCounts` | `facet_counts` stays |
 | `Txn::index_lookup`, `index_scan` (`index.rs:2078`, `:2109`), `committed_matches` (`:1972`), `dirty_matches` (`:2017`), `own_matches` (`:2058`) | plus `bitmap_scan(&BitmapScan, columns) -> Batch`, `try_bitmap_scan`, `bitmap_estimate(&BitmapScan) -> Option<u64>`, `facet_candidates`, `facet_candidates_estimate`; `IndexStats::estimate_captures` | Candidate code shared with the facet call |
-| `PBitmap` (`crates/nexdb-txn/src/pbitmap.rs`): `and_len` (`:120`), `iter_and` (`:133`) | plus a transient `Candidates` (chunk → `RoaringBitmap`) with `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | No persistent result |
+| `PBitmap` (`crates/rizzdb-txn/src/pbitmap.rs`): `and_len` (`:120`), `iter_and` (`:133`) | plus a transient `Candidates` (chunk → `RoaringBitmap`) with `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | No persistent result |
 | `plan.rs`: `Scan::Index { index, value }` (`:44`), `index_scan` (`:221`), `plan` (`:449`), `residual` (`:498`) | `Scan::Bitmap { conds, estimate }` replaces `Scan::Index`; the selectivity rule; `residual` drops exactly answered conjuncts | `explain`: `BitmapScan {index} in (…) ∧ … est=N` |
-| `Reader` (`crates/nexdb-query/src/reader.rs`): `index_scan`, `try_index_scan` | plus `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_counts_filtered`, `try_facet_counts_filtered`, `facet_candidates`, `facet_candidates_estimate` | Defaults `Unsupported` / `None` |
+| `Reader` (`crates/rizzdb-query/src/reader.rs`): `index_scan`, `try_index_scan` | plus `bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_counts_filtered`, `try_facet_counts_filtered`, `facet_candidates`, `facet_candidates_estimate` | Defaults `Unsupported` / `None` |
 | `eshop.rs`: `facet` (`:747`), `facet_global` (`:795`), `EMULATIONS` (`:25`) | item 0: facet v2 emulated; item 10: one call each | ["E-shop facet v2"](#e-shop-facet-v2) |
 
 ### Types and interfaces
 
-#### Engine and transaction API (`crates/nexdb-txn`)
+#### Engine and transaction API (`crates/rizzdb-txn`)
 
 ```rust
 impl Engine {
@@ -274,7 +274,7 @@ pub struct BitmapScan { pub table: TableId, pub conds: Vec<FacetSelect> }
 impl Txn<'_> {
     pub fn facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts>;
     /// The same without the re-attach wait: `NotCovered` at once (the automatic `Bitmap` path
-    /// of `nexdb_query::facets`, which then falls back to `Scan`).
+    /// of `rizzdb_query::facets`, which then falls back to `Scan`).
     pub fn try_facet_counts_filtered(&self, r: &FacetRequest) -> Result<FacetCounts>;
     /// Review round 2, M1: the visible rows of `⋃_c E_c ∪ E_all` (every row once, a superset of
     /// the rows any count or `matched` can take), as a batch of `columns`, `RowId` order, with
@@ -301,7 +301,7 @@ request, are `InvalidQuery` (review round 2, low 2: the disjunctive exclusion is
 column and by index alike); a dropped or uncovered index is `NotCovered` (the forced calls wait
 `reattach_wait`, as `facet_counts` does; the `try_` forms and the estimates do not).
 
-#### Query layer (`crates/nexdb-query`)
+#### Query layer (`crates/rizzdb-query`)
 
 ```rust
 pub struct FacetQuery {
@@ -478,7 +478,7 @@ M4).
   the other filter, the selections and the disjunctive counts in the client. The report line
   `facet rows fetched/op` counts the fetched rows. A unit test checks the emulation against a
   scan-based oracle on a small catalog.
-- **Item 10 (post):** `nexdb_query::facets` with filters on `f_category` (and `f_brand`),
+- **Item 10 (post):** `rizzdb_query::facets` with filters on `f_category` (and `f_brand`),
   selections on `f_color`, `f_price_band`, `f_size`, counts of color, size, material and price
   band; the bench asserts `FacetPath::Bitmap` (as history asserts its path, Phase 23 review of
   items 12–13, M1). `facet_global` is `facet_counts_filtered` with no filter or selection,
@@ -504,7 +504,7 @@ M4).
   - the facet v2 operation emulated, the `facet rows fetched/op` line (mean, max);
   - the fixed-cost kinds of exit 5 in `lsm-reads` (after the Phase 23 index kinds, on the same
     reopened engine), with `plan` and `run` timed separately in the bench;
-  - the experiment `facet-sel` (`nexdb-experiment facet-sel --rows 1000000`, `SimVfs`): an LSM
+  - the experiment `facet-sel` (`rizzdb-experiment facet-sel --rows 1000000`, `SimVfs`): an LSM
     row table without a projection (gated; alternative the row scan), the same with a covering
     projection (reported), and a column-primary table (gated; alternative the table-columns
     scan), each with a bitmap index on a column whose values select 0.1, 1, 3, 7, 15, 25 and
@@ -635,17 +635,17 @@ Read upstream for this draft (not in `refs/`); the reviewer should check the cit
 
 ## Test plan
 
-- **Apply** (`crates/nexdb-txn/src/index.rs` tests, exit 1): the dirty-on-change cases on a
+- **Apply** (`crates/rizzdb-txn/src/index.rs` tests, exit 1): the dirty-on-change cases on a
   writer, with `check_rules` after each; a model of D over random mutation sequences (proptest);
   delete and re-insert of a row; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`
   (review round 1, L6).
-- **Engine, per storage** (`crates/nexdb-txn/tests/facets.rs`, new; `on_storages!`): the
+- **Engine, per storage** (`crates/rizzdb-txn/tests/facets.rs`, new; `on_storages!`): the
   filtered-count property test of exit 2 (random histories, open read-write transactions with
   own inserts, updates moving rows into and out of selections, patches and deletes); the
   rows-fetched counter cases; a filter on a counted column; errors; `bitmap_scan` equals a
   filtered scan, own writes included; `bitmap_estimate` ≥ the true candidates; reopen with
-  indexes answering the same counts; `NEXDB_LSM_TINY`.
-- **Query** (`nexdb-query`, exit 3): condition extraction (`OR` of equalities); the selectivity
+  indexes answering the same counts; `RIZZDB_LSM_TINY`.
+- **Query** (`rizzdb-query`, exit 3): condition extraction (`OR` of equalities); the selectivity
   rule's choices at estimates around each fraction, per alternative; the counter test that
   primary-key and ordered plans capture no bitmap root (`IndexStats::estimate_captures`
   unchanged); a dropped estimate's conjunct in the residual; a counted column without a bitmap
@@ -659,8 +659,8 @@ Read upstream for this draft (not in `refs/`); the reviewer should check the cit
   NOT NULL columns, no schema change), so `lines` requests span two indexes; requests with no
   counted column check `matched`; the model computes counts from its rows with the disjunctive
   rule. All three storages
-  and `NEXDB_LSM_TINY`.
-- **Crash loop** (`crates/nexdb-bench/src/crash.rs`, exit 6): after every recovery,
+  and `RIZZDB_LSM_TINY`.
+- **Crash loop** (`crates/rizzdb-bench/src/crash.rs`, exit 6): after every recovery,
   `facet_counts_filtered` over `side_v` and over the `category` index, each with a random
   filter and a random selection on its own index, equals the row store's counts.
 - **Loom:** the same-value variant of the prune model (["Concurrency"](#concurrency)).
@@ -741,7 +741,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | --- | --- | --- | --- | --- | --- |
 | 0a | Bench lines and emulation: e-shop facet v2 emulated, `facet rows fetched/op`, per-commit index work line; `lsm-reads` fixed-cost kinds with `plan`/`run` timed separately | Emulation-vs-oracle test; the lines in a developer-VM run | Phase 23 closed | Implemented (note 1) | `9109f85` |
 | 0b | `facet-sel` (forced paths the pre code has; row table, row table with projection, column-primary table; residual column); suite `facets`; runs `p24-pre-1..3` with kernels | Dry run of the suite; a local `facet-sel` run; pre runs in the bucket | 0a | Implemented (note 2; pre runs pending) | `f4633c3`, `eba6f9d` |
-| 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `NEXDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
+| 1 | Carried lows and the flaky count: L1 (ask shrinks to the need after a full chunk), L2 (doc), L3 (`Arena::with` removed with its test line); deterministic coverage set in `lines_histories_match_the_model_on_every_storage` | Work-counter test for L1; coverage test deterministic (fixed master), master printed on failure; full DoD with and without `RIZZDB_LSM_TINY` | — | Implemented (note 3) | `7172d7a` |
 | 2 | Dirty on change: the skip, the folded patch rule, `index_unchanged_skips`; the loom same-value variant | Exit 1's unit tests; `check_rules` after each commit; `a_loaded_writer_replays_unchanged_puts_then_skips_after_settle`; loom; full DoD | 1 | Implemented (note 4) | `610200a`, `1746700` |
 | 6a | `Candidates` (transient chunked roaring sets): `or_of`, `and`, `and_not`, `len`, `and_len` against a `PBitmap`, `iter` | Unit and proptests against `BTreeSet` | 1 | Implemented (note 5) | `93ed76c` |
 | 6b | `facet_counts_filtered` and `try_facet_counts_filtered`: filters, selections, `E_all`, rechecks of `R`, own images, the request checks | Exit 2's property and counter tests on three storages | 2, 6a | Implemented (note 6) | `b00ec1c` |
@@ -749,7 +749,7 @@ draft's 6b is now 6c), and item 8 into 8a and 8b.
 | 7 | Model and crash loop: `FacetCounts` and `BitmapQuery` ops, `lines(sku)` and `lines(day)` bitmap indexes; the crash loop's filtered-count check after recovery | Exit 6's differential and campaign | 6c | Implemented (note 8) | `38f9caa` |
 | 8a | Planner: condition extraction (`OR` of equalities), `Scan::Bitmap` replacing `Scan::Index`, residual, `explain` | Bitmap plan equals the residual plan (property test); `explain` goldens; Q1–Q3 golden | 6c | Implemented (note 9) | `448a816` |
 | 8b | The per-storage selectivity rule, the alternative `A`, no root capture on point and ordered plans, the known-limit tests | Exit 3's rule tests | 8a | Implemented (note 10) | `6de108d`, `9e433d0` |
-| 9 | `nexdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6`, `2c26d10`, `412cd30` |
+| 9 | `rizzdb_query::facets`: the three paths, `explain_facets`; `facet-sel` automatic choice and facet paths; both fractions from the local sweep, in a note committed before `p24-post-1` | Path-equality property test; the sweep locally within 1.25 × at every point on both gated tables | 8b | Implemented (note 11) | `83a3cc6`, `2c26d10`, `412cd30` |
 | 10 | E-shop: facet and facet_global as engine calls, `EMULATIONS` without `facet` | Post-equals-emulation test; `check_stock`; exit 4's deterministic line locally | 9, 7 | Implemented (note 12) | `56ed16e`, `2d7abd5` |
 | 11 | Measurement: runs `p24-post-1..3` (plus a control if the kernel changed); `docs/experiments/phase-24-results.md` | Exits 1, 3, 4, 5 and 7 met, or the miss recorded and taken back to design | 10 | Implemented (note 13; one miss recorded) | `phase-24/11` (the results commit) |
 
@@ -806,7 +806,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
 ## Implementation notes
 
 1. **Item 0a.** No engine change.
-   - **Facet v2, emulated** (`crates/nexdb-bench/src/eshop.rs`): `draw_facet` draws a
+   - **Facet v2, emulated** (`crates/rizzdb-bench/src/eshop.rs`): `draw_facet` draws a
      `FacetDraw` (category by Zipf; brand by Zipf in half the queries; one or two distinct
      colors in 30 %; two or three adjacent price bands in 20 %; one size in 15 %, in that fixed
      order of draws, so item 10 reuses it unchanged), and `facet_of` answers it as the
@@ -844,13 +844,13 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
    - **`lsm-reads` fixed-cost kinds** (`fixed_cost_kinds` in `experiments.rs`), after the
      Phase 23 index kinds, each on an engine reopened like the others, with their cache and
      Bloom counts outside the run's totals (as the index kinds'): `query point by key`
-     (`nexdb_query::execute`), `index first entry of a category` (the direct
+     (`rizzdb_query::execute`), `index first entry of a category` (the direct
      `Txn::index_range_keep` with `First { n: 1, tie: 1..2 }`, the comparator exit 5 names;
      a kind of its own), `query first entry of a category` (asserted once per engine, untimed,
      to be answered through `items_category_id` without a fallback), `plan only`, and
      `query point by key, bitmap copy`. **Deviation (plan/run split):** `execute` cannot be
      split from outside, so the split is a separate kind, `query point by key, plan + run`,
-     which calls `nexdb_query::plan` and `nexdb_query::run` as two timed steps and reports
+     which calls `rizzdb_query::plan` and `rizzdb_query::run` as two timed steps and reports
      them as `query point by key: plan` and `query point by key: run`; `query point by key`
      itself stays one `execute` call as exit 5 says. **The copy** `items_bitmap` is loaded by
      regenerating `items`' rows from the same seed (every tenth key left out, as in
@@ -871,7 +871,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      against 3.04 µs direct, bitmap copy 7.11 µs (1.03 × the point query).
 2. **Item 0b.** No engine change in behavior; one measurement field (review of items 0a–0b,
    below).
-   - **`facet-sel`** (`nexdb-experiment facet-sel --rows N [--iterations K]`, default 5;
+   - **`facet-sel`** (`rizzdb-experiment facet-sel --rows N [--iterations K]`, default 5;
      `experiments::facet_sel`, `SimVfs`, one engine with the bench's LSM settings): three
      tables of `N` rows, `sel_row` (LSM row table, no projection; scan path `Row`),
      `sel_proj` (the same with a projection of `id, sel, half, f, r`, compacted; scan path
@@ -901,9 +901,9 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      and the automatic choice. Test `facet_sel_completes_at_small_scale` (20 000 rows).
    - **Suite `facets`** (`scripts/bench/gce-startup.sh`): `lsm-reads --rows 1000000 --ops
      20000`, `latency --seconds 60 --storage lsm`, `eshop` closed loop, `eshop --rate
-     ${NEXDB_RATE:-180} --seconds ${NEXDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`,
+     ${RIZZDB_RATE:-180} --seconds ${RIZZDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`,
      and `facet-sel --rows 1000000 --iterations 5` into `facet-sel.txt`; no `eshop-analytics` (decision 11).
-     `NEXDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh facets` lists the five commands;
+     `RIZZDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh facets` lists the five commands;
      each ran locally at short durations (`lsm-reads --rows 100000 --ops 2000`, `latency
      --seconds 10 --rows 100000`, both `eshop` runs with `--products 20000 --seconds 10`,
      `facet-sel --rows 100000 --iterations 2`) and printed its lines.
@@ -939,7 +939,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      - Each table's line after the load gives its row-tree blocks, run bytes, the average
        block's file bytes and the cache capacity in such blocks, from a new
        measurement-only field **`LsmStatus::row_blocks`** (the row tree's data blocks, the
-       sum of `RunHandle::block_count`; `crates/nexdb-txn/src/lsm.rs`). **Deviation:** item
+       sum of `RunHandle::block_count`; `crates/rizzdb-txn/src/lsm.rs`). **Deviation:** item
        0b was to change no engine code; this field changes no behavior. After each table's
        sweeps a line gives what the cache holds: blocks, bytes and the charge per held
        block, and the evictions and misses so far.
@@ -960,7 +960,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        misses, so on `sel_col` only the bitmap path pays them. The crossovers are unchanged (column between 0.1 and 1 %; row and row with
        projection above 50 %), and every sweep was monotonic.
 3. **Item 1.**
-   - **L1** (`crates/nexdb-txn/src/ordered.rs`, `index_read`): after a chunk that came back
+   - **L1** (`crates/rizzdb-txn/src/ordered.rs`, `index_read`): after a chunk that came back
      full the ask is reset, so the next chunk asks for the entries the read still needs;
      after a short one it doubles as before. A full chunk needs more chunks only when its
      entries are filtered after the storage (rows of this transaction's write set). **New
@@ -970,17 +970,17 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      reference storage, whose walk is exact): five dead entries, then ten rows the
      transaction rewrote, then committed rows, `limit 5`: 5 + 10 + 5 = 20 entries asked; with
      the ask left at 10 after the full chunk (the old code) it is 25, and the test fails.
-   - **L2** (`crates/nexdb-bench/src/ltm.rs`, `verify_ordered`): the doc says the pages are
+   - **L2** (`crates/rizzdb-bench/src/ltm.rs`, `verify_ordered`): the doc says the pages are
      the entries visible at the snapshot (`Txn::index_entries` leaves out stale ones), one
      per present key.
-   - **L3** (`crates/nexdb-column/src/log.rs`): `Arena::with` and its assertion in
+   - **L3** (`crates/rizzdb-column/src/log.rs`): `Arena::with` and its assertion in
      `borrowed_reads_equal_get` removed (no other caller).
    - **The coverage count** (`lines_histories_match_the_model_on_every_storage`,
-     `crates/nexdb-txn/tests/differential.rs`): per storage the test runs a fixed set of
+     `crates/rizzdb-txn/tests/differential.rs`): per storage the test runs a fixed set of
      300 histories, `seed::fixed_seeds(300, COVERAGE_MASTER)` with the constant master
      `0x24`, and counts the kinds over it only; the bounds (every kind on every storage, each
      at least 5) are asserted for that set, with the master in the message. It then runs 300
-     random histories of `history_seeds` for the differential, uncounted. With `NEXDB_SEED`
+     random histories of `history_seeds` for the differential, uncounted. With `RIZZDB_SEED`
      only that history runs (the fixed pass and the bounds are skipped), and a failing
      history of either set prints its own seed (`seed::for_seeds`, which `for_each_seed` now
      calls). The fixed set's counts are the same on all three storages (they come from the
@@ -989,7 +989,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      engine ran and matched), so the test runs 600 histories per storage instead of 300
      (about 18 s against 9 s). `seed::fixed_seeds` has a unit test.
 4. **Item 2.**
-   - **The rule** (`crates/nexdb-txn/src/index.rs`): `IndexWriter::unchanged(&Applied)`, which
+   - **The rule** (`crates/rizzdb-txn/src/index.rs`): `IndexWriter::unchanged(&Applied)`, which
      `apply_mutation` asks first. Step 1 is Phase 22's patch rule, now
      `IndexWriter::names_column` (a patch whose slots do not hold the column is unchanged,
      no image read). Step 2: a delete always changes; a put (a full row, or a patch's
@@ -1059,14 +1059,14 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        (`a = 9`: 1, `a = 10`: 1, `k = 9`: 1, `c = 0`: 15, `c = 7`: 5) and after the change
        of row 9's `a` to 10 (`a = 9`: 0, `a = 10`: 2, the others unchanged).
      - L4, **deviation:** the D model runs seeded histories through
-       `nexdb_model::seed::for_each_seed` (four seeds per storage per run, 200 steps each,
-       `NEXDB_SEED` reproduces one), not proptest as the test plan says; shrinking is not
+       `rizzdb_model::seed::for_each_seed` (four seeds per storage per run, 200 steps each,
+       `RIZZDB_SEED` reproduces one), not proptest as the test plan says; shrinking is not
        needed to read a failing history, which prints its seed.
      - L5: `unchanged_skips` counts only while the index is `Attached`
        (`IndexShared::rep.lifecycle()`): a handover's private catch-up and attach tail
        re-apply commits to build a writer, and their skips are not skips of the live index,
        so they do not count; a loaded writer counts once it is installed.
-5. **Item 6a.** `Candidates` in `crates/nexdb-txn/src/pbitmap.rs`: a `BTreeMap` from chunk
+5. **Item 6a.** `Candidates` in `crates/rizzdb-txn/src/pbitmap.rs`: a `BTreeMap` from chunk
    key (`seq >> 16`) to one owned `RoaringBitmap`, never empty, built per read and never
    shared or published (so no `Arc`, unlike `PBitmap`). Operations: `or_of` (the union of
    persistent bitmaps, one condition's values), `insert`, `contains`, `and`, `and_not`, `or`
@@ -1077,8 +1077,8 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
    another with more values so chunks are shared, every operation against `BTreeSet`) and
    `candidates_drop_emptied_chunks`. Until item 6b uses it, the type carries
    `#[cfg_attr(not(test), allow(dead_code))]`, which 6b removes.
-6. **Item 6b.** `crates/nexdb-txn/src/facets.rs` (new): `FacetSelect`, `FacetRequest`,
-   `FacetCounts` (exported from `nexdb_txn`), `Txn::facet_counts_filtered` and
+6. **Item 6b.** `crates/rizzdb-txn/src/facets.rs` (new): `FacetSelect`, `FacetRequest`,
+   `FacetCounts` (exported from `rizzdb_txn`), `Txn::facet_counts_filtered` and
    `Txn::try_facet_counts_filtered` (the read guard on the request's table; the forced form
    waits `reattach_wait` in `index_capture`, the `try_` form does not).
    - **Algorithm**, as "Filtered counts": one root captured per involved index (filters,
@@ -1102,7 +1102,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      that names no index at all (no filter, selection or count) is also `InvalidQuery`: there
      is no bitmap to count from, and the spec leaves the case open. An empty value list is
      allowed and selects nothing. A dropped index is `NotCovered` (from `index_capture`).
-   - **Tests** (`crates/nexdb-txn/tests/facets.rs`, new; every test on the reference, LSM and
+   - **Tests** (`crates/rizzdb-txn/tests/facets.rs`, new; every test on the reference, LSM and
      column-primary storages). The oracle is independent of the bitmap path: it counts
      `Txn::scan` (the overlaid view, own writes included) with plain loops, per counted
      column under every filter and the selections on other columns. A 4-column table (`a`,
@@ -1127,10 +1127,10 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
        inside the filter and two outside fetch 3; with no condition all five are fetched.
      - `invalid_requests_are_refused`: the six refusals, and an empty value list selecting
        nothing.
-7. **Item 6c.** In `crates/nexdb-txn/src/facets.rs`: `BitmapScan { table, conds }`
+7. **Item 6c.** In `crates/rizzdb-txn/src/facets.rs`: `BitmapScan { table, conds }`
    (exported), `Txn::bitmap_scan`, `try_bitmap_scan`, `bitmap_estimate`, `facet_candidates`,
    `facet_candidates_estimate`; `IndexStats::estimate_captures`; and in
-   `crates/nexdb-query/src/reader.rs` the `Reader` methods `bitmap_scan`, `try_bitmap_scan`,
+   `crates/rizzdb-query/src/reader.rs` the `Reader` methods `bitmap_scan`, `try_bitmap_scan`,
    `bitmap_estimate`, `facet_counts_filtered`, `try_facet_counts_filtered`,
    `facet_candidates`, `facet_candidates_estimate` (defaults `Unsupported`, `None`, or the
    forced form for a `try_`), implemented for `Txn`. A scan's conditions are validated as a
@@ -1232,14 +1232,14 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      `facet_counts_filtered` and `bitmap_query` (defaults panic); `execute` creates the
      `lines` indexes, after the `items` one, when the history uses them. The model records
      each index's DDL as `create_items_index` does.
-   - **Engine target** (`crates/nexdb-txn/tests/common/mod.rs`): the lines index ids are
+   - **Engine target** (`crates/rizzdb-txn/tests/common/mod.rs`): the lines index ids are
      kept (`lines_indexes`); a facet op runs `Txn::facet_counts_filtered` or
      `Txn::bitmap_scan` (every slot of the snapshot's definition) when every involved index
      covers the snapshot (waiting for maintenance, as the index lookup does), else it is
      answered from the scan with the model's function, as `Facets` falls back to
      `facets_by_scan` (`facet_fallbacks`; snapshots below a rebuilt index's coverage).
    - **Differential** `facet_histories_match_the_model_on_every_storage`
-     (`crates/nexdb-txn/tests/differential.rs`): 150 histories per storage (reference, LSM,
+     (`crates/rizzdb-txn/tests/differential.rs`): 150 histories per storage (reference, LSM,
      column-primary) with `lines_ratio` 0.4, `facet_ratio` 0.4, `index_ratio` 0.05 (index
      rebuilds), GC, and `items` DDL in a third; every result equals the model's. It must see
      each of five kinds at least 20 times (lines counts over one index and over two, counts
@@ -1248,7 +1248,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      requests over two indexes, 74 over one, 70 `matched`-only, 296 bitmap scans with rows;
      2 194 engine answers, 53 fallbacks. Checked by mutation: counting a column under its own
      selection fails it.
-   - **Crash loop** (`crates/nexdb-bench/src/crash.rs`): after every recovery,
+   - **Crash loop** (`crates/rizzdb-bench/src/crash.rs`): after every recovery,
      `check_filtered_counts` runs `facet_counts_filtered` over the `items` category index
      and over `side_v`, each with a random filter and a random selection on that index (1–3
      values each, one of them a value no row holds, drawn from a generator seeded by the
@@ -1262,9 +1262,9 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      other does not; 50–59 in three local runs), at least one `lines(sku)` rebuild, and at
      least 140 `lines` reads answered by the engine after one (584–616). The rebuilds raise
      the scan fallbacks to about 120 a run, still below a tenth of the engine answers.
-   - **Campaign (exit 6, local, `release-checked`):** seeds 1000–1199 of `nexdb-experiment
+   - **Campaign (exit 6, local, `release-checked`):** seeds 1000–1199 of `rizzdb-experiment
      crash --rows 300 --iterations 2` per storage, `--async-percent 0` and `50`: 1 200 runs, all pass (each recovery checks both indexes' filtered counts).
-9. **Item 8a** (`crates/nexdb-query/src/plan.rs`, `exec.rs`).
+9. **Item 8a** (`crates/rizzdb-query/src/plan.rs`, `exec.rs`).
    - **`Scan::Bitmap { conds, estimate }`** replaces `Scan::Index`: per condition its index
      and values (OR), and the candidates' bound when the planner asked for one (item 8b;
      `None` here). `Scan::bitmap_scan(table)` builds the engine's `BitmapScan`; the executor
@@ -1286,7 +1286,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      conjunct stays (ranges, `OR`s across columns, `NOT`, other columns, `Float64`).
    - **`explain`:** `BitmapScan {index} in (v, …) ∧ {index} in (…)`, plus ` est=N` when the
      plan carries an estimate.
-   - **Tests:** `crates/nexdb-query/tests/bitmap_planner.rs` (new):
+   - **Tests:** `crates/rizzdb-query/tests/bitmap_planner.rs` (new):
      `bitmap_plans_equal_the_row_path` on the three storages (four seeds per storage, a table
      with bitmap indexes on `Int64`, `Text`, `Date` and `Decimal` columns, an unindexed
      `Int64` and a nullable `Float64`; random histories with patches and deletes, GC; at a
@@ -1300,10 +1300,10 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
      priority, and no bitmap condition making a forced `Index` path unavailable. Checked by
      mutation: a condition that keeps only its first value fails both. The existing goldens
      in `tests/query.rs` read `BitmapScan items_category in ('books')`.
-   - **Q1–Q3 golden:** `analytics_plans_are_unchanged` (`crates/nexdb-bench/tests/eshop.rs`)
+   - **Q1–Q3 golden:** `analytics_plans_are_unchanged` (`crates/rizzdb-bench/tests/eshop.rs`)
      with the plans recorded on the planner before this item; the queries are now
      `eshop::analytics_query_defs`, which `analytics_queries` runs.
-10. **Item 8b** (`crates/nexdb-query/src/plan.rs`; `crates/nexdb-txn/src/facets.rs`).
+10. **Item 8b** (`crates/rizzdb-query/src/plan.rs`; `crates/rizzdb-txn/src/facets.rs`).
     - **The rule:** after the primary-key point, a column-primary table's key range and the
       ordered-index rule (each answers before any bitmap root is captured), the planner
       takes `A`, the path the rules choose without the bitmap index (a covering projection,
@@ -1312,7 +1312,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       covered conditions form the scan; it is chosen if their smallest candidates bound is
       at most `fraction(A) × rows`, with `BITMAP_MAX_FRACTION_COLUMN = 0.1` for a projection
       or the table-columns scan and `BITMAP_MAX_FRACTION_ROW = 0.3` for the row path
-      (exported from `nexdb_query`; the defaults, unchanged until item 9's note, decision
+      (exported from `rizzdb_query`; the defaults, unchanged until item 9's note, decision
       log row 20). Otherwise the plan is `A`. A forced `Index` plan takes the bitmap scan
       without estimating. The automatic bitmap plan runs `try_bitmap_scan`, and a
       `NotCovered` there falls back to the row plan as before.
@@ -1336,7 +1336,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       a row changed between the plan's capture and the run's is answered exactly by the
       run's own roots, and only the choice can be stale, which costs time, not correctness.
       The plan-time cost is one extra capture per condition, lock-free.
-    - **Tests** (`crates/nexdb-query/tests/bitmap_planner.rs`; an LSM engine with three
+    - **Tests** (`crates/rizzdb-query/tests/bitmap_planner.rs`; an LSM engine with three
       tables of the same 1 000 rows, row, row with a covering projection and column-primary,
       clean bitmap indexes on `a` and `b`, so the rows bound is 1 000):
       `the_selectivity_rule_chooses_by_fraction_and_alternative` (95 and 105 candidates
@@ -1395,9 +1395,9 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
         not depend on the rule's `≤` on an empty table.
       - L5: the normative text of "Bitmap scan" and "The selectivity rule" states the
         smallest-bitmap-total rows bound and the per-condition estimates.
-11. **Item 9** (`crates/nexdb-query/src/facets.rs`, new; `plan.rs`; `crates/nexdb-txn/src/facets.rs`;
-    `crates/nexdb-bench/src/experiments.rs`).
-    - **`nexdb_query::facets`**, `explain_facets`, `FacetQuery` (with builder methods `table`,
+11. **Item 9** (`crates/rizzdb-query/src/facets.rs`, new; `plan.rs`; `crates/rizzdb-txn/src/facets.rs`;
+    `crates/rizzdb-bench/src/experiments.rs`).
+    - **`rizzdb_query::facets`**, `explain_facets`, `FacetQuery` (with builder methods `table`,
       `filter`, `select`, `count`, `force`) and `FacetPath`, as specified. The filter is bound
       as a query's; each top-level conjunct that is an equality or an `OR` of equalities on a
       column with a bitmap index (the planner's `equality_condition` and lowest-id index) and
@@ -1431,7 +1431,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       candidates, and on the column-primary table the 0.1 % point (1 010 candidates, 2 020
       estimated) would cross the column fraction below and take the `Scan`, 53 × slower on
       the gateway.
-    - **Tests** (`crates/nexdb-query/tests/facet_paths.rs`, new):
+    - **Tests** (`crates/rizzdb-query/tests/facet_paths.rs`, new):
       `facet_paths_equal_the_oracle` on the reference, LSM and column-primary storages (four
       histories each: random filters with bitmap-answerable and residual conjuncts, 0–3
       selections, counts, rarely on the unindexed column; at a pinned snapshot, the current
@@ -1455,7 +1455,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       distinct `E`s included).
     - **`facet-sel`, post shape.** The lookup runs `bitmap` (forced `Index`), `scan` (forced,
       the table's alternative) and `auto` through the planner. **Deviation:** the counts
-      sweeps run through `nexdb_query::facets` (the counts of `f` under the condition): `bitmap`
+      sweeps run through `rizzdb_query::facets` (the counts of `f` under the condition): `bitmap`
       (forced `Bitmap`), `scan` (forced `Scan`) and `auto`; with the residual `r = 0`, `fetch`
       (forced `Fetch`), `scan` and `auto`. The pre runs measured both counts sweeps as the
       group-by query on the planner's forced paths (the pre code has no facet call), so pre
@@ -1641,10 +1641,10 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       again (`BitmapScan items_category in ('books') est=3`, 3 of 6 rows against the covering
       projection's 0.7), and `forced_paths_fail_instead_of_falling_back` expects the
       caught-up automatic plan on the index path (4 of 7 rows).
-12. **Item 10** (`crates/nexdb-bench/src/eshop.rs`, `tests/eshop.rs`).
+12. **Item 10** (`crates/rizzdb-bench/src/eshop.rs`, `tests/eshop.rs`).
     - **The facet operation** draws its query with the unchanged `draw_facet`, so pre and
       post do the same work, and answers it with `eshop::facet_of`, now one
-      `nexdb_query::facets` call: filters `category = c` (and `brand = b`), selections on
+      `rizzdb_query::facets` call: filters `category = c` (and `brand = b`), selections on
       color, price band and size when drawn, counts of color, size, material and price band
       (the bitmap indexes `f_category`, `f_brand`, `f_color`, `f_price_band`, `f_size`,
       `f_material`, chosen as the lowest-id bitmap index of each column). It asserts
@@ -1685,8 +1685,8 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
       the writers' p50 rise (checkout 0.91 → 1.21 ms, cart 0.58 → 2.04, price_stock 0.57 →
       1.92) with 10 × the operations and 9.5 × the commits per second (166 → 1 585); the
       closed loop gates only ops/s and the facet p99, and reports the rest.
-    - **Definition of done:** the first `NEXDB_LSM_TINY=1` run failed once in
-      `checkpoints_flushes_and_compactions_run_concurrently` (`crates/nexdb-txn/tests/lsm.rs`,
+    - **Definition of done:** the first `RIZZDB_LSM_TINY=1` run failed once in
+      `checkpoints_flushes_and_compactions_run_concurrently` (`crates/rizzdb-txn/tests/lsm.rs`,
       Phase 13b; real threads: "unreferenced run 00000000000000000023.run" after the crash and
       reopen), which this item does not touch; the test passed 30 times in a row on its own
       under the same settings and in the full rerun. Reported to the coordinator as a
@@ -1737,7 +1737,7 @@ ADR 0031 covers only the dirty rule, which Phase 24b extends per column.
 | spec | agent review round 1 (M5, medium) | Bands were applied only in `apply_mutation`; other sites read the raw value | Bands are in Phase 24b; the sites (`index.rs:964`, `settle_loaded`, `row_keeps_bounded`, `:2039`, the build, `own_matches`, `IndexShared::default`) and the band-crossing replay and prune tests are listed there |
 | spec | agent review round 1 (L1, low) | The zero dirty inserts of five columns and the closed-loop 338 ms p99 were already met in pre | Stated; kept as no-regression gates (exit 1, exit 4) |
 | spec | agent review round 1 (L2, low) | The price-band cost model (`Σ (w_i / 79 700)² ≈ 0.263`) and its "counted by neither side" assumption | Verified by the reviewer, no change to the model or the 0.85 × gate (about a 2.5 σ margin); the assumption (a row is rarely changed twice between prunes: ≈ 450 inserts in 200 000 rows) is now stated in "Cost model of the dirty counts" |
-| spec | agent review round 1 (L3, low) | A "scan" stage timing would need a `Trace` field in `nexdb-query`, which item 0 (bench only) cannot add | The bench times `nexdb_query::plan` and `nexdb_query::run` separately; "scan" dropped (exit 5, item 0) |
+| spec | agent review round 1 (L3, low) | A "scan" stage timing would need a `Trace` field in `rizzdb-query`, which item 0 (bench only) cannot add | The bench times `rizzdb_query::plan` and `rizzdb_query::run` separately; "scan" dropped (exit 5, item 0) |
 | spec | agent review round 1 (L4, low) | The planner rule's known limits were unstated | "Known limits": `None` estimate, retained key range, upper-bound overestimate, ordered-rule precedence, each with a test of today's behavior |
 | spec | agent review round 1 (L5, low) | A new two-index capture loom model added nothing over per-index capture | Dropped; `loom_per_row_prune_skips_rows_changed_after_capture` (`index.rs:3358`) gains a same-value variant here; its two-position variant is carried to Phase 24b |
 | spec | agent review round 1 (L6, low) | The replay path's D differs from the live rule's before the settle | Stated in "Apply": `replay_exact` and the loaded D are untouched by the rule, `UNKNOWN` never equals, the live rule starts after `settle_loaded`; test of a loaded writer replaying unchanged puts |

@@ -9,7 +9,7 @@
 # results document.
 #
 # Usage: scripts/bench/manifest.sh [OUT]   (default docs/experiments/runs.tsv)
-#   NEXDB_BENCH_GW overrides the gateway URL (read by fetch-run.sh).
+#   RIZZDB_BENCH_GW overrides the gateway URL (read by fetch-run.sh).
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

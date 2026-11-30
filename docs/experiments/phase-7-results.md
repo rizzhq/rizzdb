@@ -33,7 +33,7 @@ as measured.
 
 ### C1: one-hour correctness run
 
-`nexdb-experiment correctness --rows 1000000 --seconds 3600 --commit-rate 2000`, 4 writers
+`rizzdb-experiment correctness --rows 1000000 --seconds 3600 --commit-rate 2000`, 4 writers
 (paced, 2 000 commits/s in total), 4 readers, GC 100 ms, compaction 5 s, index rebuild 60 s,
 checkpoint 30 s.
 
@@ -76,7 +76,7 @@ Same configuration, 600 s, after the code review added the unforced query to eve
 
 ### V1: column vs row scan
 
-`nexdb-experiment v1`: `SUM(value) GROUP BY category`, quiescent, pinned snapshot, 2 warm-up
+`rizzdb-experiment v1`: `SUM(value) GROUP BY category`, quiescent, pinned snapshot, 2 warm-up
 pairs then 9 interleaved row/column pairs, medians; delta rows verified with the accessor.
 
 | Delta | Delta rows | Row path | Column path | Speedup |
@@ -87,13 +87,13 @@ pairs then 9 interleaved row/column pairs, medians; delta rows verified with the
 | 20 % (reported only) | 200 000 | 195.1 ms | 309.2 ms | 0.63× |
 
 Micro-measurement (reported only): decoding the 1M-row segment value by value and summing per
-group directly on the `nexdb-column` API takes 75.2 ms, a third of the column path. The cause
+group directly on the `rizzdb-column` API takes 75.2 ms, a third of the column path. The cause
 is in [findings F1](phase-7-findings.md#f1-the-column-path-materializes-rows). The first
 measurement (before the review fixes, same code path) gave 0.66× / 0.60× / 0.61× / 0.64×.
 
 ### V2: maintenance lag
 
-`nexdb-experiment v2 --seconds 30 --rate 10000`: 100-row update commits paced at 100/s, lag
+`rizzdb-experiment v2 --seconds 30 --rate 10000`: 100-row update commits paced at 100/s, lag
 sampled every 10 ms, GC every 100 ms; each window starts after the previous backlog drained.
 Sustained = ≥ 95 % of the target rate, no disconnect, fitted lag growth over the window
 ≤ 10 ms.
@@ -108,7 +108,7 @@ segment before it pumps the index ([F4](phase-7-findings.md#f4-one-maintenance-r
 
 ### V3: index vs column
 
-`nexdb-experiment v3`: `category = c` selecting `id, category, value`, and `COUNT(*)`, same
+`rizzdb-experiment v3`: `category = c` selecting `id, category, value`, and `COUNT(*)`, same
 timing method as V1.
 
 | Category | Selectivity | Lookup: index / column | Speedup | Count: index / column | Speedup |
@@ -120,7 +120,7 @@ timing method as V1.
 
 ### V4: memory
 
-`nexdb-memory --rows 1000000`: live heap from a counting allocator, minus the `SimVfs`
+`rizzdb-memory --rows 1000000`: live heap from a counting allocator, minus the `SimVfs`
 buffers' heap capacity, after the load (checkpointed, `gc`), after the projection is built and
 compacted, after the index is built.
 
@@ -136,7 +136,7 @@ compacted, after the index is built.
 
 ### L1: latency run
 
-`nexdb-experiment latency --seconds 60`: 2 writers paced at 1 000 commits/s in total
+`rizzdb-experiment latency --seconds 60`: 2 writers paced at 1 000 commits/s in total
 (single-row inserts 20 %, deletes 10 %, updates 70 %), 2 readers (70 % point reads, 20 %
 forced-index facet counts on Zipf-sampled categories, 10 % forced-column aggregates), GC and
 delta sampling every 100 ms, version count every 1 s, compaction and checkpoint every 10 s.
@@ -175,7 +175,7 @@ four writers competing).
 
 | Run | Live heap | RSS |
 | --- | --- | --- |
-| `nexdb-memory --workload 600` (correctness workload, 1M rows, counting allocator) | 1.04 GB after setup, then 1.2–1.8 GB, no trend over 10 min; `SimVfs` 153–166 MiB | — |
+| `rizzdb-memory --workload 600` (correctness workload, 1M rows, counting allocator) | 1.04 GB after setup, then 1.2–1.8 GB, no trend over 10 min; `SimVfs` 153–166 MiB | — |
 | C1 (one hour) | — | 2.7 GB at 60 s, 5.2 GB at 30 min, 7.5 GB at 59 min, 8.9 GB peak |
 
 Live heap is flat while RSS grows, so the growth is allocator retention (glibc arenas under
@@ -299,7 +299,7 @@ compactions, asserted with `fetch_fallbacks == 0`), not by C2.
 
 ## Phase 12 re-run
 
-Same machine (10 cores, aarch64, 16 KiB pages) and method as V3 (7c): `nexdb-experiment v3`
+Same machine (10 cores, aarch64, 16 KiB pages) and method as V3 (7c): `rizzdb-experiment v3`
 with defaults (`--rows 1000000 --seed 1`), `release` profile, `SimVfs`, 2 warm-up and 9
 interleaved index/column pairs per figure, medians; a timed call is `execute(&view, &query)`
 including dropping its result. Phase 12 made query results columnar (ADR 0021): the executor
@@ -314,7 +314,7 @@ target directory):
   `Work-Item: phase-12/*` commits cherry-picked in order — 886f9d5, c2e250a, 834a149 (items
   1–3), 28b03ee (their code review), a8ea3e4 (item 4's harness) as 1c4c239, 652e47c, 47f7c88,
   6cee17a, 53aa93a. `main`'s 1b407b9 (a Phase 11 stress-test fix, test only) is left out; the
-  branch's tree differs from a8ea3e4 only in `crates/nexdb-txn/tests/stress.rs`.
+  branch's tree differs from a8ea3e4 only in `crates/rizzdb-txn/tests/stress.rs`.
 
 Three runs of each, alternating before, after, before, …; per category and figure the
 verdict uses the median of the three per-run speedups. Times below are medians of the three
@@ -432,18 +432,18 @@ without client row assembly is an item for the P1 joint review.
 
 ### Correctness and crash loop (Phase 12)
 
-- **Ten-minute correctness run** (`nexdb-experiment correctness --rows 1000000 --seconds 600
+- **Ten-minute correctness run** (`rizzdb-experiment correctness --rows 1000000 --seconds 600
   --commit-rate 2000`, `release-checked`) on a8ea3e4 (`main` with item 4's harness; the run
   script printed `git rev-parse --short HEAD` = a8ea3e4 and built the `release-checked`
   profile before the run, and the log's `/usr/bin/time` line names
-  `target/release-checked/nexdb-experiment correctness …`): 1 166 331
+  `target/release-checked/rizzdb-experiment correctness …`): 1 166 331
   commits, 5 203 502 rows written, 24 conflicts, 19 checkpoints, 118 compaction and 9 index
   rebuild requests, 4 592 historical reads (6 `SnapshotTooOld`). Shadow oracle: **23 282
   observations checked, 0 divergences**; exit 0. Forced column executions 9 436 answered, 0
   refused; forced index 6 988 answered, 60 refused (Phase 11 traced its 64 to the requested
   index rebuilds; not checked in this run); automatic path fell back 61 times; `fetch_fallbacks` 0. Peak RSS 3.0 GiB
   (2 259 MiB at 62 s, 2 787 MiB at 541 s; the Phase 11 trend).
-- **Crash loop** (`nexdb-experiment crash --iterations 20`, 20 000 rows): run by the same
+- **Crash loop** (`rizzdb-experiment crash --iterations 20`, 20 000 rows): run by the same
   script right after the correctness run, with the same `target/release-checked` binary at
   a8ea3e4; its log records only the output, not the commit or the command:
   **20/20** recoveries, 19 on the last acknowledged commit and 1 including the in-flight
@@ -451,7 +451,7 @@ without client row assembly is an item for the P1 joint review.
 
 ## Post-Phase-12 fix (bisect)
 
-2026-11-03, same machine, `release` profile, `nexdb-experiment v3` with defaults (`--rows
+2026-11-03, same machine, `release` profile, `rizzdb-experiment v3` with defaults (`--rows
 1000000 --seed 1`), same method as the Phase 12 re-run (2 warm-up and 9 interleaved pairs per
 figure, medians; three alternating runs per build, verdicts from the median of the per-run
 speedups). Fixes on the branch after c7434fa: 23a287b (`fix(column)`) and 9de2f58
@@ -512,8 +512,8 @@ unchanged code): **decided by agent judgment (delegated 2026-11-02)**.
 Builds: **before** = c7434fa (`origin/main` tip the branch started from; every log's first
 line is the build's `git rev-parse HEAD`: c7434fa68b73…), **engine only** = 23a287b
 (23a287bf293b…, old harness: 48 runs, validator alive), **after** = 9de2f58 (9de2f58a6c81…).
-Command per log: `nexdb-experiment v3` (defaults, `release`), binaries built with
-`cargo build --release -p nexdb-bench --bin nexdb-experiment` per commit. Session 1 alternated
+Command per log: `rizzdb-experiment v3` (defaults, `release`), binaries built with
+`cargo build --release -p rizzdb-bench --bin rizzdb-experiment` per commit. Session 1 alternated
 before, engine only, after (three rounds, 07:27–07:28 UTC, load 1.3–1.4); session 2, before and
 after (three rounds, 07:29, load 0.9–1.6).
 

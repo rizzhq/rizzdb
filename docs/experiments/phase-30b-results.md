@@ -100,11 +100,11 @@ median of three exists for it.
 
 ## Analytics at 10 M lines (`eshop-analytics.txt`, `duckdb.txt`, `crosscheck.txt`)
 
-NexDB warm is the bench's `warm_median`; DuckDB warm is the median of the 3 rounds, whole ms
+RizzDB warm is the bench's `warm_median`; DuckDB warm is the median of the 3 rounds, whole ms
 (DuckDB v1.1.3, `duckdb-install.txt`); "default threads" is `threads=4` in `duckdb.txt` (4 CPUs).
 One run each (analytics is not seeded).
 
-| | NexDB | DuckDB 1 thread | × | DuckDB default (4) | × |
+| | RizzDB | DuckDB 1 thread | × | DuckDB default (4) | × |
 | --- | --- | --- | --- | --- | --- |
 | Q1 warm | 58.940 ms | 10 ms | 5.89 | 6 ms | 9.82 |
 | Q2 warm | 98.143 ms | 36 ms | **2.73** | 17 ms | 5.77 |
@@ -117,9 +117,9 @@ One run each (analytics is not seeded).
 | --- | --- | --- | --- | --- |
 | Q2 ÷ DuckDB 1 thread, warm | 2.73 | 2.77 | ≤ 3 × | met |
 | Q3 ÷ DuckDB 1 thread, warm | 2.29 | 2.37 | ≤ 3 × | met |
-| NexDB Q1 warm | 58.94 ms | 58.43 ms | no gate | **worse than P2** |
-| NexDB Q2 / Q3 warm | 98.14 / 75.65 ms | 99.71 / 75.7 ms | no gate | better |
-| DuckDB 1 thread Q1 / Q2 / Q3 warm | 10 / 36 / 33 ms | 9–10 / 35–36 / 32 ms (runs 1–3) | | Q3 1 ms above (DuckDB, not NexDB) |
+| RizzDB Q1 warm | 58.94 ms | 58.43 ms | no gate | **worse than P2** |
+| RizzDB Q2 / Q3 warm | 98.14 / 75.65 ms | 99.71 / 75.7 ms | no gate | better |
+| DuckDB 1 thread Q1 / Q2 / Q3 warm | 10 / 36 / 33 ms | 9–10 / 35–36 / 32 ms (runs 1–3) | | Q3 1 ms above (DuckDB, not RizzDB) |
 | cold figures, DuckDB default threads | | not in P27 document | no gate | |
 
 Crosscheck (`crosscheck.txt`, `compare-results.py --min-rows 1`): **q1 equal (1 row), q2 equal
@@ -152,7 +152,7 @@ Figures worse than P2's, each beside P2's. No gate is missed by any of them.
 | 3 | `wa-eq-100` `r`, one seed | 4.451 | 4.159 (median) |
 | 4 | `wa-eq` `r`, one seed | 4.162 | 4.161 |
 | 5 | `wa-eq-100` ÷ `wa-eq` | 1.069 | 0.9995 |
-| 6 | NexDB Q1 warm, 10 M | 58.940 ms | 58.43 ms |
+| 6 | RizzDB Q1 warm, 10 M | 58.940 ms | 58.43 ms |
 | 7 | commit-disk W16 ÷ W1, no preallocation, pd (reported only) | 7.248 × | 8.37 × |
 | 8 | fio fdatasync p50 (machine figure, reported only) | NVMe 85.5 / 78.3 µs, pd 946.2 / 288.8 µs | NVMe 75 / 75 µs, pd 856 / 272 µs (run 1) |
 

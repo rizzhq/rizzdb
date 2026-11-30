@@ -15,8 +15,8 @@ built are those of every package a changed file belongs to (`git show -M --name-
 library in every configuration; an integration test whose files changed in `test`; a binary in
 `dev`. `--crates a,b` replaces the derived package list (libraries only). A package deleted by
 the commit is built on the parent's side only: its items are compared, as part of the union of
-all built crates, with wherever they went (a fold such as `nexdb-column` into
-`nexdb_lsm::memtable`). Each target is built with
+all built crates, with wherever they went (a fold such as `rizzdb-column` into
+`rizzdb_lsm::memtable`). Each target is built with
 
     RUSTC_BOOTSTRAP=<crate> cargo rustc --locked -p <package> <target> <config> -- \\
         -Zunpretty=mir -Zmir-include-spans=off -Ztrim-diagnostic-paths=no
@@ -45,7 +45,7 @@ Normalisations (each is a difference of location only):
   when PATH is in a crate of the workspace: rustc prints a closure of another crate by its
   path, so one that was local before a move between crates is printed that way after.
   A closure inside a closure ends in more than one `::{closure#N}`
-  (`{closure@nexdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}`) and is the same.
+  (`{closure@rizzdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}`) and is the same.
 - In a test descriptor (the `TestDesc` constant of a `#[test]`), `source_file` and the four
   line and column fields: where a test is written. The descriptor's name string is a module
   path and follows the path map below.
@@ -83,23 +83,23 @@ Normalisations (each is a difference of location only):
   removed by the test-descriptor rule is dropped.
 - Paths: local paths (rustc prints them without the crate) get their crate's name, each side
   by its own tree's root-level names (a module that leaves a crate still built, `scan_stats`
-  from `nexdb-txn` to `nexdb-lsm`, is local only on the old side), so a fold's `view::X` and
-  `nexdb_column::view::X` are one path. A call into a generic inherent `impl` outside its
+  from `rizzdb-txn` to `rizzdb-lsm`, is local only on the old side), so a fold's `view::X` and
+  `rizzdb_column::view::X` are one path. A call into a generic inherent `impl` outside its
   type's module (`a::copy::<impl W<u8>>::c`) is spelled as rustc spells it inside
   (`W::<u8>::c`). Then the old side's paths are mapped to
   the new tree. The path map is inferred from the two source trees (the module tree walked from
   each crate root through `mod` lines and `#[path]`): an item path present on both sides maps
   to itself; an old item whose path is gone maps to the new item of the same name and kind (in
   this order: under its parent's new path; by an absolute `Move-Rewrites:` trailer, e.g.
-  `nexdb_column::=nexdb_lsm::memtable::`; the one new item of that name; among several, the
+  `rizzdb_column::=rizzdb_lsm::memtable::`; the one new item of that name; among several, the
   one with equal tokens). An old item with no match or two candidates fails. Bodies of `impl`
   methods (whose blocks have no name) are matched the same way by their path below the module.
   A module whose file the commit renamed maps to the renamed file's module when the old
-  module is gone and the new one did not exist before (`nexdb_core::query` ->
-  `nexdb_query::ast`; a module that became a crate's root, `nexdb_model::seed` ->
-  `nexdb_seed`), before the rules above. A path printed through a re-export is followed to
+  module is gone and the new one did not exist before (`rizzdb_core::query` ->
+  `rizzdb_query::ast`; a module that became a crate's root, `rizzdb_model::seed` ->
+  `rizzdb_seed`), before the rules above. A path printed through a re-export is followed to
   its definition by `check-move.py`'s resolver, which knows the items a module-level macro
-  invocation makes (`nexdb_query::sum` is `agg_builders!`'s `nexdb_query::ast::sum`) and fails
+  invocation makes (`rizzdb_query::sum` is `agg_builders!`'s `rizzdb_query::ast::sum`) and fails
   closed: where a name has more than one binding in some configuration (a `use` under a `cfg`
   beside a macro that makes the same name) or cannot be resolved (a macro it cannot read), the
   path is compared as printed and listed under "paths whose re-exports were not followed". The
@@ -418,7 +418,7 @@ class SourceTree:
 
 def infer_map(old, new, seeds, renames=()):
     """The old -> new path map of named items, and its errors. A module whose file the
-    commit renamed (`crates/nexdb-core/src/query.rs` -> `crates/nexdb-query/src/ast.rs`) maps
+    commit renamed (`crates/rizzdb-core/src/query.rs` -> `crates/rizzdb-query/src/ast.rs`) maps
     to the renamed file's module, when the old one is gone and the new one is new."""
     pmap, used, errors = {}, set(), []
     for o, n in renames:
@@ -453,7 +453,7 @@ def infer_map(old, new, seeds, renames=()):
                 if q in new.named and free(q, ks):
                     cands = [q]
                 elif len(q) == 1 and "mod" in ks and q in new.modules and q not in used:
-                    cands = [q]  # a module that became a crate's root (`nexdb_model::seed`)
+                    cands = [q]  # a module that became a crate's root (`rizzdb_model::seed`)
         if not cands:
             cands = [q for q in by_name.get(p[-1], []) if free(q, ks)]
         if len(cands) > 1:
@@ -627,7 +627,7 @@ class Side:
         text, n = CLOSURE_RE.subn(lambda m: "{" + m.group(1) + "}", text)
         self.counts["closure spans"] += n
         # A closure of another crate is printed by its path, not its span
-        # (`{closure@nexdb_core::schema::TableDef::live_columns::{closure#0}}`): the same
+        # (`{closure@rizzdb_core::schema::TableDef::live_columns::{closure#0}}`): the same
         # closure is local on one side of a move between crates. Only workspace crates.
         def closure(m):
             if m.group(2).split("::")[0] not in self.workspace:
@@ -795,8 +795,8 @@ def _dump_bytes(dump):
 
 class Canon:
     """A path printed through a re-export (rustc prints an item of another crate by its
-    shortest visible path, `nexdb_column::DeltaRoot`) becomes its definition path
-    (`nexdb_column::view::DeltaRoot`): its module segments are resolved in the side's source
+    shortest visible path, `rizzdb_column::DeltaRoot`) becomes its definition path
+    (`rizzdb_column::view::DeltaRoot`): its module segments are resolved in the side's source
     tree by `check-move.py`'s resolver (unconditional definitions and explicit imports
     before globs; a name a module-level macro invocation makes, `agg_builders!`'s `sum`, is
     defined there). It stops where a name has more than one binding (a `use` under a `cfg`
@@ -1041,7 +1041,7 @@ class Mapper:
 
         # An item at a crate's root is printed by its bare name in its own header (`const
         # SEED_VAR: &str`); it is qualified like every other path (a module that became the
-        # root of a crate of its own is `nexdb_model::seed::SEED_VAR` before it).
+        # root of a crate of its own is `rizzdb_model::seed::SEED_VAR` before it).
         hm = re.match(r"(const|static mut|static) ([A-Za-z_]\w*):", text)
         if hm and hm.group(2) in top:
             name = "::".join(self.path(qual, (hm.group(2),), True))
@@ -1585,7 +1585,7 @@ W_CALLER = "\n/// Calls `c`.\npub fn cc() -> u32 {\n    W(1u8).c()\n}\n"
 W_BASE = dict(BASE, **{D + "a.rs": A + W_CALLER})
 W_CHILD = "//! Copy.\n\nuse super::W;\n\n" + W_COPY.rstrip("\n") + "\n"
 # Finding 6a: a root-level module leaves a crate that is still built (`0bab2ae`: `scan_stats`
-# from `nexdb-txn` to `nexdb-lsm`); its local paths (`stats::k`) are crate-qualified by the
+# from `rizzdb-txn` to `rizzdb-lsm`); its local paths (`stats::k`) are crate-qualified by the
 # old side's own tree.
 STATS = ("//! Stats.\n\n/// K.\npub fn k() -> u32 {\n    4\n}\n\n/// Kk.\npub fn kk() -> u32 {\n"
          "    k() + 1\n}\n\n/// Names.\npub const NAMES: [&str; 2] = [\"a\", \"b\"];\n\n"
@@ -1599,7 +1599,7 @@ STATS_MOVE = {D + "stats.rs": None, "crates/zeta/src/stats.rs": STATS,
                                                      "pub mod inner;\npub mod stats;\n"),
               D + "lib.rs": LIB + "\npub use zeta::stats;\n" + STATS_TESTS}
 
-# The coordinator's request after Q1 (`03c08b9`, `nexdb_model::seed` -> crate `nexdb_seed`): a
+# The coordinator's request after Q1 (`03c08b9`, `rizzdb_model::seed` -> crate `rizzdb_seed`): a
 # module becomes the root of a new crate; the old crate keeps the path by `pub use`.
 SEEDF = ("//! Seeds.\n\n/// The variable.\npub const SEED_VAR: &str = \"DEMO_SEED\";\n\n/// Reads it.\n"
          "pub fn env() -> Option<String> {\n    std::env::var(SEED_VAR).ok()\n}\n")
@@ -1628,8 +1628,8 @@ MK_BASE = dict(FOLD_BASE, **{"crates/zeta/src/mk.rs": ZMK,
                              + "\n/// Sums.\npub fn us() -> u32 {\n    zeta::mk::sum()\n}\n"})
 MK_MOVE = {"crates/zeta/src/lib.rs": ZLIB + "\nmod mk;\n\npub use mk::*;\n",
            D + "b.rs": MK_BASE[D + "b.rs"].replace("zeta::mk::sum()", "zeta::sum()")}
-# The same through a third crate's re-export (`nexdb_model`'s `pub use nexdb_query::{count}`),
-# which rustc may print instead (`nexdb_model::count`).
+# The same through a third crate's re-export (`rizzdb_model`'s `pub use rizzdb_query::{count}`),
+# which rustc may print instead (`rizzdb_model::count`).
 ACARGO = ZCARGO.replace('"zeta"', '"alpha"') + '\n[dependencies]\nzeta = { path = "../zeta" }\n'
 MKR_BASE = dict(MK_BASE, **{
     "crates/alpha/Cargo.toml": ACARGO,

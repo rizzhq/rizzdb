@@ -1,4 +1,4 @@
-# NexDB Prototype P0 — Implementation Plan
+# RizzDB Prototype P0 — Implementation Plan
 
 > **Status: P0 implemented (2026-11-01)**; results in
 > [experiments/phase-7-results.md](experiments/phase-7-results.md), review brief in
@@ -147,15 +147,15 @@ recovery.
 Start with a subset of the README tree; split further only when a crate gets unwieldy.
 
 ```text
-nexdb/
+rizzdb/
 ├── Cargo.toml                 # workspace, shared lints, MSRV, edition 2024
 ├── crates/
-│   ├── nexdb-core/            # RowId, TxnId, Timestamp, Snapshot, schema, Value, Batch, errors
-│   ├── nexdb-log/             # Vfs, WAL segments, CommitRecord codec, checkpoints, recovery
-│   ├── nexdb-txn/             # Txn, write sets, sequencer, SnapshotRegistry, conflict check
-│   ├── nexdb-storage/         # Representation traits, row store, column segments, bitmap index
-│   ├── nexdb-query/           # Query builder, operators (scan/filter/project/agg), access-path choice
-│   └── nexdb-embedded/        # Database handle tying it together; public API
+│   ├── rizzdb-core/            # RowId, TxnId, Timestamp, Snapshot, schema, Value, Batch, errors
+│   ├── rizzdb-log/             # Vfs, WAL segments, CommitRecord codec, checkpoints, recovery
+│   ├── rizzdb-txn/             # Txn, write sets, sequencer, SnapshotRegistry, conflict check
+│   ├── rizzdb-storage/         # Representation traits, row store, column segments, bitmap index
+│   ├── rizzdb-query/           # Query builder, operators (scan/filter/project/agg), access-path choice
+│   └── rizzdb-embedded/        # Database handle tying it together; public API
 └── tests/
     ├── model/                 # reference MVCC model (pure, no I/O)
     ├── differential/          # all access paths vs model
@@ -174,7 +174,7 @@ Each phase ends with explicit **exit criteria**; a phase is not done until they 
 ### Phase 0 — Foundations and the reference model (≈1 week)
 
 - Workspace skeleton, CI, lints.
-- `nexdb-core` types; `Value` ordering and equality semantics including NULL.
+- `rizzdb-core` types; `Value` ordering and equality semantics including NULL.
 - **Reference model** in `tests/model`: `BTreeMap<RowId, Vec<(commit_ts, Option<Row>)>>`
   with `begin`, `write`, `commit` (SI conflict rule), `read(snapshot)`, `scan(snapshot)`.
   It is deliberately naive — it is the oracle.
@@ -323,7 +323,7 @@ V1–V4 results recorded in `docs/`.
 | Lifecycle | Crash injected in each index/compaction state |
 
 Every failing random test must print its seed and be reproducible with
-`NEXDB_SEED=<seed> cargo nextest run <test>`.
+`RIZZDB_SEED=<seed> cargo nextest run <test>`.
 
 ## 6. Risks and mitigations
 

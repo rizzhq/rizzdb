@@ -1,16 +1,16 @@
 #!/bin/bash
-# Startup script of a one-shot NexDB measurement VM (docs/bench-gcp.md, Phase 18 spec "Suites").
+# Startup script of a one-shot RizzDB measurement VM (docs/bench-gcp.md, Phase 18 spec "Suites").
 # Reads its job from instance metadata, measures, uploads to Cloud Storage after every
 # command, deletes itself.
 #
-# Dry run (no VM, no setup): NEXDB_SUITE_DRY=1 bash gce-startup.sh <suite>
+# Dry run (no VM, no setup): RIZZDB_SUITE_DRY=1 bash gce-startup.sh <suite>
 #
 # Phase 30b item 12: a failure of the DuckDB side (download, SHA-256 check, load, a query, the
 # result export), of `fio`, of the upload or of the result cross-check fails the run at once
 # (`die`: failures.txt, status `failed`, uploaded, the VM deleted), as `set -e` would; a
 # measured command that exits non-zero is still recorded and the suite goes on (status
 # `partial`). The self-test of these paths, with stubbed tools, is
-# `scripts/tests/gce_startup_test.sh` (it sources this file with NEXDB_STARTUP_LIB=1, which
+# `scripts/tests/gce_startup_test.sh` (it sources this file with RIZZDB_STARTUP_LIB=1, which
 # defines the functions and returns).
 set -uo pipefail
 export HOME=/root
@@ -47,7 +47,7 @@ suite_smoke() {
   fio_disk nvme
   fio_disk pd
   for d in nvme pd; do
-    run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "$MNT/$d/commit-disk"
+    run_cmd "commit-disk-$d" "$BIN/rizzdb-experiment" commit-disk --dir "$MNT/$d/commit-disk"
   done
 }
 
@@ -55,19 +55,19 @@ suite_baseline() {
   fio_disk nvme
   fio_disk pd
   for d in nvme pd; do
-    run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "$MNT/$d/commit-disk" \
+    run_cmd "commit-disk-$d" "$BIN/rizzdb-experiment" commit-disk --dir "$MNT/$d/commit-disk" \
       --fio-p50-us "$(fio_p50_us "$d")"
   done
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
-  run_cmd eshop-pd "$BIN/nexdb-experiment" eshop --dir "$PD/eshop"
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-pd "$BIN/rizzdb-experiment" eshop --dir "$PD/eshop"
   eshop_half eshop-paced-nvme "$NVME/eshop-paced" eshop-nvme
-  run_cmd latency-reference "$BIN/nexdb-experiment" latency --seconds 60
-  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
-  run_cmd wa-lsm "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm
-  run_cmd wa-column "$BIN/nexdb-experiment" latency --seconds 600 --storage column
-  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000
-  run_cmd recovery-lsm "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
-  run_cmd recovery-column "$VBIN/nexdb-experiment" recovery --storage column --rows 1000000
+  run_cmd latency-reference "$BIN/rizzdb-experiment" latency --seconds 60
+  run_cmd latency-lsm "$BIN/rizzdb-experiment" latency --seconds 60 --storage lsm
+  run_cmd wa-lsm "$BIN/rizzdb-experiment" latency --seconds 600 --storage lsm
+  run_cmd wa-column "$BIN/rizzdb-experiment" latency --seconds 600 --storage column
+  run_cmd lsm-reads "$BIN/rizzdb-experiment" lsm-reads --rows 1000000
+  run_cmd recovery-lsm "$VBIN/rizzdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-column "$VBIN/rizzdb-experiment" recovery --storage column --rows 1000000
 }
 
 # Phase 20 item 4: group commit on both disks, with and without WAL preallocation (exits 2, 5,
@@ -77,7 +77,7 @@ suite_baseline() {
 # (unwritten extents converted on every write) is not comparable.
 suite_commit() {
   commit_disks
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
   eshop_half eshop-paced-nvme "$NVME/eshop-paced" eshop-nvme
 }
 
@@ -89,9 +89,9 @@ commit_disks() {
   fio_disk nvme overwrite
   fio_disk pd overwrite
   for d in nvme pd; do
-    run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "$MNT/$d/commit-disk" \
+    run_cmd "commit-disk-$d" "$BIN/rizzdb-experiment" commit-disk --dir "$MNT/$d/commit-disk" \
       --fio-p50-us "$(fio_p50_us "$d")"
-    run_cmd "commit-disk-prealloc-$d" "$BIN/nexdb-experiment" commit-disk \
+    run_cmd "commit-disk-prealloc-$d" "$BIN/rizzdb-experiment" commit-disk \
       --dir "$MNT/$d/commit-disk" --preallocate --fio-p50-us "$(fio_p50_us "$d" overwrite)"
   done
 }
@@ -100,39 +100,39 @@ commit_disks() {
 # row 4), the e-shop and the analytics comparison on NVMe. Three runs before item 1a and three
 # after item 9; criteria compare medians.
 suite_reads() {
-  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
-  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
-  run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir "$NVME/analytics" \
-    --lines "${NEXDB_LINES:-10000000}" --csv "$NVME/lines.csv"
+  run_cmd lsm-reads "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd latency-lsm "$BIN/rizzdb-experiment" latency --seconds 60 --storage lsm
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-analytics "$BIN/rizzdb-experiment" eshop-analytics --dir "$NVME/analytics" \
+    --lines "${RIZZDB_LINES:-10000000}" --csv "$NVME/lines.csv"
 }
 
 # Phase 23 (exits 8, 10, 11): suite_reads plus the e-shop paced at a fixed rate (180 ops/s,
-# NEXDB_RATE to override), the same in the pre and the post runs, so latencies compare at
+# RIZZDB_RATE to override), the same in the pre and the post runs, so latencies compare at
 # equal load (Phase 21 retro). The history gate reads the paced run's service-time p99 and
-# needs >= 2000 history samples; NEXDB_PACED_SECONDS lengthens the run if a run falls short.
+# needs >= 2000 history samples; RIZZDB_PACED_SECONDS lengthens the run if a run falls short.
 suite_indexes() {
   suite_reads
-  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop-paced" \
-    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}"
+  run_cmd eshop-paced-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop-paced" \
+    --rate "${RIZZDB_RATE:-180}" --seconds "${RIZZDB_PACED_SECONDS:-120}"
 }
 
 # Phase 24 (exits 3, 4, 5, 7): the LSM reads (with the fixed per-query cost kinds), the LSM
-# commit latency, the e-shop closed loop and paced at 180 ops/s (NEXDB_RATE,
-# NEXDB_PACED_SECONDS as suite_indexes), and the selectivity sweep facet-sel on SimVfs. No
+# commit latency, the e-shop closed loop and paced at 180 ops/s (RIZZDB_RATE,
+# RIZZDB_PACED_SECONDS as suite_indexes), and the selectivity sweep facet-sel on SimVfs. No
 # eshop-analytics (spec decision 11). The same in the pre and the post runs.
-# Phase 24b (exit 6): the pre runs use this suite unchanged; with NEXDB_FACET_SEL_MULTI=1 (set
+# Phase 24b (exit 6): the pre runs use this suite unchanged; with RIZZDB_FACET_SEL_MULTI=1 (set
 # by suite_facets-multi, which the post runs use) a sixth command runs facet-sel --multi (one
 # three-position index per table) after the unchanged facet-sel. The pre code refuses --multi.
 suite_facets() {
-  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
-  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
-  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop-paced" \
-    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}"
-  run_cmd facet-sel "$BIN/nexdb-experiment" facet-sel --rows 1000000 --iterations 5
-  if [ -n "${NEXDB_FACET_SEL_MULTI:-}" ]; then
-    run_cmd facet-sel-multi "$BIN/nexdb-experiment" facet-sel --rows 1000000 --iterations 5 \
+  run_cmd lsm-reads "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd latency-lsm "$BIN/rizzdb-experiment" latency --seconds 60 --storage lsm
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-paced-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop-paced" \
+    --rate "${RIZZDB_RATE:-180}" --seconds "${RIZZDB_PACED_SECONDS:-120}"
+  run_cmd facet-sel "$BIN/rizzdb-experiment" facet-sel --rows 1000000 --iterations 5
+  if [ -n "${RIZZDB_FACET_SEL_MULTI:-}" ]; then
+    run_cmd facet-sel-multi "$BIN/rizzdb-experiment" facet-sel --rows 1000000 --iterations 5 \
       --multi
   fi
 }
@@ -141,7 +141,7 @@ suite_facets() {
 # gateway passes no environment to the VM, so the suite sets the variable itself; the paced
 # overrides keep their defaults.
 suite_facets-multi() {
-  local NEXDB_FACET_SEL_MULTI=1
+  local RIZZDB_FACET_SEL_MULTI=1
   suite_facets
 }
 
@@ -151,22 +151,22 @@ suite_facets-multi() {
 # thread paced at 5 queries/s (decision 16); facet-sel (sel_col and sel_proj compacted, decision
 # 17); write amplification at 100 commits/s; the analytics comparison with DuckDB.
 suite_columns() {
-  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
-  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
+  run_cmd lsm-reads "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd latency-lsm "$BIN/rizzdb-experiment" latency --seconds 60 --storage lsm \
     --representations index
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
-  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop-paced" \
-    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}" --analytics-rate 5
-  run_cmd facet-sel "$BIN/nexdb-experiment" facet-sel --rows 1000000 --iterations 5
-  run_cmd wa-lsm-100 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-paced-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop-paced" \
+    --rate "${RIZZDB_RATE:-180}" --seconds "${RIZZDB_PACED_SECONDS:-120}" --analytics-rate 5
+  run_cmd facet-sel "$BIN/rizzdb-experiment" facet-sel --rows 1000000 --iterations 5
+  run_cmd wa-lsm-100 "$BIN/rizzdb-experiment" latency --seconds 600 --storage lsm \
     --commit-rate 100
   suite_analytics
 }
 
 # Phase 25a (exit 9, decision log row 5): the analytics comparison at 50 M lines. The gateway
-# passes no environment to the VM, so the suite sets NEXDB_LINES itself (row 26).
+# passes no environment to the VM, so the suite sets RIZZDB_LINES itself (row 26).
 suite_analytics-50m() {
-  local NEXDB_LINES=50000000
+  local RIZZDB_LINES=50000000
   suite_analytics
 }
 
@@ -178,12 +178,12 @@ suite_analytics-50m() {
 # (finding M4). All on SimVfs (row 4: a byte ratio).
 suite_ops-pre() {
   wa_runs
-  run_cmd wa-lsm-30 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+  run_cmd wa-lsm-30 "$BIN/rizzdb-experiment" latency --seconds 600 --storage lsm \
     --commit-rate 30
-  run_cmd lsm-reads-unsettled "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000 \
+  run_cmd lsm-reads-unsettled "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 --ops 20000 \
     --unsettled
   # Exit 9's recovery gate needs a pre figure; the p25b-post runs (suite columns) have none.
-  run_cmd recovery-lsm-pre "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-lsm-pre "$VBIN/rizzdb-experiment" recovery --storage lsm --rows 1000000
 }
 
 # Phase 26 post runs (p26-post-1..3; exits 4, 8, 9): suite_ops-pre plus the no-regression runs
@@ -193,35 +193,35 @@ suite_ops-pre() {
 # cut-list item 2: every export copies, so a second file system measures nothing new).
 suite_ops() {
   suite_ops-pre
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
-  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop-paced" \
-    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}" --analytics-rate 5
-  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-paced-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop-paced" \
+    --rate "${RIZZDB_RATE:-180}" --seconds "${RIZZDB_PACED_SECONDS:-120}" --analytics-rate 5
+  run_cmd latency-lsm "$BIN/rizzdb-experiment" latency --seconds 60 --storage lsm \
     --representations index
-  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd lsm-reads "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 --ops 20000
   # Spec note 71 (reported, not gated): six flushed rounds of updates left in level 0.
-  run_cmd lsm-reads-unsettled-updates "$BIN/nexdb-experiment" lsm-reads --rows 1000000 \
+  run_cmd lsm-reads-unsettled-updates "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 \
     --ops 20000 --unsettled-updates 6
-  run_cmd recovery-lsm "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
-  run_cmd backup-nvme "$BIN/nexdb-experiment" backup --dir "$NVME/backup" \
+  run_cmd recovery-lsm "$VBIN/rizzdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd backup-nvme "$BIN/rizzdb-experiment" backup --dir "$NVME/backup" \
     --dest "$NVME/backup-dest" --rows 1000000 --commit-rate 100 --backups 20
 }
 
 # wa_runs: criterion 6's equal-work runs and P1's 600-s run at 100 commits/s (suite_ops-pre's
 # first three commands, the runs behind p26-post-1..3; also suite p2-wa).
 wa_runs() {
-  run_cmd wa-eq-100 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+  run_cmd wa-eq-100 "$BIN/rizzdb-experiment" latency --storage lsm --commits 600000 \
     --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100
-  run_cmd wa-eq "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+  run_cmd wa-eq "$BIN/rizzdb-experiment" latency --storage lsm --commits 600000 \
     --checkpoint-commits 6000 --gc-commits 100
-  run_cmd wa-lsm-100 "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+  run_cmd wa-lsm-100 "$BIN/rizzdb-experiment" latency --seconds 600 --storage lsm \
     --commit-rate 100
 }
 
 # Phase 26 lsm-reads rerun (p26-reads-1..3): after the bench's settle fix (1422cae), only
 # exit 9's lsm-reads, with suite_ops' arguments, compared with p25b-post-1..3.
 suite_ops-reads() {
-  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd lsm-reads "$BIN/rizzdb-experiment" lsm-reads --rows 1000000 --ops 20000
 }
 
 # Phase 27 item 27a/1 (exit 1; spec "Item 27a/1", decision 18, review rows 2, 18): Q3's
@@ -238,9 +238,9 @@ suite_ops-reads() {
 #    perf annotate of the top symbols as text, and a perf stat run; the profiling build's Q3
 #    is reported beside step 1's (q3-profile-summary.txt).
 suite_q3-profile() {
-  local NEXDB_LINES=10000000
+  local RIZZDB_LINES=10000000
   suite_analytics
-  run_cmd scan-costs "$VBIN/nexdb-experiment" scan-costs --dir "$NVME/scan-costs" \
+  run_cmd scan-costs "$VBIN/rizzdb-experiment" scan-costs --dir "$NVME/scan-costs" \
     --lines 2000000
   if [ -n "$DRY" ]; then echo "scan-costs-cleanup: rm -rf $NVME/scan-costs*";
   else rm -rf "$NVME"/scan-costs*; fi
@@ -249,8 +249,8 @@ suite_q3-profile() {
 
 # q3_perf: step 3 of suite_q3-profile.
 q3_perf() {
-  local prof=/opt/nexdb/target/prof/release/nexdb-experiment data="$NVME/perf" k
-  local q3=(eshop-analytics --dir "$NVME/analytics" --lines "$NEXDB_LINES" --reuse --only-query 3)
+  local prof=/opt/nexdb/target/prof/release/rizzdb-experiment data="$NVME/perf" k
+  local q3=(eshop-analytics --dir "$NVME/analytics" --lines "$RIZZDB_LINES" --reuse --only-query 3)
   if [ -n "$DRY" ]; then
     echo "perf-install: apt-get install -y linux-perf"
   else
@@ -262,7 +262,7 @@ q3_perf() {
     mkdir -p "$data"
   fi
   run_cmd prof-build env CARGO_TARGET_DIR=target/prof RUSTFLAGS=-Cforce-frame-pointers=yes \
-    CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p nexdb-bench
+    CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --release -q -p rizzdb-bench
   if [ -z "$DRY" ] && [ ! -x "$prof" ]; then
     echo "q3-perf skipped: no profiling build" >> "$OUT/failures.txt"; upload; return 0
   fi
@@ -303,27 +303,27 @@ perf_text() {
 # -50m, in a fresh directory and DuckDB file.
 suite_p2() {
   commit_disks
-  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop"
+  run_cmd eshop-nvme "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop"
   eshop_half eshop-half-nvme "$NVME/eshop-half" eshop-nvme eshop-half-rate
-  local NEXDB_LINES=10000000
+  local RIZZDB_LINES=10000000
   suite_analytics
   if [ -n "$DRY" ]; then
     echo "analytics-50m-cleanup: rm -rf $NVME/analytics; rm -f $NVME/duck.db* $NVME/lines.csv"
   else
     rm -rf "$NVME/analytics"; rm -f "$NVME"/duck.db* "$NVME/lines.csv"
   fi
-  NEXDB_LINES=50000000
+  RIZZDB_LINES=50000000
   suite_analytics -50m
-  run_cmd latency-reference "$BIN/nexdb-experiment" latency --seconds 60
-  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm \
+  run_cmd latency-reference "$BIN/rizzdb-experiment" latency --seconds 60
+  run_cmd latency-lsm "$BIN/rizzdb-experiment" latency --seconds 60 --storage lsm \
     --representations index
-  run_cmd recovery-lsm "$VBIN/nexdb-experiment" recovery --storage lsm --rows 1000000
-  run_cmd recovery-column "$VBIN/nexdb-experiment" recovery --storage column --rows 1000000
-  run_cmd correctness "$VBIN/nexdb-experiment" correctness --seconds 600
+  run_cmd recovery-lsm "$VBIN/rizzdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-column "$VBIN/rizzdb-experiment" recovery --storage column --rows 1000000
+  run_cmd correctness "$VBIN/rizzdb-experiment" correctness --seconds 600
   # Decision 16: the big table with its bitmap and ordered indexes on the NVMe file system.
-  run_cmd ltm-lsm "$BIN/nexdb-memory" larger-than-memory --dir "$NVME/ltm" --budget-mib 64 \
+  run_cmd ltm-lsm "$BIN/rizzdb-memory" larger-than-memory --dir "$NVME/ltm" --budget-mib 64 \
     --seconds 300 --representations --ordered
-  run_cmd ltm-column "$BIN/nexdb-memory" larger-than-memory --dir "$NVME/ltm" --budget-mib 64 \
+  run_cmd ltm-column "$BIN/rizzdb-memory" larger-than-memory --dir "$NVME/ltm" --budget-mib 64 \
     --seconds 300 --storage column --ordered
 }
 
@@ -352,36 +352,36 @@ suite_p3-close() {
   fio_disk pd overwrite
   for seed in 1 2 3; do
     for d in nvme pd; do
-      run_cmd "commit-disk-$d-s$seed" "$BIN/nexdb-experiment" commit-disk \
+      run_cmd "commit-disk-$d-s$seed" "$BIN/rizzdb-experiment" commit-disk \
         --dir "$MNT/$d/commit-disk" --fio-p50-us "$(fio_p50_us "$d")"
-      run_cmd "commit-disk-prealloc-$d-s$seed" "$BIN/nexdb-experiment" commit-disk \
+      run_cmd "commit-disk-prealloc-$d-s$seed" "$BIN/rizzdb-experiment" commit-disk \
         --dir "$MNT/$d/commit-disk" --preallocate --fio-p50-us "$(fio_p50_us "$d" overwrite)"
     done
-    run_cmd "eshop-nvme-s$seed" "$BIN/nexdb-experiment" eshop --dir "$NVME/eshop" \
+    run_cmd "eshop-nvme-s$seed" "$BIN/rizzdb-experiment" eshop --dir "$NVME/eshop" \
       --seed "$seed" --seconds "$eshop_seconds"
     eshop_half "eshop-half-nvme-s$seed" "$NVME/eshop-half" "eshop-nvme-s$seed" \
       "eshop-half-rate-s$seed" --seed "$seed" --seconds "$eshop_seconds"
-    run_cmd "wa-lsm-100-s$seed" "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm \
+    run_cmd "wa-lsm-100-s$seed" "$BIN/rizzdb-experiment" latency --seconds 600 --storage lsm \
       --commit-rate 100 --seed "$seed"
   done
-  local NEXDB_LINES=10000000
+  local RIZZDB_LINES=10000000
   suite_analytics
-  run_cmd wa-eq-s1 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+  run_cmd wa-eq-s1 "$BIN/rizzdb-experiment" latency --storage lsm --commits 600000 \
     --checkpoint-commits 6000 --gc-commits 100 --seed 1
-  run_cmd wa-eq-100-s1 "$BIN/nexdb-experiment" latency --storage lsm --commits 600000 \
+  run_cmd wa-eq-100-s1 "$BIN/rizzdb-experiment" latency --storage lsm --commits 600000 \
     --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1
 }
 
-# suite_analytics [SUFFIX]: the analytics comparison at NEXDB_LINES (default 10 M); every file
-# it and duckdb_side write carries SUFFIX (default none). With NEXDB_DUCKDB_CURRENT set, the
+# suite_analytics [SUFFIX]: the analytics comparison at RIZZDB_LINES (default 10 M); every file
+# it and duckdb_side write carries SUFFIX (default none). With RIZZDB_DUCKDB_CURRENT set, the
 # DuckDB side runs a second time with the current release (files -current, Phase 30b close
 # protocol step 3); both cross-checks must pass.
 suite_analytics() {
   local sfx=${1:-}
   # Phase 30b item 9: each query's full result to analytics-results$sfx/ (the cross-check's
   # input); each cold query after a page-cache drop on its own open, which must have worked.
-  run_cmd "eshop-analytics$sfx" "$BIN/nexdb-experiment" eshop-analytics --dir "$NVME/analytics" \
-    --lines "${NEXDB_LINES:-10000000}" --csv "$NVME/lines.csv" --results "$OUT/analytics-results$sfx"
+  run_cmd "eshop-analytics$sfx" "$BIN/rizzdb-experiment" eshop-analytics --dir "$NVME/analytics" \
+    --lines "${RIZZDB_LINES:-10000000}" --csv "$NVME/lines.csv" --results "$OUT/analytics-results$sfx"
   # Review of items 9-12, row 5: a crash is reported as one, not as a missed page-cache drop.
   if [ -z "$DRY" ] && [ "$LAST_RC" -ne 0 ]; then
     die "eshop-analytics$sfx exit $LAST_RC (eshop-analytics$sfx.txt)"
@@ -393,14 +393,14 @@ suite_analytics() {
   if [ -n "$DRY" ]; then echo "analytics-du$sfx: du -sb $NVME/analytics";
   else du -sb "$NVME/analytics" > "$OUT/analytics-du$sfx.txt" 2>&1; upload; fi
   duckdb_side "$sfx"
-  if [ -n "${NEXDB_DUCKDB_CURRENT:-}" ]; then
+  if [ -n "${RIZZDB_DUCKDB_CURRENT:-}" ]; then
     duckdb_side "$sfx" "$DUCKDB_CURRENT_VERSION" "$DUCKDB_CURRENT_SHA256" -current
   fi
 }
 
 # ---- helpers -----------------------------------------------------------------------------
 
-DRY=${NEXDB_SUITE_DRY:-}
+DRY=${RIZZDB_SUITE_DRY:-}
 
 # run_cmd NAME CMD...: runs one command outside the ERR trap, records output, wall time, peak
 # RSS and a failure line, then uploads the run directory. The exit code is in LAST_RC.
@@ -484,7 +484,7 @@ eshop_half() {
     if [ -n "$DRY" ]; then echo "$ratefile: the rate used ($rate)";
     else echo "rate: $rate ops/s (half of $src)" > "$OUT/$ratefile.txt"; fi
   fi
-  run_cmd "$name" "$BIN/nexdb-experiment" eshop --dir "$dir" --rate "$rate" "$@"
+  run_cmd "$name" "$BIN/rizzdb-experiment" eshop --dir "$dir" --rate "$rate" "$@"
 }
 
 # duckdb_install VERSION SHA256 [SUFFIX [TAG]]: downloads DuckDB VERSION's CLI and checks the
@@ -543,7 +543,7 @@ duckdb_side() {
   local name=duckdb$sfx$tag
   if [ -n "$DRY" ]; then
     echo "$name: $version (duckdb-install$sfx$tag, SHA-256 checked), load lines.csv, Q1-Q3 each cold (own process after a page-cache drop) and warm at threads 4 and 1, 5 extra warm rounds at threads 1, results to analytics-results$sfx/q1-q3.duckdb$tag.csv; every step -bail, its Run Time lines counted"
-    echo "crosscheck$sfx$tag: compare-results.py --min-rows 1 analytics-results$sfx/qN.nexdb.csv against qN.duckdb$tag.csv, N = 1..3 (a difference fails the run)"
+    echo "crosscheck$sfx$tag: compare-results.py --min-rows 1 analytics-results$sfx/qN.rizzdb.csv against qN.duckdb$tag.csv, N = 1..3 (a difference fails the run)"
     return 0
   fi
   duckdb_install "$version" "$sha" "$sfx" "$tag"
@@ -587,7 +587,7 @@ duckdb_side() {
   echo "duckdb $version: compare-results.py --min-rows 1" > "$out"
   for i in 1 2 3; do
     rc=0
-    python3 "$COMPARE" --min-rows 1 "$res/q$i.nexdb.csv" "$res/q$i.duckdb$tag.csv" \
+    python3 "$COMPARE" --min-rows 1 "$res/q$i.rizzdb.csv" "$res/q$i.duckdb$tag.csv" \
       > "$OUT/crosscheck.tmp" 2>&1 || rc=$?
     sed "s/^/q$i: /" "$OUT/crosscheck.tmp" >> "$out"; rm -f "$OUT/crosscheck.tmp"
     [ "$rc" -eq 0 ] || die "crosscheck$sfx$tag: q$i differs from DuckDB's or is missing (exit $rc, crosscheck$sfx$tag.txt)"
@@ -647,7 +647,7 @@ clone_repo() {
     | jq -r .payload.data | base64 -d)
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
     GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$GH" | base64 -w0)" \
-    git clone -q https://github.com/jsedlacek/nexdb.git "$REPO"
+    git clone -q https://github.com/rizzhq/rizzdb.git "$REPO"
   unset GH TOKEN; git -C "$REPO" checkout -q "$COMMIT"
 }
 
@@ -662,7 +662,7 @@ host_info() {
   } > "$OUT/host.txt"
 }
 
-if [ -n "${NEXDB_STARTUP_LIB:-}" ]; then
+if [ -n "${RIZZDB_STARTUP_LIB:-}" ]; then
   # shellcheck disable=SC2317 # reached only when the file is executed, not sourced
   return 0 2> /dev/null || exit 0
 fi
@@ -680,7 +680,7 @@ BUCKET=$(md instance/attributes/nexdb-bucket)
 PROJECT=$(md project/project-id)
 ZONE=$(md instance/zone | awk -F/ '{print $NF}')
 NAME=$(md instance/name)
-OUT=/var/nexdb-run; mkdir -p "$OUT"
+OUT=/var/rizzdb-run; mkdir -p "$OUT"
 exec > >(tee -a "$OUT/run.log") 2>&1
 trap 'finish failed; exit 1' ERR
 set -eE
@@ -709,8 +709,8 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolcha
 # shellcheck disable=SC1091 # rustup writes this file on the VM at run time (not in the repository)
 . "$HOME/.cargo/env"
 rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null
-T0=$(date +%s); cargo build --release -q -p nexdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
-CARGO_TARGET_DIR=target/verify cargo build --release -q -p nexdb-bench --features verify
+T0=$(date +%s); cargo build --release -q -p rizzdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
+CARGO_TARGET_DIR=target/verify cargo build --release -q -p rizzdb-bench --features verify
 upload
 
 trap - ERR

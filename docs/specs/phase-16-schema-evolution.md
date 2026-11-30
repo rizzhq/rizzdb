@@ -45,7 +45,7 @@ Every measured criterion carries an estimate made before implementation (13b ret
    `Engine::lsm_compact_all` (a rewrite of every run, no trivial moves) at a version horizon
    past the drop, no put in the table's row-tree runs holds a non-`Null` value in the slot
    (checked by reading the runs); a snapshot older than the drop keeps reading the values
-   until it is released (the horizon rule). **Measured** (`nexdb-experiment drop-column --rows
+   until it is released (the horizon rule). **Measured** (`rizzdb-experiment drop-column --rows
    1000000`, the L1 table: load, `checkpoint_flushing`, `lsm_compact_all`, bytes "before";
    `DROP COLUMN payload`, `checkpoint_flushing`, `lsm_compact_all`, bytes "after"; both after the same forced rewrite, so version
    GC and level shape do not enter the ratio): row-tree bytes after / before, LSM and column. *Estimate:* an L1 row entry
@@ -62,14 +62,14 @@ Every measured criterion carries an estimate made before implementation (13b ret
 6. **Crash safety.** A `SimVfs` crash at every operation of a DDL commit, of a checkpoint after
    DDL, of a compaction that removes dropped data, and of a recovery that replays DDL in the
    WAL tail (spilling into an LSM and a column table) recovers to the model; the crash loop
-   `nexdb-experiment crash --storage column --iterations 20` (without DDL steps) still passes
+   `rizzdb-experiment crash --storage column --iterations 20` (without DDL steps) still passes
    20/20 for seeds 1–3. *Amended in item 4* (decision log row 26): the crash loop's model
    comparison stores fixed-shape rows, so DDL steps there would rewrite its checker; the DDL
    crash coverage is the SimVfs crash at every operation of `ADD`, commits at the new schema,
    a flush, `DROP` and a checkpoint on LSM and column tables (each recovery checked, written
    to and recovered again) and the differential's reopens.
-7. **No regression.** Every existing test passes, also with `NEXDB_LSM_TINY=1` and
-   `NEXDB_STORAGE=column`; a DDL commit's lock holds are bounded (`tests/work_bound.rs` with
+7. **No regression.** Every existing test passes, also with `RIZZDB_LSM_TINY=1` and
+   `RIZZDB_STORAGE=column`; a DDL commit's lock holds are bounded (`tests/work_bound.rs` with
    DDL between commits: every class but `Commit` within its `N`, the work bound of ADR 0019);
    the latency run
    (`latency --seconds 60 --storage column`) is unchanged within noise (no DDL in it: the read
@@ -168,7 +168,7 @@ tables with that definition, review 1 finding 1).
 ### Types and interfaces
 
 ```rust
-// nexdb-core/src/schema.rs
+// rizzdb-core/src/schema.rs
 /// Schema changes of a table since its creation (ADR 0020).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evolution {
@@ -216,25 +216,25 @@ finding 9). `validate` checks name uniqueness over live slots. `ProjectionDef::v
 representation is created on a dropped column by `ColumnId` (review 2 finding 6).
 
 ```rust
-// nexdb-log/src/record.rs
+// rizzdb-log/src/record.rs
 pub enum CatalogChange {
     CreateTable(TableDef), CreateProjection(ProjectionDef), CreateIndex(IndexDef),
     /// Phase 16: change tag 3, 4, 5.
     AlterTable { table: TableId, change: SchemaChange },
 }
 
-// nexdb-core/src/error.rs
+// rizzdb-core/src/error.rs
 Error::SchemaChanged { table: TableId }          // commit of a writer whose snapshot predates
                                                  // an ADD or DROP of a table it wrote
 Error::ColumnInUse { table: TableId, column: ColumnId } // DROP of a referenced column
 Error::InvalidSchemaChange(String)               // names, defaults, pk, unknown slot
 
-// nexdb-txn/src/lib.rs (Engine; each commits like create_table and returns its timestamp)
+// rizzdb-txn/src/lib.rs (Engine; each commits like create_table and returns its timestamp)
 pub fn add_column(&self, t: TableId, column: ColumnDef, default: Value) -> Result<(ColumnId, Timestamp)>;
 pub fn rename_column(&self, t: TableId, c: ColumnId, name: &str) -> Result<Timestamp>;
 pub fn drop_column(&self, t: TableId, c: ColumnId) -> Result<Timestamp>;
 
-// nexdb-txn/src/authority.rs
+// rizzdb-txn/src/authority.rs
 /// Phase 16: `def` is the table's definition from the next timestamp on; called inside the
 /// commit section (the DDL's `before_publish`), before that timestamp becomes visible.
 /// Infallible and `O(slots)`. Default: nothing.
@@ -247,16 +247,16 @@ fn retained_values(&self, def: &TableDef, /* … as today */);
 tail, after the history took it), which calls `schema_changed`.
 
 ```rust
-// nexdb-core/src/schema.rs
+// rizzdb-core/src/schema.rs
 impl Row {
     /// Slot `c` of a row stored under `def` (or an older definition of the same table): the
     /// stored value, the slot's default if the row is short, `Null` if `def` drops it. The one
-    /// accessor for positional slot reads in `nexdb-txn` and `nexdb-query` (clippy
+    /// accessor for positional slot reads in `rizzdb-txn` and `rizzdb-query` (clippy
     /// `disallowed-methods` on `Row::values` and `Row::get` there, review 1 finding 5).
     pub fn slot<'a>(&'a self, def: &'a TableDef, c: ColumnId) -> &'a Value;
 }
 
-// nexdb-txn/src/lsm.rs
+// rizzdb-txn/src/lsm.rs
 /// What a job captures when it starts (review 1 findings 3, 8).
 struct SchemaSnapshot {
     def: TableDef,
@@ -322,8 +322,8 @@ Two mechanisms, so that no site is kept by hand (review 1 finding 5):
 - **Whole rows** returned to users are conformed by `Txn` with the snapshot's definition
   (`get`, `get_by_pk`, `scan*`, `scan_range`, `index_lookup`, `scan_chunk`).
 - **Positional slot reads** everywhere else use `Row::slot(def, c)`, and
-  clippy's `disallowed-methods` rejects `Row::values` and `Row::get` in `nexdb-txn` and
-  `nexdb-query` (crate-level `clippy.toml` files repeating the workspace list, which clippy
+  clippy's `disallowed-methods` rejects `Row::values` and `Row::get` in `rizzdb-txn` and
+  `rizzdb-query` (crate-level `clippy.toml` files repeating the workspace list, which clippy
   does not merge), with `#[allow(clippy::disallowed_methods, reason = "whole row")]` at the
   whole-row sites and on test modules; `scripts/check-disallowed.sh` gains a fixture for it.
   The known sites converted (Explore map and review 1): `projection.rs` (`project_into` and
@@ -382,7 +382,7 @@ entries-run path (`colscan.rs:363`, `row.values()[c]`) reads slots with `Row::sl
 
 Recovery opens a table with its definition at the manifest's `checkpoint_ts` (`recovery.rs:101,
 123`) and passes catalog records at or below `checkpoint_ts` to replay only as a history check
-(`nexdb-log/src/recovery.rs:796-802`), so the definition at `checkpoint_ts` must describe every
+(`rizzdb-log/src/recovery.rs:796-802`), so the definition at `checkpoint_ts` must describe every
 run the manifest names and every WAL record replay feeds the table. Flush installs write
 manifest edits at any time (`AddL0Runs`, `lsm.rs:1606-1626`). Rules (review 1 finding 1, review
 2 findings 1, 2, 4):
@@ -475,7 +475,7 @@ the new generation.
 - the LSM authority builds the new `SchemaSnapshot` (`O(slots)`) and publishes it behind the
   install mutex (lock class `Lsm`, as root publication); on an `ADD` it freezes the active
   memtable if it holds entries and opens a new generation whose `DeltaWriter` has the new
-  types (`nexdb-column/src/log.rs:478-490` asserts the column count; `fresh_writer`,
+  types (`rizzdb-column/src/log.rs:478-490` asserts the column count; `fresh_writer`,
   `lsm.rs:1170-1180`, takes the snapshot's types). An empty active memtable is replaced, not
   frozen, so DDL in a row adds no frozen memtables; the freeze may exceed `max_frozen` by one,
   as `begin_checkpoint`'s freeze does (the pre-section stall check bounds it);
@@ -500,7 +500,7 @@ the new generation.
 | `SchemaChanged`: writers straddling `ADD`, `DROP` (fail), `RENAME` and other DDL (commit); a DDL between `prepare` and the commit section (hook; must-fail: the check in `prepare`) | unit | 2 |
 | Memtable generations: commits right after an `ADD` (must-fail: one `DeltaWriter`), reads across generations, DDL in a row adds no frozen memtables, replay across an `ADD` | unit | 3 |
 | `prev.len` of a write after an `ADD` equals the stored row's (reference assertion, LSM `live_bytes`) | unit | 3 |
-| `check-disallowed.sh` rejects `.values()[` in `nexdb-txn/src` and `nexdb-query/src` | script | 3 |
+| `check-disallowed.sh` rejects `.values()[` in `rizzdb-txn/src` and `rizzdb-query/src` | script | 3 |
 | Index and projection suites with an index and a projection on an added column, including the replay settle over old rows | integration | 3, 5 |
 | Every read path returns defaults for pre-`ADD` rows, per storage | unit | 3 |
 | Column runs with mixed slot counts across flush and compaction; crafted C2/C8/C13 violations; zones of a missing slot (filter on the default) | unit + proptest | 3 |
@@ -532,7 +532,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 ## Implementation notes
 
 **Item 1** (catalog). `Evolution`, `SchemaChange`, `TableDef::{evolve, conform, is_dropped,
-accepts_null, live_columns, live_column_named, default_of}`, `Row::slot` in `nexdb-core`;
+accepts_null, live_columns, live_column_named, default_of}`, `Row::slot` in `rizzdb-core`;
 `CatalogChange::AlterTable` with change tags 3–5 (golden test); `validate_alter` and `altered`
 in `meta.rs` (shared by the meta and full states); `CatalogHistory` keeps every definition
 version per table (`table_at`, `meta_at` by timestamp); the store's `table_def` takes the newest
@@ -557,7 +557,7 @@ deviation from the spec's `def` parameter with the same effect). The default `co
 the LSM column scan read slots with the reader's definition (defaults, dropped slots `Null`);
 `exec.rs` reads with `Row::slot`; `table_columns_scan` pushes down on live slots. Enforcement
 (review 2 finding 7): `scripts/check-disallowed.sh` greps positional `.values()[` reads in the
-non-test sources of `nexdb-txn` and `nexdb-query`, allowed only after a `// slot:` marker (the
+non-test sources of `rizzdb-txn` and `rizzdb-query`, allowed only after a `// slot:` marker (the
 grep variant review 2 offered; a crate-level clippy list would need an `allow` at every whole-row
 use and a second `clippy.toml` the fixture cannot count).
 
@@ -575,7 +575,7 @@ definition; the keep branch's assertion now reads "every uninstalled run has `fr
 `StorageView::schema_pending` drives the checkpoint request (non-durable definition, or
 uninstalled runs at `l0_trigger`), and a table with an entry stalls at `l0_stop` uninstalled
 runs (help checkpoints clear it). Recovery checks the open-time invariant (no shape change of an
-LSM table in `(replay_from, checkpoint_ts]`). Column format (`nexdb-lsm`): the builder fixes a
+LSM table in `(replay_from, checkpoint_ts]`). Column format (`rizzdb-lsm`): the builder fixes a
 block's slot count at its first put and the writer closes a block when a put's count differs;
 a run writer truncates the format to its `schema_columns`; `encode_zones` takes the block's
 `s`; C2 is `s ≤ schema_columns`; C13 rejects `schema_columns` above the format's; a
@@ -635,7 +635,7 @@ and representation files record `schema_columns`, the drop state lives in the ca
 | spec | agent review 2 | 16-15 (medium) uninstalled runs of tables with an entry get no checkpoint request and no level-0 stall (`storage.rs:443, 620-630`) | Request rule and level-0 stall extended; bound stated |
 | spec | agent review 2 | 16-16 (medium) `retained_values` with the authority's definition fails for the reference authority (`reference.rs:259`) | `retained_values` takes the caller's `def` |
 | spec | agent review 2 | 16-17 (medium) projections and indexes can be created on a dropped slot by `ColumnId` (`schema.rs:175-237`) | Both validations reject dropped slots; test |
-| spec | agent review 2 | 16-18 (medium) `check-disallowed.sh` has no text grep; more sites (`txn.rs`, `index.rs:1925`, `exec.rs:49`, `colscan.rs:363`) | Clippy `disallowed-methods` on `Row::values` / `Row::get` in `nexdb-txn` and `nexdb-query`, allowed at whole-row sites; sites listed |
+| spec | agent review 2 | 16-18 (medium) `check-disallowed.sh` has no text grep; more sites (`txn.rs`, `index.rs:1925`, `exec.rs:49`, `colscan.rs:363`) | Clippy `disallowed-methods` on `Row::values` / `Row::get` in `rizzdb-txn` and `rizzdb-query`, allowed at whole-row sites; sites listed |
 | spec | agent review 2 | 16-19 (low) decision 9 misstated (the overcount is permanent; replay differs) | Restated |
 | spec | agent review 2 | 16-20 (low) a plain checkpoint may keep pre-drop rows; `lsm_compact_all` on the last level | `checkpoint_flushing` first; last level rewritten in place; compaction slot |
 | spec | agent review 2 | 16-21 (low) decisions count, ADR wording, C13 error kind, `durable` initialization, `RecoveredTable.def` | Fixed: 1–10; ADR amendment in item 5; `StorageCorrupted`; `durable` rules; `alter_table` updates `RecoveredTable.def` |

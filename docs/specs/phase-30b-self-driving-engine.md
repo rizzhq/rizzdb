@@ -37,7 +37,7 @@ on), and the 14 triage rows placed in 30b.
 
 ## Scope
 
-In: ADR 0042; `nexdb-txn`'s executor, task set, close and settle; `nexdb-bench`'s e-shop
+In: ADR 0042; `rizzdb-txn`'s executor, task set, close and settle; `rizzdb-bench`'s e-shop
 commands; `scripts/bench/`.
 
 Out: metrics beyond the counts the harness needs (P4 / 37); priorities and admission between
@@ -46,7 +46,7 @@ maintenance and queries (P4); the unexplained 238–285 ms one-row commit after 
 
 **Order against Phase 29c.** 29c regroups `Engine`'s fields (`tasks: Tasks`) and moves the
 index code. Items 1–8 below edit the same files, so they start after 29c closes. Items 9–13
-(harness correctness and scripts) touch only `nexdb-bench` and `scripts/bench/` and may start
+(harness correctness and scripts) touch only `rizzdb-bench` and `scripts/bench/` and may start
 now.
 
 ## Design
@@ -145,7 +145,7 @@ Every change of an index's coverage notifies it (the handover's existing notific
 it covers the change, a new notify where it does not; the item lists the sites in the log).
 
 **Seeded executor (`testing`).** Holds spawned tasks; `run_until_idle(&self)` steps a ready
-task picked by an RNG seeded from `NEXDB_SEED` until all are idle. One existing maintenance
+task picked by an RNG seeded from `RIZZDB_SEED` until all are idle. One existing maintenance
 test file moves from its hand-written `Manual` executor to it; the others may follow in P4.
 
 ### Concurrency

@@ -1,4 +1,4 @@
-# NexDB Roadmap
+# RizzDB Roadmap
 
 - **Status:** Living backlog (created 2026-11-30). Replaces the fixed P4/P5 milestone plans
   ([p4-plan.md](p4-plan.md) is kept as historical context).
@@ -13,7 +13,7 @@
 
 ## 1. Query Engine
 
-Making NexDB able to plan and execute rich analytical and transactional queries cleanly, using
+Making RizzDB able to plan and execute rich analytical and transactional queries cleanly, using
 DataFusion, Arrow and DuckDB as design and performance references.
 
 - **Logical plan & rewrite layer** *(depends on: —)*
@@ -55,7 +55,7 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
 - **Queries:** bitmap `AND`/`OR`/`XOR`/`NOT` across events and time buckets, cheap `COUNT`
   (popcount), and retention cohort tables (users who did `A` in week `N` who also did `B` in
   weeks `N+1..N+k`).
-- **Work:** benchmark workload in `nexdb-bench` measuring cohort query latency and high-rate
+- **Work:** benchmark workload in `rizzdb-bench` measuring cohort query latency and high-rate
   append write cost on the bitmap index; expose/optimize multi-bitmap set algebra in the query
   engine and SQL/API where needed.
 
@@ -78,7 +78,7 @@ Optimizing for high-rate event marking and fast set-algebra analytics over user 
 
 ## 4. Embedding Facade, Server & Network Protocol
 
-- **Public facade crate (`nexdb`)** *(depends on: —, best designed with server sessions)*
+- **Public facade crate (`rizzdb`)** *(depends on: —, best designed with server sessions)*
   - Clean embedding API hiding `EngineInner` and internal crates; storage choice on table
     definition rather than `EngineConfig`; named/typed row access instead of positional vectors.
 - **Standalone server & wire protocol** *(depends on: SQL frontend, facade)*
@@ -131,7 +131,7 @@ become relevant for scale, long-running servers, or safety.
   orders-shaped larger-than-memory run (replacing P2 criterion 7's proxy), and the
   `bitmapist`-style cohort workload.
 - **Build & perf checks:** evaluate `lto = "thin"` on the measurement host (cross-crate
-  inlining after `nexdb-index` extraction); measure row-primary vs. column-primary on the same
+  inlining after `rizzdb-index` extraction); measure row-primary vs. column-primary on the same
   workload, single-commit-section scaling, and column-primary key-tree overhead (~43 B/row).
 - **CI:** verify the first hosted GitHub Actions run once free minutes reset (2026-12-01).
 

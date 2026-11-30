@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""check_index_gates.py: a rule of `scripts/check-disallowed.sh` over `crates/nexdb-index/src`
+"""check_index_gates.py: a rule of `scripts/check-disallowed.sh` over `crates/rizzdb-index/src`
 (Phase 29c, review of item 7, F3).
 
 Usage:
     scripts/check_index_gates.py FILE...
 
 The index crate's test hooks are `pub` items of a library, so an ungated one is no longer
-caught by `dead_code` (as it was while they were `pub(crate)` in `nexdb-txn`). Every item
+caught by `dead_code` (as it was while they were `pub(crate)` in `rizzdb-txn`). Every item
 whose doc comment starts with `**Test support**` or `**Test only**` (the bold may hold a
 trailing colon) must be compiled only with the `testing` feature: a `#[cfg(...)]` naming
 `feature = "testing"` (not under `not(...)`) on the item itself, or on an enclosing block

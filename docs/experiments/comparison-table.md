@@ -3,7 +3,7 @@
 - **Status:** Defined (P3 Phase 28, decision-log row 80; revised after its document review on
   2026-11-26, before any data). **No figures yet:** the driver is built in Phase 30b and the
   first column is P3's close measurement.
-- **Purpose:** NexDB's long-term goal is parity with PostgreSQL on OLTP, SQLite on embedded use
+- **Purpose:** RizzDB's long-term goal is parity with PostgreSQL on OLTP, SQLite on embedded use
   and DuckDB on analytics ([P3 plan](../p3-plan.md#phase-28--process-and-tooling)). This table
   says how far it is, on one small workload per comparison. It is **reported, never gated**
   ([process](../development-process.md#measurements)).
@@ -17,9 +17,9 @@
   data files are on the NVMe disk. One system runs at a time.
 - **Three runs per cell,** seeds `1`, `2`, `3`. **Every run starts from an empty directory and
   its own load.** The page cache is dropped (`echo 3 > /proc/sys/vm/drop_caches`) before a
-  run's load and not again. Order per seed: NexDB first (it fixes the window, below), then the
+  run's load and not again. Order per seed: RizzDB first (it fixes the window, below), then the
   competitor.
-- **NexDB as deployed:** the default `EngineConfig` of the measured commit, with Phase 30b's
+- **RizzDB as deployed:** the default `EngineConfig` of the measured commit, with Phase 30b's
   default executor unmodified (its worker count is recorded), WAL preallocation and GC on. One
   setting differs from the default: `lsm.memory_budget = 4 GiB` (which gives a 2 GiB block
   cache and a 1 GiB write buffer; the default is 256 MiB). The measurement binary is built
@@ -27,7 +27,7 @@
 - **"Settled"** means the engine's own settle point of Phase 30b (flushes and compactions
   until idle, then a checkpoint), with **no forced full compaction**.
 - **Cell value:** each metric's cell is the median of its three run values, with the minimum
-  and maximum in parentheses, per metric independently. **Ratio = NexDB ÷ competitor**
+  and maximum in parentheses, per metric independently. **Ratio = RizzDB ÷ competitor**
   everywhere (above 1 is better for throughput, worse for time and size).
 - Versions, package hashes, every non-default setting and each run's process CPU time
   (user + sys) are written to the run's output.
@@ -36,7 +36,7 @@
 
 - **Table:** `accounts(id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, filler TEXT NOT NULL)`.
 - **Load:** ids `0 … 999 999` in order, `balance = 0`, `filler` = the id in decimal,
-  left-padded with `x` to 100 characters; transactions of 1 000 rows. Then NexDB settles;
+  left-padded with `x` to 100 characters; transactions of 1 000 rows. Then RizzDB settles;
   PostgreSQL runs `CHECKPOINT` and `VACUUM ANALYZE`. The ~150 MB table fits every system's
   cache: the comparison is of the commit path and CPU, not of read I/O.
 - **One driver binary** runs all three systems. Each thread has a ChaCha8 generator seeded
@@ -47,23 +47,23 @@
   fewer than four threads are intended). Inserted rows are never read or updated.
 - **Statements.** Read: `SELECT balance FROM accounts WHERE id = $1`. Update:
   `UPDATE accounts SET balance = balance + 1 WHERE id = $1`. Insert:
-  `INSERT INTO accounts VALUES ($1, 0, $2)`. NexDB has no SQL: a read is the transaction API's
+  `INSERT INTO accounts VALUES ($1, 0, $2)`. RizzDB has no SQL: a read is the transaction API's
   point read by primary key (it returns the whole row); an update is one read-write
   transaction that reads the row by key, writes it with `balance + 1` and commits; an insert
   is one transaction with one insert.
 - **Clients:** 4 threads, closed loop; each operation is its own transaction, durable before
   the call returns. 30 s warm-up, then a 120 s measured window.
-- **Conflicts.** A NexDB `WriteConflict` is retried at once with the same id; the
+- **Conflicts.** A RizzDB `WriteConflict` is retried at once with the same id; the
   transaction's latency includes its retries; it counts once; the number of retries is
   reported. Any other error in any system aborts the run.
-- **Window rule.** The NexDB run samples the `accounts` row tree's completed flushes and
+- **Window rule.** The RizzDB run samples the `accounts` row tree's completed flushes and
   compactions at the window's start and end. If no flush completed inside the window, the same
   run continues in 120 s steps, checked at each step, to at most 600 s, and its figures cover
   the whole extended window. A run that ends without a flush is reported and marked
   `no flush in window`. The numbers of flushes, compactions, checkpoints and GC passes in the
-  window are always reported. The competitor's run with the same seed uses the NexDB run's
+  window are always reported. The competitor's run with the same seed uses the RizzDB run's
   window length.
-- **NexDB:** row-primary table, in-process, `Durability::Sync`.
+- **RizzDB:** row-primary table, in-process, `Durability::Sync`.
 - **PostgreSQL:** the Debian 12 `postgresql` package (version recorded), data directory on the
   NVMe disk, `shared_buffers = 4GB`, `fsync = on`, `synchronous_commit = on`,
   `full_page_writes = on`, everything else default; 4 connections over the Unix socket through
@@ -92,7 +92,7 @@
   suite generates it, with P2's data seed in all three runs. A run is a fresh load of both
   systems from the same CSV.
 - **Queries:** Q1, Q2 and Q3 of that suite; the timed statements are P2's, unchanged.
-- **NexDB:** the common rules above (as deployed, 4 GiB budget), column-primary table, loaded,
+- **RizzDB:** the common rules above (as deployed, 4 GiB budget), column-primary table, loaded,
   then settled. Scans run on one thread.
 - **DuckDB:** database file on the NVMe disk, default `memory_limit`, in three configurations:
   the **current stable release** at its **default thread count**; the same release at
@@ -101,62 +101,62 @@
   download is verified.
 - **Timing, both systems:** one process per configuration; the sequence Q1, Q2, Q3 is run six
   times; the first round is discarded; a query's time is the median of its other five. DuckDB
-  is timed by its CLI's `.timer on` real time (millisecond resolution), NexDB by its harness's
+  is timed by its CLI's `.timer on` real time (millisecond resolution), RizzDB by its harness's
   wall clock.
-- **This is not P2's protocol.** P2's criterion 4 ran NexDB with the default configuration and
+- **This is not P2's protocol.** P2's criterion 4 ran RizzDB with the default configuration and
   no executor after a forced full compaction, and took DuckDB's median of three rounds. P3's
   close measurement re-measures criterion 4 by P2's protocol separately; the two figures are
   reported side by side and not mixed.
 - **Results must agree.** A separate, untimed pass emits each query's full result rows from
   both systems, and a script that fails on inequality compares them (Phase 30b). A column
   whose check fails is not reported.
-- **Reported:** per query, NexDB's time, each DuckDB configuration's time and the three
+- **Reported:** per query, RizzDB's time, each DuckDB configuration's time and the three
   ratios; size, as defined below.
 
 ## On-disk size
 
 `du -sb` (apparent bytes) of the system's data directory at the end of the run, before any
-further settling, as two numbers: the total, and the total without the write-ahead log (NexDB's
+further settling, as two numbers: the total, and the total without the write-ahead log (RizzDB's
 WAL segments, PostgreSQL's `pg_wal`, SQLite's `-wal` and `-shm` files).
 
 ## Asymmetries, stated
 
-- **In-process against a socket.** NexDB and SQLite are called in-process; PostgreSQL pays a
-  Unix-socket round trip per statement. The OLTP row flatters NexDB until P4's server exists.
+- **In-process against a socket.** RizzDB and SQLite are called in-process; PostgreSQL pays a
+  Unix-socket round trip per statement. The OLTP row flatters RizzDB until P4's server exists.
   A row "OLTP over the server" is declared here for that time; the in-process row stays.
-- **Isolation and conflicts.** NexDB runs snapshot isolation and aborts and retries a
+- **Isolation and conflicts.** RizzDB runs snapshot isolation and aborts and retries a
   write/write conflict; PostgreSQL at its default `READ COMMITTED` waits on the row lock;
   SQLite has a single writer.
 - **Group commit.** Each system uses its own; none is tuned.
-- **Deferred work.** NexDB flushes and may compact inside the window. PostgreSQL at its
+- **Deferred work.** RizzDB flushes and may compact inside the window. PostgreSQL at its
   defaults normally completes no checkpoint in a window this short after the explicit
   `CHECKPOINT`, and pays full-page images after it, mostly in warm-up. SQLite checkpoints
   inline. The reported flush, compaction and checkpoint counts show what each run paid.
-- **Background threads.** NexDB's worker pool and PostgreSQL's auxiliary processes use the
+- **Background threads.** RizzDB's worker pool and PostgreSQL's auxiliary processes use the
   other vCPUs; SQLite does everything on the caller's thread. Process CPU time is reported.
-- **Threads in analytics.** NexDB scans on one thread; DuckDB's default uses all four vCPUs.
+- **Threads in analytics.** RizzDB scans on one thread; DuckDB's default uses all four vCPUs.
   Both DuckDB figures are shown so the gap from parallelism is visible separately.
-- **Analytics schema.** NexDB's `order_lines` has the primary key `(order_id, line)` with its
+- **Analytics schema.** RizzDB's `order_lines` has the primary key `(order_id, line)` with its
   key tree, drops the CSV's `id` column and stores money as `Decimal` and the day as `Date`;
   DuckDB loads eight `BIGINT` columns, `id` included, with no key or index. This affects size
   and may affect scan cost.
-- **Point reads.** NexDB's read returns the whole row; the SQL systems return `balance`.
+- **Point reads.** RizzDB's read returns the whole row; the SQL systems return `balance`.
 - **Versions.** DuckDB is its current stable release, re-resolved per column; PostgreSQL is
   what Debian 12 ships; SQLite is what the driver bundles. All are recorded.
-- **Surface.** NexDB has no SQL layer: its side of 1 and 2 is the library API and of 3 the
+- **Surface.** RizzDB has no SQL layer: its side of 1 and 2 is the library API and of 3 the
   query crate's plan API.
 
 ## Table
 
 | Comparison | Metric | P3 close |
 | --- | --- | --- |
-| OLTP, 4 threads | tx/s: NexDB; PostgreSQL; ratio | not yet measured |
-| OLTP, 4 threads | p50 / p99 / p99.9: NexDB; PostgreSQL | not yet measured |
-| OLTP, 4 threads | size, total and without WAL: NexDB; PostgreSQL | not yet measured |
-| Embedded, 1 thread | tx/s: NexDB; SQLite; ratio | not yet measured |
-| Embedded, 1 thread | p50 / p99 / p99.9: NexDB; SQLite | not yet measured |
-| Embedded, 1 thread | size, total and without WAL: NexDB; SQLite | not yet measured |
-| Analytics Q1 | NexDB ms; ratio to DuckDB current at default threads; at 1 thread; to 1.1.3 at 1 thread | not yet measured |
+| OLTP, 4 threads | tx/s: RizzDB; PostgreSQL; ratio | not yet measured |
+| OLTP, 4 threads | p50 / p99 / p99.9: RizzDB; PostgreSQL | not yet measured |
+| OLTP, 4 threads | size, total and without WAL: RizzDB; PostgreSQL | not yet measured |
+| Embedded, 1 thread | tx/s: RizzDB; SQLite; ratio | not yet measured |
+| Embedded, 1 thread | p50 / p99 / p99.9: RizzDB; SQLite | not yet measured |
+| Embedded, 1 thread | size, total and without WAL: RizzDB; SQLite | not yet measured |
+| Analytics Q1 | RizzDB ms; ratio to DuckDB current at default threads; at 1 thread; to 1.1.3 at 1 thread | not yet measured |
 | Analytics Q2 | as Q1 | not yet measured |
 | Analytics Q3 | as Q1 | not yet measured |
-| Analytics | size: NexDB; DuckDB | not yet measured |
+| Analytics | size: RizzDB; DuckDB | not yet measured |

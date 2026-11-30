@@ -29,18 +29,18 @@ logs).
 
 ## Criterion 3: crash safety
 
-`nexdb-experiment crash --storage column --iterations 20 --seed S` (20 000 rows, the crash
+`rizzdb-experiment crash --storage column --iterations 20 --seed S` (20 000 rows, the crash
 loop's column table, `release-checked`): every one of the 200 iterations recovered at the
 acknowledged commit (no in-flight commit recovered; 0–2 unknown outcomes per seed, each
 resolved by the recovery); per seed 1 568–2 180 commits, 39–69 checkpoints, 19–20
 re-persists, 118–178 derived files checked, 17–20 recoveries loading persisted
-representations, 214–292 compactions. `cargo nextest run --release -p nexdb-txn --test
+representations, 214–292 compactions. `cargo nextest run --release -p rizzdb-txn --test
 process_kill`: the column-table test 20/20 (and the LSM and reference tests). The SimVfs
 crash-at-every-operation tests of item 2b are part of every push's definition of done.
 
 ## Criterion 4: data 4× the memory budget
 
-`nexdb-memory larger-than-memory --budget-mib 64 --seconds 300 --storage column --seed S`:
+`rizzdb-memory larger-than-memory --budget-mib 64 --seconds 300 --storage column --seed S`:
 1 186 000 rows (268.7 MB live encoded), 300 s at 2 000 commits/s with three readers and the
 fourth (columnar) reader.
 
@@ -57,7 +57,7 @@ through `peek` without filling the cache.
 
 ## Criterion 5: columnar reads
 
-`nexdb-experiment column-scan --rows 1000000 --runs 3` (seeds 1–3; the L1 table, flushed and
+`rizzdb-experiment column-scan --rows 1000000 --runs 3` (seeds 1–3; the L1 table, flushed and
 compacted until no memtable and no level-0 run remain: column side 13 runs in L1, row side 5 in
 L1 and 8 in L2; both key trees 12 + 1):
 
@@ -72,14 +72,14 @@ target (both paths read a tenth of the table).
 
 ## Criterion 6: lock holds and latency
 
-`nexdb-experiment latency --seconds 60 --storage column`, three runs: single-row `commit()`
+`rizzdb-experiment latency --seconds 60 --storage column`, three runs: single-row `commit()`
 p50 / p99 / p99.9 40.2 / 176.8 / 706.9 µs, 43.9 / 225.4 / 656.8 µs, 43.6 / 203.7 / 779.7 µs;
 p99.9 holds Store 32, Authority 64, Projection 1, Index 1, Registry 32, Subscription 16, Lsm 2
 µs in every run (log2 bucket upper bounds); `Commit` 2.05 ms (excluded by the criterion).
 
 ## Criterion 7: write amplification
 
-`nexdb-experiment latency --seconds 600 --storage column --l0-phase K`:
+`rizzdb-experiment latency --seconds 600 --storage column --l0-phase K`:
 
 | K | WAL / logical | (WAL + files + manifests) / logical | Debt-inclusive | × WAL-only | Run bytes per WAL byte | Row tree's share of the window's run bytes | Debt step's run bytes (row tree / all) |
 | --- | --- | --- | --- | --- | --- | --- | --- |

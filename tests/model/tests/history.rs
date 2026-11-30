@@ -9,12 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nexdb_core::{
+use rizzdb_core::{
     CatalogVersion, ConflictTarget, DataType, Error, Key, Row, RowId, TableId, Timestamp, Value,
 };
-use nexdb_model::Model;
-use nexdb_model::history::{HistoryConfig, Op, OpResult, execute_with, generate};
-use nexdb_model::seed;
+use rizzdb_model::Model;
+use rizzdb_model::history::{HistoryConfig, Op, OpResult, execute_with, generate};
+use rizzdb_model::seed;
 
 const HISTORIES: usize = 10_000;
 const TABLE: TableId = TableId::ZERO;

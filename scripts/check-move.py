@@ -2181,14 +2181,14 @@ class Check:
             segs = tuple(target.split("::"))
             f = self.olddb.file_of(m)
             if len(segs) == 1:
-                # The module became a crate of its own (Phase 29b M4, `nexdb-seed`): accepted
+                # The module became a crate of its own (Phase 29b M4, `rizzdb-seed`): accepted
                 # only when its file was renamed to that crate's root, `src/lib.rs`.
                 if self.newdb.find_crate(segs[0]) and any(
                         o == f and n == self.newdb.crates[segs[0]] + "/lib.rs"
                         for o, n in self.pairs):
                     continue
                 # Or its file was renamed to a module of that crate that is declared (Phase 29b
-                # item 7: `nexdb_core::query` -> `nexdb_query::ast`, re-exported by the crate's
+                # item 7: `rizzdb_core::query` -> `rizzdb_query::ast`, re-exported by the crate's
                 # root), and the old parent keeps no name for it (no `pub use kappa as child`).
                 parent = self.newdb.info(m[:-1])
                 kept = parent is not None and (d.name in parent.imports or
@@ -2476,7 +2476,7 @@ class Check:
 
     def _map_old(self, path, mmap, files, crate=None):
         p = fwd(path, self.rewrites, files) if path else path
-        if crate and (p == "crate" or p.startswith("crate::")):  # `nexdb_column::=crate::m::`
+        if crate and (p == "crate" or p.startswith("crate::")):  # `rizzdb_column::=crate::m::`
             p = crate + p[len("crate"):]
         segs = p.split("::")
         for k in range(len(segs), 0, -1):

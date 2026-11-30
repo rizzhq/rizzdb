@@ -73,7 +73,7 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      volume rule, so the amortization bound of the previous bullet weakens; that is a known limit
      (about 300 000 runs).
    - Locally, with a release build, an install's median time with 2 000 runs in other tables is
-     at most 2 × its median with 10 runs (`nexdb-experiment manifest-install`, reported in a note;
+     at most 2 × its median with 10 runs (`rizzdb-experiment manifest-install`, reported in a note;
      today it is linear in the runs).
 2. **Format generation C** (decision 8; Phase 25b exit 11's pattern).
    - Manifest **v8** (`NXMAN\0\0\x08`): a snapshot frame in format 2's layout plus a salt,
@@ -124,7 +124,7 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      `horizons()` reads the clock for the read-write age limit (`accessors.rs:206-213`; finding
      L12). Fails before: the age rule freezes about 330 times at 1 s per commit and never at 1 ms.
    - **Deterministic gate, cost** (`l0_cost_per_flushed_byte`; round 1 H1, round 2 M1, L1, L2):
-     a picker simulation in `nexdb-lsm`. It uses run sizes only, no I/O, no tombstones, random
+     a picker simulation in `rizzdb-lsm`. It uses run sizes only, no I/O, no tombstones, random
      keys, `l0_trigger` 4, `l0_stop` 12, and runs one step to completion before the next flush.
      - **Inputs** (round 3 M4): each case runs until it has flushed **50 × `O`** bytes, so every
        case sees at least about 50 L0 → L1 merges whatever `f` is. Flush sizes `f ∈ {64 KiB,
@@ -132,7 +132,7 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
        stream (sizes uniform in `[f/3, 3f]`, **10 seeds**). The level-1 overlap `O` is **fixed**
        per case at 32, 40 and 48 MiB (level 1 between its target and target plus one L0 merge;
        L1 → L2 is not modelled).
-     - **The real picker** (round 3 M4): the simulation drives `nexdb-lsm`'s picker and level-0
+     - **The real picker** (round 3 M4): the simulation drives `rizzdb-lsm`'s picker and level-0
        rules on synthetic run metadata, not a model of them. The selection is re-run on that
        picker in item 26a/4, and the draft figures below do not decide it.
      - **Ratios:** `l0_overlap_ratio ∈ {1, 2, 4}`.
@@ -261,10 +261,10 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      `closed` and its acquisition of the gate (round 3 H1). Either the commit returns `Ok` and its
      frame precedes the seal, or it returns `Closed` and appends nothing, and the close always
      completes (`close_races_commit`, `close_races_task_entry`,
-     in `crates/nexdb-txn/src/close_loom.rs`, so the definition of done's `loom` filter runs it;
+     in `crates/rizzdb-txn/src/close_loom.rs`, so the definition of done's `loom` filter runs it;
      finding L7).
    - The borrowed API (`Engine::begin` → `Txn<'_>`) is unchanged: no existing call site changes
-     outside `nexdb-txn`'s own `txn.rs` and `accessors.rs`.
+     outside `rizzdb-txn`'s own `txn.rs` and `accessors.rs`.
    - Targeted stress: 1 000 iterations of 8 writers and a close, one writer held in a write
      stall (`close_stress`): no commit acknowledged before the close is lost on reopen, nothing is
      appended after the seal, and no run or manifest edit is written after it (the storage gate
@@ -274,7 +274,7 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
      in another directory: a hard link where `StdVfs` can make one (same file system, `len` the
      whole file), otherwise a synced copy. A link that fails with `EXDEV`, `EPERM` or `ENOTSUP`
      falls back to a copy.
-   - The `Vfs` contract test (`crates/nexdb-log/tests/vfs_contract.rs`) gains export cases on
+   - The `Vfs` contract test (`crates/rizzdb-log/tests/vfs_contract.rs`) gains export cases on
      both implementations: content, the durability of the copied bytes, a pending directory
      entry until `dest.sync_dir()` (`SimVfs` crash), the link and the copy fallback (`StdVfs`).
    - `lock`, `exists`, `export` and `local_dir` are **required** methods (finding L6), so every
@@ -316,8 +316,8 @@ plus the named targeted test; "GCP" means the run plan of [Measurement](#measure
    ≤ 1.1 ×; `recovery-lsm` time ≤ 1.1 ×; no write stall in any run. A miss on an untouched path
    is checked against a control run before it is read as a regression (Phase 25's rule).
 10. **Correctness.**
-    - The full definition of done passes at every item, with loom, `NEXDB_LSM_TINY=1` and
-      `NEXDB_STORAGE=column`.
+    - The full definition of done passes at every item, with loom, `RIZZDB_LSM_TINY=1` and
+      `RIZZDB_STORAGE=column`.
     - Crash campaigns, local `release-checked`: **600 runs** after item 26a/3 (the edit log),
       **300** after 26a/4 (the policy) and **300** after 26b/5 (backup in the loop).
     - The targeted stress loops of exits 5, 6 and 8. **No "N consecutive full workspace runs"
@@ -374,7 +374,7 @@ the latency harness's `--commits` stop and per-source byte lines, the `manifest-
 
 ### Types and interfaces
 
-#### Manifest edits (`crates/nexdb-log/src/manifest.rs`; item 26a/2)
+#### Manifest edits (`crates/rizzdb-log/src/manifest.rs`; item 26a/2)
 
 ```rust
 /// One atomic change of the manifest: every op applies, or the record is not installed.
@@ -409,7 +409,7 @@ pub enum EditOp {
   ops instead of building `next`. A table missing from the capture but present in the manifest
   gets `RemoveTable`, as the full replacement implies today.
 
-#### Checkpointer (`crates/nexdb-log/src/checkpoint.rs`; items 26a/2–3)
+#### Checkpointer (`crates/rizzdb-log/src/checkpoint.rs`; items 26a/2–3)
 
 ```rust
 impl Checkpointer {
@@ -455,7 +455,7 @@ pub struct FileHold { /* id, the held ManifestV2, its min_replay_from */ }
 - The tolerant remove (`checkpoint.rs:280-292`) asks `Vfs::exists(name)` after a failed remove,
   instead of listing the directory (finding L3).
 
-#### Change-driven policy (`crates/nexdb-txn/src/storage.rs`, `crates/nexdb-lsm/src/compact.rs`; item 26a/4)
+#### Change-driven policy (`crates/rizzdb-txn/src/storage.rs`, `crates/rizzdb-lsm/src/compact.rs`; item 26a/4)
 
 ```rust
 pub struct LsmConfig {
@@ -469,10 +469,10 @@ pub struct LsmConfig {
 ```
 
 `StorageView` gains `active_wal_from: Option<u64>`, the WAL append counter
-(`Durable::appended_counter`, `crates/nexdb-log/src/lib.rs:226`) at the active memtable's first
+(`Durable::appended_counter`, `crates/rizzdb-log/src/lib.rs:226`) at the active memtable's first
 entry.
 
-#### Vfs (`crates/nexdb-log/src/vfs.rs`; items 26a/1, 26b/2)
+#### Vfs (`crates/rizzdb-log/src/vfs.rs`; items 26a/1, 26b/2)
 
 ```rust
 pub trait Vfs: Send + Sync {
@@ -512,7 +512,7 @@ pub enum Exported { Linked, Copied { bytes: u64 } }
     `try_lock`. On Linux NFS, `flock` is emulated with POSIX locks, which do not exclude within
     one process; the set restores that.
   - **Fork and exec:** Rust opens files with `O_CLOEXEC`, so the lock is not passed through
-    `exec`. A `fork` without `exec` shares the open file description and the lock; NexDB never
+    `exec`. A `fork` without `exec` shares the open file description and the lock; RizzDB never
     forks, and the ADR names it as a limit.
 - **`SimVfs::lock`**: a `locked` flag in the shared `Inner` (`sim.rs:262-283`), behind the
   `SimVfs` handle (`sim.rs:354-358`). Clones of one
@@ -525,7 +525,7 @@ pub enum Exported { Linked, Copied { bytes: u64 } }
   is a caller bug), creates the destination with that content already durable, and leaves its
   directory entry pending until `dest.sync_dir()`. It always reports `Copied` (decision 10).
 
-#### Sessions (`crates/nexdb-txn/src/txn.rs`, `accessors.rs`, `lib.rs`; item 26b/1)
+#### Sessions (`crates/rizzdb-txn/src/txn.rs`, `accessors.rs`, `lib.rs`; item 26b/1)
 
 ```rust
 /// How a transaction reaches the engine: borrowed (`Engine::begin`) or shared (`Session`).
@@ -550,7 +550,7 @@ impl Session {
 }
 ```
 
-- New errors in `nexdb-core`: `Error::DatabaseLocked { message }` and `Error::Closed`.
+- New errors in `rizzdb-core`: `Error::DatabaseLocked { message }` and `Error::Closed`.
 - `EngineInner` gains `closed: AtomicBool` and `dir_lock: Box<dyn VfsLock>`, dropped last.
 - `closed` is read at commit entry, in the write-stall loop (`storage.rs:700-774`) before each
   help step, inside the commit section, at the start of every storage and checkpoint step, and
@@ -561,7 +561,7 @@ impl Session {
 - ADR 0017's pin age limits apply to owned transactions unchanged: a client that keeps one open
   gets `SnapshotTooOld` like any old pin.
 
-#### Backup (`crates/nexdb-txn/src/backup.rs`, new; item 26b/3)
+#### Backup (`crates/rizzdb-txn/src/backup.rs`, new; item 26b/3)
 
 ```rust
 #[derive(Clone, Copy, Debug, Default)]
@@ -687,7 +687,7 @@ Under the manifest mutex, as today:
 LevelDB's `VersionSet::LogAndApply` (`refs/leveldb/db/version_set.cc:777-859`) is the model:
 one descriptor log per manifest, a snapshot when a new one is opened, one record per edit
 synced before the version is installed. LevelDB names the current file through `CURRENT`
-(`db/filename.cc:123-139`); NexDB keeps ADR 0012's "highest valid number" instead, which needs
+(`db/filename.cc:123-139`); RizzDB keeps ADR 0012's "highest valid number" instead, which needs
 no extra file.
 
 #### Recovery of a manifest (item 26a/2)
@@ -910,7 +910,7 @@ ahead of the WAL and break the recovered prefix (README invariant 2).
    (`prefers_preallocation` is false, `vfs.rs:53-58`). The seal then creates its segment inside
    the section, as any rollover without a spare does; exit 8's hold measurement includes that
    case. Then, in the commit section, `Durable::seal_wal`
-   (`crates/nexdb-log/src/lib.rs:177`, calling `WalWriter::seal`, `wal.rs:1170-1188`) syncs the
+   (`crates/rizzdb-log/src/lib.rs:177`, calling `WalWriter::seal`, `wal.rs:1170-1188`) syncs the
    current segment and starts the next one (`next_segment`, `wal.rs:1251-1290`).
    - **Real cost:** the data sync, the spare's rename, its header sync and a directory sync: three
      syncs and a rename inside the section. Without a spare (preallocation off, or the spare
@@ -937,7 +937,7 @@ ahead of the WAL and break the recovered prefix (README invariant 2).
 Restore is `Engine::open(dest)`: recovery replays `(M.min_replay_from, T]` from the copied
 segments, which end cleanly at `T`. RocksDB's checkpoint (`utilities/checkpoint/checkpoint_impl.cc`)
 is the model: file deletions disabled (`:480`), immutable files linked, others copied
-(`:733-742`), the result renamed into place (`:552`). NexDB disables deletions only for the held
+(`:733-742`), the result renamed into place (`:552`). RizzDB disables deletions only for the held
 files, and writes the manifest last instead of renaming a staging directory, because the `Vfs`
 has no directories.
 
@@ -1024,9 +1024,9 @@ Read for this draft:
     version is installed; `ReuseManifest` (`:994-1023`) appends to the old log only below a size
     limit.
   - `db/filename.cc:123-139`, `SetCurrentFile`: `CURRENT` written through a temporary file and
-    a rename. NexDB keeps "highest valid number" instead.
+    a rename. RizzDB keeps "highest valid number" instead.
   - `db/db_impl.cc:225-245`, `RemoveObsoleteFiles`: the live set is `pending_outputs_` plus every
-    live version's files, but it lists the directory each time (`GetChildren`), which NexDB's
+    live version's files, but it lists the directory each time (`GetChildren`), which RizzDB's
     cleanup stops doing.
   - `util/env_posix.cc:469-475` (`fcntl(F_SETLK)`), `:499` (`PosixLockTable`, the process-wide
     set) and `:656` (`LockFile`): `fcntl` locks do not conflict within one process.
@@ -1048,7 +1048,7 @@ Cited from general knowledge, not in the local `refs/`; the reviewer should chec
   is why `StdVfs` adds the process-wide set.
 - **SQLite** `os_unix.c` (the comment on POSIX advisory locks being released by any `close` of
   the file in the process) and the online backup API (`sqlite3_backup_step`, which copies pages
-  and restarts when the source changes). NexDB's backup needs no restart, because its files are
+  and restarts when the source changes). RizzDB's backup needs no restart, because its files are
   immutable and the hold keeps them.
 - `flock(2)`: locks belong to the open file description; Rust's `File::try_lock` uses it on
   Unix.
@@ -1061,7 +1061,7 @@ parent commit (Phase 24's retro).
 - **Exit 1 (26a/2–3):** `installs_and_cleanups_list_nothing` (fails before);
   `failed_roll_then_install` (round 2 M4);
   `flush_edit_bytes_ignore_other_runs` (fails before); `manifest_bytes_are_amortized` (property,
-  seeds via `NEXDB_SEED`); `rolls_at_volume` (the rule's boundary, and a roll after open and
+  seeds via `RIZZDB_SEED`); `rolls_at_volume` (the rule's boundary, and a roll after open and
   after a failure); `failed_append_closes_the_log` (`SimVfs::fail_syncs_matching("MANIFEST-")`:
   the edit's files are stranded, deletions are suspended, the next install rolls, a crash then
   recovers either state); `retire_by_edit` (a compaction's inputs are retired from the
@@ -1222,7 +1222,7 @@ Resolved by agent judgment under the P2 delegation; the open question is listed 
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`NEXDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Reviewed (notes 1–5, 9) | `fedd290` |
+| 26a/0 | Bench pre: the latency harness's `--commits N` stop, `--checkpoint-commits N` and `--gc-commits N` with their counts reported (M1), per-source byte lines (WAL, flush, merge by kind, `.sys`, `.idx`, manifest), L0 runs and bytes over time; `lsm-reads --unsettled` (M4); `CheckedVfs` `lists` counter (counted, not yet asserted); `manifest-install` command; suites `ops-pre` and `ops` (without `backup-*`); open run handles reported; `p26-pre-1` | Lines present on today's engine; a dry run of the suites (`RIZZDB_SUITE_DRY=1`); `p26-pre-1` in a note | Phase 25b closed | Reviewed (notes 1–5, 9) | `fedd290` |
 | 26a/1 | Directory lock: `Vfs::lock` and `Vfs::exists` (required), `StdVfs` `flock` plus the process-wide set, `SimVfs` flag, `CheckedVfs` and test wrappers forward; taken first in `create`/`open`; `DatabaseLocked`; `LOCK` skipped by bootstrap and cleanup | Exit 5's tests; the rewired tests in a note; DoD | 26a/0 | Reviewed (notes 6–8) | |
 | 26a/2 | **deep** Manifest v8: snapshot frame with salt, `ManifestEdit`/`EditOp` and their codec, apply semantics pinned (M8), recovery's read (tail, hole check, invalid edit, invalid snapshot), the size cap, generation C and fixtures (≈ 200 mechanical) | Exit 2's tests but `cleanup_removes_manifests_first`; encoding and apply goldens; DoD | 26a/1 | Reviewed (notes 10–15) | `2bd687a` |
 | 26a/3 | **deep** `install_edit`: validation by the referenced-file index and `open_read` lengths, append or roll, failure rules, manifest counter, cleanup without listing and in the new order (manifests first, M9; retired `(id, kind)`; the WAL's segment list; `exists` in the tolerant remove), holds' data structure (no user yet); callers converted (checkpoint capture, LSM installs, lease, retire by outcome); crash loop's install hook on edits; **the cut checkpoint**; **600-run crash campaign** | Exit 1's tests (the `lists` counter now asserted); campaign passes; projected total in a note | 26a/2 | Reviewed (notes 16–25) | `18aa2d3`, the review fix of 26a/2–3 |
@@ -1319,7 +1319,7 @@ model, the backup's hold, and the crash campaigns.
 - The open-fd bound (row 33(d)) is unchanged.
 - Above a 32 MiB manifest snapshot (about 300 000 runs), the 64 MiB file cap rolls more often
   than the volume rule, and manifest bytes per install rise toward a snapshot per roll.
-- A `fork` without `exec` would share the directory lock with the child; NexDB never forks.
+- A `fork` without `exec` would share the directory lock with the child; RizzDB never forks.
 - Below 64 KiB, flush cost grows with `log(O / f)`, and adversarial flush-size streams cost about
   `log2(O / f)` rewrites per byte (≈ 9–10 at 64 KiB).
 - A database reopened more often than every `checkpoint_wal_bytes` of WAL never idles a tree, so
@@ -1381,7 +1381,7 @@ model, the backup's hold, and the crash campaigns.
 
 Clarifications made during implementation (added by implementation commits).
 
-1. **Item 26a/0, the latency harness** (`crates/nexdb-bench/src/experiments.rs`).
+1. **Item 26a/0, the latency harness** (`crates/rizzdb-bench/src/experiments.rs`).
    - `--commits N` ends the window after exactly `N` committed write transactions: a writer
      reserves a slot before it begins one and refunds it when the transaction commits nothing
      (its key was deleted), so neither writer overshoots. `--seconds` is ignored then.
@@ -1414,7 +1414,7 @@ Clarifications made during implementation (added by implementation commits).
    the updates are read from whatever runs the storage tasks wrote and from the replayed WAL.
    It runs the LSM and the column-primary tables only (the reference table has no level 0); the
    reports' run names end in ` unsettled`. Locally at 1 M rows (release) it took 2 min 9 s.
-3. **Item 26a/0, `manifest-install`** (`crates/nexdb-bench/src/manifest_install.rs`). Each case
+3. **Item 26a/0, `manifest-install`** (`crates/rizzdb-bench/src/manifest_install.rs`). Each case
    is a fresh engine on `SimVfs` with no executor. The other runs come from one-row flushes of
    `max(1, runs / 20)` other LSM tables, at most ten per tree (below `l0_stop`); then a target
    table's one-row `lsm_flush` (its run's write and install) is timed `--installs` times (200),
@@ -1448,9 +1448,9 @@ Clarifications made during implementation (added by implementation commits).
 8. **Item 26a/1, rewired tests: none.** The whole workspace passed with the lock in place
    (1 235 tests): no test kept two engines open on one directory; the crash loops and the
    recovery tests open `crash()`'d instances, which are unlocked. The exit-5 tests are in
-   `crates/nexdb-txn/tests/dir_lock.rs` (`second_open_is_locked`, `child_process_open_is_locked`,
+   `crates/rizzdb-txn/tests/dir_lock.rs` (`second_open_is_locked`, `child_process_open_is_locked`,
    `crash_releases_the_lock`, `lock_file_survives_bootstrap_and_cleanup`,
-   `open_race_has_one_winner`), `nexdb-log`'s `holds_data_ignores_lock` (bootstrap leftovers and a
+   `open_race_has_one_winner`), `rizzdb-log`'s `holds_data_ignores_lock` (bootstrap leftovers and a
    cleanup beside `LOCK`), and the unit tests of both `Vfs` locks.
 
 9. **Coordinator's decisions after item 26a/0–1** (2026-11-22).
@@ -1465,7 +1465,7 @@ Clarifications made during implementation (added by implementation commits).
      no bytes on the measured paths).
 10. **Item 26a/2, the snapshot frame's end.** Format 2's body has no length field, so recovery
     finds the snapshot's end from its framing (`entry_count`, then each entry's `body_len`) and
-    checks the CRC there (`snapshot_frame_len`, `crates/nexdb-log/src/manifest.rs`). A framing
+    checks the CRC there (`snapshot_frame_len`, `crates/rizzdb-log/src/manifest.rs`). A framing
     that runs past the file is a torn snapshot, and so is a framing that ends at the wrong place
     (an `entry_count` one too small puts the CRC check on an entry's bytes). Format 7's rule "bytes
     after the last entry" is gone: edit frames follow the snapshot. The fixed part grows by the
@@ -1483,7 +1483,7 @@ Clarifications made during implementation (added by implementation commits).
     - **Confirmed by the coordinator** (2026-11-22): a file above 64 MiB is
       `CheckpointCorrupted`, because the writer never produces one (L11 rolls first); `create`
       over a corrupted manifest says `DatabaseExists`, because it never deletes data.
-12. **Item 26a/2, the edit payload's encoding** (`crates/nexdb-log/src/manifest/edit.rs`, module
+12. **Item 26a/2, the edit payload's encoding** (`crates/rizzdb-log/src/manifest/edit.rs`, module
     documentation; goldens in `edit_op_goldens` and `edit_frame_golden`).
     - Tree kinds are `1` rows, `2` keys, `3` index plus its id. Levels are one byte (a level
       above 255 is written as 255, which the apply rules refuse anyway).
@@ -1526,7 +1526,7 @@ Clarifications made during implementation (added by implementation commits).
       (`Vfs::random_u64`). On `SimVfs` this draws one more value per manifest from the seeded
       random stream, so a seeded run's WAL salts differ from before.
     - `ManifestV2::encode` takes the salt.
-    - New fixture helpers in `nexdb_log::testing`: `rewrite_manifest_format` (a snapshot-only
+    - New fixture helpers in `rizzdb_log::testing`: `rewrite_manifest_format` (a snapshot-only
       file to an older layout without the salt, or a newer format byte) and
       `append_manifest_edit`.
     - Tests changed:
@@ -1534,16 +1534,16 @@ Clarifications made during implementation (added by implementation commits).
       - `newest_valid_manifest_spans_both_formats` expects corruption for its broken snapshot.
       - `manifest_v8_is_refused` became `newer_manifest_is_refused` (formats 9 and 255).
     - Exit 2's tests:
-      - in `nexdb-log`'s `manifest/edit_tests.rs`: `torn_snapshot_falls_back`,
+      - in `rizzdb-log`'s `manifest/edit_tests.rs`: `torn_snapshot_falls_back`,
         `torn_last_edit_is_dropped`, `edit_after_tear_is_corruption`,
         `invalid_edit_is_corruption`, `invalid_snapshot_is_corruption`,
         `final_manifest_breaks_a_rule_is_corruption`, `unknown_op_is_unsupported`,
         `edit_decode_classifies_failures`, `edits_after_the_snapshot_are_applied`, the golden
         encodings and `edit_apply_goldens_*`, one per op;
-      - in `nexdb-txn`'s `tests/recovery_v2.rs`: `v7_manifest_is_refused`,
+      - in `rizzdb-txn`'s `tests/recovery_v2.rs`: `v7_manifest_is_refused`,
         `newer_manifest_is_refused`, `appended_edits_are_recovered` and
         `invalid_edit_refuses_open_and_deletes_nothing`, the last on every storage.
-16. **Item 26a/3, the install** (`Checkpointer::install_edit`, `crates/nexdb-log/src/checkpoint.rs`).
+16. **Item 26a/3, the install** (`Checkpointer::install_edit`, `crates/rizzdb-log/src/checkpoint.rs`).
     - The edit is applied to the current manifest in place (`ManifestEdit::apply_undoable`,
       O(touched entries)) and undone if a check fails. The checks compare the touched parts'
       files before and after with the referenced-file index. A new file is checked with
@@ -1611,14 +1611,14 @@ Clarifications made during implementation (added by implementation commits).
       and without preallocation.
 22. **Item 26a/3, tests.**
     - Exit 1's tests:
-      - in `nexdb-log`'s `checkpoint/edit_log_tests.rs`: `failed_roll_then_install`,
+      - in `rizzdb-log`'s `checkpoint/edit_log_tests.rs`: `failed_roll_then_install`,
         `failed_append_closes_the_log`, `rolls_at_volume`, `manifest_bytes_are_amortized` (24
         seeds), `retire_by_edit`, `cleanup_removes_manifests_first` (exit 2), and
         `a_hold_defers_deletion_until_dropped`, `an_install_appends_one_synced_frame`,
         `install_edit_checks_its_files`, `a_frame_past_the_size_cap_rolls`. The failed-roll and
         failed-append tests also assert that the error paths list nothing (`Vfs::exists`
         answers);
-      - in `nexdb-txn`'s `tests/manifest_log.rs`: `installs_and_cleanups_list_nothing` (row and
+      - in `rizzdb-txn`'s `tests/manifest_log.rs`: `installs_and_cleanups_list_nothing` (row and
         column-primary tables, tiny settings, after create and after open) and
         `flush_edit_bytes_ignore_other_runs` (219 bytes with 10 or 2 000 other runs).
     - The "fails before" check is by note 3's figures: on the parent commit an install listed
@@ -1666,7 +1666,7 @@ Clarifications made during implementation (added by implementation commits).
     not cut (the `manifest-install` command already exists). Projected ≈ 15 070; no further
     cuts.
 
-27. **Item 26a/4, the pre-registered selection** (`crates/nexdb-lsm/tests/l0_policy.rs`,
+27. **Item 26a/4, the pre-registered selection** (`crates/rizzdb-lsm/tests/l0_policy.rs`,
     `l0_cost_per_flushed_byte`; exit 3's protocol as written: 9 flush sizes × uniform and varying
     streams × 10 seeds × `O` of 32, 40 and 48 MiB, each case to `50 × O` flushed bytes, ratios 1, 2
     and 4). "MB" in the flush sizes is read as MiB. The uniform streams are deterministic, so their
@@ -1674,7 +1674,7 @@ Clarifications made during implementation (added by implementation commits).
     - **Maxima over every gated case and seed:** ratio 1 **7.754** (64 KiB varying, `O` 48 MiB),
       ratio 2 **7.369** (64 KiB uniform, `O` 40 MiB), ratio 4 **8.698** (64 KiB uniform, `O`
       48 MiB). The lowest is ratio 2's; ratio 1 is 5.2 % above it, outside the 5 % tie, so the
-      default is **2** (`nexdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`, `LsmConfig::l0_overlap_ratio`).
+      default is **2** (`rizzdb_lsm::compact::DEFAULT_L0_OVERLAP_RATIO`, `LsmConfig::l0_overlap_ratio`).
       Its maximum is at most 8: the gate passes.
     - Medians and maxima per case, ratio 2: 64 KiB 6.2–7.4, 256 KiB 4.6–5.9, 1 MiB 3.5–4.4,
       4 MiB 2.2–3.3, 16 MiB 1.3–1.7. The test prints the whole table.
@@ -1737,7 +1737,7 @@ Clarifications made during implementation (added by implementation commits).
       idle without a cost limit (`TreeActivity::IDLE`: tests and tools without WAL).
       `Picker::intra_l0` builds an intra-L0 plan for a given range (the picker's, and tests').
 33. **Item 26a/4, tests.**
-    - In `nexdb-lsm`'s `tests/l0_policy.rs`: `l0_cost_per_flushed_byte`, `tiered_group_selection`,
+    - In `rizzdb-lsm`'s `tests/l0_policy.rs`: `l0_cost_per_flushed_byte`, `tiered_group_selection`,
       `l0_cap_merges_cheapest_pair`.
     - In `tests/tree.rs`: `l0_score_zero_without_group`, `intra_l0_output_is_one_run`,
       `intra_l0_merge_keeps_versions` (a property: a random contiguous group of random level-0
@@ -1751,7 +1751,7 @@ Clarifications made during implementation (added by implementation commits).
       `deep_trees_read_equal_the_model_and_settle` runs 250–460 operations instead of 150–360:
       under the new rules level 0 holds more back, and the old length reached depth 3 in only
       12–24 of 32 cases (its gate is 16); the longer histories give 19–29 (24 runs).
-    - In `nexdb-txn`'s `tests/storage_policy.rs` (row and column-primary tables where the spec
+    - In `rizzdb-txn`'s `tests/storage_policy.rs` (row and column-primary tables where the spec
       names both): `storage_bytes_ignore_the_clock`, `deleted_table_reclaims_when_idle`,
       `push_downs_are_not_per_flush`, `trickle_table_is_not_idle` (1.05 C and 2.1 C),
       `idle_mark_ignores_other_trees_flushes`, `delete_heavy_l0_terminates`; in
@@ -1770,7 +1770,7 @@ Clarifications made during implementation (added by implementation commits).
       `level_zero_without_overlap_goes_down_under_traffic` (note 29);
       `a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs` and
       `a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collected` gain a
-      level-1 run under level 0's hull; `nexdb-txn`'s
+      level-1 run under level 0's hull; `rizzdb-txn`'s
       `no_level_zero_push_down_while_the_tree_has_traffic` drives the WAL counter and expects
       the byte rule's merge, then an idle push-down; `a_gc_compaction_crashed_at_every_operation`
       first moves the table's rows into level 1, so its level-0 run is rewritten in place.
@@ -1816,7 +1816,7 @@ Clarifications made during implementation (added by implementation commits).
     - The 300-run crash campaign after the fix (seeds 1150–1199, the same matrix as note 35):
       300 passed, 0 failed.
 
-38. **Item 26b/1, the close's state** (`crates/nexdb-txn/src/close.rs`). `EngineInner::close` is
+38. **Item 26b/1, the close's state** (`crates/rizzdb-txn/src/close.rs`). `EngineInner::close` is
     a `CloseState`: the `closed` flag and the storage gate (a `crate::sync::RwLock<()>`, so the
     loom models drive the real code) together, instead of a bare `closed: AtomicBool` beside a
     separate lock. `CloseState::enter` is the entry point's acquisition: it reads `closed`, at
@@ -1842,7 +1842,7 @@ Clarifications made during implementation (added by implementation commits).
     `maintain_storage_for`, `checkpoint`, `checkpoint_flushing`, `lsm_freeze`, `lsm_flush`,
     `lsm_compact`, `lsm_compact_all`, `lsm_drain_level0`. Every task reaches the gate through
     its step function, so no task closure changed. No existing test took an entry point under
-    an engine lock (the rank checker would have panicked): the 617 `nexdb-txn` tests passed
+    an engine lock (the rank checker would have panicked): the 617 `rizzdb-txn` tests passed
     unchanged with the gate in place.
 40. **Item 26b/1, the committer's three checks** (`Txn::commit_traced`, `admit_storage`).
     - Point 1 is the first statement of `commit_traced`, before the read-only and empty-write-set
@@ -1876,11 +1876,11 @@ Clarifications made during implementation (added by implementation commits).
       engine's state and its lock. `OwnedTxn` and `Session` are re-exported from the crate root;
       the compile-time assertions (`Session: Clone + Send + Sync + 'static`, `OwnedTxn: Send +
       'static`) are a `const` block in `accessors.rs`. Inside `txn.rs` the three
-      `let engine = self.engine` became `&*self.engine`; no call site outside `nexdb-txn`'s
+      `let engine = self.engine` became `&*self.engine`; no call site outside `rizzdb-txn`'s
       `txn.rs` and `accessors.rs` changed (exit 6), except the four `covered_or_wait` test calls
       of note 41.
 43. **Item 26b/1, tests.**
-    - In-crate (`crates/nexdb-txn/src/close_tests.rs`, so the tests read the engine's state
+    - In-crate (`crates/rizzdb-txn/src/close_tests.rs`, so the tests read the engine's state
       after the close through the session): `commits_after_close_are_refused`,
       `lock_held_until_last_session`, `stalled_commit_after_close_is_refused` (no executor, help
       flushes failing on run syncs, a `SimClock` backoff; after the close the faults are cleared
@@ -1897,7 +1897,7 @@ Clarifications made during implementation (added by implementation commits).
       it holds the gate, drops the engine on another thread (the barrier waits), and then flushes
       a memtable an apply freeze took at a not yet durable `Async` commit; `durable_ts` reaches
       the frozen commits before the install, and the crash after the close recovers them.
-    - Integration (`crates/nexdb-txn/tests/sessions.rs`): `owned_txns_cross_threads` (four
+    - Integration (`crates/rizzdb-txn/tests/sessions.rs`): `owned_txns_cross_threads` (four
       writers' transactions begun on the test thread and committed in `std::thread::spawn`
       threads, one handed between two threads, a read-only one reading its snapshot on another
       thread; the file carries `#[allow(clippy::disallowed_methods)]` with the reason) and
@@ -1908,7 +1908,7 @@ Clarifications made during implementation (added by implementation commits).
       after 0–2 ms. Checked: no file created, removed or appended to after `Engine::drop`
       returned (nor at the last reference's drop), and after a crash exactly the acknowledged
       keys of each writer are there (a commit refused with `Closed` left nothing).
-    - Loom (`crates/nexdb-txn/src/close_loom.rs`): `close_races_commit` (entry check, a help step
+    - Loom (`crates/rizzdb-txn/src/close_loom.rs`): `close_races_commit` (entry check, a help step
       under the gate, the section check and the append, against the close and the seal) and
       `close_races_task_entry` (a two-step task against the close's flag, stop and join).
     - **"Fails before":** the tests do not compile on the parent commit (no `Session`). Instead
@@ -1921,14 +1921,14 @@ Clarifications made during implementation (added by implementation commits).
 44. **Item 26b/1, size and checks.** The item inserts 1 382 lines under `crates/` (66 deleted),
     against the estimate of 450 non-mechanical lines (≈ 1 170 inserted at the middle ratio 2.6):
     about 1 070 are tests and loom models, about 310 engine code and doc comments. The
-    definition of done passed in full (1 307 tests, also with `NEXDB_LSM_TINY=1` and
-    `NEXDB_STORAGE=column`; loom with both close models). The 300-run crash campaign
+    definition of done passed in full (1 307 tests, also with `RIZZDB_LSM_TINY=1` and
+    `RIZZDB_STORAGE=column`; loom with both close models). The 300-run crash campaign
     (`release-checked`, seeds 1200–1249 × reference, LSM and column-primary storage × 0 % and
     50 % `Async`, `--rows 300 --iterations 2`; fresh seeds after note 37's 1150–1199): 300
     passed, 0 failed.
-45. **Item 26b/2, the interface** (`crates/nexdb-log/src/vfs.rs`). `Vfs::export` and
+45. **Item 26b/2, the interface** (`crates/rizzdb-log/src/vfs.rs`). `Vfs::export` and
     `Vfs::local_dir` have the spec's signatures and no default; `ExportMode`, `Exported` and
-    `copy_export` are re-exported from `nexdb_log`'s root.
+    `copy_export` are re-exported from `rizzdb_log`'s root.
     - `copy_export(src, name, len, dest, to)` opens the source with `open_read`, checks that it
       has `len` bytes **before** it creates `to` (a short source creates nothing), copies in
       1 MiB chunks through `read_into` and `append`, then `sync`s the copy. It returns
@@ -1949,14 +1949,14 @@ Clarifications made during implementation (added by implementation commits).
       copy is durable at once and its entry pending until `dest.sync_dir()`, whatever wrapper
       `dest` is. Its `local_dir` is `None`.
 47. **Item 26b/2, wrappers.** All ten forward both methods to the wrapped `Vfs`: `CheckedVfs`;
-    in `nexdb-log` the test wrappers of `wal.rs` (`ScriptedRandom`), `checkpoint/edit_log_tests.rs`,
-    `checkpoint/v2_tests.rs` and `tests/vfs_contract.rs` (`Plain`); in `nexdb-txn`'s tests
+    in `rizzdb-log` the test wrappers of `wal.rs` (`ScriptedRandom`), `checkpoint/edit_log_tests.rs`,
+    `checkpoint/v2_tests.rs` and `tests/vfs_contract.rs` (`Plain`); in `rizzdb-txn`'s tests
     `lsm_storage.rs` (`FailRuns`), `lsm.rs` (`FailRemove`), `carry_forward.rs`, `checkpoint.rs`
     (`HookVfs`) and `persisted_recovery.rs` (`FailIndexReads`). `CheckedVfs` passes the export
     through its operation check as `export`, so an export inside the commit section is an
     engine bug like any other file operation there.
 48. **Item 26b/2, tests.**
-    - `export_contract` in `crates/nexdb-log/tests/vfs_contract.rs`, run on `SimVfs` → `SimVfs`
+    - `export_contract` in `crates/rizzdb-log/tests/vfs_contract.rs`, run on `SimVfs` → `SimVfs`
       and on `StdVfs` → another `StdVfs` directory: a 2.5 MB file (three copy chunks) in both
       modes, a prefix, an empty export, a missing source, a source shorter than `len` (nothing
       created), an existing destination name, the destination's listing, the source unchanged.
@@ -1975,7 +1975,7 @@ Clarifications made during implementation (added by implementation commits).
     against the estimate of 300 non-mechanical plus 80 mechanical lines; with links cut, about
     120 are the interface, `copy_export` and both implementations, about 130 the wrappers'
     forwarding, and about 220 tests. The definition of done passed in full (1 309 tests, also
-    with `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column`; loom). No engine path changed, so no
+    with `RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column`; loom). No engine path changed, so no
     crash campaign ran.
 50. **The review fixes of 26b/1–2** (Review log).
     - **The gate is per engine** (L1): the thread-local is a short list of
@@ -1990,13 +1990,13 @@ Clarifications made during implementation (added by implementation commits).
       segment, and leaves the rollover state alone; `dest`'s operations happen only inside that
       export, so they are covered by the one check (a `dest` that is itself a `CheckedVfs`
       checks its own).
-    - Checks: the definition of done passed (1 311 tests; loom; `NEXDB_STORAGE=column`). Under
-      `NEXDB_LSM_TINY=1` one timing test failed once,
+    - Checks: the definition of done passed (1 311 tests; loom; `RIZZDB_STORAGE=column`). Under
+      `RIZZDB_LSM_TINY=1` one timing test failed once,
       `eshop_paced_analytics_skips_above_its_capacity` (analytics latency p50 4.1 ms against a
       service p50 of 2.4 ms). It passed three times alone. Under synthetic load (every core
       busy) it failed both here and on `775033f`, so it is a timing assertion of the bench under
       load, not this change (row 37's process note).
-51. **Item 26b/3, the interface** (`crates/nexdb-txn/src/backup.rs`). `backup`, `BackupOptions`
+51. **Item 26b/3, the interface** (`crates/rizzdb-txn/src/backup.rs`). `backup`, `BackupOptions`
     and `BackupReport` are as specified; `backup` is a method of `EngineInner` (like every other
     engine operation), so `Engine::backup` reaches it through `Deref`. `copied_bytes` includes
     the manifest's bytes; `linked_bytes` is 0 (copy only, note 26). `held_retired_bytes` is the
@@ -2029,7 +2029,7 @@ Clarifications made during implementation (added by implementation commits).
       synced, then `dest.sync_dir()`. On an error every name the backup created (or began to)
       is removed, newest first, and `dest` synced, ignoring their errors; a halted or crashed
       `dest` keeps them, which is the interrupted backup of exit 8.
-53. **Item 26b/3, tests** (`crates/nexdb-txn/tests/backup.rs`).
+53. **Item 26b/3, tests** (`crates/rizzdb-txn/tests/backup.rs`).
     - `backup_equals_snapshot`: 50 seeds (`seed::for_each_seed`), one LSM row table and one
       column-primary table (`column_primary_tables`) with a bitmap and an ordered index, a
       `ThreadExecutor`, four writers on owned transactions (inserts, updates, deletes). The hook
@@ -2057,19 +2057,19 @@ Clarifications made during implementation (added by implementation commits).
       tests).
 54. **Item 26b/3, size.** The item inserts 838 lines under `crates/` (none deleted), against
     the estimate of 680 non-mechanical lines (≈ 1 770 inserted at the middle ratio 2.6): about
-    300 in `backup.rs` (half of them doc comments), 20 in `nexdb-log` and the engine's state,
+    300 in `backup.rs` (half of them doc comments), 20 in `rizzdb-log` and the engine's state,
     and about 520 tests. Copy-only (note 26) removed the link paths.
 55. **Item 26b/3, checks.** Definition of done: fmt, clippy, check-disallowed, doctests, loom and
-    the docs passed. The three nextest runs (plain, `NEXDB_LSM_TINY=1`, `NEXDB_STORAGE=column`)
+    the docs passed. The three nextest runs (plain, `RIZZDB_LSM_TINY=1`, `RIZZDB_STORAGE=column`)
     each passed 1 318 of 1 319 tests. Each failure was the same timing test as in note 50,
     `eshop_paced_analytics_skips_above_its_capacity`: the runs shared the 4-core machine with
     another session's workspace test run (load ≈ 11; each run took about 1.7 × as long). It
-    passed four times alone afterwards (three under `NEXDB_LSM_TINY=1`), and it fails under
+    passed four times alone afterwards (three under `RIZZDB_LSM_TINY=1`), and it fails under
     load on `775033f` too (note 50). The 300-run crash campaign (`release-checked`, seeds
     1250–1299 × reference, LSM and column-primary storage × 0 % and 50 % `Async`,
     `--rows 300 --iterations 2`) passed 300 of 300; the crash loop has no backup stream yet
     (item 26b/5).
-56. **Item 26b/4, the command** (`crates/nexdb-bench/src/backup.rs`; `nexdb-experiment backup
+56. **Item 26b/4, the command** (`crates/rizzdb-bench/src/backup.rs`; `rizzdb-experiment backup
     --dir D --dest E [--rows N] [--commit-rate R] [--backups K] [--copy]`, defaults 1 M rows,
     100 commits/s, 20 backups). The database is the latency run's `items` table on LSM storage
     with the category index, on `StdVfs` in `D`, loaded, settled and checkpointed; lock
@@ -2094,10 +2094,10 @@ Clarifications made during implementation (added by implementation commits).
     - **Suite `ops`** gains `backup-nvme` (`--dir /mnt/nvme/backup --dest /mnt/nvme/backup-dest
       --rows 1000000 --commit-rate 100 --backups 20 --copy`), and `run_cmd` removes
       `/mnt/nvme/backup*` after it. `backup-pd` is not added (cut-list item 2, note 26). The dry
-      run (`NEXDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh ops`) lists it last.
+      run (`RIZZDB_SUITE_DRY=1 bash scripts/bench/gce-startup.sh ops`) lists it last.
     - Test `backup_bench_restores_at_small_scale` (`tests/experiments.rs`; 2 000 rows, three
       backups at 200 commits/s, the restore check inside the run, only the last backup kept).
-57. **Item 26b/4, the seal's hold** (`crates/nexdb-txn/src/anatomy.rs`, measurement only).
+57. **Item 26b/4, the seal's hold** (`crates/rizzdb-txn/src/anatomy.rs`, measurement only).
     The commit-section anatomy gains a sixth kind, `SectionKind::Seal`, set by the backup's
     seal (`seal_for_backup`), which was labelled `Maintenance` like the installs it shares
     `maintenance_section` with. The command takes the anatomy window before each backup and
@@ -2125,7 +2125,7 @@ Clarifications made during implementation (added by implementation commits).
     180 non-mechanical lines (≈ 470 inserted at the middle ratio 2.6): 350 in the command's
     module (about a third doc comments and the report's lines), 40 in the test, 40 in `main`,
     the anatomy and the seal.
-60. **Item 26b/5, the backup stream** (`crates/nexdb-bench/src/crash.rs`,
+60. **Item 26b/5, the backup stream** (`crates/rizzdb-bench/src/crash.rs`,
     `crash_loop_durability`'s `backups`). On its own random stream (so the driver's other choices
     stay as they were), each round of the driver starts a backup with probability 0.01, if the
     engine is not poisoned and the source has not halted. The destination is a new `SimVfs`;
@@ -2152,7 +2152,7 @@ Clarifications made during implementation (added by implementation commits).
     the three async loops their lost `Async` suffix or torn group). Re-pinning six seeds
     would also take the stream's seals out of the async paths they pin. So
     `crash_loop_durability` takes `backups: bool`: the existing tests and `crash_loop_with`
-    pass `false` and keep their seeds, `nexdb-experiment crash` runs the stream unless
+    pass `false` and keep their seeds, `rizzdb-experiment crash` runs the stream unless
     `--no-backups` (so every campaign has it), and the new test
     `crash_loop_with_backup_stream` (LSM, half `Async`, 1 000 rows, 4 iterations; 44 s in debug)
     runs it on seed 10. That was the first of a `release-checked` search from 1 whose driver
@@ -2160,7 +2160,7 @@ Clarifications made during implementation (added by implementation commits).
     1 000 rows, only seed 10 had a source halt in a backup; of 1–30 at 300 rows, none had one.
     The source side is covered deterministically by `backup_crash_points` (note 62).
 62. **Item 26b/5, `backup_crash_points`** (`crash.rs`; test `backup_crash_points` in
-    `tests/crash_loop.rs`, on all three storages, seed 26 or `NEXDB_SEED`). It works like
+    `tests/crash_loop.rs`, on all three storages, seed 26 or `RIZZDB_SEED`). It works like
     `build_crash_points`. The fixture is 400 loaded `items` rows and a small table `bk`,
     checkpointed with flushes. Each run opens a crash of the fixture, commits four `bk` rows (a
     WAL tail after the replay point) and records the rows of both tables and `T`. Then it runs
@@ -2190,12 +2190,12 @@ Clarifications made during implementation (added by implementation commits).
     restore check, `backup_crash_points`), 60 in the tests.
 64. **Item 26b/5, checks, and a race in a 26b/1 test.** Definition of done before the commit:
     fmt, clippy, check-disallowed, nextest (1 326 tests), doctests, loom, the docs and
-    `NEXDB_LSM_TINY=1` passed. The `NEXDB_STORAGE=column` run failed one test,
+    `RIZZDB_LSM_TINY=1` passed. The `RIZZDB_STORAGE=column` run failed one test,
     `owned_txns_cross_threads` (`tests/sessions.rs`): a writer saw 60 rows in "the snapshot of
     its begin", not 10. **The test raced, not the engine:** each writer's transaction was begun
     inside the `map` that also spawned the previous writer's thread, so writer `w` could begin
     after writers below it had committed (60 = 10 + 2 × 25). It failed 1 in 300 runs alone on
-    both storages, and 1 in 600 with `nexdb-txn` at `89af2ce`, so it predates this item. The
+    both storages, and 1 in 600 with `rizzdb-txn` at `89af2ce`, so it predates this item. The
     fix begins all four transactions before the first thread starts (0 failures in 1 500
     runs); then the column run was repeated and passed.
 70. **Item 26a/4 follow-up, the explicit idle mark** (coordinator's analysis after the review;
@@ -2301,7 +2301,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review round 1 (M8, medium) | The edit log freezes `ComponentEdit::apply`'s semantics into the format (`manifest.rs:1229-1295`) | Apply rules are payload version 1's meaning (ADR 0036 decision 1), any change bumps the version; `edit_apply_goldens` pin results on fixed base entries |
 | spec | agent review round 1 (M9, medium) | A fallback to an older manifest could reach files cleanup removed (retired files go before manifests, `checkpoint.rs:695-761`) | Cleanup removes superseded manifests and syncs the directory before retired files and segments; a CRC-valid snapshot failing `decode_checked` is `CheckpointCorrupted`; tests `cleanup_removes_manifests_first`, `invalid_snapshot_is_corruption`; ADR 0036 decisions 4 and 6 |
 | spec | agent review round 1 (L1, low) | The cut formula fired about 19 % early (2.6 × baseline against a 3.1 × total) | Both sides at 2.6: `A ÷ 5 010 × 12 660` (recomputed after round 1's additions), threshold 15 000 |
-| spec | agent review round 1 (L2, low) | Citations: ADR 0036 "lists twice"; LevelDB's lock lines; `Durable::seal_wal`'s file; `sim.rs` lines; `appended_counter`'s crate | Fixed: one listing (`:504`) feeding both the number and the check; `PosixLockTable` `:499`, `LockFile` `:656`; `nexdb-log/src/lib.rs:177` and `wal.rs:1170`; `Inner` at `sim.rs:262-283`; `nexdb-log/src/lib.rs:226` |
+| spec | agent review round 1 (L2, low) | Citations: ADR 0036 "lists twice"; LevelDB's lock lines; `Durable::seal_wal`'s file; `sim.rs` lines; `appended_counter`'s crate | Fixed: one listing (`:504`) feeding both the number and the check; `PosixLockTable` `:499`, `LockFile` `:656`; `rizzdb-log/src/lib.rs:177` and `wal.rs:1170`; `Inner` at `sim.rs:262-283`; `rizzdb-log/src/lib.rs:226` |
 | spec | agent review round 1 (L3, low) | The tolerant remove lists on any remove error | `Vfs::exists` (required) replaces the listing; the `lists` gate now covers error paths |
 | spec | agent review round 1 (L4, low) | "2 000 runs in the database" was ambiguous | "in other tables" in both exit 1 gates |
 | spec | agent review round 1 (L5, low) | NFS emulates `flock` with POSIX locks (no same-process exclusion); fork and exec inheritance | A process-wide set of held lock paths as a backstop; `O_CLOEXEC` and fork stated; ADR 0038 decision 1 and consequences |
@@ -2345,12 +2345,12 @@ Clarifications made during implementation (added by implementation commits).
 | 26b/1–2 | deep review of 26b/1–2 (N2, note) | A forced index capture after the close returns `Closed`, also where it would have been `NotCovered` | Accepted by the coordinator as recorded in note 41; no change |
 | 26b/1–2 | deep review of 26b/1–2 (N3, note) | `CheckedVfs::export` checked only the source name: an export of a `wal-` name inside the commit section passed, and the check moved the rollover state | Every export inside the section is flagged, whatever its file, without touching the rollover state; `dest`'s operations happen only inside that flagged export; test `an_export_in_the_commit_section_is_an_engine_bug`; item 26b/3 exports outside the section; note 50 |
 | 26a/4 | coordinator analysis after the review (follow-up; GCP `lsm-reads --unsettled`) | An explicit `checkpoint_flushing` did not reclaim a quiet tree's tombstone-heavy level 0 as rule 4 and the known limit promise: it only froze and flushed (`checkpoint_capture.rs:92-100`), and its flushes reset the idle mark (`mark_flushed`), so `tree_activity` (`lsm.rs:2532-2540`) never allowed the push-down; two such runs per tree stayed after the settle (reads 1.2–1.7 ×, absent key 3.7 ×) | The explicit idle mark (note 70): set after the checkpoint on trees without traffic, cleared by the next flush, write or idle push-down; plain checkpoints do not mark. Tests `flushing_checkpoint_reclaims_a_quiet_tree` (fails before), `plain_checkpoint_does_not_mark_idle`, `explicit_idle_mark_expires_at_the_next_write_or_flush`; `lsm-reads --unsettled-updates N` reported (note 71) |
-| 26b/1 | coordinator, from the 26b/5 agent (test race) | `owned_txns_cross_threads` (`crates/nexdb-txn/tests/sessions.rs`) began each writer's transaction in the `map` that spawned the previous writer's thread, so a later writer could see earlier commits (≈ 1 in 300 runs) | All four transactions begin before any thread starts (`7ab6d5a`, note 64); 0 failures in 1 500 runs |
+| 26b/1 | coordinator, from the 26b/5 agent (test race) | `owned_txns_cross_threads` (`crates/rizzdb-txn/tests/sessions.rs`) began each writer's transaction in the `map` that spawned the previous writer's thread, so a later writer could see earlier commits (≈ 1 in 300 runs) | All four transactions begin before any thread starts (`7ab6d5a`, note 64); 0 failures in 1 500 runs |
 | 26b/3–5 | agent review of 26b/3–5 (1, low) | A failed backup's cleanup removed the manifest and the data files with one `sync_dir` at the end (`backup.rs:119-122`); a crash during it could keep the manifest's entry and lose the data files' (open: missing file, not `ManifestMissing`) | The last created name (the manifest, when it exists) is removed and synced first, then the rest; module doc updated |
 | 26b/3–5 | agent review of 26b/3–5 (2, low) | `dest`'s own entry in its parent directory is never synced | Documented in `backup.rs`'s module doc (the caller syncs the parent, as with `Engine::create`); no change to the API |
 | 26b/3–5 | agent review of 26b/3–5 (3–4, test gaps) | No crash test runs storage work during a backup (the crash config has no executor; `backup_crash_points`' hook only commits); no backup racing close; no crashed destination with preallocated segments; `backup_equals_snapshot` ignored its `Held` checkpoint's result | The checkpoint's result is now asserted (30 seeds pass). The rest is accepted for P2: the hold's deferral is covered by `backup_equals_snapshot` and `backup_hold_defers_deletion`, a deleted chosen segment fails the export; listed for the P2 review |
 | 26b/4 | agent review of 26b/3–5 (6, note) | The bench's restore check covers only the last backup's `ITEMS` rows at `T`, uncrashed | Accepted: the crash properties are the crash loop's and `backup_crash_points`' job; the bench measures cost |
-| 26b/6 | coordinator analysis of the post runs (bench race) | `settle_storage` (`crates/nexdb-bench/src/experiments.rs`) returned while a storage task held a push-down, so `lsm-reads` read a tree still changing (LSM point by key warm 1.682 ×) | `1422cae`: the settle finishes compactions; rerun `p26-reads-1..3` (note 74; row 43) |
+| 26b/6 | coordinator analysis of the post runs (bench race) | `settle_storage` (`crates/rizzdb-bench/src/experiments.rs`) returned while a storage task held a push-down, so `lsm-reads` read a tree still changing (LSM point by key warm 1.682 ×) | `1422cae`: the settle finishes compactions; rerun `p26-reads-1..3` (note 74; row 43) |
 | 26b/6 | coordinator analysis of the post runs (point read, commit p50) | `wa-eq-100`'s point read 1.261 × against a single pre run; paced commit p50 1.53 × | Second pre run `p26-pre-2`: the point read's rise is real, accepted for P2 with a P3 item; the commit p50 is VM spread (note 75; row 43) |
 
 ## Outcome

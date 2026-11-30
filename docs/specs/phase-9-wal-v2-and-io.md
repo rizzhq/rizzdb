@@ -97,7 +97,7 @@ today); an unknown `kind_version` is a decode error.
   are unchanged. A database that was written in format 1 continues in format 2 from its next
   segment (recovery always creates a fresh segment, Phase 1 step 4).
 
-### File interface (`nexdb-log::vfs`)
+### File interface (`rizzdb-log::vfs`)
 
 ```rust
 pub trait Vfs: Send + Sync {
@@ -134,7 +134,7 @@ pub trait VfsFile: Send {
 
 ### Process-kill test
 
-An integration test in `nexdb-txn` re-executes its own test binary as a child (an environment
+An integration test in `rizzdb-txn` re-executes its own test binary as a child (an environment
 variable selects the child role):
 
 - the parent re-executes the test binary with `--exact <test name>` and a role environment
@@ -151,7 +151,7 @@ variable selects the child role):
   started (plus the one consumed by `create_table`); the state equals the model replayed from
   the same seed up to `visible_ts`;
 - 20 iterations on **the same database**, each continuing where the previous one recovered;
-  all 20 required, total time capped at 120 s (reaching the cap fails); `NEXDB_SEED` reproduces the workload and delays, not the exact
+  all 20 required, total time capped at 120 s (reaching the cap fails); `RIZZDB_SEED` reproduces the workload and delays, not the exact
   kill point; the delay and `visible_ts` are logged;
 - Unix only (`#[cfg(unix)]`).
 
@@ -201,7 +201,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 ## Implementation notes
 
-- Item 1, decided by agent judgment (delegated 2026-11-02): `nexdb_model::seed::history_seeds`
+- Item 1, decided by agent judgment (delegated 2026-11-02): `rizzdb_model::seed::history_seeds`
   keeps `rand::random` for the random master seed under a local
   `#[allow(clippy::disallowed_methods)]`. It is test infrastructure, not engine code, and the
   seed is printed with every failure, so it does not weaken determinism; the lint still keeps
@@ -209,7 +209,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 - Item 1, decided by agent judgment (delegated 2026-11-02): `SimVfs`'s `random_u64` stream is
   ChaCha8 seeded with the same seed as the fault RNG on stream 1; after a crash it is
   re-derived from the crash seed the same way. The contract test lives in
-  `crates/nexdb-log/tests/vfs_contract.rs`. The segment header is still synced with `sync`
+  `crates/rizzdb-log/tests/vfs_contract.rs`. The segment header is still synced with `sync`
   (it creates the file); appends use `sync_data`.
 - Item 2a, decided by agent judgment (delegated 2026-11-02): the format 2 payload encoding
   (`kind_version` byte) lands with 2a, because the format 2 pre-filter reads it and 2a's writer
@@ -223,18 +223,18 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   `Durable::create` and by recovery) finds the previous salt by reading the header (`read_at`)
   of the newest earlier segment with a valid header; a format 1 predecessor has no salt to
   avoid. Because recovery recreates its empty segment with a fresh salt, the idempotency checks
-  in `nexdb-log`'s `recovery.rs` and `crash.rs` compare a header-only segment without its salt
+  in `rizzdb-log`'s `recovery.rs` and `crash.rs` compare a header-only segment without its salt
   and header CRC. The extra operations moved `SimVfs` halt points, so the Phase 7 CI crash
-  loop (`nexdb-bench/tests/crash_loop.rs`) uses seed 19 instead of 11 to keep covering both
+  loop (`rizzdb-bench/tests/crash_loop.rs`) uses seed 19 instead of 11 to keep covering both
   recovery outcomes.
 - Item 2b, decided by agent judgment (delegated 2026-11-02): the format 1 test writer is
   `write_format_1` in `wal.rs`'s tests, on top of the crate-private `encode_record_as(..,
   FORMAT_1)` (engine code only calls `encode_record`, which writes format 2). The "format 1
   after format 2" rule applies to segments `read_wal` reads; segments it skips as covered by the
   checkpoint are not opened, as before.
-- Item 2b: the 20-iteration crash loop (`nexdb-experiment crash`, seed 1) passed 20/20 after
+- Item 2b: the 20-iteration crash loop (`rizzdb-experiment crash`, seed 1) passed 20/20 after
   2b (17 recoveries at `A`, 3 at `A + 1`, 32 checkpoints).
-- Item 3, decided by agent judgment (delegated 2026-11-02): `crates/nexdb-txn/tests/
+- Item 3, decided by agent judgment (delegated 2026-11-02): `crates/rizzdb-txn/tests/
   process_kill.rs`. The workload is a function of the commit timestamp (the commit at `ts`
   upserts key `splitmix64(seed ^ ts) % 64` to value `ts`), so the child continues from any
   recovered `visible_ts` and the model at `visible_ts` is a replay of that function. "Commits

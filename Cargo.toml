@@ -6,17 +6,19 @@ members = ["crates/*", "tests/model", "tests/seed"]
 edition = "2024"
 rust-version = "1.99"
 publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rizzhq/rizzdb"
 
 [workspace.dependencies]
-nexdb-core = { path = "crates/nexdb-core" }
-nexdb-base = { path = "crates/nexdb-base" }
-nexdb-index = { path = "crates/nexdb-index" }
-nexdb-log = { path = "crates/nexdb-log" }
-nexdb-txn = { path = "crates/nexdb-txn" }
-nexdb-query = { path = "crates/nexdb-query" }
-nexdb-lsm = { path = "crates/nexdb-lsm" }
-nexdb-model = { path = "tests/model" }
-nexdb-seed = { path = "tests/seed" }
+rizzdb-core = { path = "crates/rizzdb-core" }
+rizzdb-base = { path = "crates/rizzdb-base" }
+rizzdb-index = { path = "crates/rizzdb-index" }
+rizzdb-log = { path = "crates/rizzdb-log" }
+rizzdb-txn = { path = "crates/rizzdb-txn" }
+rizzdb-query = { path = "crates/rizzdb-query" }
+rizzdb-lsm = { path = "crates/rizzdb-lsm" }
+rizzdb-model = { path = "tests/model" }
+rizzdb-seed = { path = "tests/seed" }
 crc32c = "0.6"
 thiserror = "2"
 serde_json = "1"
@@ -27,7 +29,7 @@ loom = "0.7"
 roaring = "0.10"
 
 [workspace.lints.rust]
-# ADR 0028: `deny`, so that `nexdb-bench`'s `peak` module alone can allow it
+# ADR 0028: `deny`, so that `rizzdb-bench`'s `peak` module alone can allow it
 # (`scripts/check-disallowed.sh` checks that no other file uses `unsafe`).
 unsafe_code = "deny"
 missing_docs = "warn"

@@ -58,7 +58,7 @@ log does not hold them. **[FLAGGED]**: the docs put the decision to the joint re
   at `max(H, T0)`; delta prune as a rewrite generation; a 4 B/row latest-value table; in-house
   `PMap` and `PBitmap`; swaps through a synchronous follower; `panic = "unwind"` required
   (documented); GC runs index prunes and rewrites inline; cancellation as a flag; loom models in
-  `nexdb-txn` — `specs/phase-11` OQ 1–16, 18–20.
+  `rizzdb-txn` — `specs/phase-11` OQ 1–16, 18–20.
 - [CRITERION] P1 exit criterion 3 narrowed: never `NotCovered` while `Attached` at or above
   the lower bound; after a disconnect, forced queries wait `reattach_wait` (100 ms) then return
   `NotCovered`; five failed rebuilds stop at `Failed` — OQ 17, ADR 0016 amendment 8.
@@ -96,7 +96,7 @@ log does not hold them. **[FLAGGED]**: the docs put the decision to the joint re
   — `specs/phase-13b` decision 10.
 - [CRITERION] Its 4× run covers LSM data without representations (Phase 14 repeats it with
   them) — `p1-plan.md`.
-- New crate `nexdb-lsm`; the memtables are the Phase 11 delta log and a key log; no
+- New crate `rizzdb-lsm`; the memtables are the Phase 11 delta log and a key log; no
   compression; per-block CRCs; in-house XXH64, Bloom filter and cache; LevelDB-scaled levels;
   fallible reads; write stalls before the section with help and a timeout; a capped retained
   log; size and age flushes; one storage task per table plus a checkpoint task by WAL volume;
@@ -113,7 +113,7 @@ log does not hold them. **[FLAGGED]**: the docs put the decision to the joint re
   rate (100 commits/s: 36.5×) and size (8.7× at 2 M rows) dependence left to Phase 17.
 - A stalled helper may run an engine checkpoint inside `commit()` (at most once per `l0_stop`
   flushes) — ADR 0014 amendment 12.
-- `NEXDB_LSM_TINY` only in debug builds; a dead checkpoint task's work goes to the storage
+- `RIZZDB_LSM_TINY` only in debug builds; a dead checkpoint task's work goes to the storage
   tasks; residual `Commit` maxima (2–17 ms) and an oversized reopen (160.6 MB above
   `budget + 64 MiB`) recorded as open findings.
 

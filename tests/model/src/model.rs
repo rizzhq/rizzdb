@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use nexdb_core::{
+use rizzdb_core::{
     CatalogVersion, ColumnId, ConflictTarget, Error, IndexColumn, IndexDef, IndexId, IndexKind,
     Key, KeyRange, Result, Row, RowId, Snapshot, TableDef, TableDefInput, TableId, Timestamp,
     Value,
@@ -207,7 +207,7 @@ impl Model {
     pub fn alter_table(
         &mut self,
         table: TableId,
-        change: &nexdb_core::SchemaChange,
+        change: &rizzdb_core::SchemaChange,
     ) -> Result<Timestamp> {
         let latest = self.latest_catalog_version();
         let commit_ts = self.visible_ts.next();
@@ -1048,7 +1048,7 @@ fn in_key_order(def: &TableDef, rows: Vec<(RowId, Row)>, range: &KeyRange) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::{ColumnDef, ColumnId, DataType};
+    use rizzdb_core::{ColumnDef, ColumnId, DataType};
 
     fn kv() -> TableDefInput {
         TableDefInput {

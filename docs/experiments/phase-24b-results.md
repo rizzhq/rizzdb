@@ -286,7 +286,7 @@ Phase 24b does not touch these paths; the differences are within the runs' sprea
 ## Correctness (exit 7)
 
 The full definition of done passed for every item and review round, including loom and
-`NEXDB_LSM_TINY`. The last one ran on `2574915`, the measured commit (spec, Implementation
+`RIZZDB_LSM_TINY`. The last one ran on `2574915`, the measured commit (spec, Implementation
 notes). It includes:
 
 - the model differential with the `lines` facet index (`sku` and four banded positions of

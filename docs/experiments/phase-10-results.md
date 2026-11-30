@@ -6,7 +6,7 @@ is an overlay; other agents may have run builds on the same machine. Release pro
 
 ## Latency run (exit criterion 10)
 
-`nexdb-experiment latency --seconds 60 --lock-stats 1`: `SimVfs`, 1 M rows, 2 writers paced at
+`rizzdb-experiment latency --seconds 60 --lock-stats 1`: `SimVfs`, 1 M rows, 2 writers paced at
 1 000 commits/s in total (single-row inserts, updates and deletes), 2 read-only readers (point
 reads, forced index facet counts, forced column aggregates), background maintenance (one task
 per representation), GC every 100 ms, compaction and checkpoint every 10 s, shadow validator
@@ -92,7 +92,7 @@ clones.
 
 ## Lock-statistics overhead (Phase 8 open item)
 
-`nexdb-experiment latency --commit-rate 1000000 --seconds 10` (saturated), 1 M rows, ten
+`rizzdb-experiment latency --commit-rate 1000000 --seconds 10` (saturated), 1 M rows, ten
 alternating on/off pairs on the item 9 build (after items 7 and 8):
 
 | Lock statistics | Commits/s mean (min–max) | Point read p50 (range) |
@@ -122,7 +122,7 @@ throughput does not see.
 
 ## Real-disk commit measurement (exit criterion 11, RFC question 8)
 
-`nexdb-experiment commit-disk --dir /home/agent/nexdb-commit-disk` (release, `StdVfs`): a
+`rizzdb-experiment commit-disk --dir /home/agent/rizzdb-commit-disk` (release, `StdVfs`): a
 100 000-row table, single-row updates, each writer its own key range, GC every 100 ms, a
 checkpoint every 10 s, lock statistics and the shadow validator on. Environment: 10 CPUs
 (aarch64) in a VM; the directory is on the root file system, an **overlay** whose upper layer
@@ -221,7 +221,7 @@ virtual disk is not evidence that `fsync` reaches stable media; the numeric gate
 to detect it. The earlier supporting argument that B's miss "comes from stalls rather than the
 per-commit fsync cost" is withdrawn: the stalls are starvation, which a group-commit queue
 removes. The measurement is listed for the user's host in the P1 joint review
-(`nexdb-experiment commit-disk --dir <empty directory on a local SSD>`, which now prints the
+(`rizzdb-experiment commit-disk --dir <empty directory on a local SSD>`, which now prints the
 per-writer shares and slow calls; `--checkpoints 0` for the control run); the starvation result
 is input to that decision: if the host shows the same unequal shares and multi-second calls
 under saturation, that is a reason for an ordered commit queue (group commit or at least a fair
@@ -231,7 +231,7 @@ Phase 11's commit-path work (the pipeline phases of item 9 make it a change of `
 
 ## 10-minute correctness run
 
-`nexdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000` on 92f5e5d
+`rizzdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000` on 92f5e5d
 (before the review fixes), `release-checked` profile, shadow validator wired in:
 
 - 1 166 428 commits, 5 206 583 rows written, 26 conflicts, 19 checkpoints, 6 `SnapshotTooOld`.

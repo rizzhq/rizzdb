@@ -4,7 +4,7 @@
 # are sequential; a failed request is retried once, then the script stops. Each body is written
 # to `<file>.part` and moved to its name only on HTTP 200 (removed otherwise), and DEST is
 # created only once the listing has been read, so a failure leaves no error body under a
-# result's name. The gateway needs the key the `nexdb` environment's proxy injects
+# result's name. The gateway needs the key the `rizzdb` environment's proxy injects
 # (docs/bench-gcp.md). A failure message keeps curl's error text and tells apart, as far as the
 # status and body show: the egress proxy refusing the connection (CONNECT answered 403/407; not
 # retried), the gateway refusing the key (HTTP 401 with its `unauthorized` body), and any other
@@ -16,11 +16,11 @@
 #        scripts/bench/fetch-run.sh --runs OUT
 #   writes the gateway's run list (`GET /runs`) to OUT, with the same retry and messages (used
 #   by manifest.sh and verify-raw.sh).
-#   NEXDB_BENCH_GW overrides the gateway URL.
+#   RIZZDB_BENCH_GW overrides the gateway URL.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-gw="${NEXDB_BENCH_GW:-https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app}"
+gw="${RIZZDB_BENCH_GW:-https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app}"
 tmp="$(mktemp -d)" || exit 1
 part=""
 trap 'rm -rf "$tmp"; if [ -n "$part" ]; then rm -f "$part"; fi' EXIT
@@ -59,7 +59,7 @@ get() {
         401)
           if grep -q '"error" *: *"unauthorized"' "$part" 2>/dev/null; then
             rm -f "$part"
-            echo "fetch-run: $url: the gateway refused the key ($why); run on the 'nexdb' environment, whose proxy injects it (docs/bench-gcp.md)" >&2
+            echo "fetch-run: $url: the gateway refused the key ($why); run on the 'rizzdb' environment, whose proxy injects it (docs/bench-gcp.md)" >&2
             exit 1
           fi
           ;&

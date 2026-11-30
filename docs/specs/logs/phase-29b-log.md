@@ -37,7 +37,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   items had `crate::sync::Arc` → fail; an edited file that moves nothing → fail; a `\`-continued
   string de-indented → pass; the same string with a changed word → fail; equal `const T` in two
   test modules (one `pub(crate)`) both moved to files → pass with no visibility change.
-- **Real history** (a full clone in the scratchpad; `/home/user/nexdb` is shallow). Moves:
+- **Real history** (a full clone in the scratchpad; `/home/user/rizzdb` is shallow). Moves:
   Phase 19's `8d32dc5` (stats.rs), `fb752b1` (ddl.rs), `717bc6c` (lsm_control.rs), `b71aca2`
   (retention.rs), `1076b03`, `e3f6a2a`, `dc9ab43`, `2f1d6e0` → MOVE, 0.3–1.0 s each.
   `d51fd42` ("move lib.rs's tests into lib_tests.rs") → NOT A MOVE: its new `mod tests;` and
@@ -54,16 +54,16 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   `check_component` into `manifest/entries.rs`, the parent keeping `mod entries; pub use
   entries::*;`; split rule: the second form (each type moves with its `impl` blocks); what the
   parent and `edit.rs` call gets `pub(super)` (`RepKey::encode`, `RepKey::decode`,
-  `check_component`). `cargo check -p nexdb-log --all-targets` and clippy `-D warnings` clean
+  `check_component`). `cargo check -p rizzdb-log --all-targets` and clippy `-D warnings` clean
   after `cargo fmt`; the script: MOVE, 2 blocks (106–448, 929–990), 7 moved `impl` headers, 3
   visibility changes and the `pub use` printed, 3 intra-split imports, 0.1 s. Injected, each
   NOT A MOVE: two arms of `DerivedState::persisted` swapped; `check_component` as `pub(crate)`
-  ("beyond `nexdb_log::manifest`"); `FileRef` imported from `crate::vfs`. While making it
+  ("beyond `rizzdb_log::manifest`"); `FileRef` imported from `crate::vfs`. While making it
   compile: `REP_RETIRED_PROJECTION =>` without its import is a binding, so the match silently
   changes; rustc warns (unreachable pattern, unused variable) and clippy `-D warnings` stops
   it; the script cannot see it (a limit, in the header). (2) `index.rs`'s inline `mod tests`
   and `mod loom_tests` into `index/tests.rs` and `index/loom_tests.rs` (2 914 lines, `cargo
-  check -p nexdb-txn --all-targets` and the loom lib-test check clean). The first run failed
+  check -p rizzdb-txn --all-targets` and the loom lib-test check clean). The first run failed
   wrongly twice, both fixed: the de-indented `\`-continued assert messages (the whitespace after
   a line-continuing `\` is now dropped before comparing, as Rust does) and `const T` present in
   both modules, matched across them (equal items now prefer the same module, then the same
@@ -97,7 +97,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   `Cargo.toml`. What the reviewer reads: the visibility list, the intra-split imports, the
   module declarations and docs, the non-`.rs` diff, the cuts.
 - **2026-11-26, item 1 follow-up (found by item 2's move, coordinator's decision): three fixes
-  to `check-move.py`, fixtures first.** The fold of `nexdb-column` (a crate root moved into a
+  to `check-move.py`, fixtures first.** The fold of `rizzdb-column` (a crate root moved into a
   module of another crate) was rejected for two reasons that are not differences, and one
   rewrite glob matched more than it said:
   (i) every `pub use` of the old crate root failed "re-exports beyond the ceiling": the check
@@ -108,7 +108,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   `tests/lib.rs`, so a `use` line that rustfmt moved within its group failed "no scope its items
   came from imports". Crate roots of their own (`tests/`, `benches/`, `examples/`, `src/bin/`,
   their `<name>/main.rs`, and `src/main.rs`, which was read as `src/lib.rs`) now resolve to
-  their own file. (iii) Rewrite globs were `fnmatch` (`*` crosses `/`): `@crates/nexdb-lsm/src/*`
+  their own file. (iii) Rewrite globs were `fnmatch` (`*` crosses `/`): `@crates/rizzdb-lsm/src/*`
   also hit `src/memtable/*`. Now `*` and `?` stay within one path component and `**` crosses
   `/`. Fixtures (8 new, 42 in all, all as expected): a crate root's `pub use child::Item` folded
   into `parent/mod.rs` → pass; the same with `pub(crate)` widened to `pub` → fail; a `pub use`
@@ -119,32 +119,32 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   (`8d32dc5`, `fb752b1`, `717bc6c`, `b71aca2`, `1076b03`, `e3f6a2a`, `dc9ab43`, `2f1d6e0`) →
   MOVE; `d51fd42` (2), `4e6601b` (2), `c1b803d` (49), `503c3b3` (87), `9867e73` (23) → NOT A
   MOVE as before; `79a93c4` → NOT A MOVE with 211 differences instead of 292: the 81 gone were
-  all "no scope its items came from imports" on integration tests' `use nexdb_txn::…` lines
+  all "no scope its items came from imports" on integration tests' `use rizzdb_txn::…` lines
   (fix ii), no other difference changed. Limit kept and documented: a shared helper such as
   `tests/common/mod.rs` is still taken for a crate of its own.
-- **2026-11-26, item 2 (`f09c316` the move, `0c2c729` visibility): `nexdb-column` is
-  `nexdb_lsm::memtable`.** Before it, `b650b14` (item 1's follow-up above): the first version of
+- **2026-11-26, item 2 (`f09c316` the move, `0c2c729` visibility): `rizzdb-column` is
+  `rizzdb_lsm::memtable`.** Before it, `b650b14` (item 1's follow-up above): the first version of
   the move was stopped, not pushed, when the script rejected it, and the coordinator chose to
   fix the script first.
   - **The move, `f09c316`.** `git mv` of the six files and of `lib.rs` (as `memtable/mod.rs`,
-    its re-exports unchanged); `pub mod memtable;` in `nexdb-lsm` (not re-exported at the
+    its re-exports unchanged); `pub mod memtable;` in `rizzdb-lsm` (not re-exported at the
     root) with three added `//!` lines in its crate docs. `crate::` in the moved files: 20
     occurrences on 20 lines, not the spec's 19: 16 code paths, 3 intra-doc links (`delta.rs`,
     `runs.rs`, `schema.rs`) and one code span in a comment (`view.rs`'s loom model,
-    "`crate::sync` shim"). Import sites: 13, as the spec says: `nexdb-lsm`'s library 4
-    (`flush.rs` 1, `iter.rs` 1, `keylog.rs` 2), its `tests/tree.rs` 1, `nexdb-txn` 8 (`lsm.rs`
+    "`crate::sync` shim"). Import sites: 13, as the spec says: `rizzdb-lsm`'s library 4
+    (`flush.rs` 1, `iter.rs` 1, `keylog.rs` 2), its `tests/tree.rs` 1, `rizzdb-txn` 8 (`lsm.rs`
     3 with `EngineConfig`'s `run_merge_policy` field type, `config.rs` 2, `lsm/colscan.rs` 1,
     `colscan/merge_all.rs` 1, `loom_read_guard/mod.rs` 1); rustfmt re-sorted six of the
     `use` lines. The trailer has five scoped rewrites (accepted by the coordinator: the spec
     allows several path-prefix rewrites scoped by glob): `crate::=crate::memtable::` and
-    `nexdb_column::=nexdb_lsm::memtable::` on `crates/nexdb-column/src/*` (the second because
+    `rizzdb_column::=rizzdb_lsm::memtable::` on `crates/rizzdb-column/src/*` (the second because
     the script resolves the moved files' `crate::` imports to absolute crate paths),
-    `nexdb_column::=crate::memtable::@crates/nexdb-lsm/src/*`,
-    `nexdb_column::=nexdb_lsm::memtable::` on `crates/nexdb-lsm/tests/*` and
-    `crates/nexdb-txn/**`. **`scripts/check-move.py f09c316`: MOVE (0.9 s)**, no extra flags.
+    `rizzdb_column::=crate::memtable::@crates/rizzdb-lsm/src/*`,
+    `rizzdb_column::=rizzdb_lsm::memtable::` on `crates/rizzdb-lsm/tests/*` and
+    `crates/rizzdb-txn/**`. **`scripts/check-move.py f09c316`: MOVE (0.9 s)**, no extra flags.
     Block map (8): `delta.rs:1-356` (30 items), `log.rs:1-654` (71), `lib.rs:1-4` → `mod.rs`
     (4), `runs.rs:1-145` (19), `schema.rs:1-26` (5), `sync.rs:1-80` (8), `view.rs:1-985` (56),
-    each to the same lines of `crates/nexdb-lsm/src/memtable/<file>`; and
+    each to the same lines of `crates/rizzdb-lsm/src/memtable/<file>`; and
     `loom_read_guard/mod.rs:83-132` in place (1 item, through the rustfmt fallback: the
     re-sorted `use` in the test body). Impl headers 0. Visibility (19, no keyword changed): the
     15 `pub use` of `mod.rs` and its `oracle`, each "as in the source"; the four
@@ -152,47 +152,47 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     Modules (12): `pub mod memtable` new; the other 11 (`mod delta` … `mod view`, the inline
     `oracle`, `tests` ×2, `arena_tests`, `loom_tests`) each replace the same declaration with
     the same attributes. Module docs: the three `//!` lines. Non-`.rs` files (11): `ci.yml`,
-    `AGENTS.md`, `Cargo.lock`, `Cargo.toml`, `README.md`, `crates/nexdb-column/Cargo.toml`
+    `AGENTS.md`, `Cargo.lock`, `Cargo.toml`, `README.md`, `crates/rizzdb-column/Cargo.toml`
     (deleted), the two dependents' `Cargo.toml`, ADR 0026, ADR 0035, the ADR index.
   - **Files outside `crates/` and why.** `Cargo.toml` (the workspace dependency), `Cargo.lock`
     (the package and two dependency entries); `AGENTS.md` and `.github/workflows/ci.yml` (the
-    loom command loses `-p nexdb-column`; still 43 tests); the README (six crates; the crate
-    table's `nexdb-lsm` row holds the delta log; the boundary sentence); ADR 0035 (an
-    `Amended:` header line and a dated section: decision 3's crate is `nexdb_lsm::memtable`,
-    the oracle is behind `nexdb-lsm/testing`), the ADR index row; ADR 0026 (a dated one-line
+    loom command loses `-p rizzdb-column`; still 43 tests); the README (six crates; the crate
+    table's `rizzdb-lsm` row holds the delta log; the boundary sentence); ADR 0035 (an
+    `Amended:` header line and a dated section: decision 3's crate is `rizzdb_lsm::memtable`,
+    the oracle is behind `rizzdb-lsm/testing`), the ADR index row; ADR 0026 (a dated one-line
     note: it names the crate in its context and decision 6; by name, not by path; kept by the
     coordinator). No other ADR names the crate. Unchanged, checked: `scripts/count-lines.sh`
-    (it finds crates by directory and lists no `nexdb-column` path; `memtable/delta.rs` counts
+    (it finds crates by directory and lists no `rizzdb-column` path; `memtable/delta.rs` counts
     as production, as before), `scripts/check-disallowed.sh` (no rule names the crate's
     paths; the `crates/*/src` rules cover the new paths as they covered the old),
     `.config/nextest.toml` (none of the 14 test names is listed), the process document (its
-    text has no loom command). Inside `crates/`, beyond the moves: `nexdb-lsm`'s
+    text has no loom command). Inside `crates/`, beyond the moves: `rizzdb-lsm`'s
     `Cargo.toml` (description; the loom and `testing` comments name the delta log and its
-    oracle) and `nexdb-txn`'s (`testing` no longer names `nexdb-column/testing`; `nexdb-lsm/testing`
-    was already there). No dependency was added: `nexdb-lsm` already had `nexdb-core`,
-    `loom` under `cfg(loom)`, `nexdb-model`, `proptest` and its self dev-dependency with
+    oracle) and `rizzdb-txn`'s (`testing` no longer names `rizzdb-column/testing`; `rizzdb-lsm/testing`
+    was already there). No dependency was added: `rizzdb-lsm` already had `rizzdb-core`,
+    `loom` under `cfg(loom)`, `rizzdb-model`, `proptest` and its self dev-dependency with
     `testing`. No `proptest-regressions` existed.
   - **Visibility, `0c2c729`.** The 53 `pub(crate)` of `log.rs` (15), `runs.rs` (9), `sync.rs`
     (2) and `view.rs` (27) are `pub(super)`: `memtable` for items of a direct child, and for
     the 10 inside `view.rs`'s `pub(super) mod tests`, `memtable::view` (nothing outside that
-    file uses them). No `nexdb-lsm` code outside `memtable` uses any of the 53 (it compiles).
+    file uses them). No `rizzdb-lsm` code outside `memtable` uses any of the 53 (it compiles).
     Proof that only the keyword changed: a script over `git diff -U0 0c2c729^ 0c2c729` pairs
     each removed line with its added line and checks that replacing `pub(crate)` by
     `pub(super)` gives it: "visibility-only: 53 lines, 53 `pub(crate)` -> `pub(super)`" in the
     four files, nothing else. `check-move.py 0c2c729` also prints MOVE (narrowing only).
   - **`cfg!(any(test, loom))` page sizes.** `ROW_PAGE_WORDS` and `NODE_SLOTS` (`log.rs`) size
-    only the `RowSet` a `DeltaWriter` owns. No `nexdb-lsm` unit test under `src/` outside
+    only the `RowSet` a `DeltaWriter` owns. No `rizzdb-lsm` unit test under `src/` outside
     `memtable` builds a `DeltaWriter` (none names it); `keylog.rs`'s unit and loom tests build
     an `ArenaWriter`, which does not use them; `tests/tree.rs` builds one, but an integration
     test links the library built without `cfg(test)`. Nothing changed.
   - **Test names.** `cargo nextest list --workspace` before (`3a35b20`) and after: 1 335 both;
-    the 14 `nexdb-column …` tests are `nexdb-lsm memtable::…` (3 `delta::tests`, 1
+    the 14 `rizzdb-column …` tests are `rizzdb-lsm memtable::…` (3 `delta::tests`, 1
     `log::arena_tests`, 10 `view::tests`), and with that mapping the lists are equal: 0 lost,
-    0 new. After `0c2c729` the list is unchanged. Loom: 43 (nexdb-lsm 3, nexdb-txn 40) after
+    0 new. After `0c2c729` the list is unchanged. Loom: 43 (rizzdb-lsm 3, rizzdb-txn 40) after
     each commit.
-  - **Line count** (`count-lines.sh`, production / support / test). Before: `nexdb-column`
-    1 040 / 0 / 684, `nexdb-lsm` 8 237 / 0 / 7 344, total 57 242 / 2 821 / 68 776. After both
-    commits: `nexdb-lsm` 9 278 / 0 / 8 028, total 57 243 / 2 821 / 68 776. Production +1 (the
+  - **Line count** (`count-lines.sh`, production / support / test). Before: `rizzdb-column`
+    1 040 / 0 / 684, `rizzdb-lsm` 8 237 / 0 / 7 344, total 57 242 / 2 821 / 68 776. After both
+    commits: `rizzdb-lsm` 9 278 / 0 / 8 028, total 57 243 / 2 821 / 68 776. Production +1 (the
     `pub mod memtable;` line); tests unchanged.
   - **Checks, local only.** On each of `b650b14`, `f09c316` and `0c2c729`: fmt, clippy
     (`--all-targets`; `--lib --bins`), `check-disallowed.sh`, `cargo nextest run --workspace
@@ -247,11 +247,11 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     fields, `Index::entry`, `search`, `search_from`: `fetch.rs`, `cursor.rs` (`IndexEntry` is
     the return type of `entry`); `Seek::before`: `cursor.rs`, `fetch.rs`; `RunHandle::grouped`:
     `fetch.rs`, `cursor.rs`. Each was checked to be needed: a script removed each keyword in
-    turn and kept it only where `cargo check -p nexdb-lsm` (all targets with all features;
+    turn and kept it only where `cargo check -p rizzdb-lsm` (all targets with all features;
     the library without features; release with all features) failed or warned; one, `Index.bytes`,
     was not needed and stayed private. Plus the six `pub use child::*` globs.
   - **Intra-split imports, `run.rs` (46).** The six globs; and `use super::{…}` in each
-    child, every name resolving to the same `nexdb_lsm::run::X` "as in the source": `block.rs`
+    child, every name resolving to the same `rizzdb_lsm::run::X` "as in the source": `block.rs`
     `RunValue`, `TRAILER_LEN`, `Tree`, `count_row_materialized`, `decode_value`, `get_bytes`,
     `u32_at`; `cursor.rs` `Block`, `RunHandle`, `RunValue`, `Seek`; `fetch.rs` `Block`,
     `RunHandle`, `RunValue`, `Seek`, `Tree`, `Values`; `handle.rs` `FOOTER_LEN`, `Footer`,
@@ -261,10 +261,10 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `encode_owner_value`, `encode_row_value`, `put_bytes`, `u32_at`. Each child imports the
     other names from the paths `run.rs` imported them from; unused ones are left out.
     **Narrowed `cfg` on imports (allowed by the import rule, which accepts only narrowing):**
-    names used only in intra-doc links are imported under `#[cfg(doc)]` (`nexdb_core::Error`
+    names used only in intra-doc links are imported under `#[cfg(doc)]` (`rizzdb_core::Error`
     in `run.rs` for the module docs' `Error::StorageCorrupted`/`Error::Io`; `RunRef` in
     `format.rs`; `crate::bloom::key_hash` in `fetch.rs`), since rustc reports an import used
-    only by a doc link as unused; `nexdb_core::Error` in `cursor.rs` is used only by a
+    only by a doc link as unused; `rizzdb_core::Error` in `cursor.rs` is used only by a
     `debug_assertions` check, so it is imported under `#[cfg(debug_assertions)]` (release
     clippy flagged it otherwise).
   - **Placed beyond the table, `run.rs`.** `DEFAULT_GROUP_ENTRIES`, `DEFAULT_GROUP_BYTES` →
@@ -340,9 +340,9 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     path of these files; `count-lines.sh` unchanged (no new test file; its
     `manifest/tests.rs` and `manifest/edit_tests.rs` entries still resolve).
   - **Line count** (`count-lines.sh`, production / support / test). Before (`3ca6bc0`):
-    `nexdb-log` 8 090 / 1 147 / 12 711, `nexdb-lsm` 9 278 / 0 / 8 028, total 57 243 / 2 821 /
-    68 776. After `83f3d95`: `nexdb-lsm` 9 348 (+70), total 57 313. After `7d351ec`:
-    `nexdb-log` 8 129 (+39), total 57 352 / 2 821 / 68 776; tests and support unchanged. The
+    `rizzdb-log` 8 090 / 1 147 / 12 711, `rizzdb-lsm` 9 278 / 0 / 8 028, total 57 243 / 2 821 /
+    68 776. After `83f3d95`: `rizzdb-lsm` 9 348 (+70), total 57 313. After `7d351ec`:
+    `rizzdb-log` 8 129 (+39), total 57 352 / 2 821 / 68 776; tests and support unchanged. The
     +70: 52 import lines (the children's `use` blocks and four `#[cfg]` attributes, minus the
     parent's pruned ones), 6 `mod` and 6 `pub use` lines, 2 for the repeated `impl RunHandle`
     header and brace, 4 from rustfmt re-wrapping `decode_value`'s signature after `pub(super)`.
@@ -355,14 +355,14 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     --profile ci --no-fail-fast` (1 279 run; on `83f3d95`
     `eshop_paced_analytics_skips_above_its_capacity` failed once and passed alone, the known
     load-sensitive test; on `7d351ec` all passed), both documentation builds with `-D
-    warnings`, the loom command of `AGENTS.md` (43: `nexdb-lsm` 3, `nexdb-txn` 40),
-    `cargo nextest run --no-fail-fast -p nexdb-lsm -p nexdb-log` (425 passed, 1 skipped) and
+    warnings`, the loom command of `AGENTS.md` (43: `rizzdb-lsm` 3, `rizzdb-txn` 40),
+    `cargo nextest run --no-fail-fast -p rizzdb-lsm -p rizzdb-log` (425 passed, 1 skipped) and
     `-E 'binary(recovery_v2) | binary(crash_loop)'` (69 passed).
   - **Crash campaign** after both splits, `scripts/crash-campaign.sh 3100` (on `01d8010`, which
     holds both; its sources are those of `7d351ec`), `summary.txt`:
     ```text
     crash campaign: seeds 3100-3149 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
-    binary: nexdb-experiment, profile release-checked, commit 01d801067f97562bc725ab4e4c3fa2100472de62
+    binary: rizzdb-experiment, profile release-checked, commit 01d801067f97562bc725ab4e4c3fa2100472de62
     status: complete
     runs: 300, passed: 300, failed: 0, elapsed: 410 s
     ```
@@ -395,7 +395,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     tree is an error; fixtures for both); `awk` runs in a command substitution checked for its
     status and its output's shape, and the table is printed only after every file is counted,
     so a failure leaves no partial output with exit 0. Usage errors exit 2.
-  - **Totals** (production / support / test) at `4955312`, before → after: `nexdb-lsm` 9 348 /
+  - **Totals** (production / support / test) at `4955312`, before → after: `rizzdb-lsm` 9 348 /
     0 / 8 028 → 9 353 / 0 / 8 023; every other crate unchanged; total 57 352 / 2 821 / 68 776 →
     57 357 / 2 821 / 68 771. The +5 production / −5 test are `memtable/mod.rs`'s `oracle`
     module (finding 3: `#[cfg(feature = "testing")]`, `#[doc(hidden)]`, `pub mod oracle {`, its
@@ -404,7 +404,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   - **Interpretation:** "count `git ls-files` content" is read as "the tracked files, from the
     working tree": measuring a commit means a clean tree (the after-counts of item 4 are taken
     at its commit).
-- **2026-11-26, item 4 (`ee4f204`): the split of `nexdb-txn/src/lsm.rs` by ownership.** One
+- **2026-11-26, item 4 (`ee4f204`): the split of `rizzdb-txn/src/lsm.rs` by ownership.** One
   split commit; **`scripts/check-move.py ee4f204`: MOVE (0.3 s)**, no flag, no `Move-Rewrites:`
   trailer (no path needed a rewrite; `colscan::…` paths in the moved scan resolve through `use
   super::colscan`), rustfmt fallback 0. The commit was generated by a script from the file at
@@ -528,8 +528,8 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `lsm`); a private `use durable::*` (only `pub(super)` items); **no glob** for `apply.rs` and
     `index_trees.rs`, which hold only `impl` blocks (a glob there is an unused import).
   - **Intra-split imports (54)**, as printed: the nine globs; `use super::{…}` per child, each
-    name "as in the source" (`nexdb_txn::lsm::X`, `Publisher`, `Sources`, `Tokened` →
-    `nexdb_txn::lsm::publish::X`): `apply.rs` `LsmAuthority`, `MemWriter`, `SchemaSnapshot`,
+    name "as in the source" (`rizzdb_txn::lsm::X`, `Publisher`, `Sources`, `Tokened` →
+    `rizzdb_txn::lsm::publish::X`): `apply.rs` `LsmAuthority`, `MemWriter`, `SchemaSnapshot`,
     `std_lock`; `compact.rs` `LsmAuthority`, `entry_tree`, `retry_after`, `std_lock`;
     `durable.rs` `FlushState`, `Frozen`, `Handle`, `LsmAuthority`, `LsmConfig`, `LsmEnv`,
     `LsmRoot`, `MemRoot`, `MemWriter`, `Publisher`, `RETAINED_CAP`, `RetainedLog`,
@@ -543,7 +543,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     paths), `std_lock`; `retained.rs` `LsmAuthority`. Each child imports every other name from
     the path the parent imported it from (`crate::sync::{AtomicBool, AtomicU64, Mutex,
     Ordering}`, the loom shims, wherever they were used).
-  - **Narrowed `cfg` on imports.** In `probe.rs`, `nexdb_core::{Row, RowId}` and
+  - **Narrowed `cfg` on imports.** In `probe.rs`, `rizzdb_core::{Row, RowId}` and
     `crate::table::ApplySink` under `#[cfg(feature = "testing")]`: only `TableProbe::latest`
     (gated) uses them, and it calls `self.applied_through()`, an `ApplySink` method (hazard 3:
     without the import it does not compile; no inherent method of that name exists). The
@@ -568,13 +568,13 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     hook fields and setters, `sequence_allocated`, `latest`, the flush and install hooks
     inside the bodies) moved with their items; the script checked the module attributes.
   - **ADRs citing `lsm.rs` (`grep docs/adr/`):** 0029 (`lsm.rs:2617`, the apply step;
-    `lsm.rs:2285`, the read from one root) and 0036 (`crates/nexdb-txn/src/lsm.rs:2208`, the
+    `lsm.rs:2285`, the read from one root) and 0036 (`crates/rizzdb-txn/src/lsm.rs:2208`, the
     install), each a dated one-line note in the split's commit (printed as the non-`.rs` diff).
   - **Test names.** `cargo nextest list --workspace` before (`a205156`) and after: 1 335 lines,
     identical (`diff` empty). `.config/nextest.toml`'s four `lsm::tests::…` paths unchanged
     and valid; no test file edited; no new test file, so `count-lines.sh`'s lists are
     unchanged and resolve (its completeness check passes).
-  - **Line count** (`count-lines.sh`, production / support / test, `nexdb-txn`): before
+  - **Line count** (`count-lines.sh`, production / support / test, `rizzdb-txn`): before
     (`a205156`) 22 023 / 1 674 / 38 281, after (`ee4f204`) 22 176 / 1 674 / 38 281; total
     57 357 → 57 510 production. The +153 (code lines of `lsm.rs` and its eleven children, 3 113
     → 3 266): +113 import lines (100 `use` lines, the nine globs among them, and 13 more
@@ -588,48 +588,48 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `--all-targets --release` with `-D warnings`; `check-disallowed.sh`; `cargo nextest run
     --workspace --profile ci --no-fail-fast` (1 279 run, all passed); both documentation builds with `-D
     warnings`; `cargo test --doc --workspace` (passed); the loom command of `AGENTS.md` (43:
-    `nexdb-lsm` 3, `nexdb-txn` 40, `-D warnings`); `cargo nextest run --no-fail-fast -p
-    nexdb-txn` (637 of 637 passed); `-E 'binary(crash_loop)'` (10 of 10, the pinned-seed crash loops among them); `NEXDB_LSM_TINY=1 cargo
-    nextest run --no-fail-fast -p nexdb-txn` (637 of 637 passed); `check-bench-plain.sh`
+    `rizzdb-lsm` 3, `rizzdb-txn` 40, `-D warnings`); `cargo nextest run --no-fail-fast -p
+    rizzdb-txn` (637 of 637 passed); `-E 'binary(crash_loop)'` (10 of 10, the pinned-seed crash loops among them); `RIZZDB_LSM_TINY=1 cargo
+    nextest run --no-fail-fast -p rizzdb-txn` (637 of 637 passed); `check-bench-plain.sh`
     (ok, 11 commands).
   - **Crash campaign** `scripts/crash-campaign.sh 3200` on `ee4f204`, `summary.txt`:
     ```text
     crash campaign: seeds 3200-3249 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
-    binary: nexdb-experiment, profile release-checked, commit ee4f204bfed55f894f104db6e3d1a0d99d468e0f
+    binary: rizzdb-experiment, profile release-checked, commit ee4f204bfed55f894f104db6e3d1a0d99d468e0f
     status: complete
     runs: 300, passed: 300, failed: 0, elapsed: 429 s
     ```
 
-- **2026-11-27, item 5 (M2: the column scan → `nexdb_lsm::colscan`), resumed after a container
+- **2026-11-27, item 5 (M2: the column scan → `rizzdb_lsm::colscan`), resumed after a container
   restart.** The first agent pushed `0bab2ae` (C1), `76cf20b` (C2's `Send` pin), `9aa3724`
   (C2) and `929b74d` (C3), and left C4 uncommitted in the tree (`lsm/colscan.rs`,
   `colscan/merge_all.rs`, `lsm/read.rs`) with its pins running when the container died; no pin
   result, note or log entry of it survives. The second agent (these notes) read the four
   commits against the spec's rows, read the uncommitted diff as untrusted work in progress,
   and **re-ran every pin itself: no result of C1–C3 is inherited.** Pins, in each of the
-  default, `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column` configurations, default nextest
+  default, `RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column` configurations, default nextest
   profile: (a) `cargo nextest run --workspace --no-fail-fast -E 'test(scan_equals_merge_all) |
   test(column_engine_matches_model_on_3k_histories) |
   test(cold_column_table_fits_the_cache_at_encoded_size) | binary(column_scan) |
-  binary(column_tables) | test(/lsm::tests::colscan_tests::/)'` — 51 tests: `nexdb-txn`'s
+  binary(column_tables) | test(/lsm::tests::colscan_tests::/)'` — 51 tests: `rizzdb-txn`'s
   `lsm::tests::colscan_tests` 32 (`scan_equals_merge_all` among them), `tests/column_scan.rs`
   6, `tests/column_tables.rs` 11, `tests/differential.rs` 1
-  (`column_engine_matches_model_on_3k_histories`), `nexdb-lsm`'s `tests/row_groups.rs` 1
+  (`column_engine_matches_model_on_3k_histories`), `rizzdb-lsm`'s `tests/row_groups.rs` 1
   (`cold_column_table_fits_the_cache_at_encoded_size`); (b) `cargo nextest run --no-fail-fast
-  -p nexdb-query --test differential` — 7 tests.
+  -p rizzdb-query --test differential` — 7 tests.
   - **Baseline at `929b74d` (C1–C3, the C4 diff reverse-applied with `git apply -R` and
     re-applied after, byte-identical):** (a) 51/51 passed and (b) 7/7 passed in each of the
     three configurations. So C1–C3 as pushed are green.
   - **C1, `0bab2ae`** (read; matches the spec's row). `scan_stats.rs` is `git mv`ed to
-    `crates/nexdb-lsm/src/scan_stats.rs` (`pub mod scan_stats;` in `nexdb-lsm`); `nexdb-txn`
-    drops `mod scan_stats` and re-exports `pub use nexdb_lsm::scan_stats::{ScanStats,
+    `crates/rizzdb-lsm/src/scan_stats.rs` (`pub mod scan_stats;` in `rizzdb-lsm`); `rizzdb-txn`
+    drops `mod scan_stats` and re-exports `pub use rizzdb_lsm::scan_stats::{ScanStats,
     capture_scan_stats}` at the old paths; `StorageCounters.scan` names
-    `nexdb_lsm::scan_stats::ScanCounters`; `ScanCounters`, `add`, `snapshot` `pub(crate)` →
+    `rizzdb_lsm::scan_stats::ScanCounters`; `ScanCounters`, `add`, `snapshot` `pub(crate)` →
     `pub` (`snapshot` gains the doc comment `missing_docs` requires); the module docs' and
     `ScanCounters`' intra-doc links to `crate::BatchStream` and `crate::LsmStats::scan` (twice)
     become code spans. `LsmStats` keeps its stream counters. Trailer rewrites
-    `crate::scan_stats::=nexdb_lsm::scan_stats::@crates/nexdb-txn/src/**` and
-    `nexdb_txn::scan_stats::=nexdb_lsm::scan_stats::@crates/nexdb-txn/src/**`.
+    `crate::scan_stats::=rizzdb_lsm::scan_stats::@crates/rizzdb-txn/src/**` and
+    `rizzdb_txn::scan_stats::=rizzdb_lsm::scan_stats::@crates/rizzdb-txn/src/**`.
     `scripts/check-move.py 0bab2ae` (the committed version, last changed in `b650b14`): **NOT
     A MOVE, 7 differences, as the spec expects of "a cut with a move inside"**: block map 4
     blocks (`scan_stats.rs:1-1`, `5-128` (14 items), `136-150` (2), `157-219` (4), each to the
@@ -683,42 +683,42 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     and their fields (**interpretation:** the spec names three types; the other three are in
     the signatures of `pub` methods and the adapter's bound, so they must be at least as
     visible, or rustc's warn-by-default `private_interfaces` lint fires and they would not be nameable from
-    `nexdb-txn` after C5). Doc comments on every public item and field: `ColumnScanStats`'s
+    `rizzdb-txn` after C5). Doc comments on every public item and field: `ColumnScanStats`'s
     four undocumented fields gain one each; `ColumnScanInput`, `LsmColumnScan` and
     `MergeAllScan` cite README invariants 1 (one root, one snapshot) and 6 (the hold keeps the
-    runs). `ColumnScanStats::scan` is `nexdb_lsm::scan_stats::ScanStats` (was
+    runs). `ColumnScanStats::scan` is `rizzdb_lsm::scan_stats::ScanStats` (was
     `crate::ScanStats`, the same type re-exported). **Remaining `crate::` paths in the two
     scan files: none** (`grep`); `super::` paths: `merge_all.rs`'s `use super::{ColumnChunks,
     ColumnScanInput, ColumnScanStats, Handle, ScanChunk, check_chunk_max, corrupt, row_id,
     zone_of}` and the doc link `super::LsmColumnScan`, all items of `colscan.rs` that move with
-    it. Every other path is `std`, `nexdb_core` or `nexdb_lsm`. Checks on the tree: fmt, clippy
+    it. Every other path is `std`, `rizzdb_core` or `rizzdb_lsm`. Checks on the tree: fmt, clippy
     `--all-targets` and `--lib --bins` with `-D warnings` (the spec's pin "compile; the
     no-feature clippy"), `check-disallowed.sh`. Pins: (a) 51/51 and (b) 7/7 passed in each of
     the three configurations. `cargo nextest run --workspace --profile ci --no-fail-fast`:
     1 279 run, all passed. Test names (`cargo nextest list --workspace`): 1 335, the same
     count as at `ee4f204`; one of them, `scan_stats::tests::captures_nest_and_see_only_their_thread`,
-    is `nexdb-lsm`'s since C1 (it was `nexdb-txn`'s).
+    is `rizzdb-lsm`'s since C1 (it was `rizzdb-txn`'s).
   - **A doc cut before the move, `b08ed1a`** (not in the spec's table; doc text only). The
     first documentation build of C5's tree failed: the module docs link to the private `Fold`
-    (``[`Fold`]``), fine while the module is private to `nexdb-txn`, rejected by rustdoc
-    (`private_intra_doc_links`, `-D warnings`) once it is the public `nexdb_lsm::colscan`. The
-    link became a code span, in place in `nexdb-txn`, so that C5 stays a move. No other link
+    (``[`Fold`]``), fine while the module is private to `rizzdb-txn`, rejected by rustdoc
+    (`private_intra_doc_links`, `-D warnings`) once it is the public `rizzdb_lsm::colscan`. The
+    link became a code span, in place in `rizzdb-txn`, so that C5 stays a move. No other link
     of the two files is on public documentation.
-  - **C5, `252808e`: the move.** `git mv` of `crates/nexdb-txn/src/lsm/colscan.rs` →
-    `crates/nexdb-lsm/src/colscan.rs` and `lsm/colscan/merge_all.rs` →
-    `crates/nexdb-lsm/src/colscan/merge_all.rs` (its `#[cfg(feature = "testing")] mod
-    merge_all;` line moves unchanged inside `colscan.rs`, so it is under `nexdb-lsm`'s
-    `testing`, which `nexdb-txn`'s `testing` enables); `pub mod colscan;` in `nexdb-lsm` with
-    one added sentence in its crate docs; `nexdb-txn` drops `mod colscan;`; its two import sites
-    change path (`lsm/read.rs`: `use nexdb_lsm::colscan;` and `use
-    nexdb_lsm::colscan::ColumnChunks;` in the `nexdb_lsm` group, `colscan` leaves `use
-    super::{…}`; `lsm/memtable.rs`: `use nexdb_lsm::colscan::ColumnScanInput;`). In the moved
-    files `nexdb_lsm::` → `crate::` (13 + 8 text occurrences, one of them in a comment), nothing
+  - **C5, `252808e`: the move.** `git mv` of `crates/rizzdb-txn/src/lsm/colscan.rs` →
+    `crates/rizzdb-lsm/src/colscan.rs` and `lsm/colscan/merge_all.rs` →
+    `crates/rizzdb-lsm/src/colscan/merge_all.rs` (its `#[cfg(feature = "testing")] mod
+    merge_all;` line moves unchanged inside `colscan.rs`, so it is under `rizzdb-lsm`'s
+    `testing`, which `rizzdb-txn`'s `testing` enables); `pub mod colscan;` in `rizzdb-lsm` with
+    one added sentence in its crate docs; `rizzdb-txn` drops `mod colscan;`; its two import sites
+    change path (`lsm/read.rs`: `use rizzdb_lsm::colscan;` and `use
+    rizzdb_lsm::colscan::ColumnChunks;` in the `rizzdb_lsm` group, `colscan` leaves `use
+    super::{…}`; `lsm/memtable.rs`: `use rizzdb_lsm::colscan::ColumnScanInput;`). In the moved
+    files `rizzdb_lsm::` → `crate::` (13 + 8 text occurrences, one of them in a comment), nothing
     else. Non-`.rs`: `count-lines.sh`'s support list follows `merge_all.rs` (`--self-test`
-    ok); the README crate table's `nexdb-lsm` row and `nexdb-lsm`'s `Cargo.toml` description
+    ok); the README crate table's `rizzdb-lsm` row and `rizzdb-lsm`'s `Cargo.toml` description
     name the scan; ADR 0034 a dated note (its Context cites the old path; no other ADR cites
     the file). `.config/nextest.toml` names `lsm::tests::colscan_tests::scan_equals_merge_all`,
-    still valid (`colscan_tests.rs` stays in `nexdb-txn`).
+    still valid (`colscan_tests.rs` stays in `rizzdb-txn`).
   - **Incident (2026-11-27).** The staged move was pushed inside the tools agent's script commit
     `a75db17` (a shared index), reverted by the coordinator's `93316fc` and re-committed alone
     as `252808e`.
@@ -727,51 +727,51 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `pub`", and it has no allowance trailer): **MOVE (.rs only); 4 other files to read**
     (2.7 s), no command-line flag. Before the commit, the trailers were tried on trial
     `git commit-tree` objects of the same tree (on no branch): with the rewrites scoped by the old path the
-    fixed script rejects them; with no `nexdb_lsm::` rewrite 16 items differ; with no allowance
+    fixed script rejects them; with no `rizzdb_lsm::` rewrite 16 items differ; with no allowance
     the two names below fail the ceiling. Trailers: `Move-Rewrites:
-    nexdb_lsm::=crate::@crates/nexdb-lsm/src/colscan.rs` (13 in the text, 62 resolved paths),
-    `nexdb_lsm::=crate::@crates/nexdb-lsm/src/colscan/*` (8, 27),
-    `super::colscan::=nexdb_lsm::colscan::@crates/nexdb-txn/src/lsm/*` (2, 3),
-    `nexdb_txn::lsm::colscan::=nexdb_lsm::colscan::` (0, 270); `Move-Allow-Pub: colscan,
+    rizzdb_lsm::=crate::@crates/rizzdb-lsm/src/colscan.rs` (13 in the text, 62 resolved paths),
+    `rizzdb_lsm::=crate::@crates/rizzdb-lsm/src/colscan/*` (8, 27),
+    `super::colscan::=rizzdb_lsm::colscan::@crates/rizzdb-txn/src/lsm/*` (2, 3),
+    `rizzdb_txn::lsm::colscan::=rizzdb_lsm::colscan::` (0, 270); `Move-Allow-Pub: colscan,
     MergeAllScan`. **Interpretations:** (1) the first two rewrites are scoped by the new path:
     scoped by the old path, the fixed script's rewrite validation rejects them ("`crate::` is not
-    where the items of `nexdb_lsm` went"), and without them the 16 items that spell
-    `nexdb_lsm::` differ by token. (2) The two allowances are what the spec makes public: `pub
+    where the items of `rizzdb_lsm` went"), and without them the 16 items that spell
+    `rizzdb_lsm::` differ by token. (2) The two allowances are what the spec makes public: `pub
     mod colscan` is the new module the spec names; `MergeAllScan`'s `pub use` (made `pub` in C4)
-    was reachable only inside `nexdb-txn` under the private `mod colscan` and is now public
+    was reachable only inside `rizzdb-txn` under the private `mod colscan` and is now public
     (under `testing`). The other `pub` types of C4 are not reported (their keywords do not
-    change in C5). Block map (2): `lsm/colscan.rs:1-1646` → `nexdb-lsm/src/colscan.rs:1-1646`
+    change in C5). Block map (2): `lsm/colscan.rs:1-1646` → `rizzdb-lsm/src/colscan.rs:1-1646`
     (100 items), `colscan/merge_all.rs:1-562` → `colscan/merge_all.rs:1-562` (25). Rustfmt
     fallback 0, impl headers 0, intra-split imports 0. Visibility (2): `pub use
     merge_all::MergeAllScan`, `mod colscan` private → `pub`. Modules (2): `mod merge_all`
-    replaces itself; `mod colscan` (`nexdb-lsm/src/lib.rs:15`) replaces `nexdb-txn/src/lsm.rs:62`.
+    replaces itself; `mod colscan` (`rizzdb-lsm/src/lib.rs:15`) replaces `rizzdb-txn/src/lsm.rs:62`.
     Module docs (3): the crate-doc sentence. `Cargo.toml` changes 0 (the description is
-    printed with the non-`.rs` diff: README, `nexdb-lsm/Cargo.toml`, ADR 0034,
+    printed with the non-`.rs` diff: README, `rizzdb-lsm/Cargo.toml`, ADR 0034,
     `count-lines.sh`). **MIR check (`scripts/check-mir.sh`): pending the tool** (being finished
     by the tools agent); item 5 is `Implemented`, not ready for `Reviewed` before it passes.
   - **Checks on C5's tree, local only.** Pins: (a) 51/51 and (b) 7/7 passed in each of the
     three configurations. `cargo nextest run --workspace --profile ci --no-fail-fast`: 1 279 run, 1 278 passed;
     `eshop_paced_analytics_skips_above_its_capacity` (the known load-sensitive test) failed
     once and passed alone. Release clippy `--all-targets -D warnings`: clean. Doctests: passed.
-    The loom command of `AGENTS.md` (`-D warnings`): 43 (`nexdb-lsm` 3, `nexdb-txn` 40), all
+    The loom command of `AGENTS.md` (`-D warnings`): 43 (`rizzdb-lsm` 3, `rizzdb-txn` 40), all
     passed. `check-bench-plain.sh`: ok (11 commands). `cargo tree -e features,no-dev
     --workspace --target all | grep -c 'testing\|verify'`: 0. `cargo nextest list --workspace`:
     1 335 names, identical to the list on C4's tree (`diff` empty). **Interpretation:** the
     list was compared with C4's, not built at `9f4a120` (no extra target directory); C1 is the
     one commit of the item that moved a test (`scan_stats::tests::captures_nest_and_see_only_their_thread`,
-    `nexdb-txn` → `nexdb-lsm`), and the count is 1 335 at `ee4f204` and after C5. These ran on
+    `rizzdb-txn` → `rizzdb-lsm`), and the count is 1 335 at `ee4f204` and after C5. These ran on
     C5's tree before the doc cut; after it, fmt, both clippy runs, `check-disallowed.sh` and
     both documentation builds with `-D warnings` (both passed).
   - **Line count** (`count-lines.sh`, production / support / test, total). `9f4a120` (before
     item 5) 57 510 / 2 821 / 68 771; C1 `0bab2ae` 57 510 (`scan_stats.rs` 120 production and 26
-    test lines leave `nexdb-txn` for `nexdb-lsm`); the `Send` pin `76cf20b` 57 516 (+6); C2
+    test lines leave `rizzdb-txn` for `rizzdb-lsm`); the `Send` pin `76cf20b` 57 516 (+6); C2
     `9aa3724` 57 538 / 2 826 (+22, +5 support: `ColumnScanInput` with its docs and
     `column_scan_input`, the destructuring in both scans); C3 `929b74d` 57 565 / 2 827 (+27,
     +1: `ScanChunk`, `ColumnChunks`, `check_chunk_max`, `ColumnRead` and its impl); C4 `27800a4`
     57 568 (+3: the `Handle` and `row_id` copies, the moved thread-local, the field docs are
     comments); C5 57 569 (+1: `pub mod colscan` in, `mod colscan` out, one more import line).
     **Production +59 for the item** (estimate +80); tests 0 net; support +6. Per crate after C5:
-    `nexdb-lsm` 10 797 / 474 / 8 049, `nexdb-txn` 20 791 / 1 206 / 38 255 (the scan's 1 324
+    `rizzdb-lsm` 10 797 / 474 / 8 049, `rizzdb-txn` 20 791 / 1 206 / 38 255 (the scan's 1 324
     production and `merge_all.rs`'s 474 support lines moved).
 - **2026-11-27, item 1 follow-up: the `ultra` review's script findings fixed (`fd2836e`) and
   `scripts/check-mir.sh` (`645c4f9`).** Resumed after a container restart on 2026-11-27 from the
@@ -780,10 +780,10 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   the resolver took a `use super::*` / `pub use child::*` cycle for a definition, which made
   `83f3d95`, `7d351ec` and `ee4f204` fail with 81, 43 and 43 spurious rebindings; impl methods
   counted as module names; a closure bound by `let`, an enum's own variants and a block's own
-  `use` taken for outside names; `crate::` left unresolved after a `nexdb_column::=crate::m::`
+  `use` taken for outside names; `crate::` left unresolved after a `rizzdb_column::=crate::m::`
   rewrite; `--allow-pub` alone still passed) and the draft `check_mir.py` (method sound; fixed
   here: a shared target directory under changing `RUSTC_BOOTSTRAP` gave a spurious "can't find
-  crate for `nexdb_log`" in `f09c316`'s `testing` build, and the `file!()`, `line!()` and
+  crate for `rizzdb_log`" in `f09c316`'s `testing` build, and the `file!()`, `line!()` and
   `module_path!()` strings of the fold's tests differed). **Discarded:** the draft's verdicts
   (taken with the faulty resolver and the shared target directory) and the scratch
   `adv/keep10d.py` (it de-indented the cases and so tested a no-op).
@@ -836,7 +836,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   `MOVE (.rs only); 1, 1, 2 other files to read`: the ADR notes); `0c2c729` MOVE (4 more
   visibility lines: the 2 `use` lines of `memtable/sync.rs` changed in place, 2 names each);
   `f09c316` NOT A MOVE with exactly one difference, "new `pub mod memtable` is visible beyond
-  `nexdb_lsm`" (everything else as before, plus rewrite counts and "as in the source" notes):
+  `rizzdb_lsm`" (everything else as before, plus rewrite counts and "as in the source" notes):
   **accepted for an already-pushed commit; verified by the review's independent proof**;
   `9867e73` (23), `503c3b3` (87), `c1b803d` (51, was 49) NOT A MOVE. Moves since: `252808e`
   (column scan) MOVE (.rs only, 4 other files); `29ab08f` (`index.rs` split) MOVE (.rs only, 2).
@@ -861,10 +861,10 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
 - **`check-mir.sh` verdicts** (4 configurations, 4 cores shared with other work): `ee4f204`
   **EQUAL** (14 533 items, 1 crate; 297 s, 8 builds, 3.1 GB of target directories, removed);
   `83f3d95` EQUAL (6 276 items; 166 s, 1.5 GB); `7d351ec` EQUAL (7 027 items; 141 s, 1.2 GB);
-  `f09c316` EQUAL (21 052 items in 4 crates: `nexdb-column` and `nexdb-lsm` as a union, the
-  `nexdb-lsm` test tree, `nexdb-txn`; 303 s, 22 builds, 5.9 GB); `9867e73` NOT EQUAL (89
+  `f09c316` EQUAL (21 052 items in 4 crates: `rizzdb-column` and `rizzdb-lsm` as a union, the
+  `rizzdb-lsm` test tree, `rizzdb-txn`; 303 s, 22 builds, 5.9 GB); `9867e73` NOT EQUAL (89
   differences, 83 s); `503c3b3` NOT EQUAL (387, 194 s). First real use, the column-scan move
-  `252808e`: **NOT EQUAL in `release` only**, 14 bodies of `nexdb_lsm::colscan` that differ by
+  `252808e`: **NOT EQUAL in `release` only**, 14 bodies of `rizzdb_lsm::colscan` that differ by
   inlined scopes (the MIR inliner now sees callees of the same crate); dev, test and `testing`
   equal; `release` with `--no-mir-inline` (`-Zinline-mir=no`) EQUAL (4 394 items, 2 crates;
   351 s and 83 s, 4.6 GB). Whether a move between crates is accepted with `release` compared
@@ -878,7 +878,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   (masked as a location) → `check-move.py` and the reviewer; a bare `line!()` number that
   moves is reported, not passed (conservative).
 - **2026-11-27, item 6 (`29ab08f` production, then the test modules): the split of
-  `nexdb-txn/src/index.rs` by ownership.** Two split commits. The production commit was
+  `rizzdb-txn/src/index.rs` by ownership.** Two split commits. The production commit was
   generated by a script from the file at `a69b918` (line ranges per item and per method; each
   child's import block from the parent's `use` lines by the names it uses, every trait of the
   parent's imports in every file at first), then `cargo fmt`; every visibility keyword was
@@ -969,7 +969,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     and `feature = "testing"`, so the gates name the feature, which every test build enables
     through the self dev-dependency); `pub(crate) use prune::*` in `writer.rs`.
   - **Intra-split imports (46)**, each "as in the source" except `prune.rs`'s `use
-    super::IndexWriter` (`nexdb_txn::index::writer::IndexWriter`, the type's new home): the
+    super::IndexWriter` (`rizzdb_txn::index::writer::IndexWriter`, the type's new home): the
     nine globs; `use super::{…}` per child (`writer/prune.rs`: `crate::index::{IndexRoot,
     Keeps, bump, position_mut}`). **Narrowed `cfg` on imports:** `check.rs` imports under
     `#[cfg(feature = "testing")]` what only its `testing`-gated items use (`BTreeMap`,
@@ -1001,7 +1001,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   - **ADRs:** 0031 (`index.rs:463`, `index.rs:927`) and 0032 (`index.rs:2183`) cite the file
     by line; each has a dated note in `29ab08f` (printed as the non-`.rs` diff). Its
     `affected_by` was already stale: the note says so and names `IndexWriter::names_column`.
-  - **Line count** (production / support / test, `nexdb-txn`): `a69b918` 20 791 / 1 206 /
+  - **Line count** (production / support / test, `rizzdb-txn`): `a69b918` 20 791 / 1 206 /
     38 255, `29ab08f` 20 910 / 1 206 / 38 255; total 57 569 → 57 688. The +119 (code lines of
     the production part, 2 147 → 2 266): `use` lines 24 → 101 (+77: the children's blocks, 9
     globs, the parent's test-gated imports, rustfmt's wrapped lists), `#[cfg]` on imports 1 →
@@ -1011,9 +1011,9 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     (`-D warnings`); `check-disallowed.sh`; `cargo nextest run --workspace --profile ci
     --no-fail-fast`: 1 279 run, 1 279 passed. Release clippy `--all-targets -D warnings`; both
     documentation builds with `-D warnings`; `cargo test --doc --workspace` (passed); the loom
-    command of `AGENTS.md` (43: `nexdb-lsm` 3, `nexdb-txn` 40, among them the four
+    command of `AGENTS.md` (43: `rizzdb-lsm` 3, `rizzdb-txn` 40, among them the four
     `index::loom_tests` models and both `loom_read_guard` models); `cargo nextest run
-    --no-fail-fast -p nexdb-txn`: 636 of 636; the same with `NEXDB_LSM_TINY=1`: 636 of 636;
+    --no-fail-fast -p rizzdb-txn`: 636 of 636; the same with `RIZZDB_LSM_TINY=1`: 636 of 636;
     `-E 'binary(crash_loop)'`: 10 of 10. `cargo nextest list --workspace`: 1 335 names, identical to `a69b918`'s (`diff`
     empty).
   - **MIR check (`scripts/check-mir.sh`): pending the tool** (not on `main` when the commit
@@ -1043,7 +1043,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     (`ff2c632`, before the push): EQUAL (13 771 items in 1 crate × 4 configurations)**, path
     map 0, 274 s.
   - **Line count, commit 2** (production / support / test): `29ab08f` and its notes `43fdb7d`
-    57 688 / 2 827 / 68 771; `ff2c632` 57 694 / 2 827 / 68 757; `nexdb-txn` 20 910 → 20 916 /
+    57 688 / 2 827 / 68 771; `ff2c632` 57 694 / 2 827 / 68 757; `rizzdb-txn` 20 910 → 20 916 /
     1 206 / 38 255 → 38 241. **The totals are not unchanged, against the expectation in the
     item's brief**: +6 production are the two three-line `mod` declarations (attribute, attribute,
     `mod x;`), which `count-lines.sh` counts as production because they are outside any test
@@ -1059,23 +1059,23 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     run, 1 278 passed; `eshop_paced_analytics_skips_above_its_capacity` (the known
     load-sensitive test; the MIR builds ran at the same time) failed once and passed alone.
     Release clippy `--all-targets -D warnings`; both documentation builds with `-D warnings`;
-    `cargo test --doc --workspace` (passed); the loom command of `AGENTS.md` (43: `nexdb-lsm` 3,
-    `nexdb-txn` 40, the four `index::loom_tests` models and both `loom_read_guard` models
-    among them, all passed); `cargo nextest run --no-fail-fast -p nexdb-txn`: 636 of 636; with
-    `NEXDB_LSM_TINY=1`: 636 of 636; `-E 'binary(crash_loop)'`: 10 of 10;
+    `cargo test --doc --workspace` (passed); the loom command of `AGENTS.md` (43: `rizzdb-lsm` 3,
+    `rizzdb-txn` 40, the four `index::loom_tests` models and both `loom_read_guard` models
+    among them, all passed); `cargo nextest run --no-fail-fast -p rizzdb-txn`: 636 of 636; with
+    `RIZZDB_LSM_TINY=1`: 636 of 636; `-E 'binary(crash_loop)'`: 10 of 10;
     `check-bench-plain.sh`: ok (11 commands).
   - **Crash campaign** `scripts/crash-campaign.sh 3300` on `ff2c632` (it holds both commits),
     `summary.txt`:
     ```text
     crash campaign: seeds 3300-3349 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
-    binary: nexdb-experiment, profile release-checked, commit ff2c632877c49f137dc9b7547910202411e79584
+    binary: rizzdb-experiment, profile release-checked, commit ff2c632877c49f137dc9b7547910202411e79584
     status: complete
     runs: 300, passed: 300, failed: 0, elapsed: 548 s
     ```
   - **For the reviewer:** the item → file placements beyond the table and the readings of it
     (above, commit 1), the 29 visibility keywords, the two `cfg`-gated globs, and the parent's
     test-gated imports.
-- **2026-11-27, item 7 (M4: the query AST → `nexdb-query`, Q1–Q5; the single-crate checks).**
+- **2026-11-27, item 7 (M4: the query AST → `rizzdb-query`, Q1–Q5; the single-crate checks).**
   Commits, in order: `deaed48` (script fix), `03c08b9` (Q1, move), `1ce790d` (Q2, cut), `be79935`
   (Q3, cut), `18936b3` (the schema-test cut), `c402add` (a one-line cut), `68dc1a2` (Q5's
   re-export, cut), `e59ccf2` (Q4 with Q5's import sites, move), then `af87405` (CI and docs:
@@ -1085,33 +1085,33 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   checks only.
   - **Site counts against the spec.** Q1: 41 unit-test sites under `crates/*/src` (core 12, log
     10, lsm 7, query 3, txn 9 lines; counted as in the spec, one per line) and 8 in
-    `nexdb-lsm/tests`, as the spec says. Q5: 47 import sites (`nexdb-bench` 16, `nexdb-query`
-    26, the model 4, `nexdb-txn/tests/common` 1), as the spec says, plus `nexdb-core`'s own 2
+    `rizzdb-lsm/tests`, as the spec says. Q5: 47 import sites (`rizzdb-bench` 16, `rizzdb-query`
+    26, the model 4, `rizzdb-txn/tests/common` 1), as the spec says, plus `rizzdb-core`'s own 2
     (`error.rs`'s field path, rewritten in Q2; `schema.rs`'s test, the cut).
   - **`deaed48`, `check-move.py`: a module that becomes a crate of its own.** The script
     crashed on Q1: the removed `mod seed`'s rewrite target is a crate root, an empty module
-    path. It also matched `Move-Allow-Pub:` against `nexdb_seed as seed` instead of the alias.
+    path. It also matched `Move-Allow-Pub:` against `rizzdb_seed as seed` instead of the alias.
     Fixed, with three fixtures (one must pass, two must fail). The verdicts on the earlier
     moves are unchanged.
   - **Q1, `03c08b9`, a move.** `tests/model/src/seed.rs` → `tests/seed/src/lib.rs` (`git mv`,
-    unchanged): the new member `nexdb-seed` (dependencies `proptest`, `rand`). The 49 sites
-    are rewritten `nexdb_model::seed::` → `nexdb_seed::`. `nexdb-core` and `nexdb-lsm` replace
-    the `nexdb-model` dev-dependency by `nexdb-seed`, which ends core's test cycle with the
-    model. `nexdb-log`, `-txn` and `-query` add `nexdb-seed`. The model says `pub use
-    nexdb_seed as seed;` in place of `pub mod seed;`. The other integration tests are
-    unchanged and keep `nexdb_model::seed`. `count-lines.sh` counts only `crates/`, so the
+    unchanged): the new member `rizzdb-seed` (dependencies `proptest`, `rand`). The 49 sites
+    are rewritten `rizzdb_model::seed::` → `rizzdb_seed::`. `rizzdb-core` and `rizzdb-lsm` replace
+    the `rizzdb-model` dev-dependency by `rizzdb-seed`, which ends core's test cycle with the
+    model. `rizzdb-log`, `-txn` and `-query` add `rizzdb-seed`. The model says `pub use
+    rizzdb_seed as seed;` in place of `pub mod seed;`. The other integration tests are
+    unchanged and keep `rizzdb_model::seed`. `count-lines.sh` counts only `crates/`, so the
     seed crate is not counted, and no list changes.
     `scripts/check-move.py 03c08b9` (the version of `c78c10a`): **MOVE (.rs only); 9 other
-    files to read (5.8 s)**. Trailers: `Move-Rewrites: nexdb_model::seed::=nexdb_seed::` (49
+    files to read (5.8 s)**. Trailers: `Move-Rewrites: rizzdb_model::seed::=rizzdb_seed::` (49
     in the text, 44 resolved paths) and `Move-Allow-Pub: seed` (the re-export keeps the public
     path that `pub mod seed` had). Block map (1): `tests/model/src/seed.rs:1-97` →
-    `tests/seed/src/lib.rs:1-97` (14 items). Visibility (1): `pub use nexdb_seed as seed`.
+    `tests/seed/src/lib.rs:1-97` (14 items). Visibility (1): `pub use rizzdb_seed as seed`.
     Modules (1): `mod tests` inline, as before. `Cargo.toml` changes 12, all listed by the
     script: the members, the workspace dependency, and the dev-dependencies above.
     **MIR, `scripts/check-mir.sh 03c08b9 --no-mir-inline`:** NOT EQUAL with the version of
-    `645c4f9` (64 differences, every one `seed::X` against `nexdb_seed::X`). With `a935340` it
-    is NOT EQUAL with 5: the path map finds no `mod` for `nexdb_model::seed`, now a crate root;
-    and `const nexdb_seed::SEED_VAR` against an unqualified `const SEED_VAR` in all four
+    `645c4f9` (64 differences, every one `seed::X` against `rizzdb_seed::X`). With `a935340` it
+    is NOT EQUAL with 5: the path map finds no `mod` for `rizzdb_model::seed`, now a crate root;
+    and `const rizzdb_seed::SEED_VAR` against an unqualified `const SEED_VAR` in all four
     configurations. Every function body is equal. Both are the "module becomes a crate root"
     shape and are handed to the scripts agent; **verdict pending its fix.**
   - **Q2, `1ce790d`, a cut (re-homing inside core).** The four `From<…> for Value` impls go to
@@ -1130,12 +1130,12 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     "moved". **MIR (`check-mir.sh 1ce790d`, release with inlining, one crate): EQUAL (3 729
     items in 1 crate × 4 configurations)**, path map 19 (`AccessPath` → `error`; 5 items and
     13 tests → `result`), 41 bodies of re-homed `impl` blocks, 45 s.
-  - **Q3, `be79935`, a cut.** `nexdb-txn` takes `nexdb-model` as a
+  - **Q3, `be79935`, a cut.** `rizzdb-txn` takes `rizzdb-model` as a
     `[target.'cfg(not(loom))'.dev-dependencies]` entry. The new `check-disallowed.sh` rule:
-    the word `nexdb_model` in code (comments and strings are not code) under `crates/*/src`,
-    outside `nexdb-bench/src`, test code included. Its fixture is `tests/fixtures/model/uses.rs`
+    the word `rizzdb_model` in code (comments and strings are not code) under `crates/*/src`,
+    outside `rizzdb-bench/src`, test code included. Its fixture is `tests/fixtures/model/uses.rs`
     (6 of 6 flagged); 159 files are checked and none fails. The loom command, run after:
-    43 tests (`nexdb-lsm` 3, `nexdb-txn` 40), all passed, and the build compiles no model.
+    43 tests (`rizzdb-lsm` 3, `rizzdb-txn` 40), all passed, and the build compiles no model.
     `check-scripts.sh` passes (shellcheck run).
   - **The schema-test cut, `18936b3`** (the spec's Q4 cut, listed here). `schema.rs`'s
     `evolve_conform_and_slot` loses its last block, 16 lines: `use crate::query::Query`, the
@@ -1144,69 +1144,69 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     test's three-column `items`; add `n` Int64 NOT NULL with default 9 at 4, version 2; rename
     column 1 to `cat` at 5, version 3; drop it at 6, version 4; add `cat` Text nullable with
     default Null at 7, version 5. It makes the same three assertions. It moved with the AST in
-    Q4 and is now `nexdb-query`'s `ast::tests::names_bind_to_live_slots`.
+    Q4 and is now `rizzdb-query`'s `ast::tests::names_bind_to_live_slots`.
     `evolve_conform_and_slot` keeps everything else, including `d4.evolve(&reuse, …).is_ok()`.
   - **`c402add`, a one-line cut, not in the spec's table.** `explain`'s signature named
-    `&nexdb_core::query::Query` while the crate docs' example names `nexdb_core::query::{…}`.
-    After the move these need `crate::` (or nothing) and `nexdb_query::`, and one path rewrite
+    `&rizzdb_core::query::Query` while the crate docs' example names `rizzdb_core::query::{…}`.
+    After the move these need `crate::` (or nothing) and `rizzdb_query::`, and one path rewrite
     per file cannot give both. The signature now names `Query` through a `use` line, which Q4
     removes when `pub use ast::*` supplies the name.
   - **`68dc1a2`, Q5's re-export, a cut.** Added text cannot be part of a move commit (the
     "existing destinations" rule). The model re-exports the AST at its root: `Agg`, `AggFunc`,
     `BoundAgg`, `BoundExpr`, `BoundQuery`, `CmpOp`, `Expr`, `Order`, `Query`, `avg`, `col`,
-    `count`, `count_star`, `lit`, `max`, `min`, `sum`. It does so from `nexdb_core::query`
-    until Q4 rewrites the path. `nexdb-txn/tests/common` imports `nexdb_model::Query`.
+    `count`, `count_star`, `lit`, `max`, `min`, `sum`. It does so from `rizzdb_core::query`
+    until Q4 rewrites the path. `rizzdb-txn/tests/common` imports `rizzdb_model::Query`.
     **Interpretation:** "re-exports the AST" is read as the AST items listed in Q4, at the
     model's root (the model's own `query` module is its evaluator); `AccessPath` and the
     result types are not re-exported.
   - **Q4 (with Q5's import sites), `e59ccf2`, a move.** I did not split Q4 and Q5 into
-    separate compilable commits: `nexdb_core::query` cannot remain once the file has moved,
+    separate compilable commits: `rizzdb_core::query` cannot remain once the file has moved,
     since core cannot depend on the query crate. So the move commit holds the import-site
     rewrites, under the "existing destinations" rule. `git mv` of
-    `crates/nexdb-core/src/query.rs` → `crates/nexdb-query/src/ast.rs`; its `crate::` paths
-    become `nexdb_core::` (11). Core drops `pub mod query`. `nexdb-query`'s `lib.rs` gains
+    `crates/rizzdb-core/src/query.rs` → `crates/rizzdb-query/src/ast.rs`; its `crate::` paths
+    become `rizzdb_core::` (11). Core drops `pub mod query`. `rizzdb-query`'s `lib.rs` gains
     `mod ast;` and `pub use ast::*;` and loses `c402add`'s `use` line; its doc example reads
-    `nexdb_query::`. The 6 module sites become `crate::`; `nexdb-query/tests` (18), the bench
-    (16) and the model (5, the re-export included) become `nexdb_query::`. The model gains a
-    normal dependency on `nexdb-query`. README: the crate table (core: query results;
+    `rizzdb_query::`. The 6 module sites become `crate::`; `rizzdb-query/tests` (18), the bench
+    (16) and the model (5, the re-export included) become `rizzdb_query::`. The model gains a
+    normal dependency on `rizzdb-query`. README: the crate table (core: query results;
     query: the AST and binder; the model: evaluates and re-exports the AST; a new
     `tests/seed` row) and the architecture sentence. `Cargo.toml` descriptions of
-    `nexdb-core`, `nexdb-query` and the model. No ADR cites `query.rs` (searched).
+    `rizzdb-core`, `rizzdb-query` and the model. No ADR cites `query.rs` (searched).
     **`scripts/check-move.py e59ccf2` (the version of `c78c10a`, the scripts agent's
     re-export rules): MOVE (.rs only); 5 other files to read (3.8 s)**, no flags. Trailer
     `Move-Rewrites:`, 10 rewrites, each a path prefix scoped to its files:
-    `crate::=nexdb_core::@crates/nexdb-query/src/ast.rs` (11 in the text, 13 resolved);
-    `nexdb_core::query::=crate::@…/src/exec.rs` (2, 4), `exec_kernel_tests.rs` (1, 0),
+    `crate::=rizzdb_core::@crates/rizzdb-query/src/ast.rs` (11 in the text, 13 resolved);
+    `rizzdb_core::query::=crate::@…/src/exec.rs` (2, 4), `exec_kernel_tests.rs` (1, 0),
     `facets.rs` (1, 0), `kernels.rs` (1, 2), `plan.rs` (1, 0);
-    `nexdb_core::query::=nexdb_query::@crates/nexdb-query/src/lib.rs` (2, 12),
-    `@crates/nexdb-query/tests/*` (18, 70), `@crates/nexdb-bench/**` (16, 16),
-    `@tests/model/**` (5, 10). Block map (2): `nexdb-core/src/query.rs:1-769` →
-    `nexdb-query/src/ast.rs:1-769` (54 items); `nexdb-query/tests/differential.rs:654-740` in
+    `rizzdb_core::query::=rizzdb_query::@crates/rizzdb-query/src/lib.rs` (2, 12),
+    `@crates/rizzdb-query/tests/*` (18, 70), `@crates/rizzdb-bench/**` (16, 16),
+    `@tests/model/**` (5, 10). Block map (2): `rizzdb-core/src/query.rs:1-769` →
+    `rizzdb-query/src/ast.rs:1-769` (54 items); `rizzdb-query/tests/differential.rs:654-740` in
     place (1 item, through the rustfmt fallback: `forced_table_columns_at_visible_ts_is_covered`,
     whose `use` group rustfmt rewrapped). Impl headers 0. **Visibility (5):** `ast.rs`'s `pub
-    use nexdb_core::error::AccessPath` and `pub use nexdb_core::result::{ResultSet, RowView,
+    use rizzdb_core::error::AccessPath` and `pub use rizzdb_core::result::{ResultSet, RowView,
     Rows}` (as in the source), and `lib.rs`'s `pub use ast::*` (as in the source: `pub mod
-    query`'s items were public). These are `nexdb-query`'s new public API; no
+    query`'s items were public). These are `rizzdb-query`'s new public API; no
     `Move-Allow-Pub:` was needed. Intra-split imports (1): `use ast::*`, "glob of the moved
-    module `nexdb_core::query`". Modules (2): `mod tests` inline as before; new `mod ast`
-    (private). `Cargo.toml` changes (1): the model's dependency on `nexdb-query`. Non-`.rs`
+    module `rizzdb_core::query`". Modules (2): `mod tests` inline as before; new `mod ast`
+    (private). `Cargo.toml` changes (1): the model's dependency on `rizzdb-query`. Non-`.rs`
     (5): `Cargo.lock`, README, three `Cargo.toml`. Before `c78c10a` the script reported 295
     differences (rebinding through the root re-export, rewrite targets, the two globs). I
     proposed rules for these; the scripts agent implemented them in `c78c10a`, and my own
     draft was not committed.
     **MIR, `scripts/check-mir.sh e59ccf2 --no-mir-inline` (the version of `a935340`, 863 s):
     NOT EQUAL, 52 differences, all of four tool kinds:** (1) the macro-made builders `sum`,
-    `max`, `min`, `avg`, `count` print as `nexdb_query::ast::X` before and as rustc's visible
-    path `nexdb_query::X` after; (2) in `Query::bind`, the closure type of
+    `max`, `min`, `avg`, `count` print as `rizzdb_query::ast::X` before and as rustc's visible
+    path `rizzdb_query::X` after; (2) in `Query::bind`, the closure type of
     `TableDef::live_columns` prints as `{closure}` within core and with its def path from
-    another crate; (3) nexdb-bench's `experiments` test holds `CARGO_BIN_EXE_nexdb-memory`,
+    another crate; (3) rizzdb-bench's `experiments` test holds `CARGO_BIN_EXE_rizzdb-memory`,
     whose before/after target paths differ in length; (4) the path map finds no `mod` for
-    `nexdb_core::query` (renamed `ast` in another crate). Path map: 17 items and 5 tests
-    `nexdb_core::query` → `nexdb_query::ast`. **Verdict pending the scripts agent's fix.**
-  - **After the item:** `grep -rn "nexdb_core::query\|core::query" crates tests` is empty, and
-    `nexdb_core` has no `query` module.
+    `rizzdb_core::query` (renamed `ast` in another crate). Path map: 17 items and 5 tests
+    `rizzdb_core::query` → `rizzdb_query::ast`. **Verdict pending the scripts agent's fix.**
+  - **After the item:** `grep -rn "rizzdb_core::query\|core::query" crates tests` is empty, and
+    `rizzdb_core` has no `query` module.
   - **The single-crate checks** (the spec's "Consequences"): `cargo check -p <crate>
-    --all-targets` for `nexdb-log`, `nexdb-lsm`, `nexdb-txn`, `nexdb-model`, each alone, in
+    --all-targets` for `rizzdb-log`, `rizzdb-lsm`, `rizzdb-txn`, `rizzdb-model`, each alone, in
     `AGENTS.md`'s full tier, `docs/development-process.md`'s full tier and `ci.yml`'s `full`
     job. On `e59ccf2` all four pass with 0 warnings (11, 7, 11 and 6 s warm).
   - **The fast profile** (`cargo nextest run --workspace --profile ci --no-fail-fast`, warm
@@ -1215,14 +1215,14 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     the known load-sensitive test, which passed when run alone. The cold build time was not
     measured.
   - **Test names** (`cargo nextest list --workspace`): 1 335 before, 1 336 after. Moved
-    (renamed paths): `nexdb-core query::result_tests::{debug_prints_logical_rows,
+    (renamed paths): `rizzdb-core query::result_tests::{debug_prints_logical_rows,
     equality_is_logical, new_checks_column_types, new_checks_the_column_count,
-    new_drops_empty_batches, row_views_cross_boundaries}` → `nexdb-core result::result_tests::…`
-    (Q2); `nexdb-core query::tests::{binding_checks_names_and_types,
-    column_comparisons_are_normalized}` → `nexdb-query ast::tests::…` (Q4);
-    `nexdb-model seed::tests::{fixed_seeds_ignore_the_master_of_a_run,
-    splitmix_is_deterministic_and_mixes}` → `nexdb-seed tests::…` (Q1). New:
-    `nexdb-query ast::tests::names_bind_to_live_slots` (the cut;
+    new_drops_empty_batches, row_views_cross_boundaries}` → `rizzdb-core result::result_tests::…`
+    (Q2); `rizzdb-core query::tests::{binding_checks_names_and_types,
+    column_comparisons_are_normalized}` → `rizzdb-query ast::tests::…` (Q4);
+    `rizzdb-model seed::tests::{fixed_seeds_ignore_the_master_of_a_run,
+    splitmix_is_deterministic_and_mixes}` → `rizzdb-seed tests::…` (Q1). New:
+    `rizzdb-query ast::tests::names_bind_to_live_slots` (the cut;
     `schema::tests::evolve_conform_and_slot` stays). None was deleted.
     `.config/nextest.toml` names no moved test.
   - **Line count** (`count-lines.sh`, production / support / test): before 57 694 / 2 827 /
@@ -1231,18 +1231,18 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     re-export lines, minus two imports). Q3 unchanged. The schema cut 68 795 (+39 test). In
     `c402add`, 57 700 (+1 `use`). Q4 57 700 / 2 827 / 68 793 (−2 test: the rustfmt rewrap in
     `differential.rs`). **For the item: production +6 (estimate +50), test +36 (estimate
-    +30), support 0.** Per crate after: `nexdb-core` 2 884 / 0 / 2 766, `nexdb-query` 3 079 /
+    +30), support 0.** Per crate after: `rizzdb-core` 2 884 / 0 / 2 766, `rizzdb-query` 3 079 /
     0 / 4 837.
   - **Checks on `e59ccf2`'s code, local only.** fmt; clippy `--all-targets` and `--lib --bins`
     (`-D warnings`); `check-disallowed.sh`; `cargo nextest run --workspace --no-fail-fast`
     (default profile): 1 336 of 1 336 passed. `cargo test --doc --workspace` passed (the
-    crate example of `nexdb-query` now reads `nexdb_query::`). Release clippy `--all-targets
+    crate example of `rizzdb-query` now reads `rizzdb_query::`). Release clippy `--all-targets
     -D warnings` is clean. Both documentation builds with `-D warnings` pass. The loom
-    command: 43 passed (3 + 40), and no `nexdb-model` or `nexdb-query` is compiled.
+    command: 43 passed (3 + 40), and no `rizzdb-model` or `rizzdb-query` is compiled.
     `check-bench-plain.sh` ok (11 commands); the four single-crate checks pass. On
     `68dc1a2`, in a worktree, all per-push checks pass (nextest `ci` 1 280 of 1 280).
-    `check-scripts.sh` passes on `deaed48` and `be79935`. **Not run:** `NEXDB_LSM_TINY=1` and
-    `NEXDB_STORAGE=column` full runs, and the crash campaign (batch gate).
+    `check-scripts.sh` passes on `deaed48` and `be79935`. **Not run:** `RIZZDB_LSM_TINY=1` and
+    `RIZZDB_STORAGE=column` full runs, and the crash campaign (batch gate).
 
 - **2026-11-27, note on cut C4 (code review of batch 2, finding 14; the approved spec text is
   not rewritten).** The spec's C4 row names three types made `pub` (`LsmColumnScan`,
@@ -1264,7 +1264,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
   fields (`LsmStorage(Arc<LsmAuthority>)`, `Clone`; `LsmHooks<'a>(&'a LsmAuthority)`, `Copy`)
   whose methods forward to the authority's method of the same name, same arguments, nothing
   else. Cloning an `LsmStorage` is the `Arc` clone `t.storage.clone()` was.
-  - **Uses found** (`grep -rn "\.storage\b\|\.probe\b" crates/nexdb-txn`, then each
+  - **Uses found** (`grep -rn "\.storage\b\|\.probe\b" crates/rizzdb-txn`, then each
     `storage_of`/`storage_tables` result followed; `def.storage`, `lsm::tests`' `storage`
     flag and `synchronous.rs`' `probe` are other fields). Probe, six: `stats.rs`
     `key_index_len` → `Table::key_count`; `sink_calls` → `Table::sink_calls` (`testing`);
@@ -1311,12 +1311,12 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     `ColumnScanInput::new(root, sources)` takes the root it will hold and a closure that reads
     the memtables and the version from it, which `LsmRoot::column_scan_input` passes (the same
     clones in the same order, then the box). `corrupt` and `zone_of` were `pub(super)` in a
-    crate-root module (all of `nexdb_lsm`) and are private; the child `merge_all` still sees
+    crate-root module (all of `rizzdb_lsm`) and are private; the child `merge_all` still sees
     them. Considered and left: the `pub` fields of `ColumnScanStats` and `ScanChunk`,
-    `ColumnChunks`, `LsmColumnScan::new`/`merge_all` (all named by `nexdb-txn`), and
+    `ColumnChunks`, `LsmColumnScan::new`/`merge_all` (all named by `rizzdb-txn`), and
     `MergeAllScan::new` (only `colscan.rs` calls it, but the public `merge_all`'s doc links to
-    it, and a private target would fail the documentation build). Line count: `nexdb-lsm`
-    +9 production, `nexdb-txn` −2.
+    it, and a private target would fail the documentation build). Line count: `rizzdb-lsm`
+    +9 production, `rizzdb-txn` −2.
   - **12 (`6934bff`).** `scan`'s oracle branch in `colscan_tests.rs` no longer goes through
     the engine's merge-all switch: `merge_all_oracle` opens `LsmColumnScan::merge_all` on an
     input built in the test from `LsmAuthority::load()`: the active memtable's rows, the
@@ -1352,7 +1352,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     HEAD script with these checks added fails exactly the five that expect the new behaviour.
     **Totals on the tree before and after the fix: 57 913 / 2 819 / 68 826, unchanged; no
     line changed class.**
-  - **17 (`9a2d29c`).** The slot lint also scans `crates/nexdb-lsm/src/colscan.rs` and
+  - **17 (`9a2d29c`).** The slot lint also scans `crates/rizzdb-lsm/src/colscan.rs` and
     `colscan/` (79 files, was 77), and a scope check fails, naming the file, if either moved
     file is not scanned. The fixture is unchanged (interpretation): the rule's awk program is
     path-independent and its fixture already proves it fires, so what was missing was scope;
@@ -1368,8 +1368,8 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     uncommitted `scripts/check_mir.py` in the working tree, no Rust): fmt; clippy
     `--all-targets` and `--lib --bins`; `check-disallowed.sh`; nextest `ci` 1 280 of 1 280;
     nextest full 1 335 of 1 336 (`eshop_paced_analytics_skips_above_its_capacity` failed,
-    passed alone with the other two load-sensitive tests); `NEXDB_LSM_TINY=1` and
-    `NEXDB_STORAGE=column` full 1 336 of 1 336 each; doctests; release clippy; loom 43 (3 +
+    passed alone with the other two load-sensitive tests); `RIZZDB_LSM_TINY=1` and
+    `RIZZDB_STORAGE=column` full 1 336 of 1 336 each; doctests; release clippy; loom 43 (3 +
     40); both `cargo doc` builds with `-D warnings`; `check-bench-plain.sh`; the four
     single-crate checks with 0 warnings; `check-scripts.sh`. Not run: the crash campaign, the
     MIR check (no move commit in this batch).
@@ -1385,8 +1385,8 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     error; `x/tests/mod.rs` and `tests/helper.rs` unlisted, errors); the HEAD classifier with
     them added fails all six. **Totals 57 913 / 2 819 / 68 826, unchanged, and every file's
     two counts equal the old script's.** Header comment updated.
-  - **Row 5, finding 4 (`6ef9451`).** The slot rule scans all of `crates/nexdb-lsm/src` with
-    the test-file exemption of nexdb-txn and nexdb-query (107 files, was 79; no hit). The
+  - **Row 5, finding 4 (`6ef9451`).** The slot rule scans all of `crates/rizzdb-lsm/src` with
+    the test-file exemption of rizzdb-txn and rizzdb-query (107 files, was 79; no hit). The
     hand-pinned scope check is replaced by a check that each of the three directories exists.
     Shown: a planted `.values()[0]` in `colscan.rs` and in `compact.rs` were both reported (the
     old scope reported only the first); plants removed.
@@ -1423,7 +1423,7 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
       commits unprovable. Measured with that rule: `29ab08f` 383 differences, `83f3d95` 352,
       `1ce790d` 74 (6 before), `ee4f204` 12, `e59ccf2` 3, `f09c316` 3 (1 before), `7d351ec` 1.
       All of them came from names bound under a `cfg` in `sync` and test modules (`LsmConfig` in
-      `nexdb_txn::lsm::env`), `29ab08f`'s gated `use check::*`, and every module with a
+      `rizzdb_txn::lsm::env`), `29ab08f`'s gated `use check::*`, and every module with a
       `thread_local!`.
     - **The rule taken instead (`ModuleDB.resolve_def`).** A name bound unconditionally and
       explicitly is that binding. Otherwise the name has every binding it may have in some
@@ -1455,10 +1455,10 @@ Spec: [phase-29b-crate-boundaries.md](../phase-29b-crate-boundaries.md). Every c
     status is unchanged. `AGENTS.md` names it for moves between crates.
     - Q1 (`03c08b9`): 0 differences.
     - Q4 (`e59ccf2`): 4 differences, all in `release`, none in a moved item's own logic:
-      - `nexdb_query::ast::Query::bind`: the inlined `TableDef::live_columns` closure's capture
+      - `rizzdb_query::ast::Query::bind`: the inlined `TableDef::live_columns` closure's capture
         prints `{closure} { self: copy _2 }` before (a closure of the same crate) and `{closure}
         { 0: copy _2 }` after (a closure of another crate);
-      - `nexdb_query::exec::run_counted`, `nexdb_query::exec::run_stream` and `<Plan as
+      - `rizzdb_query::exec::run_counted`, `rizzdb_query::exec::run_stream` and `<Plan as
         Display>::fmt`: other inlined scopes, with locals and scopes renumbered (`scope 69
         (inlined <Option<ResultBatch> as IntoIterator>::into_iter)` before against `scope 62`
         after; `Arguments::new::<36, 2>` scopes in `fmt`). Every changed line in the printed
@@ -1535,33 +1535,33 @@ by 29a, 29b or 29c.
 | spec | round 1, 3 (blocking) | The split rule (struct in the parent, no field visibility change) contradicted the file tables and 29c's hand-over (`IndexWriter` in `writer.rs` is invisible to `check.rs` and the tests; `keep` had no source file; `run.rs` needs field widening; unplaced `lsm.rs` items; `manifest/edit.rs`'s private imports) | Fixed: two allowed forms, chosen and logged per struct, `pub(super)` as the ceiling; private `use child::*` globs in the parent; for `index.rs` the second form is mandatory for the types 29c moves; `index/keep.rs`; the unplaced items placed or ruled |
 | spec | round 1, 4 (major) | The probe delegates did not match the markers (`latest` is never called through `Table.probe`; a literal in `testing.rs` builds a `Table`) | Fixed: six delegates; that constructor becomes a method in `table.rs` |
 | spec | round 1, 5 (major) | ADR 0024 decision 1 promises the lint the item deletes | Fixed: a dated amendment in item 8 |
-| spec | round 1, 6 (major) | `nexdb-txn`'s integration tests name `Query` and cannot depend on the query crate | Fixed: the model re-exports the AST |
+| spec | round 1, 6 (major) | `rizzdb-txn`'s integration tests name `Query` and cannot depend on the query crate | Fixed: the model re-exports the AST |
 | spec | round 1, 7 (major) | After the model depends on the query crate, single-crate test builds mix feature settings no check builds | Fixed: four `cargo check -p <crate> --all-targets` in the full tier |
 | spec | round 1, 8 (major) | `count-lines.sh` would count the split-out test files as production; `memtable/delta.rs`'s class | Fixed: test files added in the commit that creates them; the oracle file stays in the production class |
 | spec | round 1, 9 (major) | Review levels below the process for format, compaction and visibility code | Fixed: batches 1–3 at `ultra`; item 8 at `high` |
 | spec | round 1, 10 (major) | `rows: Levels` clones a map per scan; `hold` field order; the `Any + Sync` bound | Fixed: `version: Arc<Version>`, `hold: Box<dyn Send>` as the first field |
 | spec | round 1, 11 (major) | A generic adapter cannot call an inherent method on two types | Fixed: a small trait `ColumnChunks` in the scan's module |
 | spec | round 1, 12 (major) | Split estimates low by 3–5 × (import blocks count as production) | Fixed: re-estimated (+800 for the phase); the line-count criterion is judged at Phase 29's end |
-| spec | round 1, 13–15 (minor) | The `schema.rs` test tail cannot move alone; `nexdb-lsm`'s integration tests use the seed; the scope of `cfg(not(loom))` | Fixed: a rewritten test, named as a cut; 41 + 8 sites; only `nexdb-txn` needs the gate, and 29c's crates never dev-depend on the model |
+| spec | round 1, 13–15 (minor) | The `schema.rs` test tail cannot move alone; `rizzdb-lsm`'s integration tests use the seed; the scope of `cfg(not(loom))` | Fixed: a rewritten test, named as a cut; 41 + 8 sites; only `rizzdb-txn` needs the gate, and 29c's crates never dev-depend on the model |
 | spec | round 1, 16–19 (minor) | Counts in M1; the oracle in ADR 0035's amendment; `scan_stats.rs`'s doc links and visibility; C4's destination file | Fixed |
 | spec | round 1, 20–22 (minor) | A one-off scratch check; ADRs citing split files; proptest regression files | Fixed: dropped; a note rule in the header; in the move discipline |
 
 Spec review, round 2 (a second fresh agent, 2026-11-26): "approvable with listed fixes"; no
 blocking design gap; 6 major, 6 minor. All applied; no third round. Verified with no finding:
-the six probe delegates, that unit tests use only the model's seed, `nexdb-bench`'s
+the six probe delegates, that unit tests use only the model's seed, `rizzdb-bench`'s
 dependency on the model, the review levels and the ADR amendments.
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
 | spec | round 2, 1 (major) | Private `use child::*` globs break paths from outside the split module, and the import rule rejected the globs and every sibling import | Fixed: `pub use child::*` (a glob never widens an item); intra-split paths are allowed and printed |
 | spec | round 2, 2 (major) | De-indentation and longer paths let rustfmt flatten block-bodied arms and closures, which the comma rule does not absorb | Fixed: on a token difference the script formats the de-indented, rewritten source with the pinned rustfmt and compares that; a fixture |
-| spec | round 2, 3 (major) | 29a's self dev-dependency makes cargo build the plain `nexdb-txn` under loom, where `loom` is only a dev-dependency; M1's gated oracle is reachable under loom only through that path | Fixed: stated as a precondition here and as a contract clarification in the 29a spec (`loom` as a `cfg(loom)` normal dependency); the loom command runs after M1's third commit and after Q3 |
+| spec | round 2, 3 (major) | 29a's self dev-dependency makes cargo build the plain `rizzdb-txn` under loom, where `loom` is only a dev-dependency; M1's gated oracle is reachable under loom only through that path | Fixed: stated as a precondition here and as a contract clarification in the 29a spec (`loom` as a `cfg(loom)` normal dependency); the loom command runs after M1's third commit and after Q3 |
 | spec | round 2, 4 (major) | The split rule named only fields; methods and private items cross the cuts too; one grandchild file needs more than `pub(super)` | Fixed: "fields, methods and private items"; the ceiling is "not visible outside the split's root module" |
 | spec | round 2, 5 (major) | The move check must be specified as a lexer and a brace-matched splitter; methods keyed by their source `impl` header; imports by name and scope; existing destinations; the size | Fixed: specified; 650 lines of Python and 300 of fixtures |
 | spec | round 2, 6 (major) | `crate::` → `super::` is wrong inside nested modules of the folded crate; `mod delta` must be gated with its oracle | Fixed: `crate::memtable::`; gated together |
 | spec | round 2, 7–8 (minor) | Scoped rewrites for Q4/Q5; a temporary re-export after Q2; the `schema.rs` assertions are mid-test; `LsmRoot`'s builder cannot take the loom `Arc` as a receiver | Fixed |
 | spec | round 2, 9 (minor) | `index/check.rs` holds inherent `impl` blocks of moving types; 29a's spec said `as_any_mut` is 29b's | Fixed: named as a moving file (29c lists it); the 29a spec says 29c |
-| spec | round 2, 10–12 (minor) | `check-scripts.sh` lints only the gateway; the single-crate checks (`nexdb-lsm` instead of `nexdb-query`); ADRs and the README following moved files | Fixed |
+| spec | round 2, 10–12 (minor) | `check-scripts.sh` lints only the gateway; the single-crate checks (`rizzdb-lsm` instead of `rizzdb-query`); ADRs and the README following moved files | Fixed |
 
 - **2026-11-26, contract change (coordinator).** Item 8 also makes `Table.storage` private
   behind named delegates. Source: the code review of 29a's item 6 (finding 3): with
@@ -1595,9 +1595,9 @@ own: the fold (191 items, 16 591 tokens, whole files token-identical), `run.rs` 
 41 byte-layout functions and 10 constants identical; 443 literals equal) and `manifest.rs`
 (108 items; 30 byte-layout functions and 18 constants identical; 230 literals equal); the
 only token differences are two trailing commas from rustfmt. **And by the compiler:** the MIR
-of `nexdb-lsm` across the `run.rs` split and of `nexdb-log` across the `manifest.rs` split is
+of `rizzdb-lsm` across the `run.rs` split and of `rizzdb-log` across the `manifest.rs` split is
 identical in the dev, test, release and `testing` builds; every block of the old
-`nexdb-column` is present in `nexdb-lsm`. Each of the 60 `pub(super)` of the two splits is
+`rizzdb-column` is present in `rizzdb-lsm`. Each of the 60 `pub(super)` of the two splits is
 needed (reverted one at a time). All builds, both clippy runs, both documentation builds and
 43 loom tests pass at each commit.
 
@@ -1613,7 +1613,7 @@ needed (reverted one at a time). All builds, both clippy runs, both documentatio
 | 1 | review, `ultra`, 10 (minor) | Sixteen of 59 rule mutants survive the self-test (among them the split ceiling and three rule-table rules) | Fixed in `fd2836e`: a fixture per surviving mutant; 1 of 89 survives, equivalent (log, 2026-11-27) |
 | 1 | review, `ultra`, 11, 15 (nit) | A new `pub mod` that replaces nothing has no ceiling check; the self-test runs whatever rustfmt is on the path | Fixed in `fd2836e`: held to the ceiling, `Move-Allow-Pub:` trailer; the self-test copies `rust-toolchain.toml` |
 | 2, 3 | review, `ultra`, 12–14 (nit) | A wrong phrase in a commit message; two ADR notes redirect line citations that were already stale; a stray banner comment in `manifest.rs` | Recorded; the banner goes with the next commit that touches the file |
-| — | the skill's pass, outside the range, not verified by the reviewer | `FaultyTable`'s `ApplySink` impl (`nexdb-txn/src/testing.rs`) does not forward the ordered-index methods; `gce-startup.sh` runs `recovery` only from the `verify` binary | The first is placed in Phase 30a for verification (row 98); the second is by 29a's design for the ratio, and Phase 30b's harness work decides how the loaded arm's absolute time is taken from the plain binary |
+| — | the skill's pass, outside the range, not verified by the reviewer | `FaultyTable`'s `ApplySink` impl (`rizzdb-txn/src/testing.rs`) does not forward the ordered-index methods; `gce-startup.sh` runs `recovery` only from the `verify` binary | The first is placed in Phase 30a for verification (row 98); the second is by 29a's design for the ratio, and Phase 30b's harness work decides how the loaded arm's absolute time is taken from the plain binary |
 
 - **2026-11-27, incident (coordinator).** A container restart stopped both running agents;
   what was on disk survived. Both tasks were resumed in the one checkout at the same time.
@@ -1632,7 +1632,7 @@ needed (reverted one at a time). All builds, both clippy runs, both documentatio
   not reviewed by anyone before this) and the `index.rs` split `29ab08f` (13 771), in all four
   configurations; NOT EQUAL for two commits that are not moves. **The column-scan move
   `252808e` is equal in dev, test and `testing` and differs in release** in 14 bodies of
-  `nexdb_lsm::colscan`, by inlined scopes only: their callees are now in the same crate. With
+  `rizzdb_lsm::colscan`, by inlined scopes only: their callees are now in the same crate. With
   MIR inlining off the release build is EQUAL (4 394 items). Accepted, and the spec now says
   that a move between crates is compared in release with inlining off (row 100); the
   optimiser's different choices are a performance matter for the close measurement, which
@@ -1666,13 +1666,13 @@ the crash campaign, `check-mir` on the cut commits.
 | 1 | batch 2, 8 (minor) | `check_mir.py`'s header overstates "drop order": a field reorder is seen only where the touched crate constructs the value | Fixed in `72f5527` (header text) |
 | 1 | batch 2, 9 (minor) | `check-move.py` passes `edition`, `[profile.*]`, `build`, `rust-version`, `[lints]` changes in `Cargo.toml` | Fixed in `28a1687`; six fixtures |
 | 1 | batch 2, 10 (minor) | `check_mir.py`: `--configs ,` prints EQUAL for nothing; `--work` inside the checkout deletes `target/`; a relative `--work` crashes and leaves worktrees | Fixed in `72f5527`; three self-test checks |
-| 5 | batch 2, 11 (minor) | `colscan.rs`: `ColumnScanInput`'s public fields let a caller build a torn view; `corrupt` and `zone_of` reach all of `nexdb_lsm`; `Move-Allow-Pub: colscan` admits a whole module | Fixed in `0babbbb` |
+| 5 | batch 2, 11 (minor) | `colscan.rs`: `ColumnScanInput`'s public fields let a caller build a torn view; `corrupt` and `zone_of` reach all of `rizzdb_lsm`; `Move-Allow-Pub: colscan` admits a whole module | Fixed in `0babbbb` |
 | 5 | batch 2, 12 (minor) | Since C2 the scan and its oracle take the same `ColumnScanInput`, so `scan_equals_merge_all` cannot see a wrong source list | Fixed in `6934bff`; a dropped frozen memtable now fails the test; a reversed frozen order is not observable in rows (suggestion logged) |
 | 4 | batch 2, 13 (minor) | `lsm/read.rs` is documented "lock-free readers" but holds `storage_view` and `schema()`; the spec's table says "installs" for `durable.rs`, which holds one of three; `swap_version` sits in `durable.rs` | Module doc corrected in `2a153ad`; the placements stand (each install sits with its operation) and the spec's table is read that way |
 | 5 | batch 2, 14 (minor) | `AGENTS.md` says `check-mir.sh REV` must pass, and `252808e` passes only with `--no-mir-inline` (row 100); the item 5 row still says "pending"; C4 made six types `pub`, not three; C1 has no passing verdict of either tool | `AGENTS.md` and the row corrected in `4350e73`; C1 is a cut (its evidence is reading and tests), `check-mir` is re-run on it after finding 6a's fix for the record. Row 100 refines a check that row 98 added under delegation; it changes no P3 exit criterion; reported to the user in the phase-close report |
 | 1 | batch 2, 15 (minor) | `count-lines.sh`: `#[cfg(test)]` followed by a multi-line attribute counts as production; an unlisted file under a listed test directory is silently production; an `awk` failure exits 1 silently | Fixed in `24e3bf9`; an unlisted file under a test directory is an error; totals unchanged |
 | 4 | batch 2, 16 (nit) | Four `pub(super)` are needed only by `lsm/tests.rs` | Accepted: a `cfg`-dependent visibility would be worse than a `pub(super)` inside one module |
-| 5 | batch 2, 17 (nit) | The slot and probe lints of `check-disallowed.sh` scan `crates/nexdb-txn/src`; `colscan` left that scope | Slot lint's scope extended in `9a2d29c`, with a scope check; the probe lint is gone (`ce96619`) |
+| 5 | batch 2, 17 (nit) | The slot and probe lints of `check-disallowed.sh` scan `crates/rizzdb-txn/src`; `colscan` left that scope | Slot lint's scope extended in `9a2d29c`, with a scope check; the probe lint is gone (`ce96619`) |
 
 Tool fixes for the second code review's findings 1–10 (2026-11-27; delegated agent, tools only,
 local checks). Commits: `a935340` (check-mir, finding 6), `c78c10a` (check-move follows
@@ -1698,14 +1698,14 @@ arrived after the second); nothing was undone.
 | 10 | `--configs` with no configuration exits 2; `--work` is resolved against the caller's directory and refused inside the checkout | `cli_empty_configs`, `cli_work_inside_checkout` (the caller's `target/` stays), `cli_relative_work_from_subdir` (no worktree left) |
 | Q4 | Re-exports of moved items (coordinator): a rewrite's target may hold the items through a re-export; a glob of a module that moved whole, in the module that declares it now, no wider than a `pub` item of the old module reached; an old glob followed by the moves; a `mod` line removed whose file went to a declared module of another crate passes when the old parent keeps no name for it; a macro-made item is the moved one when reached through a glob of the module it moved to. In passing: a `mod` declaration's visibility was stored `pub ( crate )`, which `reach` read as public | must pass `ast_module_to_crate_root_glob` (moved tests' `use super::*`, a macro-made item); must fail `ast_reexport_shadowed_by_other_item`, `ast_root_glob_of_unmoved_module`, `ast_moved_file_new_glob`, `ast_root_glob_widens` |
 | Q1 | check-mir: a module that becomes a new crate's root is mapped to it (by the `Move-Rewrites` seed); an item at a crate root is qualified in its own header (`const SEED_VAR:`) | EQUAL `module_becomes_crate_root`; NOT EQUAL `module_becomes_crate_root_const_changed` |
-| Q4 | check-mir, four location-only kinds the move's author reported: a renamed file's module maps to the renamed file's module (old gone, new new); a macro-made function printed through a glob re-export (`nexdb_query::sum`) is resolved to the macro's module only when the printed module has no such name and exactly one workspace glob whose file defines a macro and passes the name to an invocation; `{closure@PATH::{closure#N}}` of a workspace crate is `{closure}`; the run's own target directory in a string (`CARGO_BIN_EXE_x`) is `<target>` | EQUAL `module_renamed_into_other_crate`, `macro_made_fn_through_glob`, `closure_of_other_crate`, `bin_exe_path_in_test`; NOT EQUAL twins `module_renamed_onto_existing_module`, `macro_made_fn_through_glob_body_changed`, `closure_of_other_crate_changed`, `bin_exe_path_beside_changed_text` |
+| Q4 | check-mir, four location-only kinds the move's author reported: a renamed file's module maps to the renamed file's module (old gone, new new); a macro-made function printed through a glob re-export (`rizzdb_query::sum`) is resolved to the macro's module only when the printed module has no such name and exactly one workspace glob whose file defines a macro and passes the name to an invocation; `{closure@PATH::{closure#N}}` of a workspace crate is `{closure}`; the run's own target directory in a string (`CARGO_BIN_EXE_x`) is `<target>` | EQUAL `module_renamed_into_other_crate`, `macro_made_fn_through_glob`, `closure_of_other_crate`, `bin_exe_path_in_test`; NOT EQUAL twins `module_renamed_onto_existing_module`, `macro_made_fn_through_glob_body_changed`, `closure_of_other_crate_changed`, `bin_exe_path_beside_changed_text` |
 
 Run against the tool before each fix, every new must-pass (EQUAL) fixture failed and every
 must-fail (NOT EQUAL) fixture of a new rule passed, except three kept as regression guards that
 the old tool already rejected for another reason (`extern_glob_result_becomes_prelude`, the
 three `ast_` must-fail cases other than `ast_root_glob_widens`) and the check-mir reexport pair,
 which does not make rustc print the re-export path (that step was verified on `e59ccf2`: its
-`query` test prints `nexdb_model::count`). All earlier fixtures pass: check-move 120 cases,
+`query` test prints `rizzdb_model::count`). All earlier fixtures pass: check-move 120 cases,
 check-mir 40 (both run by `scripts/check-scripts.sh`, which passes, shellcheck included).
 Finding 8's text was checked against the reviewer's probes: a field reorder is NOT EQUAL where
 the crate constructs the value (`m3a`) and EQUAL where only a dependent constructs it or the
@@ -1767,11 +1767,11 @@ keywords needed, each removed alone breaks a build; imports keep `crate::sync` a
 `ff2c632`: 61 items each side). **Q4's MIR verdict is confirmed independently of the rule
 that had no fixture (rows 101 and 102):** in the ten `query` tests `count`, `sum`, `min`,
 `max` and `avg` are bare calls resolved by one file-level `use`, before to
-`nexdb_core::query`, after to the root glob of `ast`, whose `agg_builders!` text is
+`rizzdb_core::query`, after to the root glob of `ast`, whose `agg_builders!` text is
 byte-identical. The reviewer's verdicts at `eb0206a`: `29ab08f`, `ff2c632` MOVE and EQUAL;
 `03c08b9`, `e59ccf2` MOVE and EQUAL with `--no-mir-inline`; the cut `1ce790d` EQUAL (156
-items each side, one path changed). Public API (rustdoc item lists): `nexdb-txn`, `nexdb-lsm`,
-`nexdb-log` unchanged; nothing exported beyond the spec. Test names: 1 335 → 1 336, every
+items each side, one path changed). Public API (rustdoc item lists): `rizzdb-txn`, `rizzdb-lsm`,
+`rizzdb-log` unchanged; nothing exported beyond the spec. Test names: 1 335 → 1 336, every
 difference explained. Loom 43, no model or query crate in the loom build. The `code-review`
 skill at `max` again made one pass; its 13 findings were reproduced by the reviewer. Not run
 by the reviewer: the full tier; `check-mir` with inlining on for the two cross-crate moves.
@@ -1787,5 +1787,5 @@ by the reviewer: the full tier; `check-mir` with inlining on for the two cross-c
 | 7 | batch 3, 7 (minor) | `tests/seed` is outside two lint lists of `check-disallowed.sh` and the dirty check of `crash-campaign.sh` that covered its code as `tests/model/src/seed.rs` | Fixed in `1137cef`; a planted `ProjectionDef` and a planted `raw_parts_mut` under `tests/seed/src` are each reported |
 | 7 | batch 3, 8 (nit) | The new model-use lint misses a use between two `'"'` char literals and after a multi-line string's closing quote | Accepted: contrived; the lint guards against an ordinary import |
 | 7 | batch 3, 9 (nit) | `AGENTS.md`'s `for` loop over the single-crate checks returns the last status only | Fixed in `1d11f97` |
-| 7 | batch 3, 10 (nit) | `nexdb-query/src/ast.rs`'s module doc still describes result sets and "evaluation elsewhere" | Fixed in `14418b5` |
+| 7 | batch 3, 10 (nit) | `rizzdb-query/src/ast.rs`'s module doc still describes result sets and "evaluation elsewhere" | Fixed in `14418b5` |
 | 7 | batch 3, 11 (nit) | `1ce790d`'s message says the script "refuses to check" the file; it reports six differences, all consistent with a re-homing | Recorded here; the message stands |

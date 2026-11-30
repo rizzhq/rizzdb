@@ -55,7 +55,7 @@ executor; no such executor exists (its 2026-11-26 audit amendment).
    thread holds the tree) from `Idle`.
 7. **ADR 0011's seeded executor is narrowed, not built in full.** Under the `testing` feature
    a `SeededExecutor` runs ready background tasks on the calling thread in an order drawn
-   from `NEXDB_SEED`; simulation tests that want interleaved maintenance use it. Transaction
+   from `RIZZDB_SEED`; simulation tests that want interleaved maintenance use it. Transaction
    drivers stay on OS threads and loom, as built. ADR 0011 is amended accordingly.
 
 ## Alternatives considered

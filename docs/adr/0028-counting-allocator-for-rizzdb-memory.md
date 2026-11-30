@@ -1,0 +1,84 @@
+# 0028. A counting allocator for `rizzdb-memory`
+
+- **Status:** Accepted (2026-11-16, code review of Phase 22 item 11; agent judgment under the
+- **Audit (2026-11-26):** checked against the code and later ADRs: the Decision matches the code.
+  P2 delegation)
+- **Date:** 2026-11-16
+- **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
+- **Related:** ADR 0011 (disallowed APIs); [development process](../development-process.md)
+  ("No `unsafe` without an ADR")
+
+## Context
+
+`rizzdb-memory build-transient` (Phase 14 item 1) asserts that a handover build's transient
+heap stays within a computed bound. It measures the transient as the peak of the live heap
+during the build minus the heap once the build is attached. The live heap comes from
+`stats_alloc` (allocated minus deallocated bytes); the peak comes from a thread that polls
+it in a spin loop. Under CPU contention the polling thread is descheduled and misses peaks:
+`handover_builds_stream_within_two_chunks` failed in a loaded DoD run because the smaller
+build's peak was under-measured, so the transient appeared to grow with the row count. The
+check therefore carries a slack of one scan chunk for the sampler, and it is still
+load-sensitive.
+
+An exact peak needs the allocator to keep it: on every allocation, the maximum of the live
+bytes so far, resettable before each build. `stats_alloc` keeps no peak. A global allocator
+is an `unsafe impl GlobalAlloc`, and the workspace forbids `unsafe` code without an ADR.
+
+The other subcommands of the same binary (V4 memory, `larger-than-memory`,
+`oversized-reopen`, `rep-bytes`, `--workload`) report live-heap figures that earlier phases
+measured with `stats_alloc` over `System`; they must keep `System`'s behaviour (in-place
+`realloc`, lazily zeroed `alloc_zeroed`) and the same accounting, so their figures stay
+comparable.
+
+## Decision
+
+1. `crates/rizzdb-bench/src/peak.rs` defines `CountingAlloc`, a global allocator used only by
+   the `rizzdb-memory` binary (`#[global_allocator]` in `src/bin/memory.rs`). It is the only
+   `unsafe` code in the repository.
+2. Every method delegates unchanged to `System`: `alloc`, `dealloc`, `alloc_zeroed` and
+   `realloc` call the same `System` method with the same arguments and return its result.
+   No header, no copy, no other allocation.
+3. Counting, with relaxed atomics: a successful `alloc` or `alloc_zeroed` adds the layout's
+   size to the live bytes (`fetch_add`) and raises the peak to the new total (`fetch_max`);
+   `dealloc` subtracts it (`fetch_sub`); a successful `realloc` adds or subtracts the size
+   difference, raising the peak when it grows. This is `stats_alloc`'s accounting (realloc
+   growth and shrinkage), so `live()` reports what `stats_alloc` reported.
+   `reset_peak()` sets the peak to the current live bytes; `peak()` reads it.
+4. The workspace lint `unsafe_code` is `deny` instead of `forbid`, so that `peak.rs` alone can
+   carry `#![allow(unsafe_code)]`; every `unsafe` block and the `unsafe impl` have a
+   `SAFETY:` comment. `scripts/check-disallowed.sh` fails if the word `unsafe` or
+   `allow(unsafe_code)` appears in any Rust file under `crates/` or `tests/` other than
+   `peak.rs`.
+5. `peak.rs` has a unit test of the counts (alloc, zeroed alloc, growing and shrinking
+   realloc, dealloc, reset).
+6. `build-transient` reads the build's peak from the allocator (reset before the build) and
+   drops the sampler. Its flatness check keeps a slack of one chunk, now for the data: the
+   exact peak still varies with where the scan chunks end relative to the builder's vector
+   growth (an index build measured 25 KiB at 25 000 rows and 33 KiB at 100 000, against a
+   bound that grows by 1 KiB).
+
+## Alternatives considered
+
+- **Keep the polling sampler:** load-sensitive by construction (a descheduled thread misses
+  peaks); the slack it needs hides real growth of up to a chunk.
+- **`peak_alloc` (used briefly in `fb3ce71`):** keeps a resettable peak, but its `realloc`
+  always allocates, copies and frees, and its `alloc_zeroed` allocates and then writes zeros,
+  for the whole binary: the other subcommands' figures would no longer be `System`'s.
+- **`cap`:** wraps any allocator and delegates, but its peak (`max_allocated`, feature
+  `stats`) has no reset and is not raised by `realloc` growth.
+- **`allocation-counter`:** counts per thread inside a closure; a build that allocates on
+  another thread, or a live-heap figure for the whole process, is out of reach.
+- **`tracking-allocator`:** adds a header to every allocation (changing sizes and
+  alignment) and leaves `realloc` to the default allocate-and-copy.
+- **Forking a crate into the workspace:** the same `unsafe` code, with more of it.
+
+## Consequences
+
+- `build-transient` is exact, deterministic for a given row count and independent of load.
+- The binary's other figures are unchanged: same `System` calls, same accounting as
+  `stats_alloc`.
+- The repository has one small `unsafe` module; any other `unsafe` fails
+  `check-disallowed.sh`, and `deny` still rejects it at compile time without an explicit
+  `allow`.
+- `stats_alloc` stays for the allocation tests (`capture_bound.rs`, `block_charge.rs`,
+  `sim_pages.rs`), which measure live bytes only.

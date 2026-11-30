@@ -1,15 +1,17 @@
 [package]
-name = "nexdb-model"
+name = "rizzdb-model"
 version = "0.0.0"
 description = "Reference MVCC model: the single-threaded oracle later phases are checked against, with the reference query evaluator."
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
-nexdb-core.workspace = true
-nexdb-query.workspace = true
-nexdb-seed.workspace = true
+rizzdb-core.workspace = true
+rizzdb-query.workspace = true
+rizzdb-seed.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

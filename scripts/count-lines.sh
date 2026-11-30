@@ -42,41 +42,41 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 script="$root/scripts/count-lines.sh"
 
 test_files=(
-  crates/nexdb-log/src/checkpoint/edit_log_tests.rs
-  crates/nexdb-log/src/checkpoint/edit_log_tests/crash_points.rs
-  crates/nexdb-log/src/checkpoint/v2_tests.rs
-  crates/nexdb-log/src/manifest/edit_tests.rs
-  crates/nexdb-log/src/manifest/tests.rs
-  crates/nexdb-lsm/src/colblock/tests.rs
-  crates/nexdb-lsm/src/encoding/tests.rs
-  crates/nexdb-query/src/exec_kernel_tests.rs
-  crates/nexdb-index/src/file_tests.rs
-  crates/nexdb-txn/src/checkpoint_capture_tests.rs
-  crates/nexdb-txn/src/close_loom.rs
-  crates/nexdb-txn/src/close_tests.rs
-  crates/nexdb-txn/src/index/loom_tests.rs
-  crates/nexdb-txn/src/index/tests.rs
-  crates/nexdb-txn/src/index_file_engine_tests.rs
-  crates/nexdb-txn/src/lib_tests.rs
-  crates/nexdb-txn/src/loom_read_guard/index.rs
-  crates/nexdb-txn/src/loom_read_guard/mod.rs
-  crates/nexdb-txn/src/lsm/colscan_tests.rs
-  crates/nexdb-txn/src/lsm/publish/loom_tests.rs
-  crates/nexdb-txn/src/lsm/tests.rs
-  crates/nexdb-txn/src/pipeline_loom.rs
-  crates/nexdb-txn/src/sync_tests.rs
+  crates/rizzdb-log/src/checkpoint/edit_log_tests.rs
+  crates/rizzdb-log/src/checkpoint/edit_log_tests/crash_points.rs
+  crates/rizzdb-log/src/checkpoint/v2_tests.rs
+  crates/rizzdb-log/src/manifest/edit_tests.rs
+  crates/rizzdb-log/src/manifest/tests.rs
+  crates/rizzdb-lsm/src/colblock/tests.rs
+  crates/rizzdb-lsm/src/encoding/tests.rs
+  crates/rizzdb-query/src/exec_kernel_tests.rs
+  crates/rizzdb-index/src/file_tests.rs
+  crates/rizzdb-txn/src/checkpoint_capture_tests.rs
+  crates/rizzdb-txn/src/close_loom.rs
+  crates/rizzdb-txn/src/close_tests.rs
+  crates/rizzdb-txn/src/index/loom_tests.rs
+  crates/rizzdb-txn/src/index/tests.rs
+  crates/rizzdb-txn/src/index_file_engine_tests.rs
+  crates/rizzdb-txn/src/lib_tests.rs
+  crates/rizzdb-txn/src/loom_read_guard/index.rs
+  crates/rizzdb-txn/src/loom_read_guard/mod.rs
+  crates/rizzdb-txn/src/lsm/colscan_tests.rs
+  crates/rizzdb-txn/src/lsm/publish/loom_tests.rs
+  crates/rizzdb-txn/src/lsm/tests.rs
+  crates/rizzdb-txn/src/pipeline_loom.rs
+  crates/rizzdb-txn/src/sync_tests.rs
 )
 
 support_files=(
-  crates/nexdb-index/src/testing.rs
-  crates/nexdb-index/src/testing/fixture.rs
-  crates/nexdb-log/src/state.rs
-  crates/nexdb-log/src/testing.rs
-  crates/nexdb-log/src/testing/full_state.rs
-  crates/nexdb-lsm/src/colscan/merge_all.rs
-  crates/nexdb-txn/src/columnar.rs
-  crates/nexdb-txn/src/ordered/probe.rs
-  crates/nexdb-txn/src/testing.rs
+  crates/rizzdb-index/src/testing.rs
+  crates/rizzdb-index/src/testing/fixture.rs
+  crates/rizzdb-log/src/state.rs
+  crates/rizzdb-log/src/testing.rs
+  crates/rizzdb-log/src/testing/full_state.rs
+  crates/rizzdb-lsm/src/colscan/merge_all.rs
+  crates/rizzdb-txn/src/columnar.rs
+  crates/rizzdb-txn/src/ordered/probe.rs
+  crates/rizzdb-txn/src/testing.rs
 )
 
 # Prints "<code lines outside inline test modules> <code lines inside them>" for one file, or

@@ -35,16 +35,16 @@ item 4 measures each once before the campaign, and a miss stops the phase for a 
    the codec proptests (criterion 1) and the columnar-scan proptest: `column_scan` equals the
    projection of `scan` at random snapshots, column subsets, filters and chunk sizes, with the
    transaction overlay (updates moving rows into and out of the filter range, deletes,
-   inserts), on column, LSM and reference tables. The query differential (`nexdb-query`) runs
+   inserts), on column, LSM and reference tables. The query differential (`rizzdb-query`) runs
    every query on column tables through the row path, the table-columns path and, where
    present, a projection, with equal results.
 3. **Crash safety.** A `SimVfs` crash at every operation of a flush, a merge compaction and a
    checkpoint of a column table, and of a recovery that replays and spills into one, recovers to
-   the model; the crash loop `nexdb-experiment crash --storage column --iterations 20` passes
+   the model; the crash loop `rizzdb-experiment crash --storage column --iterations 20` passes
    20/20 for each of seeds 1–10 (`release-checked`); the process-kill test passes 20/20 with a
    column table (debug and release).
 4. **Data 4× the memory budget (P1 exit criterion 2 for column-primary tables).** The 13b 4×
-   run with `--storage column` (`nexdb-memory larger-than-memory --budget-mib 64 --seconds 300
+   run with `--storage column` (`rizzdb-memory larger-than-memory --budget-mib 64 --seconds 300
    --storage column`, `StdVfs`, three seeds): live encoded row data ≥ 256 MiB, live heap ≤
    `memory_budget + 64 MiB` at every sample in every stage, every read checked against the
    digest; a fourth reader running columnar scans of `(k, ver)` with a filter `k` in a range of
@@ -70,7 +70,7 @@ item 4 measures each once before the campaign, and a miss stops the phase for a 
    covering projection is answered by the table-columns scan (no `Unavailable`), and the
    automatic planner uses it by the rules under "Planner"; zone maps: a filter that excludes
    every block of a run decodes no value of that run's blocks (`LsmStats::column_values_skipped`
-   counts the slots). **Measured** (`nexdb-experiment column-scan --rows 1000000`, the L1 table
+   counts the slots). **Measured** (`rizzdb-experiment column-scan --rows 1000000`, the L1 table
    loaded, then flushed and compacted until no memtable and no level-0 run remain, each side's
    source count recorded; three runs): `SUM(value)`, `COUNT(*)` grouped by `category`, and
    `SUM(value) WHERE id < 100 000`, each on a column table through the table-columns path
@@ -84,7 +84,7 @@ item 4 measures each once before the campaign, and a miss stops the phase for a 
    `value_len` 4, row ≈ 50 with a 50 % NULL Json payload); a column entry ≈ 22 B (sequence and ts
    FOR ≈ 4, `id` FOR ≈ 3, `category` dictionary ≈ 1, `value` FOR ≈ 3, payload ≈ 10 plain or
    dictionary, validity ≈ 1): ratio ≈ 0.3.
-6. **Lock holds and latency.** The latency run with column tables (`nexdb-experiment latency
+6. **Lock holds and latency.** The latency run with column tables (`rizzdb-experiment latency
    --seconds 60 --storage column`, three runs) keeps p99.9 hold ≤ 1 ms for every class but
    `Commit`, and single-row `commit()` p99 ≤ 5 ms; `tests/work_bound.rs` passes with a column
    table. *Estimate:* the commit path is the LSM's (memtable apply); flush and compaction run
@@ -107,10 +107,10 @@ item 4 measures each once before the campaign, and a miss stops the phase for a 
    forced queries at once).
 9. **No regression.** Every existing test passes in what it asserts (a test that asserts
    `TableStorage::Lsm` asserts `is_lsm()` where a column table may stand in), also with
-   `NEXDB_LSM_TINY=1`; the storage-parametrized suites (listed under "Storage selection") run
+   `RIZZDB_LSM_TINY=1`; the storage-parametrized suites (listed under "Storage selection") run
    with `Column` too; databases mixing reference, LSM and column tables pass the differential
    and the recovery matrix; a Phase 14 database opens unchanged; the CI job `storage-column`
-   runs the workspace suite with `NEXDB_STORAGE=column` (new tables of `EngineConfig::default()`
+   runs the workspace suite with `RIZZDB_STORAGE=column` (new tables of `EngineConfig::default()`
    column-primary).
 
 ## Scope
@@ -121,7 +121,7 @@ block named by the footer's reserved bytes; `TableStorage::Column` (catalog tag 
 reading column runs for column tables; `Authority::column_scan` with a default over
 `scan_chunk` and the LSM's columnar merge; zone-map value skipping; the planner's table-columns
 path; harness switches (`--storage column` for the crash loop, latency, write amplification and
-the 4× run; process kill); `NEXDB_STORAGE` for the CI job; measurements.
+the 4× run; process kill); `RIZZDB_STORAGE` for the CI job; measurements.
 
 **Out (recorded for Phase 17 or P2):** segment-scale column files (row groups of 100 k rows or
 more), timestamped delete bitmaps, a row locator and segment generations as ADR 0015 first
@@ -130,7 +130,7 @@ it "with or after Phase 15's segment reader"; decision 1 builds no segment reade
 to P2, recorded in `p1-plan.md`); compression beyond FOR, dictionaries and bit-packing; I/O
 skipping by zone maps (they save decode CPU only, never reads: a block still takes part in the
 merge); vectorized filters inside blocks; a columnar key tree; Json zone maps (the planner never
-pushes down Json, `nexdb-query/src/plan.rs:184`).
+pushes down Json, `rizzdb-query/src/plan.rs:184`).
 
 ## References studied
 
@@ -146,12 +146,12 @@ pushes down Json, `nexdb-query/src/plan.rs:184`).
 - **TiFlash DeltaMerge** (listed in `docs/references.md` for Phase 7c; not re-read for this
   phase): a stable columnar layer plus a delta, merged by key and version. The shape of our
   design (sorted columnar runs plus a delta merged by `(RowId, ts)`).
-- **Our own 13b and 14 code:** the run file (`nexdb-lsm/src/run.rs`: header `run.rs:8`, entry
+- **Our own 13b and 14 code:** the run file (`rizzdb-lsm/src/run.rs`: header `run.rs:8`, entry
   blocks, index, Bloom filter, properties, the 64-byte footer with reserved bytes 24–28 checked
-  zero at `run.rs:321`), the block cache of decoded blocks (`nexdb-lsm/src/cache.rs`), the
-  validity and canonical-encoding ideas of `nexdb-column` (the Phase 14 segment file's canonical
-  encoding rules S11), the merge cursor (`nexdb-lsm/src/iter.rs`), the row overlay
-  (`nexdb-txn/src/txn.rs:142`).
+  zero at `run.rs:321`), the block cache of decoded blocks (`rizzdb-lsm/src/cache.rs`), the
+  validity and canonical-encoding ideas of `rizzdb-column` (the Phase 14 segment file's canonical
+  encoding rules S11), the merge cursor (`rizzdb-lsm/src/iter.rs`), the row overlay
+  (`rizzdb-txn/src/txn.rs:142`).
 
 ## Design
 
@@ -204,9 +204,9 @@ value decode of blocks whose zone maps exclude the filter.
    `EngineConfig::column_primary_tables` names tables created column-primary under
    `RowStorage::Lsm` (mixed databases); under `RowStorage::Reference` both are `Unsupported`,
    like LSM tables (ADR 0013: a reference engine runs on references only). The Phase 8 in-memory
-   test authority (`columnar_tables`) is unchanged and unrelated. `NEXDB_STORAGE=column` makes
+   test authority (`columnar_tables`) is unchanged and unrelated. `RIZZDB_STORAGE=column` makes
    `RowStorage::Column` the default of `EngineConfig::default()` in debug builds (like
-   `NEXDB_LSM_TINY`).
+   `RIZZDB_LSM_TINY`).
 4. **The key tree stays row-format.**
 5. **Block bounds:** a column block closes at `LsmConfig::max_block_entries` entries (default
    1 024, the 13b step bound `MAX_BLOCK_ENTRIES`; tiny 16; a writer setting only, never a
@@ -215,7 +215,7 @@ value decode of blocks whose zone maps exclude the filter.
    16 KiB: the L1 table gets ≈ 740 entries per block (good for scans), the 4× table ≈ 70 (point
    reads stay cheap, criterion 4). Tiny settings give several blocks per run, so cross-block
    cursors, index search, zone skipping inside a run and chunk resume inside a run are
-   exercised under `NEXDB_LSM_TINY`.
+   exercised under `RIZZDB_LSM_TINY`.
 6. **Text and Json per block:** a block dictionary or plain, chosen by a canonical rule (C7).
    Nothing per column stays resident outside a block (larger-than-memory, criterion 4).
 7. **Zone maps** per block and value column, Json excluded: min and max of the non-NULL values
@@ -253,28 +253,28 @@ branches on LSM today switches to `is_lsm()` or matches the three values:
 
 | Site | Change |
 | --- | --- |
-| `nexdb-log/src/codec.rs:432–450` (`CreateTable` encode) | `kind_version` 2 and the storage byte for `Lsm` (2) **and `Column` (3)**; under `FORMAT_1` creating a column table is `Unsupported` (as an LSM table is) |
+| `rizzdb-log/src/codec.rs:432–450` (`CreateTable` encode) | `kind_version` 2 and the storage byte for `Lsm` (2) **and `Column` (3)**; under `FORMAT_1` creating a column table is `Unsupported` (as an LSM table is) |
 | `codec.rs:521–526` (decode) | tag 3 → `Column`; any other unknown tag stays "invalid storage kind" |
-| `nexdb-txn/src/lib.rs:517` (WAL segment cap) | `row_storage.is_lsm()` |
+| `rizzdb-txn/src/lib.rs:517` (WAL segment cap) | `row_storage.is_lsm()` |
 | `lib.rs:900–951` (`new_authority`), `:968–1033` (`open_authority`) | `def.storage.is_lsm()` builds/opens `LsmAuthority` with the block format of `def.storage` |
 | `lib.rs:911–913`, `:982` (`lsm_unsupported`) | also for `Column` under `RowStorage::Reference` |
 | `lib.rs:1877–1883` (storage at creation) | a name in `columnar_tables` (the Phase 8 test authority) wins as today; else `Column` if `row_storage == Column` or the name is in `column_primary_tables` (`Unsupported` under `Reference`); else as today |
 | `lib.rs:979–1006` (`open_authority`) | the component must match `def.storage` (`Lsm`/`Column` ↔ an LSM entry, `Reference` ↔ full-state); a mismatch is `CheckpointCorrupted` (today the component alone decides) |
-| `nexdb-bench/src/crash.rs:401` (`lsm = storage == Lsm`) | `storage.is_lsm()` |
-| `nexdb-txn/src/recovery.rs:326` (replay spills) | `is_lsm()` |
+| `rizzdb-bench/src/crash.rs:401` (`lsm = storage == Lsm`) | `storage.is_lsm()` |
+| `rizzdb-txn/src/recovery.rs:326` (replay spills) | `is_lsm()` |
 | `lsm_status`, `lsm_stats`, `lsm_freeze`, `lsm_flush`, test hooks | accept column tables (they are LSM tables) |
 
 The storage-parametrized suites gain `Column`: `tests/differential.rs` (a `column_config()` and
 the identical-history comparison over three storages), `tests/checkpoint.rs`
 (`storage_config`), `tests/persisted_recovery.rs` (the `[Reference, Lsm]` loop),
-`tests/lsm.rs` and `tests/lsm_campaign.rs` (mixed databases), `nexdb-bench` crash loop,
+`tests/lsm.rs` and `tests/lsm_campaign.rs` (mixed databases), `rizzdb-bench` crash loop,
 latency and the 4× run (`--storage column`), `tests/process_kill.rs` (its `lsm: bool` becomes
 `RowStorage`). Suites that pin `RowStorage::Lsm` for LSM-specific behavior stay as they are.
 
 ### Types and interfaces
 
 ```rust
-// nexdb-lsm/src/run.rs
+// rizzdb-lsm/src/run.rs
 /// How a run's data blocks are encoded (run header byte 17; 0 for every 13b run).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockFormat {
@@ -321,7 +321,7 @@ impl RawColumnBlock {
     /// Sequences, timestamps and kinds (C4–C6).
     pub fn decode_keys(&self) -> Result<BlockKeys>;
     /// The values of column slot `c` (C7–C10 for that column, C11 against its zone).
-    pub fn decode_column(&self, c: usize, keys: &BlockKeys) -> Result<nexdb_core::Column>;
+    pub fn decode_column(&self, c: usize, keys: &BlockKeys) -> Result<rizzdb_core::Column>;
 }
 pub struct BlockKeys { pub sequences: Vec<u64>, pub ts: Vec<Timestamp>, pub puts: Vec<bool> }
 
@@ -332,7 +332,7 @@ impl Zone {
     pub fn may_match(&self, range: &ValueRange) -> bool;
 }
 
-// nexdb-txn/src/authority.rs
+// rizzdb-txn/src/authority.rs
 pub trait Authority {
     // …
     /// A scan of the rows visible at `ts`, as batches of `columns` (table columns, in this
@@ -354,7 +354,7 @@ pub trait ColumnScan {
 }
 pub struct ColumnChunk { pub batch: Batch, pub more: bool }
 
-// nexdb-txn/src/txn.rs
+// rizzdb-txn/src/txn.rs
 impl Txn<'_> {
     /// The table's visible rows at the snapshot as a batch of `columns`, filtered, with the
     /// write-set overlay (below), through `Authority::column_scan` in chunks of `work_batch`.
@@ -363,7 +363,7 @@ impl Txn<'_> {
         filter: Option<&ValueRange>) -> Result<Batch>;
 }
 
-// nexdb-core/src/query.rs
+// rizzdb-core/src/query.rs
 pub enum AccessPath { Row, Column, Index, /// Phase 15: the authority's columnar scan.
     TableColumns }
 ```
@@ -498,7 +498,7 @@ rejected in release builds through `block(i)` (test).
    dictionary-encoded results are a Phase 17 candidate. `next_chunk(max)` stops after `max`
    sequences examined.
 6. The memtable sources give values per column: `DeltaRoot::value(c, entry)` (today private,
-   `nexdb-column/src/view.rs:106`) becomes public, so a memtable source reads only the requested
+   `rizzdb-column/src/view.rs:106`) becomes public, so a memtable source reads only the requested
    columns and the filter column.
 
 The default `column_scan` (reference authority, LSM row format) wraps `scan_chunk`, projects
@@ -513,7 +513,7 @@ transaction's own `Insert` and `Update` rows of the table that pass the filter, 
 ### Planner
 
 For a column table (`def.storage == Column`), in order, as the Phase 6/7b rules do for the
-other paths (`nexdb-query/src/plan.rs:224–230`):
+other paths (`rizzdb-query/src/plan.rs:224–230`):
 
 1. A primary-key equality: the row path (`get_by_key`), unchanged.
 2. A primary-key range: the row path (`Scan::RowRange`, a key-tree seek, `plan.rs:154–157`),
@@ -529,8 +529,8 @@ Forced paths: `AccessPath::Column` on a column table uses a covering projection 
 one, else `TableColumns`; `AccessPath::TableColumns` forces the table-columns scan on any table
 (through the default `column_scan` on other storages; the query differential uses it). EXPLAIN
 prints `table-columns scan of <table> (<columns>)` with the pushdown. Code sites: the
-`nexdb-query` `Reader` trait (`reader.rs`) gains `scan_table_columns`; `exec.rs` an arm for
-`Scan::TableColumns`; `nexdb_txn::testing`'s fault-injecting authority wrapper (`testing.rs:351`)
+`rizzdb-query` `Reader` trait (`reader.rs`) gains `scan_table_columns`; `exec.rs` an arm for
+`Scan::TableColumns`; `rizzdb_txn::testing`'s fault-injecting authority wrapper (`testing.rs:351`)
 forwards `column_scan` and injects its read faults into it.
 
 ### Concurrency
@@ -579,7 +579,7 @@ slot count (above).
 | Latency run and work bound with column tables | measurement + CI | 6 |
 | Write amplification 600 s `--storage column`, run bytes per tree | measurement | 7 |
 | Projection and index on a column table: persist, reopen, `builds` 0 | integration | 8 |
-| Mixed databases (reference, LSM, column) in the differential and the recovery matrix; `NEXDB_STORAGE=column` CI job; full DoD | regression | 9 |
+| Mixed databases (reference, LSM, column) in the differential and the recovery matrix; `RIZZDB_STORAGE=column` CI job; full DoD | regression | 9 |
 
 ## Open questions
 
@@ -592,9 +592,9 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Reviewed | `c42d593`; review: commit "items 1a–1b review fixes" |
-| 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
-| 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Reviewed | `70bb3bf`; review: commit "item 2a review fixes" |
+| 1a | `rizzdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Reviewed | `c42d593`; review: commit "items 1a–1b review fixes" |
+| 1b | `rizzdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
+| 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `RIZZDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `RIZZDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Reviewed | `70bb3bf`; review: commit "item 2a review fixes" |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Reviewed | commit "Phase 15 item 2b"; review fixes |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Reviewed | `ebb02e5`; review: commit "items 3a–3b review fixes" |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Reviewed | `9c5b9fe`; review: commit "items 3a–3b review fixes" |
@@ -603,8 +603,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 **Parallelism.** 1a is independent of the engine; 1b needs 1a; 2a needs 1b; 2b and 3a need 2a
 and may run in parallel; 3b needs 3a. C4's index checks and C2's `schema_columns` need run
-context: tested in 1b. FOR packing: `nexdb-column`'s `Packed` is crate-private and word-based
-(`segment.rs:23–40`); 1a adds a byte-granular packer in `nexdb-lsm` (`colblock::pack`), with its
+context: tested in 1b. FOR packing: `rizzdb-column`'s `Packed` is crate-private and word-based
+(`segment.rs:23–40`); 1a adds a byte-granular packer in `rizzdb-lsm` (`colblock::pack`), with its
 own proptests. Reviews of
 item N may run while N+1 is implemented (13a retro), with fixes as separate commits.
 
@@ -612,7 +612,7 @@ item N may run while N+1 is implemented (13a retro), with fixes as separate comm
 
 Clarifications made during implementation (added by implementation commits).
 
-**Item 1a** (column block codec, `nexdb-lsm/src/colblock.rs`). Each point below is decided by
+**Item 1a** (column block codec, `rizzdb-lsm/src/colblock.rs`). Each point below is decided by
 agent judgment (delegated 2026-11-13).
 
 - **Int64 FOR** encodes `v XOR 2^63` (order-preserving), so the unsigned FOR rule (base the
@@ -668,7 +668,7 @@ agent judgment (delegated 2026-11-13).
 (delegated 2026-11-13).
 
 - **Selection:** `TableStorage::Column` (`is_lsm()`), catalog tag 3 (`codec.rs`, its test now
-  round-trips 3 and rejects 4); `RowStorage::Column` (`is_lsm()`), `NEXDB_STORAGE=column` makes
+  round-trips 3 and rejects 4); `RowStorage::Column` (`is_lsm()`), `RIZZDB_STORAGE=column` makes
   it the default in debug builds (`RowStorage::default`, which `EngineConfig::default` uses);
   `EngineConfig::column_primary_tables`; creation precedence as specified (`columnar_tables`
   first; `Unsupported` under `Reference`). The LSM sites (`new_authority`, the WAL segment cap,
@@ -692,7 +692,7 @@ agent judgment (delegated 2026-11-13).
   (column runs on disk with format byte 1 beside the key tree's 0, the storage survives a reopen
   under `Lsm`, a reference engine refuses it; a database mixing column, LSM and Phase 8 test
   tables round-trips; `column_primary_tables` under `Reference` is `Unsupported`). The workspace
-  suite with `NEXDB_STORAGE=column`: 803 of 804 passed, the one failure was the ordering of the
+  suite with `RIZZDB_STORAGE=column`: 803 of 804 passed, the one failure was the ordering of the
   new mismatch check (fixed above).
 
 **Item 3a** (`Authority::column_scan`). Each point below is decided by agent judgment (delegated
@@ -770,11 +770,11 @@ is decided by agent judgment (delegated 2026-11-13).
 **Item 4** (harnesses and first measurements). New counters: `LsmStats::row_tree_bytes` (run
 bytes of row-tree outputs), `LsmStats::column_bytes_read` (block bytes the column scan read),
 `LsmStatus::row_run_bytes`; the latency report gains `LsmLine::row_tree_bytes` and the debt
-step's split (`debt_run_bytes`). `nexdb-memory larger-than-memory --storage column` runs the
-fourth reader and the columnar verification; `nexdb-experiment column-scan` runs both sides on
+step's split (`debt_run_bytes`). `rizzdb-memory larger-than-memory --storage column` runs the
+fourth reader and the columnar verification; `rizzdb-experiment column-scan` runs both sides on
 `SimVfs` (decision log row 20). `process_kill` and `work_bound` gained column-table tests; CI
-job `storage-column`. The suite with `NEXDB_STORAGE=column` found two planner tests of
-row-table rules (`nexdb-query/tests/query.rs`) that a column-primary default changes; they now
+job `storage-column`. The suite with `RIZZDB_STORAGE=column` found two planner tests of
+row-table rules (`rizzdb-query/tests/query.rs`) that a column-primary default changes; they now
 pin a row table (`row_engine`).
 
 First measurement (one run each, release binaries of `f364a5a`, 2026-11-14 00:50–01:20 UTC, no
@@ -797,7 +797,7 @@ LSM run; criterion 5 ratios 0.12–0.13 and 0.23–0.26 (bytes 0.333); criterion
 `commit()` p99 177–225 µs; criterion 7 4.60–4.71×. Criterion 8 (representations on column
 tables) is covered by `persisted_recovery` (its seeds cycle the three storages: projections and
 indexes persist and load with no build) and by the crash campaign (17–20 loading recoveries per
-seed); criterion 9 by the definition of done with `NEXDB_LSM_TINY=1`, the `NEXDB_STORAGE=column`
+seed); criterion 9 by the definition of done with `RIZZDB_LSM_TINY=1`, the `RIZZDB_STORAGE=column`
 suite (817/817 at `ce3d347`) and its CI job. The scheduled column-scan, latency and first
 write-amplification runs overlapped builds of Phase 16 work; they were rerun with no build
 running (the results file says which).
@@ -823,7 +823,7 @@ running (the results file says which).
 | spec | agent review 1 | 15-15 (medium) "≤ 10 sources" wrong | 21 sources, raw blocks counted (≈ 1 MiB per scan) |
 | spec | agent review 1 | 15-16 (medium) Phase 16 compatibility of column blocks | Per-block slot count; missing slots read the default; writer errors on mismatched rows |
 | spec | agent review 1 | 15-17 (medium) planner rules missing | "Planner" section; `AccessPath::TableColumns`; EXPLAIN |
-| spec | agent review 1 | 15-18 (medium) `NEXDB_STORAGE=column` covers less than implied | Parametrized suites named; LSM hooks accept column tables; "passes in what it asserts" defined |
+| spec | agent review 1 | 15-18 (medium) `RIZZDB_STORAGE=column` covers less than implied | Parametrized suites named; LSM hooks accept column tables; "passes in what it asserts" defined |
 | spec | agent review 1 | 15-19 (medium) `scan_columns` doc vs algorithm; filter column; empty chunks; per-level cursor; filter type check | `ColumnScan::next_chunk` contract states each |
 | spec | agent review 1 | 15-20 (low) criterion 5's "compacted to level 1" impossible for the row table | "No memtable and no level-0 run", source counts recorded; row entry ≈ 75 B |
 | spec | agent review 1 | 15-21 (low) a 13b binary's rejection names the wrong check | "footer reserved bytes" for a run, "invalid storage kind 3" for a database |
@@ -841,13 +841,13 @@ running (the results file says which).
 | spec | agent review 2 | 15-33 (medium) block canonical gaps (empty FOR vs empty slot, reserved `u16`, Bool padding, wrapping Int64 FOR, dictionary code base) | C2, C5, C8 and the `q_c = 0` rule restated |
 | spec | agent review 2 | 15-34 (medium) dictionary output underspecified (Json, concatenated chunks, overlay `extra`) | Plain output columns in Phase 15; dictionary results a Phase 17 candidate |
 | spec | agent review 2 | 15-35 (medium) reading from the cache promotes blocks and counts hits | `BlockCache::peek` |
-| spec | agent review 2 | 15-36 (low) `nexdb-column`'s `Packed` not reusable | A byte-granular packer in 1a |
+| spec | agent review 2 | 15-36 (low) `rizzdb-column`'s `Packed` not reusable | A byte-granular packer in 1a |
 | spec | agent review 2 | 15-37 (low) memtable sources decode every column (`view.rs:303`) | `DeltaRoot::value(c, entry)` made public |
 | spec | agent review 2 | 15-38 (low) missing sites (`Reader`, `exec.rs`, fault wrapper `testing.rs:351`, `Block::decode`, `crash.rs:401`) | Listed (Planner, Reading rows, Storage selection) |
 | spec | agent review 2 | 15-39 (low) selection precedence and component/storage mismatch | `columnar_tables` wins; `open_authority` checks the component against `def.storage` |
 | spec | agent review 2 | 15-40 (low) overlay wording | "every `RowId` the write set holds for the table" |
 | spec | agent review 2 | 15-41 (low) ADR 0015 "Accepted" before the spec is approved; decision log wording | ADR status "Proposed (rewritten)" until approval; log row 10 reworded |
-| spec | agent review 2 | 15-42 (low) items 2 and 3 too large; the full-suite column run too late; warm or cold measurement | Items 2a/2b and 3a/3b; `NEXDB_STORAGE=column` nextest in 2a; criterion 5 warm |
+| spec | agent review 2 | 15-42 (low) items 2 and 3 too large; the full-suite column run too late; warm or cold measurement | Items 2a/2b and 3a/3b; `RIZZDB_STORAGE=column` nextest in 2a; criterion 5 warm |
 | 1a, 1b | agent code review | H1 (high) `read_raw` did not check the block's slot count against the format, so `decode_column` could index past the directory (`run.rs` `read_raw`) | Fixed (commit "items 1a–1b review fixes"): C2 slot check in `read_raw` |
 | 1a, 1b | agent code review | M1 (medium) C2's run context (`schema_columns`) never checked | Fixed: `open_format` rejects a column run whose `schema_columns` differs from the format's column count (C2); test |
 | 1a, 1b | agent code review | M2 (medium) `parse_for` accepted a wrapping `base + delta` (non-canonical) | Fixed: overflow rejected as C5; crafted test |
@@ -889,7 +889,7 @@ running (the results file says which).
 | 4 | agent code review | 3 (medium) `column_counters` included the untimed runs and summed the queries | Fixed: per timed query |
 | 4 | agent code review | 4 (low) the settle check left the key tree's level 0 out | Fixed: both trees |
 | 4 | agent code review | 5 (low) four copies of the range-matching loop | Fixed: `versions_in` |
-| 4 | agent code review | 6 (low) two `--storage` parsers | Fixed: `nexdb_bench::parse_storage` |
+| 4 | agent code review | 6 (low) two `--storage` parsers | Fixed: `rizzdb_bench::parse_storage` |
 | 4 | agent code review | 7 (low) conditional column block settings in `process_kill` | Fixed: set unconditionally (only column blocks read them) |
 | 4 | agent code review | 8 (low) two partial storage asserts | Fixed: one comparison with the expected storage |
 | 4 | agent code review | 9 (low) a polling pause | Fixed: one sleep |

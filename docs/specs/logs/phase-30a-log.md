@@ -25,7 +25,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     Tests: `bootstrap_refuses_a_foreign_file_and_deletes_nothing` (six foreign names, near
     misses of the shapes among them; directory byte for byte) failed with
     `notes.txt: bootstrap succeeded`; `create_refuses_a_foreign_file_and_deletes_nothing`
-    (nexdb-txn, beside an interrupted create's leftovers) failed with `create succeeded`;
+    (rizzdb-txn, beside an interrupted create's leftovers) failed with `create succeeded`;
     `bootstrap_removes_each_leftover_shape_of_an_interrupted_create` (nine cases, one per
     shape) passes before and after. ADR 0038 amended. Lines: production +21 code (+45 with
     docs) against 20; tests +141 against 40.
@@ -38,17 +38,17 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     failing sync (an error). A relative path's top directory syncs `.`. Lines: production
     +24 code (+36 with docs) against 15; test +30 against 25.
   - **Item 4: stopped at "verify first".** One caller's write can be a no-op there. The
-    full-state driver (`nexdb_log::testing::recover_full_state`, `MirroredDurable`) runs
+    full-state driver (`rizzdb_log::testing::recover_full_state`, `MirroredDurable`) runs
     `checkpointer.write(&state)` when `torn_tail` is set, and `write_from_with` returns `false`
     without writing when the chosen manifest's `checkpoint_ts` and `min_replay_from` are both
     already `visible_ts` (a torn tail with nothing replayed). Without a lease extension the
     checkpointer is then not durable, so `covered` is false. A temporary check
-    (`report.torn_tail && !covered` → `Unsupported`) in `finish`, run over `nexdb-log` and
-    `nexdb-txn` (`--profile ci`, 893 tests): 4 failures, all `nexdb-log::recovery_v2` through
+    (`report.torn_tail && !covered` → `Unsupported`) in `finish`, run over `rizzdb-log` and
+    `rizzdb-txn` (`--profile ci`, 893 tests): 4 failures, all `rizzdb-log::recovery_v2` through
     the full-state driver (`a_segment_of_another_format_is_refused_under_a_manifest`,
     `crash_during_the_runtime_orphan_scan`, `recovery_matrix_crash_at_every_operation`,
     `a_full_state_recovery_releases_persisted_derived_entries`), each `Unsupported` from
-    `finish`; none in `nexdb-txn`. The engine's write (`write_and_install` whenever `needed`)
+    `finish`; none in `rizzdb-txn`. The engine's write (`write_and_install` whenever `needed`)
     always installs an edit (a `Checkpoint` op at least), and in recovery no LSM ticket keeps
     the WAL (`storage_started()` is false), so the engine's path is covered. The check was
     removed again by re-editing; no commit. Not fixed, for the coordinator.
@@ -77,7 +77,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     unsynced newer one could, which would test the fixture more than the driver. Lines:
     production +13 code lines in two files (+28 with comments and docs) against 5; tests +75
     against 30. Checks: the per-push set (`nextest --profile ci` 1 292 of 1 292), then
-    `cargo nextest run -p nexdb-log -p nexdb-txn` (default profile) 927 of 927 (8 slow, run
+    `cargo nextest run -p rizzdb-log -p rizzdb-txn` (default profile) 927 of 927 (8 slow, run
     beside the campaign) and `scripts/crash-campaign.sh 51` (seeds 51–100) 300 of 300, 618 s.
   - **Item 5** (`b145cf2`). The cleanup is a function `remove_created`. The barrier stops the
     cleanup only when the first name removed is the manifest (`parse_manifest_name`): when the
@@ -99,7 +99,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   - **Item 1** (`ce5bc28`). The reviewer's tests adapted: `rev_exhaustive_edges` became
     `select_i64_equals_decode_on_structural_chunks_of_every_width` (all widths 0–64, 12 bases,
     four lengths, four delta kinds, 8 bound pairs per chunk of which 6 random, seeded from
-    `NEXDB_SEED`; 1.1 s in debug instead of 361 pairs at 13 lengths); the tail of
+    `RIZZDB_SEED`; 1.1 s in debug instead of 361 pairs at 13 lengths); the tail of
     `rev_corrupt_inputs` became `select_i64_checks_the_values_it_drops` and
     `select_i64_abandons_the_fused_check_after_a_gap` (the latter also compares the check with
     `decode_range`'s after a gap). `rev_random_types_and_slices` was not taken (not among the
@@ -109,7 +109,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     (``called `Result::unwrap_err()` on an `Ok` value``); M21 →
     `select_i64_equals_decode_on_structural_chunks_of_every_width` failed (`invalid column
     after an append: 2 values of Int64 but 3 validity flags`). The colscan case
-    `a_slice_after_a_tombstone_takes_the_select_path` (nexdb-txn `colscan_tests`) fails under
+    `a_slice_after_a_tombstone_takes_the_select_path` (rizzdb-txn `colscan_tests`) fails under
     the reviewer's probe C9 (`REV-PROBE local slice on the select path`). The guard that went:
     `lo <= hi` (kept: `dlo <= dhi`, which also bounds `span = dhi − dlo`). Docs: the five
     comments (`encoding.rs` module and `FusedCheck`, `colscan.rs` module twice and `folded`)
@@ -117,7 +117,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     local slice. Lines: production 2 code (+1 guard line −2, plus docs) against 2; tests +276
     against 150.
   - **After the last code commit (`ce5bc28`):** `RUSTDOCFLAGS="-D warnings" cargo doc
-    --workspace --no-deps` clean; `cargo nextest run -p nexdb-log -p nexdb-lsm` (default
+    --workspace --no-deps` clean; `cargo nextest run -p rizzdb-log -p rizzdb-lsm` (default
     profile) 432 of 432 passed (3 slow); `scripts/crash-campaign.sh` (seeds 1–50, 300 runs)
     300 passed, 0 failed, 626 s. Not run: the rest of the full checks (whole-workspace default
     profile, doctests, release clippy, loom, tiny and column runs, bench build, each crate
@@ -150,7 +150,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     Differs from the spec: `Column::push` keeps its documented debug check (`value is not a
     type`): it never reached `POW10` in release, and in debug it now panics with that
     message instead of the index error; the test pins both. Not fixed, reported: the
-    `nexdb-lsm` chunk functions (`ValueChunk::structural` and the FOR decode through
+    `rizzdb-lsm` chunk functions (`ValueChunk::structural` and the FOR decode through
     `unpack_for`) take a `ColumnSpec` whose type the caller gives; with an invalid `Decimal`
     the decode now stops at `i64_range().expect("a FOR slot is of an I64 type")` instead of
     the index error (a type from a validated definition never does). Test:
@@ -158,11 +158,11 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     failed with `index out of bounds: the len is 19 but the index is 19`. Lines: production
     +32 −17 (about 15 code lines) against 5; test +50 against 10.
   - **Item 8** (`17cfd08`). `bitmap_positions()` is `&[]` for an ordered index;
-    `bitmap_column() -> Option<&BitmapColumn>`. Its callers: five in `nexdb-txn`
+    `bitmap_column() -> Option<&BitmapColumn>`. Its callers: five in `rizzdb-txn`
     `index/read.rs`, all behind `index_query` (which refuses an ordered index), `expect` a
     named reason (`BITMAP`); one became `position.column` (the same position, so the slot
     marker stays on its line); a test helper `expect`s. The other `bitmap_positions()[i]`
-    sites are unchanged (guarded the same way). A hand-built `nexdb_query::BitmapCond` is
+    sites are unchanged (guarded the same way). A hand-built `rizzdb_query::BitmapCond` is
     consumed by `run` (through `Scan::Bitmap`: the engine's existing `InvalidQuery`, "… is an
     ordered index, not a bitmap index"; no panic before either) and by the plan's `Display`,
     which panicked: `position_name` now prints `name[p]` for a position the index does not
@@ -171,7 +171,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     (public) still panics for such a condition (now documented under `# Panics`): a
     non-panicking form would change its signature, which "Contract changes" does not list;
     the planner calls it only on conditions it built. Tests: `ordered_index_rules`
-    (nexdb-core: `bitmap_positions()` empty, `bitmap_column()` `None`) failed with `engine
+    (rizzdb-core: `bitmap_positions()` empty, `bitmap_column()` `None`) failed with `engine
     bug: index 0 is not a bitmap index` (run with the `bitmap_positions` line only, as the
     `Option` assertions do not compile on the parent);
     `a_bitmap_condition_over_an_ordered_index_is_an_error` failed with `engine bug: index 1
@@ -180,7 +180,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   - **Item 13** (`5d0480a`). `unique_check(m, table, None, &row)` in `insert_as` (an insert:
     no current row). Test: `insert_as_checks_unique_indexes` (a tuple taken by an own insert,
     then by a committed row) failed with `left: Ok(()) right: Err(UniqueViolation { table:
-    TableId(0), index: IndexId(0) })`. The only other user of `insert_as` is `nexdb-txn`
+    TableId(0), index: IndexId(0) })`. The only other user of `insert_as` is `rizzdb-txn`
     `tests/stress.rs` (4 tests, default profile, all passed); the model's suite 64 of 64.
     Lines: production 1 against 1; test +20 against 15.
   - **Item 16** (`3df3f45`). No new defect. `float_equality_and_order_agree_across_paths`
@@ -213,8 +213,8 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     against 25.
   - **After the last code commit (`03d9a29`):** `RUSTDOCFLAGS="-D warnings" cargo doc
     --workspace --no-deps` clean; `cargo test --doc --workspace` 1 passed, 0 failed (8
-    crates); `cargo nextest run -p nexdb-core -p nexdb-query -p nexdb-model` (default
-    profile) 226 of 226; `NEXDB_STORAGE=column cargo nextest run -p nexdb-query` 75 of 75.
+    crates); `cargo nextest run -p rizzdb-core -p rizzdb-query -p rizzdb-model` (default
+    profile) 226 of 226; `RIZZDB_STORAGE=column cargo nextest run -p rizzdb-query` 75 of 75.
     Not run: the rest of the full checks (whole-workspace default profile, release clippy,
     loom, tiny run, the whole-workspace column run, bench build, each crate alone),
     `check-scripts.sh` (no script changed).
@@ -224,7 +224,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   the run before item 17, which passed alone and in a full re-run, 1 305 of 1 305). Item 9's
   run had item 10's unfixed seam and tests in the working tree (a superset; item 9's files were
   committed alone). The loom command after items 9, 11 and 17 and after the last commit: 43 of
-  43 each time (3 `nexdb-lsm`, 40 `nexdb-txn`); item 10's code (`nexdb-log`) has no loom model.
+  43 each time (3 `rizzdb-lsm`, 40 `rizzdb-txn`); item 10's code (`rizzdb-log`) has no loom model.
   Pre-fix failures were taken on the working tree with the test in place and the fix absent.
   - **Item 9** (`62ca9c6`). `ConflictTable::owed` counts entries recorded and not yet pruned
     (`record` adds what it pushed, `prune` subtracts what it popped);
@@ -294,8 +294,8 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     over [0, 7)) failed with `panic did not contain expected string`, `panic message: "the read
     returned [(RowId(0), Row([Int64(1), Null, Int64(9), Null]))], a row whose team is 9"`.
     Besides the per-push set: `ordered_indexes`, `index_differential`, `differential` and
-    `nexdb-query`'s `query` under `NEXDB_STORAGE=column` (91 of 91) and the first three under
-    `NEXDB_LSM_TINY=1` (62 of 62). Lines: production +18 −4 in `ordered.rs` and `txn.rs` (about
+    `rizzdb-query`'s `query` under `RIZZDB_STORAGE=column` (91 of 91) and the first three under
+    `RIZZDB_LSM_TINY=1` (62 of 62). Lines: production +18 −4 in `ordered.rs` and `txn.rs` (about
     15 code lines) plus the `testing` hook (+18) against 25; test +43 against 30.
   - **Item 18** (`66bb2f5`). `FaultyTable` forwards `supports_ordered_indexes`,
     `index_added`, `index_dropped`, `index_backfilled`, `index_is_backfilled`,
@@ -320,7 +320,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     source won with. Docs: `ColumnScanInput` and the 29b spec's cut C2 say the order is free and
     why (this also answers the 29b suggestion that reversing the memtable order passes
     `scan_equals_merge_all`: the order is not a requirement). Tests: `scan_equals_merge_all`
-    passes in the default, `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column` runs (one test each,
+    passes in the default, `RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column` runs (one test each,
     about 24 s); `two_sources_offering_one_entry_are_an_engine_bug` (`colscan_tests.rs`, debug
     only: `ColumnScanInput::new` given the active memtable twice) failed without the assertion
     with `panic did not contain expected string`, `panic message: "the scan chose a source on a
@@ -341,7 +341,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   - **Batch A, finding 1 and 8** (`86e5e70`). `create_dir_durable` syncs the parent of `path`
     also when `path` exists, and returns `Io` itself: `create_dir` on `path`, or `sync_dir` on
     the parent whose sync failed. Test `a_retry_after_a_failed_parent_sync_syncs_the_parent_again`
-    failed with `left: []`, `right: ["/tmp/nexdb-dir-retry-…/a"]`. Not covered: an ancestor
+    failed with `left: []`, `right: ["/tmp/rizzdb-dir-retry-…/a"]`. Not covered: an ancestor
     the failed first attempt created above the parent (`a` in `root/a/db` if the sync of
     `root/a` failed) is not synced again by the retry; syncing every ancestor would open
     directories that may not be readable (`0711` homes).
@@ -364,7 +364,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   - **Batch A, finding 5** (`5f6b380`). The test never reached the select path: deleting
     row 7 with its old put kept leaves a gap (`n = 19`, `R = 20`). It deletes row 0 now, so the
     puts after the tombstone are the whole put range, and asserts one select-path slice per
-    scan through `nexdb_lsm::colscan::select_slices()` (a thread-local counter under `testing`
+    scan through `rizzdb_lsm::colscan::select_slices()` (a thread-local counter under `testing`
     only). With the branch disabled: `left: 0`, `right: 1`.
   - **Batch A, finding 9** (`a8f3bd1`). Header lines and index notes; the batch list names
     item 1.
@@ -376,7 +376,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     spare name is `SpareMaker`'s `wal-spare-<n:020>.spare`. `remove_leftovers` removes
     `parse_checkpoint_name` names and `is_p0_temporary` names; `WalWriter::create_with`
     removes `is_spare_name` names, the shape `create`'s allow-list already used (moved to
-    `wal.rs`). Test `open_removes_only_the_engine_s_own_leftovers` (`nexdb-log`
+    `wal.rs`). Test `open_removes_only_the_engine_s_own_leftovers` (`rizzdb-log`
     `tests/recovery_v2.rs`: both engine names removed; `notes.tmp`, `wal-spare-mine.txt`,
     `checkpoint-3.ckpt.tmp`, `<1>.sys.tmp`, `wal-spare-7.spare`, `wal-spare-<n:020>.spare.tmp`
     survive byte for byte) failed with `notes.tmp survives`, `left: None`; with only the
@@ -391,7 +391,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     integer part is 0 (every `i64` is below `10^19`), the units zero-padded to the scale;
     smaller than refusing in `from_physical`, which has no error path and would add a check to
     every read. Test `a_decimal_of_a_scale_above_18_displays` failed with `index out of
-    bounds: the len is 19 but the index is 19` in `cargo test -p nexdb-core --lib` and with
+    bounds: the len is 19 but the index is 19` in `cargo test -p rizzdb-core --lib` and with
     `--release`; in release it also reads the value back through `from_physical`.
     `avg_finish(10, 2) == 5e-19` for scale 19 is exact in debug and release (`10^19`, its
     double and the one division are exact or correctly rounded); dropping the `10^s` factor
@@ -427,7 +427,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
   `2 × nproc` (8 on 4 vCPUs) shell busy loops `while :; do :; done`, killed after each pass,
   with the other agent's builds beside them (load average 10–15 throughout); the test runs
   alone from its built binary (`--test-threads=1`, `--exact` or the module filter),
-  `NEXDB_SEED` unset, 200 times. "Before" is the parent's test in debug; "after" the new test
+  `RIZZDB_SEED` unset, 200 times. "Before" is the parent's test in debug; "after" the new test
   in debug and release.
   - **Batch A finding 1, second half** (`9dbc373`, trailer item 3). `create_dir_durable`
     removes the directories it created (`fs::remove_dir`, best effort, deepest first) before
@@ -454,7 +454,7 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     first backoff (10 ms)`, `left: 10`. Lines: test +9 −4 against 4.
   - **Item 22** (`c1413dd`). After item 17 the test still failed under load: before 190 of
     200 debug, every failure `the writer committed during the build` (12 storage runs in the 10:
-    reference 7, column 3, lsm 2; e.g. `NEXDB_SEED=6284009006256710581` on reference, which
+    reference 7, column 3, lsm 2; e.g. `RIZZDB_SEED=6284009006256710581` on reference, which
     passes unloaded): the main thread built the index and ran its 30 requests before the writer
     thread's first commit. Continued from it: a shared commit count; the build starts once
     the writer committed (`commits_beyond(0)`), and the requests once it committed again after
@@ -492,13 +492,13 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     (`automatic path Trace { path: Index, … } diverges from the row path`). Lines: production
     +21 against 25; test +8 −2 against 5.
   - **Item 14** (`5eba859`). Profile `differentials` (`.config/nextest.toml`): the
-    `nexdb-txn` lib's `lsm::tests::colscan_tests::*` and the two `*_authority_equals_the_reference`,
+    `rizzdb-txn` lib's `lsm::tests::colscan_tests::*` and the two `*_authority_equals_the_reference`,
     the binaries `column_scan`, `column_tables`, `columnar`, `differential`,
-    `index_differential`, `facet_cross_check` (`nexdb-txn`) and `differential`
-    (`nexdb-query`), and the model differentials of other binaries: `engine`
+    `index_differential`, `facet_cross_check` (`rizzdb-txn`) and `differential`
+    (`rizzdb-query`), and the model differentials of other binaries: `engine`
     `histories_match_the_model`, `stress` `concurrent_transactions_match_the_model`,
     `lsm_campaign` `mixed_databases_match_the_model_and_the_reference_engine`, `query`
-    `two_sided_ranges_match_the_model_on_every_path`, `nexdb-lsm` `tree` `*equal_the_model*`:
+    `two_sided_ranges_match_the_model_on_every_path`, `rizzdb-lsm` `tree` `*equal_the_model*`:
     95 tests in release. `AGENTS.md`'s full checks and a hand-started CI job
     `differentials` run `cargo nextest run --workspace --release --profile differentials`
     (CI cannot start jobs: checked by reading, the workflow parsed with PyYAML; no script
@@ -612,15 +612,15 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     release clippy, the tiny and column workspace runs, the bench build, each crate alone,
     the release differentials), a crash campaign; `check-scripts.sh` (no script changed).
     Run besides the per-commit checks: `cargo doc` with and without `--all-features`
-    (`-D warnings`) and the changed tests under `NEXDB_LSM_TINY=1` and
-    `NEXDB_STORAGE=column` (16 tests each, all passed). shellcheck not run.
+    (`-D warnings`) and the changed tests under `RIZZDB_LSM_TINY=1` and
+    `RIZZDB_STORAGE=column` (16 tests each, all passed). shellcheck not run.
 
 - **2026-11-28, batch D review fixes (implementer).** Local checks only. Before each commit:
   `fmt`, both clippy lines, `check-disallowed.sh`, `nextest --profile ci` (1 332 to 1 334
   tests, all passed each time except one run before `b5d40e7`, below). Pre-fix failures were
   taken on the working tree with the test in place and the fix absent; mutants and the
   reviewer's holds were applied by hand (env-gated), run, and removed. Load runs: the built
-  test binary alone, `NEXDB_SEED` unset, 8 shell busy loops (`while :; do :; done`) on 4
+  test binary alone, `RIZZDB_SEED` unset, 8 shell busy loops (`while :; do :; done`) on 4
   cores, killed afterwards.
   - **D1–D3: item 3** (`8610575`). `create_dir_durable` normalizes the path (`components()`:
     `.` and a trailing slash go), probes, then creates level by level with `create_dir`; a
@@ -675,14 +675,14 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     bound is 1 000 builds (a count of events, not a timeout), and the test waits for a writer
     commit before each rebuild. **Load rule:** `filtered_counts_over_an_index_built_online`
     (3 storages per run) 200 of 200 in debug (1 316 s) and 200 of 200 in release (1 170 s).
-  - **D7: item 14** (`1609352`). The `differentials` profile adds `nexdb-txn::conflicts` (7
+  - **D7: item 14** (`1609352`). The `differentials` profile adds `rizzdb-txn::conflicts` (7
     tests), `lsm::tests::a_long_history_compacts_and_stays_equal`, the `facets` and
     `facet_positions` `*_equal_a_*oracle::column` tests, `ordered_indexes`
     `index_reads_equal_a_filtered_scan::column`, `schema_evolution`
     `lsm_and_column_tables_evolve_like_the_reference`, the `::column` tests of `facet_paths`,
     `facet_bands` and `bitmap_planner`, `chunk_reads` `fetch_equals_the_scan_oracle`, the
-    `column_gather_equals_per_key` binary and `nexdb-bench::correctness`.
-    `nexdb-query::ordered_planner` has no column variant (its oracle runs on LSM and the
+    `column_gather_equals_per_key` binary and `rizzdb-bench::correctness`.
+    `rizzdb-query::ordered_planner` has no column variant (its oracle runs on LSM and the
     reference) and is not added. `cargo nextest run --workspace --release --profile
     differentials`: 114 of 114 in 49 s (95 before).
   - **D10: item 24** (`3e95f6d`). `rebuild_after_index_reads`' doc says it fires only with
@@ -692,12 +692,12 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     release clippy, loom, the tiny and column workspace runs, the bench build, each crate
     alone), the 3 full workspace runs of the load rule, a crash campaign; `check-scripts.sh`
     (no script changed). Run besides the per-commit checks: `cargo doc` with and without
-    `--all-features` (`-D warnings`) and the changed tests under `NEXDB_LSM_TINY=1` and
-    `NEXDB_STORAGE=column` (14 tests each, all passed). shellcheck not run.
+    `--all-features` (`-D warnings`) and the changed tests under `RIZZDB_LSM_TINY=1` and
+    `RIZZDB_STORAGE=column` (14 tests each, all passed). shellcheck not run.
 - **2026-11-29, item 12 (implementer).** Local checks only. Before each commit: `fmt`, both
   clippy lines, `check-disallowed.sh`, `cargo doc --workspace --no-deps` (`-D warnings`),
   `nextest --profile ci` (1 368 of 1 368 before `1ace3f6`, 1 370 of 1 370 before `59db263`;
-  57 skipped each time) and `cargo check -p nexdb-index --all-targets`.
+  57 skipped each time) and `cargo check -p rizzdb-index --all-targets`.
   - **Item 12** (`1ace3f6`, `59db263`). `1ace3f6` adds `SyncStats::max_attach_mutations`
     (the mutations of an attach of at most N records; reset by `reset_maxima`), with no
     change in behaviour, so the test compiles on the fix's parent. Tests (`sync_tests.rs`,
@@ -711,8 +711,8 @@ Spec: [phase-30a-review-defects.md](../phase-30a-review-defects.md). Every claim
     one returns `Overflow` (the existing restart after `rebuild_backoff`). After the fix the
     first test attaches on the second attempt with nothing queued (one retry, no forced
     attach, no overflow, exact), the second retries twice and overflows. Besides the
-    per-commit checks: the two tests 50 of 50 in a loop; the `nexdb-txn` lib tests under
-    `NEXDB_LSM_TINY=1` and under `NEXDB_STORAGE=column` (186 of 186 each); the loom command
+    per-commit checks: the two tests 50 of 50 in a loop; the `rizzdb-txn` lib tests under
+    `RIZZDB_LSM_TINY=1` and under `RIZZDB_STORAGE=column` (186 of 186 each); the loom command
     (43 of 43, warning-free; `loom_handover_attach_misses_no_commit` calls `try_attach`). ADRs unchanged: ADR 0019 states the attach bound as "at most N
     records" and the forced attach's 4 N mutations, and neither statement changes. The new
     counter is not added to the bench's `SyncLine` (which prints `max_attach_records`): that
@@ -747,12 +747,12 @@ loom, release.
 
 | # | Severity | Finding | Resolution |
 | --- | --- | --- | --- |
-| 1 | minor | No test in `nexdb-lsm` or `nexdb-txn` fails when `select_i64` keeps the fused check alive across a gap (`begin` → `alive`); only a `nexdb-bench` harness test does | Item 1: the reviewer's test, and a colscan case |
+| 1 | minor | No test in `rizzdb-lsm` or `rizzdb-txn` fails when `select_i64` keeps the fused check alive across a gap (`begin` → `alive`); only a `rizzdb-bench` harness test does | Item 1: the reviewer's test, and a colscan case |
 | 2 | nit | The select path is described as "a bulk slice"; the condition is `n == r.len()`, which local slices meet too. A slice after a tombstone on that path runs in no fast-tier test | Item 1: the docs; a colscan case |
-| 3 | nit | Three `proptest!` blocks in `encoding/tests.rs` ignore `NEXDB_SEED` | Item 1 |
+| 3 | nit | Three `proptest!` blocks in `encoding/tests.rs` ignore `RIZZDB_SEED` | Item 1 |
 | 4 | nit | Five doc comments list the folders of the fused check without `select_i64` | Item 1 |
 | 5 | nit | Two guards in `select_i64` imply each other; appending to a non-empty `kept` is untested (mutant M21 survives) | Item 1: one guard; the append contract tested |
-| 6 | nit | The property test uses encoder-made chunks only; no test plants G7 or G12 at a dropped value; `decode_range`'s fast path has no G12 test of its own in `nexdb-lsm` | Item 1: the reviewer's planted-violation and structural tests |
+| 6 | nit | The property test uses encoder-made chunks only; no test plants G7 or G12 at a dropped value; `decode_range`'s fast path has no G12 test of its own in `rizzdb-lsm` | Item 1: the reviewer's planted-violation and structural tests |
 
 ### Batch A review (items 1–5), `ultra`, at fc3a26a
 
@@ -790,7 +790,7 @@ the folded pushdown is always a superset (19 008 typed two-sided ranges match th
 | 8 | Nit | 51e81c4 | `avg_finish` invalid path untested for value | Pin `avg_finish(10, 2) == 5e-19` for scale 19. Pinned in `9647219` (exact in debug and release) |
 | 9 | Nit | 3df3f45 | `facets.rs:268` comment gives the corrected-away reason | Fix. Fixed in `b0c1707` |
 | — | Obs | 5d0480a | `DuplicateKey` before `UniqueViolation` untested for `insert_as` | Add test. Added in `b076b94` |
-| — | Obs | 51e81c4 | `nexdb-lsm` `encoding.rs` `expect` on an invalid Decimal | Accepted: the type comes from a validated definition. Decision row 109 |
+| — | Obs | 51e81c4 | `rizzdb-lsm` `encoding.rs` `expect` on an invalid Decimal | Accepted: the type comes from a validated definition. Decision row 109 |
 
 ### Batch C review (items 9, 10, 11, 15, 17, 18, 19), `ultra`, at 867af74
 
@@ -828,7 +828,7 @@ Independent reviewer, own copy. Verdict: no blocking finding, accept with follow
 | 4 | Minor | 07c0fa8 | With the latency assertion gone nothing checks that paced latency is measured from the scheduled slot (mutant survives) | Fix: a test that the recorded latency starts at the slot's scheduled time. Fixed in `cca37b1` (`slot_start`) |
 | 5 | Minor | 07c0fa8 | Item 23's residual confirmed: a query's skipped slots are all counted on the flag read when the query ends (±10 % when a query straddles a window edge) | Fixed in this phase after all (row 111 withdraws row 110(f)): a skipped slot counts when its scheduled time lies in the window; failing test first; then the 200-run load rule. Fixed in `a4a5a2d`; 200 of 200 in debug and in release |
 | 6 | Minor | c1413dd | The facet test does not deterministically prove a build under commits (catch-up and attach-tail mutants survive 3–9 runs of 10; a final assertion that cannot fail) | Fix: assert from engine stats that catch-up or the attach tail applied a record, rebuilding until it did; wait for a commit begun after the attach; repair or drop the dead assertion. Fixed in `b5d40e7` (mutants 4 and 5 fail 10 of 10 per storage; 200 of 200 in debug and in release) |
-| 7 | Minor | 5eba859 | `nexdb-txn::conflicts` (the model differential of the commit's cross-check) is not in the `differentials` profile; a list of column-storage oracle tests outside it | Add `conflicts` and the listed oracle tests. Fixed in `1609352` (114 tests) |
+| 7 | Minor | 5eba859 | `rizzdb-txn::conflicts` (the model differential of the commit's cross-check) is not in the `differentials` profile; a list of column-storage oracle tests outside it | Add `conflicts` and the listed oracle tests. Fixed in `1609352` (114 tests) |
 | 8 | Nit | c1413dd | `commits_beyond` has no deadline | Fix. Fixed in `b5d40e7` |
 | 9 | Nit | pre-existing | `next_slot(u32::MAX, …)` overflows | Fix: saturating arithmetic and a case. Fixed in `cca37b1` |
 | 10 | Nit | 67d7457 | `rebuild_after_index_reads` never fires without `cross_check` (undocumented); `commits >= 100` dead in `covered` | Fix both. Fixed in `3e95f6d` |

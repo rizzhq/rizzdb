@@ -16,9 +16,9 @@ P1 left criterion 5 ("write amplification follows change, not size") open at low
 WAL-only at 100 commits/s. The engine of Phase 25 measures 56 × (`p25-post-1`, `wa-lsm-100`,
 600 s on a 1 M-row table). Its run bytes are 42.7 × the WAL bytes:
 - **all 10 flushes are age freezes** (`LsmConfig::max_memtable_age`, 60 s;
-  `crates/nexdb-txn/src/storage.rs:417-428`), each writing a run of about 0.7 MB;
+  `crates/rizzdb-txn/src/storage.rs:417-428`), each writing a run of about 0.7 MB;
 - **level-0 merges and push-downs rewrite level 1 for little change.** The level-0 score counts
-  runs (`crates/nexdb-lsm/src/compact.rs:112-127`, `runs / l0_trigger`), and tombstone-heavy
+  runs (`crates/rizzdb-lsm/src/compact.rs:112-127`, `runs / l0_trigger`), and tombstone-heavy
   level-0 runs are pushed down whenever no score is at least 1 (`compact.rs:20-24`). Each such
   step takes every L0 run plus the level-1 runs their keys overlap, which with random keys is
   all of level 1. Phase 25b's run (`p25b-post-1`) did 6 merges, 2 trivial moves and 6
@@ -138,7 +138,7 @@ ADR 0014 decision 9 met it with the age rule.
 ## Implementation note (Phase 26 item 26a/4, 2026-11-23)
 
 The pre-registered selection ran on the picker's own level-0 rules
-(`crates/nexdb-lsm/tests/l0_policy.rs`, `l0_cost_per_flushed_byte`; spec implementation note
+(`crates/rizzdb-lsm/tests/l0_policy.rs`, `l0_cost_per_flushed_byte`; spec implementation note
 27). The maximum bytes rewritten per flushed byte over every gated case and seed is 7.754 at
 ratio 1, **7.369 at ratio 2** and 8.698 at ratio 4. Ratio 1 is more than 5 % above ratio 2, so
 the default `l0_overlap_ratio` is **2**. Its maximum is at most 8, so the gate passes. The three

@@ -1,5 +1,7 @@
 # AGENTS.md
 
+- Name: the project was called **nexdb** until 2026-11-30 (renamed to rizzdb). Older commit
+  messages, logs and the GCP bench resources (`docs/bench-gcp.md`) still use the old name.
 - Status, architecture as built, invariants, direction: [README.md](README.md)
 - Prototype scope and phases: [docs/prototype-plan.md](docs/prototype-plan.md); current milestone:
   [docs/p3-plan.md](docs/p3-plan.md) (consolidation); upcoming topics: [docs/roadmap.md](docs/roadmap.md)
@@ -43,15 +45,15 @@ cargo nextest run --workspace
 cargo test --doc --workspace
 cargo nextest run --workspace --release --profile differentials   # the differentials in release (debug cross-checks off)
 cargo clippy --workspace --all-targets --release -- -D warnings
-RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib loom_   # 45 loom tests
+RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_   # 45 loom tests
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 scripts/check-bench-plain.sh                         # the measurement build (no `verify`) runs
-cargo check -p nexdb-base --all-targets && cargo check -p nexdb-index --all-targets && cargo check -p nexdb-log --all-targets \
-  && cargo check -p nexdb-lsm --all-targets && cargo check -p nexdb-txn --all-targets \
-  && cargo check -p nexdb-model --all-targets   # each crate alone (warnings accepted)
-NEXDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
-NEXDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
+cargo check -p rizzdb-base --all-targets && cargo check -p rizzdb-index --all-targets && cargo check -p rizzdb-log --all-targets \
+  && cargo check -p rizzdb-lsm --all-targets && cargo check -p rizzdb-txn --all-targets \
+  && cargo check -p rizzdb-model --all-targets   # each crate alone (warnings accepted)
+RIZZDB_LSM_TINY=1 cargo nextest run --workspace       # tiny LSM settings everywhere (CI job lsm-tiny)
+RIZZDB_STORAGE=column cargo nextest run --workspace   # new tables column-primary (CI job storage-column)
 ```
 
 When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -n`, `shellcheck`,
@@ -60,4 +62,4 @@ When `scripts/` changes (CI: `scripts.yml`): `scripts/check-scripts.sh` (`bash -
 Optional, for a move or split commit: `scripts/check-move.py REV` and `scripts/check-mir.sh REV`
 (for a move between crates add `--no-mir-inline --inlined-release-report`).
 
-Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.
+Reproduce a randomized failure: `RIZZDB_SEED=<seed> cargo nextest run <test>`.

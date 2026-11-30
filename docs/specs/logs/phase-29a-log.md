@@ -19,13 +19,13 @@ checks only** until GitHub Actions starts jobs again (row 81).
 
   ```text
   crate          production    support       test
-  nexdb-bench         11794          0       2184
-  nexdb-column         1092          0        658
-  nexdb-core           3262          0       2781
-  nexdb-log            8431       1174      12630
-  nexdb-lsm            8204          0       7344
-  nexdb-query          2630          0       4733
-  nexdb-txn           21960       1674      38100
+  rizzdb-bench         11794          0       2184
+  rizzdb-column         1092          0        658
+  rizzdb-core           3262          0       2781
+  rizzdb-log            8431       1174      12630
+  rizzdb-lsm            8204          0       7344
+  rizzdb-query          2630          0       4733
+  rizzdb-txn           21960       1674      38100
   total               57373       2848      68430
   ```
 
@@ -36,8 +36,8 @@ checks only** until GitHub Actions starts jobs again (row 81).
 - **2026-11-26, item 2 (manifest format check).** Commits `c8cecc5` (the error), `5475b61`
   (code, unit tests, ADR 0036 and 0018 amendments), `89b89e2` and `cda40ce` (table tests, log
   layer and engine). `scripts/count-lines.sh` at `cda40ce`: production 57 238 (−135 against
-  the baseline), support 2 837 (−11), test 68 444 (+14); `nexdb-log` production 8 431 → 8 274,
-  `nexdb-core` 3 262 → 3 284 (the new variant and `FormatKind`).
+  the baseline), support 2 837 (−11), test 68 444 (+14); `rizzdb-log` production 8 431 → 8 274,
+  `rizzdb-core` 3 262 → 3 284 (the new variant and `FormatKind`).
   - Deleted: `MANIFEST_MAGIC` (format 1) and `MANIFEST_V2_MAGIC..V7_MAGIC`, the seven
     `MANIFEST_V*_UNSUPPORTED` strings, `OLD_MANIFEST_REASONS`, `is_old_manifest_reason`, the
     format 1 `Manifest` struct and `encode`, `AnyManifest` (with `n()`, `checkpoint_ts()`),
@@ -70,7 +70,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   - Tests first: the table tests were written before the code change; a mutation that made
     `decode_outcome` return `Invalid` for format bytes below 8 (today's fallback for a
     CRC-invalid older file) fails all five manifest tests.
-  - Interpretations: `checkpoint_name` moved to `nexdb_log::testing` (test support, not a
+  - Interpretations: `checkpoint_name` moved to `rizzdb_log::testing` (test support, not a
     `cfg(test)` module: the integration tests of both crates use it); `rewrite_manifest_format`
     now only sets byte 7; `patch_payload_format` (a frame patcher, CRC recomputed) was added
     beside the spec's `patch_segment_format` for the payload rows; the entry-level
@@ -81,7 +81,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
 - **2026-11-26, item 3 (WAL segment and payload format check).** Commits `b58991f` (code,
   unit tests, ADR 0018's second amendment), `6c7b4d3` and `39e297d` (table tests).
   `count-lines.sh` at `39e297d`: production 57 058 (−180 against item 2, −315 against the
-  baseline), support 2 816 (−21; −32), test 68 380 (−64; −50); `nexdb-log` production 8 094.
+  baseline), support 2 816 (−21; −32), test 68 380 (−64; −50); `rizzdb-log` production 8 094.
   - Deleted: `FORMAT_2..5`, `FORMAT_3/4/5_UNSUPPORTED`, `HEADER_LEN_V1`, `FRAME_HEADER_V2`,
     `SegmentHeader::{header_len, frame_header_len, record_format}` and the format 1 header and
     unsalted frame CRC, `is_format_1_segment`, `disguised_format_2`, `old_format_unsupported`,
@@ -154,14 +154,14 @@ checks only** until GitHub Actions starts jobs again (row 81).
   checks before each push (`--profile ci`: 1 260/1 260 at `b58991f`; the only failure seen
   in these runs was the load-sensitive `eshop_paced_analytics_skips_above_its_capacity`, at
   `701dfc3`+item 1 and at `5475b61`, which passed when rerun alone; suggestion box);
-  `cargo nextest run --workspace -E 'package(nexdb-log) | binary(recovery_v2) | binary(crash_loop)'`
-  (full profile): 317/317 passed; loom (`nexdb-txn`, `nexdb-column`, `nexdb-lsm`, release):
+  `cargo nextest run --workspace -E 'package(rizzdb-log) | binary(recovery_v2) | binary(crash_loop)'`
+  (full profile): 317/317 passed; loom (`rizzdb-txn`, `rizzdb-column`, `rizzdb-lsm`, release):
   2 + 7 + 40 passed, no warning; `cargo clippy --workspace --all-targets --release -- -D
   warnings`: clean. `scripts/crash-campaign.sh 2900`, `summary.txt`:
 
   ```text
   crash campaign: seeds 2900-2949 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
-  binary: nexdb-experiment, profile release-checked, commit 39e297d7dbf934eb668c3c0803c16c1b6d4e74b2
+  binary: rizzdb-experiment, profile release-checked, commit 39e297d7dbf934eb668c3c0803c16c1b6d4e74b2
   status: complete
   runs: 300, passed: 300, failed: 0, elapsed: 604 s
   ```
@@ -171,12 +171,12 @@ checks only** until GitHub Actions starts jobs again (row 81).
 
 - **2026-11-26, item 4 (export vestiges).** Commit `1cbb8ea` (code, tests, ADR 0038 and 0040
   amendments, the index notes). `count-lines.sh` at `1cbb8ea`: production 56 987 (−71 against
-  item 3), support 2 816 (0), test 68 325 (−55); `nexdb-log` production 8 094 → 8 045.
+  item 3), support 2 816 (0), test 68 325 (−55); `rizzdb-log` production 8 094 → 8 045.
   - Removed: `ExportMode`, `Exported` and `Vfs::local_dir` from the trait, `StdVfs`, `SimVfs`,
     `CheckedVfs` and the ten test wrappers (`checkpoint/edit_log_tests.rs`,
     `checkpoint/v2_tests.rs`, `wal.rs`'s test module, `tests/vfs_contract.rs`, and
     `carry_forward.rs`, `checkpoint.rs`, `lsm.rs`, `lsm_storage.rs`, `persisted_recovery.rs` of
-    `nexdb-txn/tests`); `Vfs::export(name, len, dest, to) -> Result<u64>` and `copy_export`
+    `rizzdb-txn/tests`); `Vfs::export(name, len, dest, to) -> Result<u64>` and `copy_export`
     return the bytes copied. `BackupOptions.mode`, `BackupReport.linked_bytes`; the bench's
     `BackupBenchOpts.mode`, the `--copy` flag (binary, usage line, `gce-startup.sh`) and the
     "linked … B" figures of the `backup` report (its gate line, "linked bytes: cut", stays).
@@ -195,16 +195,16 @@ checks only** until GitHub Actions starts jobs again (row 81).
 - **2026-11-26, item 5 (`Chunk.shadows`, `Representation`, `Reader`, `ApplySink`).** Commits
   `9867e73` (column), `c3d01f8` (`Representation`, `Reader`), `0b35803` (`ApplySink` docs).
   `count-lines.sh` at `0b35803`: production 56 867 (−120 against item 4), support 2 816 (0),
-  test 68 285 (−40); `nexdb-column` production 1 092 → 1 048, `nexdb-query` 2 630 → 2 579.
+  test 68 285 (−40); `rizzdb-column` production 1 092 → 1 048, `rizzdb-query` 2 630 → 2 579.
   - Removed: `Chunk.shadows`, `Chunk::shadows_below`, `count_bits` (its only caller),
     `DeltaWriter.shadow_prefix`, `shadows_open`, `DeltaRoot.shadow_prefix`,
     `DeltaRoot::reclaimable_at` (no caller outside `view.rs`'s tests); `self.rows.insert(row)`
-    stays (its result is now unused). `nexdb_txn::Representation` and its re-export (no
+    stays (its result is now unused). `rizzdb_txn::Representation` and its re-export (no
     implementor). `Reader::{index_lookup, index_range, index_scan, try_index_scan,
     scan_table_columns}`, from the trait, `Txn`'s impl and the three test or bench readers
     (`scan_costs::Recorded`, `streaming::Synthetic`, `differential::Collected`). `Txn` keeps
-    all five inherent methods: each has callers of its own (`nexdb-bench` `crash.rs`,
-    `ltm.rs`, `experiments.rs`; `nexdb-txn`'s tests).
+    all five inherent methods: each has callers of its own (`rizzdb-bench` `crash.rs`,
+    `ltm.rs`, `experiments.rs`; `rizzdb-txn`'s tests).
   - Heap-bytes accounting: `DeltaRoot::heap_bytes` drops the `8 * shadow_prefix.len()` term
     (8 bytes per full chunk plus 8). No test pins the figure (`heap_bytes_is_proportional`
     checks bounds, `delta_log_equals_the_oracle` monotonicity; both pass unchanged), so no
@@ -237,7 +237,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     section and commits are ordered against the flag (ADR 0030 decisions 3–4). No code change.
 - **2026-11-26, item 6 (`TableStorage`, `LsmProbe`).** Commit `503c3b3` (code, ADR 0024
   amendment, the index note). `count-lines.sh` at `503c3b3`: production 56 656 (−211 against
-  item 5; −717 against the baseline), support 2 816 (0), test 68 285 (0); `nexdb-txn`
+  item 5; −717 against the baseline), support 2 816 (0), test 68 285 (0); `rizzdb-txn`
   production 21 940 → 21 729.
   - Removed: `trait LsmProbe` and `trait TableStorage` (`table.rs`) and their impls for
     `LsmAuthority` (`lsm.rs`). Every trait method but three delegated to an inherent method of
@@ -267,22 +267,22 @@ checks only** until GitHub Actions starts jobs again (row 81).
     written against); `Reader`, `Executor` (the extension point Phase 30b builds on).
     `SyncWriter::as_any_mut` is Phase 29b's.
 - **2026-11-26, items 4–6 grep proof** at `503c3b3`: `grep -rnE '\bExportMode\b|\bExported\b|local_dir|linked_bytes|shadow_prefix|reclaimable_at|shadows_below|shadows_open|trait Representation|LsmProbe' crates`
-  finds nothing; `\bshadows\b` finds only a doc comment in `nexdb-lsm/src/run.rs` (an entry
-  that "shadows one"); every remaining `TableStorage` under `crates/` is `nexdb_core::TableStorage`,
+  finds nothing; `\bshadows\b` finds only a doc comment in `rizzdb-lsm/src/run.rs` (an entry
+  that "shadows one"); every remaining `TableStorage` under `crates/` is `rizzdb_core::TableStorage`,
   the table's storage-kind enum, which stays (`grep -rnE 'trait TableStorage|dyn TableStorage|table::TableStorage' crates`
-  finds nothing); `nexdb-query` defines none of the five removed `Reader` methods.
+  finds nothing); `rizzdb-query` defines none of the five removed `Reader` methods.
 - **2026-11-26, items 4–6 verification (local checks only).** Before each push: `cargo fmt
   --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `scripts/check-disallowed.sh`, `cargo nextest run --workspace --profile ci --no-fail-fast`:
   1 266/1 266 at items 4 and 5; at item 6 1 265/1 266, the failure the load-sensitive
   `eshop_paced_analytics_skips_above_its_capacity`, which passed when rerun alone.
   `scripts/check-scripts.sh` (item 4 touched `gce-startup.sh`): ok. After item 6: loom
-  (`nexdb-txn`, `nexdb-column`, `nexdb-lsm`, release) 2 + 7 + 40 passed, no warning;
+  (`rizzdb-txn`, `rizzdb-column`, `rizzdb-lsm`, release) 2 + 7 + 40 passed, no warning;
   `cargo clippy --workspace --all-targets --release -- -D warnings`: clean.
-  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` fails in `nexdb-log` on two
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` fails in `rizzdb-log` on two
   intra-doc links from public items to private ones in `wal.rs` (`SEGMENT_FORMAT` →
   `segment_format_error`, `SegmentHeader::parse` → `classify`), from item 3's `b58991f`, not
-  fixed here (`wal.rs` is under review); without `nexdb-log` the documentation builds
+  fixed here (`wal.rs` is under review); without `rizzdb-log` the documentation builds
   warning-free. The other full-tier commands were not run (the batch's done gate).
 
 - **2026-11-26, item 10, part A (`Bands::from_decoded`).** Commit `b3699c1`.
@@ -298,7 +298,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   (the reader's `WalCorrupted`), the index-file reader to `X11: position P: band bounds: …`
   (`CheckpointCorrupted`). The codec's round-trip strategy generates 1–3 ascending values of
   one variant (a `BTreeSet` filtered to its first value's variant). `state.rs` (the only
-  `nexdb-log` file touched besides `codec.rs`): the replay-validation test's unsorted case
+  `rizzdb-log` file touched besides `codec.rs`): the replay-validation test's unsorted case
   moved to the decoder test; it now uses well-formed `Date` bounds on the `Int64` column.
   - Tests (written first; with a non-checking stub all three failed, then passed):
     `bands::tests::from_decoded_checks_count_order_and_variant` (empty, 256, unsorted,
@@ -310,7 +310,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     either decoder (the count is a `u8` and 0 means unbanded), so those two cases are tested on
     `from_decoded` only.
   - Checks before the push: fmt, clippy, `check-disallowed.sh`, `--profile ci` 1 268/1 268.
-    `count-lines.sh` at `b3699c1`: production 56 692, support 2 816, test 68 370 (`nexdb-core`
+    `count-lines.sh` at `b3699c1`: production 56 692, support 2 816, test 68 370 (`rizzdb-core`
     production 3 311).
 - **2026-11-26, item 10, part B (`Column` private fields): stopped by the performance guard,
   not pushed.** The implementation is complete locally and kept as a patch for the
@@ -323,17 +323,17 @@ checks only** until GitHub Actions starts jobs again (row 81).
   variant and both lengths once after `f`. One helper beyond the spec's list:
   `ColumnVec::push_value(&mut self, &Value) -> bool` (the body of `Column::push`, which now
   calls it), so a decoder inside `append_with` can push a text or NULL value. Access sites
-  changed (accessor, `append_with`, `push_value` uses): `nexdb-lsm` 25, `nexdb-query` 21,
-  `nexdb-txn` 7, `nexdb-bench` 4, `nexdb-column` 1, `tests/model` 1; `ValueChunk::get`,
+  changed (accessor, `append_with`, `push_value` uses): `rizzdb-lsm` 25, `rizzdb-query` 21,
+  `rizzdb-txn` 7, `rizzdb-bench` 4, `rizzdb-column` 1, `tests/model` 1; `ValueChunk::get`,
   `decode_range`, `select_i64` and `gather` each wrap their existing body in one
   `append_with`. 16 files, +411/−191. Verified on the patch: fmt, clippy (debug and release),
   `check-disallowed.sh`, `--profile ci` 1 274/1 274, the full-profile differentials
   (`-E 'test(/differential|matches_the_model|matches_model|equals/)'`) 44/44; a mutation that
   disables the length rule fails the four new length tests.
-  - **Timing.** Binaries: `cargo build --release -p nexdb-bench`, "before" at `b3699c1`, "after"
+  - **Timing.** Binaries: `cargo build --release -p rizzdb-bench`, "before" at `b3699c1`, "after"
     with the patch. Database loaded once by the before binary:
-    `nexdb-experiment eshop-analytics --dir D --lines 1000000` (no CSV, no DuckDB). Each run:
-    `nexdb-experiment eshop-analytics --dir D --lines 1000000 --reuse`, its "warm median of 5"
+    `rizzdb-experiment eshop-analytics --dir D --lines 1000000` (no CSV, no DuckDB). Each run:
+    `rizzdb-experiment eshop-analytics --dir D --lines 1000000 --reuse`, its "warm median of 5"
     of Q2 and Q3 (ms). Runs interleaved (the first four sets before-then-after, the rest ABBA),
     later sets under `nice -n -20`. The 4-vCPU host ran review jobs throughout (load 3.5–9.7).
     Per set: min/median/max over the runs, the median difference, and the median of the paired
@@ -429,7 +429,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     filtered_counts_over_an_index_built_online::lsm` (3.7 s under load; it passed 9 runs of 9
     alone). `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: clean; release
     clippy: clean; loom: 2 + 7 + 40 passed. `cargo nextest run --workspace --no-fail-fast -E
-    'package(nexdb-log) | binary(recovery_v2) | binary(crash_loop)'`: 319/322; the three
+    'package(rizzdb-log) | binary(recovery_v2) | binary(crash_loop)'`: 319/322; the three
     failures are `crash_loop`'s `async_crash_loops_recover_a_prefix_on_lsm_storage`,
     `async_crash_loops_recover_a_prefix_with_preallocated_segments` and
     `crash_loop_recovers_every_time_with_lsm`, **not caused by these fixes**: the first
@@ -441,13 +441,13 @@ checks only** until GitHub Actions starts jobs again (row 81).
 
     ```text
     crash campaign: seeds 2950-2999 x storage {reference lsm column} x async {0 50} %, --rows 300 --iterations 2, backups on, per-run limit 600 s
-    binary: nexdb-experiment, profile release-checked, commit 678b77fe44e437eeedd6d803e17e5ec0fcc388e0
+    binary: rizzdb-experiment, profile release-checked, commit 678b77fe44e437eeedd6d803e17e5ec0fcc388e0
     status: complete
     runs: 300, passed: 300, failed: 0, elapsed: 889 s
     ```
 
     `count-lines.sh` at `678b77f`: production 56 695, support 2 821, test 68 699;
-    `nexdb-log` production 8 051, support 1 147, test 12 725 (F2 adds three production lines).
+    `rizzdb-log` production 8 051, support 1 147, test 12 725 (F2 adds three production lines).
 
 - **2026-11-26, item 5 review fix (`DeltaRoot::heap_bytes`).** The chunk term charged two bit
   arrays per chunk (`16 * words`: `put` and the removed `shadows`); it now charges the one
@@ -497,54 +497,54 @@ checks only** until GitHub Actions starts jobs again (row 81).
   - **Loads and the binaries.** No window below 4 came in the 30 minutes before the guard sets
     (8–17); R's first set started at 3.4 and the load rose to 17 during the session; F ran at
     13–19. The R and first F binaries were built in the shared checkout while another agent's
-    uncommitted item-7 changes were in it (since committed as `ed11e90`: the `nexdb-lsm` test
+    uncommitted item-7 changes were in it (since committed as `ed11e90`: the `rizzdb-lsm` test
     hooks gated); "F clean" is `b3699c1` plus exactly the F diff, built in a scratch copy, and
     is the figure the decision rests on (both sets ≤ 1.03 for Q2 and Q3). R's Q3 1.036 is
     within its session's control spread (A/A Q3 0.955), but the rule is strict, so F.
   - **What F means.** In release builds the column decoders are trusted as before Phase 29a:
     their release code is the pre-part-B code by construction, and the raw accessor is confined
-    to them by the lint (`raw_parts_mut` named only in `nexdb-core/src/batch.rs` and
-    `nexdb-lsm/src/encoding.rs`, test code exempt; fixture `tests/fixtures/raw_parts/uses.rs`,
+    to them by the lint (`raw_parts_mut` named only in `rizzdb-core/src/batch.rs` and
+    `rizzdb-lsm/src/encoding.rs`, test code exempt; fixture `tests/fixtures/raw_parts/uses.rs`,
     6 lines flagged). Debug builds (every test) check each decoder's column on every return.
     Everywhere else the invariant holds in every build: the fields are private, `typed` and
     `new` check always, and `scan_costs::Out::clear` and the kernels test helper rebuild
     through `into_parts` and `typed`. `ColumnVec::push_value` is public API (accepted).
-  - Access sites changed: `nexdb-lsm` 25 (the four decoders, `push_value`, the writer's and
-    `select`'s reads, `compact.rs`, `group.rs`, tests), `nexdb-query` 21, `nexdb-txn` 7,
-    `nexdb-bench` 4, `nexdb-column` 1, `tests/model` 1. Tests: `typed_refuses_parts_of_different_lengths`,
+  - Access sites changed: `rizzdb-lsm` 25 (the four decoders, `push_value`, the writer's and
+    `select`'s reads, `compact.rs`, `group.rs`, tests), `rizzdb-query` 21, `rizzdb-txn` 7,
+    `rizzdb-bench` 4, `rizzdb-column` 1, `tests/model` 1. Tests: `typed_refuses_parts_of_different_lengths`,
     `new_refuses_parts_of_different_lengths`, `constructors_check_lengths_and_variants`,
     `raw_parts_mut_appends_to_both_parts`, `assert_parts_catches_a_length_mismatch`,
     `assert_parts_catches_another_variant`; `typed_refuses_data_of_another_physical_type` now
     runs in every build.
   - Checks (local only): on the working tree (F plus another agent's uncommitted work in
-    `nexdb-txn`/`nexdb-query`), `cargo clippy --workspace --all-targets -- -D warnings` and
+    `rizzdb-txn`/`rizzdb-query`), `cargo clippy --workspace --all-targets -- -D warnings` and
     `--release`, `check-disallowed.sh`, `--profile ci` 1 279/1 279, the full-profile
     differentials 44/44; on the exact tree of `625b9cf` (archived into a scratch directory):
     fmt, clippy, `check-disallowed.sh`. The commit-1 tree (`49866aa`) passed clippy and the
-    `nexdb-core` tests on its own. A `--profile ci` run of R under load 13 failed
+    `rizzdb-core` tests on its own. A `--profile ci` run of R under load 13 failed
     `eshop_paced_analytics_skips_above_its_capacity` (passed alone) and
     `a_failing_help_flush_is_retried_only_after_its_backoff` (`help_failures` 2, expected 3;
     alone 5 passes in 7): a timing race in the test, not a `Column` path; the F run passed it.
     The disk filled once (another agent's builds); the differentials ran after space returned.
-  - `count-lines.sh` at `625b9cf`: production 56 826, support 2 821, test 68 772 (`nexdb-core`
-    production 3 365, `nexdb-lsm` 8 235; includes the commits of other items since `b3699c1`).
+  - `count-lines.sh` at `625b9cf`: production 56 826, support 2 821, test 68 772 (`rizzdb-core`
+    production 3 365, `rizzdb-lsm` 8 235; includes the commits of other items since `b3699c1`).
 
 - **2026-11-26, items 7–9 (the `testing` and `verify` features).** Commits `ed11e90` (item 7),
   `5f13872` (item 8, code), `dd21a4d` (item 9), `4774706` (item 8, the checks; after item 9,
   because the `cargo tree` rule cannot pass while the bench enables `testing` through a normal
   dependency). Review fixes of items 4–6 folded in on the way: `b5ad759`, `e509c7e`, `7459ebe`
   (review log).
-  - **Cargo.** A self dev-dependency (`nexdb-log = { path = ".", features = ["testing"] }`) is
+  - **Cargo.** A self dev-dependency (`rizzdb-log = { path = ".", features = ["testing"] }`) is
     accepted by cargo 1.99.1 with `resolver = "3"` for each of the four crates and the bench
-    (`Cargo.lock` lists the crate as its own dependency). Features: `nexdb-log/testing`,
-    `nexdb-lsm/testing` (empty; its tests use no `nexdb-log` test item), `nexdb-txn/testing`
-    (both), `nexdb-query/testing` (`nexdb-txn/testing`), `nexdb-bench/verify` (`nexdb-txn` and
-    `nexdb-query` `testing`). `loom` moved from `nexdb-txn`'s `cfg(loom)` dev-dependencies to
+    (`Cargo.lock` lists the crate as its own dependency). Features: `rizzdb-log/testing`,
+    `rizzdb-lsm/testing` (empty; its tests use no `rizzdb-log` test item), `rizzdb-txn/testing`
+    (both), `rizzdb-query/testing` (`rizzdb-txn/testing`), `rizzdb-bench/verify` (`rizzdb-txn` and
+    `rizzdb-query` `testing`). `loom` moved from `rizzdb-txn`'s `cfg(loom)` dev-dependencies to
     its `cfg(loom)` dependencies. Transitional states, each pushed and checked: after item 7
-    `nexdb-txn` enabled `nexdb-log/testing` through its normal dependency (its `mod testing`
-    and recovery's probe needed it); after item 8 code `nexdb-bench` enabled `nexdb-txn` and
-    `nexdb-query` `testing` the same way; item 9 removed both.
-  - **Gated, `nexdb-log`:** `mod testing` (both files), `mod state` (`DurableState`,
+    `rizzdb-txn` enabled `rizzdb-log/testing` through its normal dependency (its `mod testing`
+    and recovery's probe needed it); after item 8 code `rizzdb-bench` enabled `rizzdb-txn` and
+    `rizzdb-query` `testing` the same way; item 9 removed both.
+  - **Gated, `rizzdb-log`:** `mod testing` (both files), `mod state` (`DurableState`,
     `TableState`), `recovery::FullStateTarget` (struct and both impls), `PhaseProbe` (struct
     and impl), `DurableConfig.phase_probe`, the probe fields of `WalWriter` and `Checkpointer`
     with `WalWriter::with_probe`, `Checkpointer::{set_probe, take_probe, probe, vfs}`; as a
@@ -556,10 +556,10 @@ checks only** until GitHub Actions starts jobs again (row 81).
     caller but `Durable::create` and `recover_full_state` passed `None`); a probe is set with
     the gated setters, and `Durable::create` marks `Phase::Create` itself before `bootstrap`
     (the same order as before). 91 call sites lost a `None` argument.
-  - **Gated, `nexdb-lsm`:** `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/
+  - **Gated, `rizzdb-lsm`:** `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/
     `rows_materialized`; call sites through `#[inline] fetch_search()` (returns `Auto` without
     the feature) and `count_row_materialized()` (a no-op).
-  - **Gated, `nexdb-txn`:** `TestHooks`, `EngineConfig.test` (and its `Debug` field), `mod
+  - **Gated, `rizzdb-txn`:** `TestHooks`, `EngineConfig.test` (and its `Debug` field), `mod
     testing`, `mod columnar` and its branches in `open.rs` (cfg blocks) and `ddl.rs` (a private
     `columnar_test_table`, `false` without the feature), `RefAuthority::with_apply_checks`
     (open.rs calls it through a private `with_apply_checks`), the fields, initializers and
@@ -590,32 +590,32 @@ checks only** until GitHub Actions starts jobs again (row 81).
     (`None`), `test_inject_authority_panic` (`None`), `test_max_index_codes` (`u32::MAX − 1`),
     `test_load_representations` (`true`). `columnar_tables`, `read_faults` and `facet_capture`
     have none: they name `testing` types or the gated authority, and their reads are cfg
-    blocks. `nexdb-memory` reads `test_work_batch()`.
-  - **Gated, `nexdb-query`:** `GROUP_KEY_VALUES`, `KERNEL_ROWS`, `group_key_values`,
+    blocks. `rizzdb-memory` reads `test_work_batch()`.
+  - **Gated, `rizzdb-query`:** `GROUP_KEY_VALUES`, `KERNEL_ROWS`, `group_key_values`,
     `kernel_rows` (and their re-export); `count_group_keys`/`count_kernel_rows` are no-ops
     without the feature.
-  - **Environment switches:** `NEXDB_STORAGE` and `NEXDB_LSM_TINY` are read on
+  - **Environment switches:** `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY` are read on
     `cfg!(feature = "testing")` instead of `cfg!(debug_assertions)`; docs, README and `ci.yml`
-    say so. `nexdb_txn::BUILT_WITH_TESTING = cfg!(feature = "testing")`.
+    say so. `rizzdb_txn::BUILT_WITH_TESTING = cfg!(feature = "testing")`.
   - **Doc links** from production docs to gated items are plain code spans (`recovery.rs`,
-    `checkpoint.rs`, `meta.rs`, `lib.rs` of `nexdb-log`; `backup.rs`, `checkpoint_capture.rs`,
-    `colscan.rs` of `nexdb-txn`; `kernels.rs`; the bench's `DropColumnSide`); one link that
+    `checkpoint.rs`, `meta.rs`, `lib.rs` of `rizzdb-log`; `backup.rs`, `checkpoint_capture.rs`,
+    `colscan.rs` of `rizzdb-txn`; `kernels.rs`; the bench's `DropColumnSide`); one link that
     resolved only through a gated import names its path (`table.rs`, `WORK_BOUND`).
   - **Item 9.** Without `verify`: `correctness`, `crash`, `scan-costs`, `drop-column` print
     `<run>: needs the verify feature (cargo build --features verify)` and exit 2 (checked for
     `correctness`); modules `crash` and `scan_costs` and the functions `drop_column`,
     `rewrite_settled` are compiled out. The shadow validator of `latency` (`latency_with`),
     `commit-disk`, `v2`, `v3` and the `workload` driver goes through `validation::Validator`,
-    a no-op without `verify`; those four subcommands and `nexdb-memory --workload` print
+    a no-op without `verify`; those four subcommands and `rizzdb-memory --workload` print
     `validation: skipped (no verify feature)` (with `verify`: `validation: shadow validator
-    (verify feature)`). **Interpretation:** `nexdb-memory`'s mode without a subcommand (V4)
+    (verify feature)`). **Interpretation:** `rizzdb-memory`'s mode without a subcommand (V4)
     attaches no validator; the one that does is `--workload` (`workload::run`), so that mode
     prints the line. `recovery.rs` holds `recovery_times` and `recovery_loaded_vs_rebuilt`
     (moved unchanged from `crash.rs` but for the config of the rebuilt arm);
     `LoadedRecovery.rebuilt` and `.ratio` exist only with `verify` (struct fields may differ),
     and `main` prints the verdict line only then. Every run of both binaries prints
     `testing: on|off`, `storage default: …` and `lsm default: …` first
-    (`nexdb_bench::build_header`). No left-column subcommand needed a `testing` item beyond the
+    (`rizzdb_bench::build_header`). No left-column subcommand needed a `testing` item beyond the
     validator and `recovery`'s rebuilt arm. `gce-startup.sh`: `VBIN` and a second build
     (`CARGO_TARGET_DIR=target/verify … --features verify`); the seven `recovery` and
     `correctness` lines of all suites use `$VBIN`; nothing else changed. `crash-campaign.sh`
@@ -625,15 +625,15 @@ checks only** until GitHub Actions starts jobs again (row 81).
     `tests/fixtures/testing/tree.txt` (3 lines) and `gates.rs` (6 lines); full tier: `cargo doc
     … --all-features` and `scripts/check-bench-plain.sh` (11 commands: `commit-disk` plain and
     `--preallocate`, `eshop`, `eshop --rate`, `eshop-analytics --csv`, `latency` reference and
-    lsm `--representations index`, `recovery` lsm and column, `nexdb-memory larger-than-memory`
+    lsm `--representations index`, `recovery` lsm and column, `rizzdb-memory larger-than-memory`
     lsm and column; about 2 minutes; its own target directory `target/bench-plain`, since a
-    test build writes `nexdb-experiment` with `verify` into `target/debug`). Tests first: the
+    test build writes `rizzdb-experiment` with `verify` into `target/debug`). Tests first: the
     fixtures were written before the rules; both rules were mutation-checked (the `cfg`
-    removed from `nexdb-txn`'s `pub mod testing`; `testing` enabled on the bench's
-    `nexdb-query` dependency): each fails as intended.
+    removed from `rizzdb-txn`'s `pub mod testing`; `testing` enabled on the bench's
+    `rizzdb-query` dependency): each fails as intended.
   - **Test counts** (`cargo nextest list --workspace`): 1 334 before item 7 (on a tree with
     another agent's uncommitted `Column` work), 1 335 after items 7, 8 and 9 (the one more is
-    `nexdb-column view::tests::heap_bytes_is_exact_for_small_shapes`, the other agent's); no
+    `rizzdb-column view::tests::heap_bytes_is_exact_for_small_shapes`, the other agent's); no
     test disappeared (diffed by name). Loom (AGENTS.md command, `-D warnings`): 2 + 7 + 40
     passed after item 7 and after item 8, no warning.
   - **Verification (local checks only).** Before each push: fmt, `clippy --all-targets`,
@@ -641,23 +641,23 @@ checks only** until GitHub Actions starts jobs again (row 81).
     failure every time `eshop_paced_analytics_skips_above_its_capacity`, which passed alone each
     time, host load 10–13), from item 8 the `--lib --bins` clippy, `check-scripts.sh` for
     item 9 (ok, shellcheck on 10 scripts). After the items: release clippy clean; both
-    documentation builds clean; `cargo nextest run -p nexdb-bench -E 'not binary(crash_loop)'`
+    documentation builds clean; `cargo nextest run -p rizzdb-bench -E 'not binary(crash_loop)'`
     43/44 (the same load-sensitive test); `scripts/check-bench-plain.sh` ok;
     `CRASH_CAMPAIGN_SEEDS=1 scripts/crash-campaign.sh 3000`: 6/6 passed (verify build).
-    `NEXDB_LSM_TINY=1`, `NEXDB_STORAGE=column` and doctests were not run (the batch's done gate).
+    `RIZZDB_LSM_TINY=1`, `RIZZDB_STORAGE=column` and doctests were not run (the batch's done gate).
   - `count-lines.sh` at `4774706`: production 57 169 (+343 against 56 826 at `625b9cf`),
-    support 2 821, test 68 777; per crate production `nexdb-log` 8 087 (cfg lines offset the
-    removed parameters), `nexdb-lsm` 8 235, `nexdb-txn` 21 952, `nexdb-query` 2 592,
-    `nexdb-bench` 11 895. The support list still names the gated files (`testing.rs`,
-    `testing/full_state.rs`, `state.rs`, `nexdb-txn/src/testing.rs`, `columnar.rs`,
+    support 2 821, test 68 777; per crate production `rizzdb-log` 8 087 (cfg lines offset the
+    removed parameters), `rizzdb-lsm` 8 235, `rizzdb-txn` 21 952, `rizzdb-query` 2 592,
+    `rizzdb-bench` 11 895. The support list still names the gated files (`testing.rs`,
+    `testing/full_state.rs`, `state.rs`, `rizzdb-txn/src/testing.rs`, `columnar.rs`,
     `lsm/colscan/merge_all.rs`); no classification changed. Items 7–9 together are within the
     800-line cut rule.
   - **For the coordinator: found test-only, in neither column, not gated** (each public, doc
     or name says tests or "test only"; production callers not proven absent for all):
-    `nexdb-log` `Phase` (the probe's value type), `Checkpointer::{deferred_orphans, stranded,
-    known_manifests, lease_remaining}`; `nexdb-lsm` `FetchSearch` (the hook's argument type),
+    `rizzdb-log` `Phase` (the probe's value type), `Checkpointer::{deferred_orphans, stranded,
+    known_manifests, lease_remaining}`; `rizzdb-lsm` `FetchSearch` (the hook's argument type),
     `recomputed_meta` (group.rs), `RunHandle::chunk_offset`;
-    `nexdb-column` `visible_at` (delta.rs); `nexdb-txn` the hook types `BackupPoint`,
+    `rizzdb-column` `visible_at` (delta.rs); `rizzdb-txn` the hook types `BackupPoint`,
     `BackupHook`, `CaptureProbe`, `CheckpointHook` (the call sites build `None` of them without
     the feature), `EngineInner::{current_manifest, close_manifest_log, checkpoint_capture_steps,
     conflict_table_len, table_last_mutation, rep_applied, index_dirty_rows, index_build_state}`,
@@ -676,7 +676,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   recovery succeeded; only path-coverage asserts of pinned seeds failed. **Cause:** `9867e73`
   removed `8 * shadow_prefix.len()` from `DeltaRoot::heap_bytes`, the write-buffer figure that
   tiny-settings memtables flush on, so flushes and compactions land elsewhere and the halts of
-  the pinned seeds hit other operations. Evidence, `nexdb-experiment crash` (`release-checked`,
+  the pinned seeds hit other operations. Evidence, `rizzdb-experiment crash` (`release-checked`,
   the tests' arguments, `--no-backups`) on worktrees of `1cbb8ea` (before), `9867e73` (after)
   and `9867e73` with the term restored (`+ 8 * (self.len / ce + 1)`):
 
@@ -714,14 +714,14 @@ checks only** until GitHub Actions starts jobs again (row 81).
   every assertion of the test): `SEED_LSM` 981 → 1001 (the first from 981; 1001 gives the
   same counts on all three trees), `PIN_LSM` 195 → 238 (the first from 195; of 0–800 only 192
   and 238 tear a group), `PIN_LSM_PREALLOCATED` 63 → 98 (the first from 0 and from 63). Each
-  test passed 3 times with its new seed in the default, `NEXDB_LSM_TINY=1` and
-  `NEXDB_STORAGE=column` configurations (the tests set their storage and LSM settings
+  test passed 3 times with its new seed in the default, `RIZZDB_LSM_TINY=1` and
+  `RIZZDB_STORAGE=column` configurations (the tests set their storage and LSM settings
   explicitly); the whole `crash_loop` binary passed 10/10 on `e292bc3` with the new seeds. No
   assertion changed.
 
 - **2026-11-26, item 8 follow-up: the test-only items in neither column (coordinator's
   classification).** Commit `3b39528`. Rule: gated if no caller in production code and none
-  in the plain build of `nexdb-bench`; checked by grep and by `cargo clippy --workspace --lib
+  in the plain build of `rizzdb-bench`; checked by grep and by `cargo clippy --workspace --lib
   --bins -- -D warnings` after gating.
 
   | Item | Result | Caller that keeps it / note |
@@ -733,14 +733,14 @@ checks only** until GitHub Actions starts jobs again (row 81).
   | `RefAuthority.apply_checks` | Gated | the debug record-rule check is always on without the feature |
   | `LsmConfig.block_cache` | Gated | read through the new `LsmConfig::block_cache_enabled` (`true` without the feature); `cache_bytes` uses it |
   | `LsmConfig.memtable_bytes` | **Stays** | `LsmConfig::tiny()` sets it, and the plain bench's `--lsm tiny` (`main.rs`, `set_bench_lsm`) uses `tiny()`; `LsmConfig::memtable_bytes()` reads it in production (`lsm.rs`, `storage.rs`, `recovery.rs`) |
-  | `Phase` (log) | Gated | with it `WalWriter::mark` (its two call sites are cfg statements) and `nexdb-txn` recovery's `mark` closure |
+  | `Phase` (log) | Gated | with it `WalWriter::mark` (its two call sites are cfg statements) and `rizzdb-txn` recovery's `mark` closure |
   | `FetchSearch` (lsm) | **Stays** | the production fetch path matches on it (`run.rs`, `fetch_search()` returns `Auto` without the feature); only `set_fetch_search` is gated (item 7) |
   | `current_manifest`, `checkpoint_capture_steps`, `conflict_table_len`, `table_last_mutation`, `rep_applied`, `index_dirty_rows` | Gated | |
-  | `index_build_state` | **Stays** | `nexdb-bench/src/ltm.rs` (`larger-than-memory --ordered`, a `suite_p2` command of the plain build, in `check-bench-plain.sh`) |
+  | `index_build_state` | **Stays** | `rizzdb-bench/src/ltm.rs` (`larger-than-memory --ordered`, a `suite_p2` command of the plain build, in `check-bench-plain.sh`) |
   | `pin_count` (`EngineInner` and `SnapshotRegistry`), `task_count` | Gated | |
   | `Checkpointer::{deferred_orphans, stranded, known_manifests, lease_remaining}` | Gated | |
   | `recomputed_meta`, `RunHandle::chunk_offset` (lsm) | Gated | |
-  | `DeltaStore::visible_at` (column) | Gated | `nexdb-column` gets a `testing` feature (self dev-dependency); `nexdb-txn/testing` enables it (the loom read-guard model calls it) |
+  | `DeltaStore::visible_at` (column) | Gated | `rizzdb-column` gets a `testing` feature (self dev-dependency); `rizzdb-txn/testing` enables it (the loom read-guard model calls it) |
   | Cascade (`dead_code` or a gated callee) | Gated | `ConflictTable::len`, the `capture_steps` field and its store, `use_up_file_id_lease` (calls `lease_remaining`), imports of `lock_manifest` (accessors) and `Phase` (txn recovery) |
 
   Checks on the tree of `3b39528` (with another agent's uncommitted `crash_loop.rs`): fmt;
@@ -748,11 +748,11 @@ checks only** until GitHub Actions starts jobs again (row 81).
   builds clean; `check-disallowed.sh` ok; loom 2 + 7 + 40 passed (the 43 loom models by name:
   2 `build::loom_flag`, 5 catalog, 2 close, 2 handover, 4 index, 1 keylog, 2 `loom_read_guard`,
   12 `lsm::publish`, 3 pipeline, 2 registry, 2 storage, 2 synchronous, 2 txn, 2 view; the other
-  6 are `nexdb-lsm` `bloom::` tests the `loom` name filter also selects, which explains the
+  6 are `rizzdb-lsm` `bloom::` tests the `loom` name filter also selects, which explains the
   earlier "49"); `cargo nextest list` 1 335, no name lost; `--profile ci` 1 278/1 279 (again
   `eshop_paced_analytics_skips_above_its_capacity`, passed alone); `check-bench-plain.sh` ok
   (11 commands). `count-lines.sh`: production 57 225 (+56), support 2 821, test 68 777
-  (`nexdb-txn` 22 003, `nexdb-log` 8 089, `nexdb-lsm` 8 237, `nexdb-column` 1 044).
+  (`rizzdb-txn` 22 003, `rizzdb-log` 8 089, `rizzdb-lsm` 8 237, `rizzdb-column` 1 044).
 
 ## Review log
 
@@ -779,7 +779,7 @@ segment classification.
 | spec | round 1, 16–17 (major, minor) | How the bench tests get `verify`; `cfg(any(test, …))` hides items from integration tests | Fixed: self dev-dependencies with the feature; `cfg(feature = "testing")` only |
 | spec | round 1, 18 (minor) | Environment switches: where read, release test builds | Fixed: stated |
 | spec | round 1, 19 (minor) | Duplicate trait methods cannot keep "the same names and bodies" | Fixed: duplicates collapse to one inherent method |
-| spec | round 1, 20 (minor) | A typed `index_writer` accessor on `SyncWriter` would point against `nexdb-index`'s dependency direction | Fixed: `as_any_mut` is 29b's (still Phase 29) |
+| spec | round 1, 20 (minor) | A typed `index_writer` accessor on `SyncWriter` would point against `rizzdb-index`'s dependency direction | Fixed: `as_any_mut` is 29b's (still Phase 29) |
 | spec | round 1, 21 (minor) | `Reader::scan` is used by a test as its oracle; `shadow_prefix` changes a heap-bytes figure | Fixed: `scan` stays; the accounting change is named |
 | spec | round 1, 22 (minor) | Rows 82–83 not yet in the log; no `refs/` statement; ADR amendments | Rows are committed; "References: none" stated; ADR 0036 and 0018 amended in item 2 |
 
@@ -793,7 +793,7 @@ allows two), and no finding left a design question open.
 | spec | round 2, 2 (major) | The tests table promised `UnsupportedFormat` for WAL `found` 0 and 1, which the classification makes invalid | Fixed: header rows use 2–5, 7, 255; separate rows for 1 and 0 |
 | spec | round 2, 3 (major) | `replay_bytes` does not check newer headers today; `newer_segment_format` needs a valid CRC | Fixed: the classifier runs on every segment to be read; the newer row requires a valid CRC; `current_seen` goes |
 | spec | round 2, 4 (major) | `recovery`'s verdict is a ratio whose rebuilt arm needs a hook; both functions live in `crash.rs` | Fixed: the functions get their own module; the plain build prints the loaded arm, the `verify` build the ratio |
-| spec | round 2, 5 (major) | `latency`, `commit-disk`, `v2`, `v3`, `nexdb-memory` attach `ShadowValidator` inside the commit section; `drop-column`'s check uses `testing` | Fixed: listed; the plain build runs without the validator and says so; the close measurement runs `latency` and `commit-disk` in both builds (to Phase 30b's spec); `drop-column` needs `verify` |
+| spec | round 2, 5 (major) | `latency`, `commit-disk`, `v2`, `v3`, `rizzdb-memory` attach `ShadowValidator` inside the commit section; `drop-column`'s check uses `testing` | Fixed: listed; the plain build runs without the validator and says so; the close measurement runs `latency` and `commit-disk` in both builds (to Phase 30b's spec); `drop-column` needs `verify` |
 | spec | round 2, 6 (major) | `ApplySink::sequence_allocated` has a production caller through `create_ordered_index_empty` | Fixed: that function and its `empty` branch are gated |
 | spec | round 2, 7 (major) | Hooks outside the named categories (`capture_probe`, `LsmAuthority`'s hooks, `prune_hook`, `sink_calls`, `ReadFaults::wrap` sites, `PhaseProbe`) | Fixed: each classified; the catch-all covers any test-only public item |
 | spec | round 2, 8 (minor) | Wrapper names that do not exist | Fixed: the real `lsm_*` names |
@@ -817,7 +817,7 @@ allows two), and no finding left a design question open.
   - `LsmAuthority` is `#[doc(hidden)] pub` inside its private module because the public
     `TableProbe::lsm()` returns it. **Accepted:** it cannot be named outside the crate, and
     `LsmProbe` was `#[doc(hidden)] pub` for the same reason.
-  - The documentation build fails in `nexdb-log/src/wal.rs` since `b58991f` (two public items
+  - The documentation build fails in `rizzdb-log/src/wal.rs` since `b58991f` (two public items
     link to private ones). **To be fixed with the review fixes of items 2–3;** the batch's
     done gate includes the documentation build.
 
@@ -832,7 +832,7 @@ the basis of the resolutions below.
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
-| 3 | review, `ultra`, 1 (major) | The documentation build fails on `nexdb-log`: two public items link to private ones (`SEGMENT_FORMAT` → `segment_format_error`, `SegmentHeader::parse` → `classify`) | Fixed in `22c7fe2`: both names in plain backticks; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes |
+| 3 | review, `ultra`, 1 (major) | The documentation build fails on `rizzdb-log`: two public items link to private ones (`SEGMENT_FORMAT` → `segment_format_error`, `SegmentHeader::parse` → `classify`) | Fixed in `22c7fe2`: both names in plain backticks; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` passes |
 | 2 | review, `ultra`, 2 (minor) | The stricter manifest rule made a database unopenable for a file that is the magic's first bytes followed by zeros (bytes 5 and 6 of the magic are zero, so the prefix matches with byte 7 = 0); the spec's "a tear cannot produce it" did not cover this | **Contract change:** byte 7 = 0 keeps the CRC-first rule (torn unless CRC-valid). Spec and ADR 0036's amendment changed; a test row added. The reviewer rated it minor because `SimVfs` tears by sector; the coordinator treats it as a liveness defect of the new rule and fixes it. Fixed in `1dc305d` (`decode_outcome` checks the whole-file CRC first for byte 7 = 0; tests first, see the implementation note) |
 | 2, 3 | review, `ultra`, 3 (minor) | Doc comments of `plan`, `Engine::open` and `holds_data` describe the old places and omit the new error | Fixed in `22c7fe2`: `plan` (classifies every segment it will read through `replay_bytes`; `UnsupportedFormat` for WAL segments under `# Errors`), `Engine::open` (`UnsupportedFormat` for a manifest, a WAL segment or a record payload), `holds_data` (an older or newer segment holds data even header-only) |
 | 2, 3 | review, `ultra`, 4 (minor) | ADRs 0002, 0012, 0025, 0029, 0033, 0035 still say older databases are refused with `Unsupported` | Fixed in `678b77f`: a dated `### 2026-11-26, Phase 29a` entry, an `Amended:` line and an index note in each |
@@ -873,7 +873,7 @@ of current behaviour deleted or weakened.** 4 minor, 5 nits.
   - The re-pinned `PIN_LSM` is 238 (the smallest seed at or above the old 195 that satisfies
     the test), not 192 (the first from 0, the file's older convention): a pin that moves
     forward shows in the history that it was moved. Kept; the constant's comment says so.
-  - `a_failing_help_flush_is_retried_only_after_its_backoff` (`nexdb-txn`, `tests/lsm_storage.rs`)
+  - `a_failing_help_flush_is_retried_only_after_its_backoff` (`rizzdb-txn`, `tests/lsm_storage.rs`)
     failed in a fast-profile run of the item-10 work under a host load of 13 and passed 5 of 7
     alone there. Run alone 40 times at the pre-P3 commit `9b9f1c0` and 40 times at `3b436f8`
     with a load of 1.5–1.8: 40 of 40 at both. A load-sensitive test, not a regression; it
@@ -889,10 +889,10 @@ no test was removed; 2 major, 5 minor, 3 nits.
 | Item | Source | Finding | Resolution with commit |
 | --- | --- | --- | --- |
 | 9 | review, `high`, 1 (major) | `gce-startup.sh` `suite_q3-profile` runs the verify-only `scan-costs` from the plain binary (it exits 2 there since `dd21a4d`) | Fixed in `35732fb`: `$VBIN`, the suite comment corrected; every invocation checked against the spec's table (note below); `check-scripts.sh` ok |
-| 8 | review, `high`, 2 (major) | `cargo tree -e features,no-dev --workspace` resolves the host target only: a `testing`/`verify` feature enabled in a `[target.'cfg(…)'.dependencies]` table passes | Fixed in `e38f93c`: `--target all`. Proved on a scratch copy of the workspace (`git archive`) whose `nexdb-bench` manifest gained `[target.'cfg(target_os = "macos")'.dependencies] nexdb-txn = { workspace = true, features = ["testing"] }`: the script of `HEAD` passed, the new one failed naming `nexdb-txn feature "testing"` and the three features it enables. The rule's fixture covers the grep, not the cargo invocation, so no fixture case |
-| 8 | review, `high`, 3 (minor) | The `pub mod testing` / `pub struct TestHooks` rule accepts any attribute line containing `cfg(feature = "testing")` (a `cfg_attr(docsrs, doc(cfg(…)))` passes) and ignores `pub(crate)`; nothing forbids `cfg(any(test, feature = "testing"))` elsewhere | Fixed in `e38f93c`: the gate is a line that is exactly `#[cfg(feature = "testing")]` among the attribute lines above the item; `pub(crate)` items are checked, and a `pub(crate)` one may instead have a line that is exactly `#[cfg(test)]` (**interpretation:** the tree's three `#[cfg(test)] pub(crate) mod testing` unit-test helpers in `nexdb-core/src/batch.rs`, `nexdb-txn/src/handover.rs`, `synchronous.rs` are not feature-gated test machinery; gating them by the feature would not be behaviour-neutral). New tree-wide rule with fixture `tests/fixtures/testing/cfgs.rs` (8 lines): no `cfg(…)`, `cfg!(…)`, `cfg_attr(…)` names both `test` and `feature = "testing"`, except `cfg(all(feature = "testing", not(loom)))`. Fixture `gates.rs` 6 → 14 lines; no real site tripped either rule |
-| 8 | review, `high`, 4 (minor) | Test-only items still public in a production build: `nexdb_column::oracle`, `Checkpointer::close_log`, `BatchStream::replay`/`replay_through`, `LsmConfig.memtable_bytes` | Fixed in `fc80211`: `mod delta` and `oracle` behind `nexdb-column/testing` (`delta.rs` stays in the production class of `count-lines.sh`; loom 2 + 7 + 40, the 43 models, warning-free); `close_log`, `replay`, `replay_through` and the `Replay` cursor gated. `memtable_bytes`: **deviation** — a private field breaks every `LsmConfig { .., ..Default::default() }` literal outside the `lsm` module (E0451, checked with rustc), against the spec's construction rule; the field stays `pub` with the opaque type `MemtableOverride`, whose value only `LsmConfig::tiny()` and the gated `LsmConfig::with_memtable_bytes` set; read through `LsmConfig::memtable_bytes()`. 19 literal and 4 assignment sites in tests and `crash.rs` (verify-only) converted. No plain-bench path set it but through `tiny()` |
-| 8 | review, `high`, 5 (minor) | `ApplySink::sequence_allocated` and `TableProbe::latest` are required methods that exist only with the feature | Fixed in `509890c`: default bodies under the same gate, `true` (the empty create is refused) and `Unsupported` (the idiom of `index_added`); overrides kept. Proved by removing both overrides of `AppendOnlyColumnar` in the working tree: `cargo check -p nexdb-txn --features testing` compiles (restored) |
+| 8 | review, `high`, 2 (major) | `cargo tree -e features,no-dev --workspace` resolves the host target only: a `testing`/`verify` feature enabled in a `[target.'cfg(…)'.dependencies]` table passes | Fixed in `e38f93c`: `--target all`. Proved on a scratch copy of the workspace (`git archive`) whose `rizzdb-bench` manifest gained `[target.'cfg(target_os = "macos")'.dependencies] rizzdb-txn = { workspace = true, features = ["testing"] }`: the script of `HEAD` passed, the new one failed naming `rizzdb-txn feature "testing"` and the three features it enables. The rule's fixture covers the grep, not the cargo invocation, so no fixture case |
+| 8 | review, `high`, 3 (minor) | The `pub mod testing` / `pub struct TestHooks` rule accepts any attribute line containing `cfg(feature = "testing")` (a `cfg_attr(docsrs, doc(cfg(…)))` passes) and ignores `pub(crate)`; nothing forbids `cfg(any(test, feature = "testing"))` elsewhere | Fixed in `e38f93c`: the gate is a line that is exactly `#[cfg(feature = "testing")]` among the attribute lines above the item; `pub(crate)` items are checked, and a `pub(crate)` one may instead have a line that is exactly `#[cfg(test)]` (**interpretation:** the tree's three `#[cfg(test)] pub(crate) mod testing` unit-test helpers in `rizzdb-core/src/batch.rs`, `rizzdb-txn/src/handover.rs`, `synchronous.rs` are not feature-gated test machinery; gating them by the feature would not be behaviour-neutral). New tree-wide rule with fixture `tests/fixtures/testing/cfgs.rs` (8 lines): no `cfg(…)`, `cfg!(…)`, `cfg_attr(…)` names both `test` and `feature = "testing"`, except `cfg(all(feature = "testing", not(loom)))`. Fixture `gates.rs` 6 → 14 lines; no real site tripped either rule |
+| 8 | review, `high`, 4 (minor) | Test-only items still public in a production build: `rizzdb_column::oracle`, `Checkpointer::close_log`, `BatchStream::replay`/`replay_through`, `LsmConfig.memtable_bytes` | Fixed in `fc80211`: `mod delta` and `oracle` behind `rizzdb-column/testing` (`delta.rs` stays in the production class of `count-lines.sh`; loom 2 + 7 + 40, the 43 models, warning-free); `close_log`, `replay`, `replay_through` and the `Replay` cursor gated. `memtable_bytes`: **deviation** — a private field breaks every `LsmConfig { .., ..Default::default() }` literal outside the `lsm` module (E0451, checked with rustc), against the spec's construction rule; the field stays `pub` with the opaque type `MemtableOverride`, whose value only `LsmConfig::tiny()` and the gated `LsmConfig::with_memtable_bytes` set; read through `LsmConfig::memtable_bytes()`. 19 literal and 4 assignment sites in tests and `crash.rs` (verify-only) converted. No plain-bench path set it but through `tiny()` |
+| 8 | review, `high`, 5 (minor) | `ApplySink::sequence_allocated` and `TableProbe::latest` are required methods that exist only with the feature | Fixed in `509890c`: default bodies under the same gate, `true` (the empty create is refused) and `Unsupported` (the idiom of `index_added`); overrides kept. Proved by removing both overrides of `AppendOnlyColumnar` in the working tree: `cargo check -p rizzdb-txn --features testing` compiles (restored) |
 | 4 | review, `high`, 6 (minor) | `backup`'s `_options` lost the guard that a new field of `BackupOptions` cannot go unread | Fixed in `42e4349`: `let BackupOptions {} = options;` restored with a comment saying it fails to compile once a field is added; reverses `7459ebe` |
 | 10 | review, `high`, 7 (nit) | The `Column` doc (`batch.rs`) and the `raw_parts_mut` rule's comment say the decoders call `assert_parts`; they call `debug_assert_parts` (empty in release) | Fixed in `0cf3658` |
 | 10 | review, `high` | A CRC-valid `CreateIndex` record with invalid band bounds now fails at decode, so `InvalidRecordPolicy::StopBefore` can no longer stop before it (reachable only through an engine bug or corruption that keeps the CRC) | Recorded in the spec by the coordinator |
@@ -902,12 +902,12 @@ no test was removed; 2 major, 5 minor, 3 nits.
 | 10 | review, `high` (nit) | `ValueChunk::push_value` no longer runs `Column::push`'s debug-only admission assertion in the decoders | Accepted, no change |
 
 - **2026-11-26, review fixes of items 7–10 (notes).**
-  - **`gce-startup.sh`, subcommand → binary** (dry runs of every suite, `NEXDB_SUITE_DRY=1`,
+  - **`gce-startup.sh`, subcommand → binary** (dry runs of every suite, `RIZZDB_SUITE_DRY=1`,
     after `35732fb`), against the spec's table of criterion 5:
 
     | Subcommand | Binary | Spec column |
     | --- | --- | --- |
-    | `commit-disk` (12 runs), `eshop` (18), `eshop-analytics` (8), `latency` (24), `lsm-reads` (11), `facet-sel` (4), `backup` (1), `nexdb-memory larger-than-memory` (2) | `$BIN` (plain) | without `verify` |
+    | `commit-disk` (12 runs), `eshop` (18), `eshop-analytics` (8), `latency` (24), `lsm-reads` (11), `facet-sel` (4), `backup` (1), `rizzdb-memory larger-than-memory` (2) | `$BIN` (plain) | without `verify` |
     | `recovery` (7) | `$VBIN` | `recovery`'s ratio (rebuilt arm) |
     | `correctness` (1), `scan-costs` (1) | `$VBIN` | only with `verify` |
     | `perf record`/`perf stat` of `eshop-analytics` (3) | `target/prof` (plain profiling build) | without `verify` |
@@ -921,7 +921,7 @@ no test was removed; 2 major, 5 minor, 3 nits.
     clean; loom 2 + 7 + 40 passed with `-D warnings`; `check-bench-plain.sh` ok (11 commands);
     `cargo nextest list --workspace` 1 335 before and after, identical by name.
     `count-lines.sh`: production 57 242 (+17 against 57 225 at `3b39528`), support 2 821, test
-    68 776; `nexdb-column` production 1 040.
+    68 776; `rizzdb-column` production 1 040.
 
 - **2026-11-26, coordinator's answers on the review fixes of items 7–10.**
   - `LsmConfig.memtable_bytes` stays a `pub` field whose type (`MemtableOverride`) has a
@@ -929,7 +929,7 @@ no test was removed; 2 major, 5 minor, 3 nits.
     literal outside the module (E0451), the form the spec asks for. **Accepted:** without the
     feature only `LsmConfig::tiny()` can set it.
   - The gate lint accepts `#[cfg(test)]` on a `pub(crate) mod testing`: three unit-test helper
-    modules use it, and `nexdb-core` has no `testing` feature. **Accepted:** the spec's rule is
+    modules use it, and `rizzdb-core` has no `testing` feature. **Accepted:** the spec's rule is
     about what a production build exports; a `cfg(test)` module is in no build but the crate's
     own unit tests.
   - `gce-startup.sh`'s header comment now names `scan-costs` among the `verify` steps
@@ -940,8 +940,8 @@ no test was removed; 2 major, 5 minor, 3 nits.
 - **Full checks at `3a35b20`** (separate worktree, `--no-fail-fast`): fmt, clippy, the
   no-feature clippy, `check-disallowed.sh`, nextest default profile 1 335 of 1 335 in 994 s,
   doctest, release clippy, loom (43), both documentation builds, `check-bench-plain.sh`,
-  `NEXDB_STORAGE=column` 1 335 of 1 335 in 886 s, script lint, crash campaign seeds 3000–3049
-  300 of 300 in 483 s: passed. `NEXDB_LSM_TINY=1`: 1 334 of 1 335 in 1 138 s
+  `RIZZDB_STORAGE=column` 1 335 of 1 335 in 886 s, script lint, crash campaign seeds 3000–3049
+  300 of 300 in 483 s: passed. `RIZZDB_LSM_TINY=1`: 1 334 of 1 335 in 1 138 s
   (`eshop_paced_analytics_skips_above_its_capacity`, row 88). An earlier run of the default
   profile at `3b436f8`, under more load, failed the same single test.
 - **Review of `scripts/count-lines.sh`** (item 1; fresh agent, 2026-11-26, at `83f3d95` and at
@@ -956,4 +956,4 @@ no test was removed; 2 major, 5 minor, 3 nits.
 | 1 | review of the script, 2 (minor) | Item-level gates are invisible: production includes 2 865 lines of `cfg(feature = "testing")` items (0 at the baseline) and 802 of `cfg(test)` items (the same at the baseline); the no-feature build is about 53 400 lines | Stated in the spec's outcome and the close report; whether the milestone's criterion should count the build without the feature is the user's decision (suggestion box) |
 | 1 | review of the script, 3 (minor) | The `…test…` pattern also matches `feature = "testing"` on an inline module (5 lines today) | To fix in Phase 29b, before the splits add test files |
 | 1 | review of the script, 4–8 (minor) | Blind spots with no occurrence today (an indented test module, a comment between attribute and `mod`); a stale list entry counts zero silently; no completeness check for the test-file list; partial awk failure handling; it counts the working tree, not the commit | To fix in Phase 29b: fail on a missing listed file and on an unlisted `*tests.rs`/`*_loom.rs`; a self-check of the module count; `git ls-files` |
-| 1 | review of the script, 9–12 (nit) | `tests/model` is not counted; latent comment-rule cases; locale; `nexdb-bench` files behind `verify` count as production | Recorded; `export LC_ALL=C` with the fixes above |
+| 1 | review of the script, 9–12 (nit) | `tests/model` is not counted; latent comment-rule cases; locale; `rizzdb-bench` files behind `verify` count as production | Recorded; `export LC_ALL=C` with the fixes above |

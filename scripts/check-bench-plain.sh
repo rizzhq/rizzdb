@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Phase 29a (criterion 5, spec "Benchmarks and harnesses"): builds `nexdb-bench` without
+# Phase 29a (criterion 5, spec "Benchmarks and harnesses"): builds `rizzdb-bench` without
 # features (the measurement build: no `verify`, so no `testing` in the engine) and runs every
 # measurement command of `suite_p2` (`scripts/bench/gce-startup.sh`) that the spec puts in the
 # measurement build, at the smallest scale. Fails unless each exits 0 and prints
 # `testing: off`. Full tier (AGENTS.md).
 #
 # The binaries go to their own target directory (`target/bench-plain`): a workspace test
-# build writes `nexdb-experiment` with `verify` into `target/debug`.
+# build writes `rizzdb-experiment` with `verify` into `target/debug`.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 target="$root/target/bench-plain"
 cd "$root" || exit 1
-if ! CARGO_TARGET_DIR="$target" cargo build -q -p nexdb-bench; then
-  echo "check-bench-plain: cargo build -p nexdb-bench (no features) failed" >&2
+if ! CARGO_TARGET_DIR="$target" cargo build -q -p rizzdb-bench; then
+  echo "check-bench-plain: cargo build -p rizzdb-bench (no features) failed" >&2
   exit 1
 fi
 bin="$target/debug"
@@ -46,8 +46,8 @@ scratch_dir() {
   mkdir -p "$scratch/$1" && echo "$scratch/$1"
 }
 
-exp="$bin/nexdb-experiment"
-mem="$bin/nexdb-memory"
+exp="$bin/rizzdb-experiment"
+mem="$bin/rizzdb-memory"
 check commit-disk "$exp" commit-disk --dir "$(scratch_dir commit-disk)" --seconds 1 \
   --paced-seconds 1
 check commit-disk-prealloc "$exp" commit-disk --dir "$(scratch_dir commit-disk-prealloc)" \

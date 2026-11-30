@@ -16,7 +16,7 @@
 ## Context
 
 README invariant 6 names backups among the things compaction and GC must never discard data for,
-but NexDB has no backup. A database is a manifest, immutable files (runs, `.sys`, `.idx`, `.tbl`)
+but RizzDB has no backup. A database is a manifest, immutable files (runs, `.sys`, `.idx`, `.tbl`)
 and WAL segments. Segments are append-only and never reused once sealed (P2 decision log row
 36(b)). Copying the directory while the engine runs would race with cleanup, which deletes files
 as soon as an install stops referencing them. It would also race with the active segment's

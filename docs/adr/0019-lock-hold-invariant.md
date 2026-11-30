@@ -111,7 +111,7 @@ ADR 0034 changes two of the work items listed under "Decision"
   closed. A group closes at 65 536 entries at the deep target. It can exceed that only by the
   entries of its last sequence, and never exceeds `max_group_entries` (≤ 2^20), which bounds the
   step. Flush and compaction steps hold no lock
-  that the commit section waits for: the `nexdb-lsm` crate takes none, and the install is the
+  that the commit section waits for: the `rizzdb-lsm` crate takes none, and the install is the
   manifest switch. The change affects maintenance pacing only, not the invariant. The "segment
   builds" item goes with projections in Phase 25b (ADR 0035).
 - **Read holds.** A column-primary scan's chunk under the transaction's read guard examines at
@@ -131,16 +131,16 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-28, Phase 29c: the commit-section flag and the lock classes live in the foundation
 
 Written after the move it describes (`472a290`, Phase 29c item 5; the review of items 4–5
-found it missing, finding 2). The items this ADR's checks rest on left `nexdb-txn` for the
-foundation crate `nexdb-base` ([Phase 29c spec](../specs/phase-29c-index-crate.md), "The
+found it missing, finding 2). The items this ADR's checks rest on left `rizzdb-txn` for the
+foundation crate `rizzdb-base` ([Phase 29c spec](../specs/phase-29c-index-crate.md), "The
 foundation move"; ADR 0041 decisions 1, 6 and 8), unchanged: the commit-section flag
 (`SECTION`, `SectionGuard`, `enter_commit_section`, `enter_cross_check`,
 `in_commit_section`) with the WAL-rollover state its guard resets, `LockClass`, the rank
 checks (`rank`, `ranked`, `assert_not_held`), `WORK_BOUND` and the lock statistics
-(`nexdb_base::locks`). The work bound, the hold classes and the debug checks are the same; only
+(`rizzdb_base::locks`). The work bound, the hold classes and the debug checks are the same; only
 their crate changed. The flag's functions are `pub` there (they were `pub(crate)` in one
 crate) and `#[doc(hidden)]`: any crate that depends on the foundation could mark a thread as
 inside the commit section. The dependency lint of ADR 0041 decisions 2 and 7
-(`scripts/check-disallowed.sh`) keeps those crates to `nexdb-index` and `nexdb-txn`, and
-`nexdb_txn::locks` re-exports only `BUCKETS`, `LockClass`, `LockStats`, `LockStatsSnapshot`,
+(`scripts/check-disallowed.sh`) keeps those crates to `rizzdb-index` and `rizzdb-txn`, and
+`rizzdb_txn::locks` re-exports only `BUCKETS`, `LockClass`, `LockStats`, `LockStatsSnapshot`,
 `WORK_BOUND` and `rank`, so the engine's API does not carry the flag's functions.

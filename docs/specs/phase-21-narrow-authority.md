@@ -72,7 +72,7 @@ results.
 6. **Streaming.**
    - `Txn::table_columns` and `Txn::rows` return batch streams, and the `Reader` trait has
      them.
-   - `nexdb_query::execute` consumes `Scan::TableColumns` and `Scan::RowFull` batch by batch.
+   - `rizzdb_query::execute` consumes `Scan::TableColumns` and `Scan::RowFull` batch by batch.
      Aggregates hold one batch plus the group state; a `LIMIT` without `ORDER BY` stops
      reading once it has enough rows. No batch exceeds `stream_batch_rows` (carry-over
      buffer).
@@ -89,7 +89,7 @@ results.
    - `latency --storage lsm --seconds 60`: commit p50 ≤ 1.1 × pre;
    - `eshop-analytics` Q2 and Q3 warm ≤ 1.05 × pre.
 8. **Correctness:**
-   - the full definition of done, including loom and `NEXDB_LSM_TINY`;
+   - the full definition of done, including loom and `RIZZDB_LSM_TINY`;
    - the model differential with the new read operations;
    - the crash loop, 200 seeds per storage in a `release-checked` campaign, with multi-table
      workloads and a cold table;
@@ -162,7 +162,7 @@ The private struct `authority::DurableComponent` (the full-state durability cell
 
 ### Types and interfaces
 
-All in `crates/nexdb-txn/src/table.rs` (new; `authority.rs` keeps `Applied`, `Prev`,
+All in `crates/rizzdb-txn/src/table.rs` (new; `authority.rs` keeps `Applied`, `Prev`,
 `CheckpointTicket`, `ComponentFiles`, `RetainedValues`, `RetainedBatch` and the full-state
 helpers). They are `pub` and re-exported, as `Authority` is today, except `TableStorage` and
 `LsmProbe`, which are `pub(crate)`.
@@ -546,7 +546,7 @@ touching the table is applied".
 
 ### LSM read path
 
-`crates/nexdb-lsm` (`run.rs`, `iter.rs`) and `crates/nexdb-txn/src/lsm.rs`:
+`crates/rizzdb-lsm` (`run.rs`, `iter.rs`) and `crates/rizzdb-txn/src/lsm.rs`:
 
 1. **Lazy decoding of entries-format blocks** (`Block::decode`):
    - **At decode time:** check the CRC, the framing, the entry count, the order and the
@@ -575,7 +575,7 @@ touching the table is applied".
      String>` decodes only the requested slots. The row codec is sequential (tag, length), so
      it skips the others without allocating. It does not fill the whole-row cell. It serves
      `Projection::Columns` in `multi_get`, `scan` and `key_range`.
-2. **Sorted, batched `multi_get`** (`nexdb_lsm::iter::multi_point_read`):
+2. **Sorted, batched `multi_get`** (`rizzdb_lsm::iter::multi_point_read`):
 
    ```rust
    pub fn multi_point_read(
@@ -621,7 +621,7 @@ touching the table is applied".
 ### Streaming
 
 ```rust
-// nexdb-txn
+// rizzdb-txn
 pub struct BatchStream<'t> { /* txn: &'t Txn, cursor: Box<dyn ChunkedRead + 't>, overlay */ }
 impl Iterator for BatchStream<'_> { type Item = Result<Batch>; }
 
@@ -639,7 +639,7 @@ impl Txn<'_> {
         -> Result<Batch>;
 }
 
-// nexdb-query `Reader` gains (with these defaults for other readers):
+// rizzdb-query `Reader` gains (with these defaults for other readers):
 fn table_columns<'r>(&'r self, t: TableId, columns: &[ColumnId], filter: Option<&ValueRange>)
     -> Result<Box<dyn Iterator<Item = Result<Batch>> + 'r>>;   // default: once(scan_table_columns)
 fn rows<'r>(&'r self, t: TableId) -> Result<Box<dyn Iterator<Item = Result<Batch>> + 'r>>;
@@ -742,7 +742,7 @@ not cloned in `refs/`; the batched point read above is our own design.
 
   The existing `assert_reads_equal` and `assert_column_scans_equal` LSM-vs-reference harness
   is extended (exit 5 correctness).
-- **Lazy decode** (`nexdb-lsm`):
+- **Lazy decode** (`rizzdb-lsm`):
   - **Property test:** arbitrary bytes and arbitrary valid blocks with flipped bytes and the
     CRC recomputed. `Block::decode` plus every `value` / `value_columns` access never panics
     and returns `Ok` or `Err`.
@@ -781,7 +781,7 @@ not cloned in `refs/`; the batched point read above is our own design.
     (stream, random `stream_batch_rows` 1–64), `rows` and `scan_range`, compared with the
     model at the same snapshot;
   - histories over 2–8 tables where most commits touch one table;
-  - all three storages, plus `NEXDB_LSM_TINY` (exit 8).
+  - all three storages, plus `RIZZDB_LSM_TINY` (exit 8).
 - **Crash loop:** the driver's workload gains multi-table transactions and a cold table. CI
   seeds as today; a `release-checked` campaign of 200 seeds per storage, sync and 50 % async
   (exit 8). The touched-only apply and the explicit freeze points change `replay_from`
@@ -796,7 +796,7 @@ not cloned in `refs/`; the batched point read above is our own design.
     items per hold;
   - the `Catalog` class reports no work;
   - the class list loses `Store`.
-- **Streaming** (`nexdb-query`):
+- **Streaming** (`rizzdb-query`):
   - **Property test:** random tables and queries (`GROUP BY`, all aggregates, NULLs,
     residuals, `ORDER BY`, `LIMIT`), streamed with `stream_batch_rows` ∈ {1, 7, default},
     give results equal to the collected one-batch path (exit 6).
@@ -805,7 +805,7 @@ not cloned in `refs/`; the batched point read above is our own design.
   - **Read fault at batch k:** the error is returned, nothing is poisoned, and the `Txn` stays
     usable.
   - **Pin excluded mid-stream:** the next `next()` returns `SnapshotTooOld`.
-- **check-disallowed:** a `TableProbe` call (`.probe.`, `.probe()`) in `crates/nexdb-txn/src`
+- **check-disallowed:** a `TableProbe` call (`.probe.`, `.probe()`) in `crates/rizzdb-txn/src`
   non-test code without a `// probe: <why>` marker on the line or the line before fails the
   script. Its fixture proves that the check fires (exit 2).
 - **Measurement:** the gateway suite `reads` (exits 5 and 7).
@@ -864,7 +864,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1a | Traits and `Table` (`table.rs`), `FullStateDurability` rename; reference and columnar implementations (method moves); `Store` holds `Arc<Table>`; reads keep today's shapes behind the new names (`scan` cursor wraps `scan_chunk`); apply still reaches every table | Full DoD; `cargo nextest list` unchanged except renamed unit tests (listed in notes) | Phase 20 | Implemented | d404ba4 |
-| 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Implemented | 3460305 |
+| 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `RIZZDB_LSM_TINY` | 1a | Implemented | 3460305 |
 | 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Implemented | a2eb9cb |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Implemented | ca1e664 |
 | 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented | 17d3b48 |
@@ -927,7 +927,7 @@ Clarifications made during implementation (added by implementation commits).
    a local `Storage` trait (the five table traits together) in place of `&dyn Authority`.
    `ColumnScan` and `ColumnChunk` stay public until item 5 merges them into `ChunkedRead`.
 8. **Item 1c: the probe-marker check.** `scripts/check-disallowed.sh` reports a `TableProbe`
-   use in `crates/nexdb-txn/src` outside test code that has no `// probe:` on the line or the
+   use in `crates/rizzdb-txn/src` outside test code that has no `// probe:` on the line or the
    line before. A use is a `.probe` not followed by an identifier character (call, split
    chain, borrow, clone, path-call argument, move), or a `probe` field shorthand
    (`{ probe, .. }`). Test code is an item under `#[cfg(test)]` or `#[cfg(all(test, …))]` at
@@ -1038,7 +1038,7 @@ Clarifications made during implementation (added by implementation commits).
     replays the record (one reused `Applied` vector, a write-set order `debug_assert`), then
     spills through `Table::storage`. `live()` and `key_taken()` already read at
     `sink.applied_through()`.
-22. **Item 4c: crash loop.** The driver (`crates/nexdb-bench/src/crash.rs`) creates a side
+22. **Item 4c: crash loop.** The driver (`crates/rizzdb-bench/src/crash.rs`) creates a side
     table and a cold table after `setup`. The cold table gets one row and is never written
     again. About 30 % of the driver's commits also insert one side row keyed by the commit's
     timestamp, chosen by a separate RNG stream so the driver's own choices stay unchanged.
@@ -1046,13 +1046,13 @@ Clarifications made during implementation (added by implementation commits).
     recovered `visible_ts` (lost `Async` suffixes and the in-flight commit included) and
     that the cold table holds its row. The install and checkpoint content checks compare
     every table. The new workload moved the halt points, so the coverage pins of
-    `tests/crash_loop.rs` were searched again (`release-checked`, `nexdb-experiment crash`)
+    `tests/crash_loop.rs` were searched again (`release-checked`, `rizzdb-experiment crash`)
     and are recorded in its doc comments. The plain reference seed is 27 (was 23), the LSM
     seed 439 (was 374), and the async pins are 41 (reference, was 25), 4 (reference
     preallocated, was 0), 5 (LSM, unchanged) and 33 (LSM preallocated, was 16). After the
     review's side index (review finding 7 of items 3–4c), the reference async pins moved
     again, to 3 and 18 (preallocated). The others still qualify.
-23. **Item 4c: campaign** (`release-checked`, `nexdb-experiment crash --rows 300
+23. **Item 4c: campaign** (`release-checked`, `rizzdb-experiment crash --rows 300
     --iterations 3 --async-percent 0|50 --storage reference|lsm`, seeds 0–199 each: 800
     loops, 2 400 recoveries): no failure.
     - Reference, sync: 34 recoveries at `A + 1`.
@@ -1136,7 +1136,7 @@ Clarifications made during implementation (added by implementation commits).
     - `StdFile::read_into` loops `pread` until the buffer is full or the file ends, and reads
       nothing at offsets past `i64::MAX` (where `pread` returns `EINVAL`; `read_at` returns
       empty there too).
-    - Tests: `nexdb-lsm/tests/lazy_blocks.rs` (totality on arbitrary bytes and on
+    - Tests: `rizzdb-lsm/tests/lazy_blocks.rs` (totality on arbitrary bytes and on
       flipped-byte blocks with the CRC recomputed, projected = whole decode, a corrupt value
       under a valid CRC through `get` and cursors); `read_into` in `vfs_contract.rs` (StdVfs,
       SimVfs) and in `checked_vfs.rs`. The engine case is
@@ -1168,7 +1168,7 @@ Clarifications made during implementation (added by implementation commits).
     - LSM scan projection: `colscan` decodes only the scanned slots of entries blocks
       (`value_columns`). A projected scan of part of the `RowId` space still walks the row
       tree's merge cursor, which decodes whole values; no engine path reads that shape.
-    - Tests: the tree harness (`nexdb-lsm/tests/tree.rs`) compares `multi_point_read`, whole
+    - Tests: the tree harness (`rizzdb-lsm/tests/tree.rs`) compares `multi_point_read`, whole
       and projected, with a `point_read` per key for every key, every second and every
       third, over random histories (memtables, frozen memtables, overlapping L0, deep
       levels, tombstones, versions above `at`). `lazy_blocks.rs` checks that a batched run
@@ -1215,7 +1215,7 @@ Clarifications made during implementation (added by implementation commits).
       appended into one batch, which is then ordered, limited and emitted. Without
       `ORDER BY`, a `LIMIT n` stops pulling once `n` rows are selected.
     - `Trace::batches` counts the scan batches consumed (1 for a one-batch scan).
-    - Tests: the query differential (`nexdb-query/tests/differential.rs`, 3-row stream
+    - Tests: the query differential (`rizzdb-query/tests/differential.rs`, 3-row stream
       batches) runs the forced row and table-columns plans streamed and over a `Collected`
       reader (the `Reader` defaults), and requires exact equality, in all four suites
       (118 958 streamed batches in 31 443 queries of the main suite on 2026-11-15; minimum

@@ -23,12 +23,12 @@ survey of the code at `c922947`. One round.
 
 Implemented in one session on `main` at `91aef57` and after: commits `a49bc3f`, `10a03d2`,
 `1be0fd4`, `78f05f2` (items 9 and 12), `f79b554` (item 10), `75e8473` (item 11). Only
-`crates/nexdb-bench/` and `scripts/` changed; no engine crate. Every claim below rests on
+`crates/rizzdb-bench/` and `scripts/` changed; no engine crate. Every claim below rests on
 local checks only (no CI run, nothing launched in GCP, the gateway not called or deployed).
 
 **Item 9 (full-result cross-check, cold queries).**
 
-- `eshop-analytics --results R` writes `R/q{1,2,3}.nexdb.csv` (`eshop::write_results`,
+- `eshop-analytics --results R` writes `R/q{1,2,3}.rizzdb.csv` (`eshop::write_results`,
   `result_csv`: Q1 `sum`, Q2/Q3 `category,sum`, sums in cents, one row per line) and, with
   `--csv`, `duckdb-results.sql` (`eshop::duckdb_results_sql`): three `COPY (…) TO
   'R/qN.duckdb.csv' (HEADER)` statements in the same shape, run once after the timed passes,
@@ -66,7 +66,7 @@ local checks only (no CI run, nothing launched in GCP, the gateway not called or
   missing and empty file, usage): the script did not exist; mutation probes each fail it
   (tolerance 1e-3: 1 failure; no sort: 1; integers compared as floats: 1; no row-count line:
   2). `scripts/tests/gce_startup_test.sh`'s item-9 cases against `1be0fd4`'s script:
-  `duckdb-ok` 4 checks, `results-differ` 5, `row-missing` 4, `nexdb-missing` 4,
+  `duckdb-ok` 4 checks, `results-differ` 5, `row-missing` 4, `rizzdb-missing` 4,
   `export-fails` 4 failed.
 
 **Item 12 (startup script).**
@@ -87,24 +87,24 @@ local checks only (no CI run, nothing launched in GCP, the gateway not called or
   (Basic `x-access-token:…`, the form `actions/checkout` uses). Checked locally: curl sends the
   header from the descriptor; git reads the variable. Not checked against GitHub.
 - `python3` added to the VM's packages (the comparison). The script gains a library mode
-  (`NEXDB_STARTUP_LIB=1`: define the functions and return) and path variables (`NVME`,
+  (`RIZZDB_STARTUP_LIB=1`: define the functions and return) and path variables (`NVME`,
   `DUCKDB_DIR`, `DROP_CACHES`, `TIME`, `COMPARE`) that the self-test reassigns after sourcing;
   no environment knob reaches a VM run.
 - Test `scripts/tests/gce_startup_test.sh` (94 checks; run by `check-scripts.sh`): stubs of
   `gcloud`, `curl`, `fio`, `sync`, `time` first on PATH (checked before each case), a fake
   DuckDB CLI in a zip; cases fio ok / failing / without p50, upload failing twice, download
   failing, SHA mismatch, load, a cold query, the page-cache drop, the results export, results
-  equal / different / a row missing / NexDB's file missing, no token in the clone's
+  equal / different / a row missing / RizzDB's file missing, no token in the clone's
   arguments, and every suite's dry run. Against the pre-phase script (with only a
   library-mode `return` added so it can be sourced) every failure case failed (the old script
   exits 0 without a status): download 4, fio 4, fio without p50 4, load 4, drop 4, query 4,
   SHA 4, upload 6, no-token 2.
 - **Incident (local only):** the first probe sourced the pre-phase script unmodified; it has
   no library mode, so its VM setup ran in this development container (`apt-get install` of
-  its packages, `/var/nexdb-run` created) and stopped at `mkfs` (no such device); `gcloud` and
-  `curl` were the stubs, so nothing reached GCP or the metadata server. `/var/nexdb-run` was
+  its packages, `/var/rizzdb-run` created) and stopped at `mkfs` (no such device); `gcloud` and
+  `curl` were the stubs, so nothing reached GCP or the metadata server. `/var/rizzdb-run` was
   removed; the installed packages stay. The self-test now refuses a script without
-  `NEXDB_STARTUP_LIB`.
+  `RIZZDB_STARTUP_LIB`.
 
 **Item 10 (seeds, per-window counts).**
 
@@ -138,8 +138,8 @@ local checks only (no CI run, nothing launched in GCP, the gateway not called or
 - Tests and pre-change failures: `eshop::tests::a_window_without_a_checkpoint_or_a_compaction_is_not_steady`
   (did not compile before; the mutant `steady = compactions > 0` fails it);
   `the_report_counts_the_window_s_maintenance` (did not compile before): one client, no
-  executor, so deterministic (3 of 3 runs equal; also under `NEXDB_STORAGE=column` and
-  `NEXDB_LSM_TINY=1`): with tiny LSM settings 857 flushes, 241 compactions, 0 checkpoints, "not
+  executor, so deterministic (3 of 3 runs equal; also under `RIZZDB_STORAGE=column` and
+  `RIZZDB_LSM_TINY=1`): with tiny LSM settings 857 flushes, 241 compactions, 0 checkpoints, "not
   steady (no checkpoint)", the counts equal the statistics' change around `run`; with the
   standard ones 0/0/0, "not steady (no checkpoint, no compaction)". A steady window is only the
   unit test's: a checkpoint inside an `--ops` window needs the checkpoint task (items 1–8).
@@ -176,13 +176,13 @@ local checks only (no CI run, nothing launched in GCP, the gateway not called or
 `a49bc3f`'s tree, 1 338 at item 10's); `scripts/check-scripts.sh` with shellcheck (it is
 installed in this container) before each script commit; `scripts/check-bench-plain.sh` at the
 end. Not run: the full checks (default profile, tiny and column runs of the whole suite,
-loom, docs, release clippy); the new bench tests ran alone under `NEXDB_STORAGE=column` and
-`NEXDB_LSM_TINY=1`. A repository-wide grep printed one line of a file under `docs/reviews/`;
+loom, docs, release clippy); the new bench tests ran alone under `RIZZDB_STORAGE=column` and
+`RIZZDB_LSM_TINY=1`. A repository-wide grep printed one line of a file under `docs/reviews/`;
 it was not read further or used.
 
 ### Items 1–3 (2026-11-29, lean mode from decision-log row 128)
 
-**Item 1** (`0278fa4`). `crates/nexdb-txn/src/executor.rs` (`Step`, `TaskName`, `Executor::spawn(name, task)`,
+**Item 1** (`0278fa4`). `crates/rizzdb-txn/src/executor.rs` (`Step`, `TaskName`, `Executor::spawn(name, task)`,
 `TaskHandle::{wake, wake_at, stop}` and the added constructor `TaskHandle::with_wake`), `executor/pool.rs`
 (`WorkerPool::new(n)` / `with_clock(n, clock, tick)`, `PoolStats`, `DEFAULT_TICK`; one leaf mutex, two
 condvars through the loom switch), `executor/seeded.rs` (`SeededExecutor`, `testing`; built before the
@@ -288,7 +288,7 @@ mechanism was run against a local server while sampling every process's argument
 
 One session on `main` after `f05bb5c`. Commits: `2eed144` (Rust tests), `1d7f050`
 (`compare-results.py`), `cfb09dc` (startup script), `d07e1d9` (gateway test). Only
-`crates/nexdb-bench/`, `scripts/` and these docs changed. Nothing was pushed or launched,
+`crates/rizzdb-bench/`, `scripts/` and these docs changed. Nothing was pushed or launched,
 the gateway was not called, and every claim rests on local checks only.
 
 **Mutant ids.** The review names its survivors by id. The notes handed over define only the
@@ -301,7 +301,7 @@ original id is among them is the coordinator's to check against the review file.
 **Row 2 (`suite_p3-close`).** The suite follows the amended protocol. `wa-lsm-100-sN` runs per
 seed. P2's equal-work pair (`wa_runs`' `wa-eq` and `wa-eq-100`, `--seed 1`) runs once, last;
 `wa-eq-100` is the longest command. The analytics comparison runs against v1.1.3 and against
-the current release (`NEXDB_DUCKDB_CURRENT`).
+the current release (`RIZZDB_DUCKDB_CURRENT`).
 
 - **The current release.** It is pinned as v1.5.6, SHA-256 `6e89deac…5d5e2f`. The zip was
   downloaded twice from
@@ -323,8 +323,8 @@ the current release (`NEXDB_DUCKDB_CURRENT`).
 the load itself flushes 7 times. Each window count is at most the change around `run`. Under
 r7 the start counts are zero, so the window holds the load's flushes and the test fails.
 Timing does not decide the outcome: the window lies inside the run, and the counters only
-grow. It passed 200 of 200 runs at 8 in parallel, and alone under `NEXDB_STORAGE=column` and
-`NEXDB_LSM_TINY=1`. On the existing code it passes (it is a mutant test). r7 is killed.
+grow. It passed 200 of 200 runs at 8 in parallel, and alone under `RIZZDB_STORAGE=column` and
+`RIZZDB_LSM_TINY=1`. On the existing code it passes (it is a mutant test). r7 is killed.
 
 **Row 4 (DuckDB steps).** Every CLI process runs with `-bail`, through `duck_step`. A step
 fails on a non-zero exit, on an `… Error:` line, or on a `Run Time` count other than its
@@ -341,7 +341,7 @@ queries' (1 cold, 9 warm, 15 extra, 0 for the load and the export).
 
 **Row 5.** `run_cmd` keeps the exit code in `LAST_RC`. `suite_analytics` fails with
 `eshop-analytics exit N` before the page-cache guard. New cases run `suite_analytics` with a
-fake `nexdb-experiment`: crash, no drop, ok, and both DuckDB versions.
+fake `rizzdb-experiment`: crash, no drop, ok, and both DuckDB versions.
 
 **Row 6 (`compare-results.py`).** The rule is in the docstring.
 
@@ -461,7 +461,7 @@ build, the four single-crate checks, the script lint with shellcheck, and the cr
 with seeds 3600–3649 (300/300 runs).
 
 One step failed: both `cargo doc` runs with `-D warnings`, on two intra-doc links from public
-items of `nexdb-bench` to the private `prior_reads` and `unit_rows` (added in the review
+items of `rizzdb-bench` to the private `prior_reads` and `unit_rows` (added in the review
 fixes). The following commit turns them into plain code spans; both doc runs and the per-push
 checks (1 341/1 341) pass on it. The change is comment-only, so the other gate steps were not
 repeated.

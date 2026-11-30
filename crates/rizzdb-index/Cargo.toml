@@ -1,0 +1,38 @@
+[package]
+name = "rizzdb-index"
+version = "0.0.0"
+description = "Secondary indexes of RizzDB below the engine (ADR 0041): persistent maps and bitmaps, the representation contract and the synchronous framework, the bitmap index and its writer, the index file, checkpoint decisions and loading at recovery, the facet algebra and the ordered-index core."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+rizzdb-base.workspace = true
+rizzdb-core.workspace = true
+rizzdb-log.workspace = true
+roaring.workspace = true
+
+# Phase 29c (I3): the framework's loom models drive the loom switch (`rizzdb_base::sync`) and
+# the injection flag's `loom::thread_local!`; the dev-dependency on itself below builds the
+# plain library under `--cfg loom` too.
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+# Phase 29c (the spec's "Features and tests"): test support (the prune hook, gated accessors
+# and constructors) is compiled only with this feature; `rizzdb-txn/testing` enables it, and
+# this crate's own tests get it through the dev-dependency on itself.
+[features]
+testing = []
+
+[dev-dependencies]
+rizzdb-index = { path = ".", features = ["testing"] }
+rizzdb-seed.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 // Fixture of `scripts/check-disallowed.sh` (Phase 29c, review of item 7, F3): in
-// `crates/nexdb-index/src`, an item whose doc starts with `**Test support**` or `**Test only**`
+// `crates/rizzdb-index/src`, an item whose doc starts with `**Test support**` or `**Test only**`
 // is gated on `feature = "testing"`, on itself or on an enclosing block. The script expects
 // exactly the lines that end with a VIOLATION comment to be reported. Never compiled.
 

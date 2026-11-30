@@ -139,7 +139,7 @@ and measurement hooks) had one implementor, `LsmAuthority`, and no test double (
 spec](../specs/phase-29a-deletion.md), "Single-implementor traits"; work item 6). Both traits
 are gone: `Table.storage` is `Option<Arc<LsmAuthority>>` and `TableProbe::lsm()` returns
 `Option<&LsmAuthority>`, so `LsmAuthority` is `#[doc(hidden)] pub` (unnameable outside
-`nexdb-txn`), as `LsmProbe` was. Every trait method was a delegation to an inherent method
+`rizzdb-txn`), as `LsmProbe` was. Every trait method was a delegation to an inherent method
 of the same name except three: `freeze(at)`, whose callers call `freeze_at`, and `row_runs`
 and `index_upper_bytes`, whose bodies became inherent `pub(crate)` methods. The four
 production traits (`TableReader`, `ApplySink`, `DurableComponent`, `Gc`) are unchanged,
@@ -196,7 +196,7 @@ lint, guards new uses.
 The index code (the end-of-replay settle of a loaded index and the handover build's row loop)
 no longer calls `TableReader` itself: it reads through `RowSource` (`row`, `rows`, `columns`,
 with a chunk cursor `RowChunks`), defined beside the index code and moving with it to
-`nexdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cuts B6 and B7; ADR 0041
+`rizzdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cuts B6 and B7; ADR 0041
 decision 5). The engine implements it for `dyn TableReader` in `table.rs`, one call of the
 same reader method each (`get`; a whole-table `scan` with `Projection::Rows`; a projected
 `multi_get`); the settle and the build are generic over it, so no call gains dynamic dispatch.
@@ -209,13 +209,13 @@ from `authority`; the amendment for their change of crate follows with the move.
 ### 2026-11-29, Phase 29c I3: the read contract and the keep-set types change crate
 
 In the commit that moves them (Phase 29c item 7, I3). `RowSource`, `RowChunks` and
-`RowChunk` are `nexdb_index::source`, and `RetainedValues` and `RetainedBatch` (which
-`Gc::retained_values` returns) are `nexdb_index::keep`, unchanged; `authority` keeps
+`RowChunk` are `rizzdb_index::source`, and `RetainedValues` and `RetainedBatch` (which
+`Gc::retained_values` returns) are `rizzdb_index::keep`, unchanged; `authority` keeps
 re-exporting the two data types, so the storage traits and the three storages that build
 them are unchanged. `IndexDelta` follows with the ordered core (I4).
 
 ### 2026-11-29, Phase 29c I4: `IndexDelta` changes crate
 
 In the commit that moves it (Phase 29c item 7, I4): `IndexDelta`, which `ApplySink::apply`
-names through `Applied`, is `nexdb_index::ordered::IndexDelta`, unchanged; `authority` keeps
+names through `Applied`, is `rizzdb_index::ordered::IndexDelta`, unchanged; `authority` keeps
 re-exporting it, so the trait and the three storages are unchanged.

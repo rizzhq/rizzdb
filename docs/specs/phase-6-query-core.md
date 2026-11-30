@@ -30,8 +30,8 @@ Exit criteria:
 
 ## Scope
 
-**In scope:** logical query types in `nexdb-core` (`query` module); a reference evaluator in
-`nexdb-model`; a new crate `nexdb-query` with typed batch kernels, planner, executor and
+**In scope:** logical query types in `rizzdb-core` (`query` module); a reference evaluator in
+`rizzdb-model`; a new crate `rizzdb-query` with typed batch kernels, planner, executor and
 `explain`; a `Reader` trait implemented for `Txn` and `ReadTxn`; a history op `Query`; the tests
 above.
 
@@ -42,7 +42,7 @@ differential covers it).
 
 ## Design
 
-### Logical query (`nexdb-core::query`)
+### Logical query (`rizzdb-core::query`)
 
 ```rust
 pub enum Expr { Column(String), Literal(Value), Cmp(CmpOp, Box<Expr>, Box<Expr>),
@@ -81,7 +81,7 @@ pub struct ResultSet { pub columns: Vec<(String, DataType)>, pub rows: Vec<Vec<V
   order. `LIMIT` applies last. Every scan's output is normalized to `RowId` order before the
   operators (the range scan returns key order).
 
-### Reference evaluator (`nexdb-model::query`)
+### Reference evaluator (`rizzdb-model::query`)
 
 Row at a time over the bound query and the rows the transaction sees (taking the `TableDef`
 through the bound query, so Phase 7 reuses it). Per output cell a tolerance:
@@ -96,7 +96,7 @@ through the bound query, so Phase 7 reuses it). Per output cell a tolerance:
 `matches(expected, actual)` compares shape, then cells by `Value` equality (canonical bits) or
 within tolerance.
 
-### Execution (`nexdb-query`)
+### Execution (`rizzdb-query`)
 
 - **Conjunct extraction** (shared by every rule): flatten top-level `And` only (never under `Not`
   or `Or`); a usable conjunct is `Column op Literal` or `Literal op Column` (mirrored), with
@@ -138,7 +138,7 @@ within tolerance.
           ColumnScan items_p pushdown=(value > 10.0)
   ```
 
-- **`Reader` trait** (in `nexdb-query`, implemented for `Txn` and `ReadTxn`): table definition,
+- **`Reader` trait** (in `rizzdb-query`, implemented for `Txn` and `ReadTxn`): table definition,
   projections and indexes of a table at the snapshot's catalog version, and the scans above.
 
 ### ADR 0005 amendment
@@ -173,13 +173,13 @@ executor applies one overlay"; the differential checks that all paths agree with
 | Exit criterion | Tests |
 | --- | --- |
 | 1, 2 | Differential: 5 000 histories (`query_ratio` 0.3, `projection_ratio` 0.2, `index_ratio` 0.2, `gc_ratio` 0.05, stream capacity 3); per path applicable / answered / not-covered counts per shape; ≥ 90 % covered; minimums for column merged, pruned and post-compaction scans during queries, index false positives, own-write queries per path, auto fallbacks. |
-| 3 | Unit tests in `nexdb-core` (binding) and `nexdb-model` (reference) for each ADR 0010 rule; kernel unit tests in `nexdb-query` against the reference on hand-made batches. |
+| 3 | Unit tests in `rizzdb-core` (binding) and `rizzdb-model` (reference) for each ADR 0010 rule; kernel unit tests in `rizzdb-query` against the reference on hand-made batches. |
 | 4 | Planner unit tests per rule and per conjunct shape (`NOT(category = c)`, `category = c OR id = 1`, `id = NULL`, `id <> 5`, `5 < id`, intersected and empty pk ranges); forced unavailable / not-covered paths; `explain` strings. |
 
 ## Open questions
 
 None; resolved by agent judgment (decisions delegated by the user): output order and tolerance
-rules above; logical types in `nexdb-core` so the model evaluates them without depending on the
+rules above; logical types in `rizzdb-core` so the model evaluates them without depending on the
 engine; no plan-time coverage check; ADR 0005 amended.
 
 ## Work items
@@ -189,14 +189,14 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR 0010 unit tests | — | Reviewed | |
-| 2 | `nexdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Reviewed | |
+| 2 | `rizzdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Reviewed | |
 | 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Reviewed | |
 
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
 
-- Item 2: kernels are tested through the cross-path tests in `crates/nexdb-query/tests/query.rs`
+- Item 2: kernels are tested through the cross-path tests in `crates/rizzdb-query/tests/query.rs`
   (every applicable forced path and auto against the reference evaluator on hand-made data,
   with own writes and through a read-only view) instead of separate batch-level tests.
 - Item 2: groups are collected in a hash map and emitted sorted by key; float sums accumulate in
@@ -204,7 +204,7 @@ Clarifications made during implementation (added by implementation commits).
   tolerance is kept for robustness, not relied upon.
 - Item 2: `explain` prints the plan without executing; the automatic fallback is reported by
   `execute_traced` (`Trace { path, fallback }`) rather than an `explain_analyze` form.
-- Item 3: the differential lives in `nexdb-query` (the model and `nexdb-txn` cannot depend on
+- Item 3: the differential lives in `rizzdb-query` (the model and `rizzdb-txn` cannot depend on
   it); the shared `EngineTarget` gets a query hook. The row-path result is compared with the
   reference (`result_matches`, tolerance-aware); column, index and auto results are compared
   with the row-path result exactly, which holds because every path sums in `RowId` order.

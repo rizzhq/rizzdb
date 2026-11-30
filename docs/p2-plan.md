@@ -91,7 +91,7 @@ other, and 24b follows 24. The order in the table is the default.
   - 600-s write amplification, LSM and column, with the cost of each manifest install;
   - LSM reads at 4× the memory budget;
   - recovery time and RSS.
-- **`nexdb-bench eshop`:** a defined schema with products (≈ 20 attributes, JSON),
+- **`rizzdb-bench eshop`:** a defined schema with products (≈ 20 attributes, JSON),
   stock, customers, orders, order lines and carts. The workload mix is:
   - checkout, a multi-row transaction with stock decrement and an order insert;
   - cart updates;
@@ -209,7 +209,7 @@ other, and 24b follows 24. The order in the table is the default.
   - vectorized filters and aggregates over typed vectors.
 - **Projections retired:** resident projections go, replaced by column-primary tables plus
   secondary indexes (decision D4), unless Phase 18 shows a workload that needs them. The
-  resident structures of `nexdb-column` are deleted, and the memtable delta log stays.
+  resident structures of `rizzdb-column` are deleted, and the memtable delta log stays.
 
 ### Phase 26 — operations base
 
@@ -269,7 +269,7 @@ host is **a cloud VM with a local NVMe SSD, created per run and deleted after**:
 
 ## Decisions (the user, 2026-11-14)
 
-- **D1 — measurement host:** a new, separate GCP project (`nexdb-bench`), used only for NexDB
+- **D1 — measurement host:** a new, separate GCP project (`rizzdb-bench`), used only for RizzDB
   measurements and linked to the user's existing billing account. It has a dedicated service
   account with Compute and Storage rights in that project only, and a budget alert.
 - **D2 — compatibility:** not kept. P0 and format 1 compatibility and the full-state

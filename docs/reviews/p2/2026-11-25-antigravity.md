@@ -9,7 +9,7 @@
 
 ## 1. Executive verdict
 
-**P2 is a strong engineering milestone.** Over roughly 10 calendar days (2026-11-14 to 2026-11-24; 11 phases, 340 commits, 18 ADRs), NexDB moved from a single-threaded prototype bottlenecked by `fsync` inside a global commit mutex to a genuine HTAP storage engine measured on honest NVMe hardware:
+**P2 is a strong engineering milestone.** Over roughly 10 calendar days (2026-11-14 to 2026-11-24; 11 phases, 340 commits, 18 ADRs), RizzDB moved from a single-threaded prototype bottlenecked by `fsync` inside a global commit mutex to a genuine HTAP storage engine measured on honest NVMe hardware:
 
 | Metric (`c3-standard-4-lssd`, NVMe) | Phase 18 baseline | Phase 27 final | Improvement |
 | --- | --- | --- | --- |
@@ -21,12 +21,12 @@
 | Analytics 50 M warm vs DuckDB (1 thread) | unmeasured | **Q2 2.84×, Q3 2.43×** | met |
 | Write amplification (100 commits/s, equal work) | 58.4× (40.7× pre) | **4.16×** (rate ratio 0.9995×) | **~10–14×** |
 
-All seven P2 exit criteria are reported met (criteria 6 and 7 with recorded narrowings or proxies). Zero `unsafe` blocks and zero `.unwrap()` calls exist in production engine code (only `crates/nexdb-bench/src/peak.rs` uses `unsafe`, enforced by workspace lints and `scripts/check-disallowed.sh`).
+All seven P2 exit criteria are reported met (criteria 6 and 7 with recorded narrowings or proxies). Zero `unsafe` blocks and zero `.unwrap()` calls exist in production engine code (only `crates/rizzdb-bench/src/peak.rs` uses `unsafe`, enforced by workspace lints and `scripts/check-disallowed.sh`).
 
 However, inspecting the code, specs, and raw measurement logs directly reveals **three structural debts** that [p2-review-brief.md](../../p2-review-brief.md) either omits or understates:
 
 1. **Process drift and artifact bloat:** phase specs grew 14× (from 279 lines in Phase 18 to **3,997 lines** in Phase 25), documented rules diverged from actual practice, a mandatory `ultra` code review on a trust-boundary change (`27a/2`, commit `0766432`) was silently skipped, and raw benchmark outputs in `docs/experiments/raw/` added **1,127 files / 240,968 lines / 8.78 MB** to git (53% of all lines and 75% of all files in the repository).
-2. **Broken crate boundaries:** `nexdb-txn` grew into a monolithic whole-engine crate (**47,469 LOC in `src/`**, ~32,800 prod LOC; 75,606 LOC including `tests/`), absorbing ~6,500 prod LOC of LSM/colscan code and ~7,900 prod LOC of bitmap/facet/index code, while `nexdb-column` shrank to a 1,258-LOC shell holding only the row-tree memtable. Phase 19 split the *file* `lib.rs`, but `EngineInner` remains a 48-field god object with 15 `impl EngineInner` blocks across 14 files.
+2. **Broken crate boundaries:** `rizzdb-txn` grew into a monolithic whole-engine crate (**47,469 LOC in `src/`**, ~32,800 prod LOC; 75,606 LOC including `tests/`), absorbing ~6,500 prod LOC of LSM/colscan code and ~7,900 prod LOC of bitmap/facet/index code, while `rizzdb-column` shrank to a 1,258-LOC shell holding only the row-tree memtable. Phase 19 split the *file* `lib.rs`, but `EngineInner` remains a 48-field god object with 15 `impl EngineInner` blocks across 14 files.
 3. **Concrete bugs, hot-path allocations, and an explainable checkout tail:** direct inspection found an OOB panic vector in `DataType::Decimal`, an unsigned underflow race in `SpareMaker::make`, a `checkpoint_wal_mark` race in `storage.rs`, a heap `Vec<u8>` allocation on *every* `BlockCache` access, full `serde_json` parsing on every `NULL` in `Json` columns, and strong evidence explaining both the 184 ms half-load checkout tail and an unreported **2.35–2.45 s** closed-loop tail in `eshop-nvme.txt`.
 
 ---
@@ -74,7 +74,7 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
    - Un-timeouted full DoD runs hit a 30-minute default tool limit in Phase 27 (`phase-27-p2-measurements.md:701-703`), and overlapping `nextest` runs collided on shared `CARGO_TARGET_TMPDIR` in Phase 25a (`phase-25-...md:3949`).
 5. **Local vs. GCP mismatch and benchmark methodology traps:**
    - The developer VM lacks a PMU (`perf`) and exhibits ±20–50% noise: local Q3 was 2.34× while GCP was 3.02×; Phase 23 item 13b's callgrind gains did not move GCP warm point reads.
-   - Gate & harness traps encountered: unnormalized closed-loop counts when throughput jumped 3.6×–8.2× (Phases 21, 24); a single `pre` run for a 1.2× latency gate (Phase 26); an unpinned GCE OS image shifting untouched latencies 10–18% (Phase 22); `nexdb-memory` exiting `0` on `BOUND EXCEEDED` (Phase 27); missing `ulimit -n` check losing a 50-minute 50 M load to `EMFILE` (Phase 25a).
+   - Gate & harness traps encountered: unnormalized closed-loop counts when throughput jumped 3.6×–8.2× (Phases 21, 24); a single `pre` run for a 1.2× latency gate (Phase 26); an unpinned GCE OS image shifting untouched latencies 10–18% (Phase 22); `rizzdb-memory` exiting `0` on `BOUND EXCEEDED` (Phase 27); missing `ulimit -n` check losing a 50-minute 50 M load to `EMFILE` (Phase 25a).
 6. **Delegation blind spots and broken spend tracking:**
    - Uncalibrated $1/hr guesses made spend claims ~7× too high ($18.5 claimed vs. $3.4 actual on 2026-11-17, `p2-decision-log.md:39`).
    - Only 2 of 46 decision-log rows stopped for the user (rows 33(a) and 38). Autonomy delivered high velocity, but accumulated 5 narrowings/proxies, 7 deferred liveness/resource bounds, and the silent skip of `27a/2`'s `ultra` review.
@@ -89,27 +89,27 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
 
 | Crate | Total `src/` LOC | Prod LOC | Inline test/loom LOC | External `tests/` LOC | Assessment |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `nexdb-core` | 7,789 | ~4,687 | ~3,102 | — | Solid core; `query.rs` (899 prod LOC) misplaced here; a few API footguns |
-| `nexdb-log` | 24,339 | ~13,251 | ~11,088 | ~1,555 | High-quality durability core; heavy legacy-format archaeology |
-| `nexdb-column` | 2,305 | ~1,258 (+221 oracle) | ~826 | — | **Unjustified crate & misnomer**; dead projection code still runs on push |
-| `nexdb-lsm` | 12,733 | ~10,845 | ~1,888 | ~6,566 | Excellent format v2 & compaction; monolithic `run.rs`, `BlockCache` alloc bug, no fd bound or general compression |
-| `nexdb-txn` | **47,469** | **~32,800** | **~14,670** | **~28,137** | **Whole-engine monolith:** holds LSM authority/colscan (~6.5k prod) + entire index/facet stack (~7.9k prod) + `EngineInner` god object |
-| `nexdb-query` | 4,309 | ~3,315 | ~994 | ~4,443 | P0/P2 prototype due for P3 rebuild; keep kernels/facets/diff-tests, replace planner/exec; leaky `nexdb-txn` coupling |
-| `nexdb-bench` | 14,799 | ~14,461 | ~338 | ~2,383 | 19 hand-parsed CLI subcommands mixing verification harnesses with benchmarks |
+| `rizzdb-core` | 7,789 | ~4,687 | ~3,102 | — | Solid core; `query.rs` (899 prod LOC) misplaced here; a few API footguns |
+| `rizzdb-log` | 24,339 | ~13,251 | ~11,088 | ~1,555 | High-quality durability core; heavy legacy-format archaeology |
+| `rizzdb-column` | 2,305 | ~1,258 (+221 oracle) | ~826 | — | **Unjustified crate & misnomer**; dead projection code still runs on push |
+| `rizzdb-lsm` | 12,733 | ~10,845 | ~1,888 | ~6,566 | Excellent format v2 & compaction; monolithic `run.rs`, `BlockCache` alloc bug, no fd bound or general compression |
+| `rizzdb-txn` | **47,469** | **~32,800** | **~14,670** | **~28,137** | **Whole-engine monolith:** holds LSM authority/colscan (~6.5k prod) + entire index/facet stack (~7.9k prod) + `EngineInner` god object |
+| `rizzdb-query` | 4,309 | ~3,315 | ~994 | ~4,443 | P0/P2 prototype due for P3 rebuild; keep kernels/facets/diff-tests, replace planner/exec; leaky `rizzdb-txn` coupling |
+| `rizzdb-bench` | 14,799 | ~14,461 | ~338 | ~2,383 | 19 hand-parsed CLI subcommands mixing verification harnesses with benchmarks |
 | `tests/model` | 6,509 | — | — | 6,509 | **Primary asset** — pure MVCC oracle keeping refactors safe |
 
 ### 3.2 Component-by-component evaluation
 
-#### A. `crates/nexdb-core`
+#### A. `crates/rizzdb-core`
 - **Strengths:** Single type-dispatch point (`types.rs`, ADR 0026) works cleanly and is lint-enforced; small-buffer memcomparable `Key` (`key.rs:76-152`, 22 B inline, 8 B BE fast-path compare, total decoder); strongly-typed IDs (`ids.rs`); clean `ValueRange::i64_bounds` (`batch.rs:597-638`).
 - **Weaknesses & bugs:**
   1. **OOB panic vector in `DataType::Decimal` (`types.rs:49-54`):** Public struct fields `precision: u8, scale: u8` bypass `DataType::decimal(p, s)`. Constructing `precision > 18` panics on `POW10[precision as usize]` (`types.rs:31, 460, 520, 639`). Wrap in a validated newtype.
   2. **Expensive `NULL` push in `Column::push` (`batch.rs:238, 248-250`):** Every `NULL` in a `Text` column allocates `Arc::from("")`, and every `NULL` in a `Json` column runs a **full `serde_json` parse** via `Json::parse("null")`. Use shared static empty `Arc<str>` / `Json` singletons.
   3. **Broken encapsulation in `Column` (`batch.rs:107-114, 145-158`):** `data_type` is private to stay synced with `data`, yet `pub data` and `pub validity` are public; `Column::new` silently tags `ColumnVec::Int64` as `DataType::Int64` (a footgun for `Decimal`/`Date`/`Timestamp`).
-  4. **`query.rs` (899 prod LOC, 19% of the crate) does not belong in `nexdb-core`:** Kept there only for `tests/model` and `Error::AccessPathUnavailable`. Also defines `impl From<...> for Value` inside `query.rs:98-120` instead of `value.rs` (omitting `Decimal`/`Date`/`TimestampMicros`), and hardcodes `DataType::Json` at `query.rs:365, 456` instead of `is_orderable()`.
+  4. **`query.rs` (899 prod LOC, 19% of the crate) does not belong in `rizzdb-core`:** Kept there only for `tests/model` and `Error::AccessPathUnavailable`. Also defines `impl From<...> for Value` inside `query.rs:98-120` instead of `value.rs` (omitting `Decimal`/`Date`/`TimestampMicros`), and hardcodes `DataType::Json` at `query.rs:365, 456` instead of `is_orderable()`.
   5. **`Bands::decoded` (`bands.rs:36-38`)** is `pub` without validating sort order or the 255-bound limit.
 
-#### B. `crates/nexdb-log`
+#### B. `crates/rizzdb-log`
 - **Strengths:** `WalShared::sync` (`wal.rs:940-1063`) serializes `fdatasync` specifically against Linux `errseq` error swallowing; `synced_through` torn-group recovery (`wal.rs:427-467`); Manifest v8 salted edit log with sequential `seq`, hole checking, and O(edit) in-place `EditUndo` rollback (`manifest/edit.rs:224-337`); zero-listing runtime `Checkpointer` with `FileHold` (`checkpoint.rs:697-1194`); `StdVfs::lock` combining in-process canonical-path tracking + `flock` (`vfs.rs:291-318`); CoW-paged `SimVfs` (`sim.rs`); total codecs guarded by `Reader::count(min_size)` (`codec.rs`).
 - **Weaknesses & bugs:**
   1. **Unsigned underflow race in `SpareMaker::make` (`wal.rs:1484-1486`):** `if spare_skip.load(Relaxed) > 0 { spare_skip.fetch_sub(1, Relaxed); }` is non-atomic; two concurrent callers seeing `1` wrap `spare_skip` to `u64::MAX`, permanently disabling spare preallocation. Use `fetch_update` or guard under the `spare` mutex.
@@ -117,12 +117,12 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
   3. **Dead required `Vfs::local_dir()` method (`vfs.rs:105`) and unused `ExportMode`/`Exported::Linked`:** Hard-link export was cut in Phase 26, leaving `local_dir()` with zero non-test callers while forcing boilerplate across 10+ `Vfs` implementations.
   4. **Monolithic `manifest.rs` (1,777 prod LOC):** Should be split into types, snapshot codec, validation, and `ComponentEdit::apply` (matching `manifest/edit.rs`). Minor duplication in `Checkpointer::install` (`checkpoint.rs:956-1021`) and WAL segment double-counting in `try_cleanup` (`checkpoint.rs:1187-1192`).
 
-#### C. `crates/nexdb-column` — retire and fold into `nexdb-lsm`
-- After Phase 25b retired resident projections (ADR 0035), `nexdb-column` holds only **~1,258 real prod LOC** (row-tree memtable `DeltaWriter`/`DeltaRoot`/`DeltaCursor`, `Arena`, `SetOnce`, `MemSchema`) plus 221 LOC of the P0 test oracle (`oracle::DeltaStore`).
-- It is now a misnomer: on-disk columnar storage lives in `nexdb-lsm`, columnar scanning lives in `nexdb-txn`, and the other memtable (`keylog.rs`) already lives in `nexdb-lsm` and imports `Arena`/`SetOnce` back from `nexdb-column`.
+#### C. `crates/rizzdb-column` — retire and fold into `rizzdb-lsm`
+- After Phase 25b retired resident projections (ADR 0035), `rizzdb-column` holds only **~1,258 real prod LOC** (row-tree memtable `DeltaWriter`/`DeltaRoot`/`DeltaCursor`, `Arena`, `SetOnce`, `MemSchema`) plus 221 LOC of the P0 test oracle (`oracle::DeltaStore`).
+- It is now a misnomer: on-disk columnar storage lives in `rizzdb-lsm`, columnar scanning lives in `rizzdb-txn`, and the other memtable (`keylog.rs`) already lives in `rizzdb-lsm` and imports `Arena`/`SetOnce` back from `rizzdb-column`.
 - **Dead projection code still runs in production:** `Chunk.shadows`, `DeltaWriter.shadow_prefix`, `shadows_open`, `DeltaRoot::reclaimable_at`, and `entries_at_or_below` have zero production callers, yet every `DeltaWriter::push` (`log.rs:567-577`) still updates the bitset and clones `shadow_prefix` at every chunk boundary.
 
-#### D. `crates/nexdb-lsm`
+#### D. `crates/rizzdb-lsm`
 - **Strengths:** Column Format v2 (`group.rs`, `encoding.rs`) is genuinely well engineered: per-chunk CRC32C (`G1`), dense O(1) sequence addressing, clean-group timestamp/kind elision, `FusedCheck` (`encoding.rs:454-592`) verifying structural/canonicality/zone rules in one pass with decoding, scan-resistant `BlockCache::peek_chunk`, and exact heap-byte accounting verified via `stats_alloc`. `compact.rs` has clean ADR 0037 tiered intra-L0 + overlap-ratio L0→L1 picking with an explicit termination proof.
 - **Weaknesses & bugs:**
   1. **Heap `Vec<u8>` allocation on EVERY `BlockCache` access (`cache.rs:232-236`):** `BlockCache::shard` hashes `&[key.0.get().to_le_bytes(), key.1.to_le_bytes()].concat()` instead of a stack `[u8; 16]`. Also uses a `BTreeMap` LRU, fixed 16 shards that silently refuse to cache chunks larger than `capacity / 16` (`cache.rs:321`), and per-chunk shard re-locking in `Drop for RunHandle` (`run.rs:3097-3101`).
@@ -130,14 +130,14 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
   3. **Monolithic `run.rs` (3,319 prod LOC, 0 inline tests):** Combines format-0 and format-2 codecs, `RunWriter`, `Block`, `RunHandle`, `RunCursor`, and unconditional production `thread_local!` counters (`ROWS_MATERIALIZED` incremented in release `Block::value` at `run.rs:1576`). Split into `run/{format,writer,block,handle,cursor}.rs`.
   4. **No general-purpose compression & wasteful encoding selection:** Zero LZ4/Zstd support; `Encoding::Rle = 6` (`encoding.rs:16, 62, 89`) is an unimplemented stub; `candidates()` (`encoding.rs:1435-1496`) eagerly materializes *every* candidate encoding (including full dict sort/dedup and cloning `Vec<Value>` even for high-cardinality text/JSON) just to discard the losing buffers.
 
-#### E. `crates/nexdb-txn`
+#### E. `crates/rizzdb-txn`
 - **Strengths:**
   - **Commit pipeline (`pipeline.rs`):** Very clean, loom-tested flat-combining group commit with three watermarks, unwind-safe `LeaderGuard`, and `lowest_pending_sync` preventing `Async` commits ahead of `Sync` commits from stalling on `fsync`.
   - **Lock-rank enforcement (`locks.rs`):** 10 debug-checked ranks (`GATE=0` → `LEAF=10`) plus `assert_outside_commit_section` and `assert_not_held(&[COMMIT, AUTHORITY])` on manifest locks.
   - **Close barrier & owned sessions (`close.rs`, `accessors.rs`, `txn.rs:90-142`):** Loom-tested per-engine re-entrant `CloseState`, zero code duplication between `Txn<'e>` and `OwnedTxn` via `EngineRef<'e>`, and disciplined drop ordering (`dir_lock` and `engine` declared last).
   - **Online backup (`backup.rs`, 260 LOC):** Crisp 7-step protocol, unlocked exports, manifest written last and removed first on error cleanup.
 - **Structural weaknesses:**
-  1. **Monolithic crate boundaries:** `nexdb-txn` contains ~6,500 prod LOC of LSM authority & columnar scanning (`lsm.rs` 4,011 prod LOC with a 36-field / 12-mutex `LsmAuthority` and a 1,776-line `impl` block; `lsm/colscan.rs` 1,591 prod LOC with **zero transaction dependencies**; `merge_all.rs` 557 prod LOC of a **test oracle compiled into production**) plus ~7,900 prod LOC of indexing & facets (`index.rs` 2,740 prod + 3,018 inline test LOC mixing 6 concerns; `index_file.rs`, `facets.rs`, `pbitmap.rs`, `pmap.rs`, `synchronous.rs`, `handover.rs`, `build.rs`, `ordered.rs`). That is why `nexdb-txn` depends directly on `roaring` and lacks a dedicated `nexdb-index` crate.
+  1. **Monolithic crate boundaries:** `rizzdb-txn` contains ~6,500 prod LOC of LSM authority & columnar scanning (`lsm.rs` 4,011 prod LOC with a 36-field / 12-mutex `LsmAuthority` and a 1,776-line `impl` block; `lsm/colscan.rs` 1,591 prod LOC with **zero transaction dependencies**; `merge_all.rs` 557 prod LOC of a **test oracle compiled into production**) plus ~7,900 prod LOC of indexing & facets (`index.rs` 2,740 prod + 3,018 inline test LOC mixing 6 concerns; `index_file.rs`, `facets.rs`, `pbitmap.rs`, `pmap.rs`, `synchronous.rs`, `handover.rs`, `build.rs`, `ordered.rs`). That is why `rizzdb-txn` depends directly on `roaring` and lacks a dedicated `rizzdb-index` crate.
   2. **Phase 19 split the file, not the god object:** `EngineInner` (`lib.rs:389-515`) still has **48 flat fields** (including 5 test-only hook mutexes), accessed directly by **15 `impl EngineInner` blocks across 14 files**, with `Engine: Deref<Target = EngineInner>` exposing dozens of `#[doc(hidden)]` hooks.
   3. **Trait bloat & leftover downcasts:** Phase 23 added 8 ordered-index methods onto `ApplySink` (`table.rs:379-440`), including overlapping pairs (`index_backfilled`/`index_is_backfilled` vs. `set_index_complete`/`index_complete`). `TableStorage` (25 methods) and `LsmProbe` (10 methods) have a single implementation (`LsmAuthority`). `SyncWriter::as_any_mut` (`synchronous.rs:63`, `index.rs:2072, 2081, 2278`) still downcasts to `IndexWriter` even though `IndexWriter` is the sole remaining implementation after Phase 25b.
 - **Concrete bugs & performance/API gaps:**
@@ -148,12 +148,12 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
   5. **Hot-loop heap allocations in `lsm/colscan.rs`:** `LsmColumnScan::next_chunk` (`colscan.rs:1515-1559`) allocates `heads` and `holders` `Vec`s on every merge-loop iteration (`sources.len() <= 21`), and `slice()` (`colscan.rs:1376-1377`) allocates `puts` and `positions` `Vec`s for trivial contiguous ranges `p..q` on the bulk fast path.
   6. **Busy-spin in `wait_until_covered` (`maintenance.rs:294-300`):** Spins on `thread::yield_now()` instead of waiting on a condvar.
 
-#### F. `crates/nexdb-query`
+#### F. `crates/rizzdb-query`
 - **Keep / evolve for P3:** 8-lane typed aggregation `Kernel` (`kernels.rs:629-956`), `cmp_slots`/`cmp_typed` (dict binary search), 3-path disjunctive facets (`facets.rs`), zero-copy `emit` (`exec.rs:141-178`), and the 4,443-LOC differential test suite.
 - **Replace in P3:** `plan.rs` (hardcoded single-table rules, single-column PK point lookup only, single pushdown predicate, hardcoded `0.7`/`0.35` crossover constants) and `exec.rs` (materializes non-aggregate batches in `Acc::Many`, re-sorts ordered-index output by `RowId` only to sort again in `order_rows`, fallback `Aggregator` allocates `Vec<Value>` per row into a `BTreeMap`).
-- **Coupling & hygiene:** `Reader` (`reader.rs:14-178`, 22 methods) mirrors `Txn` 1:1 and embeds concrete `nexdb-txn` types (`IndexKeep`, `BitmapScan`, `FacetRequest`, etc.). Both `kernels.rs` (`:402-627`) and `experiments.rs` (`:1986-2085`) have `#[cfg(test)] mod tests` stranded in the middle of the file. Production hot paths unconditionally increment `thread_local!` counters (`FETCHED`, `GROUP_KEY_VALUES`, `KERNEL_ROWS`).
+- **Coupling & hygiene:** `Reader` (`reader.rs:14-178`, 22 methods) mirrors `Txn` 1:1 and embeds concrete `rizzdb-txn` types (`IndexKeep`, `BitmapScan`, `FacetRequest`, etc.). Both `kernels.rs` (`:402-627`) and `experiments.rs` (`:1986-2085`) have `#[cfg(test)] mod tests` stranded in the middle of the file. Production hot paths unconditionally increment `thread_local!` counters (`FETCHED`, `GROUP_KEY_VALUES`, `KERNEL_ROWS`).
 
-#### G. `crates/nexdb-bench` & diagnosis of the "unexplained" checkout tail
+#### G. `crates/rizzdb-bench` & diagnosis of the "unexplained" checkout tail
 - **Maintainability:** 14,461 prod LOC across 19 hand-parsed CLI subcommands mixing verification harnesses (`crash.rs`, `ltm.rs`, `shadow.rs`) with performance benchmarks (`eshop.rs`, `experiments.rs`, `scan_costs.rs`, `disk.rs`). `timed_queries` (`eshop.rs:2372-2390`) runs Q1–Q3 after a single `drop_caches()`, so Q2/Q3 "cold" timings share warmed handles/page cache from Q1.
 - **Diagnosis of the checkout tail from raw `p27-p2-1` logs:**
   - `p2-findings.md` lists the half-load checkout tail (p99.9 38–87 ms, max 179–193 ms) as unexplained and does not mention the closed-loop maxima in `docs/experiments/raw/p27-p2-1/eshop-nvme.txt:22-24` (**`checkout` max 2.349 s, `price_stock` max 2.445 s**).
@@ -172,7 +172,7 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
 3. **Align ADR lifecycle with reality:** Formally distinguish `Supersedes` (reversing a decision → new ADR) from dated `Amendment notes` (clarifications or bounded follow-ups on an accepted ADR).
 4. **Separate prod LOC from test LOC in sizing and cut rules:** Never let review-mandated tests trigger cuts of production features; validate that every cut-list item lies strictly after the cut checkpoint.
 5. **Remove `docs/experiments/raw/` from git going forward:** Keep raw outputs immutable in the GCS bench bucket (keyed by run ID and commit SHA); commit only `docs/experiments/phase-N-results.md` and a compact `run-manifest.json`.
-6. **Codify benchmarking rules & replace the 50-run rule:** Require ≥ 2 `pre` runs for latency gates ≤ 1.25×, a pinned GCE image (or automatic control run on kernel drift), per-op normalized gates, non-zero exit codes on verdict failure in `nexdb-memory`/`recovery`, and keep Phase 27a's GCP prediction rule + "read run 1 first". Replace 50 consecutive workspace runs (~10 h) with **100× targeted test runs under synthetic load + 3–5 full workspace runs**.
+6. **Codify benchmarking rules & replace the 50-run rule:** Require ≥ 2 `pre` runs for latency gates ≤ 1.25×, a pinned GCE image (or automatic control run on kernel drift), per-op normalized gates, non-zero exit codes on verdict failure in `rizzdb-memory`/`recovery`, and keep Phase 27a's GCP prediction rule + "read run 1 first". Replace 50 consecutive workspace runs (~10 h) with **100× targeted test runs under synthetic load + 3–5 full workspace runs**.
 7. **Tighten delegation stop-and-ask triggers:** Stop for the user on (a) any narrowing/proxy/restatement of a milestone exit criterion, (b) skipping a required `ultra` review, or (c) deferring a liveness or resource-bound defect (`EMFILE`, unbounded catch-up) to the next milestone.
 
 ### 4.2 Code & architecture cleanup (before Phase 30)
@@ -187,10 +187,10 @@ However, inspecting the code, specs, and raw measurement logs directly reveals *
    - Include unique secondary index entries in `ConflictTable::prune_budget`.
    - Add fallible `Engine::close(self) -> Result<()>` (alongside `Drop`) and `Session::read_at(ts)`.
 3. **Realign crate boundaries before building the P3 query engine:**
-   - **Fold `nexdb-column` into `nexdb-lsm`** and delete dead `shadows`/`shadow_prefix` tracking from `DeltaWriter`.
-   - **Move `lsm/colscan.rs` into `nexdb-lsm`** (gating `merge_all.rs` under test/testing features) and remove per-iteration `Vec` allocations (`heads`, `holders`, `puts`, `positions`).
-   - **Extract `nexdb-index` from `nexdb-txn`** (`pbitmap`, `pmap`, `index_file`, bitmap/facet structures and shared request/result types), removing `roaring` from `nexdb-txn` and breaking `nexdb-query`'s concrete dependency on `nexdb-txn`.
-   - **Decompose remaining monoliths:** encapsulate `EngineInner`'s 48 fields into cohesive sub-structs (`CommitPipeline`, `TaskManager`, `MaintenanceState`, `TestHookSet`), and split `nexdb-lsm/src/run.rs` (3,319 LOC), `nexdb-txn/src/lsm.rs` (4,011 LOC), and `nexdb-txn/src/index.rs` (5,758 LOC).
+   - **Fold `rizzdb-column` into `rizzdb-lsm`** and delete dead `shadows`/`shadow_prefix` tracking from `DeltaWriter`.
+   - **Move `lsm/colscan.rs` into `rizzdb-lsm`** (gating `merge_all.rs` under test/testing features) and remove per-iteration `Vec` allocations (`heads`, `holders`, `puts`, `positions`).
+   - **Extract `rizzdb-index` from `rizzdb-txn`** (`pbitmap`, `pmap`, `index_file`, bitmap/facet structures and shared request/result types), removing `roaring` from `rizzdb-txn` and breaking `rizzdb-query`'s concrete dependency on `rizzdb-txn`.
+   - **Decompose remaining monoliths:** encapsulate `EngineInner`'s 48 fields into cohesive sub-structs (`CommitPipeline`, `TaskManager`, `MaintenanceState`, `TestHookSet`), and split `rizzdb-lsm/src/run.rs` (3,319 LOC), `rizzdb-txn/src/lsm.rs` (4,011 LOC), and `rizzdb-txn/src/index.rs` (5,758 LOC).
    - **Gate test/bench instrumentation** (`thread_local!` hot-path counters, `pub mod testing`) behind a feature flag.
 4. **Scope [p3-plan.md](../../p3-plan.md) cleanly:**
    - Combining engine bounds, crate cleanup, a from-scratch query engine, hash join, SQL frontend, server/wire protocol, replication, *and* partitions into one 10-phase P3 risks repeating Phase 25's complexity overload. Recommend scoping **P3 to Phases 28–34 (bounds, cleanup, query engine, SQL, server)** and moving **replication (35) and partitions (36) to P4**.

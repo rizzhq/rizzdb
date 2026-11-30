@@ -1,0 +1,938 @@
+//! The file system seam (ADR 0011). A [`Vfs`] is one flat directory; names are file names.
+
+// StdVfs is the only engine code allowed to touch std::fs and OS randomness (ADR 0011).
+#![allow(clippy::disallowed_methods)]
+
+#[cfg(unix)]
+use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
+
+use rizzdb_core::{Error, Result};
+
+/// A directory of files.
+pub trait Vfs: Send + Sync {
+    /// Creates a new empty file. Fails if the name exists.
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>>;
+    /// Opens an existing file for reading and appending.
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>>;
+    /// Creates a new file **preallocated** with `len` zero bytes (written, not sparse; Phase 20
+    /// WAL preallocation, exit 6): its appends overwrite the zeros from offset 0 on (and extend
+    /// the file past `len`), so a later `sync_data` need not record a size change. The
+    /// caller syncs it. Its length and reads cover the whole file, zeros included. Fails if the
+    /// name exists. The default creates a plain file (appends at its end): the same content
+    /// without the zero tail.
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let _ = len;
+        self.create(name)
+    }
+    /// Opens an existing file for reading only: a handle that threads share (`Sync`), for
+    /// immutable files such as LSM runs (Phase 13b spec, "Run file lifecycle"). It reads the
+    /// file's current content; whether it keeps working after the name is removed is not part
+    /// of the contract (callers delete a file only once no handle reads it).
+    ///
+    /// The default serializes the reads of one handle through a mutex over [`Vfs::open`];
+    /// [`StdVfs`] and [`crate::SimVfs`] return lock-free shared handles.
+    fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        Ok(Box::new(LockedRead(std::sync::Mutex::new(
+            self.open(name)?,
+        ))))
+    }
+    /// Lists file names, sorted.
+    fn list(&self) -> Result<Vec<String>>;
+    /// Renames a file, replacing `to` if it exists.
+    fn rename(&self, from: &str, to: &str) -> Result<()>;
+    /// Removes a file.
+    fn remove(&self, name: &str) -> Result<()>;
+    /// Makes directory changes (create, remove, rename) durable.
+    fn sync_dir(&self) -> Result<()>;
+    /// Whether WAL segments here should be preallocated by default (Phase 20 item 4): `true`
+    /// for real files ([`StdVfs`]), where it saves a size change per `sync_data`; `false` (the
+    /// default) for the simulated file system, whose files live in memory.
+    fn prefers_preallocation(&self) -> bool {
+        false
+    }
+    /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
+    /// fault decisions; `StdVfs`: from the OS (ADR 0011, amended by ADR 0018).
+    fn random_u64(&self) -> u64;
+    /// Takes the directory's exclusive lock (Phase 26, ADR 0038 decision 1), held until the
+    /// returned guard drops. Required, with no default, so no wrapper can lose it (finding L6).
+    /// [`StdVfs`] locks the file [`LOCK_FILE`], which it creates if missing and never deletes;
+    /// `SimVfs` keeps a flag in its shared state, which a crash clears.
+    ///
+    /// # Errors
+    ///
+    /// `DatabaseLocked` while a guard of this directory is alive, in this process or in another
+    /// one; `Io` for any other failure.
+    fn lock(&self) -> Result<Box<dyn VfsLock>>;
+    /// Whether `name` exists: a stat, not a listing (Phase 26, ADR 0038 decision 2). Required,
+    /// like [`Vfs::lock`].
+    ///
+    /// # Errors
+    ///
+    /// I/O errors other than "not found".
+    fn exists(&self, name: &str) -> Result<bool>;
+    /// Places the first `len` bytes of `name` in `dest` as the new file `to` (Phase 26, ADR
+    /// 0038 decision 3; the online backup's primitive). The caller guarantees that those bytes
+    /// are durable and never change (write-once files: runs, `.sys`, `.idx`, `.tbl`, sealed
+    /// segments). On `Ok` the content is durable in `dest`; its directory entry is durable
+    /// after `dest.sync_dir()`, which the caller runs (once for many exports). Required, like
+    /// [`Vfs::lock`]; a wrapper forwards it or calls [`copy_export`].
+    ///
+    /// Every implementation copies (Phase 26 cut-list item 1; Phase 29a removed the mode and
+    /// the link result, ADR 0038 and 0040 amendments) and returns the bytes copied, `len`.
+    ///
+    /// # Errors
+    ///
+    /// `Io` if `name` is missing or shorter than `len` (`SimVfs`: has fewer than `len`
+    /// durable bytes), if `to` exists in `dest`, or for any read, write or sync failure. A
+    /// failed export may leave a partial `to` in `dest`; the caller removes it.
+    fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64>;
+}
+
+/// The chunk [`copy_export`] reads and appends at a time.
+const EXPORT_CHUNK: usize = 1 << 20;
+
+/// The shared copy of [`Vfs::export`]: reads the first `len` bytes of `name` from `src`
+/// (`open_read`, `read_into` in 1 MiB chunks), creates `to` in `dest`, appends them and
+/// `sync`s it. Returns `len`. The directory entry is left to the caller's `dest.sync_dir()`.
+///
+/// # Errors
+///
+/// `Io` if `name` is shorter than `len` (checked before `to` is created), and the errors of
+/// the reads, the create, the appends and the sync.
+pub fn copy_export(src: &dyn Vfs, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+    let file = src.open_read(name)?;
+    let have = file.len()?;
+    if have < len {
+        return Err(io_error(
+            "export",
+            name,
+            format!("{have} bytes, {len} to export"),
+        ));
+    }
+    let mut out = dest.create(to)?;
+    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(EXPORT_CHUNK)];
+    let mut at = 0u64;
+    while at < len {
+        let want = usize::try_from(len - at)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = file.read_into(at, &mut buf[..want])?;
+        if n == 0 {
+            return Err(io_error(
+                "export",
+                name,
+                "the file shrank during the export",
+            ));
+        }
+        out.append(&buf[..n])?;
+        at += n as u64;
+    }
+    out.sync()?;
+    Ok(len)
+}
+
+/// The name of [`StdVfs`]'s lock file (ADR 0038). It is not an id-named, segment or manifest
+/// name: no reader parses it, the bootstrap's leftover removal and every cleanup skip it, and
+/// it is never deleted (deleting it would let a second process lock a new inode while the
+/// first still holds the old one).
+pub const LOCK_FILE: &str = "LOCK";
+
+/// A held directory lock ([`Vfs::lock`]); dropping it releases the lock.
+pub trait VfsLock: Send + Sync {}
+
+/// An open file. Writes only append.
+pub trait VfsFile: Send {
+    /// Current length.
+    fn len(&self) -> Result<u64>;
+    /// Whether the file is empty.
+    fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
+    }
+    /// Reads the whole file.
+    fn read_all(&self) -> Result<Vec<u8>>;
+    /// `len` bytes at `offset` of the current content; short if the content ends earlier,
+    /// empty if `offset` is past the end. Allocates only for the bytes actually available.
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Appends bytes.
+    fn append(&mut self, data: &[u8]) -> Result<()>;
+    /// Makes the file's content durable.
+    fn sync(&mut self) -> Result<()>;
+    /// Makes the content durable without forcing unrelated metadata (`fdatasync`); the length
+    /// of appended data is included.
+    fn sync_data(&mut self) -> Result<()>;
+    /// A handle that makes this file's content durable from another thread, while this handle
+    /// keeps appending (Phase 20 spec, "WAL"; ADR 0023 decision 2.3: the durability leader syncs
+    /// with no lock held). Its `sync_data` has this file's own `sync_data` semantics, crash
+    /// model included; it covers at least every byte appended before the call.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors (`StdVfs`: the descriptor could not be duplicated).
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>>;
+}
+
+/// A shared handle that syncs one open file (see [`VfsFile::sync_handle`]).
+pub trait SyncHandle: Send + Sync {
+    /// The file's `sync_data`: every byte appended before the call is durable on `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors; after one, the bytes not yet durable must be assumed lost (the WAL fails
+    /// permanently, ADR 0023 decision 2.3).
+    fn sync_data(&self) -> Result<()>;
+}
+
+/// A shared read-only handle of an existing file (see [`Vfs::open_read`]).
+pub trait VfsReadFile: Send + Sync {
+    /// Current length.
+    fn len(&self) -> Result<u64>;
+    /// Whether the file is empty.
+    fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
+    }
+    /// `len` bytes at `offset`, with [`VfsFile::read_at`]'s rules: short if the content ends
+    /// earlier, empty if `offset` is past the end, allocating only for the bytes available.
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Reads up to `buf.len()` bytes at `offset` into `buf`; returns the bytes read (short at
+    /// the end of the content, 0 past it). Default: [`VfsReadFile::read_at`] and a copy.
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let bytes = self.read_at(offset, buf.len())?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+}
+
+/// The default [`Vfs::open_read`] handle: an appendable handle behind a mutex.
+struct LockedRead(std::sync::Mutex<Box<dyn VfsFile>>);
+
+impl LockedRead {
+    fn file(&self) -> std::sync::MutexGuard<'_, Box<dyn VfsFile>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl VfsReadFile for LockedRead {
+    fn len(&self) -> Result<u64> {
+        self.file().len()
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.file().read_at(offset, len)
+    }
+}
+
+pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) -> Error {
+    Error::Io {
+        op,
+        file: file.to_owned(),
+        message: e.to_string(),
+    }
+}
+
+/// A [`Vfs`] over a real directory. Unix only: it syncs directories by opening them.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct StdVfs {
+    dir: PathBuf,
+}
+
+/// The canonical paths of the lock files this process holds through [`StdVfs::lock`] (ADR 0038,
+/// finding L5): checked before `flock`, so a second lock in the same process is refused even
+/// where `flock` is emulated by POSIX locks that do not exclude within one process (Linux NFS).
+#[cfg(unix)]
+static HELD_LOCKS: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(unix)]
+fn held_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    HELD_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Creates `path` and its missing ancestors, then calls `sync` on the parent of each directory
+/// the probe found missing, deepest first (Phase 30a item 3): a new directory's entry is
+/// durable only once its parent is synced. The parent of `path` is synced also when `path`
+/// exists, so a retry after a failed or interrupted first attempt still makes its entry durable
+/// (batch A review, finding 1). `.` components and a trailing slash are dropped first.
+///
+/// The levels are created one by one with `create_dir`, shallowest first; a level whose
+/// `create_dir` finds it existing was made by someone else (batch D review, finding 1). The
+/// first failure is returned: `create_dir` on `path`, or `sync_dir` on the parent whose sync
+/// failed. On either, the levels this call made are removed first (`remove_dir`, deepest first,
+/// best effort; a level that is no longer empty stays), so a retry creates and syncs each again.
+#[cfg(unix)]
+fn create_dir_durable(path: &Path, sync: &dyn Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    create_dir_durable_probed(path, sync, &|| {})
+}
+
+/// [`create_dir_durable`] with a test seam that runs between the probe and the creation.
+#[cfg(unix)]
+fn create_dir_durable_probed(
+    path: &Path,
+    sync: &dyn Fn(&Path) -> std::io::Result<()>,
+    after_probe: &dyn Fn(),
+) -> Result<()> {
+    let created = |e| io_error("create_dir", &path.display().to_string(), e);
+    // `a/db/.` would probe `a/db/.` and then `a`, never `a/db` (batch D review, finding 3).
+    let normal: PathBuf = path.components().collect();
+    let path = normal.as_path();
+    // The missing directories, deepest first.
+    let mut missing = Vec::new();
+    let mut at = path;
+    while !at.try_exists().map_err(created)? {
+        missing.push(at);
+        match at.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+            _ => break,
+        }
+    }
+    after_probe();
+    // The levels this call made, shallowest first.
+    let mut made = Vec::new();
+    let remove_made = |made: &[&Path]| {
+        for dir in made.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    };
+    for dir in missing.iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => made.push(*dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                remove_made(&made);
+                return Err(created(e));
+            }
+        }
+    }
+    if !path.is_dir() {
+        remove_made(&made);
+        return Err(created(ErrorKind::AlreadyExists.into()));
+    }
+    let to_sync = if missing.is_empty() {
+        &[path][..]
+    } else {
+        &missing[..]
+    };
+    for dir in to_sync {
+        let parent = match dir.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => continue,
+        };
+        if let Err(e) = sync(parent) {
+            remove_made(&made);
+            return Err(io_error("sync_dir", &parent.display().to_string(), e));
+        }
+    }
+    Ok(())
+}
+
+/// [`StdVfs::lock`]'s guard: the locked file and its entry in [`HELD_LOCKS`].
+#[cfg(unix)]
+struct StdLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+#[cfg(unix)]
+impl VfsLock for StdLock {}
+
+#[cfg(unix)]
+impl Drop for StdLock {
+    fn drop(&mut self) {
+        // Closing the file releases the `flock`; then the process-wide entry goes.
+        drop(self.file.take());
+        held_locks().remove(&self.path);
+    }
+}
+
+#[cfg(unix)]
+impl StdVfs {
+    /// Uses `dir`, creating it if it does not exist. A created directory, and each ancestor it
+    /// created, is made durable: the parent of each is synced (Phase 30a item 3). The parent of
+    /// `dir` is synced also when `dir` exists, so a retry after a failed first call still makes
+    /// its entry durable.
+    ///
+    /// A failed call removes the directories it created (only those its own `create_dir`
+    /// made), so a retry creates and syncs them again. When that cleanup could not run (a
+    /// file appeared in a new directory, a removal failed, the process died), a retry
+    /// guarantees the sync of `dir`'s parent only: an ancestor the failed call created may stay
+    /// unsynced (Phase 30a batch D review, decision-log row 111).
+    ///
+    /// # Errors
+    ///
+    /// `Io` with op `create_dir` if a directory cannot be created, or `sync_dir` naming the
+    /// parent whose sync failed.
+    pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        create_dir_durable(&dir, &|parent| File::open(parent)?.sync_all())?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+#[cfg(unix)]
+impl Vfs for StdVfs {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(self.path(name))
+            .map_err(|e| io_error("create", name, e))?;
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+            at: None,
+        }))
+    }
+
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.path(name))
+            .map_err(|e| io_error("open", name, e))?;
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+            at: None,
+        }))
+    }
+
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.path(name))
+            .map_err(|e| io_error("create", name, e))?;
+        // Zeros written, so the blocks are allocated (a sparse `set_len` would allocate them,
+        // and change metadata, at the first sync of each).
+        let chunk = vec![0u8; 1 << 20];
+        let mut written = 0u64;
+        while written < len {
+            let n = usize::try_from((len - written).min(chunk.len() as u64)).unwrap_or(0);
+            file.write_all_at(&chunk[..n], written)
+                .map_err(|e| io_error("preallocate", name, e))?;
+            written += n as u64;
+        }
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+            at: Some(0),
+        }))
+    }
+
+    fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        let file = File::open(self.path(name)).map_err(|e| io_error("open_read", name, e))?;
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+            at: None,
+        }))
+    }
+
+    fn list(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(|e| io_error("list", "", e))? {
+            let entry = entry.map_err(|e| io_error("list", "", e))?;
+            if entry
+                .file_type()
+                .map_err(|e| io_error("list", "", e))?
+                .is_file()
+            {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        fs::rename(self.path(from), self.path(to)).map_err(|e| io_error("rename", from, e))
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        fs::remove_file(self.path(name)).map_err(|e| io_error("remove", name, e))
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| io_error("sync_dir", "", e))
+    }
+
+    fn random_u64(&self) -> u64 {
+        rand::random()
+    }
+
+    fn prefers_preallocation(&self) -> bool {
+        true
+    }
+
+    /// `flock(LOCK_EX | LOCK_NB)` on `LOCK` (`File::try_lock`), after the process-wide set.
+    fn lock(&self) -> Result<Box<dyn VfsLock>> {
+        let locked = |why: &str| Error::DatabaseLocked {
+            message: format!("{}: {why}", self.dir.display()),
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path(LOCK_FILE))
+            .map_err(|e| io_error("lock", LOCK_FILE, e))?;
+        let path =
+            fs::canonicalize(self.path(LOCK_FILE)).map_err(|e| io_error("lock", LOCK_FILE, e))?;
+        if !held_locks().insert(path.clone()) {
+            return Err(locked("held by this process"));
+        }
+        // From here on the guard removes the entry, whatever happens.
+        let mut guard = StdLock { path, file: None };
+        match file.try_lock() {
+            Ok(()) => {
+                guard.file = Some(file);
+                Ok(Box::new(guard))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(locked("held by another process")),
+            Err(std::fs::TryLockError::Error(e)) => Err(io_error("lock", LOCK_FILE, e)),
+        }
+    }
+
+    fn exists(&self, name: &str) -> Result<bool> {
+        self.path(name)
+            .try_exists()
+            .map_err(|e| io_error("exists", name, e))
+    }
+
+    /// A copy ([`copy_export`]): hard links are Phase 26's cut-list item 1 (spec note 26).
+    fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+        copy_export(self, name, len, dest, to)
+    }
+}
+
+#[cfg(unix)]
+struct StdFile {
+    name: String,
+    file: File,
+    /// A preallocated file's write position (`pwrite`); `None`: appends (`O_APPEND`).
+    at: Option<u64>,
+}
+
+#[cfg(unix)]
+impl VfsFile for StdFile {
+    fn len(&self) -> Result<u64> {
+        Ok(self
+            .file
+            .metadata()
+            .map_err(|e| io_error("len", &self.name, e))?
+            .len())
+    }
+
+    fn read_all(&self) -> Result<Vec<u8>> {
+        let mut file = &self.file;
+        let mut data = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut data))
+            .map_err(|e| io_error("read", &self.name, e))?;
+        Ok(data)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let available = VfsFile::len(self)?.saturating_sub(offset);
+        let mut buf = vec![0; len.min(usize::try_from(available).unwrap_or(usize::MAX))];
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self
+                .file
+                .read_at(&mut buf[filled..], offset + filled as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error("read_at", &self.name, e)),
+            }
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        if let Some(at) = self.at.as_mut() {
+            self.file
+                .write_all_at(data, *at)
+                .map_err(|e| io_error("append", &self.name, e))?;
+            *at += data.len() as u64;
+            return Ok(());
+        }
+        self.file
+            .write_all(data)
+            .map_err(|e| io_error("append", &self.name, e))
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.file
+            .sync_all()
+            .map_err(|e| io_error("sync", &self.name, e))
+    }
+
+    fn sync_data(&mut self) -> Result<()> {
+        self.file
+            .sync_data()
+            .map_err(|e| io_error("sync_data", &self.name, e))
+    }
+
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
+        // A duplicated descriptor shares the open file description: `fdatasync` on it covers
+        // every write through the original.
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|e| io_error("sync_handle", &self.name, e))?;
+        Ok(Box::new(StdSyncHandle {
+            name: self.name.clone(),
+            file,
+        }))
+    }
+}
+
+/// [`StdFile::sync_handle`]'s handle: a duplicated descriptor (`File::try_clone`).
+#[cfg(unix)]
+struct StdSyncHandle {
+    name: String,
+    file: File,
+}
+
+#[cfg(unix)]
+impl SyncHandle for StdSyncHandle {
+    fn sync_data(&self) -> Result<()> {
+        self.file
+            .sync_data()
+            .map_err(|e| io_error("sync_data", &self.name, e))
+    }
+}
+
+// `File` reads through `&self` (`pread`), so one handle serves every thread.
+#[cfg(unix)]
+impl VfsReadFile for StdFile {
+    fn len(&self) -> Result<u64> {
+        VfsFile::len(self)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        VfsFile::read_at(self, offset, len)
+    }
+
+    /// `pread` straight into `buf` (no intermediate `Vec`).
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        // No file reaches past `i64::MAX` (where `pread` rejects the offset): nothing to read.
+        let want = buf.len().min(
+            usize::try_from(i64::MAX as u64 - offset.min(i64::MAX as u64)).unwrap_or(usize::MAX),
+        );
+        let mut filled = 0;
+        while filled < want {
+            match self
+                .file
+                .read_at(&mut buf[filled..want], offset + filled as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error("read_at", &self.name, e)),
+            }
+        }
+        Ok(filled)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Phase 30a item 3: creating a directory syncs the parent of each directory it created,
+    /// deepest first, so the new entries survive a crash; an existing directory syncs its
+    /// parent only; a failing sync fails the creation and names `sync_dir` and the parent.
+    #[test]
+    fn create_dir_durable_syncs_each_created_directory_s_parent() {
+        let root = std::env::temp_dir().join(format!("rizzdb-dir-durable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        let deep = root.join("a").join("b").join("c");
+        create_dir_durable(&deep, &record).unwrap();
+        assert!(deep.is_dir());
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![root.join("a").join("b"), root.join("a"), root.clone()],
+            "one sync per created directory's parent, deepest first"
+        );
+        synced.lock().unwrap().clear();
+        create_dir_durable(&deep, &record).unwrap();
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![root.join("a").join("b")],
+            "the directory exists: its parent only"
+        );
+        let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
+        let e = create_dir_durable(&root.join("d"), &failing).unwrap_err();
+        match e {
+            Error::Io { op, file, message } => {
+                assert_eq!(op, "sync_dir");
+                assert_eq!(file, root.display().to_string());
+                assert_eq!(message, "injected sync failure");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!root.join("d").exists(), "the failed creation is removed");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Phase 30a batch A review, finding 1: a first attempt that created two levels and whose
+    /// parent sync failed removes what it created, so the retry creates both again and syncs
+    /// each created level's parent; the retry of an existing directory still syncs its parent
+    /// (an interrupted first attempt leaves the directory), or the entry may never be durable.
+    #[test]
+    fn a_retry_after_a_failed_parent_sync_syncs_the_parent_again() {
+        let root = std::env::temp_dir().join(format!("rizzdb-dir-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
+        let dir = root.join("a").join("db");
+        assert!(create_dir_durable(&dir, &failing).is_err());
+        assert!(
+            !root.join("a").exists(),
+            "the failed attempt removes the directories it created"
+        );
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        create_dir_durable(&dir, &record).unwrap();
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec![root.join("a"), root.clone()],
+            "the retry syncs the parent of every level it created"
+        );
+        synced.lock().unwrap().clear();
+        create_dir_durable(&dir, &record).unwrap();
+        assert_eq!(*synced.lock().unwrap(), vec![root.join("a")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn fresh_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rizzdb-dir-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("a fresh test directory");
+        root
+    }
+
+    /// Phase 30a batch D review, finding 1: a failed attempt removes only the levels its own
+    /// `create_dir` made. A second creator that runs between the first one's probe and its
+    /// creation (here: inside the probe seam) made the levels; its `Ok` directory stays. A
+    /// level another creator made is kept while this call's deeper level goes; and the levels
+    /// the probe found missing all have their parent synced, whoever made them.
+    #[test]
+    fn a_failed_sync_removes_only_the_levels_this_call_created() {
+        let root = fresh_root("concurrent");
+        let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
+        let ok = |_: &Path| Ok(());
+        let dir = root.join("r").join("db");
+        let other = || create_dir_durable(&dir, &ok).unwrap();
+        let e = create_dir_durable_probed(&dir, &failing, &other).unwrap_err();
+        assert!(matches!(e, Error::Io { op: "sync_dir", .. }), "{e:?}");
+        assert!(dir.is_dir(), "the other creator's directory is removed");
+        let dir = root.join("s").join("db");
+        let shallower = || fs::create_dir(root.join("s")).unwrap();
+        assert!(create_dir_durable_probed(&dir, &failing, &shallower).is_err());
+        assert!(
+            root.join("s").is_dir(),
+            "a level another creator made stays"
+        );
+        assert!(!dir.exists(), "the level this call made is removed");
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        let dir = root.join("t").join("db");
+        let other = || create_dir_durable(&dir, &ok).unwrap();
+        create_dir_durable_probed(&dir, &record, &other).unwrap();
+        assert_eq!(*synced.lock().unwrap(), vec![root.join("t"), root.clone()]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Phase 30a batch D review, finding 2: a creation that fails below a level this call made
+    /// removes that level (a name too long for the file system fails the second `create_dir`).
+    /// When the cleanup cannot run, here because a file appeared in the new directory, the
+    /// retry syncs the parent of the directory only (the residual accepted in decision row
+    /// 111, documented on `StdVfs::new`), and the file stays.
+    #[test]
+    fn a_failed_creation_removes_the_levels_it_created() {
+        let root = fresh_root("create-fails");
+        let ok = |_: &Path| Ok(());
+        let dir = root.join("a").join("x".repeat(300));
+        let e = create_dir_durable(&dir, &ok).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::Io {
+                    op: "create_dir",
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(
+            !root.join("a").exists(),
+            "the level this call made is removed"
+        );
+        let dir = root.join("b").join("db");
+        let foreign = |_: &Path| {
+            fs::write(dir.join("LOCK"), b"x").unwrap();
+            Err(std::io::Error::other("injected sync failure"))
+        };
+        let e = create_dir_durable(&dir, &foreign).unwrap_err();
+        assert!(matches!(e, Error::Io { op: "sync_dir", .. }), "{e:?}");
+        assert!(dir.join("LOCK").is_file(), "the foreign file stays");
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        create_dir_durable(&dir, &record).unwrap();
+        assert_eq!(*synced.lock().unwrap(), vec![root.join("b")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Phase 30a batch D review, finding 3: `.` components and a trailing slash are dropped
+    /// before the probe, so `root/a/db/.` on a fresh path is created with each level's parent
+    /// synced, and a failed attempt removes both levels.
+    #[test]
+    fn a_path_with_dot_components_is_created_and_cleaned_up() {
+        let root = fresh_root("dot");
+        let failing = |_: &Path| Err(std::io::Error::other("injected sync failure"));
+        let dir = root.join("a").join("db").join(".");
+        assert!(create_dir_durable(&dir, &failing).is_err());
+        assert!(!root.join("a").exists(), "the failed attempt left `a`");
+        let synced = std::sync::Mutex::new(Vec::new());
+        let record = |p: &Path| {
+            synced.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        create_dir_durable(&dir, &record).unwrap();
+        assert!(root.join("a").join("db").is_dir());
+        assert_eq!(*synced.lock().unwrap(), vec![root.join("a"), root.clone()]);
+        synced.lock().unwrap().clear();
+        let dir = PathBuf::from(format!("{}/b/./db/", root.display()));
+        create_dir_durable(&dir, &record).unwrap();
+        assert_eq!(*synced.lock().unwrap(), vec![root.join("b"), root.clone()]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Phase 26 (exit 5, ADR 0038): a second lock of one directory is refused in the same
+    /// process (through another `StdVfs` of the same path, a relative spelling included),
+    /// the guard's drop releases it, and `LOCK` stays.
+    #[test]
+    fn std_lock_excludes_within_the_process() {
+        let dir = std::env::temp_dir().join(format!("rizzdb-stdvfs-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let a = StdVfs::new(&dir).unwrap();
+        let b = StdVfs::new(dir.join(".")).unwrap();
+        assert!(!a.exists(LOCK_FILE).unwrap());
+        let guard = a.lock().unwrap();
+        assert!(a.exists(LOCK_FILE).unwrap());
+        match b.lock() {
+            Err(Error::DatabaseLocked { message }) => {
+                assert!(message.contains("this process"), "{message}");
+            }
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => panic!("a second lock in the process"),
+        }
+        drop(guard);
+        let guard = b.lock().unwrap();
+        drop(guard);
+        assert_eq!(
+            a.list().unwrap(),
+            vec![LOCK_FILE.to_owned()],
+            "never deleted"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The `flock` itself excludes another open file description, without the process-wide
+    /// set (what another process sees).
+    #[test]
+    fn std_lock_flock_excludes_another_description() {
+        let dir = std::env::temp_dir().join(format!("rizzdb-stdvfs-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let a = StdVfs::new(&dir).unwrap();
+        let guard = a.lock().unwrap();
+        let other = File::open(a.path(LOCK_FILE)).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        other.try_lock().unwrap();
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn std_vfs_smoke() {
+        let dir = std::env::temp_dir().join(format!("rizzdb-stdvfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vfs = StdVfs::new(&dir).unwrap();
+        let mut f = vfs.create("a").unwrap();
+        assert!(vfs.create("a").is_err());
+        f.append(b"hello ").unwrap();
+        f.append(b"world").unwrap();
+        f.sync().unwrap();
+        assert_eq!(f.read_all().unwrap(), b"hello world");
+        assert_eq!(f.len().unwrap(), 11);
+        vfs.rename("a", "b").unwrap();
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.list().unwrap(), vec!["b".to_owned()]);
+        let mut g = vfs.open("b").unwrap();
+        let handle = g.sync_handle().unwrap();
+        g.append(b"!").unwrap();
+        handle.sync_data().unwrap();
+        drop(g);
+        handle.sync_data().unwrap();
+        let g = vfs.open("b").unwrap();
+        assert_eq!(g.read_all().unwrap(), b"hello world!");
+        vfs.remove("b").unwrap();
+        assert!(vfs.list().unwrap().is_empty());
+        // Phase 20: a preallocated file is zero-filled; appends overwrite from offset 0.
+        let mut p = vfs.create_preallocated("p", 4096).unwrap();
+        assert_eq!(p.len().unwrap(), 4096);
+        p.append(b"abc").unwrap();
+        p.append(b"de").unwrap();
+        p.sync_data().unwrap();
+        let data = p.read_all().unwrap();
+        assert_eq!((&data[..5], data.len()), (&b"abcde"[..], 4096));
+        assert!(data[5..].iter().all(|b| *b == 0));
+        assert!(vfs.create_preallocated("p", 10).is_err(), "exists");
+        vfs.remove("p").unwrap();
+        assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

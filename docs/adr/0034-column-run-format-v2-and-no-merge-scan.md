@@ -14,7 +14,7 @@
 
 A column-primary table (ADR 0015) is an LSM table whose row-tree runs hold column blocks of at
 most 1 024 entries or 16 KiB (Phase 15 decision 5). Its columnar scan
-(`crates/nexdb-txn/src/lsm/colscan.rs`) is a k-way merge by `(sequence, ts)` over every source
+(`crates/rizzdb-txn/src/lsm/colscan.rs`) is a k-way merge by `(sequence, ts)` over every source
 of the root:
 - every entry of every source is compared;
 - a `Vec<Value>` is built per candidate row;
@@ -201,7 +201,7 @@ work only for the few `RowId` ranges that more than one source holds.
 
   For a dense group the scan also trusts `first_seq`, `entries`, `clean` and `last_key` to
   imply `seq[i] = first_seq + i`. A writer bug in any of them would give wrong answers. That is why the oracle property test, the model
-  differential under tiny settings and the `NEXDB_STORAGE=column` CI job all run the fast path.
+  differential under tiny settings and the `RIZZDB_STORAGE=column` CI job all run the fast path.
 - Cold point reads on column-primary tables read whole chunks of larger groups (a known limit).
   Warm point reads and fetches decode single values from cached encoded chunks. A column table of
   about 1 M small rows fits the bench's 128 MiB cache.
@@ -229,4 +229,4 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-27, Phase 29b
 
-- The columnar scan (the Context's `crates/nexdb-txn/src/lsm/colscan.rs`) is `nexdb_lsm::colscan`, in `crates/nexdb-lsm/src/colscan.rs`, its decisions unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M2).
+- The columnar scan (the Context's `crates/rizzdb-txn/src/lsm/colscan.rs`) is `rizzdb_lsm::colscan`, in `crates/rizzdb-lsm/src/colscan.rs`, its decisions unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M2).

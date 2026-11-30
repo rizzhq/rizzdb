@@ -9,19 +9,19 @@ Usage:
 Both read code only: comments (line, block, nested), string, byte-string, raw-string and char
 literals are blanked first, line numbers kept, so a statement or path may span lines.
 
-- `hidden`: reports every line of FILE... (the code of `nexdb-query` and `nexdb-bench`) that
-  names a foundation type `nexdb-txn` re-exports with `#[doc(hidden)]` methods
+- `hidden`: reports every line of FILE... (the code of `rizzdb-query` and `rizzdb-bench`) that
+  names a foundation type `rizzdb-txn` re-exports with `#[doc(hidden)]` methods
   (`Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed`) or
   `subscribe_at_current`, the one engine function that hands out a subscription, as an
   identifier (raw identifiers included), or a distinctive hidden method after `.` or `::` on
   any receiver (among them `BitmapScan::as_request`, the one hidden method of an index type
-  `nexdb-txn` re-exports; review of Phase 29c item 7, F1). A generic method name (`push`, `read`, `lock`) needs a value of such a type,
+  `rizzdb-txn` re-exports; review of Phase 29c item 7, F1). A generic method name (`push`, `read`, `lock`) needs a value of such a type,
   which code that never names the types or that function cannot obtain from the engine's
   API.
-- `reexports`: reports every `pub use` of `nexdb_base::locks` (directly or inside a brace
-  group) in FILE... (the code of `nexdb-txn`) other than the two allowed ones, and fails if
-  `locks.rs` lacks its one: `nexdb_txn::locks` re-exports exactly six items (ADR 0041
-  decision 8). Limit: a re-export through another path (`pub use nexdb_base as b;` then
+- `reexports`: reports every `pub use` of `rizzdb_base::locks` (directly or inside a brace
+  group) in FILE... (the code of `rizzdb-txn`) other than the two allowed ones, and fails if
+  `locks.rs` lacks its one: `rizzdb_txn::locks` re-exports exactly six items (ADR 0041
+  decision 8). Limit: a re-export through another path (`pub use rizzdb_base as b;` then
   `b::locks::...`) is not followed.
 
 Exit status: 0 nothing reported, 1 something reported, 2 a usage error.
@@ -116,12 +116,12 @@ def code_of(src):
 TOKEN = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*|::|\.|\S")
 
 ALLOWED = {
-    "locks.rs": "pub use nexdb_base::locks::{BUCKETS, LockClass, LockStats, LockStatsSnapshot, "
+    "locks.rs": "pub use rizzdb_base::locks::{BUCKETS, LockClass, LockStats, LockStatsSnapshot, "
     "WORK_BOUND, rank};",
-    "lib.rs": "pub use nexdb_base::locks::WaitHistogram;",
+    "lib.rs": "pub use rizzdb_base::locks::WaitHistogram;",
 }
 REEXPORT = re.compile(
-    r"\bpub\s+use\s+(?:::\s*)?nexdb_base\s*::\s*(?:locks\b|\{[^;]*\blocks\b)[^;]*;"
+    r"\bpub\s+use\s+(?:::\s*)?rizzdb_base\s*::\s*(?:locks\b|\{[^;]*\blocks\b)[^;]*;"
 )
 
 
@@ -159,7 +159,7 @@ def reexports(paths):
             print(f"{path}:{line}: {stmt}")
             found = True
     if "locks.rs" not in seen:
-        print("nexdb-txn/src/locks.rs: the re-export of the six lock items is missing")
+        print("rizzdb-txn/src/locks.rs: the re-export of the six lock items is missing")
         found = True
     return found
 

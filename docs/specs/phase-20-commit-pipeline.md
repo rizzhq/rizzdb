@@ -51,7 +51,7 @@
 ### Types
 
 ```rust
-pub enum Durability { Sync, Async }              // nexdb-txn, re-exported
+pub enum Durability { Sync, Async }              // rizzdb-txn, re-exported
 impl Txn<'_> { pub fn set_durability(&mut self, d: Durability); }
 impl Engine { pub fn sync(&self) -> Result<Timestamp>; }   // durable_ts after the sync
 
@@ -65,7 +65,7 @@ leader: DurabilityLeader,        // Mutex<LeaderState> (LockClass::Durability) +
 queue: VecDeque<Pending>,        // struct Pending { record, prevs, durability }
 ```
 
-### WAL (`nexdb-log`)
+### WAL (`rizzdb-log`)
 
 - **`WalWriter::append_unsynced(&Record)`:** writes the frame. A rollover first calls
   `sync_data` on the old segment, then creates the new one.
@@ -214,7 +214,7 @@ with the conservative option chosen:
    recent-change table), `Publish` (a publish hold's rest) and `DurableWait` (a leader's sync,
    outside every hold: only its window maximum). `commit-disk` reports `group_size` (commits
    per WAL `sync_data`) next to `per_writer`.
-9. **Model test.** The prefix-after-crash check runs in `nexdb-txn` `tests/differential.rs`
+9. **Model test.** The prefix-after-crash check runs in `rizzdb-txn` `tests/differential.rs`
    (`async_and_sync_histories_recover_to_a_prefix`) against the `tests/model` oracle (the model
    crate has no engine); `EngineTarget::async_ratio` makes commits `Async`.
 10. **`commit_traced`** returns `CommitTrace { assigned, visible }`; the stress test sequences
@@ -223,7 +223,7 @@ with the conservative option chosen:
 11. **Lock class.** One new class, `LockClass::Durability` (rank `LEAF`), as ADR 0023 decision
     8 says; the sync-point cell is the leader state's `point` field (one mutex), so the
     "two lock classes" of the spec header are `Commit` (unchanged) and `Durability`.
-12. **Crash loop.** `crash_loop_durability(…, async_ratio)` and `nexdb-experiment crash
+12. **Crash loop.** `crash_loop_durability(…, async_ratio)` and `rizzdb-experiment crash
     --async-percent P`; the driver's `Ok(None)` (a net-empty write set, reached by the new
     seeds) is no longer `unreachable!`, and a checkpoint failing with `Poisoned` after the halt
     (its drain's sync) ends the run like `Io`. The pinned LSM seed moved to 374.
@@ -252,12 +252,12 @@ with the conservative option chosen:
 
 ### Verification (items 1–3)
 
-- **Async crash campaign** (`release-checked`, `nexdb-experiment crash --rows 300
+- **Async crash campaign** (`release-checked`, `rizzdb-experiment crash --rows 300
   --iterations 3 --async-percent 50|90`, seeds 0–199 per storage and ratio: 800 loops, 2 400
   recoveries): no failure. Reference: 116 torn groups recovered, 649 recoveries below the last
   acknowledged commit (`Async` loss), 25 at `A + 1`; LSM: 22 torn groups, 414 with `Async`
   loss, 3 at `A + 1`. The CI tests run 40 (reference) and 8 (LSM) seeds in debug builds;
-  `NEXDB_CRASH_SEEDS=200` runs the campaign's size.
+  `RIZZDB_CRASH_SEEDS=200` runs the campaign's size.
 - **Model differential** (`async_and_sync_histories_recover_to_a_prefix`, 300 histories, half
   the commits `Async`): about half of the recoveries lose acknowledged `Async` commits, every
   one lands on a prefix holding every acknowledged `Sync` commit.
@@ -293,7 +293,7 @@ with the conservative option chosen:
    preallocation in CI (20 reference, 4 LSM seeds); a `release-checked` campaign with
    preallocation (`--rows 300 --iterations 3`, async 0 % and 50 %, seeds 0–99, both storages:
    400 loops, 1 200 recoveries, no failure; 23 torn groups, 82 recoveries at `A + 1`).
-5. **Commit-section holds on `SimVfs`** (Test plan, "Work bound"; `nexdb-experiment latency
+5. **Commit-section holds on `SimVfs`** (Test plan, "Work bound"; `rizzdb-experiment latency
    --seconds 60`, release, this developer VM, one run each; hold quantiles are log2-bucket upper
    bounds), before Phase 20 (`5948f4d`) vs after (item 4 commit):
 

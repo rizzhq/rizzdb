@@ -9,7 +9,7 @@ includes the fixes of the code review of items 6 and 7 (6ddf16f); the latency ru
 
 ## Latency runs (exit criteria 1 and 9)
 
-`nexdb-experiment latency --seconds 60 --lock-stats 1`: the Phase 10 configuration (`SimVfs`,
+`rizzdb-experiment latency --seconds 60 --lock-stats 1`: the Phase 10 configuration (`SimVfs`,
 1 M rows, 2 writers paced at 1 000 commits/s in total with single-row inserts, updates and
 deletes, 2 read-only readers with point reads, forced index facet counts and forced column
 aggregates, GC every 100 ms, compaction and checkpoint every 10 s, shadow validator drained
@@ -143,7 +143,7 @@ segment and the delta outside every lock.
 ## Commit holds while every commit interns a new index value
 
 Code review of items 6 and 7, finding 3 (`ValueCodes` grew a `HashMap` and a `Vec` inside the
-commit section). `nexdb-experiment new-values --commits 1000000`: single-row inserts on a
+commit section). `rizzdb-experiment new-values --commits 1000000`: single-row inserts on a
 two-column table with an index on a column that gets a new value in every commit (no executor,
 lock statistics on), twice each, alternating, on the build before the fix (1f48db0 with the
 same harness function) and after it (4f57745):
@@ -161,7 +161,7 @@ also shows `Commit` maxima of 15–23 ms).
 Codes are still never freed (an index interns at most `u32::MAX − 1` distinct values over its
 lifetime): known gap, Phase 17.
 
-## Memory (`nexdb-memory --rows 1000000`)
+## Memory (`rizzdb-memory --rows 1000000`)
 
 | Figure | Phase 10 | Phase 11 |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ compaction it is empty.
 
 ## Correctness, crash loop and process-kill test (exit criterion 11)
 
-- **10-minute correctness run** (`nexdb-experiment correctness --rows 1000000 --seconds 600
+- **10-minute correctness run** (`rizzdb-experiment correctness --rows 1000000 --seconds 600
   --commit-rate 2000`, `release-checked` profile, shadow validator wired in) on 4f57745:
   1 166 543 commits, 5 207 127 rows written, 22 conflicts, 19 checkpoints, 117 compaction and 9
   index rebuild requests, 4 523 historical reads (6 `SnapshotTooOld`). Shadow oracle: 23 001
@@ -199,7 +199,7 @@ compaction it is empty.
 
   Phase 10 rose 2 273 → 2 710 MiB (t = 61 → 540 s); Phase 11 rises 2 234 → 2 912 MiB, so the
   trend persists (about +680 MiB over 8 minutes, not flattening). To tell live data from allocator retention, the same
-  workload ran under `nexdb-memory --workload 600` (release, counting global allocator; live
+  workload ran under `rizzdb-memory --workload 600` (release, counting global allocator; live
   heap = bytes allocated minus freed, sampled every 30 s): live heap 1 088 MiB after setup, then
   between 1 273 and 1 718 MiB with no trend (1 399 MiB at 60 s, 1 393 at 420 s, 1 402 at
   600 s), following the projection delta (9 000–94 000 entries between compactions); the
@@ -207,12 +207,12 @@ compaction it is empty.
   grow over the run. **Hypothesis, not measured:** the RSS above the live heap (about 1 GiB at
   the end) is allocator retention or fragmentation (freed generations, delta chunks and
   retired roots of varying sizes) plus the shadow oracle's state. The two figures come from
-  different builds (`release-checked` correctness binary, release `nexdb-memory`) and no
+  different builds (`release-checked` correctness binary, release `rizzdb-memory`) and no
   allocator statistics were taken, so the gap is not attributed further. Not pursued in
   Phase 11 (decided by agent judgment, delegated 2026-11-02); it stays the Phase 17
   observation (memory with and without the validator, allocator statistics).
 
-- **Crash loop** (`nexdb-experiment crash --iterations 20`, `release-checked`, 20 000 rows, the
+- **Crash loop** (`rizzdb-experiment crash --iterations 20`, `release-checked`, 20 000 rows, the
   projection and the index attached at every crash and checked after every recovery): **20/20**
   recoveries, 19 on the last acknowledged commit and 1 including the in-flight commit, 9 921
   commits, 22 checkpoints, 1 476 commits interleaved with checkpoint chunk reads.

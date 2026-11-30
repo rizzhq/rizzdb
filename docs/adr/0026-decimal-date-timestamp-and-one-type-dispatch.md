@@ -18,9 +18,9 @@ number). Phase 22 of the P2 plan adds `Decimal(p, s)`, `Date` and `Timestamp` "t
 type-dispatch point (codec, column block, kernels, key encoding)".
 
 Today each place that handles values matches on `Value` or `DataType` itself: the row codec
-(`nexdb-log/src/codec.rs`), the column block (`nexdb-lsm/src/colblock.rs`, encodings and zone
-maps), the projection segments and delta logs (`nexdb-column`), `ColumnVec` and `Column`
-(`nexdb-core/src/batch.rs`), the kernels (`nexdb-query`), the bitmap index's value codes, the
+(`rizzdb-log/src/codec.rs`), the column block (`rizzdb-lsm/src/colblock.rs`, encodings and zone
+maps), the projection segments and delta logs (`rizzdb-column`), `ColumnVec` and `Column`
+(`rizzdb-core/src/batch.rs`), the kernels (`rizzdb-query`), the bitmap index's value codes, the
 key encoding, and the schema rules. Adding a type by adding arms to every match is about eight
 edits per type and eight places to get wrong (architecture review P7).
 
@@ -43,7 +43,7 @@ edits per type and eight places to get wrong (architecture review P7).
    `I64` (the integer above); the other P0 types map to themselves. Physical order equals
    logical order for every type (decision 1), so zone maps, key encoding (ADR 0025), sorting,
    grouping, MIN/MAX and filters work on the physical value.
-3. **One dispatch point.** `nexdb-core/src/types.rs` holds everything type-specific:
+3. **One dispatch point.** `rizzdb-core/src/types.rs` holds everything type-specific:
    `DataType::physical()`, `DataType::admits(&Value)` (type, scale, precision and range),
    `DataType::decimal(p, s)` (the checked constructor), `DataType::kind()` and `TypeKind` (a
    type without parameters), `Value::physical()` (a borrowed physical value),
@@ -70,7 +70,7 @@ edits per type and eight places to get wrong (architecture review P7).
    by `count × 10^s`. `MIN`/`MAX` keep the type. `SUM`/`AVG` of `Date` and `Timestamp` are
    rejected when the query is built. Comparisons need equal types (for decimals, equal scales).
 6. **Where the types are accepted.** Table columns of every kind of table; primary keys
-   (ADR 0025); bitmap indexes. Resident projections (`nexdb-column`) **reject** columns of the
+   (ADR 0025); bitmap indexes. Resident projections (`rizzdb-column`) **reject** columns of the
    three new types with `InvalidSchema`: they are to be retired in Phase 25 (decision D4) and do
    not get the support.
 7. **Encodings.** The row codec stays self-describing: value tags 6 (`Decimal`: scale `u8`,
@@ -109,4 +109,4 @@ The body above is unchanged. What it says that is no longer true:
 
 - Decision 6 (resident projections reject the three types) is moot: projections are removed (ADR 0035).
 - The predicate `is_projectable` no longer exists; `types.rs` gained `is_bandable`, `is_ordered_index_type` and others (ADR 0033 decision 3, ADR 0029).
-- 2026-11-26, Phase 29b: the crate `nexdb-column` named in the context and in decision 6 is folded into `nexdb-lsm`; the delta log is `nexdb_lsm::memtable` ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M1).
+- 2026-11-26, Phase 29b: the crate `rizzdb-column` named in the context and in decision 6 is folded into `rizzdb-lsm`; the delta log is `rizzdb_lsm::memtable` ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M1).

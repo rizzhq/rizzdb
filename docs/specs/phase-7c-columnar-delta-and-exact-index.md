@@ -61,7 +61,7 @@ phase keeps the superset rule and narrows the recheck: the index tracks a dirty 
 committed version of `r` visible at `ts` exists and has value `v`** (exactness invariant).
 Rows in D are rechecked. A dated amendment note in ADR 0008 records this.
 
-### Dirty set (`nexdb-txn::index`)
+### Dirty set (`rizzdb-txn::index`)
 
 `IndexState` gains:
 
@@ -94,7 +94,7 @@ pub dirty: std::sync::Arc<RoaringTreemap>,          // the same keys, captured w
   D shrinks only on applied prunes: a long-pinned snapshot or repeatedly skipped prunes grow
   it, and lookups degrade toward today's full recheck (never toward wrong results).
 
-### Exact candidates (`nexdb-txn::txn`)
+### Exact candidates (`rizzdb-txn::txn`)
 
 For a lookup of `value`:
 
@@ -142,7 +142,7 @@ that pass the recheck. Then, in the same store pass, for each row the transactio
 table: if a committed version is visible at `read_ts`, decrement its value's count; if the own
 write is an insert or update, increment its value's count. Values with count 0 are dropped.
 
-### Columnar delta store (`nexdb-column::delta`)
+### Columnar delta store (`rizzdb-column::delta`)
 
 ```rust
 pub struct DeltaStore {
@@ -189,18 +189,18 @@ impl DeltaStore {
 
 ## Test plan
 
-- `nexdb-column`: the merge property test (Phase 7b) runs on the columnar delta unchanged; a
+- `rizzdb-column`: the merge property test (Phase 7b) runs on the columnar delta unchanged; a
   property test for `fetch` (random segment, delta, snapshot, visible id subset, columns)
   against `Segment::row` / delta versions; `prune` compaction of dead slots keeps every scan
   result (scan before and after `prune` with a high horizon equal).
-- `nexdb-txn`: the superset invariant test is extended to check exactness for every clean row
+- `rizzdb-txn`: the superset invariant test is extended to check exactness for every clean row
   at pinned snapshots inside the index's coverage (bit set ⇔ visible value; each clean
   visible row in exactly one bitmap); deterministic tests for review finding 1 (prune between
   store apply and pump), a delete-only commit, and a row reclaimed by GC (its dirty entry
   removed); loom models check `dirty` with the bitmaps; `index_scan` equals `lookup_by_scan`
   projected, with and without own writes, with a covering projection and without; facet
   counts unchanged against `facets_by_scan`; `fetch_fallbacks` is 0.
-- `nexdb-query`: differential and path tests unchanged.
+- `rizzdb-query`: differential and path tests unchanged.
 - Measurement: V1, V3, V2, V4, C2.
 
 ## Open questions
@@ -221,7 +221,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Columnar delta store and `fetch` | Exit criteria 1, 5; `nexdb-column`, `nexdb-txn` projection tests | — | Reviewed | 425f1f9 |
+| 1 | Columnar delta store and `fetch` | Exit criteria 1, 5; `rizzdb-column`, `rizzdb-txn` projection tests | — | Reviewed | 425f1f9 |
 | 2 | Dirty set, exact candidates, `index_scan`, cardinality facets | Exit criteria 2–5; index, loom, query tests | 1 | Reviewed | 02985a1, `git log --grep phase-7c/2` |
 | 3 | Re-runs and documents | Exit criterion 6 | 2 | Implemented | `git log --grep phase-7c/3` |
 
@@ -229,7 +229,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 - Deviations found while measuring V3 (before the code review), recorded here as scope
   changes:
-  - **Residual filter** (`nexdb-query::plan`): an exact index scan answers its `=` conjunct, so
+  - **Residual filter** (`rizzdb-query::plan`): an exact index scan answers its `=` conjunct, so
     the plan drops that one conjunct from the filter evaluated after the scan and computes the
     needed columns from the rest (`Plan::residual`); only for `Int64`, `Text`, `Bool` columns,
     where `Value` equality is SQL equality. `on_rows` restores the full filter. `COUNT(*)` with

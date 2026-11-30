@@ -62,18 +62,18 @@ reported only.
 
      | Site | Test |
      | --- | --- |
-     | `apply_mutation` (`crates/nexdb-txn/src/index.rs:677`) | in-band change skipped, crossing applied (band model) |
+     | `apply_mutation` (`crates/rizzdb-txn/src/index.rs:677`) | in-band change skipped, crossing applied (band model) |
      | `unchanged` (`:957`) | a put keeping the band outside D is skipped and counted |
      | the patch slot in `replay_exact` (`:1002`) | a band-crossing patch replayed through a loaded writer equals the live apply |
      | `settle_loaded` (`:1072`) | a loaded banded writer settles to a fresh build |
      | `LoadedIndexWriter::from_loaded` (`:1219`) | inversion of a banded file gives band codes (codes `0..=len`) |
      | `row_keeps_bounded` (`:241`) | a prune over versions that cross bands keeps exactly the bands of its keep-sets |
      | `dirty_matches` (`:2074`), `own_matches` (`:2120`) | a dirty row and an own image counted by band |
-     | `facet_plan` validation (`crates/nexdb-txn/src/facets.rs:162`) | a band number above `len` is `InvalidQuery` |
+     | `facet_plan` validation (`crates/rizzdb-txn/src/facets.rs:162`) | a band number above `len` is `InvalidQuery` |
      | the recheck evaluation (`evaluate`/`meets`, `facets.rs:325`, `:506`) | a rechecked row whose raw value differs but band equals counts in its band |
      | the handover build (`IndexBuild`, `:1606`) | build equals the band oracle |
      | `IndexShared::default` (`:102`) | a column added with a default and banded gives short rows the default's band |
-     | `nexdb-query`'s caller evaluation (`Counter::fold`, `crates/nexdb-query/src/facets.rs:299`; the `Fetch` and `Scan` paths) | the three facet paths equal on band selections and counts |
+     | `rizzdb-query`'s caller evaluation (`Counter::fold`, `crates/rizzdb-query/src/facets.rs:299`; the `Fetch` and `Scan` paths) | the three facet paths equal on band selections and counts |
 2. **Multi-column indexes (ADR 0033 decisions 1–2).**
    - `IndexKind::Bitmap { columns: Vec<BitmapColumn> }` with 1–16 distinct, live, NOT NULL
      columns of a bitmap type. Each column appears at most once per index (L5's rule; the crash
@@ -128,14 +128,14 @@ reported only.
    - `MANIFEST_V5_MAGIC`, WAL `SEGMENT_FORMAT = 6` and record payload `FORMAT_VERSION = 5`, with
      the index file's magic `NXIDX\0\0\x02`. A v4 manifest or a format-5 segment is refused with
      `Unsupported` at open, and nothing is deleted (format-gate tests, as Phase 23 item 1;
-     `FORMAT_5` joins the old-format list in `crates/nexdb-log/src/wal.rs:112`).
+     `FORMAT_5` joins the old-format list in `crates/rizzdb-log/src/wal.rs:112`).
    - **A version-1 index file under a v5 manifest** (review round 1 M1) cannot be written by
      this generation, so it is a derived file failing its checks: X1 `CheckpointCorrupted`, and
      the index is rebuilt by the handover (Phase 14 invariant P3), not `Unsupported`. Test: plant
      a v1 file under a v5 manifest; the open succeeds, reports the rebuild and gives equal counts.
    - **Newer formats** (review round 1 L1): a v6 manifest, a format-7 segment and payload format
      6 are refused with `Unsupported` (tests). A segment counts as a newer format only when its
-     28-byte header (`HEADER_LEN`, `crates/nexdb-log/src/wal.rs:44`) has a valid header CRC under
+     28-byte header (`HEADER_LEN`, `crates/rizzdb-log/src/wal.rs:44`) has a valid header CRC under
      the format-6 layout and its format byte is above 6. Any other header keeps today's torn/junk
      handling (`torn_header`, `:351`; review round 2 M1). Test: a torn last segment whose format
      byte is high and whose header CRC is invalid is handled as torn, not refused. Decision D2 means no downgrade: a Phase 24 binary
@@ -157,9 +157,9 @@ reported only.
      entry, which never logs, builds one. From item 5 until item 6, such an index is logged but
      unpersisted (review round 1 M4). No index file is written, and the checkpoint records the
      index in the manifest as the existing kind 4 `rebuild-required` entry
-     (`crates/nexdb-log/src/manifest.rs:49`, `DerivedState::RebuildRequired`, `:462`). That entry
+     (`crates/rizzdb-log/src/manifest.rs:49`, `DerivedState::RebuildRequired`, `:462`). That entry
      holds no WAL and makes recovery rebuild the index through the handover. **The decision
-     input** (review round 2 M2): the capture's `Inputs` (`crates/nexdb-txn/src/persist.rs`) gain
+     input** (review round 2 M2): the capture's `Inputs` (`crates/rizzdb-txn/src/persist.rs`) gain
      `persistable: bool`, false for a multi-column or banded definition until item 6, and
      `decide_capture` (`:201`) returns `RebuildRequired` whenever it is false, for regular and
      help checkpoints alike, before `decide`'s rows. Test: create a multi-column index, commit,
@@ -178,7 +178,7 @@ reported only.
      decision 12), in pre and post alike, so the selection removes rows. Post (item 10)
      has one index `products_facets` over brand, category, color, size, material, `price` banded
      at `price_band`'s nine bounds as `Decimal` values at `money_type()`'s scale
-     (`Decimal(14, 2)`, `crates/nexdb-bench/src/eshop.rs:226`: 10.00, 20.00, …, 500.00; review
+     (`Decimal(14, 2)`, `crates/rizzdb-bench/src/eshop.rs:226`: 10.00, 20.00, …, 500.00; review
      round 1 M6) and `stock` banded at `[1]`. It drops the derived columns
      `price_band` and `stock_band` from `products`, so the writers patch `price` or `stock` only.
      The facet asserts `FacetPath::Bitmap`.
@@ -232,7 +232,7 @@ reported only.
      index nodes and containers per commit, and the closed-loop per-operation dirty inserts.
 6. **`facet-sel`, reused** (V3 rule on positions; exit 3's sweep from Phase 24).
    - **Harness fix in item 0, before the pre runs** (Phase 24 results, "Measurement note";
-     retro): `SelQuery::run` (`crates/nexdb-bench/src/experiments.rs:3700`) times
+     retro): `SelQuery::run` (`crates/rizzdb-bench/src/experiments.rs:3700`) times
      `execute_traced` only. `ResultSet::to_rows` and the result check move outside the timed
      pass. Pre and post then time the same thing, so absolute figures compare again (not with
      Phase 24's post runs).
@@ -248,7 +248,7 @@ reported only.
      indexes; with it, that positions do not slow the bitmap paths. The projection table is
      reported.
 7. **Correctness:**
-   - the full definition of done, including loom and `NEXDB_LSM_TINY`;
+   - the full definition of done, including loom and `RIZZDB_LSM_TINY`;
    - **model differential:** the model's `lines` table gains a NOT NULL `Timestamp` column
      `placed` (review round 1 L4; `at` is nullable). The table also gains a facet index over
      `sku`, `qty` banded (`Int64`), `price` banded (`Decimal(12,2)`), `day` banded (`Date`) and
@@ -258,7 +258,7 @@ reported only.
      and dropped by history ops (`CreateFacet`, `DropFacet`), next to the existing single-column
      `lines(sku)` and `lines(day)`. `FacetCounts` and `BitmapQuery` ops address positions. The
      model computes bands from its own rows with its own bound search. All three storages, and
-     `NEXDB_LSM_TINY`;
+     `RIZZDB_LSM_TINY`;
    - **crash loop:** in item 6 (review round 1 H3), the side table gains an `Int64` column `w`,
      and `side_v` becomes a two-position index `(v, w banded at [3, 10])`. After every recovery,
      the loaded-equals-fresh-build check runs **per position**: the recovered writer's bitmaps,
@@ -323,22 +323,22 @@ harness fix and multi-column variant; the model, crash-loop and loom extensions.
 
 | Today | Phase 24b | Notes |
 | --- | --- | --- |
-| `IndexKind::Bitmap { column }` (`crates/nexdb-core/src/schema.rs:419`) | `IndexKind::Bitmap { columns: Vec<BitmapColumn> }`; `BitmapColumn { column, bands: Option<Bands> }`; `Bands` with `band_of` | About 20 match sites across five crates, which is mechanical |
-| `put_index_def` / `get_index_def` (`crates/nexdb-log/src/codec.rs:592`) | kind 1 with positions and bands; payload v5 | Exit 4 |
+| `IndexKind::Bitmap { column }` (`crates/rizzdb-core/src/schema.rs:419`) | `IndexKind::Bitmap { columns: Vec<BitmapColumn> }`; `BitmapColumn { column, bands: Option<Bands> }`; `Bands` with `band_of` | About 20 match sites across five crates, which is mechanical |
+| `put_index_def` / `get_index_def` (`crates/rizzdb-log/src/codec.rs:592`) | kind 1 with positions and bands; payload v5 | Exit 4 |
 | `IndexRoot { bitmaps, dirty, dirty_by_ts, lower, rows }` (`index.rs:55`) | `IndexRoot { positions: Arc<[PositionRoot]>, lower, rows }`; `PositionRoot` is today's `bitmaps`, `dirty` and `dirty_by_ts` | One root cell, one capture |
 | `IndexWriter { column, codes, latest, dirty_since, dirty_values, bits, expected_bits }` (`index.rs:477`) | the same fields per position in `PositionState`; the writer holds `Vec<PositionState>` plus the shared root and lifecycle | `apply_mutation` (`:677`), `unchanged` (`:957`), `names_column` (`:983`) loop over positions |
 | `IndexShared::default: Value` (`:102`), `dirty_inserts`, `unchanged_skips` | per position: the default's band or value, and the counters | Measurement |
 | Prune by index (`prune_index`, `:1721`; `PruneCursor`, `:547`) | prune by `(index, position)`; the cursor carries the position | One install publishes the one root |
 | `index_file.rs` header (`:8–16`) | body v2 per position; rule X11; magic `NXIDX\0\0\x02` | Exit 4 |
-| `FacetSelect { index, values }` (`crates/nexdb-txn/src/facets.rs:27`), `counts: Vec<IndexId>` | `FacetSelect { index, position, values }`; `counts: Vec<IndexColumn>` | Captures keyed by index (`cardinality`, `:775`, keyed by position) |
+| `FacetSelect { index, values }` (`crates/rizzdb-txn/src/facets.rs:27`), `counts: Vec<IndexId>` | `FacetSelect { index, position, values }`; `counts: Vec<IndexColumn>` | Captures keyed by index (`cardinality`, `:775`, keyed by position) |
 | `plan.rs:273`: the lowest-id bitmap index on a column | the lowest `(index, position)`, unbanded | Banded positions never answer raw predicates |
-| `nexdb_query::FacetQuery` (`crates/nexdb-query/src/facets.rs:38`) | plus `select_bands`, `count_bands`; `Fetch` and `Scan` evaluate bands | Exit 3 |
-| E-shop: six `create_index` calls (`crates/nexdb-bench/src/eshop.rs:550–562`); `price_band` patched by `price_stock` (`:719–722`) | item 0: plus `stock_band` and `f_stock_band`; item 10: one `products_facets`, derived columns gone | Exit 5 |
-| `drop_column` refuses an indexed column (`crates/nexdb-txn/src/ddl.rs:327–339`) | any position counts as indexed | Unchanged in kind |
+| `rizzdb_query::FacetQuery` (`crates/rizzdb-query/src/facets.rs:38`) | plus `select_bands`, `count_bands`; `Fetch` and `Scan` evaluate bands | Exit 3 |
+| E-shop: six `create_index` calls (`crates/rizzdb-bench/src/eshop.rs:550–562`); `price_band` patched by `price_stock` (`:719–722`) | item 0: plus `stock_band` and `f_stock_band`; item 10: one `products_facets`, derived columns gone | Exit 5 |
+| `drop_column` refuses an indexed column (`crates/rizzdb-txn/src/ddl.rs:327–339`) | any position counts as indexed | Unchanged in kind |
 
 ### Types and interfaces
 
-#### Core (`crates/nexdb-core`)
+#### Core (`crates/rizzdb-core`)
 
 ```rust
 /// Most columns of a bitmap index (ADR 0033 decision 1).
@@ -375,7 +375,7 @@ pub enum IndexKind {
 `IndexDef::bitmap(column)` builds today's one-column form, so tests and callers that build a
 one-column index change in one place.
 
-#### Engine and transaction API (`crates/nexdb-txn`)
+#### Engine and transaction API (`crates/rizzdb-txn`)
 
 ```rust
 impl Engine {
@@ -413,7 +413,7 @@ position's band count, is `InvalidQuery`. Two selections on one position are `In
 so is a request that names one table column through two positions. In that last case two
 positions bear on one column, as Phase 24's rule for two indexes on one column.
 
-#### Query layer (`crates/nexdb-query`)
+#### Query layer (`crates/rizzdb-query`)
 
 ```rust
 impl FacetQuery {
@@ -434,10 +434,10 @@ bands with the definition's `Bands::band_of`.
 ### Data formats
 
 One format generation, gated as in Phases 22 and 23: `MANIFEST_V5_MAGIC`
-(`crates/nexdb-log/src/manifest.rs:32` is V4), WAL `SEGMENT_FORMAT = 6`
-(`crates/nexdb-log/src/wal.rs:26`), payload `FORMAT_VERSION = 5`
-(`crates/nexdb-log/src/codec.rs:19`), index file magic `NXIDX\0\0\x02`
-(`crates/nexdb-log/src/files.rs:80`). The previous generation is refused with `Unsupported`, and
+(`crates/rizzdb-log/src/manifest.rs:32` is V4), WAL `SEGMENT_FORMAT = 6`
+(`crates/rizzdb-log/src/wal.rs:26`), payload `FORMAT_VERSION = 5`
+(`crates/rizzdb-log/src/codec.rs:19`), index file magic `NXIDX\0\0\x02`
+(`crates/rizzdb-log/src/files.rs:80`). The previous generation is refused with `Unsupported`, and
 nothing is deleted.
 
 - **`CreateIndex`, kind 1:** `count u8` (1–16), then per position `column u16 | band_count u8
@@ -553,9 +553,9 @@ reads `q` exactly from the old root or gets `NotCovered` from the new one (revie
     index);
   - **the `facet-sel` harness fix** (exit 6), and the `--multi` flag (pre: refused, because the
     pre code has no multi-column index; the suite adds the `--multi` run only from
-    `p24b-post-1`, through `NEXDB_FACET_SEL_MULTI=1`);
+    `p24b-post-1`, through `RIZZDB_FACET_SEL_MULTI=1`);
   - the suite stays `facets` (`scripts/bench/gce-startup.sh:88`). With
-    `NEXDB_FACET_SEL_MULTI=1`, a sixth command runs `facet-sel --multi` into
+    `RIZZDB_FACET_SEL_MULTI=1`, a sixth command runs `facet-sel --multi` into
     `facet-sel-multi.txt` after the unchanged `facet-sel`.
 - **Runs:** `p24b-pre-1..3` at item 0's commit, with Phase 24b's workload (out-of-stock
   products, stock band, in-stock selection), and `p24b-post-1..3` at item 10's commit. Gated
@@ -635,17 +635,17 @@ Each exit's tests are listed with the item that adds them. **Oracles are indepen
 implementation:** the scan oracles and the model compute bands with their own bound search, and
 disjunctive counts with their own loops. The golden bytes are written by hand.
 
-- **Core** (`nexdb-core`, exit 1): `Bands::new` validation (empty, 256 bounds, unordered, equal,
+- **Core** (`rizzdb-core`, exit 1): `Bands::new` validation (empty, 256 bounds, unordered, equal,
   wrong type, `Float64`, `Text`, a `Decimal` bound of the wrong scale, one beyond the column's
   precision); `band_of` at, below and above every bound for each type
   (proptest against a linear search); `IndexDef` validation (0 or 17 columns, a duplicate, a
   nullable or dropped column, a banded `Text`).
-- **Codec and formats** (`nexdb-log`, exit 4): golden bytes of kind 1 with one, seven and banded
+- **Codec and formats** (`rizzdb-log`, exit 4): golden bytes of kind 1 with one, seven and banded
   positions; the decoder refusing a count of 0, 17 or an unknown band tag; format-gate tests
   for the v4 manifest and the format-5 segment (refused, nothing deleted); a v1 index file
   under a v5 manifest (X1, rebuilt); newer formats refused; catalog replay of a logged
   `CreateIndex` with bad bands (a corruption error).
-- **Writer** (`crates/nexdb-txn/src/index.rs` tests, exits 1–2): the dirty-on-change model per
+- **Writer** (`crates/rizzdb-txn/src/index.rs` tests, exits 1–2): the dirty-on-change model per
   position and by band (proptest, three storages); `check_rules` per position after every
   commit; one apply per commit; the per-position patch rule (a stock patch on a price-dirty row
   leaves `D_price` and `dirty_since` unchanged, live and in replay); the M5 site table's tests;
@@ -654,14 +654,14 @@ disjunctive counts with their own loops. The golden bytes are written by hand.
 - **Index file** (`index_file_tests.rs`, exit 4): a one-position v2 file round-trips (item 2);
   a seven-position banded file round-trips (item 6); the loaded writer settles to a fresh build;
   one corruption test per rule X1–X11, including the footer sum and the banded X5 and X6.
-- **Engine, per storage** (`crates/nexdb-txn/tests/facets.rs`, exit 3): the filtered-count
+- **Engine, per storage** (`crates/rizzdb-txn/tests/facets.rs`, exit 3): the filtered-count
   property test over positions of one and two indexes with own writes, against the scan oracle;
   rows-fetched counter cases (a price crossing dirties only the price position);
   `facet_root_captures` equal to 1 for a seven-position request; errors; reopen with a v2 file;
   the persistence-order tests (refused before append; logged and unpersisted, kind 4 across a
   checkpoint and a reopen, rebuilt at open);
   the cross-check against single-column indexes over derived columns (exit 7).
-- **Query** (`nexdb-query`, exit 3): resolution to the lowest unbanded `(index, position)`; a
+- **Query** (`rizzdb-query`, exit 3): resolution to the lowest unbanded `(index, position)`; a
   banded position never answering a raw predicate; `select_bands` and `count_bands` on the three
   paths equal (property test, filters on counted columns included); `FacetCounts::bands`;
   `explain` and `explain_facets` goldens with positions, a non-first position included; Q1–Q3
@@ -670,7 +670,7 @@ disjunctive counts with their own loops. The golden bytes are written by hand.
   `lines` facet index (`sku`, `qty` banded, `price` banded, `day` banded, `placed` banded); `FacetCounts` and
   `BitmapQuery` over positions; the coverage count requires each kind at least 5 times on the
   fixed seed set (Phase 24 item 1's deterministic count).
-- **Crash loop** (`crates/nexdb-bench/src/crash.rs`, exit 7): item 6 adds the two-position
+- **Crash loop** (`crates/rizzdb-bench/src/crash.rs`, exit 7): item 6 adds the two-position
   `side_v` with `w` banded and the per-position loaded-equals-fresh-build check after every
   recovery; item 9 adds the facet-count check; the campaign as exit 7.
 - **Loom** (exit 7): the two-position prune variant, with the reader between the old and the new
@@ -855,16 +855,16 @@ is at least as large, so the lower ratio is not assumed.
 Clarifications made during implementation (added by implementation commits).
 
 1. **Item 0.** One engine change, a measurement counter; the rest is bench code.
-   - **`IndexStats::facet_root_captures`** (Relaxed, `crates/nexdb-txn/src/index.rs`): counted
-     in `Txn::facet_sets` (`crates/nexdb-txn/src/facets.rs`), once per involved index and
+   - **`IndexStats::facet_root_captures`** (Relaxed, `crates/rizzdb-txn/src/index.rs`): counted
+     in `Txn::facet_sets` (`crates/rizzdb-txn/src/facets.rs`), once per involved index and
      call, after its capture. Every reader that builds facet sets counts:
      `facet_counts_filtered`, `bitmap_scan`, `facet_candidates` and their `try_` forms. The
      estimates' captures stay in `estimate_captures`, and `Txn::facet_counts` (the unfiltered
      single-index call) is not counted. Test: `bitmap_scans_and_candidates_equal_a_scan_oracle`
-     (`crates/nexdb-txn/tests/facets.rs`, three storages) checks two bitmap scans capture
+     (`crates/rizzdb-txn/tests/facets.rs`, three storages) checks two bitmap scans capture
      `2 ×` the distinct condition indexes and a facet request the distinct indexes of its
      filters, selections and counts.
-   - **E-shop pre shape** (`crates/nexdb-bench/src/eshop.rs`): `stock_band` (`Int64`) is
+   - **E-shop pre shape** (`crates/rizzdb-bench/src/eshop.rs`): `stock_band` (`Int64`) is
      appended after `attrs` as column 20, so `stock` stays column 8 and the other ids stay.
      It is the band of `stock` under `[1]` (`stock_band(stock) = stock ≥ 1`). Checkout and
      restock patch it with `stock`, always both slots, as `price_stock` always patches
@@ -926,8 +926,8 @@ Clarifications made during implementation (added by implementation commits).
        This is the share of products the selection keeps (cost model ≈ 0.9). It is not
        measured per query. **For item 10:** `f_stock_band` goes away, so post counts the
        stock position's bands with the same definition (band 1 over band 0 + band 1).
-   - **`facet-sel` harness fix** (exit 6, `crates/nexdb-bench/src/experiments.rs`):
-     `SelQuery::timed` times only `execute_traced` or `nexdb_query::facets` and returns the
+   - **`facet-sel` harness fix** (exit 6, `crates/rizzdb-bench/src/experiments.rs`):
+     `SelQuery::timed` times only `execute_traced` or `rizzdb_query::facets` and returns the
      elapsed time with the unconverted answer (`SelAnswer`). The timed and warm-up passes
      drop the answer without converting it. Review of item 0: each timed pass checks its
      answer's path after the elapsed time is recorded, outside the timed span (a forced path
@@ -938,15 +938,15 @@ Clarifications made during implementation (added by implementation commits).
      `facet_sel_completes_at_small_scale` checks the count is exactly three per point. The
      run prints a `facet-sel timing:` line naming what is timed and the variant.
    - **`--multi`:** `facet_sel(rows, iterations, seed, multi)` returns `Unsupported` for
-     `multi` before loading anything. `nexdb-experiment facet-sel --multi` prints the error
+     `multi` before loading anything. `rizzdb-experiment facet-sel --multi` prints the error
      and exits 2. Test `facet_sel_multi_is_refused_before_multi_column_indexes`. Item 10
      builds the three-position index.
    - **Suite `facets`** (`scripts/bench/gce-startup.sh`): unchanged five commands. With
-     `NEXDB_FACET_SEL_MULTI=1`, a sixth runs `facet-sel --rows 1000000 --iterations 5 --multi`
+     `RIZZDB_FACET_SEL_MULTI=1`, a sixth runs `facet-sel --rows 1000000 --iterations 5 --multi`
      into `facet-sel-multi.txt`. The gateway (`scripts/bench/gateway/main.py`) passes only
      the commit, suite, run, bucket and repository to the VM as metadata, no environment.
      **Decision A (coordinator):** a suite `facets-multi` is `suite_facets` with the
-     variable set inside the suite (`local NEXDB_FACET_SEL_MULTI=1`). The pre runs use
+     variable set inside the suite (`local RIZZDB_FACET_SEL_MULTI=1`). The pre runs use
      `facets` and the post runs `facets-multi`, with no gateway change. The paced overrides
      keep their defaults, pre and post. Dry runs of both suites checked.
    - **Developer-VM runs** (release build, 20 000 products, 10 s; not gated). Paced
@@ -958,13 +958,13 @@ Clarifications made during implementation (added by implementation commits).
      applies per commit. The cost model is for 200 000 products, where a restock rarely hits
      an out-of-stock product twice. `facet-sel --rows 100000 --iterations 2` completed.
 2. **Item 1.** Core types and the refusal; no format or behaviour change.
-   - **`nexdb_core::bands`** (new module): `Bands { bounds }` with `new(ty, bounds)`
+   - **`rizzdb_core::bands`** (new module): `Bands { bounds }` with `new(ty, bounds)`
      (`InvalidSchema` unless `ty` is bandable, 1–255 bounds, each `ty.admits(bound)`,
      strictly ascending), `bounds`, `len`, `is_empty`, `admits(ty)` (the same checks against
      a column type, for the catalog's check of a decoded definition), `band_of` and
      `band_value` (the band as the `Value::Int64` a position stores).
      `DataType::is_bandable` (in `types.rs`, the type-dispatch point) names the four types. `MAX_BAND_BOUNDS = 255`.
-   - **`nexdb_core::schema`:** `BitmapColumn { column, bands }` with `plain(column)` and
+   - **`rizzdb_core::schema`:** `BitmapColumn { column, bands }` with `plain(column)` and
      `code_of(v)` (the value, or its band), `MAX_BITMAP_COLUMNS = 16`, and
      `IndexKind::Bitmap { columns: Vec<BitmapColumn> }`. `IndexDef::bitmap` builds the
      one-position form. **Interface changes:** `IndexDef::columns()` returns `Vec<ColumnId>`
@@ -995,8 +995,8 @@ Clarifications made during implementation (added by implementation commits).
      become `columns: vec![BitmapColumn::plain(..)]`.
    - **Review of item 1:** the refusal test asserts the index name in quotes and "not
      supported yet". `IndexDef::ordered_columns()` borrows an ordered index's columns again
-     (`nexdb-query`'s plan no longer allocates through `columns()`). `Bands::decoded` stays
-     public (the codec is in `nexdb-log`) and is documented as unchecked. `band_of` saturates
+     (`rizzdb-query`'s plan no longer allocates through `columns()`). `Bands::decoded` stays
+     public (the codec is in `rizzdb-log`) and is documented as unchecked. `band_of` saturates
      at 255 instead of panicking, and `admits` refuses 300 or unordered decoded bounds
      (`bands::tests`); the catalog-replay corruption test (item 2) reaches `admits`. Nits:
      the `repeated` variable in `bitmap_index_rules`, no second sort in the proptest.
@@ -1032,7 +1032,7 @@ Clarifications made during implementation (added by implementation commits).
      bounds. A logged definition with several positions or bands cannot be written yet (the
      engine refuses it before the append), and this binary does not refuse one at open: item
      5 makes them loggable.
-   - **Index file v2** (`crates/nexdb-txn/src/index_file.rs`): magic `NXIDX\0\0\x02`; the
+   - **Index file v2** (`crates/rizzdb-txn/src/index_file.rs`): magic `NXIDX\0\0\x02`; the
      body of "Data formats" with `position_count = 1`; `IndexFileHeader::bands`. The decoder
      checks X3 (index, table, `schema_columns`) and X4, then **X11** (the position count
      equals the definition's and is 1, and the position's column, type and bands equal the
@@ -1064,7 +1064,7 @@ Clarifications made during implementation (added by implementation commits).
        the row store.
      - A logged bitmap `CreateIndex` of several positions is refused at open with
        `Unsupported` ("does not open indexes of several columns yet", until item 5) instead
-       of being opened with position 0 only. `nexdb_log::recovery::unopenable_index` checks
+       of being opened with position 0 only. `rizzdb_log::recovery::unopenable_index` checks
        the tail in replay (before the history takes the record) and the checkpoint's history
        in the engine's recovery (before the derived components load). Test
        `a_logged_bitmap_index_of_several_columns_is_refused_at_open` (`tests/recovery_v2.rs`):
@@ -1118,7 +1118,7 @@ Clarifications made during implementation (added by implementation commits).
      `check_superset` and `check_writer` in `index.rs`'s tests compare by `row_code`.
    - **Sites left to later items, as the work items order them:** the facet request's
      validation (`facet_plan`) and its rechecks (`evaluate`, `meets`) are item 7, and
-     `nexdb-query`'s caller evaluation (`Counter::fold`, `Fetch`, `Scan`) and the planner's
+     `rizzdb-query`'s caller evaluation (`Counter::fold`, `Fetch`, `Scan`) and the planner's
      resolution are item 8. Until then only the unlogged test entry creates a banded index,
      and no test reads one through those paths.
 5. **Item 4a.** The root holds positions; the writer and every reader use position 0.
@@ -1253,7 +1253,7 @@ Clarifications made during implementation (added by implementation commits).
      once). Projection `A ÷ 5 230 × 12 100` = **≈ 7 930**, below 14 500 (and `A` below
      ≈ 6 270): **the rule does not fire, and the full scope continues.** `A` lies below the
      expected 4 700–5 600. Two reasons, both to read against at the next checkpoints: exit
-     1's sites in `facets.rs` and `nexdb-query` and their tests come in items 7 and 8 as the
+     1's sites in `facets.rs` and `rizzdb-query` and their tests come in items 7 and 8 as the
      work items order them, and the review rounds of items 1–3 and 4a–4c, which Phase 24
      found to add the most lines, have not run yet.
 8. **Item 5.** Multi-column and banded indexes are logged, unpersisted, and rebuilt at open.
@@ -1268,7 +1268,7 @@ Clarifications made during implementation (added by implementation commits).
      help checkpoints. The manifest then holds the existing kind 4 entry, no `.idx` file is
      written, and recovery rebuilds the index through the handover ("rebuild-required").
    - **The transitional refusal at open is gone** (review of items 2–3, accepted as
-     transitional): `nexdb_log::recovery::unopenable_index`, its two call sites and its test
+     transitional): `rizzdb_log::recovery::unopenable_index`, its two call sites and its test
      `a_logged_bitmap_index_of_several_columns_is_refused_at_open` are removed; such an index
      now opens and is rebuilt.
    - **Tests:** `unpersistable_indexes_are_rebuild_required_at_every_checkpoint` (`index.rs`:
@@ -1307,7 +1307,7 @@ Clarifications made during implementation (added by implementation commits).
      loaded file by code. `WriterImage` and `IndexWriter::image_at` are compiled outside
      tests. `Engine::check_bitmap_index_fresh(i)` (`#[doc(hidden)]`) compares the attached
      writer with a fresh build at `visible_ts` at every position (bitmaps, D, latest codes).
-   - **Crash loop** (round 1 H3; `crates/nexdb-bench/src/crash.rs`): the side table is `(k,
+   - **Crash loop** (round 1 H3; `crates/rizzdb-bench/src/crash.rs`): the side table is `(k,
      v, w)` with `w = k mod 13`, and `side_v` is `(v, w banded at [3, 10])`. After every
      recovery, `check_side_tables` runs `check_bitmap_index_fresh` on `side_v`
      (loaded-equals-fresh-build per position) before its lookups and filtered counts. The
@@ -1326,7 +1326,7 @@ Clarifications made during implementation (added by implementation commits).
      rule lifted: a regular and a flushing checkpoint persist both indexes with rows of D at
      both positions; a help checkpoint writes no file; a crash reopen loads both without a
      rebuild, replays the tail, and equals the row store at every position).
-   - **Campaign** (local, `release-checked`, `nexdb-experiment crash --rows 300 --iterations
+   - **Campaign** (local, `release-checked`, `rizzdb-experiment crash --rows 300 --iterations
      2`): seeds 1000–1099 per storage (reference, LSM, column-primary), `--async-percent 0`
      and `50`: **600 runs, 0 failures**. Each recovery checks `side_v` against a fresh build
      at both positions; for example, seed 1000 loads persisted representations in both
@@ -1374,12 +1374,12 @@ Clarifications made during implementation (added by implementation commits).
        changes, `differential::ordered_index_histories_match_the_model_on_every_storage`:
        its coverage assertion (every kind at least 5 times over random seeds) saw
        `(Column, "index key conflict")` 3 times. The rerun passed (1 127 tests), as did
-       the `NEXDB_LSM_TINY` run of the same suite; the assertion is left as it is.
-10. **Item 7.** Reads over positions (`crates/nexdb-txn/src/facets.rs`).
+       the `RIZZDB_LSM_TINY` run of the same suite; the assertion is left as it is.
+10. **Item 7.** Reads over positions (`crates/rizzdb-txn/src/facets.rs`).
     - **Types:** `IndexColumn { index, position: u8 }` (exported, with `From<IndexId>` for
       position 0), `FacetSelect { index, position, values }` (`FacetSelect::new`, `at()`),
       `FacetRequest::counts: Vec<IndexColumn>` and `FacetCounts::bands: Vec<Option<Bands>>`
-      (one per counted position, request order). The call sites in `nexdb-query`, the bench
+      (one per counted position, request order). The call sites in `rizzdb-query`, the bench
       and the tests address position 0 (mechanical); item 8 resolves positions in the query
       layer.
     - **Plan:** `facet_plan` records every involved position's `BitmapColumn`. Errors
@@ -1398,7 +1398,7 @@ Clarifications made during implementation (added by implementation commits).
     - The one-index reads (`index_lookup`, `index_scan`, `facet_counts`) keep their Phase 24
       signatures and read position 0 (spec "Types and interfaces"); `Engine::index_dirty_len`
       reports position 0's D (documented).
-    - **Tests** (`crates/nexdb-txn/tests/facet_positions.rs`, three storages):
+    - **Tests** (`crates/rizzdb-txn/tests/facet_positions.rs`, three storages):
       `reads_over_positions_equal_a_band_oracle` (random histories with band-crossing and
       in-band patches, GC and maintenance, pinned, current and own-write snapshots; random
       requests over five positions of two indexes, three of them banded; counts, `matched`
@@ -1410,11 +1410,11 @@ Clarifications made during implementation (added by implementation commits).
       `seven_positions_are_one_capture`; `invalid_position_requests_are_refused`.
     - **Coverage flake** (review of items 5–6, DoD finding):
       `differential::ordered_index_histories_match_the_model_on_every_storage` runs a fixed
-      seed set (`fixed_seeds(300, 0x24b)` per storage; `NEXDB_SEED` runs only that seed,
+      seed set (`fixed_seeds(300, 0x24b)` per storage; `RIZZDB_SEED` runs only that seed,
       without the coverage assertion). Its smallest count is 15 (`"index key conflict"` on
       each storage), so the ≥ 5 assertion holds on every run. The test no longer draws random
       seeds; the other differential tests still do.
-11. **Item 8.** The query layer over positions and bands (`crates/nexdb-query`).
+11. **Item 8.** The query layer over positions and bands (`crates/rizzdb-query`).
     - **Resolution** (`plan.rs`): `bitmap_index_on` returns the lowest `(index id, position)`
       that holds the column **unbanded** (`position_on(indexes, c, banded)`), so a banded
       position never answers a raw predicate. `Scan::Bitmap::conds` is
@@ -1439,7 +1439,7 @@ Clarifications made during implementation (added by implementation commits).
       writes `column bands` for a band count and a band selection, and adds a `Positions`
       line (the selections' then the counts' positions) on the `Bitmap` and `Fetch` paths
       when one of them is not a one-column unbanded index.
-    - **Tests** (`crates/nexdb-query/tests/facet_bands.rs`):
+    - **Tests** (`crates/rizzdb-query/tests/facet_bands.rs`):
       `band_queries_equal_the_oracle_on_every_path` (three storages; indexes `f = [a, price
       banded, stock banded]`, `g = [e, cat]`, `cat_i`, `price_i`; random raw filters on every
       column, including the band-counted ones, random value and band selections and counts,
@@ -1462,7 +1462,7 @@ Clarifications made during implementation (added by implementation commits).
       storage, checked against the model and not counted.
     - **DoD** (items 7 and 8 together): the first `cargo nextest run --workspace` failed only
       the load-sensitive `projection::tests::swaps_install_under_saturation`; the rerun
-      passed (1 145 tests), as did every other step, `NEXDB_LSM_TINY` included. The crash
+      passed (1 145 tests), as did every other step, `RIZZDB_LSM_TINY` included. The crash
       loop's workload is unchanged (its facet request only gained `position: 0`), so no
       campaign was run.
 12. **Item 9.** The model's `lines` facet index, the crash loop's band counts, the cross-check.
@@ -1479,7 +1479,7 @@ Clarifications made during implementation (added by implementation commits).
       `UnknownIndex` when the snapshot's catalog predates the latest facet index, and
       `NotCovered` once that index is dropped (`ModelTxn::facet_check`). While the index is
       live, half of the generated `lines` facet ops address it; after a drop, a tenth do.
-    - **Engine target** (`crates/nexdb-txn/tests/common/mod.rs`): `create_facet` builds the
+    - **Engine target** (`crates/rizzdb-txn/tests/common/mod.rs`): `create_facet` builds the
       index from `facet_bounds` with `create_bitmap_index` and waits for it; `drop_facet`
       drops it. Requests address `(index, p)` (`facet_at`); a live index that does not cover
       an old snapshot falls back to the scan, as for the single-column indexes.
@@ -1496,7 +1496,7 @@ Clarifications made during implementation (added by implementation commits).
       counts with the check's own bound search, and `bands` holds `[3, 10]`. Its generator
       is seeded from the recovered timestamp, so the workload is unchanged (seed 31:
       4 446 commits, 395 side updates, as before) and the pins hold.
-    - **Cross-check** (`crates/nexdb-txn/tests/facet_cross_check.rs`, three storages): a
+    - **Cross-check** (`crates/rizzdb-txn/tests/facet_cross_check.rs`, three storages): a
       seven-position index (brand, category, color, size, material, `price` `Decimal(14, 2)`
       banded at six bounds, `stock` banded at `[1]`) and seven single-column indexes over
       client-maintained `price_band` and `stock_band`. After every commit of a random history
@@ -1515,7 +1515,7 @@ Clarifications made during implementation (added by implementation commits).
       runs its D and count checks right after complete GC prunes, half of them with the
       pinned and an older snapshot kept (the horizon stays below them), the older snapshot
       also read across commits (L2).
-13. **Item 10.** The e-shop's post shape (`crates/nexdb-bench/src/eshop.rs`).
+13. **Item 10.** The e-shop's post shape (`crates/rizzdb-bench/src/eshop.rs`).
     - **Schema:** `products` drops `price_band` and `stock_band`; `stock` moves from slot 8
       to 7 and every later column down by one (`p::STOCK = 7`). One index
       `products_facets` (`create_bitmap_index`, one build scan): brand, category, color, size,
@@ -1565,7 +1565,7 @@ Clarifications made during implementation (added by implementation commits).
       on bounds and one cent below (50.00 and 49.99, 10.00 and 9.99, 500.00 and 499.99) and
       stocks 0, 1, 2, with the counts written out; the stock bound `[2]` and `money(c + 1)`
       bound mutants fail (L4). The patch-size test pins the price patch at 37 bytes (L5).
-    - **DoD** (items 9 and 10 together): every step passed on the first run, `NEXDB_LSM_TINY`
+    - **DoD** (items 9 and 10 together): every step passed on the first run, `RIZZDB_LSM_TINY`
       included (nextest 920 s, tiny 876 s).
 14. **Item 11.** The measurement ([results](../experiments/phase-24b-results.md)).
     - **Runs:** `p24b-pre-1..3` (suite `facets`, `4e9fcd7`) and `p24b-post-1..3` (suite
@@ -1600,7 +1600,7 @@ Clarifications made during implementation (added by implementation commits).
 | 4 Format generation | Met: the v5 manifest, format-6 segments, payload 5 and index file v2 with rules X1–X11, the format gates, the v1-file rebuild, multi-position and banded index files persisted and loaded (items 2, 5, 6, notes 3, 8, 9). |
 | 5 E-shop | Met except the paced `facet_global` p50 (1.135 × pre, gate ≤ 1.1 ×), recorded as missed. Every deterministic line met in every post run ([results](../experiments/phase-24b-results.md#the-e-shop-exit-5)). |
 | 6 `facet-sel` | The automatic-choice gate and the forced counts gate met in every run of both variants; the forced lookup gate met with `--multi` and at every point without it except the row table at 1 % (1.196 ×), recorded as missed. |
-| 7 Correctness | Met: the full DoD with loom and `NEXDB_LSM_TINY` at the measured commit, the model differential with the `lines` facet index, the crash-loop campaigns (600 and 1 200 runs, no failure), the loom two-position prune variant, the cross-check (items 6, 9, notes 9, 12). |
+| 7 Correctness | Met: the full DoD with loom and `RIZZDB_LSM_TINY` at the measured commit, the model differential with the `lines` facet index, the crash-loop campaigns (600 and 1 200 runs, no failure), the loom two-position prune variant, the cross-check (items 6, 9, notes 9, 12). |
 | 8 No regression | Met: every `lsm-reads` gate, the commit p50 (0.993 ×), `explain` of Q1–Q3 unchanged. |
 
 ## Review log
@@ -1618,7 +1618,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review round 1 (M6, medium) | Decimal bounds could have the wrong scale; bad logged definitions were unhandled | `Bands::new` requires `ty.admits(bound)`; wrong-scale and out-of-precision tests; catalog replay of a bad logged `CreateIndex` is a corruption error; e-shop bounds are `Decimal(14, 2)` (exit 5, Types, Data formats) |
 | spec | agent review round 1 (M7, medium) | Post `facet-sel` with `--multi` only could not separate the refactor's cost from the positions' | Each post run also runs `facet-sel` without `--multi`, gated at 1.15 × pre; post run time 22–25 min, total ≈ $3.5, budget $4.0 (exit 6, Measurement) |
 | spec | agent review round 1 (M8, medium) | Item 4a and the last review round were too large | 4a split into 4a (root and positions) and 4b (writer apply and build), with the prune now 4c; rounds after 7–8 and 9–10 (Work items) |
-| spec | agent review round 1 (M9, medium) | The M5 site list was incomplete | Site table in exit 1, with `apply_mutation`, `unchanged`, `from_loaded`, the `facet_plan` validation, the `evaluate`/`meets` rechecks and `nexdb-query`'s `Counter::fold` added, a test each |
+| spec | agent review round 1 (M9, medium) | The M5 site list was incomplete | Site table in exit 1, with `apply_mutation`, `unchanged`, `from_loaded`, the `facet_plan` validation, the `evaluate`/`meets` rechecks and `rizzdb-query`'s `Counter::fold` added, a test each |
 | spec | agent review round 1 (L1, low) | Newer-format refusals and the old-format list | Newer-format refusal tests; `FORMAT_5` in the old-format list; D2 means no downgrade (exit 4) |
 | spec | agent review round 1 (L2, low) | After a cut, the multi-column test entry could leave CI | The test-only entry and items 4a–4c's tests stay in CI (Test plan, decision 10) |
 | spec | agent review round 1 (L3, low) | Post's crossings should be reported next to pre's | Reported per operation against `f_price_band` and `f_stock_band` (exit 5) |

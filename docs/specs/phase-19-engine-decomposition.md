@@ -39,7 +39,7 @@ Make the engine smaller and easier to change before the commit-path and read-pat
      row 7).
    - **`MirroredDurable` and the full-state writer path it uses** (`Checkpointer::write`,
      `write_with`, `write_from`, `write_from_with`, `StateSource`, `FullStateFiles`,
-     `ComponentFileWriters`, `recover_full_state`). They move into `nexdb-log`'s `testing`
+     `ComponentFileWriters`, `recover_full_state`). They move into `rizzdb-log`'s `testing`
      module (`#[doc(hidden)]`). They drive the log crate's own recovery tests (`crash.rs`
      loops, `recovery.rs`, `recovery_v2.rs`), which cover behaviors no engine test covers:
      `ManifestMissing`, replay gaps, the lease and cleanup cases, multi-cycle crashes with
@@ -48,7 +48,7 @@ Make the engine smaller and easier to change before the commit-path and read-pat
      switch, which the refusal tests need.
    - **`SystemEntry.file` and `FullStateEntry.file` stay `Option`:** no manifest format change.
 
-3. **`lib.rs` split.** `crates/nexdb-txn/src/lib.rs` keeps the crate docs, module list and
+3. **`lib.rs` split.** `crates/rizzdb-txn/src/lib.rs` keeps the crate docs, module list and
    re-exports, `Engine`, `EngineInner` (struct and construction) and the commit-section types.
    Its non-test code ends at ≤ 1 200 lines (`lib.rs`'s tests move to `lib_tests.rs`, as
    `index_file_tests.rs` already does). The rest moves, unchanged, into modules by concern:
@@ -74,14 +74,14 @@ Make the engine smaller and easier to change before the commit-path and read-pat
    - **Defaults:** `TestHooks::default` is hand-written and keeps today's values (`WORK_BOUND`,
      `PRUNE_BATCH`, `u32::MAX - 1`, `load_representations = true`).
    - **Visibility:** `TestHooks` is `#[doc(hidden)] pub`, not
-     `#[cfg(any(test, feature = "testing"))]` as the plan says. `nexdb-bench` sets `work_batch`
+     `#[cfg(any(test, feature = "testing"))]` as the plan says. `rizzdb-bench` sets `work_batch`
      and `load_representations` for measurements, and a feature flag would complicate every
      consumer (decision log row 9).
 5. **No behavior change.**
    - The full definition of done passes.
    - `cargo nextest list --workspace` before and after differs only by the deleted
      format-1/P0 tests and the new refusal tests, each listed in the implementation notes.
-   - `nexdb-experiment latency --seconds 30 --storage lsm`, three runs each at Phase 18's last
+   - `rizzdb-experiment latency --seconds 30 --storage lsm`, three runs each at Phase 18's last
      commit and at Phase 19's, on the same machine: the median `commit()` p50 differs by
      ≤ 10 %.
 
@@ -100,7 +100,7 @@ Make the engine smaller and easier to change before the commit-path and read-pat
 ### Removal order
 
 1. **Move the test support.** `MirroredDurable` and the full-state writer path move to
-   `nexdb-log::testing`.
+   `rizzdb-log::testing`.
 2. **Remove format 1.** In `codec.rs` and `wal.rs`:
    - a genuine format-1 header decodes to `Unsupported`;
    - the disguised-header rule (`wal.rs` `disguised_format_2`) is unchanged.
@@ -110,8 +110,8 @@ Make the engine smaller and easier to change before the commit-path and read-pat
 3. **Clean up the engine.** `recovery.rs` and `lib.rs` lose the `legacy` rows parameter, the
    upgrading lease bypass and the re-persist trigger.
 4. **Tests.** Deleted:
-   - the P0 upgrade tests in `nexdb-txn` `tests/recovery_v2.rs`;
-   - the upgrade cases in `nexdb-log`;
+   - the P0 upgrade tests in `rizzdb-txn` `tests/recovery_v2.rs`;
+   - the upgrade cases in `rizzdb-log`;
    - the upgrade unit test in `wal.rs`.
 
    New refusal tests, using the kept fixtures: `open` and `create` on a P0 checkpoint, on a v1
@@ -137,7 +137,7 @@ Make the engine smaller and easier to change before the commit-path and read-pat
 
 ## Test plan
 
-- **Definition of done.** The full DoD, including loom and `NEXDB_LSM_TINY`.
+- **Definition of done.** The full DoD, including loom and `RIZZDB_LSM_TINY`.
 - **New refusal test.** Format 1 and P0 inputs are refused with `Unsupported`.
 - **Inventory.** The implementation notes list the deleted tests, each with the legacy feature
   it tested.
@@ -184,7 +184,7 @@ None.
 5. **`AnyManifest`** keeps its one variant `V2` (exit 1 as written); the `let … else` patterns
    on it became irrefutable and were simplified.
 6. **Test support.** The full-state writer path and `MirroredDurable` live in
-   `nexdb-log/src/testing/full_state.rs`, re-exported from `testing`; the moved items are
+   `rizzdb-log/src/testing/full_state.rs`, re-exported from `testing`; the moved items are
    `#[doc(hidden)]` (the `testing` module itself stays documented). `Checkpointer` gained
    `pub(crate)` accessors `vfs()` and `probe()` for the moved `impl` block, and
    `Durable::append_validated` became `pub(crate)`. `DurableState::encode`/`decode` stay (the
@@ -214,7 +214,7 @@ None.
    there (all are pure config constructors).
 3. Doc references `EngineConfig::<hook>` became `TestHooks::<hook>`.
 4. Pre-existing, not changed by this phase: seed 17857026862760873245 of
-   `nexdb-txn::differential representations_load_after_crash` runs about 11 minutes (a
+   `rizzdb-txn::differential representations_load_after_crash` runs about 11 minutes (a
    commit after the simulated halt waits in LSM write admission in slices until storage
    progresses) and is killed by nextest's slow-test termination in a full run. It behaves the
    same at `c8873ea` (passes after 660 s).
@@ -260,8 +260,8 @@ None.
 ### Item 4 (verification)
 
 1. **Definition of done** at `d51fd42`: `fmt`, `clippy -D warnings`, `check-disallowed`,
-   `nextest` (836 passed, 1 skipped), doctests, loom (`nexdb-txn`, `nexdb-column`,
-   `nexdb-lsm`: 32 passed), `cargo doc -D warnings` and `NEXDB_LSM_TINY=1 nextest` (836
+   `nextest` (836 passed, 1 skipped), doctests, loom (`rizzdb-txn`, `rizzdb-column`,
+   `rizzdb-lsm`: 32 passed), `cargo doc -D warnings` and `RIZZDB_LSM_TINY=1 nextest` (836
    passed) all pass.
 2. **`cargo nextest list --workspace`**, `c8873ea` (840 tests) against `d51fd42` (836): only
    these differ; the list is unchanged by items 2 and 3.
@@ -270,21 +270,21 @@ None.
 
    | Test | Legacy feature |
    | --- | --- |
-   | `nexdb-log checkpoint::v2_tests::upgrade_mode_writes_no_manifest_and_deletes_nothing_before_the_repersist` | `Checkpointer::upgrading` (unleased ids, no deletion before the re-persist) |
-   | `nexdb-log checkpoint::v2_tests::p0_checkpoints_load_and_corruption_is_detected` | the P0 checkpoint loader (`load_checkpoint`) |
-   | `nexdb-log wal::tests::p0_database_opens_and_continues_in_format_2` | replay of a WAL format 1 database and continuation in format 2 |
-   | `nexdb-log::recovery_v2 a_p0_database_is_upgraded` | the log-level upgrade (synthesized manifest, re-persist, P0 files deleted) |
-   | `nexdb-log::recovery_v2 upgrade_crash_at_every_operation` | crashes during the upgrading recovery |
-   | `nexdb-txn::recovery_v2 p0_databases_upgrade_through_the_engine` | the engine upgrade of both P0 shapes |
-   | `nexdb-txn::recovery_v2 p0_database_upgrades_and_mixes_with_new_tables` | an upgraded database with new tables beside the upgraded ones |
-   | `nexdb-txn::recovery_v2 upgrade_crash_at_every_operation_through_the_engine` | crashes during the engine's upgrading recovery |
+   | `rizzdb-log checkpoint::v2_tests::upgrade_mode_writes_no_manifest_and_deletes_nothing_before_the_repersist` | `Checkpointer::upgrading` (unleased ids, no deletion before the re-persist) |
+   | `rizzdb-log checkpoint::v2_tests::p0_checkpoints_load_and_corruption_is_detected` | the P0 checkpoint loader (`load_checkpoint`) |
+   | `rizzdb-log wal::tests::p0_database_opens_and_continues_in_format_2` | replay of a WAL format 1 database and continuation in format 2 |
+   | `rizzdb-log::recovery_v2 a_p0_database_is_upgraded` | the log-level upgrade (synthesized manifest, re-persist, P0 files deleted) |
+   | `rizzdb-log::recovery_v2 upgrade_crash_at_every_operation` | crashes during the upgrading recovery |
+   | `rizzdb-txn::recovery_v2 p0_databases_upgrade_through_the_engine` | the engine upgrade of both P0 shapes |
+   | `rizzdb-txn::recovery_v2 p0_database_upgrades_and_mixes_with_new_tables` | an upgraded database with new tables beside the upgraded ones |
+   | `rizzdb-txn::recovery_v2 upgrade_crash_at_every_operation_through_the_engine` | crashes during the engine's upgrading recovery |
 
    Added (refusal tests; each asserts that every file is still there, with its content):
-   `nexdb-log::recovery_v2 open_and_create_refuse_a_v1_manifest`,
-   `nexdb-log::recovery_v2 open_and_create_refuse_a_p0_checkpoint`,
-   `nexdb-log::recovery_v2 open_and_create_refuse_a_format_1_wal` and
-   `nexdb-txn::recovery_v2 p0_databases_are_refused_through_the_engine`.
-3. **Performance** (exit 5): `nexdb-experiment latency --seconds 30 --storage lsm`, three
+   `rizzdb-log::recovery_v2 open_and_create_refuse_a_v1_manifest`,
+   `rizzdb-log::recovery_v2 open_and_create_refuse_a_p0_checkpoint`,
+   `rizzdb-log::recovery_v2 open_and_create_refuse_a_format_1_wal` and
+   `rizzdb-txn::recovery_v2 p0_databases_are_refused_through_the_engine`.
+3. **Performance** (exit 5): `rizzdb-experiment latency --seconds 30 --storage lsm`, three
    runs each, one at a time with no build running, on the same host; `c8873ea` built in a
    separate worktree. `commit()` p50 (`single_row_commit`):
 

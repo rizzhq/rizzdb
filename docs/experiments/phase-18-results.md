@@ -85,11 +85,11 @@ Findings:
 
 ## Analytics comparison (`eshop-analytics`, 10 M lines)
 
-One run (`p18-analytics-1`), NVMe. NexDB: column-primary `order_lines`, compacted, caches
+One run (`p18-analytics-1`), NVMe. RizzDB: column-primary `order_lines`, compacted, caches
 dropped before the cold pass; one thread. DuckDB v1.1.3 CLI on the same CSV; warm figures are
 the median of three rounds.
 
-| Query | NexDB cold | NexDB warm | DuckDB 1 thread cold / warm | DuckDB 4 threads cold / warm | NexDB warm ÷ DuckDB 1 thread |
+| Query | RizzDB cold | RizzDB warm | DuckDB 1 thread cold / warm | DuckDB 4 threads cold / warm | RizzDB warm ÷ DuckDB 1 thread |
 | --- | --- | --- | --- | --- | --- |
 | Q1 revenue since day | 1.37 s | 1.33 s | 69 / 10 ms | 49 / 5 ms | 133× |
 | Q2 revenue by category | 1.89 s | 1.90 s | 62 / 36 ms | 29 / 17 ms | **53×** |
@@ -98,9 +98,9 @@ the median of three rounds.
 - **Results agree:** Q1–Q3 return 803158012856, 46731430514017 and 894962292227 in both
   engines. The run's `crosscheck.txt` misparsed DuckDB's box-drawn tables (fixed in
   `gce-startup.sh`); the values were compared from `duckdb.txt`.
-- **Load:** NexDB 879 s for 10 M lines through transactions (≈ 11 k lines/s) plus 10 s compact;
+- **Load:** RizzDB 879 s for 10 M lines through transactions (≈ 11 k lines/s) plus 10 s compact;
   peak RSS 2.3 GiB. DuckDB loads the CSV in a fraction of that (`duckdb.txt`).
-- **Cold ≈ warm** in NexDB: the scan is CPU-bound (row-at-a-time decode and aggregation), not
+- **Cold ≈ warm** in RizzDB: the scan is CPU-bound (row-at-a-time decode and aggregation), not
   I/O-bound. DuckDB's vectorized, compressed scan is 50–130× faster on one thread.
 - Criterion 4 (≤ 3×) is a factor of ~20 away. Phase 25 (column format v2, vectorized scan) is
   where it is decided. The target stays as set: revising it now, after seeing the gap, would

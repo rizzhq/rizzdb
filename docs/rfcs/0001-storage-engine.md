@@ -229,7 +229,7 @@ trait Authority: Send + Sync {
 ### 8.2 Row-primary store: LSM (decided, question 1)
 
 **Decision (user, 2026-11-02):** the paged row-primary store is an **LSM tree, implemented in
-NexDB** (ADR 0001's reasons for owning recovery still hold). The candidates were a B+tree
+RizzDB** (ADR 0001's reasons for owning recovery still hold). The candidates were a B+tree
 with page logging (amends ADR 0002; a second durability model), a B+tree with copy-on-write
 pages (high write amplification on random updates, one writer) and an existing LSM library
 (recovery we cannot own and simulate).
@@ -240,7 +240,7 @@ authorities share **one durability model** (immutable files named in the manifes
 logical WAL replay into the in-memory part), one recovery path and one set of invariants;
 ADR 0002's logical WAL stays as it is. Accepted cost: point reads and especially short range
 scans are slower than in a B+tree (public benchmarks put short ranges at about 1.5–3×),
-writes are as fast or faster; NexDB's commit tail is dominated by locks and `fsync` today.
+writes are as fast or faster; RizzDB's commit tail is dominated by locks and `fsync` today.
 
 - **Memtable** = the row store's synchronous in-memory part, with the same non-blocking design
   as the column delta (section 8.4): an append-only version log and a `RowId` index of sorted

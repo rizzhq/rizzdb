@@ -10,11 +10,11 @@
 
 ## Context
 
-`Txn::facet_counts` (`crates/nexdb-txn/src/txn.rs:762`, body `index.rs:2183`) counts one
+`Txn::facet_counts` (`crates/rizzdb-txn/src/txn.rs:762`, body `index.rs:2183`) counts one
 index's values with no filter. A filtered facet query is emulated in the e-shop client
-(`crates/nexdb-bench/src/eshop.rs:747`): one bitmap lookup on the more selective filter, the
+(`crates/rizzdb-bench/src/eshop.rs:747`): one bitmap lookup on the more selective filter, the
 rows' columns fetched, the other filters and the counts computed in the client, about 14 ms at
-p50. The planner (`crates/nexdb-query/src/plan.rs:221`) uses the first bitmap index with an
+p50. The planner (`crates/rizzdb-query/src/plan.rs:221`) uses the first bitmap index with an
 equality conjunct, whatever its selectivity, and never intersects two. V3 (index against column
 scan by selectivity) has been open since P0.
 
@@ -59,7 +59,7 @@ scan by selectivity) has been open since P0.
    share of the cache. The facet `Fetch` rule reads the table's store and takes the fraction
    of its storage. Primary-key and ordered-index rules keep priority and capture no bitmap root; a
    condition whose index does not cover the snapshot leaves the scan for the residual.
-6. **Facet planning** (`nexdb_query::facets`): the bitmap path when every filter conjunct,
+6. **Facet planning** (`rizzdb_query::facets`): the bitmap path when every filter conjunct,
    selection and counted column is bitmap-answerable (falling back to the scan on
    `NotCovered`); otherwise the candidates of `⋃_c E_c ∪ E_all`, each row fetched once
    (`Txn::facet_candidates`), with every filter, selection and the residual evaluated on the
@@ -100,20 +100,20 @@ The body above is unchanged. What it says that is no longer true:
 
 ### 2026-11-27, Phase 29b
 
-- `nexdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/nexdb-txn/src/index/read.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `rizzdb-txn`'s `index.rs` is split by ownership: the body of `Txn::facet_counts` (the Context's `index.rs:2183`) is `Txn::facet_counts_unguarded` in `crates/rizzdb-txn/src/index/read.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
 
-### 2026-11-29, Phase 29c I4: the facet algebra is in `nexdb-index`
+### 2026-11-29, Phase 29c I4: the facet algebra is in `rizzdb-index`
 
 In the commit that moves it (Phase 29c item 7, I4; this amendment cites symbols instead of
 line numbers, ADR 0041's header). The request types (`FacetRequest`, `FacetSelect`,
 `IndexColumn`, `FacetCounts`, `BitmapScan`, `Estimate`) and the algebra of decisions 1–4 (the
 validated `FacetPlan`, the sets `FacetSets` over the captured roots, `facet_counts`,
 `bitmap_scan`, `facet_candidates`, `bitmap_estimate`, `facet_candidates_estimate`; separated
-from the transaction by Phase 29c's cut B13) are the module `nexdb_index::facets`, unchanged;
-`nexdb_txn` re-exports the request types at the same paths. The transaction's entry points
+from the transaction by Phase 29c's cut B13) are the module `rizzdb_index::facets`, unchanged;
+`rizzdb_txn` re-exports the request types at the same paths. The transaction's entry points
 (the Context's `Txn::facet_counts`, now `Txn::facet_counts_filtered` and its `try_` and
 `_unguarded` forms, `Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates) stay
-in `crates/nexdb-txn/src/facets.rs`: the read guard, the catalog lookups, the root capture,
+in `crates/rizzdb-txn/src/facets.rs`: the read guard, the catalog lookups, the root capture,
 the write-set walk, the fetch from the store and the merge.
 
 ### 2026-11-29, Phase 29c item 7 review: a correction of the amendment above
@@ -121,9 +121,9 @@ the write-set walk, the fetch from the store and the merge.
 Review of item 7, F6 ([phase log](../specs/logs/phase-29c-log.md)). The amendment above says
 that the Context's `Txn::facet_counts` is "now `Txn::facet_counts_filtered`". It is not a
 renaming: the Context's `Txn::facet_counts` (one index) still exists under that name in
-`crates/nexdb-txn/src/txn.rs`, with its body `Txn::facet_counts_unguarded` in
-`crates/nexdb-txn/src/index/read.rs`, as the amendment of 2026-11-27 says. What stays in
-`crates/nexdb-txn/src/facets.rs` is decision 2's call, `Txn::facet_counts_filtered`, with
+`crates/rizzdb-txn/src/txn.rs`, with its body `Txn::facet_counts_unguarded` in
+`crates/rizzdb-txn/src/index/read.rs`, as the amendment of 2026-11-27 says. What stays in
+`crates/rizzdb-txn/src/facets.rs` is decision 2's call, `Txn::facet_counts_filtered`, with
 `Txn::try_facet_counts_filtered` and `Txn::facet_counts_filtered_unguarded`, beside
 `Txn::bitmap_scan`, `Txn::facet_candidates` and the two estimates.
 

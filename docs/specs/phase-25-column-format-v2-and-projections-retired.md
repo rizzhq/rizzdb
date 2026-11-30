@@ -5,7 +5,7 @@
     `p25-post-1..3`, with `p25-post-5` read where A10c changed the path
     ([results](../experiments/phase-25b-results.md)). Exits 10–12 are met by items B1–B5
     (notes 15–19). Every no-regression gate of exit 13 is met (0.819–1.041 ×). One clause is
-    missed: "criterion 4 still met". Q3 is 3.14 × DuckDB, as in Phase 25a (row 34(a)). NexDB's
+    missed: "criterion 4 still met". Q3 is 3.14 × DuckDB, as in Phase 25a (row 34(a)). RizzDB's
     Q3 moved 1.014 × and DuckDB's printed time 33 → 32 ms. Decision log row 40 holds the
     coordinator's pending decision. See [Outcome (Phase 25b)](#outcome-phase-25b).
 - **Phase 25a done (2026-11-21):** post runs `p25-post-1..3` at `bb6f342` and
@@ -91,7 +91,7 @@ Following row 23's lesson:
   hold in every post run.
 
 **Scan counters used by the gates** (defined exactly under
-["Scan"](#scan-cratesnexdb-txnsrclsmcolscanrs-items-a6a7); finding H3).
+["Scan"](#scan-cratesrizzdb-txnsrclsmcolscanrs-items-a6a7); finding H3).
 - **Sequences.** Every sequence a scan examines is counted once:
   `rows_examined = rows_bulk + rows_local + rows_merged + rows_skipped`.
   - `rows_bulk` and `rows_local` count sequences in bulk and local slices, before visibility and
@@ -104,7 +104,7 @@ Following row 23's lesson:
 - **Groups.** `groups_total` is the number of format-2 groups in the scan's root at creation.
   `groups_reached = groups_skipped + groups_loaded`.
 - **Attribution.** The gates read **per-query captures**, not engine-wide sums (finding R2-L10).
-  `nexdb_txn::capture_scan_stats(|| …)` returns the stats of the scans that ran on the calling
+  `rizzdb_txn::capture_scan_stats(|| …)` returns the stats of the scans that ran on the calling
   thread inside the closure. So the e-shop's `check_stock`, which reads `order_lines` after the
   window, and other threads' scans are excluded.
 - **When they land.** Every counter a "fails before" test reads lands in item A0, measured on
@@ -145,7 +145,7 @@ Following row 23's lesson:
      `next_chunk` calls) reject it with G7.
    - **Groups split only between sequences**, except when the group's entries reach
      `RunOptions::max_group_entries` inside a sequence. The bound is a hard cap of at most 2^20,
-     at least the deep `group_entries`, and 128 under `NEXDB_LSM_TINY` (G2, continuation flags;
+     at least the deep `group_entries`, and 128 under `RIZZDB_LSM_TINY` (G2, continuation flags;
      findings M6, R2-M2, R2-M3, R3-M5).
      - Flush, spill and level-0 outputs close at 4 096 entries or an estimated 64 KiB. Rewrites into
        level 1 and below close at 65 536 entries or an estimated 512 KiB, using the estimator under
@@ -155,7 +155,7 @@ Following row 23's lesson:
        - with a lowered bound, a hot sequence that **follows other entries** in the group
          continues once the group's entries reach the bound, with both flags set;
        - a compaction into level 1 writes groups at the deep target;
-       - `lsm_compact_all` rewrites every run once (`crates/nexdb-txn/src/lsm.rs:2311–2315`), so
+       - `lsm_compact_all` rewrites every run once (`crates/rizzdb-txn/src/lsm.rs:2311–2315`), so
          its output has deep groups;
        - a trivial move keeps shallow groups (known limit; finding M5);
        - tiny settings give 16 and 64 entries and continuations at 128 (R3-M5).
@@ -176,9 +176,9 @@ Following row 23's lesson:
 2. **The scan merges only overlaps** (ADR 0034 decisions 6–7; local, deterministic).
    - **The `ChunkedRead` contract changes** (finding H2). A zone-skipped group counts as one unit
      of `max`, so `examined_through` no longer equals the full merge's chunk by chunk. Item A6
-     amends the trait's documentation (`crates/nexdb-txn/src/table.rs:102–121`, the rule "examines
+     amends the trait's documentation (`crates/rizzdb-txn/src/table.rs:102–121`, the rule "examines
      at most `max` row chains"; ADR 0019's work bound) to the text under
-     ["Scan"](#scan-cratesnexdb-txnsrclsmcolscanrs-items-a6a7).
+     ["Scan"](#scan-cratesrizzdb-txnsrclsmcolscanrs-items-a6a7).
    - **Equivalence.** A property test runs the new scan against the Phase 15 scan, kept as an
      oracle (`LsmColumnScan::merge_all`, `#[doc(hidden)]`).
      - **Roots:** column-primary roots and **row-primary LSM roots** (entries-format runs,
@@ -193,7 +193,7 @@ Following row 23's lesson:
        - every `examined_through` is **a valid overlay point**: non-decreasing across chunks, at
          or above the last row emitted so far, and below every row emitted later.
      - The model differential runs on three storages through the new scan, under
-       `NEXDB_LSM_TINY=1` and in the `NEXDB_STORAGE=column` CI job.
+       `RIZZDB_LSM_TINY=1` and in the `RIZZDB_STORAGE=column` CI job.
    - **Counters, exact on constructed roots:**
      - a fully compacted table: `rows_merged = rows_local = 0`, `groups_bulk = groups_total`, and
        `rows_bulk` equal to the table's rows;
@@ -375,7 +375,7 @@ Following row 23's lesson:
        reports as `orphans_kept`.
      - The hook is in `Checkpointer::install`, after a successful `write_manifest`. That covers
        engine checkpoints and the LSM installs, which reach it through `install_edit`
-       (`crates/nexdb-txn/src/lsm.rs:2144`, `m.install(next)`). It does not cover
+       (`crates/rizzdb-txn/src/lsm.rs:2144`, `m.install(next)`). It does not cover
        `extend_lease`, which calls `write_manifest` directly (finding R2-M4).
      - At the first successful install, the checkpointer deletes only the frozen names, each
        re-checked first: not referenced by the current manifest, not stranded, and below
@@ -387,7 +387,7 @@ Following row 23's lesson:
        copy of the current manifest (review of A1–A2, M2).
      - Tests (item A1):
        - `retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest`
-         (`crates/nexdb-txn/tests/lsm.rs:179`) is **rewritten** as
+         (`crates/rizzdb-txn/tests/lsm.rs:179`) is **rewritten** as
          `retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen`. It
          reproduces row 22, and its new assertion fails before;
        - `runtime_orphan_scan_spares_runs_a_reader_holds` holds a scan's old root across the first
@@ -395,7 +395,7 @@ Following row 23's lesson:
          survives, the scan completes, and the frozen orphan is gone. A fresh scan at the install
          would have deleted the held run;
        - `checkpoints_flushes_and_compactions_run_concurrently`
-         (`crates/nexdb-txn/tests/lsm.rs:499`; R3-L4) goes back to requiring that no frozen
+         (`crates/rizzdb-txn/tests/lsm.rs:499`; R3-L4) goes back to requiring that no frozen
          orphan survives the next install.
    - **`facet_plan` and the `facet_global` p50** (row 27(a); findings M14 and L7).
      - **Measurement.** Before `p25-pre-1`, item A2 times locally `facet_counts_filtered` in
@@ -406,7 +406,7 @@ Following row 23's lesson:
        `D ≤ 0`, the gap does not reproduce locally: the rule does not fire, and the numbers are
        recorded.
      - **If it fires,** `facet_plan` stops cloning the `TableDef` and the `IndexDef`
-       (`crates/nexdb-txn/src/txn.rs:310`, `crates/nexdb-txn/src/facets.rs:239`) and keeps
+       (`crates/rizzdb-txn/src/txn.rs:310`, `crates/rizzdb-txn/src/facets.rs:239`) and keeps
        borrowed positions. Its gate is deterministic: **allocations per `facet_plan` call ≤ 4**
        (counting allocator, ADR 0028; today one per cloned name, column and band vector; fails
        before).
@@ -426,8 +426,8 @@ Following row 23's lesson:
      `lsm-reads` kind "key range of 100, ids only" next to the existing one, so the share of the
      row-image decode is measured on the gateway in pre and post. It is reported.
 7. **Correctness:**
-   - the full definition of done, including loom, `NEXDB_LSM_TINY` and the CI job
-     `storage-column` (`NEXDB_STORAGE=column`, `.github/workflows/ci.yml`);
+   - the full definition of done, including loom, `RIZZDB_LSM_TINY` and the CI job
+     `storage-column` (`RIZZDB_STORAGE=column`, `.github/workflows/ci.yml`);
    - the model differential on three storages, through the new scan, fetch, point and cursor
      paths;
    - the crash loop: a **1 200-run** local `release-checked` campaign after item A6b (200 seeds per
@@ -462,14 +462,14 @@ Part B is not started and goes back to the user.
       `SwapKind`, `SegmentBuilder`, `projection_stats`, `wait_for_coverage`.
       `scripts/check-disallowed.sh` gains a rule that fails on any of them outside an allowlist
       of `// legacy:` markers, as the slot rule does.
-    - `nexdb-column` keeps the delta log, its roots, runs, arenas, `RowSet`, `SetOnce` and the
+    - `rizzdb-column` keeps the delta log, its roots, runs, arenas, `RowSet`, `SetOnce` and the
       oracle `DeltaStore`. `Segment` becomes `MemSchema` (column types only). `file.rs`,
       `generation.rs`, `merge.rs` and the segment's blocks and encodings are deleted.
     - **README** (finding M13):
       - the `CREATE PROJECTION` sketch and the "Secondary projections can lag" sentence
         ("Authority and redundancy", around line 195) are rewritten for column-primary tables;
       - the first end-to-end experiment's "a column projection" (around line 312) is updated;
-      - the workspace tree's `nexdb-column` comment (around line 324) and every other mention of
+      - the workspace tree's `rizzdb-column` comment (around line 324) and every other mention of
         projections as a feature are updated.
     - **P1 exit criterion 3**, which P2 criterion 7 requires, is restated (finding M13). P1's
       text: "fresh snapshots are always covered by synchronous representations (forced column
@@ -581,28 +581,28 @@ Part B is not started and goes back to the user.
 
 | Today | Phase 25 | Item |
 | --- | --- | --- |
-| Column blocks, ≤ 1 024 entries or 16 KiB, one CRC per block (`crates/nexdb-lsm/src/colblock.rs:9–27`) | Row groups of chunks, one CRC per chunk; run header byte 17 = 2 | A4 |
+| Column blocks, ≤ 1 024 entries or 16 KiB, one CRC per block (`crates/rizzdb-lsm/src/colblock.rs:9–27`) | Row groups of chunks, one CRC per chunk; run header byte 17 = 2 | A4 |
 | FOR and Text/Json dictionary or plain (C5, C7) | `encoding.rs`: FOR, FLOAT, BOOL, DICT (`I64`, `Text`, `Json`), PLAIN with offsets, RLE; random access, typed decode with a fused check, gather, filter | A3, A8 |
 | Zone block per block (footer bytes 24–28) | Group directory in the same place | A4 |
-| Open check `props.entries ≤ blocks × MAX_BLOCK_ENTRIES` (`crates/nexdb-lsm/src/run.rs:1733`) | Format 2: `props.entries = Σ entries`, the `distinct` sum rule | A4 |
+| Open check `props.entries ≤ blocks × MAX_BLOCK_ENTRIES` (`crates/rizzdb-lsm/src/run.rs:1733`) | Format 2: `props.entries = Σ entries`, the `distinct` sum rule | A4 |
 | `RunCursor` over blocks; `block_for_scan` (`run.rs:1840`) | `RunCursor` over one decoded group per run for format 2; `block_for_scan` unchanged for entries runs | A4 |
-| `LsmConfig::max_block_entries`, `column_block_bytes` (`crates/nexdb-txn/src/lsm.rs:148–152`) | `group_entries: [4 096, 65 536]`, `group_bytes: [64 KiB, 512 KiB]` (shallow, deep); tiny `[16, 64]`, `[1 KiB, 4 KiB]` | A4 |
+| `LsmConfig::max_block_entries`, `column_block_bytes` (`crates/rizzdb-txn/src/lsm.rs:148–152`) | `group_entries: [4 096, 65 536]`, `group_bytes: [64 KiB, 512 KiB]` (shallow, deep); tiny `[16, 64]`, `[1 KiB, 4 KiB]` | A4 |
 | Cached column `Block`, charged at its decoded upper bound (Phase 15 decision 9) | Cached `CheckedChunk`, encoded, charged by variant (finding M3) | A5 |
 | Point reads on column runs: one row of a cached block | Galloping search in the FOR-packed sequences, random access per needed slot | A5 |
-| `LsmColumnScan`: per-entry merge of every source (`crates/nexdb-txn/src/lsm/colscan.rs`) | Lazy heads; zone skip, bulk and local slices for format-2 runs; per-entry typed merge elsewhere; `merge_all` kept as the oracle (adapted to format 2 in A4) | A4, A6a, A6b, A7 |
-| `BatchStream::pull` copies each chunk row by row (`crates/nexdb-txn/src/batch_stream.rs:189–203`) | Bulk append per column with `Column::append` when no own write falls in the chunk's id range | A6b |
-| `ChunkedRead` "examines at most `max` row chains" (`crates/nexdb-txn/src/table.rs:102–121`) | Units: a row chain, or one skipped group; `examined_through` as an overlay point | A6a |
-| `Aggregator`'s global groups in `BTreeMap<Vec<Value>, u32>` (`crates/nexdb-query/src/exec.rs:225`) | Typed index for one `I64` key | A9 |
-| Recovery deletes orphans only when it wrote a manifest (`crates/nexdb-log/src/recovery.rs:1188–1194`) | Plus a frozen, deferred set deleted at the first install | A1 |
+| `LsmColumnScan`: per-entry merge of every source (`crates/rizzdb-txn/src/lsm/colscan.rs`) | Lazy heads; zone skip, bulk and local slices for format-2 runs; per-entry typed merge elsewhere; `merge_all` kept as the oracle (adapted to format 2 in A4) | A4, A6a, A6b, A7 |
+| `BatchStream::pull` copies each chunk row by row (`crates/rizzdb-txn/src/batch_stream.rs:189–203`) | Bulk append per column with `Column::append` when no own write falls in the chunk's id range | A6b |
+| `ChunkedRead` "examines at most `max` row chains" (`crates/rizzdb-txn/src/table.rs:102–121`) | Units: a row chain, or one skipped group; `examined_through` as an overlay point | A6a |
+| `Aggregator`'s global groups in `BTreeMap<Vec<Value>, u32>` (`crates/rizzdb-query/src/exec.rs:225`) | Typed index for one `I64` key | A9 |
+| Recovery deletes orphans only when it wrote a manifest (`crates/rizzdb-log/src/recovery.rs:1188–1194`) | Plus a frozen, deferred set deleted at the first install | A1 |
 | `facet_plan` clones the `TableDef` and each `IndexDef` (`txn.rs:310`, `facets.rs:239`) | Borrowed, if item A2's rule fires | A2 |
 | The e-shop's analytics thread loops unpaced | `--analytics-rate R`; the paced run uses 5/s in pre and post | A0 |
-| Projections across `nexdb-txn`, `nexdb-column`, `nexdb-query`, `nexdb-log`, the bench and the README | Deleted, if D4's precondition holds | B1–B5 |
-| `latency` creates `items_p` and an index (`crates/nexdb-bench/src/workload.rs:622`); `--representations 0` or `1` | `--representations index`, used by the gated latency run | A0 |
-| `facet-sel` builds `sel_proj` with a projection (`crates/nexdb-bench/src/experiments.rs:3305`) | Kept in 25a (D4's evidence); in 25b the same row table without the projection | A0, B5 |
+| Projections across `rizzdb-txn`, `rizzdb-column`, `rizzdb-query`, `rizzdb-log`, the bench and the README | Deleted, if D4's precondition holds | B1–B5 |
+| `latency` creates `items_p` and an index (`crates/rizzdb-bench/src/workload.rs:622`); `--representations 0` or `1` | `--representations index`, used by the gated latency run | A0 |
+| `facet-sel` builds `sel_proj` with a projection (`crates/rizzdb-bench/src/experiments.rs:3305`) | Kept in 25a (D4's evidence); in 25b the same row table without the projection | A0, B5 |
 
 ### Types and interfaces
 
-#### Encodings (`crates/nexdb-lsm/src/encoding.rs`, new; item A3, RLE in A8)
+#### Encodings (`crates/rizzdb-lsm/src/encoding.rs`, new; item A3, RLE in A8)
 
 ```rust
 /// The encoding byte of a value chunk (ADR 0034 decision 4; rule G6).
@@ -706,7 +706,7 @@ pub struct PackedU64 { /* bytes, base, width, n */ }
 never accessed, namely the minimum as the base, every dictionary entry used, sorted entries, and
 the zone's tightness.
 
-#### Row groups (`crates/nexdb-lsm/src/colblock.rs`, rewritten; item A4)
+#### Row groups (`crates/rizzdb-lsm/src/colblock.rs`, rewritten; item A4)
 
 ```rust
 /// One group's directory entry (ADR 0034 decision 2), pinned in the `RunHandle`.
@@ -754,7 +754,7 @@ pub struct GroupBuilder { /* ... */ }
 `ColumnBlockBuilder`, `RawColumnBlock`, `CheckedBlock` and `BlockKeys` are replaced. `Zone`,
 `ColumnSpec`, `zoned` and `BlockFormat` stay; `BlockFormat::Columns` is written as tag 2.
 
-#### Run handle, cursor, writer, cache (`crates/nexdb-lsm/src/run.rs`, `cache.rs`; items A4–A5)
+#### Run handle, cursor, writer, cache (`crates/rizzdb-lsm/src/run.rs`, `cache.rs`; items A4–A5)
 
 ```rust
 impl RunHandle {
@@ -778,7 +778,7 @@ pub struct RunOptions {
     /// Format 2: a group closes when its estimate reaches this (see "Writing a group").
     pub group_bytes: usize,
     /// Format 2: a group closes **inside** a sequence when its entries reach this (≤ the format
-    /// bound 2^20, which G2 checks; default 2^20, 128 under `NEXDB_LSM_TINY`, never below the deep `group_entries`; also an `LsmConfig` field; findings R2-M2,
+    /// bound 2^20, which G2 checks; default 2^20, 128 under `RIZZDB_LSM_TINY`, never below the deep `group_entries`; also an `LsmConfig` field; findings R2-M2,
     /// R2-M3).
     pub max_group_entries: usize,
 }
@@ -798,14 +798,14 @@ pub struct RunOptions {
   - all chunks total ≤ 48 MiB (estimate ≈ 34 MB, mostly `pad`).
 
   Both fit the bench's 128 MiB cache.
-- **`LsmConfig`** (`crates/nexdb-txn/src/lsm.rs:115`): `group_entries: [usize; 2]` and
+- **`LsmConfig`** (`crates/rizzdb-txn/src/lsm.rs:115`): `group_entries: [usize; 2]` and
   `group_bytes: [usize; 2]`, shallow then deep, and `max_group_entries: usize` (default 2^20,
   tiny 128; validated ≥ the deep `group_entries`, R3-M5). Shallow covers flush, spill and level-0
   outputs; deep covers rewrites into level ≥ 1.
 
-#### Scan (`crates/nexdb-txn/src/lsm/colscan.rs`; items A6–A7)
+#### Scan (`crates/rizzdb-txn/src/lsm/colscan.rs`; items A6–A7)
 
-The **`ChunkedRead` contract**, as amended by item A6a (`crates/nexdb-txn/src/table.rs:102–121`):
+The **`ChunkedRead` contract**, as amended by item A6a (`crates/rizzdb-txn/src/table.rs:102–121`):
 
 > `next_chunk(max)` examines at most `max` **units** under at most one lock hold. A unit is one
 > row chain examined, or, in a column-primary scan, one group skipped whole by its zone.
@@ -835,7 +835,7 @@ Counters, added to `ColumnScanStats` and summed into `LsmStats` (Relaxed, measur
 | `stream_rows_moved`, `stream_rows_bulk`, `stream_rows_per_row` | rows `BatchStream` passed by move-through, by bulk append, and by today's per-row path (R4-M5). They land in A0 on today's code, which counts every row as per-row, so the A6b test fails on an assertion before |
 | `values_checked_fused`, `values_checked_cached`, `fused_abandoned`, `chunks_checked_structural`, `crc_bytes` | the scan's check work: values (puts) covered by a completed fused check; values (puts) of cache-peeked `Full` chunks decoded to their end (R4-L3); fused checks abandoned on a non-contiguous slice or a dropped stream (findings H4, R2-H1, R3-M2) |
 
-#### Stream append (`crates/nexdb-core/src/batch.rs`, `crates/nexdb-txn/src/batch_stream.rs`; item A6b)
+#### Stream append (`crates/rizzdb-core/src/batch.rs`, `crates/rizzdb-txn/src/batch_stream.rs`; item A6b)
 
 ```rust
 impl Column {
@@ -854,7 +854,7 @@ above the chunk's `examined_through` (not only its last row id). Every own write
 is merged by today's rules first. The three cases (move-through, bulk append, per row) are under
 ["Cost model of the analytics queries"](#cost-model-of-the-analytics-queries).
 
-#### Executor (`crates/nexdb-query/src/exec.rs`, `kernels.rs`; item A9)
+#### Executor (`crates/rizzdb-query/src/exec.rs`, `kernels.rs`; item A9)
 
 `Aggregator`'s global index takes one of two forms:
 - `GroupIndex::I64`, for one group column of physical type `I64`. A batch whose keys span at most
@@ -894,7 +894,7 @@ Test-only counter `GROUP_KEY_VALUES` (thread-local): the `Vec<Value>` keys built
 the number of groups for a typed key (finding M12; fails before, where it is batches × local
 groups).
 
-#### Checkpointer (`crates/nexdb-log/src/checkpoint.rs`; item A1; finding H1)
+#### Checkpointer (`crates/rizzdb-log/src/checkpoint.rs`; item A1; finding H1)
 
 ```rust
 impl Checkpointer {
@@ -910,7 +910,7 @@ pub struct CheckpointStats { /* ... */ pub runtime_orphans_deleted: u64 }
 ["The runtime orphan scan"](#the-runtime-orphan-scan). The probe gains
 `Phase::RuntimeOrphanScan`.
 
-#### Bench (`crates/nexdb-bench`; items A0, A10)
+#### Bench (`crates/rizzdb-bench`; items A0, A10)
 
 - `latency --representations index`: `LatencyMode::IndexOnly` creates the index and no
   projection.
@@ -922,14 +922,14 @@ pub struct CheckpointStats { /* ... */ pub runtime_orphans_deleted: u64 }
   100, ids only" (`scan_range` projected to the key column).
 - `eshop-analytics` and the e-shop report print, per query, the scan counters above, values
   decoded per row, Q3's selected fraction and the group-size histogram.
-- `nexdb-experiment facet-plan --ops N` (local only): item A2's measurement.
+- `rizzdb-experiment facet-plan --ops N` (local only): item A2's measurement.
 - Suites `columns` and `analytics-50m` in `scripts/bench/gce-startup.sh`.
 
 ### Data formats
 
 #### Run file, format 2 (Phase 25a)
 
-These parts are unchanged (`crates/nexdb-lsm/src/run.rs:1–24`): the envelope, the 32-byte
+These parts are unchanged (`crates/rizzdb-lsm/src/run.rs:1–24`): the envelope, the 32-byte
 header, the index, the filter, the properties and the 64-byte footer.
 - **Header byte 17** is the format: **2** marks a run of row groups.
 - **Footer bytes 24–28** hold the **directory block**'s length. The block lies between the
@@ -1036,7 +1036,7 @@ A gather-only read trusts what the structural check does not cover, under the ch
 - **Bump only what changes** (decision 13). Generation A changes the manifest magic and the
   column runs. Generation B changes the manifest magic and the record payload, because the
   catalog changes `CreateProjection` (tag 1) and `DropProjection` (tag 7,
-  `crates/nexdb-log/src/codec.rs:869, 908`) are removed with the manifest's projection key
+  `crates/rizzdb-log/src/codec.rs:869, 908`) are removed with the manifest's projection key
   (`RepKey::Projection`, `manifest.rs:443`).
 - **Leftover files.** A format-1 column run can exist only under a v5 manifest, which is refused
   first; under a v6 manifest it is corruption (G0). After generation B, `FileKind::Segment`
@@ -1110,10 +1110,10 @@ In debug builds `finish` re-decodes every group and asserts the directory.
 entries, but the step that reaches a new input group decodes that group's keys and needed slots.
 The step that closes an output group encodes it. So a step's work is bounded by **one input
 group per source plus one output group**: ≤ 65 536 entries each at the deep target, and ≤ 2^20
-for a continued sequence. Steps hold no engine lock (the `nexdb-lsm` crate takes none; ADR 0019
+for a continued sequence. Steps hold no engine lock (the `rizzdb-lsm` crate takes none; ADR 0019
 is unaffected). The bound affects maintenance pacing only, and `StepWork` reports the groups.
 
-The flush (`crates/nexdb-lsm/src/flush.rs`) and the compaction (`compact.rs`) both write through
+The flush (`crates/rizzdb-lsm/src/flush.rs`) and the compaction (`compact.rs`) both write through
 `RunWriter`, so the memtable flush and the runs share one encoding. The compaction passes the
 output level, which selects the shallow or deep targets. A **trivial move** rewrites nothing, so
 the moved run keeps its groups (known limit; finding M5).
@@ -1396,7 +1396,7 @@ them, because recovery loaded only the chosen manifest's files.
 
 **The hook** (findings R2-M4, R3-M4) is in `Checkpointer::install`. It runs after
 `write_manifest` returns `Ok` and before `install` returns. It covers engine checkpoints and the LSM installs: flushes and
-compactions reach `install` through `install_edit` (`crates/nexdb-txn/src/lsm.rs:2144`,
+compactions reach `install` through `install_edit` (`crates/rizzdb-txn/src/lsm.rs:2144`,
 `m.install(next)`). It does not cover `extend_lease`, a manifest copy written on allocation and
 recovery paths, which calls `write_manifest` directly. On the first successful install:
 1. a **failed install keeps the set**: the hook does not run. A successful install lifts any
@@ -1444,8 +1444,8 @@ Crash points: before the first remove, between removes, before `sync_dir`.
    projection writer, its task, generation swaps, persistence (kind 5 projection entries,
    `loaded.rs`'s segments, checkpoint capture), recovery, stats and accessors. The handover and
    the synchronous framework stay for indexes.
-3. **B3, `nexdb-column`:** `Segment` becomes `MemSchema` in `DeltaRoot`, `DeltaWriter` and the
-   LSM (`crates/nexdb-txn/src/lsm.rs:973–990`). Deleted: `file.rs` and its tests,
+3. **B3, `rizzdb-column`:** `Segment` becomes `MemSchema` in `DeltaRoot`, `DeltaWriter` and the
+   LSM (`crates/rizzdb-txn/src/lsm.rs:973–990`). Deleted: `file.rs` and its tests,
    `generation.rs`, `merge.rs`, the segment's blocks, encoders and zone maps, and `view.rs`'s scan
    and fetch over segment rows. The delta log's tests and loom models stay.
 4. **B4, formats:** generation B; the `CatalogChange` variants, `RepKey::Projection` and
@@ -1473,7 +1473,7 @@ Crash points: before the first remove, between removes, before `sync_dir`.
   so a reader's root can never lose a file.
 - **No new loom model.** The scan, the encodings, the cursors and the group builder are
   single-threaded over immutable data. Phase 25b deletes `projection_loom.rs` and
-  `loom_read_guard/projection.rs`. The `nexdb-column` delta-log loom models stay, so the loom
+  `loom_read_guard/projection.rs`. The `rizzdb-column` delta-log loom models stay, so the loom
   command keeps its three crates.
 
 ### Measurement
@@ -1490,7 +1490,7 @@ Crash points: before the first remove, between removes, before `sync_dir`.
   | `latency --seconds 600 --storage lsm --commit-rate 100` | `wa-lsm-100.txt` | exit 13 (reported in both phases) |
   | `eshop-analytics --lines 10000000 --csv …`, then `duckdb_side` | `eshop-analytics.txt`, `duckdb.txt` | exit 3 |
 
-  **Suite `analytics-50m`:** `suite_analytics` with `NEXDB_LINES=50000000`, set inside the suite,
+  **Suite `analytics-50m`:** `suite_analytics` with `RIZZDB_LINES=50000000`, set inside the suite,
   because the gateway passes no environment (decision log row 26).
 - **Runs:**
   - `p25-pre-1..3` at item A0's commit, before any engine change;
@@ -1508,7 +1508,7 @@ Crash points: before the first remove, between removes, before `sync_dir`.
 #### Cost model of the analytics queries
 
 **The data** is 10 M lines, 8 columns, after `lsm_compact_all`.
-- **Layout.** `lsm_compact_all` rewrites every run once (`crates/nexdb-txn/src/lsm.rs:2311–2315`).
+- **Layout.** `lsm_compact_all` rewrites every run once (`crates/rizzdb-txn/src/lsm.rs:2311–2315`).
   So exit 3 reads **deep groups**: by the estimate (["Writing a group"](#writing-a-group)), about
   260 of ≈ 38 500 lines (finding R2-H3). The histogram confirms it. (A table that only flushes and
   trivially moves, like the e-shop's, keeps shallow groups.)
@@ -1518,7 +1518,7 @@ Crash points: before the first remove, between removes, before `sync_dir`.
   about 1.5 µs of fixed work (heads, slice bounds, the chunk's batch).
 - **Stream: move-through and bulk append, both mandatory in A6b** (R3-H1, R4-H1).
   - **Today.** `BatchStream::pull` copies each chunk row by row (`push_from` per column, plus
-    `merge_own` and `written` per row; `crates/nexdb-txn/src/batch_stream.rs:189–203`). The
+    `merge_own` and `written` per row; `crates/rizzdb-txn/src/batch_stream.rs:189–203`). The
     reviewer's replica measured 10–21 ns a row.
   - **Move-through.** If `current` is empty, the chunk has no own write in its id range, and the
     chunk holds at least `stream_batch_rows / 8` rows (1 024 at the defaults), the chunk's
@@ -1652,7 +1652,7 @@ per-query captures. The counters count sequences before the filter, so the query
 
 **The layout** (findings R2-H2, R2-H3). `sel_col` has 1 M rows: `id`, `sel`, `half`, `f` and
 `r` (`Int64`) and `pad` (Text, `"row {id:>9} of the sweep"`, 26 bytes, distinct per row,
-`crates/nexdb-bench/src/experiments.rs:3343`).
+`crates/rizzdb-bench/src/experiments.rs:3343`).
 - **Size.** The estimator counts a row at ≈ 35.2–35.9 bytes, of which `pad` is 30 (26 bytes plus
   4 per value for PLAIN at most); encoded, `pad` is ≈ 28.4 (R3-L1). Item A0's `lsm_compact_all`
   gives ≈ 67–69 deep groups of ≈ 14 600–14 900 rows (without it, ≈ 550 shallow groups of
@@ -1758,7 +1758,7 @@ Each exit's tests are listed with the item that adds them.
 
 Tests by area:
 
-- **Encodings** (`crates/nexdb-lsm/src/encoding/tests.rs`, A3, with A7's per-entry DICT and A8's RLE; exit 1):
+- **Encodings** (`crates/rizzdb-lsm/src/encoding/tests.rs`, A3, with A7's per-entry DICT and A8's RLE; exit 1):
   - property tests: `round_trip_every_encoding` (per physical type and encoding, with NULL
     patterns and `q = 0`), `random_access_equals_decode`, `gather_equals_decode_then_gather`,
     `select_equals_matches_on_values` (open, closed and NULL bounds);
@@ -1779,7 +1779,7 @@ Tests by area:
     panic or read out of bounds);
   - `gather_only_read_trusts_the_base_under_the_crc` (documents the trust boundary);
   - golden bytes per encoding.
-- **Groups and runs** (`crates/nexdb-lsm/tests/run_format.rs`, `column_runs.rs`, A4; exit 1):
+- **Groups and runs** (`crates/rizzdb-lsm/tests/run_format.rs`, `column_runs.rs`, A4; exit 1):
   - formats: `row_group_golden_bytes` (clean, tombstones, versions, NULLs, short slots, a
     continuation); `group_rules_reject` (one case per G1–G5, G14 and G13, with the
     continuation pairing, a continued last group and G7 on a key chunk; G0 is
@@ -1795,16 +1795,16 @@ Tests by area:
   - group sizes and the writer: `deep_rewrites_use_the_deep_target`;
     `trivial_moves_keep_shallow_groups`; `estimate_closes_groups_deterministically`;
     `directory_is_exact_after_flush_compaction_and_spill` (through the engine, in
-    `crates/nexdb-txn/tests/column_tables.rs`; L1);
+    `crates/rizzdb-txn/tests/column_tables.rs`; L1);
   - cursors (**moved to A5**, coordinator, review of A3–A4 M3; required before A6b's crash
     campaign): `run_cursor_holds_one_group` (memory bound by the counting allocator) and
     `compaction_copies_values_without_rows`;
   - `format_1_column_run_is_corrupt_under_v6`.
-- **Format generation A** (`crates/nexdb-log`, `crates/nexdb-txn/tests/recovery_v2.rs`, A4):
+- **Format generation A** (`crates/rizzdb-log`, `crates/rizzdb-txn/tests/recovery_v2.rs`, A4):
   `manifest_v5_is_refused_and_nothing_deleted`, `manifest_v7_is_refused`, and the refusal
   fixtures moved.
-- **Cache and point reads** (`crates/nexdb-lsm/tests/block_charge.rs`, `lazy_blocks.rs`,
-  `crates/nexdb-txn/tests/column_tables.rs`, A5):
+- **Cache and point reads** (`crates/rizzdb-lsm/tests/block_charge.rs`, `lazy_blocks.rs`,
+  `crates/rizzdb-txn/tests/column_tables.rs`, A5):
   - `chunk_charge_matches_its_allocation`, per variant;
   - `point_read_on_a_clean_group_reads_no_timestamps`: `chunks_read` = 1 + needed slots on a
     non-dense clean group (the sequences chunk), and = needed slots on a dense one (R4-L5);
@@ -1826,10 +1826,10 @@ Tests by area:
     read without the cache; over cold runs the cache stays empty, over warm ones its resident
     set, inserts, hits and misses are unchanged;
   - `cold_column_table_fits_the_cache_at_encoded_size`.
-  - Locations as implemented (note 6): `crates/nexdb-lsm/tests/chunk_reads.rs` (point reads,
+  - Locations as implemented (note 6): `crates/rizzdb-lsm/tests/chunk_reads.rs` (point reads,
     fetches, compactions), `block_charge.rs` (charges, the cursor bound), `row_groups.rs` (the
-    cold table), `crates/nexdb-txn/tests/column_tables.rs` (`multi_get`, the `RowId` range).
-- **Scan** (`crates/nexdb-txn/src/lsm/colscan_tests.rs`, A6–A7; exit 2):
+    cold table), `crates/rizzdb-txn/tests/column_tables.rs` (`multi_get`, the `RowId` range).
+- **Scan** (`crates/rizzdb-txn/src/lsm/colscan_tests.rs`, A6–A7; exit 2):
   - `scan_equals_merge_all`: exit 2's property test, with entries-format and memtable-only
     roots, three thousand cases, seed printed;
   - `compacted_table_scans_without_merge`;
@@ -1873,14 +1873,14 @@ Tests by area:
   - `typed_merge_builds_no_value_per_run_cell` (`values_boxed = 0`; fails before);
   - `counters_sum_to_rows_examined`;
   - `debug_checks_move_no_counter` (finding M8).
-- **Executor** (`crates/nexdb-query/tests/query.rs`, `differential.rs`, A9):
+- **Executor** (`crates/rizzdb-query/tests/query.rs`, `differential.rs`, A9):
   - `typed_grouping_equals_value_grouping`: a property test over `I64` keys with small and large
     ranges, NULL keys, MIN/MAX/SUM/COUNT/AVG and several batches;
   - `typed_grouping_builds_one_key_per_group` (`GROUP_KEY_VALUES ≤ groups`; fails before);
   - `q1_q3_explain_unchanged`;
   - the query differential, unchanged.
 - **Orphans** (A1; exit 6; locations as implemented, note 2):
-  - `crates/nexdb-log/src/checkpoint/v2_tests.rs`:
+  - `crates/rizzdb-log/src/checkpoint/v2_tests.rs`:
     - `frozen_orphans_are_removed_after_the_first_install` (fails before: to compile, as
       `defer_orphans` is new; the assertion-level "fails before" is the `tests/lsm.rs` test);
     - `extend_lease_does_not_run_the_deferred_scan`;
@@ -1893,13 +1893,13 @@ Tests by area:
       the old manifests, and the next recovery reports the name (R3-M4; review of A1–A2, M1);
     - `install_for_deferred_runs_the_scan_without_other_changes` (review of A1–A2, M2);
     - `deferred_scan_runs_once`;
-  - `crates/nexdb-log/tests/recovery_v2.rs`:
+  - `crates/rizzdb-log/tests/recovery_v2.rs`:
     - `quiet_reopen_defers_its_orphans_to_the_first_install`;
     - `deferred_scan_waits_when_a_newer_manifest_was_seen` (recovery's rule);
     - `crash_during_the_runtime_orphan_scan`, with a crash at every operation of the scan's
       install: the next recovery opens with the committed state, and every frozen name the
       crash left is in its `orphans_kept` or `orphans_deleted`;
-  - `crates/nexdb-txn/tests/lsm.rs`:
+  - `crates/rizzdb-txn/tests/lsm.rs`:
     - `retired_compaction_inputs_are_kept_orphans_until_a_recovery_writes_a_manifest`
       (formerly at line 179) is rewritten as
       `retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen`
@@ -1914,8 +1914,8 @@ Tests by area:
 - **`facet_plan`** (A2; exit 6): if the rule fires, `facet_plan_allocates_at_most_four` (counting
   allocator; fails before). The facet tests are unchanged.
 - **Correctness suites** (exit 7):
-  - the model differential on three storages, under `NEXDB_LSM_TINY=1` (groups of 16 and 64
-    entries) and `NEXDB_STORAGE=column`;
+  - the model differential on three storages, under `RIZZDB_LSM_TINY=1` (groups of 16 and 64
+    entries) and `RIZZDB_STORAGE=column`;
   - the crash loop's 1 200-run campaign after item A6b and its 300-run campaign at item A10, with
     `check_skipped`, `check_bulk` and the directory assertion on.
 - **Bench** (A0, A10):
@@ -2060,9 +2060,9 @@ None. The draft's twelve were decided by the coordinator on 2026-11-19:
 | A9 | Executor: typed grouping (direct array, Fx map), typed MIN/MAX; **the per-batch typed aggregation kernel** (lanes, `i64` sums merged before overflow, counts by batch length; coordinator, A0 escalation; mandatory, not on the cut list) | Executor tests, including the key counter and `typed_kernel_equals_value_fold`; Q1–Q3 explain unchanged; the kernel's local per-row cost in a note (Q2 shape ≤ 1.6 ns, else escalation before A10) | A7 | Implemented (note 11; typed MIN/MAX and the Fx-map fallback cut, note 9; Q2 median 2.37 ns locally: the gate is A10's DuckDB ratio) | `b6ae042`, `756e8a0` |
 | A10 | Bench post: the column-fraction note (decision 9); report lines; local dry measurement of the counters of exits 2–4; **A10's protocol** (R4-L8): Q2 and Q3 locally, median of 5 warm runs, against DuckDB 1.1.3 on one thread on the same CSV; above 2.6 ×, **word-wise unpacking, the only lever** (≈ 120 lines; R4-H2); above 2.8 × after it, escalation before `p25-post-1`; **local 0.1 % D4 ratio, escalated if above 3 ×** (R2-H2); **300-run crash campaign** (M12) | Note committed before `p25-post-1`; counters as expected locally; the Q2/Q3 medians and whether the lever was applied, in a note; the 0.1 % ratio in a note; campaign passes | A9 (A8 unless cut) | Escalated (note 12: Q2 8.15 ×, Q3 7.19 × after the lever; D4 at 0.1 % 5.54 ×; the column fraction proposed, not applied) | `6f1828a` |
 | A11 | Measurement: `p25-post-1..3`, `p25-analytics-50m-1`; `docs/experiments/phase-25-results.md`; **D4's precondition read** | Exits 3–6, 8 and 9 met, or each miss recorded and taken back to design; the precondition's outcome in the decision log | A10 | Done (D4 met on `p25-post-5`; Q3 and two automatic-choice points missed, decision log row 34; the bench and stall fixes for the 50 M run, Review log) | `52ce6d3..944890d`, results |
-| B1 | Planner and query: projections out of `nexdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Implemented (note 15) | `c523f29` |
-| B2 | **deep** Engine: projections out of `nexdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
-| B3 | `nexdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | `269d5fd` |
+| B1 | Planner and query: projections out of `rizzdb-query` | **Precondition met (exit 5)**; query tests rewired; goldens; DoD | A11 | Implemented (note 15) | `c523f29` |
+| B2 | **deep** Engine: projections out of `rizzdb-txn`; handover and sync framework for indexes only | DoD; persisted-recovery and checkpoint tests rewired to indexes; crash loop passes | B1 | Implemented (note 16; DoD, column run and 300-run campaign pass) | `988be73`, spec |
+| B3 | `rizzdb-column` reduced to the delta log (`Segment` → `MemSchema`) | Delta-log tests and loom pass; DoD | B2 | Implemented (note 17) | `269d5fd` |
 | B4 | Generation B (manifest v7, payload 6); catalog tags 1 and 7 invalid; `FileKind::Segment` gone; fixtures (≈ 200 mechanical) | Format-gate and `.seg` tests | B3 | Implemented (note 18; review of B3–B4: Review log) | `fa01db6` |
 | B5 | Tests, bench and README rewired; P1 criterion 3 restated (M13); the saturation test replaced (row 26); check-disallowed rule; a 600-run local crash campaign | Exits 10 and 12; the 50-run note | B4 | Implemented (note 19) | `7d5cf1d`, `cab8eaa`, spec |
 | B6 | Measurement: `p25b-post-1..3` (plus the control run if needed); `docs/experiments/phase-25b-results.md` | Exit 13 met, or each miss recorded | B5 | Done (same kernel, so no control run; every no-regression gate met; criterion 4's Q3 missed at 3.14 ×, as in 25a, decision log row 40; `wa-lsm-100` explained by in-window compactions and the segment files, results) | `3ae6c65` measured, results |
@@ -2103,7 +2103,7 @@ separate a format from its reader.
 - **Phase 25b: ≈ 1 700 non-mechanical plus 200 mechanical inserted,** at 1.5–2.5 × (much of the work
   is deletion): **≈ 2 750–4 450 inserted.** Deleted lines are estimated at **≈ 9 000–14 000**:
   projection-only files account for about 9 300 (`projection*.rs`, `tests/projection.rs`,
-  `nexdb-column`'s `file.rs` with its tests, `generation.rs`, `merge.rs`, most of `segment.rs`
+  `rizzdb-column`'s `file.rs` with its tests, `generation.rs`, `merge.rs`, most of `segment.rs`
   and `view.rs`), plus projection branches in about 60 other files.
 
 **Cut rule (decision 14), in the form of 24b's decision 10.**
@@ -2170,7 +2170,7 @@ separate a format from its reader.
   - one writer, and the debug exactness assertion;
   - G15 checks in debug builds, and release checks whenever chunks are decoded;
   - the property test against `merge_all`;
-  - the model differential under tiny settings and `NEXDB_STORAGE=column`;
+  - the model differential under tiny settings and `RIZZDB_STORAGE=column`;
   - two crash campaigns;
   - `ultra` reviews of A4, A6a and A6b.
 - **The structural-only trust boundary.** A gather-only read can return correct values from a
@@ -2242,13 +2242,13 @@ Clarifications made during implementation (added by implementation commits).
 
 1. **Item A0: the bench, the counters, and the cost model's constants measured locally; an
    escalation resolved by the coordinator** (exit 3, R3-H1, R4-M3; decision 20).
-   - **Counters on today's code** (`crates/nexdb-txn/src/scan_stats.rs`). `ScanStats` holds the
+   - **Counters on today's code** (`crates/rizzdb-txn/src/scan_stats.rs`). `ScanStats` holds the
      whole counter table of "Scan", summed into `LsmStats::scan`; `capture_scan_stats` captures
      the scans and streams that end on the calling thread (captures nest). Today every sequence
      is merged (`rows_merged = rows_examined`), a "chunk" is one column or entries block, run
      cells count in `values_boxed` and memtable cells in `mem_values`, every stream row is
      `stream_rows_per_row`, and `filter_evaluations` counts the merge's `matches` calls. The
-     format-2 and check counters stay 0. `GROUP_KEY_VALUES` (`nexdb_query::group_key_values`)
+     format-2 and check counters stay 0. `GROUP_KEY_VALUES` (`rizzdb_query::group_key_values`)
      counts the keys of each batch's local groups and one per new global group.
    - **Additions the spec did not name, accepted by the coordinator:**
      - `LsmStats::point_values_decoded` and `CacheStats::column_values_decoded`: values of
@@ -2267,7 +2267,7 @@ Clarifications made during implementation (added by implementation commits).
      ids-only kinds) and the ids-only kind on every storage. `eshop-analytics` prints the
      per-query counters, values decoded per row, Q3's selected fraction, the histogram and the
      peak RSS (`VmHWM`). Suites `columns` and `analytics-50m`.
-   - **Measurements** (`nexdb-experiment scan-costs`, `crates/nexdb-bench/src/scan_costs.rs`,
+   - **Measurements** (`rizzdb-experiment scan-costs`, `crates/rizzdb-bench/src/scan_costs.rs`,
      local only): release build, 4 vCPU at 2.1 GHz, the `eshop-analytics` table at 2 M lines
      (compacted, reopened, page cache warm). Two runs, medians of 7 and 9; ranges are the two
      runs.
@@ -2350,7 +2350,7 @@ Clarifications made during implementation (added by implementation commits).
 
 2. **Item A1: the runtime orphan scan over a frozen set** (exit 6, row 22; finding H1; the ADR 0018
    amendment note).
-   - **Checkpointer** (`crates/nexdb-log/src/checkpoint.rs`): `defer_orphans(names)` adds to a
+   - **Checkpointer** (`crates/rizzdb-log/src/checkpoint.rs`): `defer_orphans(names)` adds to a
      frozen `deferred` set (`deferred_orphans()` reads it, for tests). `install` calls the scan
      after `write_manifest` returned `Ok` (which lifted any suspension) and before it returns;
      `extend_lease` calls `write_manifest` directly and does not run it. The scan marks
@@ -2371,18 +2371,18 @@ Clarifications made during implementation (added by implementation commits).
      without a commit. Before this fix the first install was the first checkpoint after a
      commit, or an LSM flush or compaction, and the tightened concurrent test failed about once
      in 300 tiny runs.
-   - **Tests and where they are.** `crates/nexdb-log/src/checkpoint/v2_tests.rs`:
+   - **Tests and where they are.** `crates/rizzdb-log/src/checkpoint/v2_tests.rs`:
      `frozen_orphans_are_removed_after_the_first_install`,
      `extend_lease_does_not_run_the_deferred_scan`, `deferred_scan_rechecks_each_name` (a
      referenced name, one above the bound and one not id-named are dropped undeleted; a stranded
      id is always at or above `first_id`, so the bound covers it), `deferred_scan_survives_a_failed_install`,
      `deferred_scan_keeps_names_after_a_failed_remove` (`install`'s `Ok` and the swapped
-     version), `deferred_scan_runs_once`. `crates/nexdb-log/tests/recovery_v2.rs`:
+     version), `deferred_scan_runs_once`. `crates/rizzdb-log/tests/recovery_v2.rs`:
      `quiet_reopen_defers_its_orphans_to_the_first_install`,
      `deferred_scan_waits_when_a_newer_manifest_was_seen` (here rather than in `v2_tests.rs`:
      the newer-manifest rule is recovery's) and `crash_during_the_runtime_orphan_scan` (a crash
      at every operation of the first checkpoint after a quiet reopen, two seeds: the next
-     recovery opens with the committed state). `crates/nexdb-txn/tests/lsm.rs`:
+     recovery opens with the committed state). `crates/rizzdb-txn/tests/lsm.rs`:
      `retired_compaction_inputs_are_deleted_at_the_first_install_after_a_quiet_reopen` (the
      rewritten row-22 test; it fails on its assertion at the parent commit),
      `runtime_orphan_scan_spares_runs_a_reader_holds` (a planted orphan below the lease; a stream
@@ -2395,7 +2395,7 @@ Clarifications made during implementation (added by implementation commits).
      tests use `defer_orphans`, new in this item, so at the parent commit they fail to compile;
      the `tests/lsm.rs` test is the assertion-level "fails before".
 3. **Item A2: `facet_plan` measured; the trim rule does not fire** (exit 6, row 27(a); findings
-   M14, L7). `nexdb-experiment facet-plan --ops N [--rounds K]` (`eshop::facet_plan_measure`,
+   M14, L7). `rizzdb-experiment facet-plan --ops N [--rounds K]` (`eshop::facet_plan_measure`,
    local only): the e-shop at 200 000 products on `SimVfs`, one read-only transaction,
    `facet_counts_filtered` in `facet_global`'s shape (one counted position, `color`, no filter)
    over the seven-position `products_facets` and over a one-position `products_color` index
@@ -2419,7 +2419,7 @@ Clarifications made during implementation (added by implementation commits).
    - **The 1 % profile** (A2's second part) waits for `p25-pre-1..3`'s repeat of the 1 % row
      lookup point (exit 6): it runs only if their median is above 16.74 ms.
 
-4. **Item A3: the encodings** (`crates/nexdb-lsm/src/encoding.rs`, a pure module; exit 1).
+4. **Item A3: the encodings** (`crates/rizzdb-lsm/src/encoding.rs`, a pure module; exit 1).
    - **What it holds:** `Encoding` (RLE's byte 6 is refused as G6 until item A8), `Checked`,
      `PackedU64` (key chunks: `encode`, `structural`, `full`, `get` with checked addition, and
      `gallop`, a galloping lower bound for the sorted sequences), `ValueChunk` (`structural`,
@@ -2438,7 +2438,7 @@ Clarifications made during implementation (added by implementation commits).
    - **Values out:** typed into the output `Column` (`Int64`, `Float64` and `Bool` vectors
      directly; Text and Json through `Column::push`, so a Text slot decodes to `ColumnVec::Text`).
      `select` evaluates per decoded value (per-entry DICT is A7's).
-   - **Tests** (`crates/nexdb-lsm/src/encoding/tests.rs`): `round_trip_every_encoding` (seven
+   - **Tests** (`crates/rizzdb-lsm/src/encoding/tests.rs`): `round_trip_every_encoding` (seven
      types, NULL patterns, `q = 0`, with the full check, `check_zone` and a fold over slices of
      1, 7 and the rest), `random_access_equals_decode`, `gather_equals_decode_then_gather`,
      `select_equals_matches_on_values`, `writer_chooses_the_smallest_encoding`,
@@ -2449,8 +2449,8 @@ Clarifications made during implementation (added by implementation commits).
      mode; G10 is A8's) and `golden_bytes_per_encoding` (FOR, FOR with NULLs, `q = 0`, FLOAT,
      BOOL, DICT `I64` and Text, PLAIN Text and Json, by hand).
 
-5. **Item A4: run format 2** (`crates/nexdb-lsm/src/group.rs`, new; `run.rs`, `colblock.rs`,
-   `compact.rs`; `nexdb-txn`'s `LsmConfig` and the interim scan; generation A in `nexdb-log`).
+5. **Item A4: run format 2** (`crates/rizzdb-lsm/src/group.rs`, new; `run.rs`, `colblock.rs`,
+   `compact.rs`; `rizzdb-txn`'s `LsmConfig` and the interim scan; generation A in `rizzdb-log`).
    - **Groups are the run's blocks.** A format-2 run keeps the 13b layout: one index entry per
      group (`last_key`, `last_ts`, offset, length), `block_count` groups, and the directory block
      where Phase 15's zone block was (footer bytes 24–28). So every reader of blocks (point reads,
@@ -2542,7 +2542,7 @@ Clarifications made during implementation (added by implementation commits).
      is the directory oracle of `no_group_exceeds_max_group_entries` and
      `directory_is_exact_after_flush_compaction_and_spill`; `Engine::lsm_row_runs` (test only)
      hands the latter the row tree's runs.
-   - **Tests:** `crates/nexdb-lsm/tests/row_groups.rs` (`groups_split_between_sequences`,
+   - **Tests:** `crates/rizzdb-lsm/tests/row_groups.rs` (`groups_split_between_sequences`,
      `a_hot_sequence_stays_in_one_group`, `a_sequence_above_the_bound_continues`,
      `continuation_starts_when_the_group_reaches_the_bound`, `tiny_settings_continue_at_128`,
      `max_group_entries_below_the_deep_target_is_refused`, `no_group_exceeds_max_group_entries`
@@ -2553,14 +2553,14 @@ Clarifications made during implementation (added by implementation commits).
      of A3–A4: the continuation pairing ×2, a continued last group, G13 for a PLAIN Text slot,
      G14, G7 on a key chunk on the cache path), `open_checks_reject_the_sums`,
      `a_full_span_does_not_overflow`, `group_estimate_is_constant_per_entry`);
-     `crates/nexdb-txn/tests/column_tables.rs`
+     `crates/rizzdb-txn/tests/column_tables.rs`
      (`deep_rewrites_use_the_deep_target_and_trivial_moves_keep_shallow_groups`,
-     `max_group_entries_below_the_deep_target_is_refused`); `crates/nexdb-txn/tests/recovery_v2.rs`
+     `max_group_entries_below_the_deep_target_is_refused`); `crates/rizzdb-txn/tests/recovery_v2.rs`
      (`manifest_v5_is_refused_and_nothing_deleted`, `manifest_v7_is_refused`). The Phase 15
      column-block tests that tested format 1 only were removed with it; the shared zone and
      packing tests stay. The existing scan, column-table and run tests pass through format 2.
 
-6. **Item A5: the chunk cache, point reads and fetches** (`crates/nexdb-lsm/src/cache.rs`,
+6. **Item A5: the chunk cache, point reads and fetches** (`crates/rizzdb-lsm/src/cache.rs`,
    `group.rs`, `run.rs`, `compact.rs`; exit 2's point and fetch counters; findings L2, M3, M4,
    R2-H2, R2-M3, R4-L5).
    - **The cache** holds entries blocks and, for format 2, checked chunks (`CheckedChunk`:
@@ -2624,7 +2624,7 @@ Clarifications made during implementation (added by implementation commits).
 
      A first draft read every cursor's group from the file. Row reads then decoded and checked
      a whole group at every seek, so `workload_matches_the_shadow_oracle` under
-     `NEXDB_STORAGE=column` slowed from ≈ 5 s to 48–136 s and missed its coverage in 60 s
+     `RIZZDB_STORAGE=column` slowed from ≈ 5 s to 48–136 s and missed its coverage in 60 s
      (the DoD's column run). With the two modes it took 5–11.5 s; with the versions point
      path and the in-place row-read cursors (review of A5, 2 and 3) it takes 5.0, 6.1, 6.4,
      7.2 and 8.1 s locally (median 6.4 s) against 7.1, 5.3, 6.1, 5.1, 6.1 and 5.8 s on the
@@ -2634,7 +2634,7 @@ Clarifications made during implementation (added by implementation commits).
      in 67 deep groups: the lookup chunks 4.17 MB (bound 8 MiB, estimate ≈ 4.1 MB) and all
      chunks 33.3 MB (bound 48 MiB, estimate ≈ 34 MB). `run_cursor_holds_one_group`: a cursor
      over 22 groups peaks at 195.7 KB live against one group's 195.2 KB.
-   - **Tests:** `crates/nexdb-lsm/tests/chunk_reads.rs` (new):
+   - **Tests:** `crates/rizzdb-lsm/tests/chunk_reads.rs` (new):
      `point_read_on_a_clean_group_reads_no_timestamps`, `point_read_reads_the_needed_chunks_only`,
      `fetch_equals_the_scan_oracle` (property, continued sequences, whole and projected, under
      each `FetchSearch`), `galloping_and_linear_fetch_agree`,
@@ -2649,9 +2649,9 @@ Clarifications made during implementation (added by implementation commits).
      of A5, 5), `run_cursor_holds_one_group`, `row_read_cursor_holds_17_bytes_an_entry` (3);
      `row_groups.rs`: `cold_column_table_fits_the_cache_at_encoded_size`,
      `chunk_reads_check_every_rule` (1);
-     `crates/nexdb-txn/tests/column_tables.rs`: `multi_get_decodes_only_found_ids` (fails
+     `crates/rizzdb-txn/tests/column_tables.rs`: `multi_get_decodes_only_found_ids` (fails
      before: 9 ids decoded whole groups), `rowid_range_across_a_continuation`.
-   - **Also fixed:** `filtered_counts_over_an_index_built_online` (`crates/nexdb-txn/tests/
+   - **Also fixed:** `filtered_counts_over_an_index_built_online` (`crates/rizzdb-txn/tests/
      facets.rs`) hung when its main closure panicked (a `wait_for_index` timeout under load in
      the A3–A4 review DoD): the writer thread looped forever and the scope waited. A drop guard
      now sets the stop flag, so the panic fails the test (checked with a planted failure: it
@@ -2661,8 +2661,8 @@ Clarifications made during implementation (added by implementation commits).
      column-primary storage × 0 % and 50 % async): 300 passed, 0 failed. Rerun after the
      review of A5 at `67650f3`: 300 passed, 0 failed.
    - **Two bench tests followed the read path's change** (found by the DoD):
-     - `handover_builds_stream_within_two_chunks` (under `NEXDB_STORAGE=column`): the
-       `nexdb-memory build-transient` self-test warmed the cache so that the scan's blocks were
+     - `handover_builds_stream_within_two_chunks` (under `RIZZDB_STORAGE=column`): the
+       `rizzdb-memory build-transient` self-test warmed the cache so that the scan's blocks were
        not counted in a build's transient. A format-2 cursor now holds its decoded group
        outside the cache, by design ("Row cursors over format 2"), so the bound gains a
        measured term (tightened, review of A5, 10): the cursors a merge holds (one per level-0
@@ -2676,11 +2676,11 @@ Clarifications made during implementation (added by implementation commits).
        `build_crash_points` seeds the workload's interleaving with `seed` alone (`seed ^ k` only
        picks the crash's survivors), so every run is the same up to its halt, and follows every
        step that enters a phase with a commit, so the flag step (no I/O of its own) holds
-       operations too. The test runs seed 23 again (`NEXDB_SEED` overrides) and asserts every
+       operations too. The test runs seed 23 again (`RIZZDB_SEED` overrides) and asserts every
        step and the flag (scan 1 238, install 72, flag 5, validation 13, `IndexReady` 7); seeds
-       23 to 28 all pass, and seed 23 under `NEXDB_LSM_TINY=1`.
+       23 to 28 all pass, and seed 23 under `RIZZDB_LSM_TINY=1`.
 
-7. **Item A6a: the scan core** (`crates/nexdb-txn/src/lsm/colscan.rs`; the oracle in
+7. **Item A6a: the scan core** (`crates/rizzdb-txn/src/lsm/colscan.rs`; the oracle in
    `colscan/merge_all.rs`; exit 2).
    - **Structure.** `LsmColumnScan` keeps three source kinds: memtables and entries-format
      runs (row-primary tables), always merged per entry, and format-2 runs (one per level-0
@@ -2720,10 +2720,10 @@ Clarifications made during implementation (added by implementation commits).
      `mem_values`, `filter_evaluations`. `RunHandle::chunk_for_scan` no longer counts in
      `CacheStats::chunks_read` (the point path's counter, as its documentation says).
    - **The oracle and the contract.** The Phase 15 scan is `MergeAllScan`, built by
-     `LsmColumnScan::merge_all`; `nexdb_txn::testing::with_merge_all_scan` runs a closure's
+     `LsmColumnScan::merge_all`; `rizzdb_txn::testing::with_merge_all_scan` runs a closure's
      scans on it. `scan_counters_on_todays_merge` (column_tables.rs) now runs on it. The
      `ChunkedRead` documentation (`table.rs`) carries the amended contract.
-   - **Tests** (`crates/nexdb-txn/src/lsm/colscan_tests.rs`, a module of `lsm::tests` for its
+   - **Tests** (`crates/rizzdb-txn/src/lsm/colscan_tests.rs`, a module of `lsm::tests` for its
      fixture): `scan_equals_merge_all` (property, 16 cases × 40 steps: inserts, updates,
      deletes, delete and reinsert, hot rows continued at `max_group_entries`, freezes,
      flushes, level-0 compactions, GC prunes; at three snapshots per step, three column sets,
@@ -2740,12 +2740,12 @@ Clarifications made during implementation (added by implementation commits).
      `non_dense_clean_group_reads_its_sequences`,
      `excluded_slice_reads_no_filter_chunk_and_counts_sequences` (finding L1 and R2-L6 in one
      test), `row_primary_lsm_table_merges_every_entry`, `debug_checks_move_no_counter`;
-     `counters_sum_to_rows_examined` is asserted in every counter test. `crates/nexdb-txn/
+     `counters_sum_to_rows_examined` is asserted in every counter test. `crates/rizzdb-txn/
      tests/column_scan.rs`: `own_writes_over_bulk_slices`,
      `dropped_and_added_slots_skip_as_constants`, `scan_memory_is_bounded_with_tiny_groups`
      (the A6a case: 21 sources, tiny groups, 8 slots, chunks of 16; the heap the stream holds
      between batches, sampled with `stats_alloc` after each batch, at most 9 108 bytes against
-     the limit 153 450; `nexdb-txn` gains `stats_alloc` as a dev-dependency, since unsafe code
+     the limit 153 450; `rizzdb-txn` gains `stats_alloc` as a dev-dependency, since unsafe code
      stays confined to `peak.rs`). The bench's `eshop` tests asserted today's merge (every
      sequence merged); they now assert the compacted table's bulk slices (nothing merged, no
      run cell boxed, Q3's values decoded `n + 3 × kept`) and the paths' sum identity.
@@ -2769,8 +2769,8 @@ Clarifications made during implementation (added by implementation commits).
      which fails before), and the crash suites `representations_load_after_crash` and
      `projections_rebuild_after_crash` run with a 50 ms `stall_timeout` (`crash_config`), as
      a commit after the halt is not durable either way. The two reproducers
-     (`NEXDB_SEED=3991809560650445925`, not poisoned; `18430923578672164719`, poisoned) now
-     take 0.04–0.27 s; 20 runs each with and without `NEXDB_LSM_TINY=1`: none above 6 s.
+     (`RIZZDB_SEED=3991809560650445925`, not poisoned; `18430923578672164719`, poisoned) now
+     take 0.04–0.27 s; 20 runs each with and without `RIZZDB_LSM_TINY=1`: none above 6 s.
    - **After the review of A6a:** the DoD and the column run at `01560a3` pass, except one
      pre-existing, seed-dependent failure of `a_banded_index_equals_single_indexes_over_derived_columns`
      in the column run (`facet_cross_check.rs`, seed `8670737701857386876`): its vacuity
@@ -2779,8 +2779,8 @@ Clarifications made during implementation (added by implementation commits).
      campaign at `01560a3`: 300 passed, 0 failed.
 
 8. **Item A6b: fused checks, the memory bound, the stream's move-through and bulk append**
-   (`crates/nexdb-txn/src/lsm/colscan.rs`, `batch_stream.rs`; `crates/nexdb-core/src/batch.rs`;
-   `crates/nexdb-lsm/src/group.rs`, `run.rs`).
+   (`crates/rizzdb-txn/src/lsm/colscan.rs`, `batch_stream.rs`; `crates/rizzdb-core/src/batch.rs`;
+   `crates/rizzdb-lsm/src/group.rs`, `run.rs`).
    - **Fused checks in the scan.** Each slot chunk of a loaded group carries a `Fold`: a chunk
      read from the file (structural) holds its `FusedCheck`; a chunk peeked from the cache
      (`Checked::Full`) holds the put its next contiguous decode must start at. `emit_puts` reads
@@ -2900,7 +2900,7 @@ Clarifications made during implementation (added by implementation commits).
      18 500: under the rule **the coordinator decides**. No cut is applied in this item.
    - **DoD, column run and crash campaign** at `65e85d5`: the full definition of done passes
      (nextest 1 257 passed, 1 skipped; doc tests, loom, docs, fmt, clippy, disallowed; the tiny
-     run 1 257 passed), and so does the `NEXDB_STORAGE=column` run (1 257 passed). No rerun was
+     run 1 257 passed), and so does the `RIZZDB_STORAGE=column` run (1 257 passed). No rerun was
      needed. The **1 200-run** local `release-checked` campaign (`crash --rows 300 --iterations
      2`, seeds 1000–1199 × reference, LSM and column-primary storage × 0 % and 50 % async; A5's
      `run_cursor_holds_one_group` and `compaction_copies_values_without_rows` pass): 1 200
@@ -2924,7 +2924,7 @@ Clarifications made during implementation (added by implementation commits).
      kernel and grouping, A10 and A11 carry exit 3's gates. The decision log's row 30 is the
      coordinator's.
 
-10. **Item A7: late materialization of a slice** (`crates/nexdb-txn/src/lsm/colscan.rs`,
+10. **Item A7: late materialization of a slice** (`crates/rizzdb-txn/src/lsm/colscan.rs`,
     `emit_puts`; the per-entry DICT `select` cut, note 9).
     - **The rules, per slice** (bulk: the slice's puts; local: its visible puts, each row's
       deciding entry). With `n` candidates, put range `R` (the first candidate's put to the
@@ -2968,11 +2968,11 @@ Clarifications made during implementation (added by implementation commits).
       tests (12 of 12).
     - **DoD, column run and crash campaign** at `1420a28`: the full definition of done passes
       (nextest and the tiny run 1 260 passed, 1 skipped; doc tests, loom, docs, fmt, clippy,
-      disallowed), the `NEXDB_STORAGE=column` run 1 260 passed, no rerun. The read path
+      disallowed), the `RIZZDB_STORAGE=column` run 1 260 passed, no rerun. The read path
       changed, so the 300-run local `release-checked` campaign (seeds 1000–1049 × three
       storages × 0 % and 50 % async): 300 passed, 0 failed.
 
-11. **Item A9: the executor's typed aggregation kernel** (`crates/nexdb-query/src/exec.rs`,
+11. **Item A9: the executor's typed aggregation kernel** (`crates/rizzdb-query/src/exec.rs`,
     `kernels.rs`; typed MIN/MAX and the Fx-map fallback cut, note 9).
     - **Shape.** `Aggregator` keeps a `Kernel` when the query has no key or one key of
       physical type `I64` and only `COUNT` (of anything) and `SUM`/`AVG` of `I64` inputs.
@@ -3004,7 +3004,7 @@ Clarifications made during implementation (added by implementation commits).
       batches to the per-row path): the results are the same, and Q3, whose residual repeats
       the pushed-down filter and keeps every row, runs on the kernel. A stream without a residual
       folds each batch without building a selection vector.
-    - **Tests** (`crates/nexdb-query/src/exec_kernel_tests.rs`): `typed_kernel_equals_value_fold`
+    - **Tests** (`crates/rizzdb-query/src/exec_kernel_tests.rs`): `typed_kernel_equals_value_fold`
       (property, 64 cases: keys of a small span, around 65 536, beyond it and at the `i64`
       extremes; small, near `i64::MAX` and near `i64::MIN` values; NULLs in none, some or many
       rows; filtered and unfiltered batches of 0–8 192 rows, 1–4 batches; five queries, three
@@ -3055,10 +3055,10 @@ Clarifications made during implementation (added by implementation commits).
       2.8×)** (coordinator).
     - **DoD** at `b6ae042` (after the review: Review log): the full definition of done passes (nextest and the tiny run
       1 265 passed, 1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the
-      `NEXDB_STORAGE=column` run 1 265 passed, no rerun. No storage path changed: no campaign.
+      `RIZZDB_STORAGE=column` run 1 265 passed, no rerun. No storage path changed: no campaign.
 
 12. **Item A10: the local protocol, the lever, D4 at 0.1 %, the column fraction** (local, no
-    GCP; `crates/nexdb-lsm/src/encoding.rs`, `crates/nexdb-bench/src/eshop.rs`).
+    GCP; `crates/rizzdb-lsm/src/encoding.rs`, `crates/rizzdb-bench/src/eshop.rs`).
     **Escalated before `p25-post-1`: Q2 and Q3 above 2.8 × after the lever, and D4's 0.1 %
     ratio above 3 ×** (decisions 17 and 18). Nothing below is a post run.
     - **A10's protocol.** `eshop-analytics --lines 10000000 --csv`, release, under
@@ -3067,7 +3067,7 @@ Clarifications made during implementation (added by implementation commits).
       Q1's sum and the Q2 and Q3 checksums equal DuckDB's. The bench now reports the median of
       5 warm runs (`Q1-Q3 warm median of 5`) next to the best of the first 3, and
       `eshop-analytics --reuse` times the queries over an earlier run's database (local only).
-      | | NexDB warm median of 5 | DuckDB 1.1.3, 1 thread | Ratio |
+      | | RizzDB warm median of 5 | DuckDB 1.1.3, 1 thread | Ratio |
       | --- | --- | --- | --- |
       | Q2, baseline | 370.8 ms | 37.2 ms | **9.97 ×** |
       | Q3, baseline | 311.0 ms | 36.7 ms | **8.47 ×** |
@@ -3116,14 +3116,14 @@ Clarifications made during implementation (added by implementation commits).
       before `p25-post-1`.
     - **DoD, column run and crash campaign** at `6f1828a`: the full definition of done passes
       (nextest and the tiny run 1 269 passed, 1 skipped; doc tests, loom, docs, fmt, clippy,
-      disallowed), the `NEXDB_STORAGE=column` run 1 269 passed, no rerun. The 300-run local
+      disallowed), the `RIZZDB_STORAGE=column` run 1 269 passed, no rerun. The 300-run local
       `release-checked` campaign (M12; seeds 1000–1049 × three storages × 0 % and 50 % async):
       300 passed, 0 failed.
 
 13. **Item A10b: the typed fused check, the scan's per-slice work, D4 at 0.1 %, the column
     fraction** (coordinator's bounded fix item before `p25-post-1`; local, no GCP;
-    `crates/nexdb-core/src/{batch,types}.rs`, `crates/nexdb-lsm/src/{encoding,colblock,run}.rs`,
-    `crates/nexdb-txn/src/lsm/colscan.rs`). **Q2 and Q3 meet ≤ 2.8 ×; D4 at 0.1 % does not
+    `crates/rizzdb-core/src/{batch,types}.rs`, `crates/rizzdb-lsm/src/{encoding,colblock,run}.rs`,
+    `crates/rizzdb-txn/src/lsm/colscan.rs`). **Q2 and Q3 meet ≤ 2.8 ×; D4 at 0.1 % does not
     (≤ 3 ×): reported, not fixed.** Nothing below is a post run.
     - **The typed fused check.** `DataType::i64_range` gives every `I64` type's G12 range
       (`Int64` all of `i64`, `Decimal(p, s)` ±(10^p − 1), `Date` and `Timestamp` their ends), so
@@ -3204,7 +3204,7 @@ Clarifications made during implementation (added by implementation commits).
       boundary; A10's 0.05 would now pick the bitmap at 3 %, 1.27 × the scan). With the old
       0.002 the automatic choice was above 1.25 × the fastest at 1 % (lookup 1.28 ×,
       `counts+residual` 1.59 ×). **Decision (coordinator, decision 9): 0.02, applied** before
-      `p25-post-1` (`crates/nexdb-query/src/plan.rs`). The pins follow: the rule tables gain
+      `p25-post-1` (`crates/rizzdb-query/src/plan.rs`). The pins follow: the rule tables gain
       a value of 20 rows of 1 000 (`a = 8`, taken from `a = 4`, now 27 rows), and
       `the_selectivity_rule_chooses_by_fraction_and_alternative` checks the boundary (20
       candidates the bitmap scan, 21 the table-columns scan, on `tc` and on `tcp` without
@@ -3212,18 +3212,18 @@ Clarifications made during implementation (added by implementation commits).
       the fraction on 500 rows (`a = id % 100`) instead of 5 000. ADR 0032's 0.002 is Phase
       24's value; the ADR is not edited.
     - **Deviations.** D4's goal is missed (above). The proptest regressions file of
-      `nexdb-core` gains five cases found while mutating `i64_bounds` (they pass on the real
+      `rizzdb-core` gains five cases found while mutating `i64_bounds` (they pass on the real
       code and pin edge inputs). The first DoD run failed `check-disallowed` (the typed
       variants named in `i64_bounds`); fixed in its own commit before the DoD below.
     - **DoD, column run and crash campaign** at `3b86118`: the full definition of done passes
       (nextest 1 273 passed, 1 skipped; the tiny run the same; doc tests, loom, docs, fmt,
-      clippy, disallowed), the `NEXDB_STORAGE=column` run 1 273 passed, 1 skipped, no rerun.
+      clippy, disallowed), the `RIZZDB_STORAGE=column` run 1 273 passed, 1 skipped, no rerun.
       The 300-run local `release-checked` campaign (seeds 1000–1049 × three storages × 0 % and
       50 % async): 300 passed, 0 failed.
 
 14. **Item A10c: the batched column fetch** (approved by the user after the GCP `p25-post`
-    medians missed D4's precondition and after the spike below; `crates/nexdb-lsm/src/iter.rs`, `crates/nexdb-txn/src/lsm.rs`,
-    `crates/nexdb-query/src/plan.rs`). Local only; D4 is read by one GCP `p25-post` run after
+    medians missed D4's precondition and after the spike below; `crates/rizzdb-lsm/src/iter.rs`, `crates/rizzdb-txn/src/lsm.rs`,
+    `crates/rizzdb-query/src/plan.rs`). Local only; D4 is read by one GCP `p25-post` run after
     this item.
     - **The D4 miss on GCP** (`p25-post-1` and `-2`, `facet-sel` lookup medians): the column
       table's bitmap lookup 390–419 µs, 3.54–4.71 ms and 8.87–10.2 ms at 0.1, 1 and 3 %
@@ -3237,7 +3237,7 @@ Clarifications made during implementation (added by implementation commits).
       ms, 2.0–2.8 ms). It confirmed the estimate of 100–150 ns an id: 57–150 ns an id whole
       call, against 300–500 before. The old path's cost was the per-key layering (a `Seek`, a
       `RunValue`, a `Row` per id, then `shape`), not memory misses.
-    - **Design.** `nexdb_lsm::multi_point_read_columns(mems, levels, seqs, at, slots, types)`
+    - **Design.** `rizzdb_lsm::multi_point_read_columns(mems, levels, seqs, at, slots, types)`
       probes each sequence newest first: the non-empty memtables (`newest_at`: an entry there
       decides), level 0's runs in order, then each deeper level's covering run (a run cursor
       and a group cursor per source, since the sequences ascend). In a run with groups, a
@@ -3310,12 +3310,12 @@ Clarifications made during implementation (added by implementation commits).
       decision 9).
     - **DoD, column run and crash campaign** at `95efd95`, run one after another: the full
       definition of done passes (nextest and the tiny run 1 278 passed, 1 skipped; doc tests,
-      loom, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run 1 278 passed, 1
+      loom, docs, fmt, clippy, disallowed), the `RIZZDB_STORAGE=column` run 1 278 passed, 1
       skipped, no rerun. The 300-run local `release-checked` campaign (seeds 1000–1049 × three
       storages × 0 % and 50 % async): 300 passed, 0 failed.
 
-15. **Item B1: projections out of the query layer** (`crates/nexdb-query`, `AccessPath` in
-    `crates/nexdb-core/src/query.rs`; ADR 0035 decisions 1 and 6; exit 10).
+15. **Item B1: projections out of the query layer** (`crates/rizzdb-query`, `AccessPath` in
+    `crates/rizzdb-core/src/query.rs`; ADR 0035 decisions 1 and 6; exit 10).
     - **Deleted:** `Scan::Column`, `column_scan`, `AccessPath::Column`, the `ColumnScan` explain
       line, the forced `Column` arm, and from `Reader` `projections_of`, `scan_projection_columns`,
       `try_scan_projection_columns` and `projection_covers` with their `Txn` forwards.
@@ -3326,7 +3326,7 @@ Clarifications made during implementation (added by implementation commits).
     - **A choice the spec left open:** `Reader::scan_projection` is deleted too. The spec's list
       names its three siblings; it has no other caller in the query layer, and only the bench's
       scan-cost recorder implemented it.
-    - **Tests rewired** (`crates/nexdb-query/tests`):
+    - **Tests rewired** (`crates/rizzdb-query/tests`):
       - `query.rs`: the `items` fixture has no projection. `check_all_paths` and the per-path
         loops force `TableColumns` where they forced `Column`. Goldens: rule 3 is the row scan
         of a row table plus a forced `TableColumnsScan … pushdown=value in (1.0, +∞) (forced)`;
@@ -3348,12 +3348,12 @@ Clarifications made during implementation (added by implementation commits).
         automatic fallbacks were projection fallbacks (519 bitmap fallbacks locally).
       - `streaming.rs`: the synthetic reader loses the deleted methods.
     - **The bench, by compilation** (B5's rewiring starts here). `AccessPath::Column` is replaced
-      by `AccessPath::TableColumns` in `crates/nexdb-bench`: the latency readers, the crash
+      by `AccessPath::TableColumns` in `crates/rizzdb-bench`: the latency readers, the crash
       loop's aggregate, V1–V3 and `facet-sel`'s `row+projection` scan path. The projection
       experiments and the `items_p` creation lose their projections with the engine API in item
       B2 (note 16). The bench's 45 tests pass.
 
-16. **Item B2: projections out of the engine** (`crates/nexdb-txn`, the model `tests/model`, and
+16. **Item B2: projections out of the engine** (`crates/rizzdb-txn`, the model `tests/model`, and
     the bench by compilation; ADR 0035 decisions 1 and 4; exits 10 and 12).
     - **Deleted files:** `projection.rs`, with the writer, `ProjectionShared`, `ProjectionRoot`,
       `ProjectionStats`, the task step, both generation swaps (compaction and rewrite), the
@@ -3391,14 +3391,14 @@ Clarifications made during implementation (added by implementation commits).
         with `Unsupported` if its catalog history holds `CreateProjection` or `DropProjection`,
         or its manifest names a `RepKey::Projection` component. The check runs right after the
         plan, over the checkpointed history and the WAL tail's catalog records (read without
-        writing by `nexdb_log::wal::catalog_records_after`), before the pre-replay lease's
+        writing by `rizzdb_log::wal::catalog_records_after`), before the pre-replay lease's
         manifest, a replay spill or any other write: a refused open adds, removes and changes
         no file (decision 5, D2; the review of B1–B2 found the first version, which checked
-        the tail after replay, adding a manifest per refused open). `nexdb-log` still decodes those records and keys until B4, and
+        the tail after replay, adding a manifest per refused open). `rizzdb-log` still decodes those records and keys until B4, and
         the engine's `RepKey::Projection` arms are `unreachable!`.
-      - **`ProjectionDef` and `ProjectionId` stay in `nexdb-core` until item B4.** The spec lists
-        them under B2, but `nexdb-log`'s `CatalogChange::CreateProjection`/`DropProjection` (B4)
-        and `nexdb-column`'s `file.rs` (B3) still carry them. `nexdb-txn` no longer names them.
+      - **`ProjectionDef` and `ProjectionId` stay in `rizzdb-core` until item B4.** The spec lists
+        them under B2, but `rizzdb-log`'s `CatalogChange::CreateProjection`/`DropProjection` (B4)
+        and `rizzdb-column`'s `file.rs` (B3) still carry them. `rizzdb-txn` no longer names them.
         Exit 10's identifier rule is checked at B5.
       - `testing::check_derived_files(_with)` lose `block_rows`, and `content_fallbacks` loses
         its `recovered` argument. The designed rebuild of a projection at a patch in its
@@ -3439,7 +3439,7 @@ Clarifications made during implementation (added by implementation commits).
         and `Latencies` lose the projection fields.
       - `facet-sel`'s `sel_proj` is a row table without its projection: loaded, indexed and
         compacted, but not swept (decision 15(b)).
-      - `ltm`'s third reader runs index lookups only. `nexdb-memory build-transient`,
+      - `ltm`'s third reader runs index lookups only. `rizzdb-memory build-transient`,
         `rep-bytes` and V4 measure the index only.
       - The crash loop checks the index and the forced table-columns aggregate, and
         `capture_bound.rs` uses two indexes.
@@ -3453,7 +3453,7 @@ Clarifications made during implementation (added by implementation commits).
       `Unsupported`, and no file is added, removed or changed.
     - **DoD, column run and crash campaign** at `988be73` (items B1 and B2 together), run one
       after another: the full definition of done passes (nextest and the tiny run 1 251 passed,
-      1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run
+      1 skipped; doc tests, loom, docs, fmt, clippy, disallowed), the `RIZZDB_STORAGE=column` run
       1 251 passed, 1 skipped, no rerun. The 300-run local `release-checked` campaign (seeds
       1000–1049 × three storages × 0 % and 50 % async): 300 passed, 0 failed. During the pinned
       seed search, seed 808 (LSM) once ended in `WriteStalled` under heavy local CPU load; it
@@ -3461,14 +3461,14 @@ Clarifications made during implementation (added by implementation commits).
       (Fixed in the review of B1–B2: the driver's stall timeout is 60 s, and its `HaltClock`
       runs 200 times as fast once the device halted; Review log.)
 
-17. **Item B3: `nexdb-column` reduced to the delta log** (`crates/nexdb-column`, the LSM's
-    `SchemaSnapshot` in `crates/nexdb-txn/src/lsm.rs`; ADR 0035 decision 3; exit 10).
+17. **Item B3: `rizzdb-column` reduced to the delta log** (`crates/rizzdb-column`, the LSM's
+    `SchemaSnapshot` in `crates/rizzdb-txn/src/lsm.rs`; ADR 0035 decision 3; exit 10).
     - **Deleted files:** `file.rs` with `file/tests.rs` (segment files), `generation.rs`
       (`GenerationBuild`, `SwapKind`, `Stale`), `merge.rs` (`Overlay`, `ScanStats`, the
       segment merge) and `segment.rs` (`Segment`, `SegmentBuilder`, `BLOCK_ROWS`, the blocks,
       encoders, `ZoneMap` and `BlockFilter`), and `proptest-regressions/view.txt` (its seeds
-      were of inputs with a segment). `nexdb-column` no longer depends on `nexdb-log` or
-      `crc32c`, and the bench's unused dependency on `nexdb-column` is dropped.
+      were of inputs with a segment). `rizzdb-column` no longer depends on `rizzdb-log` or
+      `crc32c`, and the bench's unused dependency on `rizzdb-column` is dropped.
     - **Deleted API:** `DeltaRoot::merge_scan`, `fetch` and `merge_cursor` with `MergeCursor`
       (`view.rs`'s scan and fetch over segment rows), `DeltaWriter::copy_entry` (generation
       builds only) and `DeltaWriter::segment`; from the oracle `DeltaStore`, `for_segment`,
@@ -3509,14 +3509,14 @@ Clarifications made during implementation (added by implementation commits).
         segment, generation and segment-file tests with their files.
       - Loom: `loom_root_publishes_whole_commits` reads through a cursor and
         `loom_reads_see_the_row_set_of_their_root` (was `loom_fetch_sees_the_row_set_of_its_root`)
-        with `newest_at`; `nexdb-txn`'s `loom_excluded_reader_never_sees_pruned_representations`
+        with `newest_at`; `rizzdb-txn`'s `loom_excluded_reader_never_sees_pruned_representations`
         reads the oracle's `visible_at` in place of a projection's merge scan.
     - **Until item B4,** `testing::write_derived_file` gives a projection entry (a fixture of
-      a refused database) `nexdb_log::testing::write_placeholder_derived_file`, since the
+      a refused database) `rizzdb_log::testing::write_placeholder_derived_file`, since the
       segment file writer is deleted.
 
-18. **Item B4: format generation B** (`crates/nexdb-log`, `crates/nexdb-core`, the engine's
-    recovery in `crates/nexdb-txn`; decision 13; ADR 0035 decisions 1 and 5; exits 10 and 11).
+18. **Item B4: format generation B** (`crates/rizzdb-log`, `crates/rizzdb-core`, the engine's
+    recovery in `crates/rizzdb-txn`; decision 13; ADR 0035 decisions 1 and 5; exits 10 and 11).
     - **Manifest v7** (`MANIFEST_V7_MAGIC`, format 2's layout). A CRC-valid v6 manifest is
       `Unsupported` with `MANIFEST_V6_UNSUPPORTED` ("manifest v6, a database written before
       Phase 25b, …"), named by its file, and recovery never falls back past it; `bootstrap`
@@ -3538,13 +3538,13 @@ Clarifications made during implementation (added by implementation commits).
       `unreachable!` arms. `FileKind::Segment` (`.seg`) is deleted: `FileKind::ALL` has four
       kinds, `parse_file_name` no longer recognizes `.seg`, and `CheckpointStats::segment_bytes`
       is deleted.
-    - **`nexdb-core`:** `ProjectionDef`, `ProjectionId`, `Error::UnknownProjection` (no user)
-      and `DataType::is_projectable` are deleted; so are `nexdb-log`'s `p0_type_tag` and
+    - **`rizzdb-core`:** `ProjectionDef`, `ProjectionId`, `Error::UnknownProjection` (no user)
+      and `DataType::is_projectable` are deleted; so are `rizzdb-log`'s `p0_type_tag` and
       `p0_type_from_tag` (segment files' type tags; `index_file_tests.rs` gets a local helper).
       None of exit 10's identifiers is left in `crates/`, comments included (they are named in
       words in the refusal messages and the tests' documentation).
     - **The interim refusal is replaced** (note 16, decision-log row 35(c)):
-      `recovery::refuse_projections` and `nexdb_log::wal::catalog_records_after` are deleted.
+      `recovery::refuse_projections` and `rizzdb_log::wal::catalog_records_after` are deleted.
       A database that could hold a projection has a v6 manifest and is refused by the plan, at
       the manifest, before anything past it is read or anything is written.
     - **Choices the spec left open** (by the ADR):
@@ -3566,7 +3566,7 @@ Clarifications made during implementation (added by implementation commits).
     - **Tests and fixtures** (the item changes 33 files in `crates/`, 616 insertions and 888
       deletions; the mechanical part was smaller than the estimate of about 200 because item B2
       had already moved the engine's fixtures to indexes):
-      - `nexdb-log`: the codec's strategies and golden bytes are payload 6, tags 1 and 7 are
+      - `rizzdb-log`: the codec's strategies and golden bytes are payload 6, tags 1 and 7 are
         refused, payload 5 joins the refused formats; the manifest tests use index keys 1 and 2
         in place of the projection's (key order and entry numbers unchanged), refuse v6 and v8,
         and reject `rep = 1` as invalid; `files.rs`'s `index_kind_and_no_segment_kind` (a
@@ -3575,7 +3575,7 @@ Clarifications made during implementation (added by implementation commits).
         kind check; the state, history and meta tests use indexes; the recovery matrix
         (`tests/recovery_v2.rs`) has index 1 on `t1` in place of the projection; new
         `wal::tests::crc_valid_frames_that_do_not_decode_are_corruption`.
-      - `nexdb-txn` (`tests/recovery_v2.rs`): `a_database_written_before_phase_25b_is_refused`
+      - `rizzdb-txn` (`tests/recovery_v2.rs`): `a_database_written_before_phase_25b_is_refused`
         replaces `a_database_with_a_projection_is_refused`: a v6 database, without and with a
         payload-5 `CreateProjection` (tag 1) planted in its WAL tail, is `Unsupported` naming the
         manifest and "a database written before Phase 25b" on the reference, LSM and column
@@ -3587,7 +3587,7 @@ Clarifications made during implementation (added by implementation commits).
         naming the segment, nothing deleted or rewritten) and `a_leftover_segment_file_is_left_alone`
         (two `.seg` files, below and above `next_file_id`, survive two opens and checkpoints
         unchanged and are never in the frozen orphan set).
-    - **Review of B3–B4** (Review log; `crates/nexdb-log/src/wal.rs`, `checkpoint.rs`):
+    - **Review of B3–B4** (Review log; `crates/rizzdb-log/src/wal.rs`, `checkpoint.rs`):
       - **A directory without a valid manifest** (`holds_data`, `legacy_database`; M1). In a
         format 6 segment, every CRC-valid frame holds data whatever its payload byte: the
         pre-filter (`plausible_frame`) accepts payload format 5 (Phases 24b and 25a), 6 and
@@ -3620,20 +3620,20 @@ Clarifications made during implementation (added by implementation commits).
     - **DoD, column run and crash campaign** (items B3 and B4). At `269d5fd` (B3) the workspace
       nextest run passed (1 210). On B4's tree, run one after another: the full definition of
       done passes (nextest and the tiny run 1 213 passed, 0 skipped; doc tests, loom with the
-      two `nexdb-column` models, docs, fmt, clippy, disallowed), the `NEXDB_STORAGE=column` run
+      two `rizzdb-column` models, docs, fmt, clippy, disallowed), the `RIZZDB_STORAGE=column` run
       1 213 passed, no rerun. Recovery's open path changed, so the 300-run local
       `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 ×
       reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed.
 
 19. **Item B5: tests, bench and README rewired; the saturation test, the identifier rule, P1
-    criterion 3** (`crates/nexdb-txn/src/index.rs`, `crates/nexdb-query/tests/differential.rs`,
+    criterion 3** (`crates/rizzdb-txn/src/index.rs`, `crates/rizzdb-query/tests/differential.rs`,
     `scripts/check-disallowed.sh`, `README.md`, and comments across `crates/`; ADR 0035; exits
     10 and 12; decision-log rows 26, 35 and 37).
     - **The bench** was rewired in items B1 and B2 (row 35(a); notes 15 and 16). B5 checked it
       against "Phase 25b: what goes, in order": `latency` is index-only in every mode
       (`Standard` and `IndexOnly` are the same run), `facet-sel` keeps `sel_proj` as a row
       table without its projection and drops its `row+projection` points, and `ltm`,
-      `nexdb-memory` (`build-transient`, `rep-bytes`, V4), V1–V3 and the crash loop keep their
+      `rizzdb-memory` (`build-transient`, `rep-bytes`, V4), V1–V3 and the crash loop keep their
       index parts only. What remained was prose: the e-shop report's `representation_bytes`,
       `ltm`'s range and version-check comments, the latency flag's comment, the `rep-bytes`
       test's documentation, and the file-kind classifier's `.seg` arm (no such file is written
@@ -3686,7 +3686,7 @@ Clarifications made during implementation (added by implementation commits).
       model crate (`tests/model`) is included, since it is part of the engine's test surface
       and held projection operations until item B2. No line needs a marker today.
     - **P1 exit criterion 3, restated** (finding M13; decision-log row 37). New test
-      `forced_table_columns_at_visible_ts_is_covered` (`nexdb-query`'s differential): after
+      `forced_table_columns_at_visible_ts_is_covered` (`rizzdb-query`'s differential): after
       every step of 60 model histories with GC, storage work and index rebuilds, on the
       reference and LSM row tables and on column-primary tables, a fresh `begin_read_only()`
       snapshot (asserted equal to `visible_ts`) answers the forced `TableColumns` `SELECT *`
@@ -3698,7 +3698,7 @@ Clarifications made during implementation (added by implementation commits).
       only column layout, with the retirement (ADR 0035); the SQL sketch creates a
       column-primary table with an ordered and a bitmap index in place of `CREATE PROJECTION`;
       the first end-to-end experiment runs row- and column-primary tables with the category
-      index; the workspace tree's `nexdb-column` is the delta log. The vision sections on
+      index; the workspace tree's `rizzdb-column` is the delta log. The vision sections on
       column segments describe a column representation in general and stay.
     - **Prose in `crates/`.** Comments that still described projections as existing are
       rewritten: the maintenance section's install list (`EngineInner::maintenance_section`:
@@ -3709,38 +3709,38 @@ Clarifications made during implementation (added by implementation commits).
       (`table::Projection`, the columns a read returns).
     - **Fate of every test file that used a projection** (exit 12; the details are in notes
       15–18):
-      - **Deleted as projection-only:** `nexdb-txn`'s `src/projection_tests.rs` (its
+      - **Deleted as projection-only:** `rizzdb-txn`'s `src/projection_tests.rs` (its
         saturation test's index half is `prune_installs_under_saturation`, above),
         `src/projection_loom.rs`, `src/loom_read_guard/projection.rs` and `tests/projection.rs`;
-        `nexdb-column`'s `src/file/tests.rs` with the segment, generation and merge tests and
+        `rizzdb-column`'s `src/file/tests.rs` with the segment, generation and merge tests and
         `proptest-regressions/view.txt`. Single tests deleted in kept files are listed in notes
         15 (`bitmap_planner.rs`), 16 (`differential.rs`, `engine.rs`, `read_errors.rs`) and 17
-        (`nexdb-column`'s `view.rs`).
+        (`rizzdb-column`'s `view.rs`).
       - **To a bitmap index** (persisted decisions, recovery, crash, maintenance, work bound,
-        drops): `nexdb-txn`'s `tests/persisted_{crash,decisions,recovery,writes}.rs`,
+        drops): `rizzdb-txn`'s `tests/persisted_{crash,decisions,recovery,writes}.rs`,
         `checkpoint.rs`, `recovery_v2.rs`, `lsm_storage.rs`, `process_kill.rs`,
         `touched_apply.rs`, `carry_forward.rs`, `maintenance.rs`, `work_bound.rs`, `drops.rs`,
         `read_errors.rs`, `index.rs`, `engine.rs`, `stress.rs`, `differential.rs`,
         `common/mod.rs`, and in `src/` `checkpoint_capture_tests.rs`, `lib_tests.rs`,
         `recovery.rs`, `synchronous.rs`, `handover.rs`, `registry.rs` and the loom models'
-        oracle; `nexdb-log`'s `manifest/tests.rs`, `checkpoint/v2_tests.rs`, the codec, state,
+        oracle; `rizzdb-log`'s `manifest/tests.rs`, `checkpoint/v2_tests.rs`, the codec, state,
         history and meta tests and `tests/recovery_v2.rs` (index keys and `CreateIndex` in
         place of the projection's); the model (`tests/model`: `history.rs`, `model.rs`,
         `tests/history.rs`); the bench's `crash.rs`, `tests/crash_loop.rs`,
         `tests/capture_bound.rs`, `ltm.rs`, `bin/memory.rs` and `tests/experiments.rs`.
       - **To a column-primary table or the table-columns scan** (column access paths):
-        `nexdb-query`'s `tests/query.rs`, `differential.rs`, `streaming.rs` and
-        `bitmap_planner.rs`; `nexdb-txn`'s `tests/schema_evolution.rs` and `columnar.rs`;
+        `rizzdb-query`'s `tests/query.rs`, `differential.rs`, `streaming.rs` and
+        `bitmap_planner.rs`; `rizzdb-txn`'s `tests/schema_evolution.rs` and `columnar.rs`;
         the bench's V3, latency readers, the crash loop's aggregate, `facet-sel` and
         `tests/correctness.rs`.
-      - **Schema only** (`Segment` → `MemSchema`): `nexdb-lsm`'s `tests/tree.rs` and the
+      - **Schema only** (`Segment` → `MemSchema`): `rizzdb-lsm`'s `tests/tree.rs` and the
         LSM's memtable tests; `index_file_tests.rs` (a local type-tag helper).
     - **Deleted lines** (exit 10): `git diff --shortstat c523f29~1 cab8eaa -- crates/` (Part B,
       items B1–B5): 111 files changed, 3 325 insertions, 13 762 deletions.
     - **DoD, column run, crash campaign** at `cab8eaa`, run one after another: fmt, clippy,
       disallowed (the new rule included), the 50 nextest runs above (the first is the DoD's),
       doc tests, loom (47 tests), docs, the tiny run (1 225 passed, 0 skipped) and the
-      `NEXDB_STORAGE=column` run (1 225 passed), no rerun. The 600-run local
+      `RIZZDB_STORAGE=column` run (1 225 passed), no rerun. The 600-run local
       `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1099 ×
       reference, LSM and column-primary storage × 0 % and 50 % async): 600 passed, 0 failed.
       During the investigation of run 47, a second workspace nextest ran beside the load run
@@ -3779,7 +3779,7 @@ the same kernel, so no control run was made. See
 
 | Exit | Outcome |
 | --- | --- |
-| 10 Removal | Met by items B1–B5 (notes 15–19): the fifteen identifiers are gone from `crates/` and `tests/model`, and `check-disallowed.sh`'s rule enforces it; `nexdb-column` is the delta log (`MemSchema`); the README and P1 criterion 3 are restated (row 37(a)); deleted lines: 111 files, 3 325 insertions, 13 762 deletions over `c523f29~1..cab8eaa`. |
+| 10 Removal | Met by items B1–B5 (notes 15–19): the fifteen identifiers are gone from `crates/` and `tests/model`, and `check-disallowed.sh`'s rule enforces it; `rizzdb-column` is the delta log (`MemSchema`); the README and P1 criterion 3 are restated (row 37(a)); deleted lines: 111 files, 3 325 insertions, 13 762 deletions over `c523f29~1..cab8eaa`. |
 | 11 Generation B | Met by item B4 (note 18): manifest v7, payload 6, tags 1 and 7 invalid, v6 refused with nothing deleted, `.seg` files left alone (rows 36(a)–(d)). |
 | 12 Tests rewired | Met by items B1–B5 (notes 15–19): the fate of every test file in note 19; `prune_installs_under_saturation` replaces the saturation test and passed 50 consecutive workspace runs at `cab8eaa` (row 37(b)). |
 | 13 No regression | Met: paced p50s 0.844–0.993 ×, closed-loop ops/s 0.998 ×, every `lsm-reads` kind 0.941–1.002 × (column-primary point by key 0.844 ×, 1.000 × against `p25-post-5`), commit p50 0.967 ×, `facet-sel` forced paths on `sel_row` 0.819–1.041 × and `sel_col` 0.901–1.031 ×, Q2 and Q3 warm 1.015 × and 1.014 ×. **Missed: "criterion 4 still met"**, Q3 at 3.14 × DuckDB (3.02 × in 25a; Q2 met at 2.77 ×). Most of the rise is DuckDB's 1 ms timer (33 → 32 ms in two runs). The miss is carried by row 34(a) and needs the coordinator's confirmation (row 40). **Reported:** `wa-lsm-100` 124.9 and 148.4 with debt, against 120.8 and 147.2. The spread comes from in-window push-downs (≈ 10.5 each, 4–6 on both commits) and level-1 merges (≈ 3.5 each, 0 in 25a, 1–2 in 25b), net of the segment files removed (−2.75, or −5.6 with debt). Peak RSS is unchanged, except `wa-lsm-100`'s harness samples (1.30 ×) and the analytics loader's row 33(d) fixes (0.055 ×). |
@@ -3860,7 +3860,7 @@ the work item becomes `Reviewed`.
 | spec | agent review round 3 (R3-L1, low) | The estimator and the `sel_col` table disagreed on `pad` | `pad` counted at 30 bytes (26 + 4 for PLAIN at most), giving ≈ 14 600–14 900 rows and ≈ 67–69 deep groups; the text, the model and the goldens follow |
 | spec | agent review round 3 (R3-L2, low) | Writer memory wording | A group can exceed `group_entries` only by its last sequence; the bound is `max_group_entries` (spec and ADR 0019 note) |
 | spec | agent review round 3 (R3-L3, low) | Step 3 left a non-isolated boundary group unhandled | Such a group is loaded and goes to step 4, which bounds its slice at `b` |
-| spec | agent review round 3 (R3-L4, low) | Wrong test location | `checkpoints_flushes_and_compactions_run_concurrently` is at `crates/nexdb-txn/tests/lsm.rs:499` |
+| spec | agent review round 3 (R3-L4, low) | Wrong test location | `checkpoints_flushes_and_compactions_run_concurrently` is at `crates/rizzdb-txn/tests/lsm.rs:499` |
 | spec | agent review round 3 (R3-L5, low) | The interim scan over format 2 between A4 and A6 was unlisted | A4 adapts `merge_all` to format 2 (≈ 120 lines; whole slots, no `FusedCheck`), so `scan_fuses_the_check_across_slices` fails at A6b's parent commit |
 | spec | agent review round 3 (R3-L6, low) | Q3's fused gate was exact although Q3 gathers two slots | `rows ≤ values_checked_fused + values_checked_cached ≤ 1.01 × rows`, with `fused_abandoned` reported |
 | spec | agent review round 3 (R3-L7, low) | A9's typed MIN/MAX and the Fx fallback were not cuttable | Third entry of the cut list (≈ −370) (coordinator); the pass-through left the list (now mandatory, R3-H1) |
@@ -3909,7 +3909,7 @@ the work item becomes `Reviewed`.
 | A3 | review of A3–A4 (L6, low) | `FusedCheck::begin` advanced `next` before decoding, so a slice that failed part-way left the check looking complete (`encoding.rs:478`) | `next` moves after the slice is folded whole; a failed slice abandons the check. `a_failed_slice_abandons_the_fused_check` (fails before) |
 | A4 | review of A3–A4 (L7, low) | The engine tests' `small_column_blocks` kept `max_group_entries` at the default, so no continuation ran end to end | `max_group_entries` 16. That alone produced none (the workloads keep one version per row and run), so `a_column_compaction_of_a_continued_sequence_crashed_at_every_operation` adds a pinned reader and 40 versions of one row; the 300-run local campaign was rerun (note 5) |
 | A5 | coordinator (after the review of A3–A4, M3) | Cache isolation: compaction inputs entered the block cache (`block_for_scan`) | Compaction and GC input cursors read without the cache; acceptance test `compaction_inputs_do_not_fill_the_cache` (cold runs leave it empty, warm runs leave its resident set, inserts, hits and misses unchanged); the ≈ 20 MB bound restored in note 5 (note 6) |
-| A5 | A3–A4 review DoD (tiny step) | `filtered_counts_over_an_index_built_online` hung 828 s after a `wait_for_index` timeout: its writer never stopped when the main closure panicked (`crates/nexdb-txn/tests/facets.rs`) | A drop guard sets the stop flag, so the timeout fails the test; the 60 s bound is unchanged (note 6) |
+| A5 | A3–A4 review DoD (tiny step) | `filtered_counts_over_an_index_built_online` hung 828 s after a `wait_for_index` timeout: its writer never stopped when the main closure panicked (`crates/rizzdb-txn/tests/facets.rs`) | A drop guard sets the stop flag, so the timeout fails the test; the 60 s bound is unchanged (note 6) |
 | A5 | review of A5 (1, high) | `read_chunk`'s rules were untested: removing G3, G4, G4 against the index, `check_zone`, `check_timestamps` or the full slot check left every test passing (`run.rs` ≈ 2237–2330) | `chunk_reads_check_every_rule` (`row_groups.rs`): through `RunHandle::chunk` and through a `get_sorted` fetch, G3, G4 within a sequence, against the index and across a continuation, G5, and on a slot G7 (also an overflowing base, G16), G8, G9, G11, G12 and G13, each by `starts_with(rule)`; `compaction_outputs_pass_the_chunk_rules` (G13 and the directory on a compaction's outputs with NULLs and a nulled slot). Mutation check: each of the seven checks removed in turn fails the test; a zone that counts NULL placeholders fails the compaction test. The continuation check now runs before the last-against-index one, and a value error's reason starts with its rule (`… (slot c)`) |
 | A5 | review of A5 (2, high) | `Levels::versions` seeked a row-read cursor per key, which rebuilt the key's group (`group_from_chunks`, O(group)) for every key of GC's `retained_values` | `RunHandle::versions_of`, the point path into continued groups, used by `Levels::versions` for format 2; `versions_read_the_point_path` (6 chunks a key for groups of 64 and 4 096). `workload_matches_the_shadow_oracle` (column): median 6.4 s against the parent's 6.0 s (note 6) |
 | A5 | review of A5 (3, medium) | A row-read cursor held ≈ 60 bytes an entry, above the spec's 17 | The cursor keeps only the row keys (8 bytes an entry) and reads timestamps, kinds and slots in place; its current row is built on first use. `row_read_cursor_holds_17_bytes_an_entry`: 8.01 bytes an entry |
@@ -3919,7 +3919,7 @@ the work item becomes `Reviewed`.
 | A5 | review of A5 (7, low) | A failed value read as NULL (`Values::Chunks`) or as a tombstone (`EntryRef::value`) | Both `expect` with the invariant stated (fully checked chunks and a group checked whole read every value); the row build itself returns the error |
 | A5 | review of A5 (8, low) | Single-key point reads always read the timestamps; their row-tree callers drop them | `RunHandle::get_value`, `Levels::get_value`, `point_read_value`, used by `TableReader::get` and `get_by_key`; `untimed_point_read_reads_no_timestamps`; note 6 amended; the `max_ts` exception documented on `multi_point_read_projected` |
 | A5 | review of A5 (9, low) | `crashes_in_every_build_step` hopped seeds | The interleaving is seeded by `seed` alone and a commit follows each step entering a phase, so the stride-1 sweep covers every step by construction; seed 23 restored, every step and the flag asserted; seeds 23–28 and tiny pass |
-| A5 | review of A5 (10, low) | The build-transient term counted every format-2 run and measured `read_block` | Cursors = level-0 runs + non-empty deeper levels, each charged the peak of a real `RunCursor::seek` walk with every row touched (38 / 77 KiB at 25 000 / 100 000 rows); the flatness check stays meaningful (`nexdb-bench` now depends on `nexdb-lsm`) |
+| A5 | review of A5 (10, low) | The build-transient term counted every format-2 run and measured `read_block` | Cursors = level-0 runs + non-empty deeper levels, each charged the peak of a real `RunCursor::seek` walk with every row touched (38 / 77 KiB at 25 000 / 100 000 rows); the flatness check stays meaningful (`rizzdb-bench` now depends on `rizzdb-lsm`) |
 | A6a | review of A6a (1, medium) | `Column::set_from` decoded a `Dict` source's code before checking its validity: the junk code of a NULL slot panicked (`batch.rs:307`) | Only a valid slot is decoded (a NULL writes NULL); the logical-type check is documented as debug-only and the panic names the variants; `set_from_copies_every_type_and_null_slots` (every type, a NULL source, the `Dict` junk code; fails before) and `set_from_panics_out_of_range_and_into_dict` |
 | A6a | review of A6a (2, medium) | Some rules were caught only by the property test | Deterministic tests, each mutation-checked: `a_zone_excluded_continued_group_is_not_skipped` (M13: a skip ignoring `continued`), `a_group_ending_at_another_head_is_merged_there` (M14: `last_seq > b`), `a_continued_single_sequence_group_is_merged_at_its_boundary` (M1), `group_winners_are_gathered_into_their_rows_before_a_continuation` (M6: no flush before the continuation; M7: `set_from` from the wrong source row), `a_local_slice_filters_its_candidates_only` (M17: a local slice treated as contiguous) |
 | A6a | review of A6a (3, low) | `scan_memory_is_bounded_with_tiny_groups` never merged (disjoint keys) | The rounds update one key set: every level-0 run holds every row, the scan merges all 60 rows across the 21 sources (asserted), and holds at most 9 908 bytes between batches |
@@ -3931,36 +3931,36 @@ the work item becomes `Reviewed`.
 | A6b | review of A6b (2, low) | `collect_checked` was relaxed for every stream | The row path (`txn.rows`, `rows_columns`) keeps every batch but the last full; a column stream's batches before the last hold at least `max(1, max / 8)` rows (its chunks of 50 are below `max`, so no split remainder) |
 | A6b | review of A6b (3, pre-existing) | `filtered_counts_over_an_index_built_online` failed about 1 run in 150 on column and LSM storage, origin/main too: the online build takes its snapshot after the writer's first commits, so the `visible_ts()` sampled when `create_index` returns can lie below the index's coverage (`maintenance.rs:345`), and `wait_for_index` returns `false` at once | `index_on` retries with a fresh `visible_ts()` (up to 10 times). 300 runs of the test (three storages each): 0 failures |
 | A6b | review of A6b (4, low) | (a) a correct debug assertion was removed on a wrong claim; (b) no test of a cached chunk decoded with a gap; (c) the `append` property test never took the `Dict` fast path; (d) no chunk at exactly the move-through size, no test of `begin_sequence` in `push_columns`; (e) `crc_bytes` understates; (f) A7 must not rely on the DICT order before `finish` | (a) restored, note 8 corrected; (b) `a_cached_chunk_decoded_with_a_gap_counts_nothing` (a point read fills the cache, a memtable entry inside the group: nothing counted); (c) the property test builds a `Dict` target over the source's dictionary `Arc`; (d) a 2-row chunk case in `bulk_append_equals_per_row_pull` (moved), `last_sequence_bytes_is_the_same_through_push_columns`; (e), (f) in note 8. Mutations, each caught: a cached chunk advancing past a gap, cached chunks counted as abandoned, no `begin_sequence` in `push_columns`, move-through at `>` instead of `≥`, `append` copying extra codes and a wrong validity in the fast path (both through the property test) |
-| A6b | review of A6b, DoD | The DoD and the column run after the fixes | At `cc68559`/`a5ed391`: nextest 1 259 passed (1 skipped), doc tests, loom, docs, fmt, disallowed pass; clippy failed on two conversions in the new long-sequence test (fixed in `a5ed391`, then clean); the tiny run stopped at `swaps_install_under_saturation` (`projection_tests.rs:625`, its 10 s deadline under saturation: load-sensitive, unrelated) and passed on the one rerun (1 259 passed); the `NEXDB_STORAGE=column` run 1 259 passed. No campaign: the format, the scan and the stream are unchanged beyond the restored debug assertion |
-| A7 | review of A7 (1, medium) | Step 1's gather branch was untested for NULL filter values: a mutation letting a NULL pass survived every `nexdb-txn` test (`colscan.rs`, the `else` of step 1) | `late_materialization_decodes_the_kept_rows` filters the nullable text column, version `v` of key `k` written as `row(k, 9k + v)` so some newest versions are NULL, with 9 versions a row (gathered) and 2 (decoded): the rows are the non-NULL newest versions. The mutation now fails |
+| A6b | review of A6b, DoD | The DoD and the column run after the fixes | At `cc68559`/`a5ed391`: nextest 1 259 passed (1 skipped), doc tests, loom, docs, fmt, disallowed pass; clippy failed on two conversions in the new long-sequence test (fixed in `a5ed391`, then clean); the tiny run stopped at `swaps_install_under_saturation` (`projection_tests.rs:625`, its 10 s deadline under saturation: load-sensitive, unrelated) and passed on the one rerun (1 259 passed); the `RIZZDB_STORAGE=column` run 1 259 passed. No campaign: the format, the scan and the stream are unchanged beyond the restored debug assertion |
+| A7 | review of A7 (1, medium) | Step 1's gather branch was untested for NULL filter values: a mutation letting a NULL pass survived every `rizzdb-txn` test (`colscan.rs`, the `else` of step 1) | `late_materialization_decodes_the_kept_rows` filters the nullable text column, version `v` of key `k` written as `row(k, 9k + v)` so some newest versions are NULL, with 9 versions a row (gathered) and 2 (decoded): the rows are the non-NULL newest versions. The mutation now fails |
 | A7 | review of A7 (2, coordinator decision) | Rule 2's `8k ≥ n` decoded `R ≫ n` values for a local slice of many versions a row (a hot row, or no filter at all) | Rule 2 is `8k ≥ R` (spec rule text, the exit-2 formula and note 10 amended); without a filter a local slice with `R > 8n` gathers at the candidates. Bulk slices are unchanged and the eshop pin stays `n + 2f`. Cases on both sides of the new edge (`R = 64`: 8 and 7 kept; `R = 159`: 20, 19 and 10); mutations `>` for `≥` and `n` for `R` fail |
 | A7 | review of A7 (3, low) | The two A6b tests switched to sparse filters lost their dense cases | Kept as extra cases: a dense filter reports the planted G8 through step 2 (`scan_fuses_the_check_across_slices`) and counts both cached chunks (`cached_full_chunks_count_as_values_checked_cached`) |
 | A7 | review of A7 (4, low) | `filter_evaluations` was not asserted | Asserted exactly: the non-NULL values of `R` when step 1 decodes, of the `n` candidates when it gathers; mutations counting NULLs in either branch fail |
 | A7 | review of A7 (5, optional) | A redundant `k > 0 &&` | Dropped: `8k ≥ R` excludes `k = 0` (commented). Mutation check after the review: 16 of 16 caught (the 12 of note 10 with step 2's new form, NULLs passing, NULLs counted in each branch, step 2 at `n`) |
-| A7 | review of A7, DoD | The DoD, the column run and the campaign after the fixes | At `97cf732`: nextest and the tiny run 1 260 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `NEXDB_STORAGE=column` run 1 260 passed; no rerun. The read path changed (rule 2), so the 300-run `release-checked` campaign: 300 passed, 0 failed |
+| A7 | review of A7, DoD | The DoD, the column run and the campaign after the fixes | At `97cf732`: nextest and the tiny run 1 260 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `RIZZDB_STORAGE=column` run 1 260 passed; no rerun. The read path changed (rule 2), so the 300-run `release-checked` campaign: 300 passed, 0 failed |
 | A9 | A9 escalation (coordinator) | Q2's kernel above 1.6 ns a row locally (1.43–2.66 ns in three runs) | Time-boxed investigation: median of 9 pinned runs 2.37 ns (IQR 2.27–2.43); no `perf` or PMU on the VM, in-process timers instead; a per-batch min/max pre-check was slower and reverted; the per-query setup left the batch loop. Gate missed locally, recorded in note 11; A10's DuckDB ratio on GCP decides |
 | A9 | review of A9 (1, medium) | The first keys fixed the slots for the whole query: an outlier first key left 1 of 100 001 rows to the kernel; Date keys spanning more than 65 536 days and Timestamp keys rarely reached it | Re-base at batch granularity (coordinator): the rest of a batch whose range fits 65 536 values and whose re-base is amortized (rows since the last ≥ slots) flushes the slots' totals into the groups and re-bases; otherwise today's path. `the_kernel_rebases_at_batch_granularity` (outlier first: 100 001 of 100 001; alternating ranges; not amortized); the condition and the flush mutation-checked (note 11) |
 | A9 | review of A9 (2, low) | Removing the `i64::MIN` clamp of the growth passed every test | Key modes near each extreme in the property test (40 000 values from it, so windows reach the clamp; 140 000 rarely fit one), `growth_is_clamped_at_the_i64_extremes`, and a debug assertion that every slot's key is an `i64` (a window past `i64::MAX` holds no row, so that clamp was otherwise unobservable): both clamps' removals fail |
 | A9 | review of A9 (3, low) | No Decimal, Date or Timestamp key, no AVG of a Decimal | Decimal (`d`) and Date (`dt`) keys and `avg("d")` in the property test's queries (small Decimal keys with the small key span), and `decimal_and_date_keys_run_on_the_kernel` (both keys on the kernel path, equal to the oracle). Timestamp keys share the `I64` path |
 | A9 | review of A9 (4, info) | The kernel stopped part-way through a batch | The decision for the rest of a batch is now made over its whole key range (re-base or today's path); a part-way hand-over remains when that range is wider than 65 536 or the re-base is not amortized (note 11) |
-| A9 | review of A9, DoD | The DoD and the column run after the fixes | At `756e8a0`: nextest and the tiny run 1 268 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `NEXDB_STORAGE=column` run 1 268 passed; no rerun. No storage path changed: no campaign |
-| A10b | review of A10/A10b (`6f1828a..3b86118`; 1, medium) | `crates/nexdb-txn/src/lsm/colscan.rs:1322`: a clean slice ended at `q.min(p + units)`, and `units = max - examined`: `next_chunk(usize::MAX)` after a chunk ending inside a clean group overflowed (debug: panic; release: wrapped, dropping the rest of the table, 3 of 50 rows) | The slice ends at `p + units.min(q - p)` (no addition of `units`; `44b0e84`). `a_huge_max_after_a_partial_clean_group_keeps_every_row` (the reviewer's case; debug and release, both fail on the old bound). No other addition in the new fast paths takes `max` or `units` (`p..p + 1` has `p` below the group's length; the row ids add positions to `first_seq`) |
+| A9 | review of A9, DoD | The DoD and the column run after the fixes | At `756e8a0`: nextest and the tiny run 1 268 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `RIZZDB_STORAGE=column` run 1 268 passed; no rerun. No storage path changed: no campaign |
+| A10b | review of A10/A10b (`6f1828a..3b86118`; 1, medium) | `crates/rizzdb-txn/src/lsm/colscan.rs:1322`: a clean slice ended at `q.min(p + units)`, and `units = max - examined`: `next_chunk(usize::MAX)` after a chunk ending inside a clean group overflowed (debug: panic; release: wrapped, dropping the rest of the table, 3 of 50 rows) | The slice ends at `p + units.min(q - p)` (no addition of `units`; `44b0e84`). `a_huge_max_after_a_partial_clean_group_keeps_every_row` (the reviewer's case; debug and release, both fail on the old bound). No other addition in the new fast paths takes `max` or `units` (`p..p + 1` has `p` below the group's length; the row ids add positions to `first_seq`) |
 | A10b | review of A10/A10b (2, minor) | `Out` reserves `max.min(8 192)` per `next_chunk` | Left as is (coordinator: fine; an estimate by the rows left would need the slice before the reservation) |
-| A10b | review of A10/A10b, DoD | The DoD, the column run and a campaign after the fix and the column fraction (`9fbbecd`) | At `44b0e84`: nextest and the tiny run 1 274 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `NEXDB_STORAGE=column` run 1 274 passed; no rerun. The scan path changed: a 100-run `release-checked` campaign (seeds 1000–1016 for reference and LSM, 1000–1015 for column, × 0 % and 50 % async): 100 passed, 0 failed. An earlier DoD of `9fbbecd` failed three load- and timing-sensitive bench tests (`eshop_paced_analytics_*`, `a_backfill_stays_within_its_buffer_plus_8_mib`: "File exists") and `swaps_install_under_saturation` because two nextest runs of the same target overlapped (a run started before the column run had ended, sharing `CARGO_TARGET_TMPDIR`) next to the review's worktree tests; not counted, superseded by this run |
-| A10c | review of A10c (`d9c696b..56d066a`; no findings) | An independent review checked version resolution (memtables, L0 in order, deeper levels; Absent only outside every group of a grouped run), cursors, id order and stretch assembly, schema widths (default and NULL), counters and the G checks, and panics; nothing reproduced. Gaps: the commit's proptest never reaches level 2 or runs without groups; `bitmap_plans_equal_the_row_path` requires no automatic bitmap plan on column tables | The reviewer's proptest is adopted as `crates/nexdb-lsm/tests/column_gather_equals_per_key.rs` (L0, levels 1–3 split into runs, runs without groups, narrower rows, versions, tombstones, snapshots; 3 000 cases in review). The planner gap is left: the rule tests pin the column fraction and results are still checked against the row path |
+| A10b | review of A10/A10b, DoD | The DoD, the column run and a campaign after the fix and the column fraction (`9fbbecd`) | At `44b0e84`: nextest and the tiny run 1 274 passed (1 skipped), doc tests, loom, docs, fmt, clippy, disallowed pass; the `RIZZDB_STORAGE=column` run 1 274 passed; no rerun. The scan path changed: a 100-run `release-checked` campaign (seeds 1000–1016 for reference and LSM, 1000–1015 for column, × 0 % and 50 % async): 100 passed, 0 failed. An earlier DoD of `9fbbecd` failed three load- and timing-sensitive bench tests (`eshop_paced_analytics_*`, `a_backfill_stays_within_its_buffer_plus_8_mib`: "File exists") and `swaps_install_under_saturation` because two nextest runs of the same target overlapped (a run started before the column run had ended, sharing `CARGO_TARGET_TMPDIR`) next to the review's worktree tests; not counted, superseded by this run |
+| A10c | review of A10c (`d9c696b..56d066a`; no findings) | An independent review checked version resolution (memtables, L0 in order, deeper levels; Absent only outside every group of a grouped run), cursors, id order and stretch assembly, schema widths (default and NULL), counters and the G checks, and panics; nothing reproduced. Gaps: the commit's proptest never reaches level 2 or runs without groups; `bitmap_plans_equal_the_row_path` requires no automatic bitmap plan on column tables | The reviewer's proptest is adopted as `crates/rizzdb-lsm/tests/column_gather_equals_per_key.rs` (L0, levels 1–3 split into runs, runs without groups, narrower rows, versions, tombstones, snapshots; 3 000 cases in review). The planner gap is left: the rule tests pin the column fraction and results are still checked against the row path |
 | A11 | review of item 11 (`52ce6d3..944890d`; 1, cosmetic) | The own-write key count (`own_keys`) was checked against every change of `writes` (insert, update, update_columns, delete; no savepoints or reuse), failed operations (counts change only after every check), key changes (rejected), the key encoding (the snapshot's catalog version; canonical values) and secondary unique indexes (a separate path); a temporary test on all three storages and the model test for seeds 0–60 passed. Cosmetic: `admit_storage`'s `help_error` is not cleared after a later successful help step, so a later timeout may name an older error | Left as is (coordinator: it is still the last help error; the reason is diagnostic only) |
-| A11 | item 11, DoD | The DoD and the column run at `944890d` | nextest, the tiny run and the `NEXDB_STORAGE=column` run 1 281 passed (1 skipped); doc tests, loom, docs, fmt, clippy, disallowed pass. No campaign: the read and storage paths are unchanged (the uniqueness check is a lookup over the same semantics; `admit_storage` changes only its reason text) |
-| B2 | review of B1–B2 (`c523f29..88469e6`; 1, defect, reproduced) | `crates/nexdb-txn/src/recovery.rs:647-680`: `refuse_projections` ran after the plan and after replay, but between them `extend_lease_before_replay` (`Checkpointer::extend_lease`) writes `MANIFEST-(n+1)` and LSM replay may spill runs: a pre-25b database with `CreateProjection`/`DropProjection` in the WAL tail was refused with `Unsupported`, yet each refused open added a manifest (five opens added `MANIFEST-…02..06`; reference, LSM/tiny and column) | The refusal runs once, right after the plan, over the checkpointed history and the WAL tail's catalog records, read by the new `nexdb_log::wal::catalog_records_after` (CRC-valid frames of the segments replay would read, only catalog payloads decoded, nothing written; a superset of what replay applies); the post-replay call is a debug assertion. `a_database_with_a_projection_is_refused` covers the create checkpointed or in the tail and a tail drop, on the reference, LSM and column storages, three opens each, and asserts that no file is added, removed or changed (fails before: "files added or removed"). Doc comment, module docs and note 16 amended |
+| A11 | item 11, DoD | The DoD and the column run at `944890d` | nextest, the tiny run and the `RIZZDB_STORAGE=column` run 1 281 passed (1 skipped); doc tests, loom, docs, fmt, clippy, disallowed pass. No campaign: the read and storage paths are unchanged (the uniqueness check is a lookup over the same semantics; `admit_storage` changes only its reason text) |
+| B2 | review of B1–B2 (`c523f29..88469e6`; 1, defect, reproduced) | `crates/rizzdb-txn/src/recovery.rs:647-680`: `refuse_projections` ran after the plan and after replay, but between them `extend_lease_before_replay` (`Checkpointer::extend_lease`) writes `MANIFEST-(n+1)` and LSM replay may spill runs: a pre-25b database with `CreateProjection`/`DropProjection` in the WAL tail was refused with `Unsupported`, yet each refused open added a manifest (five opens added `MANIFEST-…02..06`; reference, LSM/tiny and column) | The refusal runs once, right after the plan, over the checkpointed history and the WAL tail's catalog records, read by the new `rizzdb_log::wal::catalog_records_after` (CRC-valid frames of the segments replay would read, only catalog payloads decoded, nothing written; a superset of what replay applies); the post-replay call is a debug assertion. `a_database_with_a_projection_is_refused` covers the create checkpointed or in the tail and a tail drop, on the reference, LSM and column storages, three opens each, and asserts that no file is added, removed or changed (fails before: "files added or removed"). Doc comment, module docs and note 16 amended |
 | B2 | review of B1–B2 (2a, coverage) | `persisted_recovery.rs::check` probed 7 keys of index `P` where the projection check compared the whole table | Every key from 0 to the model's largest (at least 40) plus one, and every value to the largest (at least 9) plus one, for both indexes |
 | B2 | review of B1–B2 (2b, coverage) | Histories with a projection share and no index share have no representation and no `Pump` | Every suite that had a projection share was checked: `indexes_rebuild_after_crash` already took `index_ratio` 0.3 and the others kept an index share; the model's `execute_steps_calls_back_after_every_op` (projection 0.2 only) takes `index_ratio` 0.2 and asserts a `Pump`. New `HistoryConfig::id_index` (default `false`: histories unchanged, no random number drawn) starts a history with `Op::CreateIdIndex`, a bitmap index `items_id` on `items(id)` that the model records as other DDL, so timestamps stay aligned and seeds reproducible |
 | B2 | review of B1–B2 (2c, coverage) | `differential.rs::representations_load_after_crash` went from projection plus index to one index | `id_index: true`: both `items` indexes; the loaded `items_id` is compared with the model at every key up to the largest plus one. Locally 300 representations checked and 150 of 150 seeds loading both on every storage (minimums 200 and 100) |
 | B2 | review of B1–B2 (2d, coverage) | The crash loop's `items` had one persisted representation: two decisions of one checkpoint on one table were no longer covered | `crash.rs`: `items_id`, a bitmap index on `id` banded at a quarter, half and all of the load, created after the setup; after every recovery it equals a fresh build (`check_bitmap_index_fresh`) and its band counts equal the recovered keys'; `CrashStats::items_both_loaded`, asserted `≥ 1` with the Phase 23 paths. Pinned seeds moved (`release-checked` searches, `tests/crash_loop.rs`): `crash_loop_recovers_every_time` 31 → 33, `PIN_REFERENCE` 3 → 20, `PIN_REFERENCE_PREALLOCATED` 17 → 3, `PIN_LSM_PREALLOCATED` 22 → 32; `SEED_LSM` 897 and `PIN_LSM` 132 still cover their paths |
 | B2 | review of B1–B2 (3, robustness) | The crash driver's one-second wall-clock stall timeout ended LSM seed 808 in `WriteStalled` under heavy CPU load (note 16) | The driver's `stall_timeout` is 60 s (`DRIVER_STALL_TIMEOUT`): a stall before the halt that never clears still fails the run. Its `HaltClock` is the system clock until the device halts, then runs 200 times as fast from the moment it first saw the halt (monotonic), so a commit stalled after the halt, whose help steps fail for good, times out in 0.3 s (the read-write pin limit is 4.5 s away). Seed 897 (LSM, 5 000 rows, 8 iterations) took 9.4 s instead of 13.4 s (the post-halt waits) |
-| B2 | review of B1–B2, DoD | The DoD, the column run and a campaign after the fixes | At `bc9e8d3`, one after another: fmt, clippy, disallowed, doc tests, loom and docs pass; nextest and the tiny run 1 251 passed (1 skipped); the `NEXDB_STORAGE=column` run 1 251 passed; no rerun. The recovery and crash-driver paths changed: the 300-run local `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed |
-| B4 | review of B3–B4 (`dddbadc..fa01db6`; M1, medium, reproduced) | `crates/nexdb-log/src/wal.rs:251-326` (`segment_holds_data`, `plausible_frame`, `valid_frame_after`), `checkpoint.rs:110-117` (`legacy_database`): payload 6 under `SEGMENT_FORMAT` 6 left a Phase 25a segment (payload-5 frames) with no plausible or decodable frame, so in a directory without a valid manifest (manifests CRC-invalid or missing, `<1>.sys` and the WAL left) `Engine::create` removed every file and `open` said `NotADatabase`; payload-7 frames did not count either, nor `.seg` files above id 1 once `parse_file_name` dropped them | In format 6 every CRC-valid frame holds data whatever its payload byte (5, 6 or newer, format 6's prefix); `legacy_database` refuses a format 6 segment whose first CRC-valid frame is payload 5 (`PAYLOAD_5_UNSUPPORTED`, "a database written before Phase 25b") or newer (a newer binary's); a leftover `.seg` above id 1 counts toward `holds_data` (note 18). Tests: `a_manifestless_phase_25a_wal_is_refused_and_kept`, `a_manifestless_newer_payload_wal_is_refused_and_kept` (`bootstrap` refuses with no file removed or changed; the plan's `Unsupported` names the segment), `manifestless_undecodable_wal_and_seg_files_hold_data` (`ManifestMissing`), `format_6_frames_hold_data_whatever_their_payload` |
-| B4 | review of B3–B4 (L1, low, reproduced, predates B4) | `crates/nexdb-log/src/wal.rs:341-362` (`torn_group`): a CRC-valid frame after the tear with `synced_through` covering it that did not decode (a tag 1 catalog record, a payload-5 or payload-7 record) was skipped, so the tail was accepted as torn with `lost_after_tear = 0`; a decodable one gave `WalCorrupted` | `torn_group` uses `checked_frame`: a newer payload is `Unsupported`, a frame that does not decode breaks the torn group (`WalCorrupted` at the torn frame). `crc_valid_frame_after_a_tear_that_does_not_decode` (decodable, tag 1, tag 7, payload 5, payload 7, and a frame not covered by a sync still a torn group); the reviewer's torn-tail tests adopted as regression tests (`wal::review_b4_tests`) |
+| B2 | review of B1–B2, DoD | The DoD, the column run and a campaign after the fixes | At `bc9e8d3`, one after another: fmt, clippy, disallowed, doc tests, loom and docs pass; nextest and the tiny run 1 251 passed (1 skipped); the `RIZZDB_STORAGE=column` run 1 251 passed; no rerun. The recovery and crash-driver paths changed: the 300-run local `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed |
+| B4 | review of B3–B4 (`dddbadc..fa01db6`; M1, medium, reproduced) | `crates/rizzdb-log/src/wal.rs:251-326` (`segment_holds_data`, `plausible_frame`, `valid_frame_after`), `checkpoint.rs:110-117` (`legacy_database`): payload 6 under `SEGMENT_FORMAT` 6 left a Phase 25a segment (payload-5 frames) with no plausible or decodable frame, so in a directory without a valid manifest (manifests CRC-invalid or missing, `<1>.sys` and the WAL left) `Engine::create` removed every file and `open` said `NotADatabase`; payload-7 frames did not count either, nor `.seg` files above id 1 once `parse_file_name` dropped them | In format 6 every CRC-valid frame holds data whatever its payload byte (5, 6 or newer, format 6's prefix); `legacy_database` refuses a format 6 segment whose first CRC-valid frame is payload 5 (`PAYLOAD_5_UNSUPPORTED`, "a database written before Phase 25b") or newer (a newer binary's); a leftover `.seg` above id 1 counts toward `holds_data` (note 18). Tests: `a_manifestless_phase_25a_wal_is_refused_and_kept`, `a_manifestless_newer_payload_wal_is_refused_and_kept` (`bootstrap` refuses with no file removed or changed; the plan's `Unsupported` names the segment), `manifestless_undecodable_wal_and_seg_files_hold_data` (`ManifestMissing`), `format_6_frames_hold_data_whatever_their_payload` |
+| B4 | review of B3–B4 (L1, low, reproduced, predates B4) | `crates/rizzdb-log/src/wal.rs:341-362` (`torn_group`): a CRC-valid frame after the tear with `synced_through` covering it that did not decode (a tag 1 catalog record, a payload-5 or payload-7 record) was skipped, so the tail was accepted as torn with `lost_after_tear = 0`; a decodable one gave `WalCorrupted` | `torn_group` uses `checked_frame`: a newer payload is `Unsupported`, a frame that does not decode breaks the torn group (`WalCorrupted` at the torn frame). `crc_valid_frame_after_a_tear_that_does_not_decode` (decodable, tag 1, tag 7, payload 5, payload 7, and a frame not covered by a sync still a torn group); the reviewer's torn-tail tests adopted as regression tests (`wal::review_b4_tests`) |
 | B4 | review of B3–B4 (note) | Under `InvalidRecordPolicy::StopBefore` the new decode error still fails recovery: reader errors propagate before the policy | Kept: the policy covers records that decode and fail a rule; frame faults are storage faults (the policy's documentation). A sentence in note 18 |
-| B4 | review of B3–B4, DoD | The DoD, the column run and a campaign after the fixes | At `f2bf7da`, one after another: fmt, clippy, disallowed, doc tests, loom and docs pass; nextest and the tiny run 1 223 passed, 0 skipped; the `NEXDB_STORAGE=column` run 1 223 passed; no rerun. Recovery's open and WAL-reading paths changed: the 300-run local `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed |
+| B4 | review of B3–B4, DoD | The DoD, the column run and a campaign after the fixes | At `f2bf7da`, one after another: fmt, clippy, disallowed, doc tests, loom and docs pass; nextest and the tiny run 1 223 passed, 0 skipped; the `RIZZDB_STORAGE=column` run 1 223 passed; no rerun. Recovery's open and WAL-reading paths changed: the 300-run local `release-checked` campaign (`crash --rows 300 --iterations 2`, seeds 1000–1049 × reference, LSM and column-primary storage × 0 % and 50 % async): 300 passed, 0 failed |
 
 ## Retro
 
@@ -3991,7 +3991,7 @@ the work item becomes `Reviewed`.
   by 0.9 %. Report reported figures by source (WAL, flush, compaction kind, representation files),
   as here, and gate them on equal work (Phase 26, row 38).
 - **A ratio to a millisecond-resolution timer needs its resolution stated in the gate.** Q3 is
-  within 1.4 % of 25a's NexDB time, but its DuckDB ratio moved 0.12 because DuckDB printed 32
+  within 1.4 % of 25a's RizzDB time, but its DuckDB ratio moved 0.12 because DuckDB printed 32
   instead of 33 ms.
 - **Deletion phases are cheap to measure and costly to test.** B6 took three runs and no
   re-runs. The 50-consecutive-runs rule took about 10 h (row 37's process note).

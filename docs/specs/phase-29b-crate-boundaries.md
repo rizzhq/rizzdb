@@ -4,14 +4,14 @@
 - **Log:** `docs/specs/logs/phase-29b-log.md`
 - **Plan section:** [P3 plan, Phase 29](../p3-plan.md#phase-29--deletion-and-crate-boundaries)
   (29a deletion; 29b moves and splits; 29c the foundation and index crates, rows 82 and 90)
-- **ADRs:** amends 0035 (decision 3 names `nexdb-column` and its test oracle) and 0024
+- **ADRs:** amends 0035 (decision 3 names `rizzdb-column` and its test oracle) and 0024
   (decision 1's `// probe:` lint); no new ADR. An ADR that cites a split or moved file by
   path or line (0031 and 0032 cite `index.rs`, 0034 the column scan) gets a dated note in the
   commit that moves the file.
 - **References:** none studied; the phase moves existing code and designs no mechanism.
 - **Depends on:** Phase 29a closed (the `testing` feature, retired traits, `ManifestV2`),
   including its rule that `loom` is a `[target.'cfg(loom)'.dependencies]` entry of
-  `nexdb-txn` (a crate's dev-dependency on itself makes cargo build its plain library under
+  `rizzdb-txn` (a crate's dev-dependency on itself makes cargo build its plain library under
   `--cfg loom`).
 - **Gate for every claim:** local checks only, until GitHub Actions starts jobs (row 81).
 
@@ -21,12 +21,12 @@ Move code to where it belongs without changing what it does. Every move is its o
 is checked mechanically; the few changes that are not moves are separate, small and named
 here.
 
-1. **`nexdb-column` is gone:** its modules are `nexdb_lsm::memtable`.
-2. **The column scan lives in `nexdb-lsm`** (`nexdb_lsm::colscan`), with no dependency on a
+1. **`rizzdb-column` is gone:** its modules are `rizzdb_lsm::memtable`.
+2. **The column scan lives in `rizzdb-lsm`** (`rizzdb_lsm::colscan`), with no dependency on a
    transaction type.
-3. **The query AST lives in `nexdb-query`;** `nexdb-core` has no `query` module.
-4. **Four files are split by ownership:** `nexdb-txn/src/index.rs` and `lsm.rs`,
-   `nexdb-lsm/src/run.rs`, `nexdb-log/src/manifest.rs`.
+3. **The query AST lives in `rizzdb-query`;** `rizzdb-core` has no `query` module.
+4. **Four files are split by ownership:** `rizzdb-txn/src/index.rs` and `lsm.rs`,
+   `rizzdb-lsm/src/run.rs`, `rizzdb-log/src/manifest.rs`.
 5. **The probe lint is replaced by visibility:** `Table`'s probe object is private to
    `table.rs`; the awk rule and its fixture are deleted.
 6. **Every move commit passes `scripts/check-move.py` and `scripts/check-mir.sh`**, and the
@@ -39,10 +39,10 @@ close of 29c), not here: splits add import blocks (see the estimates).
 
 In: the above. Out:
 
-- `nexdb-base`, `nexdb-index`, `SyncWriter::as_any_mut`, the grouping of `EngineInner`'s
+- `rizzdb-base`, `rizzdb-index`, `SyncWriter::as_any_mut`, the grouping of `EngineInner`'s
   fields: Phase 29c.
 - The slot and dispatch lints: not replaceable by visibility (`Row::values` is public in
-  `nexdb-core`; Rust has no private enum variants). They stay.
+  `rizzdb-core`; Rust has no private enum variants). They stay.
 - Any behaviour change. The non-move changes are listed as cuts.
 
 ## Design
@@ -101,7 +101,7 @@ the log lists the choice:
 The parent keeps `pub use child::*` globs (a glob re-exports each item at the lower of its
 own visibility and the glob's, so nothing widens; where a child has no `pub` item the glob is
 a private `use child::*`, since rustc warns that a `pub use` of it re-exports nothing), so paths from outside
-(`crate::index::IndexShared`, `nexdb_log::manifest::RepKey`, the crate roots' `pub use`),
+(`crate::index::IndexShared`, `rizzdb_log::manifest::RepKey`, the crate roots' `pub use`),
 tests with `use super::*` and existing sibling imports (`manifest/edit.rs` imports 18 private
 items of `manifest.rs`) still resolve.
 Test files keep names ending in `tests.rs`; every path in `.config/nextest.toml` stays valid;
@@ -133,37 +133,37 @@ a check tool and is never used to build the product.
 Anything that is not a move is a **cut**: its own commit before the move it enables, small,
 with its pin named below.
 
-### M1 — `nexdb-column` → `nexdb_lsm::memtable`
+### M1 — `rizzdb-column` → `rizzdb_lsm::memtable`
 
-- `crates/nexdb-lsm/src/memtable/{mod.rs, delta.rs, log.rs, runs.rs, schema.rs, sync.rs,
+- `crates/rizzdb-lsm/src/memtable/{mod.rs, delta.rs, log.rs, runs.rs, schema.rs, sync.rs,
   view.rs}`; `mod.rs` is the old `lib.rs` with its re-exports; `pub mod memtable`, not
   re-exported at the crate root.
 - Commit 1, the move: `crate::` paths (19, two of them intra-doc links) become
   `crate::memtable::` (one uniform rewrite; `super::` would be wrong inside the nested test
   modules); the
   13 import sites change path (`EngineConfig.run_merge_policy`'s type is then
-  `nexdb_lsm::memtable::RunMergePolicy`); `nexdb-column` leaves the workspace; the README's
+  `rizzdb_lsm::memtable::RunMergePolicy`); `rizzdb-column` leaves the workspace; the README's
   crate table; ADR 0035's dated amendment.
 - Commit 2: the moved files' `pub(crate)` items (53) become `pub(super)`, so the fold does not
-  widen them to all of `nexdb-lsm`.
+  widen them to all of `rizzdb-lsm`.
 - The oracle (`delta.rs`: the P0 delta store, a test oracle) is already behind the `testing`
-  feature: 29a's review of items 7–10 found it and it was gated there, in `nexdb-column`'s
-  own feature. The move carries the gate over to `nexdb-lsm/testing`, and `nexdb-column`'s
+  feature: 29a's review of items 7–10 found it and it was gated there, in `rizzdb-column`'s
+  own feature. The move carries the gate over to `rizzdb-lsm/testing`, and `rizzdb-column`'s
   feature goes with the crate; the loom command is run after the move, since the loom models
   reach the oracle only through the feature. In `count-lines.sh` the file stays in the
   production class.
-- The loom command loses `-p nexdb-column` (`AGENTS.md`, `ci.yml`); the count stays 43.
-  `log.rs` sizes its pages with `cfg!(any(test, loom))`, now also true in `nexdb-lsm`'s
+- The loom command loses `-p rizzdb-column` (`AGENTS.md`, `ci.yml`); the count stays 43.
+  `log.rs` sizes its pages with `cfg!(any(test, loom))`, now also true in `rizzdb-lsm`'s
   unit-test build; no such test builds a `DeltaWriter` today (recorded).
 
 ### M6 — file splits
 
 | File | New files | What each owns |
 | --- | --- | --- |
-| `nexdb-lsm/src/run.rs` | `run/format.rs` (constants, `Tree`, `Origin`, `RunValue`, encode and decode helpers, `RunProps`, `Footer`); `run/writer.rs` (`Put`, `RunOptions`, `RunWriter`); `run/block.rs` (`Block`, `Values`, `LazyCell`); `run/handle.rs` (`Index`, `Seek`, `Retire`, `RunHandle` open and properties, its `Drop`); `run/fetch.rs` (the read methods of `RunHandle`, `Touched`, `FetchSearch`, the gated counters); `run/cursor.rs` (`EntryRef`, `EntryValue`, `RunCursor`) | The on-disk vocabulary; the one job writing a file; the decoded unit the block cache owns; the open file and retire-on-drop; reads through the cache; one reader's iteration state |
-| `nexdb-log/src/manifest.rs` | `manifest.rs` (magic, names, `ManifestV2`, `ManifestDecode`, `newest_valid_manifest`); `manifest/entries.rs` (the entry types, `check_*`, `ManifestV2::validate`); `manifest/wire.rs` (`seal`, `check_crc`, `decode_v8`, the frame functions, every `put_*`/`get_*`, `ManifestV2`'s `serialize` and `decode_body`); `manifest/component_edit.rs` (`ComponentEdit`, `LsmTreeKind`, `apply_level_edit`) | The manifest as a value; the entry model and its invariants; the byte layout (the trust boundary); what a checkpoint install changes |
-| `nexdb-txn/src/lsm.rs` | `lsm/config.rs`; `lsm/env.rs`; `lsm/retained.rs`; `lsm/memtable.rs` (`MemWriter`, `MemRoot`, `Frozen`, `LsmRoot`, freeze and memtable merge); `lsm/apply.rs` (`impl ApplySink`); `lsm/read.rs` (`impl TableReader`, `LsmRowScan`, `impl ChunkSource`, `StorageView`, `SchemaSnapshot`); `lsm/flush.rs` (`FlushState`, `Uninstalled`, `IdleMarks`); `lsm/compact.rs` (`CompactionState`); `lsm/durable.rs` (`Durability`, `Capture`, `impl DurableComponent`, installs, retire); `lsm/index_trees.rs`; `lsm/probe.rs` (`impl TableProbe`, statistics, hook setters). `struct LsmAuthority` stays in `lsm.rs` | The embedder's configuration; the per-engine environment; GC accounting; the `writer` mutex and published roots; the commit section's write path; lock-free readers; the `flush` mutex; the per-tree compaction mutexes; the `durability` mutex and the manifest; ordered-index trees; inspection |
-| `nexdb-txn/src/index.rs` | `index/root.rs` (`PositionRoot`, `IndexRoot`, `position_mut`); `index/codes.rs` (`ValueCodes`, `LatestValues`); `index/shared.rs` (`IndexShared`, `IndexStats`, `Indexes`, `impl HasLower`); `index/writer.rs` (`IndexWriter`, apply, replay, settle, `LoadedIndexWriter`, `impl SyncWriter`); `index/writer/prune.rs` (`PruneCursor`, `select_batch`, `install_prune`); `index/keep.rs` (`Keeps`, `RowKeeps`, `row_keeps_bounded`); `index/maintain.rs` (`IndexBuild`, the `impl EngineInner` block); `index/read.rs` (the `impl Txn` block, `merge_*`); `index/check.rs` (the gated image and rule checks); `index/tests.rs`, `index/loom_tests.rs` | Published data readers own; the writer's private tables; state shared by readers, the task and the writer; the single writer under the commit mutex; the prune install; keep sets; engine glue; a transaction's read path; test support |
+| `rizzdb-lsm/src/run.rs` | `run/format.rs` (constants, `Tree`, `Origin`, `RunValue`, encode and decode helpers, `RunProps`, `Footer`); `run/writer.rs` (`Put`, `RunOptions`, `RunWriter`); `run/block.rs` (`Block`, `Values`, `LazyCell`); `run/handle.rs` (`Index`, `Seek`, `Retire`, `RunHandle` open and properties, its `Drop`); `run/fetch.rs` (the read methods of `RunHandle`, `Touched`, `FetchSearch`, the gated counters); `run/cursor.rs` (`EntryRef`, `EntryValue`, `RunCursor`) | The on-disk vocabulary; the one job writing a file; the decoded unit the block cache owns; the open file and retire-on-drop; reads through the cache; one reader's iteration state |
+| `rizzdb-log/src/manifest.rs` | `manifest.rs` (magic, names, `ManifestV2`, `ManifestDecode`, `newest_valid_manifest`); `manifest/entries.rs` (the entry types, `check_*`, `ManifestV2::validate`); `manifest/wire.rs` (`seal`, `check_crc`, `decode_v8`, the frame functions, every `put_*`/`get_*`, `ManifestV2`'s `serialize` and `decode_body`); `manifest/component_edit.rs` (`ComponentEdit`, `LsmTreeKind`, `apply_level_edit`) | The manifest as a value; the entry model and its invariants; the byte layout (the trust boundary); what a checkpoint install changes |
+| `rizzdb-txn/src/lsm.rs` | `lsm/config.rs`; `lsm/env.rs`; `lsm/retained.rs`; `lsm/memtable.rs` (`MemWriter`, `MemRoot`, `Frozen`, `LsmRoot`, freeze and memtable merge); `lsm/apply.rs` (`impl ApplySink`); `lsm/read.rs` (`impl TableReader`, `LsmRowScan`, `impl ChunkSource`, `StorageView`, `SchemaSnapshot`); `lsm/flush.rs` (`FlushState`, `Uninstalled`, `IdleMarks`); `lsm/compact.rs` (`CompactionState`); `lsm/durable.rs` (`Durability`, `Capture`, `impl DurableComponent`, installs, retire); `lsm/index_trees.rs`; `lsm/probe.rs` (`impl TableProbe`, statistics, hook setters). `struct LsmAuthority` stays in `lsm.rs` | The embedder's configuration; the per-engine environment; GC accounting; the `writer` mutex and published roots; the commit section's write path; lock-free readers; the `flush` mutex; the per-tree compaction mutexes; the `durability` mutex and the manifest; ordered-index trees; inspection |
+| `rizzdb-txn/src/index.rs` | `index/root.rs` (`PositionRoot`, `IndexRoot`, `position_mut`); `index/codes.rs` (`ValueCodes`, `LatestValues`); `index/shared.rs` (`IndexShared`, `IndexStats`, `Indexes`, `impl HasLower`); `index/writer.rs` (`IndexWriter`, apply, replay, settle, `LoadedIndexWriter`, `impl SyncWriter`); `index/writer/prune.rs` (`PruneCursor`, `select_batch`, `install_prune`); `index/keep.rs` (`Keeps`, `RowKeeps`, `row_keeps_bounded`); `index/maintain.rs` (`IndexBuild`, the `impl EngineInner` block); `index/read.rs` (the `impl Txn` block, `merge_*`); `index/check.rs` (the gated image and rule checks); `index/tests.rs`, `index/loom_tests.rs` | Published data readers own; the writer's private tables; state shared by readers, the task and the writer; the single writer under the commit mutex; the prune install; keep sets; engine glue; a transaction's read path; test support |
 
 An item the table does not place goes to the file of the lock or state that owns it, and the
 log lists it. **For `index.rs` the second form of the split rule is mandatory** for the types
@@ -177,39 +177,39 @@ moving types: the images, rule checks, `WriterImage`, `exact_root`), and replace
 reads by gated accessors. Each split is one commit (the `index.rs` split two: production, then the test
 modules), checked by the script.
 
-### M2 — the column scan → `nexdb_lsm::colscan`
+### M2 — the column scan → `rizzdb_lsm::colscan`
 
 The scan (`lsm/colscan.rs`, `colscan/merge_all.rs`) has no transaction dependency but names
-engine-side items. Each is cut in place first; `colscan_tests.rs` stays in `nexdb-txn` (it
+engine-side items. Each is cut in place first; `colscan_tests.rs` stays in `rizzdb-txn` (it
 tests `LsmAuthority` through a fixture).
 
 | Cut | Change | Logic-free? | Pinned by |
 | --- | --- | --- | --- |
-| C1 | `scan_stats.rs` goes to `nexdb_lsm::scan_stats`; `nexdb-txn` re-exports `ScanStats` and `capture_scan_stats`; `ScanCounters` and its `add` and `snapshot` become `pub`; two intra-doc links to engine items are reworded (so this is a cut with a move inside, not a pure move; the script runs with the doc lines printed). `ScanStats` keeps the engine's stream counters it has today | Yes | The script; the scan-statistics tests of `tests/column_scan.rs` |
+| C1 | `scan_stats.rs` goes to `rizzdb_lsm::scan_stats`; `rizzdb-txn` re-exports `ScanStats` and `capture_scan_stats`; `ScanCounters` and its `add` and `snapshot` become `pub`; two intra-doc links to engine items are reworded (so this is a cut with a move inside, not a pure move; the script runs with the doc lines printed). `ScanStats` keeps the engine's stream counters it has today | Yes | The script; the scan-statistics tests of `tests/column_scan.rs` |
 | C2 | The scan takes `ColumnScanInput { hold: Box<dyn Send>, mems: Vec<DeltaRoot>, version: Arc<Version> }` instead of `Arc<LsmRoot>`; an associated function taking the root's `Arc` builds it (the loom switch's `Arc` is not a receiver type), cloning the version's `Arc` once per scan. `hold` is the first field, as `_root` is today (it drops before the sources); `mems` is the active memtable, then the frozen ones newest first, as the scan reads them; the scan calls `version.rows()` as today (the root already holds the version in a `std::sync::Arc`). The order among the sources is free: no published root holds two entries of one sequence at one timestamp (a flush swaps its frozen memtable for its run in one root, a compaction's inputs and outputs share no version, replay starts above `freeze_ts`); a debug assertion in the merge pins it (Phase 30a item 19) | Yes, apart from one reference-count increment per scan | `scan_equals_merge_all`, `column_engine_matches_model_on_3k_histories`, `tests/column_scan.rs`, `tests/column_tables.rs`; a compile-time assertion, added first, that the scan is `Send` |
-| C3 | A small trait in the scan's module, `ColumnChunks { fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> }` with `ScanChunk { batch, examined_through, more }`, implemented by `LsmColumnScan` and `MergeAllScan` in place of `ChunkedRead`; one adapter in `nexdb-txn`, `ColumnRead<S: ColumnChunks>`, implements `ChunkedRead` by wrapping the batch in `Fetched::Columns`. `ChunkedRead` stays the engine's table-read contract; the `max == 0` check keeps a private copy in the scan | Yes: one more statically dispatched call per chunk | The same tests; `cold_column_table_fits_the_cache_at_encoded_size` |
+| C3 | A small trait in the scan's module, `ColumnChunks { fn next_chunk(&mut self, max: usize) -> Result<ScanChunk> }` with `ScanChunk { batch, examined_through, more }`, implemented by `LsmColumnScan` and `MergeAllScan` in place of `ChunkedRead`; one adapter in `rizzdb-txn`, `ColumnRead<S: ColumnChunks>`, implements `ChunkedRead` by wrapping the batch in `Fetched::Columns`. `ChunkedRead` stays the engine's table-read contract; the `max == 0` check keeps a private copy in the scan | Yes: one more statically dispatched call per chunk | The same tests; `cold_column_table_fits_the_cache_at_encoded_size` |
 | C4 | Private copies of `type Handle` and `row_id` in the scan; `MERGE_ALL` and its two functions go to `lsm/read.rs`, beside the call site; `LsmColumnScan`, `MergeAllScan`, `ColumnScanStats` become `pub` with doc comments | Yes | Compile; the no-feature clippy |
-| C5 | The move to `crates/nexdb-lsm/src/colscan.rs` and `colscan/merge_all.rs` (the latter under `feature = "testing"`); `count-lines.sh`'s support list follows `merge_all.rs` in the same commit | A move | The script |
+| C5 | The move to `crates/rizzdb-lsm/src/colscan.rs` and `colscan/merge_all.rs` (the latter under `feature = "testing"`); `count-lines.sh`'s support list follows `merge_all.rs` in the same commit | A move | The script |
 
-### M4 — the query AST → `nexdb-query`
+### M4 — the query AST → `rizzdb-query`
 
-`nexdb_core::query` holds the AST and binder (about 630 production lines), the result
+`rizzdb_core::query` holds the AST and binder (about 630 production lines), the result
 containers and four `From` impls for `Value`. The reference model evaluates bound queries and
 every crate's tests use the model, so the test dependencies are untangled first.
 
 | Step | Change |
 | --- | --- |
-| Q1 | A new workspace member `tests/seed` (`nexdb-seed`) holds `seed.rs` (98 lines). The 41 unit-test sites under `crates/*/src` and the 8 sites in `nexdb-lsm`'s integration tests use `nexdb_seed`; `nexdb-core` and `nexdb-lsm` drop their `nexdb-model` dev-dependency (for `nexdb-lsm` this is also what lets the loom build stay clear of the engine); the model re-exports `seed`, so every other integration test is unchanged. Today's core ↔ model test cycle goes |
-| Q2 | Inside `nexdb-core`: the `From<…> for Value` impls go to `value.rs` (the orphan rule keeps them in core); `AccessPath` goes beside `Error` (so `Error::AccessPathUnavailable` is unchanged); `ResultSet`, `RowView`, `Rows` become `result.rs` beside `ResultBatch`. Until Q5, `nexdb_core::query` re-exports them |
-| Q3 | `nexdb-txn` takes the model as a `[target.'cfg(not(loom))'.dev-dependencies]` entry, which keeps the model and the query crate out of the loom build (the engine's plain library itself builds under loom since 29a). The loom command is run after this step. `check-disallowed.sh` gains a rule with a fixture: `nexdb_model` is not named under `crates/*/src` outside `nexdb-bench` (a unit test using the model's query types would see two instances of `nexdb-query`). Handed to 29c: `nexdb-base` and `nexdb-index` never dev-depend on the model |
-| Q4 | The move: `CmpOp`, `Expr`, `col`, `lit`, `AggFunc`, `Agg` and its builders, `Order`, `Query`, `BoundExpr`, `BoundAgg`, `BoundQuery` and their tests go to `nexdb-query/src/ast.rs`, re-exported at the crate root; `nexdb-query` re-exports `AccessPath` and the result types. One `schema.rs` test binds a query through locals of its own: its binding assertions are **rewritten** as a `nexdb-query` unit test that builds the same definitions (a cut, outside the script, listed in the log) |
-| Q5 | The 47 import sites change (`nexdb-bench` 16, `nexdb-query` 26, the model 4, `nexdb-txn/tests/common` 1); `nexdb-model` gains a normal dependency on `nexdb-query` and re-exports the AST, which is how `nexdb-txn`'s integration tests keep naming `Query` without depending on the query crate |
+| Q1 | A new workspace member `tests/seed` (`rizzdb-seed`) holds `seed.rs` (98 lines). The 41 unit-test sites under `crates/*/src` and the 8 sites in `rizzdb-lsm`'s integration tests use `rizzdb_seed`; `rizzdb-core` and `rizzdb-lsm` drop their `rizzdb-model` dev-dependency (for `rizzdb-lsm` this is also what lets the loom build stay clear of the engine); the model re-exports `seed`, so every other integration test is unchanged. Today's core ↔ model test cycle goes |
+| Q2 | Inside `rizzdb-core`: the `From<…> for Value` impls go to `value.rs` (the orphan rule keeps them in core); `AccessPath` goes beside `Error` (so `Error::AccessPathUnavailable` is unchanged); `ResultSet`, `RowView`, `Rows` become `result.rs` beside `ResultBatch`. Until Q5, `rizzdb_core::query` re-exports them |
+| Q3 | `rizzdb-txn` takes the model as a `[target.'cfg(not(loom))'.dev-dependencies]` entry, which keeps the model and the query crate out of the loom build (the engine's plain library itself builds under loom since 29a). The loom command is run after this step. `check-disallowed.sh` gains a rule with a fixture: `rizzdb_model` is not named under `crates/*/src` outside `rizzdb-bench` (a unit test using the model's query types would see two instances of `rizzdb-query`). Handed to 29c: `rizzdb-base` and `rizzdb-index` never dev-depend on the model |
+| Q4 | The move: `CmpOp`, `Expr`, `col`, `lit`, `AggFunc`, `Agg` and its builders, `Order`, `Query`, `BoundExpr`, `BoundAgg`, `BoundQuery` and their tests go to `rizzdb-query/src/ast.rs`, re-exported at the crate root; `rizzdb-query` re-exports `AccessPath` and the result types. One `schema.rs` test binds a query through locals of its own: its binding assertions are **rewritten** as a `rizzdb-query` unit test that builds the same definitions (a cut, outside the script, listed in the log) |
+| Q5 | The 47 import sites change (`rizzdb-bench` 16, `rizzdb-query` 26, the model 4, `rizzdb-txn/tests/common` 1); `rizzdb-model` gains a normal dependency on `rizzdb-query` and re-exports the AST, which is how `rizzdb-txn`'s integration tests keep naming `Query` without depending on the query crate |
 
-Consequences, stated: `cargo test -p nexdb-log` now compiles the engine (the model depends on
+Consequences, stated: `cargo test -p rizzdb-log` now compiles the engine (the model depends on
 the query crate), and single-crate test builds mix feature settings that no workspace build
-has (`nexdb-log` with `testing`, the engine above it without). The full tier therefore gains
-`cargo check -p <crate> --all-targets` for `nexdb-log`, `nexdb-lsm`, `nexdb-txn` and
-`nexdb-model`, each alone (a compile check: warnings are accepted there on purpose);
+has (`rizzdb-log` with `testing`, the engine above it without). The full tier therefore gains
+`cargo check -p <crate> --all-targets` for `rizzdb-log`, `rizzdb-lsm`, `rizzdb-txn` and
+`rizzdb-model`, each alone (a compile check: warnings are accepted there on purpose);
 `AGENTS.md`, the process document and `ci.yml` change with it. The README's crate table and
 the `Cargo.toml` descriptions follow M1, M2 and M4 in their move commits. The
 fast profile's duration before and after is logged.
@@ -233,7 +233,7 @@ the lint enforces the marker).
 
 | Criterion | Check |
 | --- | --- |
-| 1–4 | `check-move.py` on every move and split commit (block maps in the log); `nexdb_column` and `nexdb_core::query` are gone from `crates/` and `tests/`; the suite passes with no test deleted |
+| 1–4 | `check-move.py` on every move and split commit (block maps in the log); `rizzdb_column` and `rizzdb_core::query` are gone from `crates/` and `tests/`; the suite passes with no test deleted |
 | 2 | The differentials named in the cuts, in the default, tiny and column configurations |
 | 3 | The loom command builds and runs 43 tests (also after M1 and after Q3); the new lint fixture; the four single-crate checks |
 | 5 | `check-disallowed.sh` has no probe rule |
@@ -285,9 +285,9 @@ Closed on 2026-11-27 (decision-log row 106). **Every claim rests on local checks
 
 | Criterion | Verdict | Verified by |
 | --- | --- | --- |
-| 1 `nexdb-column` is gone | Met | `f09c316`; no `nexdb_column` in `crates/` or `tests/`; batch 1 review |
-| 2 The column scan lives in `nexdb-lsm` | Met | Cuts C1–C4 and the move `252808e`; the differentials in the default, tiny and column runs; batch 2 review (its mutations of the scan input each fail a test) |
-| 3 The query AST lives in `nexdb-query` | Met | `e59ccf2`; no `nexdb_core::query`; the loom build holds no model or query crate (43 tests); the four single-crate checks; batch 3 review |
+| 1 `rizzdb-column` is gone | Met | `f09c316`; no `rizzdb_column` in `crates/` or `tests/`; batch 1 review |
+| 2 The column scan lives in `rizzdb-lsm` | Met | Cuts C1–C4 and the move `252808e`; the differentials in the default, tiny and column runs; batch 2 review (its mutations of the scan input each fail a test) |
+| 3 The query AST lives in `rizzdb-query` | Met | `e59ccf2`; no `rizzdb_core::query`; the loom build holds no model or query crate (43 tests); the four single-crate checks; batch 3 review |
 | 4 Four files split by ownership | Met | `83f3d95`, `7d351ec`, `ee4f204`, `29ab08f`, `ff2c632`; reviews of batches 1–3 with a token-level comparison of their own |
 | 5 The probe lint is replaced by visibility | Met | `ce96619`: `Table.probe` and `Table.storage` are private, no path leads from a `Table` to `&LsmAuthority`; the awk rule is gone; ADR 0024 amended; item 8 review |
 | 6 Every move passes both tools; suite, loom and campaign unchanged | **Met, with one accepted verdict and one qualified one** | Table below. `f09c316` is NOT A MOVE by one line, the `pub mod memtable` the fold needs (accepted in batch 1). The two moves between crates and `252808e` are equal with MIR inlining off (rows 100, 103) |

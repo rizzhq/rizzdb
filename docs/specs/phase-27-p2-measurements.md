@@ -79,17 +79,17 @@ the findings, the review brief and a draft P3 plan.
 
 ### What Q3 is and where its time goes
 
-- **Query** (`crates/nexdb-bench/src/eshop.rs`, `analytics_query_defs`): `SUM(amount) GROUP BY
+- **Query** (`crates/rizzdb-bench/src/eshop.rs`, `analytics_query_defs`): `SUM(amount) GROUP BY
   category` over `order_lines` with `day >= from_day`, the last 7 of 365 days (selected
   fraction `f` = 0.0192). Column-primary, compacted to 258 deep groups of ≈ 38 760 lines;
   `day` (`Date`, 9 bits FOR) is random per line, so zones skip nothing. DuckDB 1.1.3 runs the
   same query on `BIGINT` columns (`duckdb_queries`).
-- **Path:** `crates/nexdb-txn/src/lsm/colscan.rs` (`next_chunk`, `slice`, `emit_puts`: the
+- **Path:** `crates/rizzdb-txn/src/lsm/colscan.rs` (`next_chunk`, `slice`, `emit_puts`: the
   filter slot is decoded over the slice with `decode_over`, tested per value with the raw
   `i64` bounds of A10b, and the kept rows' `category` and `amount` are gathered with
   `ValueChunk::gather`); FOR unpacking and the fused check in
-  `crates/nexdb-lsm/src/encoding.rs` (`FusedCheck`); the stream's bulk append into ≈ 24
-  executor batches; the per-batch typed kernel of A9 in `crates/nexdb-query/src/{exec,kernels}.rs`.
+  `crates/rizzdb-lsm/src/encoding.rs` (`FusedCheck`); the stream's bulk append into ≈ 24
+  executor batches; the per-batch typed kernel of A9 in `crates/rizzdb-query/src/{exec,kernels}.rs`.
 - **Counters** (every Phase 25/25b post run): values decoded per row 1.0384, fused checks per
   row 1.00 (516 abandoned: the gathered slots), `rows_merged = rows_local = 0`, 258 of 258
   groups bulk, `crc_bytes` 45.0 MB (Q1 22.5 MB: Q3 also reads, CRCs and structurally checks the
@@ -196,7 +196,7 @@ unchanged (row 6). "Median" means the median of the three runs; "every run" mean
 | 7 (P1 4) | `latency --seconds 60` (reference) and `--storage lsm --representations index` (`p2`) | p99.9 hold ≤ 1 ms for every class but `Commit`, `commit()` p99 ≤ 5 ms, median; `work_bound` in the definition of done | P1: holds ≤ 256 µs, `commit()` p99 158 / 219 µs |
 | 7 (P1 6) | `recovery --storage lsm` and `--storage column`, `--rows 1000000` (`p2`) | every run: `loaded.builds == 0` and `loaded.rebuilt == []`, and the tool's ratio line (loaded ÷ forced rebuild) ≤ 0.5 (`main.rs` `recovery`, its `verdict` line; Phase 14's gate under P1 criterion 6) | P1 0.046 / 0.030; LSM 0.029 (44.46 ms ÷ 1.51 s, `p26-post-1`) |
 | 7 (P1 8) | `correctness --seconds 600` (`p2`) | 0 divergences, no maintenance panic, every run | P1: 0 of 860 |
-| 7 (P1 2) | `nexdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered` (LSM) and `--storage column --ordered` (`p2`) | every run: the binary's own verdict `within bounds` (`heap_violations` 0 and `metadata_max` within its bound, `memory.rs` `larger-than-memory`) and its full verification | Phase 23 note 17, developer VM: 0 of 421 above (LSM, ordered) |
+| 7 (P1 2) | `rizzdb-memory larger-than-memory --dir /mnt/nvme/ltm --budget-mib 64 --seconds 300 --representations --ordered` (LSM) and `--storage column --ordered` (`p2`) | every run: the binary's own verdict `within bounds` (`heap_violations` 0 and `metadata_max` within its bound, `memory.rs` `larger-than-memory`) and its full verification | Phase 23 note 17, developer VM: 0 of 421 above (LSM, ordered) |
 | 7 (P1 1, 3) | local, below | pass | every definition of done |
 
 P1 criterion 2 reads "Data at least 4× the configured memory budget works for both storages
@@ -208,26 +208,26 @@ the `big` table with its indexes stands in for them (decision 16). Criterion 7's
 ### Criterion 5 and the local part of criterion 7
 
 At the measured commit, on the developer VM, one after another with nothing else running:
-- **The definition of done** (AGENTS.md), including `NEXDB_LSM_TINY=1`, plus one
-  `NEXDB_STORAGE=column` nextest run. It contains, by criterion:
+- **The definition of done** (AGENTS.md), including `RIZZDB_LSM_TINY=1`, plus one
+  `RIZZDB_STORAGE=column` nextest run. It contains, by criterion:
   - composite primary keys, unique and range secondary indexes, `Decimal`/`Date`/`Timestamp`
     (P2 5): `lines_histories_match_the_model_on_every_storage`,
     `ordered_index_histories_match_the_model_on_every_storage` and
-    `ddl_histories_match_the_model_on_every_storage` (`crates/nexdb-txn/tests/differential.rs`),
+    `ddl_histories_match_the_model_on_every_storage` (`crates/rizzdb-txn/tests/differential.rs`),
     `composite_keys_on_every_storage` and `own_write_uniqueness_matches_a_model` (`keys.rs`),
     `uniqueness_at_the_snapshot` and `composite_unique_with_floats` (`ordered_indexes.rs`), the
-    query differential (`crates/nexdb-query/tests/differential.rs`), the model crate's own tests
+    query differential (`crates/rizzdb-query/tests/differential.rs`), the model crate's own tests
     (`tests/model`);
   - the crash loop with them and DDL (P2 5, P1 1): `crash_loop_recovers_every_time{,_with_lsm,
     _with_column_tables}`, `async_crash_loops_*`, `crashes_in_every_build_step`,
-    `crash_loop_with_backup_stream` (`crates/nexdb-bench/tests/crash_loop.rs`);
+    `crash_loop_with_backup_stream` (`crates/rizzdb-bench/tests/crash_loop.rs`);
   - P1 1's differentials: `lsm_engine_matches_the_reference_engine_on_identical_histories`,
     `column_engine_matches_model_on_3k_histories`;
   - P1 3 as restated by row 37(a): `forced_table_columns_at_visible_ts_is_covered`
-    (`crates/nexdb-query/tests/differential.rs`), `fresh_snapshots_are_covered_index`
-    (`crates/nexdb-txn/tests/differential.rs`);
-  - P1 4's work bound: `crates/nexdb-txn/tests/work_bound.rs`.
-- **A 300-run `release-checked` crash campaign:** `nexdb-experiment crash --rows 300
+    (`crates/rizzdb-query/tests/differential.rs`), `fresh_snapshots_are_covered_index`
+    (`crates/rizzdb-txn/tests/differential.rs`);
+  - P1 4's work bound: `crates/rizzdb-txn/tests/work_bound.rs`.
+- **A 300-run `release-checked` crash campaign:** `rizzdb-experiment crash --rows 300
   --iterations 2`, fresh seeds 1900–1949 × reference, LSM and column-primary storage × 0 % and
   50 % `--async-percent`, with the backup stream (row 42(a)); 300 of 300 pass.
 
@@ -250,7 +250,7 @@ the `finished:` line closes the last; setup (apt, toolchain, build) is ≈ 1.7 m
 | `latency-reference`, `latency-lsm --representations index` | `p18-baseline-1`, `p26-post-1` | 2.3 |
 | `recovery-lsm`, `recovery-column` | `p26-post-1` (0.7), `p18-baseline-1` (1.1) | 1.8 |
 | `correctness --seconds 600` | 600 s + 17.5 s setup (P1) | 10.5 |
-| `ltm-lsm`, `ltm-column` (`nexdb-memory`) | Phase 23 note 17 (LSM, ≈ 7 min); `--storage column --ordered` has never run, so ≈ 8 min is a guess until 27b/0 times it locally | 15 |
+| `ltm-lsm`, `ltm-column` (`rizzdb-memory`) | Phase 23 note 17 (LSM, ≈ 7 min); `--storage column --ordered` has never run, so ≈ 8 min is a guess until 27b/0 times it locally | 15 |
 | **Total with setup** | | **≈ 58** |
 
 **`p2-wa`** (≈ 126 min; launched only under decision 17): `wa-eq-100` (103.1, `p26-post-1`),
@@ -264,12 +264,12 @@ The item also:
   `eshop-half-rate.txt`;
 - gives `suite_analytics` and `duckdb_side` a suffix argument used for **every** file they
   write (`eshop-analytics`, `analytics-du`, `duckdb`, `duckdb-install`, `crosscheck`, the
-  `.time` file), and `crosscheck` reads the suffixed NexDB and DuckDB outputs;
+  `.time` file), and `crosscheck` reads the suffixed RizzDB and DuckDB outputs;
 - before the 50 M load: `rm -rf /mnt/nvme/analytics` and `rm -f /mnt/nvme/duck.db*
   /mnt/nvme/lines.csv`;
 - adds `/mnt/nvme/ltm*` to `run_cmd`'s cleanup;
 - prints the extra DuckDB rounds (decision 6) in a block of their own;
-- **acceptance:** `NEXDB_SUITE_DRY=1` lists both suites with distinct output names; a local
+- **acceptance:** `RIZZDB_SUITE_DRY=1` lists both suites with distinct output names; a local
   small-scale smoke runs the analytics part at two sizes in one directory tree, with both
   crosschecks equal; every other new command line runs once locally at small sizes; the
   `ltm --storage column --ordered` run is timed locally at the suite's settings; no engine
@@ -328,7 +328,7 @@ estimate; the user checks billing at the final review.
 3. **Decision-grade rule.** A criterion is met when the median of three runs at one commit (one
    hash, every run after the last bench fix, the `p2-wa` runs included) meets its target. Bound gates ("no commit ≥ 100 ms",
    "0 divergences", the `ltm` and `recovery` verdicts, "results equal DuckDB's", "dirty inserts
-   0", "0 `NotCovered`") must hold in every run. Ratio gates are taken within a run (NexDB ÷
+   0", "0 `NotCovered`") must hold in every run. Ratio gates are taken within a run (RizzDB ÷
    DuckDB of the same VM), then the median; the one exception is criterion 6's ratio of the two
    commands' medians of `r`, which is across runs by Phase 26's definition. A run that is
    preempted or ends `failed` is repeated; one that ends `partial` keeps its complete commands,
@@ -343,10 +343,10 @@ estimate; the user checks billing at the final review.
    time in `p27-profile-1`'s standard build, over that run's own DuckDB Q3. The 0.2 × margin
    covers DuckDB's 1 ms resolution (≈ 3 % at 32–33 ms) and run spread (Q3 3.01–3.16 × across six
    runs). Above the line, the coordinator decides before code, with at most one further attempt.
-6. **DuckDB's reading is fixed and its resolution stated.** NexDB warm is the bench's median of
+6. **DuckDB's reading is fixed and its resolution stated.** RizzDB warm is the bench's median of
    5 warm runs (`Q1-Q3 warm median of 5`); DuckDB warm is the median of the three rounds in the
    `== warm threads=1 (3 rounds)` block of `duckdb.txt`, as in Phases 18–25b. The findings give
-   each ratio's band (NexDB ÷ (d ± 0.5 ms)), DuckDB's user + sys times, and the mean of five
+   each ratio's band (RizzDB ÷ (d ± 0.5 ms)), DuckDB's user + sys times, and the mean of five
    extra warm rounds printed in a separately labelled block, all reported only. Changing the gate
    to the finer figure would change a protocol after the data (row 6).
 7. **Criterion 1's checkout p99 uses Phase 18's protocol unchanged** (row 6): a run paced at
@@ -379,15 +379,15 @@ estimate; the user checks billing at the final review.
 15. **Records are written from the evidence.** The brief lists every decision-log row as taken
     by agent judgment, with the user's decisions D1–D5 and the user's choices in rows 33(a) and
     38 named as the user's.
-16. **Criterion 7's larger-than-memory proxy** (coordinator, row 44). `nexdb-memory
+16. **Criterion 7's larger-than-memory proxy** (coordinator, row 44). `rizzdb-memory
     larger-than-memory --representations --ordered` (LSM: table `big(k, ver, pad)` with the
     bitmap index `big_ver (ver)` and the ordered index `big_ver_k (ver, k)`; Phase 23 exit 7
     names Phase 27 for this repeat) and `--storage column --ordered` are the measurement. No
     orders-shaped run exists; the findings record the result as a proxy for "order tables with
     secondary indexes".
 17. **Criterion 6: reuse or re-run** (coordinator, row 44). If 27a/2's diff under `crates/`
-    stays inside the read and scan path (`crates/nexdb-txn/src/lsm/colscan.rs`, the decode and
-    check code of `crates/nexdb-lsm/src/encoding.rs`, `crates/nexdb-query`), criterion 6 is read
+    stays inside the read and scan path (`crates/rizzdb-txn/src/lsm/colscan.rs`, the decode and
+    check code of `crates/rizzdb-lsm/src/encoding.rs`, `crates/rizzdb-query`), criterion 6 is read
     from `p26-post-1..3` at `5aa44c4`, stated as such in the findings, and `p2-wa` is not
     launched. Otherwise `p27-wa-1..3` run at the measured commit. 27b/0 adds `p2-wa` either way.
 18. **No gateway change; `perf` with `cpu-clock` only** (coordinator, row 44). The gateway's VMs
@@ -469,7 +469,7 @@ Clarifications made during implementation (added by implementation commits).
 
 1. **27a/1: Q3's profile and cost model** (`p27-profile-1`, commit `f161175`, `c3-standard-4-lssd`;
    local: the development container, `taskset -c 0`, median of 7).
-   - **Reference (standard build, GCP):** NexDB warm Q1–Q3 60.0 / 100.3 / **101.1 ms**; DuckDB
+   - **Reference (standard build, GCP):** RizzDB warm Q1–Q3 60.0 / 100.3 / **101.1 ms**; DuckDB
      (one thread, the `== warm threads=1` block's median) Q3 **32 ms** (38, 32, 32): **3.16 ×**
      (band 3.11–3.21 ×). Cross-check equal. The profiling build's Q3 was 104.7 / 104.4 / 101.6 ms
      (two `perf record` runs and `perf stat`), within 4 % of the standard build's.
@@ -537,7 +537,7 @@ Clarifications made during implementation (added by implementation commits).
      34 % on per-run sums); Q3 `--only-query 3` 10 M 92.9 → 72.4 ms (−20.5 ms, 87–91 % of the
      predicted local saving; acceptance ≥ 80 %); Q1 60.9 → 60.8, Q2 97.5 → 96.3 ms.
    - **Prediction (decision 5):** 101.1 − 0.42 × 58.2 = 76.7 ms, 2.40 ×.
-   - **`p27-q3check-1`** (GCP, suite `analytics`, `0766432`): NexDB warm Q1–Q3 59.9 / 101.0 /
+   - **`p27-q3check-1`** (GCP, suite `analytics`, `0766432`): RizzDB warm Q1–Q3 59.9 / 101.0 /
      **77.1 ms**, DuckDB Q3 32 ms (38, 32, 32): **2.41 ×** (band 2.37–2.45 ×), as predicted.
      Cross-check equal. **Decision 13:** Q1 0.998 ×, Q2 1.007 × `p27-profile-1`'s standard build
      (≤ 1.1 ×): no regression. Exit 2 met; criterion 4's 10 M Q3 line is read on `p27-p2-1..3`.
@@ -584,12 +584,12 @@ Clarifications made during implementation (added by implementation commits).
 5. **27b/2: criterion 5 and criterion 7's local parts** at the measured commit `556a9e3`, on the
    developer VM.
    - **Definition of done:** all nine AGENTS.md commands passed (1 330 tests in the nextest
-     run, the `NEXDB_LSM_TINY=1` run and the `NEXDB_STORAGE=column` run, the doc tests, loom,
+     run, the `RIZZDB_LSM_TINY=1` run and the `RIZZDB_STORAGE=column` run, the doc tests, loom,
      rustdoc, clippy, fmt, `check-disallowed.sh`). They ran in 27b/0's verification at the same
      code state: `556a9e3` changed only `scripts/bench/gce-startup.sh` after `0766432`, so the
      tree under `crates/` is identical. The tests named under
      [criterion 5](#criterion-5-and-the-local-part-of-criterion-7) are in those runs.
-   - **Crash campaign:** `release-checked` `nexdb-experiment crash --rows 300 --iterations 2`,
+   - **Crash campaign:** `release-checked` `rizzdb-experiment crash --rows 300 --iterations 2`,
      seeds 1900–1949 × `reference`, `lsm`, `column` × `--async-percent` 0 and 50, the backup
      stream on (the default, row 42(a)): **300 passed, 0 failed**, no panic, 472 s.
    - **Order:** the campaign ran while `p27-p2-2..3` were still on the gateway, before 27b/1
@@ -645,7 +645,7 @@ decisions unless stated.
 | spec | agent review round 1 (4, high) | Three different no-regression rules for 27a/2 (local ≤ 1.05 ×, GCP against `p25b-post`, a kernel caveat) | One rule, decision 13: GCP Q1/Q2 ≤ 1.1 × `p27-profile-1`'s standard build, read on `p27-q3check-1`, confirmed on the `p2` medians; local A/B supporting; kernel change → control run as row 16 |
 | spec | agent review round 1 (5, medium) | The GCP prediction rule was a new rule without a record; "Q3 locally ≤ 2.8 ×" contradicted it; "a different lever" was unbounded | Rule referenced to decision log row 44; local acceptance "Q3 falls by ≥ 80 % of the predicted local saving (pinned, median of 7)"; one further attempt only, inside the same ≈ 500 lines |
 | spec | agent review round 1 (6, medium) | "`scan-costs` gains Q3 step timers" left open whether timers enter the engine | Bench-side replicas only, no engine timers (Scope, 27a/1) |
-| spec | agent review round 1 (7, medium) | Which NexDB and DuckDB figures form the ratio, and where the extra rounds go, was unstated | Decision 6: NexDB median of 5; DuckDB median of the `== warm threads=1 (3 rounds)` block; extra rounds in a separate labelled block; user + sys reported |
+| spec | agent review round 1 (7, medium) | Which RizzDB and DuckDB figures form the ratio, and where the extra rounds go, was unstated | Decision 6: RizzDB median of 5; DuckDB median of the `== warm threads=1 (3 rounds)` block; extra rounds in a separate labelled block; user + sys reported |
 | spec | agent review round 1 (8, medium) | Criterion 1's protocol named Phase 18's but not that `eshop` runs without an executor or preallocation; maxima and stalls missing | Decision 7: protocol unchanged (row 6), no extra executor run; maxima and stall counters reported; the findings record how it ran |
 | spec | agent review round 1 (9, medium) | `p26-post` figures cited without saying which statistic (median, single run, `r`) | Every latest figure names its runs and statistic; criterion 6 cites `with_debt_over_wal` |
 | spec | agent review round 1 (10, medium) | The cost used the VM rate only; row 25's all-in figure (≈ $0.26/h) was missing; the plan said billing would be read, which this session cannot do | All-in rate added as the upper bound; phase cap $4.0 all-in with the contingency sized to it; spend reported as an estimate and checked by the user at the final review; the user's limits are the hard limits |
@@ -699,7 +699,7 @@ and [p2-findings.md](../experiments/p2-findings.md).
 
 **What did not.**
 - **The definition of done, started as a background run, was killed by the default 30-minute
-  limit** of the tool before it finished; the remaining steps (`NEXDB_LSM_TINY=1` and the column
+  limit** of the tool before it finished; the remaining steps (`RIZZDB_LSM_TINY=1` and the column
   run) were rerun with a 2-hour timeout and passed. A run of that length needs an explicit timeout.
 - **The campaign order deviated** from the work-item table (row 46(c)). The result stands, but
   the deviation was recorded after the fact rather than decided before the run.
@@ -712,7 +712,7 @@ and [p2-findings.md](../experiments/p2-findings.md).
 **Process suggestions.**
 - Give every long local run an explicit timeout (or split it into its commands) and check that
   it finished, rather than relying on the default limit.
-- Make verdict-carrying binaries (`nexdb-memory larger-than-memory`, `recovery`) exit non-zero
+- Make verdict-carrying binaries (`rizzdb-memory larger-than-memory`, `recovery`) exit non-zero
   when their verdict fails, so a suite's `failures.txt` records it; until then a results doc
   reads verdict lines.
 - When a work item could run out of the table's order, decide it before running and record it

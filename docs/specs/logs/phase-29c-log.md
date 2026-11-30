@@ -6,7 +6,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
 
 ## Implementation notes
 
-- **2026-11-26, inputs.** The user chose a full extraction of `nexdb-index` (row 87). A second
+- **2026-11-26, inputs.** The user chose a full extraction of `rizzdb-index` (row 87). A second
   read-only design study (code at `503c3b3`, with 29a's later items assumed as specified)
   produced the foundation's contents, the cuts with their pins and the residue. It had not
   read ADRs 0008, 0016, 0022, 0029–0033; the review below did.
@@ -14,10 +14,10 @@ checks only** until GitHub Actions starts jobs again (row 81).
 ### Item 1 (the "before" binary; B1; B2; B3), 2026-11-28
 
 - **The "before" binary (criterion 9).** Built at `79c9479` (the commit before B1), clean
-  tree, `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, with `cargo build --release -p nexdb-bench
-  --bin nexdb-experiment` (no features: no `verify`, so no `testing`; the runs print
+  tree, `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, with `cargo build --release -p rizzdb-bench
+  --bin rizzdb-experiment` (no features: no `verify`, so no `testing`; the runs print
   `testing: off`), in the workspace's `target/release`, then copied out of the repository to
-  the session scratch directory as `29c-before/nexdb-experiment-79c9479` (sha256
+  the session scratch directory as `29c-before/rizzdb-experiment-79c9479` (sha256
   `57e24175…f1db563f`). The scratch directory is not durable: at the phase close the binary
   is rebuilt the same way from `79c9479` if it is gone (a `git worktree` is not needed:
   `cargo build` at that commit). Runs: on the session host (4 CPUs, ext4 on `/dev/vda`, load
@@ -52,7 +52,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `commit` p50; the latency run's `"single-row commit() call"` p50/p99, the `Commit` lock
   line's `hold_mean` and `apply_ns_per_mutation`).
 - **B1, the new tests, written and run before the cut** (in `checked_vfs::tests`, debug,
-  `cargo nextest run -p nexdb-txn --lib`): (i)
+  `cargo nextest run -p rizzdb-txn --lib`): (i)
   `a_cross_check_inside_a_section_resets_the_rollover_state`: a WAL segment created and
   header-synced in a section (armed), `enter_cross_check` entered and dropped, then
   `sync_dir` in the same section: **flagged** today (debug: the violation panic; the counter
@@ -68,13 +68,13 @@ checks only** until GitHub Actions starts jobs again (row 81).
   call changed); `CheckedVfs` reads and sets the state through `rollover()` and
   `set_rollover(Rollover)`, both unconditional. **Difference from the spec's text:** the two
   functions and `Rollover` are `pub(crate)`, not `pub`. `locks` is a `pub` module of
-  `nexdb-txn`, so `pub` would add three items to the engine's public API now (and a `pub fn`
+  `rizzdb-txn`, so `pub` would add three items to the engine's public API now (and a `pub fn`
   over a `pub(crate)` enum trips `private_interfaces` under `-D warnings`); their
   neighbours (`enter_commit_section`, `in_commit_section`) are `pub(crate)` too, and the
   spec makes the section functions `pub` in the foundation at the move ("The foundation
   move"). They become `pub` there with the rest. Pins: the two new tests and the three
   named existing ones (all of `checked_vfs::tests`, 12 passed); the ci profile (1 343
-  passed); the loom command (43 tests: 3 in `nexdb-lsm`, 40 in `nexdb-txn`, warning-free
+  passed); the loom command (43 tests: 3 in `rizzdb-lsm`, 40 in `rizzdb-txn`, warning-free
   under `-D warnings`).
 - **B2, one move commit (`37193cb`).** `WaitHistogram` (`synchronous.rs` → `locks.rs`),
   `publish_to` (`lib.rs` → `stream.rs`), `RootCell` (`root.rs` → a new `cell.rs`), `RepId`
@@ -91,8 +91,8 @@ checks only** until GitHub Actions starts jobs again (row 81).
   imports `AtomicU64 as StdAtomicU64` and `stream.rs` imports `crate::stream` so the moved
   text is unchanged. These re-exports are temporary: the move into the new crates retires
   them (the closing commit removes the unused ones). **Visible difference:** `WaitHistogram`
-  is now also reachable as `nexdb_txn::locks::WaitHistogram` (`locks` is a `pub` module);
-  `nexdb_txn::WaitHistogram` is unchanged. `check-move.py 37193cb`: **MOVE** (5 blocks, no
+  is now also reachable as `rizzdb_txn::locks::WaitHistogram` (`locks` is a `pub` module);
+  `rizzdb_txn::WaitHistogram` is unchanged. `check-move.py 37193cb`: **MOVE** (5 blocks, no
   rustfmt fallback, no rewrite, no allowance needed). `check-mir.sh` on the same tree and
   parent (a `git commit-tree` object, `c580864`, checked before the commit; the commit's
   tree was compared equal to it): **EQUAL**, 14 109 items in 1 crate × 4 configurations,
@@ -127,7 +127,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
 - **B4.** `RetainedValues` and `RetainedBatch` moved from `authority.rs` to `index/keep.rs`
   (which moves as `keep`), `IndexDelta` to `ordered.rs` (whose `IndexDelta` moves in I4), each
   text unchanged. `authority.rs` keeps `pub use crate::index::{RetainedBatch, RetainedValues}`
-  and `pub use crate::ordered::IndexDelta`, so `nexdb_txn::authority::*` (a `pub` module), the
+  and `pub use crate::ordered::IndexDelta`, so `rizzdb_txn::authority::*` (a `pub` module), the
   storage traits and the three storages are unchanged; `index.rs` gains `pub use
   keep::{RetainedBatch, RetainedValues}` (the crate's `pub(crate) use keep::*` glob cannot be
   re-exported as `pub`). The module doc of `authority.rs` says where they are defined. Pin:
@@ -166,17 +166,17 @@ checks only** until GitHub Actions starts jobs again (row 81).
   into the writer). The same reader calls at the same points; `writer.rs` no longer names
   `TableReader`. **Differences from the spec's text:** `ReaderRows` is `pub` (an associated
   type of an impl of a `pub` trait cannot name a `pub(crate)` type, E0446; `table` is a
-  private module, so it is not reachable from outside); `nexdb_core` has its own `RowChunk`
+  private module, so it is not reachable from outside); `rizzdb_core` has its own `RowChunk`
   (imported by `table.rs`), so the adapter names the index's by path; `RowSource::columns`
   has no caller until B13 and carries `#[allow(dead_code)]` with that reason (B13 removes
   it). Pins: `two_positions_replay_and_settle_equal_a_fresh_build`,
   `multi_column_and_banded_index_files_load_at_open`, all 32 tests of `index_file::tests` (the
   settle tests among them), `tests/persisted_recovery.rs` and `tests/read_errors.rs` (26
   passed); the loom library build. The ci profile: the first run failed one test of
-  `nexdb-log`, `sim::tests::a_waiters_hold_excludes_its_wait` (a real-time test: a 200 ms
+  `rizzdb-log`, `sim::tests::a_waiters_hold_excludes_its_wait` (a real-time test: a 200 ms
   hold must show as a wait of at least 150 ms and the append's own hold below 50 ms; the run
   took 172 s against about 105 s before, a loaded host), which this cut cannot reach
-  (`nexdb-log` is below `nexdb-txn`); it passed five times alone, and the ci profile's rerun
+  (`rizzdb-log` is below `rizzdb-txn`); it passed five times alone, and the ci profile's rerun
   passed (1 343).
 - **B7, the new test, written and run before the cut** (`index/tests.rs`):
   `a_handover_build_equals_a_replay_of_the_whole_log`. On each storage (reference, LSM,
@@ -198,7 +198,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `config.test_work_batch().max(1)` of an immutable configuration: the same value). Pins:
   `panic_injection_disconnects_and_rebuilds_the_index`,
   `two_positions_replay_and_settle_equal_a_fresh_build`, the new test, `tests/index_differential.rs`
-  (4 passed, 146 s), `handover_builds_stream_within_two_chunks` (`nexdb-bench`'s
+  (4 passed, 146 s), `handover_builds_stream_within_two_chunks` (`rizzdb-bench`'s
   `tests/experiments.rs`, where it lives); the loom library build; the ci profile (1 344
   passed).
 - **ADR 0024, late.** ADR 0041's header lists for 0024 "a second, narrower read contract
@@ -265,10 +265,10 @@ checks only** until GitHub Actions starts jobs again (row 81).
   | `loom_per_row_prune_with_a_same_value_commit` | 5 5 5 5 5 | 5 5 5 5 5 |
   | `loom_two_positions_prune_one_while_a_commit_changes_the_other` | 70 71 76 78 71 | 72 75 72 95 80 |
   | `loom_excluded_index_reader_never_sees_a_pruned_root` | 5 5 5 5 5 | 5 5 5 5 5 |
-  | the 40 `nexdb-txn` loom tests, one thread | 3 592 | 3 482 |
+  | the 40 `rizzdb-txn` loom tests, one thread | 3 592 | 3 482 |
 
   The loom command as in `AGENTS.md` (parallel test threads): 43 passed (3 + 40),
-  warning-free, `nexdb-txn` part 4.39 s before, 7.22 s and 8.05 s in two runs after (its
+  warning-free, `rizzdb-txn` part 4.39 s before, 7.22 s and 8.05 s in two runs after (its
   slowest tests are not these models; the single-thread totals above agree, so the parallel
   figure is host noise). Pins: `a_panic_in_a_prune_install_disconnects_the_index`,
   `per_row_prune_matches_p0_dirty_set`, `a_row_changed_after_its_keep_set_is_skipped`,
@@ -326,17 +326,17 @@ checks only** until GitHub Actions starts jobs again (row 81).
   calls the setter. Pins: `panic_injection_disconnects_and_rebuilds_the_index`,
   `a_panic_in_apply_disconnects_only_that_writer`, `exhausted_value_codes_disconnect_the_index`
   and the edited test (4 passed); the loom library build; the ci profile (1 347 passed).
-- **B13, the pins.** The spec's list as one nextest filter over `nexdb-txn`, `nexdb-query`
-  and `nexdb-bench`: `facet_histories_match_the_model_on_every_storage` (`tests/differential.rs`),
-  `facet_sel_multi_completes_and_equals_single_column_indexes` (`nexdb-bench`'s
+- **B13, the pins.** The spec's list as one nextest filter over `rizzdb-txn`, `rizzdb-query`
+  and `rizzdb-bench`: `facet_histories_match_the_model_on_every_storage` (`tests/differential.rs`),
+  `facet_sel_multi_completes_and_equals_single_column_indexes` (`rizzdb-bench`'s
   `tests/experiments.rs`), the binaries `tests/facets.rs`, `tests/facet_cross_check.rs`,
   `tests/facet_positions.rs`, `tests/read_errors.rs`, and for "the facet tests of
-  `nexdb-query`" its binaries `facet_paths`, `facet_bands`, `bitmap_planner` and
+  `rizzdb-query`" its binaries `facet_paths`, `facet_bands`, `bitmap_planner` and
   `differential` (the last two drive the bitmap scan and the estimates through the planner,
   with a facet-capture hook) and the unit tests of both libraries whose name contains
   `facet`: 93 tests. Run before B13 (at `4811eee`) and after each of its commits, in debug and
-  `--release`, each in the default configuration, with `NEXDB_LSM_TINY=1` and with
-  `NEXDB_STORAGE=column`:
+  `--release`, each in the default configuration, with `RIZZDB_LSM_TINY=1` and with
+  `RIZZDB_STORAGE=column`:
 
   | Tree | debug default | debug tiny | debug column | release default | release tiny | release column |
   | --- | --- | --- | --- | --- | --- | --- |
@@ -421,7 +421,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   statements and messages of before (`i` renamed `index`). `check_bitmap_index_fresh` keeps
   the index lookup, `visible_ts`, the fresh `IndexBuild`, the commit section, the recheck of
   `visible_ts` and the writer lookup, then calls it. Pins: the new test; the 10 tests of
-  `nexdb-bench`'s `tests/crash_loop.rs` (with the new test, 11 passed); the crash campaign
+  `rizzdb-bench`'s `tests/crash_loop.rs` (with the new test, 11 passed); the crash campaign
   (`scripts/crash-campaign.sh 1 <scratch>`: seeds 1–50 × {reference, lsm, column} × {0, 50 %}
   async, `release-checked` with `verify`, on `415914d` plus the uncommitted cut, the tree
   `e02ef21` commits: **300 runs, 300 passed**, 408 s); the ci profile (1 348 passed).
@@ -471,7 +471,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   allows besides `cfg(test)` is the feature alone, which would compile it into the plain
   library under loom now, before anything outside the crate needs it. (c) No accessor for
   the writer's statistics handle: no staying test reads it (the loom models keep their own,
-  B8). (d) `IndexBuild::for_tests` (engine glue, stays in `nexdb-txn`) and the invariant
+  B8). (d) `IndexBuild::for_tests` (engine glue, stays in `rizzdb-txn`) and the invariant
   checks of `pmap` and `pbitmap` and `Candidates::contains` (used only by their own unit
   tests, which move with them) keep their `cfg(all(test, not(loom)))`. (e) `ValueCodes::limit`
   stays `pub(super)`: the writer's production code reads it (the code-limit errors, X6), not
@@ -497,7 +497,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `bitmap_estimate`, `facet_candidates_estimate`), `RootCell` and `publish_to`.
   **Criterion 5:** every one is in a private module and `lib.rs` and the public modules
   re-export by name, so no public path is added (`authority`'s and `repr`'s re-exports are
-  unchanged); `crates/nexdb-query` and `crates/nexdb-bench` are unchanged. **Kept
+  unchanged); `crates/rizzdb-query` and `crates/rizzdb-bench` are unchanged. **Kept
   `pub(crate)`, logged:** items of the public modules `locks` and `stream`'s methods of the
   publicly re-exported `Subscription` and `Published`: `Rollover`, `rollover`,
   `set_rollover`, `enter_commit_section`, `enter_cross_check`, `in_commit_section`,
@@ -522,7 +522,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   moved unchanged to `index_file_engine_tests.rs` (a second `#[path]` module of
   `index_file.rs`), which imports `Craft`, `valid`, `bitmap`, `names`, `T`, `INDEXES` and
   `SLOTS` from the decode module (`pub(super)`); **at I2** those crafting helpers must become
-  reachable from `nexdb-txn` (the engine file stays there): the index crate's `testing`
+  reachable from `rizzdb-txn` (the engine file stays there): the index crate's `testing`
   module or a copy, decided then. **Added:** one engine test,
   `the_decode_fixture_is_the_engines_index_state` (the fixture's definition, defaults and
   positions equal the engine's for the three indexes), so the engine-free fixture cannot
@@ -543,7 +543,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `scripts/check-bench-plain.sh` passes (11 commands, `testing: off`). Not run: the full
   checks of the done gate (the batch of items 3–4).
 
-### Item 5 (`nexdb-base`: two move commits; the dependency lint), 2026-11-28
+### Item 5 (`rizzdb-base`: two move commits; the dependency lint), 2026-11-28
 
 - **Preparation, four cuts before the moves (no move, no logic change).**
   - `042f673`, visibility: the items of `sync`, `locks` and `stream` that other modules
@@ -558,11 +558,11 @@ checks only** until GitHub Actions starts jobs again (row 81).
     methods of `Subscription` and `Published`. `Subscription::new` and
     `Published::without_patches` lose `cfg(all(test, loom))` (the spec's "The foundation
     move"). **Paths that existed between `042f673` and `472a290`:** `locks` is a `pub` module
-    of `nexdb-txn`, so these were reachable as `nexdb_txn::locks::{Rollover, rollover,
+    of `rizzdb-txn`, so these were reachable as `rizzdb_txn::locks::{Rollover, rollover,
     set_rollover, SectionGuard, enter_commit_section, enter_cross_check, in_commit_section,
     RankGuard, ranked, assert_not_held, bucket, Timed}` (and `WaitHistogram::record`,
     `LockStats`'s lock functions) for four commits; move 2 narrows the module to its six
-    re-exports. Nothing outside `nexdb-txn` used them (the lint's rule (b) and a `grep`).
+    re-exports. Nothing outside `rizzdb-txn` used them (the lint's rule (b) and a `grep`).
     **Beyond the spec's list:** `Subscription::queued_mutations` is `doc(hidden)` too and in
     the lint.
   - `96b6779`, paths: the sites that reached foundation items through a bare module path
@@ -573,7 +573,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     prefix rewrites apply. Paths to the six re-exported items are unchanged.
   - `c6efb74`, **not in the spec:** `#[doc(hidden)]` on the loom switch's two `pub use`
     lines. A trial of move 1 gave 802 `check-mir` differences, every one rustc printing
-    `std::sync::atomic::Ordering` as `nexdb_base::sync::Ordering` (the shortest public path
+    `std::sync::atomic::Ordering` as `rizzdb_base::sync::Ordering` (the shortest public path
     once the module is another crate's; `check-mir` does not follow a re-export with two
     `cfg` bindings). Hidden re-exports are not chosen for printed paths; on the next trial
     none was left.
@@ -588,13 +588,13 @@ checks only** until GitHub Actions starts jobs again (row 81).
     warnings`, the ci profile (1 354 passed, 57 skipped each time); the loom command after
     `042f673` (43, warning-free).
 - **The tool (decision log row 119, `c242ddd`).** With the two cuts, the trials left 1 and 2
-  differences, all in `nexdb-base`'s `test` configuration: `std::rt::panic_fmt` after,
+  differences, all in `rizzdb-base`'s `test` configuration: `std::rt::panic_fmt` after,
   `core::panicking::panic_fmt` before (`SimClock::set`, `ranked::{closure#0}`,
   `assert_not_held::{closure#0}`). `std::rt::panic_fmt` is std's re-export of
   `core::panicking::panic_fmt`; rustc prints the core path in a crate whose code names
-  `core` (`nexdb-txn`'s tests, through `proptest!`), the std path otherwise (shown on a scratch
+  `core` (`rizzdb-txn`'s tests, through `proptest!`), the std path otherwise (shown on a scratch
   crate: one `core::num::Wrapping` path flips the print; adding proptest, rand, stats_alloc or
-  `nexdb-log/testing` as dev-dependencies of `nexdb-base` did not). The coordinator decided to
+  `rizzdb-log/testing` as dev-dependencies of `rizzdb-base` did not). The coordinator decided to
   fix the tool, not waive the verdict: `check_mir.py` compares exactly `std::rt::panic_fmt` as
   `core::panicking::panic_fmt` (counted; documented in the header); `panic_display` shows the
   same pair but occurs in neither move and stays a difference. Self-test cases
@@ -603,28 +603,28 @@ checks only** until GitHub Actions starts jobs again (row 81).
   installed with the pinned toolchain; the header cites `library/std/src/rt.rs`.
   `99db85c` (trailer `phase-29c/4`) adds `index_file_engine_tests.rs` to `count-lines.sh`'s
   `test_files`: B18 had added the file without it, and every run had failed since.
-- **Move 1 (`ba829e8`).** New member `nexdb-base` (`[lints] workspace = true`, `loom` under
+- **Move 1 (`ba829e8`).** New member `rizzdb-base` (`[lints] workspace = true`, `loom` under
   `cfg(loom)`); `sync` (git mv, unchanged) and `clock` (items and 4 tests, unchanged).
-  `nexdb-txn` depends on it; its `sync` module is gone and 45 files say `nexdb_base::sync::`;
+  `rizzdb-txn` depends on it; its `sync` module is gone and 45 files say `rizzdb_base::sync::`;
   `clock.rs` keeps the public path as a re-export of `Clock`, `MonoTime`, `SimClock`,
-  `SystemClock`. Trailers: `Move-Rewrites: crate::sync::=nexdb_base::sync::@crates/nexdb-txn/**,
-  nexdb_txn::clock::=nexdb_base::clock::@crates/nexdb-txn/src/clock.rs` (the second applies to
+  `SystemClock`. Trailers: `Move-Rewrites: crate::sync::=rizzdb_base::sync::@crates/rizzdb-txn/**,
+  rizzdb_txn::clock::=rizzdb_base::clock::@crates/rizzdb-txn/src/clock.rs` (the second applies to
   resolved paths only: 130); `Move-Allow-Pub:` `clock`, `sync`, the 12 types `sync` re-exports,
   the four clock items.
 - **Move 2 (`472a290`).** `locks` (items and 5 tests), `cell` and `stream` (git mv; its test)
-  into `nexdb-base`, which gains `nexdb-core` and `nexdb-log`. `enter` and `SectionGuard::drop`
+  into `rizzdb-base`, which gains `rizzdb-core` and `rizzdb-log`. `enter` and `SectionGuard::drop`
   keep their statements, order and `cfg`s (ADR 0041 decision 6), unchanged text.
-  `nexdb-txn`'s `locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
-  `LockStatsSnapshot`, `WORK_BOUND` and `rank`; `nexdb_txn::locks::WaitHistogram` (B2's path,
-  row 117) is gone, `nexdb_txn::WaitHistogram` stays. 42 rewrites: `crate::locks::` (by file,
+  `rizzdb-txn`'s `locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
+  `LockStatsSnapshot`, `WORK_BOUND` and `rank`; `rizzdb_txn::locks::WaitHistogram` (B2's path,
+  row 117) is gone, `rizzdb_txn::WaitHistogram` stays. 42 rewrites: `crate::locks::` (by file,
   the moved `cell.rs` and `stream.rs` excepted), `crate::cell::`, `crate::stream::`; in the
-  three moved files `nexdb_base::sync::=crate::sync::` (glob `crates/nexdb-*/src/X.rs`, which
-  matches the old and the new path); resolved-path rewrites `nexdb_txn::locks::` for
-  `locks.rs`, `cell.rs`, `stream.rs` and `nexdb_txn::stream::`, `nexdb_txn::cell::`.
+  three moved files `rizzdb_base::sync::=crate::sync::` (glob `crates/rizzdb-*/src/X.rs`, which
+  matches the old and the new path); resolved-path rewrites `rizzdb_txn::locks::` for
+  `locks.rs`, `cell.rs`, `stream.rs` and `rizzdb_txn::stream::`, `rizzdb_txn::cell::`.
   `Move-Allow-Pub:` the three modules and the six re-exported items. The pins
   `entering_the_commit_section_resets_the_rollover_state`,
   `leaving_the_commit_section_resets_the_rollover_state` and
-  `publish_drops_cancelled_and_full_subscriptions` are `nexdb-base` unit tests now (they pass;
+  `publish_drops_cancelled_and_full_subscriptions` are `rizzdb-base` unit tests now (they pass;
   10 tests in the crate).
 - **Verdicts.** The `check-mir` runs were made on `git commit-tree` objects with the same
   trees and parent trees as the commits (compared equal before each commit).
@@ -653,40 +653,40 @@ checks only** until GitHub Actions starts jobs again (row 81).
     same statements; the inlined `Timed::deref`'s `expect` message ("held until dropped")
     appears as a second allocation of the same bytes.
 - **Dependency lint (`186dce6`).** `check-disallowed.sh`: (a) direct normal, dev and build
-  edges of every member from `cargo metadata --no-deps` (every target): only `nexdb-txn`
-  depends on `nexdb-index`, only `nexdb-index` and `nexdb-txn` on `nexdb-base`, a crate's dev
-  edge to itself excepted; the run fails when no `nexdb-txn -> nexdb-base` edge is listed.
-  (b) No code of `nexdb-query` or `nexdb-bench` calls the hidden methods (the list above and
+  edges of every member from `cargo metadata --no-deps` (every target): only `rizzdb-txn`
+  depends on `rizzdb-index`, only `rizzdb-index` and `rizzdb-txn` on `rizzdb-base`, a crate's dev
+  edge to itself excepted; the run fails when no `rizzdb-txn -> rizzdb-base` edge is listed.
+  (b) No code of `rizzdb-query` or `rizzdb-bench` calls the hidden methods (the list above and
   `queued_mutations`). Fixtures `tests/fixtures/deps/edges.txt` (6 of 6) and `hidden_calls.rs`
-  (11 of 11). A planted `nexdb-base` dependency of `nexdb-query` and a planted `s.cancel()` in
-  `nexdb-query/src` each fail it (removed). **Rule (b)'s limit:** it is textual; distinctive
+  (11 of 11). A planted `rizzdb-base` dependency of `rizzdb-query` and a planted `s.cancel()` in
+  `rizzdb-query/src` each fail it (removed). **Rule (b)'s limit:** it is textual; distinctive
   names (`cancel`, `with_locks`, `queued_mutations`, `without_patches`, `lock_ranked`,
   `lock_std`) are flagged on any receiver, generic ones (`new`, `push`, `read`, `write`,
   `lock`) only in a path through the type, so `sub.push(r)` on a value is not seen; neither
   crate names `Subscription`, `Published` or `LockStats` today.
-- **Docs (`e2cd671`).** The README's crate count, history sentence and a `nexdb-base` row; three
-  loom-model `//!` docs and a `Cargo.toml` comment say `nexdb_base::sync`.
+- **Docs (`e2cd671`).** The README's crate count, history sentence and a `rizzdb-base` row; three
+  loom-model `//!` docs and a `Cargo.toml` comment say `rizzdb_base::sync`.
 - **The loom command.** No loom test moved (the foundation's tests are
   `cfg(all(test, not(loom)))`), so `AGENTS.md`'s and `ci.yml`'s command is unchanged: 43 tests
   (3 + 40), warning-free, after each move.
-- **Lines.** `nexdb-base`: 803 production lines (`count-lines.sh`), of which 5 are new (the
-  `mod` lines of `lib.rs`); about 798 moved (spec estimate 770). `nexdb-txn`: 20 842 after.
-  New in `nexdb-txn`: the two re-export files (`clock.rs`, `locks.rs`, 2 lines).
+- **Lines.** `rizzdb-base`: 803 production lines (`count-lines.sh`), of which 5 are new (the
+  `mod` lines of `lib.rs`); about 798 moved (spec estimate 770). `rizzdb-txn`: 20 842 after.
+  New in `rizzdb-txn`: the two re-export files (`clock.rs`, `locks.rs`, 2 lines).
 - **Item 5 status.** Commits `042f673`, `96b6779`, `c6efb74`, `c58d94a` (cuts), `c242ddd`
   (tool), `99db85c` (count-lines, item 4's), `ba829e8`, `472a290` (moves), `186dce6` (lint),
   `e2cd671` (docs), local only. Before each code commit the per-push checks (ci profile 1 354
-  passed, 57 skipped each time; the known real-time `nexdb-log` test did not fail). At the end:
+  passed, 57 skipped each time; the known real-time `rizzdb-log` test did not fail). At the end:
   `cargo doc --all-features -D warnings` passes; `scripts/check-bench-plain.sh` passes (11
-  commands, `testing: off`); `cargo check -p nexdb-base --all-targets` passes without warnings;
+  commands, `testing: off`); `cargo check -p rizzdb-base --all-targets` passes without warnings;
   `scripts/check-scripts.sh` passes. Not run: the full checks of the done gate (the batch's
-  own). `nexdb-base` is not in `AGENTS.md`'s "each crate alone" list (not asked; it was checked
+  own). `rizzdb-base` is not in `AGENTS.md`'s "each crate alone" list (not asked; it was checked
   alone here).
 
-### Item 6 (`nexdb-index`: I1, I2), 2026-11-28
+### Item 6 (`rizzdb-index`: I1, I2), 2026-11-28
 
 - **Preparation 1 (`bfd85ea`), visibility and docs.** `pub` on what I1 and I2 move and the
   engine names (the commit message lists them; all in private modules, so no public path of
-  `nexdb-txn` changes); doc comments on the fields and variants that had none; doc links
+  `rizzdb-txn` changes); doc comments on the fields and variants that had none; doc links
   from the moving files to the writer (which stays until I3) as code spans.
 - **Preparation 2 (`48b76fe`), a move inside the crate.** `Indexes` to `index/maintain.rs`,
   `LoadedIndexWriter::from_file` to `index/writer.rs`. `check-move.py` MOVE (with a
@@ -694,19 +694,19 @@ checks only** until GitHub Actions starts jobs again (row 81).
   1 crate x 4 configurations, 187 s, 3.3 GB removed).
 - **I1, first attempt (2026-11-28): stopped at `check-mir`.** Candidate `c539999a94f8`:
   `check-move.py` MOVE; `check-mir.sh` NOT EQUAL, 39 differences, all the nested closure path
-  `{closure@nexdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}` that the tool did
+  `{closure@rizzdb_index::pbitmap::PBitmap::iter::{closure#0}::{closure#0}}` that the tool did
   not normalise; the tool was fixed by the coordinator (`8e5dd87`, decision log row 122). The
   same attempt found that the decode tests of `index_file_tests.rs` build their writer through
   `LoadedIndexWriter`, so they move at I3 (row 122).
 
 ### Item 6, continued (2026-11-29)
 
-- **I1 (`1f56176`).** The saved move (`git stash`, unchanged): new member `nexdb-index`
-  (`roaring`; dev `nexdb-seed`, `proptest`, `rand`, `rand_chacha`; `[lints] workspace =
+- **I1 (`1f56176`).** The saved move (`git stash`, unchanged): new member `rizzdb-index`
+  (`roaring`; dev `rizzdb-seed`, `proptest`, `rand`, `rand_chacha`; `[lints] workspace =
   true`) with `pub mod pmap` and `pub mod pbitmap` (`git mv`, byte-identical, their unit tests
-  with them; `pmap::tests::grows_and_drains` keeps its name); `nexdb-txn` depends on it and
+  with them; `pmap::tests::grows_and_drains` keeps its name); `rizzdb-txn` depends on it and
   its four users (`facets.rs`, `index/root.rs`, `index/writer.rs`, `index_file.rs`) name
-  `nexdb_index::{pmap, pbitmap}::`. 9 rewrites, `Move-Allow-Pub: pmap pbitmap`.
+  `rizzdb_index::{pmap, pbitmap}::`. 9 rewrites, `Move-Allow-Pub: pmap pbitmap`.
 - **Preparation for I2, three commits (no move, no logic change).**
   - `c85ce84`: (a) the bare module paths to `persist` and `root` items (`checkpoint_capture.rs`
     14, `open.rs`, `accessors.rs`, `maintenance.rs`, `lib.rs`'s two `pub use root::Lifecycle`)
@@ -718,11 +718,11 @@ checks only** until GitHub Actions starts jobs again (row 81).
     `crate::index_file_tests::`. Test counts unchanged.
   - `3f9a541`: two doc links become code spans (`ValueCodes` -> the private `VALUE_PAGE`;
     `write_index_file_buffered` -> the `testing`-gated `write_index_file`): rustdoc documents
-    the modules once they are public modules of `nexdb-index`, and both failed `cargo doc -D
+    the modules once they are public modules of `rizzdb-index`, and both failed `cargo doc -D
     warnings` in a trial.
   - `9a3be24`: four paths whose prefix names a module that does not move whole, so no prefix
     rewrite can map them (`check-move.py` rejected them in a trial): `crate::clock::` in
-    `root.rs` -> `nexdb_base::clock::` (a rewrite naming `nexdb_base` also made the tool
+    `root.rs` -> `rizzdb_base::clock::` (a rewrite naming `rizzdb_base` also made the tool
     resolve the loom switch's re-exports on one side only, 108 false differences);
     `super::IndexRoot` in `index/shared.rs` -> `super::root::IndexRoot`;
     `crate::index::IndexRoot` in `index_file.rs` and `persist.rs` ->
@@ -745,35 +745,35 @@ checks only** until GitHub Actions starts jobs again (row 81).
   `bitmap_scan`, `facet_candidates`, `facet_counts`, `committed_matches`,
   `facet_counts_unguarded`, `from_loaded` and, with `testing`, `index_dirty_rows`,
   `image_at`, `check_rules_at`, `check_derived_files_with`. Cause, shown by a trial: after the
-  move no library code of `nexdb-txn` names `roaring` (its last user, `index_file.rs`, moved;
+  move no library code of `rizzdb-txn` names `roaring` (its last user, `index_file.rs`, moved;
   only the test file `index_file_tests.rs` still does, hence nothing in `test`), so rustc
-  loads `roaring` only as a dependency of `nexdb-index` and prints its types by their
+  loads `roaring` only as a dependency of `rizzdb-index` and prints its types by their
   definition path instead of the re-export path. A trial object with `use roaring as _;` in
-  `nexdb-txn/src/lib.rs` was EQUAL (13 497 items, 2 crates x 4 configurations). Saved outputs
+  `rizzdb-txn/src/lib.rs` was EQUAL (13 497 items, 2 crates x 4 configurations). Saved outputs
   (session scratch directory `scratchpad/29c-6/`): `I2-check-mir-c1.txt` (the 23, candidate
   `63ec479`), `I2-check-mir-c2.txt` (the trial with the line, EQUAL), `02-I2-check-mir-1.txt`
   (the first 25, before `aaa4e69`). The coordinator's decision (row 123): no tool change and
   no waiver; three commits, so that the move is EQUAL as built.
-- **`8252a32`, preparation (a no-op).** `use roaring as _;` in `nexdb-txn/src/lib.rs` with a
+- **`8252a32`, preparation (a no-op).** `use roaring as _;` in `rizzdb-txn/src/lib.rs` with a
   comment (the library already named `roaring`). Per-push checks pass.
-- **I2 (`5c2536f`).** `nexdb-index` gains `rep` (`root.rs`), `root`, `codes`, `shared`
+- **I2 (`5c2536f`).** `rizzdb-index` gains `rep` (`root.rs`), `root`, `codes`, `shared`
   (`index/{root,codes,shared}.rs`), `file` (`index_file.rs`) and `persist` (with its unit
   tests), all `git mv` and unchanged but for the paths between moved modules; dependencies
-  `nexdb-core`, `nexdb-log`, `nexdb-base`, `crc32c`; a `testing` feature that
-  `nexdb-txn/testing` enables, and the self dev-dependency with it. `nexdb-txn`: `index.rs`'s
+  `rizzdb-core`, `rizzdb-log`, `rizzdb-base`, `crc32c`; a `testing` feature that
+  `rizzdb-txn/testing` enables, and the self dev-dependency with it. `rizzdb-txn`: `index.rs`'s
   globs of `codes`, `root`, `shared` name the new modules (same reach, "as in the source"),
-  `repr.rs` re-exports `RepId` from `nexdb_index::rep`, `Lifecycle`, `SyncLifecycle`,
+  `repr.rs` re-exports `RepId` from `rizzdb_index::rep`, `Lifecycle`, `SyncLifecycle`,
   `IndexStats` keep their public paths; 36 rewrites (by file), `Move-Allow-Pub: codes file
   persist rep root shared`. The `use roaring as _;` line is untouched. Per-push checks pass
   (1 368 passed, 57 skipped).
 - **`5bb7632`, follow-up (not a move).** The `use roaring as _;` line goes, and `roaring`
-  moves from `nexdb-txn`'s `[dependencies]` to its `[dev-dependencies]` (only
+  moves from `rizzdb-txn`'s `[dependencies]` to its `[dev-dependencies]` (only
   `index_file_tests.rs` names it). This commit changes only how rustc prints the three
   `roaring` types above (the 23-difference class); that was shown by the two trials (the
   outputs above), not by a `check-mir` run on this commit. `check-disallowed.sh` passes (79
-  edges; `nexdb-txn`'s outgoing edges lose `roaring`). Noticed, not changed: `crc32c` is in
+  edges; `rizzdb-txn`'s outgoing edges lose `roaring`). Noticed, not changed: `crc32c` is in
   the same position (since I2 only the test file `lsm/colscan_tests.rs` names it in
-  `nexdb-txn`), still a normal dependency.
+  `rizzdb-txn`), still a normal dependency.
 - **Verdicts.**
 
   | Commit | `check-move.py` | `check-mir.sh --no-mir-inline` | inlined release |
@@ -803,7 +803,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     (`None`) are printed from two 16-byte allocations of identical bytes instead of one, the
     class above.
   - I2, `EngineInner::from_parts`: the same 48 calls but one: `RepControl::epoch` (moved to
-    `nexdb_index::rep`, body `self.epoch.load(Ordering::Acquire)`) is inlined after the move,
+    `rizzdb_index::rep`, body `self.epoch.load(Ordering::Acquire)`) is inlined after the move,
     an `atomic_load::<u64>` of field 2 (`epoch`) with `Acquire`, called before; the
     `PersistState { .., epoch }` and `RepPersist::set` that follow are the same, in a block
     printed later; the rest is local renumbering.
@@ -817,23 +817,23 @@ checks only** until GitHub Actions starts jobs again (row 81).
     for I1, the inliner's decisions changed with where the callees live, not with any body.
 - **The loom command.** No loom test moved (I1's and I2's modules have none), so `AGENTS.md`'s
   and `ci.yml`'s command is unchanged: 43 tests (3 + 40), warning-free, at `5bb7632`.
-- **Single-crate checks, README.** `cargo check -p nexdb-index --all-targets` in `AGENTS.md`'s
+- **Single-crate checks, README.** `cargo check -p rizzdb-index --all-targets` in `AGENTS.md`'s
   list and CI's loop (`8253825`; it passes without warnings); the README counts eight crates
-  and has a `nexdb-index` row, updated for I2 in this log's commit.
-- **Lines** (`count-lines.sh` at `5bb7632`). `nexdb-index`: 2 069 production lines (803 after
-  I1), 548 test lines; `nexdb-txn`: 18 789 (20 050 after I1, 20 842 after item 5). Moved by
+  and has a `rizzdb-index` row, updated for I2 in this log's commit.
+- **Lines** (`count-lines.sh` at `5bb7632`). `rizzdb-index`: 2 069 production lines (803 after
+  I1), 548 test lines; `rizzdb-txn`: 18 789 (20 050 after I1, 20 842 after item 5). Moved by
   I1 and I2: about 2 060 production lines (the new lines are the `mod` lines and the crate
   doc; spec estimate 2 300).
-- **Tests** (ci profile, per crate): `nexdb-index` 13 (the unit tests of `pmap`, `pbitmap` and
-  `persist`), `nexdb-txn` 631 (644 before I1); total 1 368 unchanged, 57 skipped.
+- **Tests** (ci profile, per crate): `rizzdb-index` 13 (the unit tests of `pmap`, `pbitmap` and
+  `persist`), `rizzdb-txn` 631 (644 before I1); total 1 368 unchanged, 57 skipped.
 - **Disk.** `target/debug` grows to about 26 GB across the feature sets of the checks;
-  `target/debug` and `target/loom` were removed twice inside `/home/user/nexdb/target` to
+  `target/debug` and `target/loom` were removed twice inside `/home/user/rizzdb/target` to
   leave room for `check-mir` (about 4 GB per run).
 - **Item 6 status: `Implemented`.** Commits `1f56176` (I1), `c85ce84`, `3f9a541`,
   `9a3be24`, `aaa4e69`, `8252a32` (preparation), `5c2536f` (I2), `5bb7632` (follow-up),
   `8253825` (CI, README), `a54168f` and this log's commit (docs); local only.
 
-### Item 7 (`nexdb-index`: I3, I4; the closing commit; ADR amendments; the latency report), 2026-11-29
+### Item 7 (`rizzdb-index`: I3, I4; the closing commit; ADR amendments; the latency report), 2026-11-29
 
 - **Preparation for I3 (no move, no logic change).**
   - `bd3f1d8`, test-only: the engine tests of `synchronous.rs` and `handover.rs` are the
@@ -847,7 +847,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   - `fa46e98`, an in-crate split: `check_bitmap_index_fresh` (the engine half of `check.rs`;
     review of item 3, note 7) to `index/maintain.rs`; `put_row` (`authority.rs`) and `bump`
     (`index.rs`) to `index/writer.rs`, which calls them. `check-move.py` MOVE with a
-    resolved-path rewrite `nexdb_txn::authority::=nexdb_txn::index::writer::` scoped to
+    resolved-path rewrite `rizzdb_txn::authority::=rizzdb_txn::index::writer::` scoped to
     `authority.rs` (its kept `pub(crate) use` of `put_row` is otherwise reported as naming a
     path in the split that its items had outside it); `check-mir.sh` EQUAL as built (12 175
     items, 1 crate x 4).
@@ -858,45 +858,45 @@ checks only** until GitHub Actions starts jobs again (row 81).
     items and to private writer items code spans; every name the moving files use imported from
     its defining module, the handover loom model's `use super::*` explicit. Found by two trial
     moves (their `check-move.py` and `rustdoc` reports drove the list).
-  - `8ca98ed`: `use roaring as _;` in `nexdb-txn`'s library (and `roaring` a normal dependency
+  - `8ca98ed`: `use roaring as _;` in `rizzdb-txn`'s library (and `roaring` a normal dependency
     for it), row 123's pattern in the other direction: the first I3 candidate was NOT EQUAL on
     8 bodies (`from_loaded`, `image_at`, its closure, `check_rules_at`), only the printing of
-    three `roaring` types, which `nexdb-txn` (naming no `roaring` path since `5bb7632`) printed
-    by definition path and `nexdb-index` prints by re-export path.
+    three `roaring` types, which `rizzdb-txn` (naming no `roaring` path since `5bb7632`) printed
+    by definition path and `rizzdb-index` prints by re-export path.
   - `6455a08` (an in-crate split, `check-move.py` MOVE, `check-mir.sh` EQUAL as built, 12 212
     items), `bb59d19`, `40ac2b9` (test support only): the second and third candidates were
     NOT EQUAL on 6, then 2 bodies in `test` and `testing`, the promoted `&&str` constants of
     the test writer's two `assert!(…, "{}", INJECTED_PANIC)` and its hook's `static ONCE`.
     `check-mir` keys a nested body (a promoted constant, a static, which print their own path)
-    by the parent module's mapping (`nexdb_txn::synchronous` -> `nexdb_index::sync_rep`), not
-    by the module's own (`synchronous::testing` -> `nexdb_index::testing`, which its path map
+    by the parent module's mapping (`rizzdb_txn::synchronous` -> `rizzdb_index::sync_rep`), not
+    by the module's own (`synchronous::testing` -> `rizzdb_index::testing`, which its path map
     shows and applies to the functions). The module is its own file first (so I3 renames the
     file); the two messages are formatted from a local (the same text, nothing promoted); the
     `Once` is `QUIET_ONCE` in `synchronous.rs` beside `INJECTED_PANIC`, whose mapping is the
     parent rule's. No behaviour changes; the alternative was a tool change, not made.
-- **I3 (`a93268a`).** `nexdb-index` gains `sync_rep` (`synchronous.rs`, with its two loom
+- **I3 (`a93268a`).** `rizzdb-index` gains `sync_rep` (`synchronous.rs`, with its two loom
   models), `attach` (`catch_up`, `try_attach`, `Attach`, `drop_subscription`,
   `FORCED_ATTACH_FACTOR` and the handover's two loom models, from `handover.rs`), `writer` and
   `writer::prune` (with `put_row`, `bump` and B8's step), `keep`, `source`, `check`,
   `recovery` (`loaded.rs`), `testing` (the test writer family) and the test module
   `file_tests` (`index_file_tests.rs`, the 20 decode tests, row 122); `loom` under `cfg(loom)`.
-  `AGENTS.md` and `ci.yml` run the loom command with `-p nexdb-index` in this commit. ADR
+  `AGENTS.md` and `ci.yml` run the loom command with `-p rizzdb-index` in this commit. ADR
   amendments in this commit (`check-move.py` reads docs beside a move as "other files"): 0016,
   0022, 0024, 0031, 0035. 48 rewrites (by file and for resolved paths) and one broad one,
-  `nexdb_txn::handover::=nexdb_index::attach::` scoped to `handover.rs` (88 resolved paths:
+  `rizzdb_txn::handover::=rizzdb_index::attach::` scoped to `handover.rs` (88 resolved paths:
   its imports of the attach's three items are otherwise reported as naming items its scope had
   in `handover`; nothing else in `handover.rs` resolves to a name `attach` holds, and the MIR
   is equal). `Move-Allow-Pub:` the eight modules and the install step's seven re-exported
   items.
 - **Follow-ups after I3 (not moves).** `ebd48e7`: `8ca98ed`'s line goes, `roaring` a
   dev-dependency again (one move too early: I4 needed it, `da9197a`). `e48b7b3`, test-only:
-  one decode fixture, `nexdb_index::testing::fixture` (`testing`-gated, documented), used by
+  one decode fixture, `rizzdb_index::testing::fixture` (`testing`-gated, documented), used by
   the decode tests and the engine half, so `the_decode_fixture_is_the_engines_index_state`
-  pins the very fixture again; `nexdb-txn`'s tests no longer name `roaring`; `count-lines.sh`
+  pins the very fixture again; `rizzdb-txn`'s tests no longer name `roaring`; `count-lines.sh`
   lists the new test and support files (it had failed since I3 on the moved
   `index_file_tests.rs`). `544e5a5`: what was `pub` only for the I2–I3 interval is
   `pub(crate)` (`ValueCodes::limit`, the fields of `LoadedIndex` and `LoadedPosition` with
-  gated accessors for `nexdb-txn`'s file checks, `insert_bit`, `remove_bit`, `persist::decide`,
+  gated accessors for `rizzdb-txn`'s file checks, `insert_bit`, `remove_bit`, `persist::decide`,
   `file::write_index_file_buffered`, `PMap::node_bytes`, `PBitmap::chunk_count`); the
   `#[allow(unused_imports)]` and `dead_code` allowances of the interval go. `35ab671`: stale
   comments (review of item 6, F5).
@@ -910,8 +910,8 @@ checks only** until GitHub Actions starts jobs again (row 81).
   stay in `facets.rs`) and `ordered` (`IndexDelta` … `IndexKeep`; `ordered_of_table`, the
   transaction's ordered reads and the gated read probe stay in `ordered.rs`). ADR amendments
   in this commit: 0024, 0029, 0030, 0032. Resolved-path rewrites of the two split modules
-  scoped to the moved and the staying files (`nexdb_txn::facets::`, `nexdb_txn::ordered::` in
-  `facets.rs`, `ordered.rs`, `lib.rs`). `bffc2b2`: the line goes; `nexdb-txn` no longer
+  scoped to the moved and the staying files (`rizzdb_txn::facets::`, `rizzdb_txn::ordered::` in
+  `facets.rs`, `ordered.rs`, `lib.rs`). `bffc2b2`: the line goes; `rizzdb-txn` no longer
   depends on `roaring`.
 - **Verdicts** (the `check-mir` runs on `git commit-tree` objects whose trees equal the
   commits').
@@ -933,7 +933,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
     (`ValueCodes::new`); one 16-byte allocation dump of identical bytes (an empty `BTreeMap`
     root) instead of two: the class of items 5 and 6.
   - I3, `LoadedIndexWriter::from_file`: the same calls (`read_index_file`, `file_name`,
-    `from_loaded`); before, as a cross-crate caller of `nexdb_index::file`, it inlined the
+    `from_loaded`); before, as a cross-crate caller of `rizzdb_index::file`, it inlined the
     derived `IndexFileHeader::clone` (field copies and `Vec<PositionHeader>::clone`) and the
     `map_err` closure (a direct `corrupted` call); now both are calls inside the crate: I2's
     difference reversed.
@@ -949,19 +949,19 @@ checks only** until GitHub Actions starts jobs again (row 81).
   - I3, `EngineReplay::open` and `recovery::open`: the derived `DerivedReport::default` (now
     another crate's) inlined, a call before; in `EngineReplay::open` also a closure
     (`{closure#7}`, with `TableId::eq` and `IndexDef::is_ordered`) inlined; the other calls the
-    same, `nexdb_index::recovery::{load, end_replay, finish_report}` by their new paths.
+    same, `rizzdb_index::recovery::{load, end_replay, finish_report}` by their new paths.
   - I4, `facet_counts`: the same 602 statements and 43 calls; one allocation dump of identical
     bytes fewer.
   - I4, `Txn::prepare`: the derived `WriteIndexes::default` (now another crate's) inlined, a
     call before; two more allocation dumps (its empty vectors).
   The inliner's rule is not confirmed (no rust-src with the pinned toolchain, as before).
-- **Criterion 6.** `cargo test -p nexdb-index` runs 34 tests: the 20 decode-rule tests
+- **Criterion 6.** `cargo test -p rizzdb-index` runs 34 tests: the 20 decode-rule tests
   (`file_tests::`: X1–X11, every truncation and bit flip, the crafted files, the large file)
   and the 14 unit tests of `pmap`, `pbitmap`, `persist` (13 in the ci profile, which leaves
   out `pmap::tests::grows_and_drains`).
 - **The loom command.** `RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo
-  test -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib loom_`: 43 tests (4 in
-  `nexdb-index`, 3 in `nexdb-lsm`, 36 in `nexdb-txn`), warning-free, after I3, after I4 and at
+  test -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_`: 43 tests (4 in
+  `rizzdb-index`, 3 in `rizzdb-lsm`, 36 in `rizzdb-txn`), warning-free, after I3, after I4 and at
   the end.
 - **Criterion 3.** The residue (`count-lines.sh`'s production count per file): `index/maintain.rs`
   279 (cap 320), `index/read.rs` 412 (450), `facets.rs` 201 (230), `ordered.rs` **302 (290,
@@ -970,17 +970,17 @@ checks only** until GitHub Actions starts jobs again (row 81).
   transaction's ordered reads, the `testing`-gated index read probe (`set_index_read_probe`,
   `run_index_read_probe`, about 20 lines), which the cap did not count; reported, not changed.
   The `grep` for `install_prune`, `apply_mutation`, `settle*`, `keeps_of` and `select_batch`
-  in `nexdb-txn`'s production files finds `index/maintain.rs` only (`select_batch`,
+  in `rizzdb-txn`'s production files finds `index/maintain.rs` only (`select_batch`,
   `keeps_of`, `install_step`).
-- **Criterion 5.** `git diff 79c9479 HEAD -- crates/nexdb-query crates/nexdb-bench` is empty.
-- **Lines** (`count-lines.sh`). `nexdb-index`: 4 885 production, 314 support, 1 875 test lines
-  (2 069 / 0 / 548 at `f8eb521`); `nexdb-txn`: 16 032 production (18 789). Moved by item 7:
+- **Criterion 5.** `git diff 79c9479 HEAD -- crates/rizzdb-query crates/rizzdb-bench` is empty.
+- **Lines** (`count-lines.sh`). `rizzdb-index`: 4 885 production, 314 support, 1 875 test lines
+  (2 069 / 0 / 548 at `f8eb521`); `rizzdb-txn`: 16 032 production (18 789). Moved by item 7:
   about 2 800 production lines (spec estimate 2 150; the facet algebra and the writer were
   larger than estimated), plus the 314 support lines (the test writer and the decode fixture).
-- **Tests** (ci profile, per crate): `nexdb-index` 33 (13 before), `nexdb-txn` 611 (631
+- **Tests** (ci profile, per crate): `rizzdb-index` 33 (13 before), `rizzdb-txn` 611 (631
   before; the 20 decode tests moved); total 1 368 unchanged, 57 skipped, after every commit.
 - **Latency report (criterion 9).** The "after" binary: `9933c0f`, built the same way
-  (`cargo build --release -p nexdb-bench --bin nexdb-experiment`, no features, `testing: off`;
+  (`cargo build --release -p rizzdb-bench --bin rizzdb-experiment`, no features, `testing: off`;
   sha256 `e54e1796…c436249a`), copied to `scratchpad/29c-after/`; the "before" binary of item 1
   (`79c9479`, sha256 `57e24175…f1db563f`, unchanged). The protocol of item 1, both binaries back
   to back, five interleaved rounds (each round: before's three commands, then after's), the
@@ -1020,18 +1020,18 @@ checks only** until GitHub Actions starts jobs again (row 81).
   through it, the writer's apply by dynamic dispatch as before; the read paths' per-row
   functions of N2 (`LatestValues::{get, set}`, `ValueCodes::{code_of, intern, value}`,
   `IndexShared::{code_of, row_code}`, `insert_bit`, `remove_bit`, `PBitmap::{insert, remove}`)
-  are now called only inside `nexdb-index` (a `grep` of `nexdb-txn`). Raw outputs: `scratchpad/29c-after/runs`,
+  are now called only inside `rizzdb-index` (a `grep` of `rizzdb-txn`). Raw outputs: `scratchpad/29c-after/runs`,
   `runs2`.
 - **Review of item 6, folded in** (the table is in the review log): F1 `8da9065`, F2
   `adacf76` (and the I3/I4 amendments in the move commits), F3 `62d574f`, F4 and N1 `544e5a5`,
   F5 `35ab671`, N4 `9933c0f`; F6 in the spec's item 6 row.
 - **Deviations, to be confirmed by the coordinator.**
-  1. `put_row` and `bump` moved to `nexdb_index::writer` (`pub`; the spec does not list them;
+  1. `put_row` and `bump` moved to `rizzdb_index::writer` (`pub`; the spec does not list them;
      the writer calls them, the engine keeps `put_row`'s path through `authority`).
   2. `sync_tests.rs` is a crate-root test module with the modules `synchronous` and
      `handover`, not a child of `handover.rs`; the engine tests' names change.
   3. B18's open decision: the decode fixture is one `testing`-gated module of the index crate
-     (`nexdb_index::testing::fixture`), reached through a copy for one commit range
+     (`rizzdb_index::testing::fixture`), reached through a copy for one commit range
      (`bd3f1d8`..`e48b7b3`).
   4. `IndexWriter::install_prune` (called by staying tests) is a `testing`-gated `pub` wrapper,
      not production `pub(crate)` as the spec's B17 note lists.
@@ -1039,9 +1039,9 @@ checks only** until GitHub Actions starts jobs again (row 81).
      other direction) and `6455a08`, `bb59d19`, `40ac2b9` (the nested-body path mapping of
      `check-mir`; the last two change test support code without behaviour change: a local for
      two panic messages, `QUIET_ONCE` beside `INJECTED_PANIC` in `sync_rep.rs`).
-  6. Rewrites of resolved paths scoped to a whole staying file (`nexdb_txn::authority::` in
-     `authority.rs` at `fa46e98`, `nexdb_txn::handover::` in `handover.rs` at I3,
-     `nexdb_txn::{facets, ordered}::` in `facets.rs`, `ordered.rs`, `lib.rs` at I4), each
+  6. Rewrites of resolved paths scoped to a whole staying file (`rizzdb_txn::authority::` in
+     `authority.rs` at `fa46e98`, `rizzdb_txn::handover::` in `handover.rs` at I3,
+     `rizzdb_txn::{facets, ordered}::` in `facets.rs`, `ordered.rs`, `lib.rs` at I4), each
      reported by `check-move.py` and covered by an EQUAL `check-mir`.
   7. `write_index_file_buffered` and `insert_bit` are `pub(crate)` (the spec's lists make the
      first production `pub` and the second the gated bit mutator; no caller outside the crate
@@ -1061,7 +1061,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   log's commit; local only. Before each code commit the per-push checks (ci profile 1 368
   passed, 57 skipped; the one hang above, rerun); after I3, after I4 and at the end also both
   documentation builds, `scripts/check-bench-plain.sh` (11 commands, `testing: off`), `cargo
-  check -p nexdb-index --all-targets` (no warning) and the loom command. Not run: the full
+  check -p rizzdb-index --all-targets` (no warning) and the loom command. Not run: the full
   checks of the done gate (the batch's own: the full nextest, the release differentials, the
   tiny and column configurations, the crash campaign).
 
@@ -1096,7 +1096,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
 - **Checks.** Before each commit: `cargo fmt --all --check`, both clippy runs,
   `scripts/check-disallowed.sh`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`,
   the loom build (`RUSTFLAGS="--cfg loom -D warnings" CARGO_TARGET_DIR=target/loom cargo test
-  -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib --no-run`, warning-free) and
+  -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib --no-run`, warning-free) and
   `cargo nextest run --workspace --profile ci`: 1 368 passed, 57 skipped, after every commit.
   After the last: `cargo doc --workspace --no-deps --all-features` (`-D warnings`),
   `scripts/check-bench-plain.sh` (11 commands, `testing: off`), the loom command (43 tests:
@@ -1107,7 +1107,7 @@ checks only** until GitHub Actions starts jobs again (row 81).
   it was run through a wrapper (`scratchpad/29c-8/mirfull.py`) that replaces the module's
   `difflib` to record both whole bodies of each difference as the tool normalised them and
   otherwise calls `check_mir.main` unchanged; `classify2.py` then strips every projection
-  through the new group type (`(X.N: nexdb_txn::G)` -> `X`), masks field indices (the
+  through the new group type (`(X.N: rizzdb_txn::G)` -> `X`), masks field indices (the
   projected field's type stays printed) and renumbers locals and blocks. A body equal after
   that differs only by the regrouped fields' projections and the numbering they shift.
 
@@ -1206,7 +1206,7 @@ Review of ADR 0041 and the spec, round 1 (fresh agent, 2026-11-26): the ADR "not
 as drafted", the spec "not approvable"; 2 blocking, 10 major, 10 minor. The reviewer found no
 hidden engine dependency in the moving files and confirmed as logic-free B1, B3, B5, B6, B11
 and B13 as described, the GAT shape of `RowSource`, the four movable loom models, the
-43-test count and that `nexdb-base → nexdb-log` creates no cycle.
+43-test count and that `rizzdb-base → rizzdb-log` creates no cycle.
 
 | Item | Source | Finding (symbol or file) | Resolution |
 | --- | --- | --- | --- |
@@ -1254,8 +1254,8 @@ coordinator's decision-log row 117.
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
 | 1. The two B1 tests pin "at least one of the two rollover resets runs": removing the reset in `locks::enter` alone, or in `SectionGuard::drop` alone, passed everything | Minor (tests) | Fixed: `locks::tests::entering_the_commit_section_resets_the_rollover_state` (armed outside a section, idle on entry) and `leaving_the_commit_section_resets_the_rollover_state` (armed inside, idle after the drop, before any new entry). Verified by temporary mutation: without the reset in `enter` the first fails and the second passes; without the reset in `drop` the second fails and the first passes (source restored each time). **Accepted:** the mutant "reset before the flag restore inside `drop`" is unobservable (both are thread-locals of the dropping thread and nothing runs between the two statements); only the pair's presence is pinned, the order is checked by diff | `28b58bf` |
-| 2. `nexdb_txn::locks::WaitHistogram` is a new public path (B2) | Note (contract) | Accepted: the type becomes public in `nexdb-base` anyway (row 117) | none |
-| 3. `Rollover`, `rollover()`, `set_rollover()` are `pub(crate)`, not `pub` as B1's text says | Note (contract) | Accepted: `pub` until the foundation move would add them to `nexdb-txn`'s public API; they become `pub` with the section functions at the move (row 117) | none |
+| 2. `rizzdb_txn::locks::WaitHistogram` is a new public path (B2) | Note (contract) | Accepted: the type becomes public in `rizzdb-base` anyway (row 117) | none |
+| 3. `Rollover`, `rollover()`, `set_rollover()` are `pub(crate)`, not `pub` as B1's text says | Note (contract) | Accepted: `pub` until the foundation move would add them to `rizzdb-txn`'s public API; they become `pub` with the section functions at the move (row 117) | none |
 | 4. B2's temporary re-exports (`pub(crate) use crate::cell::RootCell` in `root.rs`, `pub(crate) use crate::PoisonOnUnwind` in `synchronous.rs`, the private `use crate::stream::publish_to` in `lib.rs`) and move artifacts | Minor (tidy) | Fixed, no behaviour change: callers name `crate::cell::RootCell`, `crate::PoisonOnUnwind` and `crate::stream::publish_to` (`ddl.rs`, `lib.rs`, `open.rs`, `catalog.rs`, `lsm/publish.rs`, the handover loom model); the three re-exports are gone. `repr.rs`'s `pub use crate::root::RepId` stays (public path). Also: the duplicate `AtomicU64 as StdAtomicU64` import and the `crate::locks::` self-paths in `locks.rs`, and `use crate::stream;` in `stream.rs`, removed. Not a move commit. Loom command after it: 43 (3 + 40), warning-free | `b3d24d3` |
 | 6. `publish_to` drops disconnected and cancelled subscriptions, but a mutant that retains every subscription passed the whole fast tier (pre-existing) | Note (tests) | Fixed before `publish_to` changes crate: `stream::tests::publish_drops_cancelled_and_full_subscriptions` (a cancelled subscription dropped at the first publish, a full one at the second, the live ones kept in order). Verified by temporary mutation (`retain` returning `true` for every subscription): the test fails; restored | `a51cf95` |
 | 7. Two B3 mutants survive (`image.or(put_row(m))` for `put_row(m).or(image)`; `put_row(m)` alone in `replay_position`) | Note | Accepted, no action: probably equivalent (row 117) | none |
@@ -1326,16 +1326,16 @@ accepted without a change are to be confirmed by the coordinator's decision-log 
 
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
-| 1. Rule (b) of the dependency lint flagged the generic hidden methods only as a path through the literal type name; `sub.push(r)`, `stats.lock(m, c)`, aliases, `Self::`, split lines, macros, block comments, char literals and `r#cancel` passed | Major (lint) | Fixed: `scripts/check_foundation_names.py hidden` (comments and string, byte, raw-string and char literals blanked first; paths may span lines). `nexdb-query` and `nexdb-bench` may not name `Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed` or `subscribe_at_current` (checked first: neither crate names any of them; `lock_stats()` and `LockStatsSnapshot` are other names, so nothing legitimate breaks), nor call `cancel`, `with_locks`, `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait` on any receiver. A generic method needs a value of a named type, which the engine's API hands out only through those names. Fixture 16/16 (an alias, a type alias, a parameter type, `subscribe_at_current`, a raw identifier on a continued line, a block comment inside the path, a macro's input, a char literal holding a quote, a split path; the non-code cases not flagged). Planted evasions, each flagged: a `Subscription` parameter with `s.push(r)` in `nexdb-query`; `l.lock_std(..)` on an alias and `commit_waits.record_wait(d)` in `nexdb-bench`; `use nexdb_txn::locks::{LockStats as L}` | `09d2acf` |
+| 1. Rule (b) of the dependency lint flagged the generic hidden methods only as a path through the literal type name; `sub.push(r)`, `stats.lock(m, c)`, aliases, `Self::`, split lines, macros, block comments, char literals and `r#cancel` passed | Major (lint) | Fixed: `scripts/check_foundation_names.py hidden` (comments and string, byte, raw-string and char literals blanked first; paths may span lines). `rizzdb-query` and `rizzdb-bench` may not name `Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed` or `subscribe_at_current` (checked first: neither crate names any of them; `lock_stats()` and `LockStatsSnapshot` are other names, so nothing legitimate breaks), nor call `cancel`, `with_locks`, `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait` on any receiver. A generic method needs a value of a named type, which the engine's API hands out only through those names. Fixture 16/16 (an alias, a type alias, a parameter type, `subscribe_at_current`, a raw identifier on a continued line, a block comment inside the path, a macro's input, a char literal holding a quote, a split path; the non-code cases not flagged). Planted evasions, each flagged: a `Subscription` parameter with `s.push(r)` in `rizzdb-query`; `l.lock_std(..)` on an alias and `commit_waits.record_wait(d)` in `rizzdb-bench`; `use rizzdb_txn::locks::{LockStats as L}` | `09d2acf` |
 | 2. ADR 0019 lacked the dated amendment ADR 0041's header and the spec require in the commit that moved the code (`472a290`) | Major (process) | Fixed: the amendment, saying it follows `472a290`. **The other amendments ADR 0041's header lists, for the commits made so far:** 0016 and 0035 (B8, `c54438a`), 0024 (B6, late, `e8a4037`) and now 0019 exist. **Still due:** 0022 at I2 (the persistence decisions and the index file) and I3 (load, replay and settle); 0024 at I3 (`RetainedValues`, `RetainedBatch` change crate with `keep`) and I4 (`IndexDelta`); 0031 at I3 (its citations of `index.rs` lines become symbols as the writer moves); 0029, 0030 and 0032 at I4 (the ordered core, `IndexDelta`, the facet algebra) | `ed722e2` |
-| 3. `WaitHistogram::record` became `pub` without `#[doc(hidden)]` and was not in the lint: `nexdb_txn::WaitHistogram::record` was a new public method (criterion 5), reachable through `SyncStats`' and `LsmStats`' public fields | Minor | Fixed: `#[doc(hidden)]` and renamed `record_wait` (a name no other method of the workspace has), forbidden by rule (b) on any receiver; four callers follow | `c9c7338`, `09d2acf` |
-| 4. Rule (a): (i) only path dependencies were edges; (ii) manifests outside the members unseen; (iii) only edges *to* the two crates checked | Minor (lint) | Fixed: (i) edges by name (registry and git edges, shown by feeding them to the rule); (ii) a `Cargo.toml` under the root outside the members (not `target/`, `.git/`, `refs/`) naming either crate fails the run (planted: flagged); (iii) allow-lists of the outgoing edges: `nexdb-base` → `nexdb-core`, `nexdb-log`, `loom` (verified against `cargo metadata`); `nexdb-index` → those, `nexdb-base`, `roaring`, `crc32c`, dev `nexdb-seed`, `proptest`, `rand`, `rand_chacha`, so not `nexdb-lsm` (criterion 2). Fixture 13/13; the old fixture line `nexdb-index -> nexdb-txn` is now flagged too | `09d2acf` |
-| 5. Nothing pinned "`nexdb_txn::locks` re-exports exactly the six items" | Minor (lint) | Fixed: `check_foundation_names.py reexports` (every `pub use` of `nexdb_base::locks`, directly or in a brace group, in `nexdb-txn/src` must be the six of `locks.rs` or the root's `WaitHistogram`; the first must exist). Planted `pub use nexdb_base::locks::enter_commit_section;` in `locks.rs` and `pub use nexdb_base::{locks::in_commit_section};` in `lib.rs`: both flagged. **Limit:** a re-export through a renamed crate path is not followed | `09d2acf` |
+| 3. `WaitHistogram::record` became `pub` without `#[doc(hidden)]` and was not in the lint: `rizzdb_txn::WaitHistogram::record` was a new public method (criterion 5), reachable through `SyncStats`' and `LsmStats`' public fields | Minor | Fixed: `#[doc(hidden)]` and renamed `record_wait` (a name no other method of the workspace has), forbidden by rule (b) on any receiver; four callers follow | `c9c7338`, `09d2acf` |
+| 4. Rule (a): (i) only path dependencies were edges; (ii) manifests outside the members unseen; (iii) only edges *to* the two crates checked | Minor (lint) | Fixed: (i) edges by name (registry and git edges, shown by feeding them to the rule); (ii) a `Cargo.toml` under the root outside the members (not `target/`, `.git/`, `refs/`) naming either crate fails the run (planted: flagged); (iii) allow-lists of the outgoing edges: `rizzdb-base` → `rizzdb-core`, `rizzdb-log`, `loom` (verified against `cargo metadata`); `rizzdb-index` → those, `rizzdb-base`, `roaring`, `crc32c`, dev `rizzdb-seed`, `proptest`, `rand`, `rand_chacha`, so not `rizzdb-lsm` (criterion 2). Fixture 13/13; the old fixture line `rizzdb-index -> rizzdb-txn` is now flagged too | `09d2acf` |
+| 5. Nothing pinned "`rizzdb_txn::locks` re-exports exactly the six items" | Minor (lint) | Fixed: `check_foundation_names.py reexports` (every `pub use` of `rizzdb_base::locks`, directly or in a brace group, in `rizzdb-txn/src` must be the six of `locks.rs` or the root's `WaitHistogram`; the first must exist). Planted `pub use rizzdb_base::locks::enter_commit_section;` in `locks.rs` and `pub use rizzdb_base::{locks::in_commit_section};` in `lib.rs`: both flagged. **Limit:** a re-export through a renamed crate path is not followed | `09d2acf` |
 | 7. 13 `pub` fields of the structs B17 made `pub` in `loaded.rs` have no doc comment (would fail `missing_docs` inside I3's pure move) | Minor | Fixed in place: documented | `8a76169` |
-| 8. `IndexWriter::{load, replay_exact, settle_loaded}` and `insert_bit` unconditionally `pub`; the spec puts them behind `testing` | Minor | Fixed in place for the three methods: their production callers are all in `writer.rs`, so the bodies are private `*_inner` functions and the three names are `testing`-gated `pub` wrappers (`load` without `not(loom)`, for the loom models, as `for_tests`). **`insert_bit` stays production `pub` for now:** from I2 to I3 the writer (still in `nexdb-txn`) calls it in the index crate's `root`; at I3, with the writer beside it, it narrows to the crate with a gated `pub` for the staying tests (item 7) | `8a76169` |
-| 9. `nexdb-base` had no unit test of `ranked`, `assert_not_held`, `in_commit_section`, `enter_cross_check`, the guard's restore | Minor (tests) | Fixed: five engine-free tests (the flag through nested guards; ranks rising, equal ranks at the gate, the authority and the leaves, a freed rank; a lower and an equal rank panicking; `assert_not_held` panicking; debug only where the check is). Nine mutants killed by `cargo test -p nexdb-base --lib` | `51c83d7` |
+| 8. `IndexWriter::{load, replay_exact, settle_loaded}` and `insert_bit` unconditionally `pub`; the spec puts them behind `testing` | Minor | Fixed in place for the three methods: their production callers are all in `writer.rs`, so the bodies are private `*_inner` functions and the three names are `testing`-gated `pub` wrappers (`load` without `not(loom)`, for the loom models, as `for_tests`). **`insert_bit` stays production `pub` for now:** from I2 to I3 the writer (still in `rizzdb-txn`) calls it in the index crate's `root`; at I3, with the writer beside it, it narrows to the crate with a gated `pub` for the staying tests (item 7) | `8a76169` |
+| 9. `rizzdb-base` had no unit test of `ranked`, `assert_not_held`, `in_commit_section`, `enter_cross_check`, the guard's restore | Minor (tests) | Fixed: five engine-free tests (the flag through nested guards; ranks rising, equal ranks at the gate, the authority and the leaves, a freed rank; a lower and an equal rank panicking; `assert_not_held` panicking; debug only where the check is). Nine mutants killed by `cargo test -p rizzdb-base --lib` | `51c83d7` |
 | 10. The mutant "`reports_work` always true" survives everything (older) | Note (tests) | Fixed: `holds_report_work_only_outside_the_section` (work 5 outside, 0 inside the section and inside the cross-check); the mutant fails it | `51c83d7` |
-| 11. CI's single-crate loop lacks `nexdb-base` | Note | Fixed | `eec1c8b` |
+| 11. CI's single-crate loop lacks `rizzdb-base` | Note | Fixed | `eec1c8b` |
 | 12. ADR 0041 decision 2 says `cargo tree`; the script uses `cargo metadata` | Note | Fixed: a dated amendment to ADR 0041 (with the rules as built: names forbidden, outgoing allow-lists, the re-export pin) | `09d2acf` |
 | 13. B16's gated mutation surface is wider than `insert_stray_bit` | Note | Confirmed and completed here: the gated mutators are `IndexWriter::insert_stray_bit`, `IndexWriter::set_install_panic`, the `IndexShared::prune_hook` field, `LoadedIndexWriter::{set_code_limit, apply_replay}`, and (finding 8) `IndexWriter::{load, replay_exact, settle_loaded}`; the gated read accessors are `LatestValues::page_bound`, `PruneCursor::in_row`, `IndexWriter::positions` and the six `PositionState` getters (`codes`, `latest`, `dirty_since`, `dirty_values`, `bits`, `expected_bits`), `IndexShared::test_row_code`, and the images and checks listed under B16 | none |
 
@@ -1344,21 +1344,21 @@ Checks before each code commit: `cargo fmt --all --check`, both clippy runs,
 and `8a76169`, 1 368 after `51c83d7`; 57 skipped each time); `scripts/check-scripts.sh`
 after the script commit (shellcheck run). The first ci run of `51c83d7` failed one test
 outside the change, `differential::representations_load_after_crash`, for one random seed
-(`NEXDB_SEED=11835445646767657356`); it fails the same at `4a93d69` (before this session),
+(`RIZZDB_SEED=11835445646767657356`); it fails the same at `4a93d69` (before this session),
 so it is pre-existing (`docs/suggestions.md`); the rerun passed.
 
 Gate over items 1–5 (2026-11-29, local checks only, commit `4a93d69`): every step of the full
-checks passed. Default, `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column`: 1 410/1 410 each (1
+checks passed. Default, `RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column`: 1 410/1 410 each (1
 skipped); differentials in release 114/114; loom 43 (3 + 40); doctests, both doc builds,
 release clippy, `check-bench-plain.sh`, `check-scripts.sh`; single-crate checks of
-`nexdb-log`, `nexdb-lsm`, `nexdb-txn`, `nexdb-model` (the gate script did not yet check
-`nexdb-base` alone: the next gate does, row 121); crash campaign seeds 3700–3749, 300/300.
+`rizzdb-log`, `rizzdb-lsm`, `rizzdb-txn`, `rizzdb-model` (the gate script did not yet check
+`rizzdb-base` alone: the next gate does, row 121); crash campaign seeds 3700–3749, 300/300.
 The review fixes of items 3–5 and items 6–8 are covered by the next gate (seed base 3800).
 
 Decisions after item 6's first attempt (row 122): `check-mir` takes a nested closure's path
 (`8e5dd87`); the decode tests move with I3 and criterion 6 is checked at item 7;
 `representations_load_after_crash` resolves the category index by name (it failed for
-`NEXDB_SEED=11835445646767657356`, before and after this phase's commits).
+`RIZZDB_SEED=11835445646767657356`, before and after this phase's commits).
 
 Review of item 6 (`ultra`, an independent agent, 2026-11-29, at `f8eb521`): no blocking or
 major finding; six minor findings and four notes, each folded into item 7 as a non-move
@@ -1367,22 +1367,22 @@ commit. **The reviewer's verification, summarised:** `check-move.py` MOVE and `c
 (13 497 items each; the 2 and 3 inlined-release differences re-explained from untruncated
 bodies); as-built `check-mir` on every non-move code commit (EQUAL except the test-only
 `c85ce84` and `aaa4e69`, whose differences are the ones their messages name, and `5bb7632`,
-N3); the engine's public API not widened (the diff of `nexdb-query` and `nexdb-bench` empty,
+N3); the engine's public API not widened (the diff of `rizzdb-query` and `rizzdb-bench` empty,
 the generated docs); every planted dependency edge, hidden name and hidden call flagged by
-`check-disallowed.sh`; the test lists equal by name (14 tests to `nexdb-index`, 33 renamed);
+`check-disallowed.sh`; the test lists equal by name (14 tests to `rizzdb-index`, 33 renamed);
 the full nextest, the loom command (43) and both documentation builds pass. Not run by the
 reviewer: the tiny and column configurations, the release differentials, the crash campaign.
 To be confirmed by the coordinator's decision-log row 124.
 
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
-| F1. The slot rule of `check-disallowed.sh` did not scan `crates/nexdb-index/src` since I2 (a planted `&row.values()[0]` in `shared.rs` passed) | Minor (lint) | Fixed before any further move: the fourth directory; the planted read is flagged (exit 1), reverted; `check-scripts.sh` passes | `8da9065` |
+| F1. The slot rule of `check-disallowed.sh` did not scan `crates/rizzdb-index/src` since I2 (a planted `&row.values()[0]` in `shared.rs` passed) | Minor (lint) | Fixed before any further move: the fourth directory; the planted read is flagged (exit 1), reverted; `check-scripts.sh` passes | `8da9065` |
 | F2. I2 moved code of ADR 0016 (`rep`) and ADR 0022 (`file`, `persist`) without the dated amendments due in that commit | Minor (process) | Fixed: the two amendments, saying they follow `5c2536f`; the amendments of I3 and I4 are in the move commits (`check-move.py` reads docs files beside a move) | `adacf76`; `a93268a`, `9ba3834` |
 | F3. The negative self-test `nested_closure_of_other_crate_changed` differs by callee path, so it does not test the nested-closure rule | Minor (tool test) | Fixed without changing the rule: three unit checks on literal MIR lines (a fixture cannot print another crate's closure offline, nor a non-closure segment after `{closure#N}`): a workspace crate's nested path erased, another crate's and one with a non-closure segment kept; each fails against its mutant of the rule | `62d574f` |
 | F4. `persist::decide` and `file::write_index_file_buffered` `pub` but used only inside the crate; also `PMap::node_bytes`, `PBitmap::chunk_count` | Minor | Fixed: all four `pub(crate)`; a doc link of `decide_capture` to `decide` a code span | `544e5a5` |
 | F5. Stale comments: `repr.rs` ("defined in `root.rs`"), `pbitmap.rs` (`index_file::…`), `rep.rs` (a doc on a private `use`) | Minor (docs) | Fixed, with the same kind in `sync_rep.rs`, `recovery.rs` and the engine's index-file tests | `35ab671` |
 | F6. `8e5dd87` and `f8eb521` lack the `Work-Item` trailer; the spec's item 6 row omits `bfd85ea`, `48b76fe`, `8e5dd87`, `f8eb521` | Minor (process) | History not rewritten: the four commits are in the spec's row; the two missing trailers are noted here; item 7's commits carry `Work-Item: phase-29c/7` | this log's commit |
-| N1. `ValueCodes::limit` and the `pub` fields of `LoadedIndex`, `LoadedPosition` are interim surface | Note | Fixed at I3's follow-up: `pub(crate)`, with `testing`-gated read accessors for `nexdb-txn`'s file checks (the spec's "through accessors") | `544e5a5` |
+| N1. `ValueCodes::limit` and the `pub` fields of `LoadedIndex`, `LoadedPosition` are interim surface | Note | Fixed at I3's follow-up: `pub(crate)`, with `testing`-gated read accessors for `rizzdb-txn`'s file checks (the spec's "through accessors") | `544e5a5` |
 | N2. Non-generic per-row functions across the crate boundary without `#[inline]` | Note | Reported with the latency figures (item 7's notes); no `#[inline]` added (performance work, a decision) | none |
 | N3. An as-built `check-mir` run on `5bb7632` reports 31 differing bodies (6 dev, 14 release, 11 testing), not the trial's 23; all only the three `roaring` paths | Note | Recorded here | none |
 | N4. Doc links to `IndexWriter` and `LoadedIndexWriter` were made code spans for I2 | Note | Restored where the target is public (`codes.rs`, `file.rs`); spans kept for the crate-private `tables_bytes`, `VALUE_PAGE` and the gated `write_index_file` | `9933c0f` |
@@ -1441,8 +1441,8 @@ decision-log row 126. **The reviewer's verification, summarised:** `check-move.p
 (13 549 items) and I4 (13 565), with the 6 and 2 inlined-release differences judged; as-built
 `check-mir` on every non-move code commit, each difference where its message says (test
 builds, the `roaring` printing, the rename of `install_prune_inner`, the new accessors); the
-diff of `nexdb-query` and `nexdb-bench` since `79c9479` empty; the engine's public items
-compared by rustdoc item lists (F1); every `pub` item of `nexdb-index` narrowed to a fixpoint
+diff of `rizzdb-query` and `rizzdb-bench` since `79c9479` empty; the engine's public items
+compared by rustdoc item lists (F1); every `pub` item of `rizzdb-index` narrowed to a fixpoint
 in three builds (F2); planted dependency edges flagged; the test lists equal by name (37 tests
 renamed, none gone); the full nextest (1 424 passed), the loom command (43) and both
 documentation builds pass. Not run by the reviewer: the tiny and column configurations, the
@@ -1450,13 +1450,13 @@ release differentials, the crash campaign.
 
 | Finding | Severity | Disposition | Fixing commit |
 | --- | --- | --- | --- |
-| F1. The engine's public API gained `nexdb_txn::SyncStats::record_prune_install` (`pub` since `dd50537`) and `nexdb_txn::BitmapScan::as_request` (`pub` since `58731b7`), against ADR 0041 decisions 7 and 8 | Minor (API) | Fixed: `record_prune_install` is `pub(crate)` (its one caller is in the crate); `as_request` is `#[doc(hidden)]` and one of the distinctive hidden methods `check_foundation_names.py hidden` forbids `nexdb-query` and `nexdb-bench` to call, with a fixture case (17/17 flagged) | `58b2cb1` |
-| F2. 56 `pub` items of `nexdb-index` are used by nothing outside the crate in any build; a second group is production `pub` that only tests use from outside; the spec's two lists say otherwise | Minor (visibility) | Fixed: the 29 items of the first list outside the container API of `PMap`, `PBitmap`, `Candidates` (27 items, which stay `pub`) are `pub(crate)` (28 in `27359d8`, `record_prune_install` in `58b2cb1`), re-derived at HEAD by compiling the engine's library, `--workspace --all-targets` and the loom library tests, all warning-free. Of the second group, six get a `testing`-gated `pub` wrapper over a `pub(crate)` `_inner` function (`install_prune`'s pattern): `IndexWriter::apply_mutation`, `SyncReps::get_mut`, `LoadedIndexWriter::settle`, `file::read_index_file`, `IndexRoot::empty`, `PositionRoot::heap_bytes`. **What stays production `pub` and why** (a correction of the spec's "Features and tests" lists, to be confirmed by row 126): `LoadedIndexWriter::from_loaded` and `from_file` (the recovery path calls them inside the crate; the spec listed them as gated, which they cannot be as production code; a gated wrapper was not added, per the coordinator); the types `IndexFileHeader`, `PositionHeader`, `IndexFileExpect`, `LoadedIndex`, `LoadedPosition`, `SettlePath`, `Settled` (they appear in the signatures of `pub` items: a type in a public signature must be `pub`); `ROW_CHECK_VALUES` (a constant the staying tests read; gating it needs a second name); the fields `IndexRoot::lower` and `PositionRoot::dirty_by_ts` (fields of `pub` data types whose other fields the engine's reads use; gating one field means an accessor and edited test sites, not a mechanical change). The spec's statement that `position_mut`, `read_index_file`, `FIXED_LEN`, `READ_SLICE`, `SettlePath` and `Settled` are production `pub` "because the engine's glue calls them" no longer holds after I3: the first is `pub(crate)`, the second gated, the next two `pub(crate)`, the last two `pub` only as signature types | `27359d8`, `58b2cb1` |
-| F3. No check keeps a test hook of `nexdb-index` behind the `testing` feature (a planted ungated block passed every check) | Minor (lint) | Fixed: `scripts/check_index_gates.py` in `check-disallowed.sh`: an item of `crates/nexdb-index/src` whose doc starts `**Test support**` or `**Test only**` has a `cfg` requiring the feature on itself or an enclosing block (fixture 6/6; every gated documented item and block of the crate given the marker first). Plant: the gate of the `impl IndexWriter` block of `for_tests` removed: exit 1, the block named; reverted. `check-scripts.sh` passes | `3242bfe` |
+| F1. The engine's public API gained `rizzdb_txn::SyncStats::record_prune_install` (`pub` since `dd50537`) and `rizzdb_txn::BitmapScan::as_request` (`pub` since `58731b7`), against ADR 0041 decisions 7 and 8 | Minor (API) | Fixed: `record_prune_install` is `pub(crate)` (its one caller is in the crate); `as_request` is `#[doc(hidden)]` and one of the distinctive hidden methods `check_foundation_names.py hidden` forbids `rizzdb-query` and `rizzdb-bench` to call, with a fixture case (17/17 flagged) | `58b2cb1` |
+| F2. 56 `pub` items of `rizzdb-index` are used by nothing outside the crate in any build; a second group is production `pub` that only tests use from outside; the spec's two lists say otherwise | Minor (visibility) | Fixed: the 29 items of the first list outside the container API of `PMap`, `PBitmap`, `Candidates` (27 items, which stay `pub`) are `pub(crate)` (28 in `27359d8`, `record_prune_install` in `58b2cb1`), re-derived at HEAD by compiling the engine's library, `--workspace --all-targets` and the loom library tests, all warning-free. Of the second group, six get a `testing`-gated `pub` wrapper over a `pub(crate)` `_inner` function (`install_prune`'s pattern): `IndexWriter::apply_mutation`, `SyncReps::get_mut`, `LoadedIndexWriter::settle`, `file::read_index_file`, `IndexRoot::empty`, `PositionRoot::heap_bytes`. **What stays production `pub` and why** (a correction of the spec's "Features and tests" lists, to be confirmed by row 126): `LoadedIndexWriter::from_loaded` and `from_file` (the recovery path calls them inside the crate; the spec listed them as gated, which they cannot be as production code; a gated wrapper was not added, per the coordinator); the types `IndexFileHeader`, `PositionHeader`, `IndexFileExpect`, `LoadedIndex`, `LoadedPosition`, `SettlePath`, `Settled` (they appear in the signatures of `pub` items: a type in a public signature must be `pub`); `ROW_CHECK_VALUES` (a constant the staying tests read; gating it needs a second name); the fields `IndexRoot::lower` and `PositionRoot::dirty_by_ts` (fields of `pub` data types whose other fields the engine's reads use; gating one field means an accessor and edited test sites, not a mechanical change). The spec's statement that `position_mut`, `read_index_file`, `FIXED_LEN`, `READ_SLICE`, `SettlePath` and `Settled` are production `pub` "because the engine's glue calls them" no longer holds after I3: the first is `pub(crate)`, the second gated, the next two `pub(crate)`, the last two `pub` only as signature types | `27359d8`, `58b2cb1` |
+| F3. No check keeps a test hook of `rizzdb-index` behind the `testing` feature (a planted ungated block passed every check) | Minor (lint) | Fixed: `scripts/check_index_gates.py` in `check-disallowed.sh`: an item of `crates/rizzdb-index/src` whose doc starts `**Test support**` or `**Test only**` has a `cfg` requiring the feature on itself or an enclosing block (fixture 6/6; every gated documented item and block of the crate given the marker first). Plant: the gate of the `impl IndexWriter` block of `for_tests` removed: exit 1, the block named; reverted. `check-scripts.sh` passes | `3242bfe` |
 | F4. The cap of `ordered.rs` is met only by the child file `ordered/probe.rs`, counted as production | Minor (criterion 3) | Fixed: `ordered/probe.rs` (wholly `testing`-gated) is in `count-lines.sh`'s `support_files`, the header says a file split out later with only gated code is listed in its commit, and the module doc drops the cap note. Counts at HEAD (item 8's field paths added a line to each): `ordered.rs` 284 of 290; 306 with the probe (22, now support); at `e517764` 283 and 303 | `831610a` |
 | F5. `34c1448` advanced the clock until the waiter returned, so the test passed for any finite timeout | Minor (test) | Fixed: at most two advances, each followed by a bounded real-time wait (5 s); otherwise the waiter is released and the test fails. Verified: plain 0.02 s; with a 50 ms waiter delay passes (5.6 s); with the engine's deadline made 1 000 times the timeout, fails in 11.4 s instead of hanging; both reverted. A deadline below about twice the timeout would still pass (two advances by design) | `97be2c8` |
 | F6. ADR 0032's amendment of 2026-11-29 calls `Txn::facet_counts_filtered` the Context's `Txn::facet_counts` renamed | Minor (docs) | Fixed: a dated correction under it (the Context's `Txn::facet_counts` still exists in `txn.rs` and `index/read.rs`; decision 2's call and its two forms stay in `facets.rs`) | `7e78e95` |
-| F7. The crate doc and the manifest's `description` of `nexdb-index` list what I2 moved; `testing.rs` has no module doc | Minor (docs) | Fixed: both name every module and the engine's glue; `testing.rs` documents the test writer family and the decode fixture | `37de342` |
+| F7. The crate doc and the manifest's `description` of `rizzdb-index` list what I2 moved; `testing.rs` has no module doc | Minor (docs) | Fixed: both name every module and the engine's glue; `testing.rs` documents the test writer family and the decode fixture | `37de342` |
 | F8. The hook's `Once` stayed in the framework's module after the move | Note | Fixed: back in `testing.rs` as a private static; the panic messages through a local stay (the same text) | `6f7f048` |
 | F9. 21 `dead_code` allowances on items that are `pub` in a library | Note | Fixed: removed; two come back on the `heap_bytes` that F2 narrowed (only the crate's tests call them); every build warning-free, loom included | `20a631b` |
 | F10. Two mutants of the nested-closure rule survive the unit checks (any segment a workspace crate; two closure levels) | Note | Fixed: check 1 has a three-level path, a fourth check a later segment named like a workspace crate; each mutant (one level, `{0,1}`, exactly two, any segment after, any segment a workspace crate) fails a check in memory; 52 self-test cases | `b34774e` |
@@ -1465,7 +1465,7 @@ release differentials, the crash campaign.
 
 Checks: before each code commit the per-push list (ci profile 1 368 passed, 57 skipped);
 after the last: both documentation builds, `scripts/check-bench-plain.sh`, the loom command,
-`cargo check -p nexdb-index --all-targets` and `cargo test -p nexdb-index`: both doc builds
+`cargo check -p rizzdb-index --all-targets` and `cargo test -p rizzdb-index`: both doc builds
 pass, `check-bench-plain.sh` 11 commands (`testing: off`), loom 43 (4 + 3 + 36, warning-free),
 no warning, 34 tests (the 20 decode tests among them).
 
@@ -1478,8 +1478,8 @@ out the old and new drop sequence of all 50 fields and read every `Drop` impl re
 moved field; compared the initialisation order (every side effect of `from_parts` precedes
 the struct literal, unchanged); confirmed the `testing` gates, criterion 8 (`as_any_mut`
 gone) and that the group structs are private, without derive or impl. Run by the reviewer:
-both clippy lines, `cargo check -p nexdb-txn` with and without the feature, `cargo nextest
-run -p nexdb-txn --profile ci` (611 passed). Not run by the reviewer: the tools
+both clippy lines, `cargo check -p rizzdb-txn` with and without the feature, `cargo nextest
+run -p rizzdb-txn --profile ci` (611 passed). Not run by the reviewer: the tools
 (`check-move.py`, `check-mir.sh`), the full done-gate checks, any latency measurement.
 
 | Finding | Severity | Disposition | Fixing commit |
@@ -1491,7 +1491,7 @@ run -p nexdb-txn --profile ci` (611 passed). Not run by the reviewer: the tools
 | N4. The commit path's atomics now share one sub-struct with the section mutex; cache-line sharing may differ | Note | Not measured: item 7's latency tables were taken at `2c2dde7`, before item 8. Recorded as not verified in row 126; P3 does no performance work, and the close measurement of Phase 30b runs on the final layout | none |
 
 A stalled test found by the coordinator's checks of the fix round (2026-11-29; row 126 (d)).
-`nexdb-txn::differential async_and_sync_histories_recover_to_a_prefix` took 544 s in one run
+`rizzdb-txn::differential async_and_sync_histories_recover_to_a_prefix` took 544 s in one run
 of the ci profile (usually 5 s) on an idle host, and passed. Reproduced: 5 of 240 runs of the
 test binary were still running after 60 s; in each the test thread stood in
 `EngineInner::admit_storage` → `StorageProgress::wait_unchanged` with no other thread alive
@@ -1508,8 +1508,8 @@ in 0.3 to 0.5 s.
 ## Phase close (2026-11-29, coordinator; row 127)
 
 **Full checks on `32f44c6`** (one run in a separate worktree, `--no-fail-fast`, the commands
-of `AGENTS.md` with `nexdb-base` and `nexdb-index` among the single-crate checks and
-`-p nexdb-index` in the loom command): format, both clippy runs, the lint script, the whole
+of `AGENTS.md` with `rizzdb-base` and `rizzdb-index` among the single-crate checks and
+`-p rizzdb-index` in the loom command): format, both clippy runs, the lint script, the whole
 suite (1 424 of 1 424, 1 skipped), doctest, the release differentials (114 of 114), release
 clippy, loom (43: 4 + 3 + 36, warning-free), both documentation builds,
 `check-bench-plain.sh`, the tiny-LSM run (1 424 of 1 424), the column-primary run (1 424 of

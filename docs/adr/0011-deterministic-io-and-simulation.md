@@ -37,7 +37,7 @@ reproducible.
   - **the test's transaction drivers**.
 - Real OS threads are used only in `loom` tests and in separate non-deterministic stress tests.
 - All randomness in tests comes from a seed, printed on failure and overridable with
-  `NEXDB_SEED`.
+  `RIZZDB_SEED`.
 - `loom` is used for the commit-section, publication and snapshot-registry core (ADR 0003,
   ADR 0006), where real atomics and locks are involved.
 
@@ -50,7 +50,7 @@ reproducible.
 ## Consequences
 
 - Engine code must not call `std::fs` or spawn threads directly; the only exception is the
-  `ThreadExecutor` in `nexdb-txn` (amended 2026-11-01 with the Phase 4 spec). Reviews check this, and a
+  `ThreadExecutor` in `rizzdb-txn` (amended 2026-11-01 with the Phase 4 spec). Reviews check this, and a
   clippy `disallowed_methods` lint enforces it.
 - Engine code that blocks (locks, waiting on a queue) must be usable from the deterministic
   executor. The Phase 2 spec defines how blocking maps onto it.
@@ -59,7 +59,7 @@ reproducible.
 
 ## Amendments (Phase 7 spec, 2026-11-01)
 
-- The experiment binary `nexdb-experiment` (crate `nexdb-bench`) may spawn threads. It is a test
+- The experiment binary `rizzdb-experiment` (crate `rizzdb-bench`) may spawn threads. It is a test
   harness, not engine code; its crate-level `allow` names this amendment.
 
 ## Amendments (ADR audit, 2026-11-26)
@@ -69,7 +69,7 @@ The body above is unchanged. What it says that is no longer true:
 
 - **Differs from the code, with no later decision:** there is no seeded deterministic executor that runs all simulation concurrency. Deterministic tests use no executor and call `Engine::maintain`, or step hand-written manual executors; `ThreadExecutor` is the only `Executor` in engine code.
 - The `Vfs` has grown: `read_at`, `sync_data`, `random_u64` (ADR 0018), `create_preallocated` (Phase 20, P2 decision log row 12), and `lock`, `exists`, `export`, `local_dir` (ADR 0038).
-- Still holds: `StdVfs` and `SimVfs`, 512-byte sectors, injected write and sync failures, `NEXDB_SEED`, the disallowed-methods list.
+- Still holds: `StdVfs` and `SimVfs`, 512-byte sectors, injected write and sync failures, `RIZZDB_SEED`, the disallowed-methods list.
 
 ### 2026-11-26, Phase 29a
 

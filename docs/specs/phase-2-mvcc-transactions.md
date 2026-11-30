@@ -37,9 +37,9 @@ Exit criteria:
 
 ## Scope
 
-**In scope:** crate `nexdb-txn` with `Engine`, `Txn`, the version store with a key index, the
+**In scope:** crate `rizzdb-txn` with `Engine`, `Txn`, the version store with a key index, the
 commit section, `SnapshotRegistry`, `SnapshotPin`, historical reads, GC; integration with
-`nexdb_log::Durable`; Phase 0 history executor made generic so it drives both model and engine;
+`rizzdb_log::Durable`; Phase 0 history executor made generic so it drives both model and engine;
 `Op::Gc`; `insert_as` on the model for the stress-test replay; the tests above.
 
 **Out of scope:** the commit stream and its consumers (Phase 4); the `RowRepresentation` trait
@@ -58,7 +58,7 @@ calls only); group commit; pin expiry; serializable isolation.
 ## References studied
 
 - `refs/toydb/src/storage/mvcc.rs`: version visibility and SI conflicts over a KV store.
-  NexDB differs by assigning `commit_ts` at commit under one lock (ADR 0003), so it needs no
+  RizzDB differs by assigning `commit_ts` at commit under one lock (ADR 0003), so it needs no
   active-transaction set: a version is visible iff `commit_ts <= read_ts`.
 - `refs/postgres/src/backend/storage/ipc/procarray.c` (`ComputeXidHorizons`): the horizon is
   computed under the same lock that registers snapshots, which is ADR 0006's rule.
@@ -71,7 +71,7 @@ calls only); group commit; pin expiry; serializable isolation.
 ### Crate layout
 
 ```text
-crates/nexdb-txn/src/
+crates/rizzdb-txn/src/
 ├── lib.rs        # Engine, EngineConfig, re-exports
 ├── sync.rs       # std / loom shim for the registry and publication atomics
 ├── registry.rs   # SnapshotRegistry, SnapshotPin
@@ -80,7 +80,7 @@ crates/nexdb-txn/src/
 └── txn.rs        # Txn: write set, overlaid reads, writes, commit
 ```
 
-Dependencies: `nexdb-core`, `nexdb-log`; dev: `nexdb-model`, `proptest`, `rand`,
+Dependencies: `rizzdb-core`, `rizzdb-log`; dev: `rizzdb-model`, `proptest`, `rand`,
 `rand_chacha`, `loom` (behind `cfg(loom)`).
 
 ### Errors (added)
@@ -300,7 +300,7 @@ history before `visible_ts` exists (ADR 0006).
 | 2, 3 | **Stress.** 200 seeds, each with 4–8 transaction threads plus one thread calling `gc()` and `read_at` in a loop and an occasional `checkpoint()` (real threads, file-level `#[allow(clippy::disallowed_methods)]` citing ADR 0011) running random transactions on a small key space against one engine; each records `read_ts`, every op with its result (assigned `RowId`s included), `decided_at`, outcome and `commit_ts`. Verification builds one sequential model history: successful commits ordered by `commit_ts`; each failed commit right after the commit at its `decided_at`; each `Begin` right after the commit at its `read_ts`; each transaction's other ops between its `Begin` and its commit, in their original order; inserts replayed with `insert_as` and the engine's `RowId`. At one position the order is: all `Begin`s, then those transactions' other ops, then failed or read-only commits and aborts, then the next successful commit. The model must reproduce every recorded result. Engine-reported facts are checked too: successful `commit_ts` values are dense and equal `decided_at + 1`; each thread's next `begin` has `read_ts` at least its own last `commit_ts`. **Multi-row invariant test:** writers move value between two rows keeping their sum constant; concurrent readers' scans must always see the constant sum. |
 | 4 | Included in criterion 1 (GC ops interleaved with open transactions). Unit tests: after GC with no pins, each live row has exactly one version and tombstoned rows are gone (also from `keys`); `read_at(ts)` below the horizon is `SnapshotTooOld`; a pinned `read_at` keeps returning the same scan across GCs and later commits. |
 | 5 | **Engine crash harness:** 300 seeds of the Phase 1 harness pattern driving the engine (histories via `HistoryTarget`, random halt, crash, `Engine::open`), checking `k` bounds and model equality via `versions_at`. **Poisoning:** `fail_syncs` on one commit → `CommitOutcomeUnknown`, later commits `Poisoned`, `begin`/reads/`gc` still work. |
-| 6 | `loom` (`RUSTFLAGS="--cfg loom" cargo test -p nexdb-txn --release loom`): (a) a pinner and a publisher: the pinned `read_ts` is never below a horizon GC already used; (b) two pinners and GC: horizon monotonic; (c) apply-then-publish on the engine's own `apply_and_publish` and `VersionStore` code (using the shimmed `RwLock` and `AtomicU64`): a reader that pinned `T` never observes a version with `commit_ts > T`. Run in CI as a separate step. **Unit tests:** `create_table` rules (mirroring the model's), `TransactionTooLarge` not poisoning. |
+| 6 | `loom` (`RUSTFLAGS="--cfg loom" cargo test -p rizzdb-txn --release loom`): (a) a pinner and a publisher: the pinned `read_ts` is never below a horizon GC already used; (b) two pinners and GC: horizon monotonic; (c) apply-then-publish on the engine's own `apply_and_publish` and `VersionStore` code (using the shimmed `RwLock` and `AtomicU64`): a reader that pinned `T` never observes a version with `commit_ts > T`. Run in CI as a separate step. **Unit tests:** `create_table` rules (mirroring the model's), `TransactionTooLarge` not poisoning. |
 
 ## Open questions
 
@@ -320,7 +320,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `HistoryTarget`, `Op::Gc`, `insert_as` in the model crate | Phase 0 tests unchanged and green; `gc_ratio = 0` reproduces existing histories | — | Implemented, agent-reviewed | 90b0d78 |
-| 2 | `nexdb-txn` crate: `sync` shim, `SnapshotRegistry`, `loom` tests | Registry unit tests; loom tests (a)–(c) | — | Implemented, agent-reviewed | 32beab9 |
+| 2 | `rizzdb-txn` crate: `sync` shim, `SnapshotRegistry`, `loom` tests | Registry unit tests; loom tests (a)–(c) | — | Implemented, agent-reviewed | 32beab9 |
 | 3 | Version store, catalog history, `Txn` reads/writes, commit section on `Durable`, recovery | Unit tests per commit step; poisoning | 1, 2 | Implemented, agent-reviewed | d5b39bb |
 | 4 | GC and historical reads | GC unit tests; `SnapshotTooOld` | 3 | Implemented, agent-reviewed | 3ae0427 |
 | 5 | Differential test and engine crash harness | Exit criteria 1, 4, 5 | 3, 4 | Implemented, agent-reviewed | 6425c23 |
@@ -328,7 +328,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 ## Implementation notes
 
-- **`TableDefInput`** moved from the model crate to `nexdb-core`, so the engine does not depend on
+- **`TableDefInput`** moved from the model crate to `rizzdb-core`, so the engine does not depend on
   test infrastructure.
 - **Commit mutex** is a plain `std::sync::Mutex` outside the loom shim; loom models the registry,
   `visible_ts` and the version store's `RwLock`.

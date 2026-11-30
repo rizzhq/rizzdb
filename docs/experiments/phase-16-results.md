@@ -2,7 +2,7 @@
 
 Measurements and campaign of Phase 16 ([spec](../specs/phase-16-schema-evolution.md), work
 item 5), from release and `release-checked` binaries of commit `a23d0da` built in a separate
-worktree after its definition of done (and the `NEXDB_STORAGE=column` suite, 837/837), one run
+worktree after its definition of done (and the `RIZZDB_STORAGE=column` suite, 837/837), one run
 at a time with no build running (2026-11-14). The first measurement of criterion 4 is the first
 of the three runs below (no estimate missed, so no separate first round was needed).
 
@@ -16,11 +16,11 @@ of the three runs below (no estimate missed, so no separate first round was need
 | 6: crash loop `--storage column --iterations 20`, seeds 1–3 (`release-checked`) | 20/20 | **60/60** at the acknowledged commit | — | **Met** |
 | 6: crash at every operation of DDL (SimVfs, LSM and column) | every recovery | every operation (definition of done) | — | **Met** |
 | 7: latency 60 s `--storage column`, three runs | unchanged; holds ≤ 1 ms, `commit()` p99 ≤ 5 ms | holds ≤ 64 µs; `commit()` p99 **187–250 µs** (Phase 15: 177–225 µs) | no change | **Met** |
-| 2, 3, 5, 7: differentials, read paths, representations, work bound | pass | definition of done at `a23d0da` (837 tests; with `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column`) | — | **Met** |
+| 2, 3, 5, 7: differentials, read paths, representations, work bound | pass | definition of done at `a23d0da` (837 tests; with `RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column`) | — | **Met** |
 
 ## Criterion 4: data removal
 
-`nexdb-experiment drop-column --rows 1000000 --runs 3` (seeds 1–3; the L1 table; the same
+`rizzdb-experiment drop-column --rows 1000000 --runs 3` (seeds 1–3; the L1 table; the same
 settled rewrite — flushing checkpoint, GC, storage settled, `lsm_compact_all`, checkpoint —
 before and after the drop; stored puts read back with no engine running):
 
@@ -35,14 +35,14 @@ a column entry: the column format gains more from a drop, as estimated.
 
 ## Criterion 6: crash loop
 
-`nexdb-experiment crash --storage column --iterations 20 --seed S`, seeds 1–3: every
+`rizzdb-experiment crash --storage column --iterations 20 --seed S`, seeds 1–3: every
 iteration recovered at the acknowledged commit (1 675–1 858 commits and 46–51 checkpoints per
 seed), unchanged from Phase 15 (the loop has no DDL steps: exit 6 amendment, decision log
 row 26).
 
 ## Criterion 7: latency
 
-`nexdb-experiment latency --seconds 60 --storage column`: single-row `commit()` p50 / p99 /
+`rizzdb-experiment latency --seconds 60 --storage column`: single-row `commit()` p50 / p99 /
 p99.9 43.4 / 249.5 / 769.0 µs, 42.5 / 186.9 / 751.1 µs, 42.9 / 224.2 / 813.0 µs; p99.9 holds
 Store 32, Authority 64, Projection 1, Index 1, Registry 32, Subscription 8–32, Lsm 2 µs. The
 read paths' conform step costs nothing measurable on a table without schema changes (the

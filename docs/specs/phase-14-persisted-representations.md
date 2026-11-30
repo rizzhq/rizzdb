@@ -18,10 +18,10 @@
   swaps, index root, handover), [13a](phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2,
   derived kind 4, recovery v2, re-persist, lease) and [13b](phase-13b-lsm-row-store.md)
   (LSM, rule A, 4× run, write amplification, retro);
-  [Phase 13 results](../experiments/phase-13-results.md); code in `crates/nexdb-txn/src/`
+  [Phase 13 results](../experiments/phase-13-results.md); code in `crates/rizzdb-txn/src/`
   (`synchronous.rs`, `handover.rs`, `projection.rs`, `index.rs`, `pbitmap.rs`, `recovery.rs`,
-  `lib.rs`), `crates/nexdb-log/src/` (`components.rs`, `manifest.rs`, `checkpoint.rs`,
-  `recovery.rs`, `files.rs`), `crates/nexdb-column/src/` (`segment.rs`, `log.rs`, `view.rs`)
+  `lib.rs`), `crates/rizzdb-log/src/` (`components.rs`, `manifest.rs`, `checkpoint.rs`,
+  `recovery.rs`, `files.rs`), `crates/rizzdb-column/src/` (`segment.rs`, `log.rs`, `view.rs`)
 - **Size:** L (ten work items, 1–9 with 5 split; the P1 plan's M was set before the format and streaming-build
   work was known, review finding 7)
 
@@ -64,7 +64,7 @@ crash campaign).
    Representations with `rebuild-required` entries, created in the replayed tail, whose file
    fails its checks, or whose replay panicked are rebuilt through the Phase 11 handover and
    listed in `RecoveryReport::derived_rebuilt` with the reason; the open succeeds in every one
-   of these cases. **Measured** (`nexdb-experiment recovery --storage lsm --rows 1000000`, `SimVfs`,
+   of these cases. **Measured** (`rizzdb-experiment recovery --storage lsm --rows 1000000`, `SimVfs`,
    the L1 table with its projection and index, three runs each; the database is closed after
    `checkpoint_flushing()`, so nothing is replayed and no re-persist runs in the timed path):
    time from `open` until both representations cover `visible_ts`, loaded against forced
@@ -108,11 +108,11 @@ crash campaign).
    are synced before the manifest names them; "rebuild-required" and "created in the tail" are
    expected), and the next
    recovery that writes a manifest leaves exactly the referenced files. The crash loop
-   (`nexdb-experiment crash --storage lsm --iterations 20`) passes 20/20 for each of seeds 1–10
+   (`rizzdb-experiment crash --storage lsm --iterations 20`) passes 20/20 for each of seeds 1–10
    with the projection and index **loaded** after every recovery that found persisted entries
    (asserted), and the process-kill test passes 20/20.
 6. **Data 4× the memory budget with a projection and an index (completes P1 exit criterion 2 for
-   row-primary tables).** The 13b 4× run (`nexdb-memory larger-than-memory --budget-mib 64
+   row-primary tables).** The 13b 4× run (`rizzdb-memory larger-than-memory --budget-mib 64
    --seconds 300 --representations`, `StdVfs`, real directory, three seeds) with the projection
    `big_p (k, ver)` and the index `big_ver (ver)` created **after the load** (so the streaming
    handover builds run at full size), then the workload, the reopen and the verification. Live
@@ -126,7 +126,7 @@ crash campaign).
    checkpoint write in flight; build ≈ 47 MiB; reopen ≤ 60 MiB; verification ≈ 72 MiB. Margin
    ≥ 34 MiB.
 7. **Write amplification with persisted representations (P1 exit criterion 5 kept).** The 13b
-   item 9 command (`nexdb-experiment latency --seconds 600 --storage lsm`, the L1 workload with
+   item 9 command (`rizzdb-experiment latency --seconds 600 --storage lsm`, the L1 workload with
    its projection and index, 10-s harness checkpoints, three runs, `--l0-phase` 1, 2, 3):
    debt-inclusive ≤ 10 × the WAL-only figure in every run, with the representation file bytes
    reported separately; the debt step's `checkpoint_flushing()` also writes every changed
@@ -145,12 +145,12 @@ crash campaign).
 8. **Lock holds and latency.** `tests/work_bound.rs` with persisted representations asserts that
    the checkpoint capture reports no row work and holds the commit section for O(tables +
    representations) steps, and that nothing new runs under the commit section during a
-   representation write; the latency run (`nexdb-experiment latency --seconds 60 --storage lsm`,
+   representation write; the latency run (`rizzdb-experiment latency --seconds 60 --storage lsm`,
    three runs) keeps p99.9 hold ≤ 1 ms for every class but `Commit` and single-row `commit()`
    p99 ≤ 5 ms. *Estimate:* the capture adds one root load (≈ 50–100 ns) per representation;
    writes run outside every lock: p99 unchanged from 13b's 648–679 µs.
 9. **No regression (P1 exit criteria 1 and 8).** Every existing test passes in what it asserts,
-   also with `NEXDB_LSM_TINY=1`; the model differential suites gain reopen steps and pass with
+   also with `RIZZDB_LSM_TINY=1`; the model differential suites gain reopen steps and pass with
    loaded representations; the 10-minute correctness run shows 0 divergences; a 13b database
    (derived entries kind 4) opens, rebuilds its representations through the handover, and its
    next checkpoint persists them (kind 5).
@@ -198,7 +198,7 @@ recovery-time, write-amplification and latency re-runs.
   `serialized_size`: the portable Roaring format): the container encoding of the index file;
   already a dependency.
 - **LevelDB** `doc/table_format.md` (data blocks with trailers, meta and index blocks, a
-  fixed-size footer with a magic) and NexDB's own run format (13b): the segment file layout
+  fixed-size footer with a magic) and RizzDB's own run format (13b): the segment file layout
   (per-block CRC, meta region, footer).
 - **DuckDB** `src/storage/checkpoint_manager.cpp` (row groups written by a checkpoint;
   unchanged data reused by pointer): the "raise" decision (an unchanged representation keeps its
@@ -325,18 +325,18 @@ P1 joint review.
     2), both created after the load; heap ceiling `budget + 96 MiB` (13b's 64 MiB allowance plus
     32 MiB for resident representations, from the estimate).
 13. **No new dependency** (`roaring` serialization, `crc32c`, the 13a envelope and the 13b
-    run-style footer are reused; `nexdb-column` gains a path dependency on `nexdb-log` for `Vfs`
-    and the file envelope, as `nexdb-lsm` has).
+    run-style footer are reused; `rizzdb-column` gains a path dependency on `rizzdb-log` for `Vfs`
+    and the file envelope, as `rizzdb-lsm` has).
 14. **Exit criterion 6 target** (loaded ≤ 0.5 × rebuild) is deliberately loose against the
     estimate (≤ 0.1), because SimVfs I/O costs nothing and the re-persist write is included.
 
 ### Types and interfaces
 
 ```rust
-// nexdb_log::files — two new kinds, envelope and naming as 13a
+// rizzdb_log::files — two new kinds, envelope and naming as 13a
 pub enum FileKind { System, Table, Run, Segment, Index }   // "sys", "tbl", "run", "seg", "idx"
 
-// nexdb_log::manifest
+// rizzdb_log::manifest
 pub enum DerivedState {
     RebuildRequired,                 // kind 4 (13a), unchanged
     Persisted(DerivedEntry),         // kind 5 (this phase)
@@ -350,7 +350,7 @@ impl ManifestV2 {
     pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_;
 }
 
-// nexdb_log::recovery — ReplayTarget gains one method (default `None`, so MirroredDurable and
+// rizzdb_log::recovery — ReplayTarget gains one method (default `None`, so MirroredDurable and
 // the 13a test targets are unchanged)
 pub trait ReplayTarget {
     /// The lowest `replay_from` of the persisted derived components over `table`, if any.
@@ -359,7 +359,7 @@ pub trait ReplayTarget {
 }
 ```
 
-**Replay routing** (`nexdb_log::recovery::replay`, 13a step 3 amended): a commit record at `ts`
+**Replay routing** (`rizzdb_log::recovery::replay`, 13a step 3 amended): a commit record at `ts`
 is **validated** (`target.validate`) iff some mutation's table has `replay_from < ts` (as 13a),
 and **applied** (`target.apply`) iff that holds or some mutation's table has
 `derived_replay_from < ts`; with no table applying, `prevs` are all `None` (nothing is
@@ -372,14 +372,14 @@ fails, and since every kind 5 `replay_from ≤ checkpoint_ts`, which is part of 
 truncation can drop a record a derived file holds (P3).
 
 ```rust
-// nexdb_column::segment — row ids packed, streaming builder
+// rizzdb_column::segment — row ids packed, streaming builder
 impl Segment {
     /// Rows must arrive in strictly ascending `RowId` order, in chunks; memory is the final
     /// segment plus one block of values plus, per Text column, a transient term linear in its
     /// distinct values (the interning map; review of item 1, M1).
     pub fn builder(t0: Timestamp, types: &[DataType], block_rows: usize) -> SegmentBuilder;
     /// Upper bound on a builder's transient heap from slot sizes (open block, block vector,
-    /// Text interning); checked by the `nexdb-memory build-transient` self-test.
+    /// Text interning); checked by the `rizzdb-memory build-transient` self-test.
     pub fn builder_transient_bound(types: &[DataType], block_rows: usize, rows: usize,
         distinct: &[usize]) -> usize;
     /// Heap bytes of the encoded segment (exact up to allocator overhead).
@@ -393,7 +393,7 @@ impl SegmentBuilder {
 }
 // `Segment::build` stays (tests, oracle) and is implemented with the builder.
 
-// nexdb_column::view — a stateful merge in RowId order (the checkpoint's source)
+// rizzdb_column::view — a stateful merge in RowId order (the checkpoint's source)
 impl DeltaRoot {
     /// The rows visible at `ts` (segment rows without a newer delta version in `(t0, ts]`,
     /// plus each changed row's newest version unless a tombstone), in ascending `RowId` order.
@@ -409,7 +409,7 @@ impl MergeCursor {
     pub fn is_done(&self) -> bool;
 }
 
-// nexdb_column::file — segment files (needs nexdb-log: Vfs, FileId, envelope, crc32c)
+// rizzdb_column::file — segment files (needs rizzdb-log: Vfs, FileId, envelope, crc32c)
 /// What a file stores (the writer's input; `LoadedSegment::header` of a loaded file).
 pub struct SegmentFileHeader { pub written_at: Timestamp, pub projection: ProjectionId,
     pub table: TableId, pub columns: Vec<(ColumnId, DataType)>, pub schema_columns: u32,
@@ -429,7 +429,7 @@ pub fn load_segment_file(vfs: &dyn Vfs, names: &[String], file: &FileRef,
 ```
 
 ```rust
-// nexdb_txn — shared per representation (beside RepShared), all atomics, no lock
+// rizzdb_txn — shared per representation (beside RepShared), all atomics, no lock
 /// Describes the representation's entry in the **current manifest**; written only under the
 /// manifest mutex (installs, and the engine start after recovery), read by the capture.
 pub(crate) struct RepPersist {
@@ -488,7 +488,7 @@ bytes written per file kind, `Segment` and `Index` included.
 ### Data formats
 
 **Segment file `<id>.seg`.** 13a envelope header (16 bytes, magic `NXSEG\0\0\x01`, the file id),
-then the data blocks, the meta region and a 32-byte footer. Little-endian, `nexdb_log::codec`
+then the data blocks, the meta region and a 32-byte footer. Little-endian, `rizzdb_log::codec`
 primitives.
 
 ```text
@@ -739,13 +739,13 @@ manual checkpoint, as every component did before Phase 14 (code review of item 5
 
 ### Recovery
 
-13a's steps, amended (`crates/nexdb-txn/src/recovery.rs`; names other than the trait methods are
+13a's steps, amended (`crates/rizzdb-txn/src/recovery.rs`; names other than the trait methods are
 the implementer's). The order follows the code (review finding 2): the re-persist runs on the
 recovered state before `recovery::finish`, which creates the WAL that `from_parts` needs, and a
 truncated recovery's quarantine requires `min_replay_from ≥ visible_ts`, derived entries
 included, before it runs.
 
-1. **Plan** (`nexdb-log`): kind 5 decoded; the catalog checks above; `RecoveryReport::components`
+1. **Plan** (`rizzdb-log`): kind 5 decoded; the catalog checks above; `RecoveryReport::components`
    counts persisted derived entries. **Lease** (13a's pre-replay extension):
    `FILE_ID_LEASE + 4 × ⌈replay bytes / spill_unit⌉ + (persisted derived entries)` — the
    re-persist writes one file per representation.
@@ -919,11 +919,11 @@ at open without the handover (amendment 7's lifecycle gains the path `Attached` 
 | Crash at every `SimVfs` operation: checkpoint writing `.seg` and `.idx`; checkpoint turning one kind 4; checkpoint raising; recovery that loads, replays, settles, re-persists (with a held LSM table); then the second recovery's exact-directory check; `derived_rebuilt` empty throughout | crash | 5 |
 | Crash loop `--storage lsm --iterations 20 --seed 1..10` (`release-checked`), representations checked and asserted loaded after every recovery with persisted entries; process-kill 20/20 (debug and release); harness accepts an error only after `halted()` | crash | 5 |
 | Differential suites with reopen steps (row and query suites; tiny LSM settings): loaded representations answer like the model and like a rebuilt engine | proptest | 3, 9 |
-| `representation_bytes()` against the counting allocator: building one projection and one index of 100 000 rows in an otherwise idle engine, reported within ±25 % of the allocator delta (`nexdb-memory` self-test, 13b retro: instrumentation reviewed); `CheckpointStats` bytes per kind equal the sizes of the files on disk after checkpoints taken while two threads commit | unit + integration | 6, 7 |
+| `representation_bytes()` against the counting allocator: building one projection and one index of 100 000 rows in an otherwise idle engine, reported within ±25 % of the allocator delta (`rizzdb-memory` self-test, 13b retro: instrumentation reviewed); `CheckpointStats` bytes per kind equal the sizes of the files on disk after checkpoints taken while two threads commit | unit + integration | 6, 7 |
 | Work bound with representations (capture: no row work, O(tables + representations) steps) | CI | 8 |
 | 4× run with `--representations`: build stage sampled; a third reader issuing forced projection range scans (`k` in a range of 100, `(k, ver)`) and forced index lookups (`ver = v` for `v ≥ 4`, small sets), each row checked against the digest with before/after version bounds (13b's key-range rule); verification: projection scanned in ranges of 65 536 keys and every index value's row set compared exactly with the digest (no writers) | measurement | 6 |
 | Recovery times loaded vs rebuild (`--storage lsm`, 1 M rows); write amplification 600 s × 3 at `--l0-phase` 1–3 with representation bytes reported; latency 60 s × 3 | measurement | 3, 7, 8 |
-| 10-minute correctness run; full DoD; `NEXDB_LSM_TINY=1` suite; a 13b database fixture opens, rebuilds, then persists at the next checkpoint | regression | 9 |
+| 10-minute correctness run; full DoD; `RIZZDB_LSM_TINY=1` suite; a 13b database fixture opens, rebuilds, then persists at the next checkpoint | regression | 9 |
 
 ## Open questions
 
@@ -937,15 +937,15 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test; after the review: 2 measured chunks + the builder's computed terms, also for a high-cardinality Text projection, flat in `N`) | — | Reviewed | `8f39846`, `fba2b86` (docs); review `701c199`, docs commit "Phase 14 item 1 reviewed" |
-| 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Reviewed | `8519714`, docs commit "Phase 14 item 2 implemented"; review `f5c2635`, docs commit "Phase 14 item 2 reviewed" |
-| 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
-| 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
+| 1 | `rizzdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `rizzdb-memory` self-test; after the review: 2 measured chunks + the builder's computed terms, also for a high-cardinality Text projection, flat in `N`) | — | Reviewed | `8f39846`, `fba2b86` (docs); review `701c199`, docs commit "Phase 14 item 1 reviewed" |
+| 2 | Segment file format (`rizzdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `rizzdb-column` → `rizzdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Reviewed | `8519714`, docs commit "Phase 14 item 2 implemented"; review `f5c2635`, docs commit "Phase 14 item 2 reviewed" |
+| 3 | `rizzdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
+| 4 | Index file and writer reconstruction (`rizzdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, `5e9dc02`, docs commit "Phase 14 item 5a reviewed" |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Reviewed | `57b6a46`, `19a12ed`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`); review `4f02b38`, docs commit "Phase 14 item 5b reviewed" |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Reviewed | `70f9d39`, docs commit "Phase 14 item 6 implemented" (carried findings: 5a review M1 and L3, item 3 review L3); review `e1ffb2c`, docs commit "Phase 14 item 6 reviewed" |
-| 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Reviewed | `eb1c276`, `b53ba67` (docs); review: commit "Phase 14 item 7 review fixes", docs commit "Phase 14 item 7 reviewed" |
-| 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Reviewed | `7a5cfc9`, docs commit "Phase 14 item 8 implemented"; review: commit "item 8 review fixes", docs commit "Phase 14 item 8 reviewed" |
+| 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `rizzdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `rizzdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Reviewed | `eb1c276`, `b53ba67` (docs); review: commit "Phase 14 item 7 review fixes", docs commit "Phase 14 item 7 reviewed" |
+| 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `RIZZDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Reviewed | `7a5cfc9`, docs commit "Phase 14 item 8 implemented"; review: commit "item 8 review fixes", docs commit "Phase 14 item 8 reviewed" |
 | 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Implemented | docs commit "Phase 14 closed" (measurements at `01029be`) |
 
 **Parallelism.** Items 1 and 3 touch different crates and may run in parallel; 2 after 1; 4
@@ -990,7 +990,7 @@ unless the spec fixed it.
   (review L4).
 - **`scan_in_chunks` stays**, for `Authority::scan`, transaction scans and tests. No build uses
   it any more.
-- **The build-transient self-test** (`nexdb-memory build-transient`, run by the `nexdb-bench`
+- **The build-transient self-test** (`rizzdb-memory build-transient`, run by the `rizzdb-bench`
   test `handover_builds_stream_within_two_chunks`) loads `N` `items` rows and `N` rows of
   `tags (id, name)` with every name distinct. It warms the LSM caches with one full chunked
   scan per table, then builds the projection `(id, category, value)`, the index on `category`
@@ -1034,7 +1034,7 @@ unless the spec fixed it.
   at 200 000) and fails the flatness check.
 - **Review fixes** (`701c199`, Review log rows of item 1): the choices they needed — the
   short-or-empty chunk contract with `is_done()` rather than a documented O(delta) call, the
-  computed `builder_transient_bound` in `nexdb-column` rather than constants in the bench, the
+  computed `builder_transient_bound` in `rizzdb-column` rather than constants in the bench, the
   flatness tolerance of one chunk, and `N = 100 000` for the debug test — are decided by agent
   judgment (delegated 2026-11-02).
 - **Self-test after the review** (release, `N` = 200 000; the `N / 4` run in parentheses):
@@ -1059,7 +1059,7 @@ unless the spec fixed it.
   `next_sequence`, `block_rows` and `schema_columns`, so item 6 can make S10's after-replay
   check. `SegmentWriteStats { rows, blocks, bytes, passes, dict_values }`. After the review
   (L3, M2) the loader takes a `SegmentFileExpect` and the writer a `&DeltaRoot`; see "Review
-  fixes" below. `nexdb-column` depends on `nexdb-log` and `crc32c` (both workspace
+  fixes" below. `rizzdb-column` depends on `rizzdb-log` and `crc32c` (both workspace
   crates already; no new dependency).
 - **One block encoder for both:** the block encoding of `SegmentBuilder` moved into a
   `pub(crate) BlockEncoder` (row-id frame of reference, per-column validity, data and zone
@@ -1093,11 +1093,11 @@ unless the spec fixed it.
   filters disagree). S12 checks `has_values` against `null_count` first, then compares the
   zone recomputed from the decoded block (Text zone values are the dictionary's `Arc`s, as in
   a built segment).
-- **Fixtures:** `nexdb_column::file::write_fixture_derived_file` (doc-hidden) is a
+- **Fixtures:** `rizzdb_column::file::write_fixture_derived_file` (doc-hidden) is a
   `DerivedFileFn` for `FixtureBuilder::derived_files`: a real segment file for a projection
   (from the model's rows at `written_at`), the placeholder for an index (item 4's writer can
   be composed with it for item 6's recovery matrix).
-- **Tests** (`crates/nexdb-column/src/file/tests.rs`): `written_from_a_root_round_trips`
+- **Tests** (`crates/rizzdb-column/src/file/tests.rs`): `written_from_a_root_round_trips`
   (segment ⊕ delta with random histories, cursor at a random `ts`, `t0` above `written_at`;
   rows, `Segment` equality, header, stats); `segments_of_every_type_round_trip` (the item 1
   builder strategy: every type, Text with duplicates, NULLs, empty and 64 KiB strings, 0, 1,
@@ -1157,7 +1157,7 @@ agent judgment (delegated 2026-11-02) where the finding left a choice.
   150 000-value unique Text column (meta region > 3 MiB) reaches the file in appends ≤ 1 MiB,
   and a 1.5 MiB JSON value's block and zone values are the only appends above it; both round
   trip (must-fail: a buffer without the split fails it). **Measured** (release, a temporary
-  `nexdb-memory` mode with a file system that discards the bytes; peak live heap during
+  `rizzdb-memory` mode with a file system that discards the bytes; peak live heap during
   `write_segment_file` minus before; `(id, name)`):
 
   | Rows, distinct names | Before (`8519714`) | After | Per distinct value beyond 1 MiB, after |
@@ -1187,7 +1187,7 @@ agent judgment (delegated 2026-11-02) where the finding left a choice.
   min/max, compared by S12. Pass 1 of the writer materializes only the Text columns
   (`MergeCursor::next_chunk_of`, crate-private, in `view.rs`: the one change outside
   `file.rs`/`segment.rs`). **Re-measured** with `measure_write_and_load` (committed, ignored;
-  `cargo test -p nexdb-column --release --lib file::tests::measure_write_and_load -- --ignored
+  `cargo test -p rizzdb-column --release --lib file::tests::measure_write_and_load -- --ignored
   --nocapture`; minimum of 9 runs, three invocations, on a shared machine at load ≈ 10–12):
 
   | Projection | Rows | File | Heap | Write before → after | Load before → after |
@@ -1207,7 +1207,7 @@ agent judgment (delegated 2026-11-02) where the finding left a choice.
   next_sequence)`); `SegmentFileHeader` is only what a file stores (`expect()` for tests).
   `block_rows` joined the expectation for L1. **For item 6:** the after-replay S10 check reads
   `LoadedSegment::header.next_sequence` (the expectation has none).
-- **L4:** `nexdb_log::codec::data_type_tag` replaces the local `type_tag`. The block and
+- **L4:** `rizzdb_log::codec::data_type_tag` replaces the local `type_tag`. The block and
   `Json` length `expect`s became `Unsupported` errors: no row-size limit rules them out (a
   committed row is bounded by the 16 MiB record limit, ADR 0002, but a block holds
   `block_rows` rows, so 1 024 large `Json` values exceed a `u32` block length). The remaining
@@ -1257,7 +1257,7 @@ unless the spec fixed it.
   check always fires first, so the derived clause is a guard, not a separate test.
 - **Lease term:** added only where 13a writes a lease (some replay bytes, not the upgrade
   path). `RecoveryReport::components` is `1 + tables + persisted derived entries`.
-- **`RecoveryReport` fields** are defined here and stay empty or 0 in `nexdb-log`
+- **`RecoveryReport` fields** are defined here and stay empty or 0 in `rizzdb-log`
   (`MirroredDurable` has no derived components); item 6 fills them.
 - **The full-state wrapper** (`Checkpointer::write_from_with`, `MirroredDurable`) still writes
   kind 4 for every representation. When it recovers a database with kind 5 entries, it replays
@@ -1268,7 +1268,7 @@ unless the spec fixed it.
   replay_from)` and `derived_files(Arc<DerivedFileFn>)`. The writer gets the file id, the key and
   the model at `written_at`, so it can build a real segment or index from the rows; items 2, 4
   and 6 pass the real encoders. The default `write_placeholder_derived_file` writes a header,
-  a tag and a footer of the kind's layout, which `nexdb-log` never decodes. Derived files get
+  a tag and a footer of the kind's layout, which `rizzdb-log` never decodes. Derived files get
   ids after the table files. The builder refuses `written_at > replay_from`, `replay_from >
   system_at`, a representation that does not exist at `written_at`, and a table that changes
   between the two points. The log-level recovery matrix gained four derived cases (behind its
@@ -1290,7 +1290,7 @@ unless the spec fixed it.
 **Item 4** (`0997e19`). Each point below is decided by agent judgment (delegated 2026-11-02)
 unless the spec fixed it.
 
-- **Module layout:** the format is `nexdb-txn/src/index_file.rs` (`IndexFileHeader`,
+- **Module layout:** the format is `rizzdb-txn/src/index_file.rs` (`IndexFileHeader`,
   `IndexFileExpect`, `write_index_file`, `read_index_file`, `IndexWriter::from_file`); the
   writer side (`from_loaded` with the inversion, `apply_replay`, `settle`, `heap_bytes`) is in
   `index.rs`, next to the writer's private tables. Until items 5b and 6 call them, these items
@@ -1334,19 +1334,19 @@ unless the spec fixed it.
   interned values (slots, strings, about 64 B per hash entry), bitmaps (Roaring
   `serialized_size` plus about 48 B per chunk and the value slot), D and the writer maps (about
   64 B per entry, 4 per code). Item 5b checks the engine total against the counting allocator.
-- **Fixtures:** `nexdb_txn::testing::write_derived_file` is a `FixtureBuilder` derived-file
+- **Fixtures:** `rizzdb_txn::testing::write_derived_file` is a `FixtureBuilder` derived-file
   writer with the real index encoder (the exact index at `written_at`: D empty, `lower =
   written_at`, `next_sequence` and `schema_columns` from the model); projection entries get
-  the `nexdb-log` placeholder (item 2's `write_fixture_derived_file` covers them; item 6 can
+  the `rizzdb-log` placeholder (item 2's `write_fixture_derived_file` covers them; item 6 can
   compose the two). `fixture_index_files_load_as_the_model` loads one.
 - **Not checked at load (known):** X8 bounds sequences by the file's own `next_sequence`; the
   comparison with the recovered table after replay is item 6's. (Before the review, a crafted
   file naming a huge sequence made the loader allocate latest-value pages up to it; the pages
   are sparse since, review L2.)
-- `crc32c` became a dependency of `nexdb-txn` (the streaming body CRC; already a workspace
-  dependency of `nexdb-log` and `nexdb-lsm`). `nexdb_log::codec::data_type_tag` is public and
+- `crc32c` became a dependency of `rizzdb-txn` (the streaming body CRC; already a workspace
+  dependency of `rizzdb-log` and `rizzdb-lsm`). `rizzdb_log::codec::data_type_tag` is public and
   gained `data_type_from_tag`.
-- **Tests** (`crates/nexdb-txn/src/index_file_tests.rs`): `index_files_round_trip` (proptest,
+- **Tests** (`crates/rizzdb-txn/src/index_file_tests.rs`): `index_files_round_trip` (proptest,
   64 cases: random histories with pinned snapshots and prune passes at the horizon over three
   indexes — `Int64`, `Text` with empty and 64 KiB values, `Bool` — each written from its
   writer's root and loaded back equal by value: bitmaps, D, dirty codes, latest outside D,
@@ -1462,7 +1462,7 @@ unless the spec fixed it.
   unchanged, `RebuildRequired` → cleared. On an error nothing is updated and the attempt's
   files (the representation files included: they are allocated through `ComponentFiles`) are
   retired.
-- **Stub writes:** `persist::write_rep_file` writes `nexdb-log`'s fixture placeholder of the
+- **Stub writes:** `persist::write_rep_file` writes `rizzdb-log`'s fixture placeholder of the
   key's kind (`write_placeholder_derived_file`: envelope header, `written_at` and id, a footer
   of the kind's layout), synced, before the checkpoint's `sync_dir`. Nothing decodes it before
   item 6; item 5b replaces the body with the segment and index file writers (the captured
@@ -1495,7 +1495,7 @@ unless the spec fixed it.
   + one segment = 13 312; the `F + cwb` term needs real files, item 5b). `work_bound.rs`
   asserts 4 capture steps (2 tables, 2 representations) and both representations persisted
   (exit 8, CI part; `Commit` holds report no work, as
-  `checkpoint_rows_are_read_outside_the_commit_section` asserts). With `NEXDB_LSM_TINY=1` an
+  `checkpoint_rows_are_read_outside_the_commit_section` asserts). With `RIZZDB_LSM_TINY=1` an
   earlier stalled-helper or task checkpoint may write them first and this one keep them, so the
   test does not require `replay_from = C` (`b515649`).
 - **Must-fail checks** (by hand, reverted): (1) without the epoch check,
@@ -1514,7 +1514,7 @@ unless the spec fixed it.
   is decided by agent judgment (delegated 2026-11-02) where the finding left a choice.
   - **4c bound (M2):** `the_wal_an_attached_representation_holds_stays_bounded` now runs the
     task's rule plus extra checkpoints at random points (2 % of the commits that keep
-    `since < threshold`, seeded by `NEXDB_SEED`, 3 seeds) and at the **worst point**, the last
+    `since < threshold`, seeded by `RIZZDB_SEED`, 3 seeds) and at the **worst point**, the last
     commit after a write that still keeps `since < max(cwb / 2, F)` (the next one, of the same
     size, would cross it). It asserts after **every commit** the spec's bound with its terms
     spelled out: `held ≤ max(cwb / 2, F) + cwb + one segment + one commit's frames`, `F` the
@@ -1532,7 +1532,7 @@ unless the spec fixed it.
     at `0.45 × cwb` was not the worst. Must-fail (by hand, reverted): the bound without the
     `F` term (`1.5 × cwb + segment + commit`) fails the 400-row shape (4 274 > 4 202); without
     the segment term it fails the 10-row shape (12 443 > 12 394).
-  - **Capture allocations (L1):** `nexdb-bench/tests/capture_bound.rs` (in `nexdb-bench`,
+  - **Capture allocations (L1):** `rizzdb-bench/tests/capture_bound.rs` (in `rizzdb-bench`,
     whose `stats_alloc` counting allocator it reuses: no new dependency, no `unsafe`) sets the
     doc-hidden `EngineInner::set_capture_probe` (called with `true` right after the capture
     entered the commit section and `false` right before it leaves; single thread, no executor)
@@ -1601,7 +1601,7 @@ unless the spec fixed it.
   roaring 0.10's units) and `PMap::node_bytes` walks the nodes (capacities, entries inline).
   `IndexWriter::heap_bytes` (item 4) is now `IndexRoot::heap_bytes + tables_bytes`, so its
   D-map term is the O(1) estimate (one code per row of D) instead of a walk.
-- **Self-test** `nexdb-memory rep-bytes [--rows N]` (`nexdb-bench` test
+- **Self-test** `rizzdb-memory rep-bytes [--rows N]` (`rizzdb-bench` test
   `representation_bytes_match_the_allocator`, 100 000 rows, ≈ 12 s in debug): idle engine, no
   executor, warm caches; the reported growth of each build against the live-heap growth:
 
@@ -1611,7 +1611,7 @@ unless the spec fixed it.
   | index on `category` | 1 327 / 1 309 KiB (1.014) | 9 369 / 9 378 KiB (0.999) |
 
   Must-fail: the item 4 bitmap estimate gives 850 / 1 309 KiB (0.649) and fails ±25 %.
-- **Content equality** (`nexdb_txn::testing::check_derived_files(vfs, block_rows, rows_at)`,
+- **Content equality** (`rizzdb_txn::testing::check_derived_files(vfs, block_rows, rows_at)`,
   doc-hidden): for every kind 5 entry of the newest manifest, a segment file is loaded with
   S1–S12 and its rows in `RowId` order must equal the projection of the table's rows at the
   file's `written_at` (`rows_at`, e.g. `ShadowValidator::state_at`); an index file is read
@@ -1649,9 +1649,9 @@ unless the spec fixed it.
   assertion stops the committers (a drop guard), so the test cannot hang.
   `representation_bytes_report_the_attached_representations` checks the parts' presence and
   the delta's growth.
-- **Fixtures:** `nexdb_txn::testing::write_derived_file` now writes real segment files for
-  projections too (through `nexdb_column::file::write_fixture_derived_file`, with
-  `nexdb_column::BLOCK_ROWS`), so item 6's recovery matrix gets real files of both kinds.
+- **Fixtures:** `rizzdb_txn::testing::write_derived_file` now writes real segment files for
+  projections too (through `rizzdb_column::file::write_fixture_derived_file`, with
+  `rizzdb_column::BLOCK_ROWS`), so item 6's recovery matrix gets real files of both kinds.
 - **Measured** (release, `SimVfs`, the L1 setup of 1 M rows with its projection `(id,
   category, value)` and index on `category`, `checkpoint_flushing` after 50 changed rows; a
   temporary harness timing the hook before each write; min–max of 4 rounds, two invocations,
@@ -1703,7 +1703,7 @@ Each is decided by agent judgment (delegated 2026-11-02) where the finding left 
 - **L3:** verified: a value's string was counted by `IndexRoot::heap_bytes` (`value_heap`) and
   again by the writer's `ValueCodes::string_bytes` (one `Arc<str>`). `IndexRoot::heap_bytes` no
   longer counts strings; a string shared with rows held in memory (the reference authority) is
-  still counted, documented as an upper bound. `nexdb-memory rep-bytes` adds `tags (id, name)`
+  still counted, documented as an upper bound. `rizzdb-memory rep-bytes` adds `tags (id, name)`
   with an index on `name` (every name distinct): at 100 000 rows 50 515 / 47 265 KiB (1.069; it
   was 52 468 KiB, 1.110 before the fix); `items` index 1.011 (was 1.015), projection 1.018. The
   ±25 % self-test could not fail on the double count (no must-fail).
@@ -1816,7 +1816,7 @@ unless the spec fixed it.
   headers). `tests/differential.rs`: `representations_load_after_crash` (model histories
   with the projection and the index, maintenance and checkpoints at random steps, a crash;
   loaded representations equal the model at the recovered timestamp; 150 seeds). In
-  `nexdb-log`, the vacuous `derived_loaded.is_empty()` of
+  `rizzdb-log`, the vacuous `derived_loaded.is_empty()` of
   `a_full_state_recovery_releases_persisted_derived_entries` became checks of `components`,
   `min_replay_from` and `replayed` (the kind 5 entries hold the WAL), and the routing test
   gained the mixed-record fixture (record 12 validated and applied once, 10 derived-only).
@@ -1851,7 +1851,7 @@ unless the spec fixed it.
   Against criterion 3: the estimate was ≤ 0.15 s loaded and 1–4 s rebuilt (ratio ≤ 0.15);
   measured 41–64 ms and 1.69 s, ratio 0.024–0.038, far within the target (≤ 0.5). The large-D
   run is item 7's.
-- **For items 7 and 8:** `nexdb_bench::crash::recovery_times` still measures the rebuild only
+- **For items 7 and 8:** `rizzdb_bench::crash::recovery_times` still measures the rebuild only
   (no `load_representations` switch, a tail of 10 000 commits); item 7's `recovery --storage
   lsm` needs the loaded/rebuilt pair above. The crash loop's `check_representations` waits for
   coverage; item 8 should assert `derived_loaded` after every recovery that found persisted
@@ -1933,7 +1933,7 @@ where the finding left a choice.
 **Item 7** (harnesses and first measurement, one run each, release build, 4 cores, runs one at
 a time). Each point below is decided by agent judgment (delegated 2026-11-02).
 
-- **`nexdb-experiment recovery --storage lsm`** (`crash::recovery_loaded_vs_rebuilt`; `--runs N`,
+- **`rizzdb-experiment recovery --storage lsm`** (`crash::recovery_loaded_vs_rebuilt`; `--runs N`,
   `--dirty-updates N`): the L1 table (`setup`: 1 M rows, projection `(id, category, value)`, index
   on `category`, LSM storage, `SimVfs`), closed after `checkpoint_flushing()`, opened twice from
   the same durable state (loaded; `load_representations = false`); each figure is `open` until
@@ -1942,7 +1942,7 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
   updates of random keys commit (100 per transaction) and while `checkpoint_flushing()` writes
   the index, so its D holds every changed row. The reference-storage `recovery` is unchanged.
   Test `loaded_recovery_runs_complete_at_small_scale` (5 000 rows, both variants).
-- **`nexdb-memory larger-than-memory --representations`** (`LtmOptions::representations`):
+- **`rizzdb-memory larger-than-memory --representations`** (`LtmOptions::representations`):
   after the load a sampled **build stage** creates `big_p (k, ver)` and `big_ver (ver)`, waits
   for both to cover and takes **one checkpoint** (so the reopen finds persisted entries even
   when the run is too short for the checkpoint task; without it the small test's reopen found
@@ -2002,7 +2002,7 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
 **Item 8** (crash and retention campaign). Each point below is decided by agent judgment
 (delegated 2026-11-13).
 
-- **Crash at every operation** (`nexdb-txn/tests/persisted_crash.rs`; LSM tables, 1 KiB WAL
+- **Crash at every operation** (`rizzdb-txn/tests/persisted_crash.rs`; LSM tables, 1 KiB WAL
   segments, `work_batch` 16, no executor): a checkpoint writing a new `.seg` and `.idx`
   (`checkpoint_flushing` after changes, both files replaced; 52 crash points), a checkpoint
   turning the index `rebuild-required` (disconnected by `inject_rep_panic`, the projection
@@ -2017,7 +2017,7 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
   the exact-directory check. Must-fail: without the segment file's `sync` before the install
   the write case fails. Retention 4a–4d were covered by items 3, 5a and 6 (`persisted_decisions`
   4b and 4c, the recovery matrix's both rule-A orders); the campaign adds no retention test.
-- **Crash loop** (`nexdb_bench::crash`): after every checkpoint and every recovery the files of
+- **Crash loop** (`rizzdb_bench::crash`): after every checkpoint and every recovery the files of
   the durable manifest's persisted entries are checked for content equality
   (`check_derived_files_with` against the shadow state at `written_at`; states of files kept or
   raised across a recovery come from the previous validator or from a map of the held files'
@@ -2040,12 +2040,12 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
   kind 4 codec is unchanged and item 3 decodes a 13b manifest) opens, rebuilds both through the
   handover ("rebuild-required", one build each), the next checkpoint persists both (kind 5),
   and a reopen loads them with no build.
-- **Campaign** (`release-checked`, `nexdb-experiment crash --storage lsm --iterations 20
+- **Campaign** (`release-checked`, `rizzdb-experiment crash --storage lsm --iterations 20
   --seed 1..10`): **200/200** recoveries at the acknowledged commit (no halt fell in an
   unknown-outcome commit that recovered); per seed: commits 677–1 354,
   checkpoints 19–41, re-persists 16–20, derived files checked 74–120 (976 in all),
   recoveries that loaded persisted representations 16–20 per seed (**188 of 200**, each
-  loading both), 49–78 s per seed. Process-kill 20/20 (above). The `NEXDB_LSM_TINY=1` suite is
+  loading both), 49–78 s per seed. Process-kill 20/20 (above). The `RIZZDB_LSM_TINY=1` suite is
   part of every push's definition of done.
 
 **Item 9** (final measurements and close; release binaries of `01029be`, 2026-11-13, one run
@@ -2055,7 +2055,7 @@ maximum 120.4–125.7 MiB against 160 MiB, 0 violations, both representations lo
 reopen with no build, every representation row verified; criterion 7 6.04× / 5.98× / 6.05× at
 `--l0-phase` 1–3; criterion 8 p99.9 holds ≤ 128 µs, single-row `commit()` p99 148–244 µs;
 criterion 9 the 10-minute correctness run 0 divergences, the crash campaign of item 8 (200/200,
-process-kill 20/20) and the full definition of done with and without `NEXDB_LSM_TINY=1`. The
+process-kill 20/20) and the full definition of done with and without `RIZZDB_LSM_TINY=1`. The
 README has no P1 milestone to tick; the P1 plan's Phase 14 section records the close.
 
 ## Review log
@@ -2063,8 +2063,8 @@ README has no P1 milestone to tick; the P1 plan's Phase 14 section records the c
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
 | spec | agent review 1 | 14-1 (critical) `Raise` unsound across a disconnect and re-attach between checkpoints: `last_change` was written only by the attached writer, so commits in `(C1, Tb]` of a rebuilt representation were invisible and a stale file was raised (`root.rs:374`, handover) | "Unchanged" now reads the **table's** last-mutation timestamp (commit section, every commit); `RepPersist::epoch` records the incarnation at the capture whose install wrote the entry, and an epoch mismatch forces `Write`; the install stores the capture's epoch, so a rebuild between capture and install also forces the next write; decision 4, decision table, test "Raise across incarnations" with a must-fail hand check |
-| spec | agent review 1 | 14-2 (high) recovery order contradicted the code: `finish` creates the WAL `from_parts` needs, and the quarantine requires `min_replay_from ≥ visible_ts` with derived entries included (`nexdb-txn/src/recovery.rs:316`, `nexdb-log/src/recovery.rs:965`) | Recovery reordered: re-persist from the private loaded writers via `RepCapture`s in the recovery capture, then `finish`, then `from_parts` attaches; `RepPersist` and last-mutation initialization specified |
-| spec | agent review 1 | 14-3 (medium) the derived `StopBefore` clause was unreachable (kind 5 `replay_from ≤ checkpoint_ts = system replay_from`, `nexdb-log/src/recovery.rs:631`) | Clause and its test removed; P3 states why derived points never exceed the system's; WAL gaps stay corruption as for other components |
+| spec | agent review 1 | 14-2 (high) recovery order contradicted the code: `finish` creates the WAL `from_parts` needs, and the quarantine requires `min_replay_from ≥ visible_ts` with derived entries included (`rizzdb-txn/src/recovery.rs:316`, `rizzdb-log/src/recovery.rs:965`) | Recovery reordered: re-persist from the private loaded writers via `RepCapture`s in the recovery capture, then `finish`, then `from_parts` attaches; `RepPersist` and last-mutation initialization specified |
+| spec | agent review 1 | 14-3 (medium) the derived `StopBefore` clause was unreachable (kind 5 `replay_from ≤ checkpoint_ts = system replay_from`, `rizzdb-log/src/recovery.rs:631`) | Clause and its test removed; P3 states why derived points never exceed the system's; WAL gaps stay corruption as for other components |
 | spec | agent review 1 | 14-4 (medium) settle cost unestimated; D not bounded by the prune trigger under long snapshots | Settle by point reads up to `max(work_batch, rows/64)` rows, else one ordered scan merged with D; `settle_rows`/`settle_nanos` reported; criterion 3 estimate includes it; a large-D run (snapshot held) is measured; the "bounded by the prune trigger" claim removed |
 | spec | agent review 1 | 14-5 (medium) a stateless `scan_chunk` over `newest(ts)` makes the checkpoint write quadratic (`view.rs:141`) | Replaced by a stateful `DeltaRoot::merge_cursor` over `DeltaCursor`; memory restated |
 | spec | agent review 1 | 14-6 (medium) decode rules incomplete: index identity, types, chunk values `< 2^16`, sequences `< next_sequence`, code limit (panicking `intern`), no `schema_columns` in the index file (ADR 0020); segment bytes between meta and footer outside every CRC; ids vs entry; block rows; all-NULL zones | Enumerated rules S1–S12 and X1–X10, each tested; `schema_columns` added to the index file; `meta_offset + meta_len == len − 32`; `has_values` flag for all-NULL zones; the code limit checked before interning |
@@ -2107,26 +2107,26 @@ README has no P1 milestone to tick; the P1 plan's Phase 14 section records the c
 | 2 | agent code review | L1 (low) non-canonical encodings accepted: packed width above the minimum, `Int64` base below the minimum or nonzero in an all-NULL block, any `block_rows`, unused dictionary entries | Verified. Fixed in f5c2635: S11 checks minimal widths (row ids, `Int64`, `Text`), `Int64` base = minimum (0 if all NULL) and dictionary coverage (all cheap in the fused pass); S6 requires `block_rows` equal to the engine's (decided by agent judgment (delegated 2026-11-02): equality, not a bound; a reopen with another block size rebuilds). The "exactly one segment" claim now holds byte for byte. `s11_canonical_encoding` and S6/S7 cases, each check must-fail checked |
 | 2 | agent code review | L2 (low) load 71 ms against the spec's ≤ 50 ms sub-estimate; `decode_block` makes several passes per column (`file.rs:742–840`) | Verified in part: re-measured (min of 9, release) the old loader at 38–43 ms; the 71 ms was a single run (first runs 52–96 ms, medians under machine load 54–98 ms). Fixed in f5c2635 anyway: each `Packed` unpacked once, one fused pass per column (NULL zero, codes, min/max, count), the `Int64` overflow check once per block from the max offset, zone maps from min/max; writer pass 1 materializes only Text columns. Load 39–40 → 7.8–7.9 ms (4×), 38–43 → 11.1 ms (L1); write 84–88 ms and 311–342 ms, unchanged within noise (the per-row dictionary work dominates) |
 | 2 | agent code review | L3 (low) `SegmentFileHeader` doubles as expectation and header; `for_projection` returns `next_sequence: 0` (`file.rs:89–111`) | Fixed in f5c2635: `SegmentFileExpect { projection, table, columns, schema_columns, block_rows }` (`block_rows` added for L1) with `for_projection(def, table, block_rows)` and `header(written_at, next_sequence)`; noted for item 6 to read `LoadedSegment::header.next_sequence` |
-| 2 | agent code review | L4 (low) duplicate `type_tag`; `u32` length `expect`s (`file.rs:142–153, 395, 523`) | Fixed in f5c2635: `nexdb_log::codec::data_type_tag`; block and `Json` lengths return `Unsupported` (no row-size limit rules them out: the 16 MiB record limit, ADR 0002, bounds one row, a block holds `block_rows` rows) |
+| 2 | agent code review | L4 (low) duplicate `type_tag`; `u32` length `expect`s (`file.rs:142–153, 395, 523`) | Fixed in f5c2635: `rizzdb_log::codec::data_type_tag`; block and `Json` lengths return `Unsupported` (no row-size limit rules them out: the 16 MiB record limit, ADR 0002, bounds one row, a block holds `block_rows` rows) |
 | 4 | agent code review | M1 (medium) X7 bypass: roaring 0.10.12 `deserialize_from` does not check that container keys ascend or are unique and `max()` reads only the last container, so chunks keyed `[1, 0]`, `[0xFFFF, 0]` or `[0, 0]` pass X7/X8 yet yield sequences ≥ `next_sequence`, can exhaust memory in `from_loaded`, and duplicate keys break `len`/`contains`/`remove` (`index_file.rs:257–285`, `pbitmap.rs` `push_chunk`) | Verified against `roaring-0.10.12/src/bitmap/serialization.rs` (`deserialize_from_impl` pushes containers in file order; only array order and bitmap cardinality are checked). Fixed in `9f1b7ef`: after `deserialize_from`, `one_container_of_key_zero` checks the serialized header (cookie 12346: `size = 1`, key 0; cookie 12347: `cookie >> 16 = 0`, key 0), after the `max() < 2^16` check; X7 in the spec extended; `push_chunk` documents the reliance. Test `x7_a_chunk_is_one_roaring_container_of_key_zero` (five crafted chunks, each accepted by `deserialize_from`, in value bitmaps and D; a run container of key 0 loads); must-fail checked. Decided by agent judgment (delegated 2026-11-02): header check over a `from_sorted_iter` rebuild (O(1), no copy) |
 | 4 | agent code review | L1 (low-medium) a loaded, unsettled writer can be used like an attached one: a commit apply overwrites loaded dirty codes, a prune never visits loaded D rows, a settle of an attached writer clears D rows older snapshots need (`index.rs:583`, `install_prune`, `settle`) | Verified (loaded D rows have no `dirty_since`, so `apply_mutation` re-inserted `dirty_values` from `latest`). Fixed in `9f1b7ef`, the preferred variant: `LoadedIndexWriter` (from `from_file`/`from_loaded`) has only `apply_replay`, `settle(self) -> (IndexWriter, Settled)`, `root`, `heap_bytes`; it does not implement `SyncWriter`, and `IndexWriter` has no replay apply or settle. Type-level: calling `apply_private` on it does not compile (must-fail checked); test `a_settled_writer_applies_commits_like_a_built_one`. Decided by agent judgment (delegated 2026-11-02) |
 | 4 | agent code review | L2 (low-medium) loader memory bounded only by the file's own `next_sequence` (dense `LatestValues` pages): one crafted row at `2^40` aborts on allocation (`index.rs:277–285`) | Verified (`resize_with` allocated every page up to the highest). Fixed in `9f1b7ef`: `LatestValues` pages in a `BTreeMap` by page number, memory bounded by the rows present (≤ one 16 KiB page per row, as the writer of the file held); noted at X8 in the spec and next to `IndexFileHeader::next_sequence`. Decided by agent judgment (delegated 2026-11-02) over an upper bound known before load: none is (under rule A the table component's `next_sequence` may be below the file's; the recovered table's is known after replay only); cost an O(log pages) lookup per apply. Test `a_row_far_above_the_others_costs_one_page`; must-fail checked (dense pages: 67 MB at `2^24`) |
 | 4 | agent code review | L3 (low) `settle` interns through `ValueCodes::intern`, which panics at the code limit, so item 6 would rely on `catch_unwind` (`index.rs:977, 992`) | Verified. Fixed in `9f1b7ef`: `ValueCodes::try_intern`; the settle returns `Unsupported` ("engine limit: … (end-of-replay settle)"), the writer is dropped; note for item 6 in the implementation notes (treat like a settle read error; `apply_replay` still panics at the limit, under the specified `catch_unwind`). Test `a_settle_past_the_code_limit_is_an_error` (both paths); must-fail checked. Decided by agent judgment (delegated 2026-11-02) |
 | 4 | agent code review | L4 (low) the 256-value bound (`ROW_CHECK_VALUES`) skips the "no extra bit" check for every index with more than 256 values (`index.rs:1156`) | Verified. Fixed in `9f1b7ef`: the writer counts `bits` (all bit changes through `set_bit`/`clear_bit`) and `expected_bits` (D rows' dirty codes plus one per other row with a latest value, updated per touched row, recomputed at load and settle); `debug_check_row` asserts equality for any index size. Test `the_global_bit_count_catches_an_extra_bit_in_a_large_index` (296 values, debug only); must-fail checked |
 | 4 | agent code review | L5 (low) tests: (a) nullable columns with NULLs in round trip and replay; (b) the `SettlePath::Auto => settled.scanned` assertion is a tautology; (c) the replay proptest is not provably non-vacuous; (d) M1 crafted cases; (e) item 4 implementation notes and must-fail checks in the spec | (a) Partly wrong: indexed columns are NOT NULL (ADR 0008, `schema.rs:218` rejects an index on a nullable column), so no engine history holds a NULL index value; the format allows NULL (X5), so `null_values_round_trip_and_replay` covers it on a crafted root (round trip, replayed NULL puts on a clean and a D row, settle). (b) Fixed in `9f1b7ef`: `scanned == (resolved > max(work_batch, rows / 64))` with the file's `rows`, `resolved` = rows replay left unresolved, `scanned == (scan_chunks > 0)` (`Settled::scan_chunks` added); must-fail checked (a `2 × limit` threshold fails). (c) Fixed: `replay_cases_are_not_vacuous` runs 24 fixed seeds and requires authority-resolved D rows (525), D rows resolved by replayed puts (417) and deletes (102), multi-chunk scans (69); must-fail checked. (d) See M1. (e) The notes and must-fail checks were in the spec (item 4 Implementation notes); extended with "Review fixes" and their must-fail checks |
-| 3 | agent code review | Low (item 3 review, folded into the item 5a fixes) `crates/nexdb-bench/src/experiments.rs` `file_kind` (~863) classifies `.seg`/`.idx` as "other" | Fixed in `7c9d8b6`: `seg` and `idx` kinds; the latency report adds `representation_file_bytes` (window, with debt) from `CheckpointStats` |
+| 3 | agent code review | Low (item 3 review, folded into the item 5a fixes) `crates/rizzdb-bench/src/experiments.rs` `file_kind` (~863) classifies `.seg`/`.idx` as "other" | Fixed in `7c9d8b6`: `seg` and `idx` kinds; the latency report adds `representation_file_bytes` (window, with debt) from `CheckpointStats` |
 | 5a | agent code review | M2 (medium) the 4c test asserts `CWB*3/2 + 2*segment + 512`, not the spec's `1.5×cwb + one segment`, and its "worst case" extra checkpoint at 0.45×cwb is not the worst (`tests/persisted_decisions.rs` ~456, ~467) | Verified. Fixed in `7c9d8b6`: extra checkpoints at the true worst point (last commit keeping `since < max(cwb/2, F)`) and at seeded random points; the spec's bound asserted after every commit with its terms (`max(cwb/2, F) + cwb + one segment + one commit`), with a small file and with `F > cwb/2` (the `F + cwb` term, real files since 5b); measured at 98 % and 94 % of the bound; both terms must-fail checked. The spec's bound needed no amendment; the derivation is in the item 5a review-fix notes |
-| 5a | agent code review | L1 (low) the work-bound `capture_steps` assertion is tautological (`lib.rs` ~2394) | Fixed in `7c9d8b6`: `nexdb-bench/tests/capture_bound.rs` counts the capture's allocations inside the commit section (`set_capture_probe`, `stats_alloc`): equal at 20 rows and at a 20 000-row segment with a 20 000-entry delta and a large D (20 allocations, 3 164 B); must-fail checked (a segment clone in `persist_root`: 163 allocations) |
+| 5a | agent code review | L1 (low) the work-bound `capture_steps` assertion is tautological (`lib.rs` ~2394) | Fixed in `7c9d8b6`: `rizzdb-bench/tests/capture_bound.rs` counts the capture's allocations inside the commit section (`set_capture_probe`, `stats_alloc`): equal at 20 rows and at a 20 000-row segment with a 20 000-entry delta and a large D (20 allocations, 3 164 B); must-fail checked (a segment clone in `persist_root`: 163 allocations) |
 | 5a | agent code review | L2 (low) `persist_root()` built inside the commit section for every attached representation even when the decision is Raise/Keep (`lib.rs` ~2355) | Fixed in `7c9d8b6`: decide first (`SyncWriter::persists`), root only for `Write`; a keep allocates two fewer (`capture_bound.rs`, must-fail checked with the 5a order) |
 | 5a | agent code review | L4 (low) a `RepPersist`/manifest mismatch in `derived_entry` makes every later checkpoint fail with `CheckpointCorrupted`, the WAL grows unbounded (`lib.rs` ~2739–2750) | Fixed in `7c9d8b6`: `debug_assert!`; release installs kind 4 and clears `RepPersist` (the next attached capture writes; a `Write` now is impossible without the root at `C`, decided by agent judgment); negative unit tests for `derived_entry` and `check_derived_file` (stale same-kind file of a failed attempt, other kind, other length) and the fallback in both profiles (must-fail checked in release) |
 | 5a | agent code review | L6 (low) a database without LSM tables has no checkpoint task, so Kept entries hold the WAL until a manual checkpoint; not stated | Spec line added under "Retention bound" (docs commit "Phase 14 item 5a reviewed"). Not changed, decided by agent judgment (delegated 2026-11-02): such a database never had automatic checkpoints and its full-state tables hold the WAL too, so a task spawned for representations alone would not bound it |
 | 5a | agent code review (carried into item 6) | M1 (medium) `set_last_mutation` runs after `EngineInner::from_parts` while `start_storage` may already run, so a capture could read `last_mut = 0` and raise a stale file once loaded writers attach with `replay_from = R` (`recovery.rs` ~388–405) | Verified: latent, not reachable (whenever replay applied anything the re-persist puts every loaded entry at `visible_ts`, so a raise on `last_mut = 0` is correct; without replay every value is 0). Fixed in `70f9d39` anyway: the replayed map goes into `from_parts` and is set while the store is built, `start_storage` after it, before any `RepPersist` is set; `Store::set_last_mutation` is a `fetch_max`; tests `a_tail_mutation_is_written_in_both_rule_a_orders` and `last_mutation_after_recovery_without_a_tail` (must-fail checked) |
 | 5a | agent code review (carried into item 6) | L3 (low) no test of a mutation in the WAL tail, a reopen, and the next checkpoint writing (not raising), in both LSM rule-A orders | Fixed in `70f9d39`: `a_tail_mutation_is_written_in_both_rule_a_orders` (table held below the representations, and representations kept below the table; the re-persist writes, a commit to another table raises, one to the table writes; exit 4d), must-fail checked |
-| 3 | agent code review (carried into item 6) | L3 (low) missing tests: a mixed record (validated for one table, derived-only for another's representation), a `StopBefore` recovery with kind 5 entries, per-writer filtering with two components on one table at different points; the vacuous `derived_loaded.is_empty()` in `nexdb-log/tests/recovery_v2.rs` ~1324 | Fixed in `70f9d39`: the mixed record in the `nexdb-log` routing test and the engine matrix (index content), `stop_before_with_persisted_derived_entries`, `two_components_on_one_table_skip_what_their_files_hold` (filter observed through injected panics below and above each point; must-fail checked); the full-state test checks `components`, `min_replay_from` and `replayed` |
+| 3 | agent code review (carried into item 6) | L3 (low) missing tests: a mixed record (validated for one table, derived-only for another's representation), a `StopBefore` recovery with kind 5 entries, per-writer filtering with two components on one table at different points; the vacuous `derived_loaded.is_empty()` in `rizzdb-log/tests/recovery_v2.rs` ~1324 | Fixed in `70f9d39`: the mixed record in the `rizzdb-log` routing test and the engine matrix (index content), `stop_before_with_persisted_derived_entries`, `two_components_on_one_table_skip_what_their_files_hold` (filter observed through injected panics below and above each point; must-fail checked); the full-state test checks `components`, `min_replay_from` and `replayed` |
 | 5b | agent code review | M1 (medium) a stalled committer's help checkpoint (`storage.rs` ~734–755 → `try_checkpoint` → `checkpoint_holding_run` → the representation write loop) writes representation files inside `commit()` (0.3–0.6 s per 1 M-row projection); with an executor the checkpoint task names frozen runs only after every representation file is written | Verified. Fixed in `4f02b38` as decided by the main session (agent judgment, delegated 2026-11-02): help checkpoints never write representation files (`Write` → `Keep` for a persisted entry of the current epoch, else `RebuildRequired`; the next regular checkpoint writes); tests `a_help_checkpoint_writes_no_representation_file` (two shapes, must-fail checked) and `a_help_checkpoint_never_writes`. The checkpoint task's install is not split from the writes: one manifest per capture is the 13a/Phase 14 protocol, a split is a design change; item 7's latency run measures it with the L1 projection. Spec ("Checkpoint decisions", item 5b review-fix notes) and ADR 0014 amendment note updated |
 | 5b | agent code review | L1 (low) a panic mid-write orphans the attempt's files until restart (`write_and_install` retires `files.created()` only on `Err`) | Verified. Fixed in `4f02b38`: drop guard `Attempt` retires them unless the install completed; test `a_panicking_checkpoint_retires_the_files_it_created`, must-fail checked |
 | 5b | agent code review | L2 (low) the 5a L4 release fallback is silent (`lib.rs` ~2777–2790) | Fixed in `4f02b38`: `CheckpointStats::derived_mismatches`, asserted 0 in the content-equality tests, the `CheckpointStats` test and the crash loop; 1 in the release fallback test |
-| 5b | agent code review | L3 (low) `representation_bytes` double-counts index strings (`ValueCodes::string_bytes` and `value_heap` in `IndexRoot::heap_bytes`, one `Arc<str>`); strings shared with table rows are counted | Verified (1.110 of the allocator for a unique Text index at 100 000 rows). Fixed in `4f02b38`: `IndexRoot::heap_bytes` counts no strings (1.069); strings shared with resident rows documented as an upper bound; `nexdb-memory rep-bytes` gains the high-cardinality Text index |
+| 5b | agent code review | L3 (low) `representation_bytes` double-counts index strings (`ValueCodes::string_bytes` and `value_heap` in `IndexRoot::heap_bytes`, one `Arc<str>`); strings shared with table rows are counted | Verified (1.110 of the allocator for a unique Text index at 100 000 rows). Fixed in `4f02b38`: `IndexRoot::heap_bytes` counts no strings (1.069); strings shared with resident rows documented as an upper bound; `rizzdb-memory rep-bytes` gains the high-cardinality Text index |
 | 5b | agent code review | L4 (low) `check_derived_files` cannot catch an index root taken after `C` when only updates race; unused `seen` (`testing.rs` ~690–750) | Fixed in `4f02b38`: `check_derived_files_with` + `ShadowValidator::mutated_in` require a committed version in `(lower, written_at]` for every row of D, used by the checkpoint and `CheckpointStats` tests; `seen` removed; sanity must-fail checked |
 | 5b | agent code review | L5 (low) the maintenance pin is held for the whole representation write, delaying GC, prune and compaction horizons | Documented in `4f02b38`'s docs commit (spec, "Checkpoint decisions", Write); no commit waits for it |
 | 5b | agent code review | L6 (low) the segment writer's buffer is not reported to `max_buffered` (`persist.rs` ~216) | Fixed in `4f02b38`: `SegmentWriteStats::max_buffered` and `write_index_file_buffered` go to `note_buffered`; asserted ≥ 1 MiB, must-fail checked |
@@ -2145,7 +2145,7 @@ README has no P1 milestone to tick; the P1 plan's Phase 14 section records the c
 | 7 | agent code review | L4 (low) item 7's work-item row named no commits | Fixed: `eb1c276`, `b53ba67` |
 | 7 | agent code review | L5 (low) an unneeded `clippy::cast_precision_loss` allow (`crash.rs`) | Fixed: removed |
 | 7 | agent code review | L6 (low) the verification's index pass holds a value's row ids twice and its key column (≈ 35 MiB for `ver = 1`), beyond the spec's one-range estimate | Not changed, decided by agent judgment (delegated 2026-11-13): measured verification maximum 55.0 MiB against the 72 MiB estimate and the 160 MiB ceiling; the index API has no ranged lookup, and adding one only for the harness is out of scope; recorded here so item 9's runs read the verification figure with it |
-| 8 | agent code review | L1 (low) criterion 5's forbidden reasons and the durable manifest's persisted entries were copied into four test files (`crash.rs`, `persisted_crash.rs`, `process_kill.rs`, `recovery_v2.rs`) | Fixed (commit "item 8 review fixes"): `nexdb_txn::testing::CONTENT_FALLBACKS`, `content_fallbacks(report)` and `persisted_derived(vfs)`, used by all four |
+| 8 | agent code review | L1 (low) criterion 5's forbidden reasons and the durable manifest's persisted entries were copied into four test files (`crash.rs`, `persisted_crash.rs`, `process_kill.rs`, `recovery_v2.rs`) | Fixed (commit "item 8 review fixes"): `rizzdb_txn::testing::CONTENT_FALLBACKS`, `content_fallbacks(report)` and `persisted_derived(vfs)`, used by all four |
 | 8 | agent code review | L2 (low) the campaign never reached the `A + 1` path (`with_in_flight` 0 on seeds 1–10) | Not changed, decided by agent judgment (delegated 2026-11-13): criterion 5 asks for 20/20 per seed, not for both outcomes; the `A + 1` path with an LSM table and persisted representations is covered by the CI seed 332 (`crash_loop_recovers_every_time_with_lsm`, asserting `with_in_flight ≥ 1` and `recoveries_loading ≥ 1`) and deterministically by `checkpoint.rs`'s WAL-interleaving crash test; recorded in the notes |
 | 8 | agent code review | L3 (low) `derived_files_checked`'s doc named only checkpoints and re-persists | Fixed: "after every checkpoint and every recovery" |
 | 8 | agent code review | L4 (low) `check_derived` copies the simulated file system again after `durable_holds` did | Not changed, decided by agent judgment (delegated 2026-11-13): one extra copy per checkpoint and recovery (≤ 41 per seed), the campaign runs 49–78 s per seed; sharing the copy would couple the two checks' halt-budget handling |

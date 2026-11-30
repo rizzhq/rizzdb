@@ -52,7 +52,7 @@ Exit criteria:
 
 ## Scope
 
-**In scope:** new crate `nexdb-log` with `Vfs`, `StdVfs`, `SimVfs`, record types and codec,
+**In scope:** new crate `rizzdb-log` with `Vfs`, `StdVfs`, `SimVfs`, record types and codec,
 WAL writer and reader, durable state, checkpoints, manifests, bootstrap, recovery and orphan
 cleanup; the `Durable` facade that later phases build on; two read-only accessors on the
 Phase 0 model; the crash-recovery test harness.
@@ -65,12 +65,12 @@ called explicitly); the `Executor` trait (Phase 2).
 ## References studied
 
 - `refs/leveldb/doc/log_format.md`, `refs/leveldb/db/log_reader.cc`: CRC over type and data,
-  zero-filled trailers skipped. NexDB uses one frame per record (no 32 KB block fragmentation),
+  zero-filled trailers skipped. RizzDB uses one frame per record (no 32 KB block fragmentation),
   because records are bounded at 16 MiB and simplicity matters more than block alignment.
 - `refs/leveldb/db/version_set.cc`, `db_impl.cc` (`RemoveObsoleteFiles`): manifest as the
   single list of live files; obsolete files deleted only after the new manifest is durable.
 - `refs/sqlite/src/wal.c`: a per-file header and salt values reject frames left over from an
-  earlier generation of the file. NexDB never reuses a segment file, but each segment has a
+  earlier generation of the file. RizzDB never reuses a segment file, but each segment has a
   header with its `first_commit_ts`, checked against the file name.
 - `refs/sqlite/src/test_vfs.c`, `refs/tigerbeetle/src/testing/storage.zig`: fault-injecting
   storage; TigerBeetle's per-sector fault model informed `SimVfs` crash behavior.
@@ -82,7 +82,7 @@ called explicitly); the `Executor` trait (Phase 2).
 ### Crate layout
 
 ```text
-crates/nexdb-log/src/
+crates/rizzdb-log/src/
 ├── lib.rs          # re-exports, Durable facade
 ├── vfs.rs          # Vfs, VfsFile traits; StdVfs
 ├── sim.rs          # SimVfs (public: later phases' tests use it)
@@ -94,9 +94,9 @@ crates/nexdb-log/src/
 └── recovery.rs     # recovery and orphan cleanup
 ```
 
-Dependencies: `nexdb-core`, `crc32c`, `thiserror`, `rand`, `rand_chacha` (for `SimVfs`).
+Dependencies: `rizzdb-core`, `crc32c`, `thiserror`, `rand`, `rand_chacha` (for `SimVfs`).
 
-### Errors (added to `nexdb_core::Error`)
+### Errors (added to `rizzdb_core::Error`)
 
 ```rust
 CommitOutcomeUnknown,                  // WAL write or fsync failed; the commit may or may not be durable
@@ -425,7 +425,7 @@ pub fn versions_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, T
 
 | Exit criterion | Tests |
 | --- | --- |
-| 1, 3 | **Crash harness** (`crates/nexdb-log/tests/crash.rs`). Per seed: generate a Phase 0 history and execute it on the model. Build the record list: a `CatalogRecord` for `items` at ts 1, then for each `Commit` op that returned `Committed(Some(ts))`, a `CommitRecord` with `txn_id = TxnId(txn + 1)` (the op's transaction number, so aborted and read-only transactions leave gaps) and mutations from `writes_at(ts)`. In half of the seeds a second, always empty table `extra` is created by a `CatalogRecord` inserted at a random durable timestamp `j`; records after it have durable `commit_ts` one higher than the model's and `catalog_version` 2. The harness maps a durable timestamp `d` to the model timestamp `d - [d > j]` (and `d = j` to `j - 1`), and a model `commit_ts` `m` to the durable `m + [m >= j]`. Run on a `SimVfs` with `segment_size` 1 KiB (half the seeds) or 4 KiB, a checkpoint every 1–10 commits (seeded), and a halt at a random step. Halts cover `create`, commits, rollovers, checkpoints and, in cycles after the first, `open` itself. After `crash`, `open` (if the halt was before `create` returned, accept `NotADatabase` followed by `create`, or an empty database). Check: `visible_ts == k` with `last_acknowledged <= k <= last_written`; every table's rows with their (mapped) commit timestamps equal `versions_at(table, model_ts(k))`; the catalog equals the definitions, `created_at` and version given by the catalog records `<= k`; `next_sequence` exceeds every sequence in records `<= k`; `next_txn_id` exceeds every `txn_id` in records `<= k`. Continue from record `k + 1`; 2–3 crash cycles per seed. **Coverage minimums** across 5 000 seeds per `Phase` reported by the probe at the halt (`Create`, `Append`, `Rollover`, `CheckpointWrite`, `ManifestWrite`, `CheckpointCleanup`, `RecoveryRepersist`, `RecoveryCleanup`): initial values set to about 25 % of observed counts and recorded in Implementation notes. |
+| 1, 3 | **Crash harness** (`crates/rizzdb-log/tests/crash.rs`). Per seed: generate a Phase 0 history and execute it on the model. Build the record list: a `CatalogRecord` for `items` at ts 1, then for each `Commit` op that returned `Committed(Some(ts))`, a `CommitRecord` with `txn_id = TxnId(txn + 1)` (the op's transaction number, so aborted and read-only transactions leave gaps) and mutations from `writes_at(ts)`. In half of the seeds a second, always empty table `extra` is created by a `CatalogRecord` inserted at a random durable timestamp `j`; records after it have durable `commit_ts` one higher than the model's and `catalog_version` 2. The harness maps a durable timestamp `d` to the model timestamp `d - [d > j]` (and `d = j` to `j - 1`), and a model `commit_ts` `m` to the durable `m + [m >= j]`. Run on a `SimVfs` with `segment_size` 1 KiB (half the seeds) or 4 KiB, a checkpoint every 1–10 commits (seeded), and a halt at a random step. Halts cover `create`, commits, rollovers, checkpoints and, in cycles after the first, `open` itself. After `crash`, `open` (if the halt was before `create` returned, accept `NotADatabase` followed by `create`, or an empty database). Check: `visible_ts == k` with `last_acknowledged <= k <= last_written`; every table's rows with their (mapped) commit timestamps equal `versions_at(table, model_ts(k))`; the catalog equals the definitions, `created_at` and version given by the catalog records `<= k`; `next_sequence` exceeds every sequence in records `<= k`; `next_txn_id` exceeds every `txn_id` in records `<= k`. Continue from record `k + 1`; 2–3 crash cycles per seed. **Coverage minimums** across 5 000 seeds per `Phase` reported by the probe at the halt (`Create`, `Append`, `Rollover`, `CheckpointWrite`, `ManifestWrite`, `CheckpointCleanup`, `RecoveryRepersist`, `RecoveryCleanup`): initial values set to about 25 % of observed counts and recorded in Implementation notes. |
 | 2 | Fault injection: `fail_writes` or `fail_syncs` enabled for exactly one randomly chosen commit or checkpoint and disabled again before the restart. A failed commit returns `CommitOutcomeUnknown`, later `commit` and `checkpoint` return `Poisoned`; a failed checkpoint returns `Io` and the database stays usable. Then **restart without a crash** (`open` on the same `SimVfs`), commit more records, crash, `open`: the state equals the model after `k - 1` or `k` for a failed commit `k`, plus all records acknowledged after the restart; for a failed checkpoint, the state includes every acknowledged commit. This exercises the re-persist step against lost-but-readable bytes. Unit test: `TransactionTooLarge` writes nothing and does not poison. |
 | 4 | After each successful recovery in the crash harness: `open` again on the same `SimVfs`; state, file names and file contents are unchanged. |
 | 5 | Corruption tests: flip one byte in a frame of a non-last segment that must be replayed → `WalCorrupted`; flip a byte in the last segment before a valid frame → `WalCorrupted`; zero-filled and truncated tails → torn, recovered; remove a middle segment → `WalCorrupted`; corrupt the checkpoint → `CheckpointCorrupted`; a record with a wrong `catalog_version` → `WalCorrupted`; newest manifest torn → previous manifest used, newer files reported and later checkpoints still work; only WAL files with frames, no manifest → `ManifestMissing`; empty directory → `NotADatabase`; bootstrap leftovers → `open` is `NotADatabase`, `create` succeeds. Decoder fuzz property: arbitrary bytes and single-byte mutations of valid encodings never panic. |
@@ -447,7 +447,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Implemented, agent-reviewed | 675cea2 |
+| 1 | `rizzdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Implemented, agent-reviewed | 675cea2 |
 | 2 | Records and codec | Round-trip and determinism proptests; decoder never panics on arbitrary or mutated input | 1 | Implemented, agent-reviewed | da1c9a0 |
 | 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Implemented, agent-reviewed | 093d355 |
 | 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Implemented, agent-reviewed | 5658753 |

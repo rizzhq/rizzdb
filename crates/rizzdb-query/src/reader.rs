@@ -1,0 +1,263 @@
+//! What the query layer reads through (Phase 6 spec, "`Reader` trait"): catalog and the three
+//! access paths of a transaction, each with the transaction's write-set overlay applied.
+
+use rizzdb_core::{
+    Batch, Column, ColumnId, IndexDef, IndexId, KeyRange, Result, Row, RowId, TableDef, TableId,
+    Value, ValueRange,
+};
+
+/// A stream of batches ([`Reader::table_columns`], [`Reader::rows`]).
+pub type Batches<'r> = Box<dyn Iterator<Item = Result<Batch>> + 'r>;
+use rizzdb_txn::Txn;
+
+/// A snapshot to query: a read-write or read-only transaction (one type, ADR 0017).
+pub trait Reader {
+    /// Resolves a table name.
+    fn table_id(&self, name: &str) -> Result<TableId>;
+    /// The table's definition.
+    fn table_def(&self, t: TableId) -> Result<TableDef>;
+    /// The table's indexes.
+    fn indexes_of(&self, t: TableId) -> Vec<IndexDef>;
+    /// All rows, in `RowId` order.
+    fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
+    /// The row with this primary key (one value per key column, ADR 0025).
+    fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
+    /// Rows with key in `range`, in key order.
+    fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
+    /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
+    /// order (`Txn::index_range_keep`). Default: `Unsupported`.
+    fn index_range_keep(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let _ = (range, keep);
+        Err(rizzdb_core::Error::Unsupported {
+            message: format!("this reader has no ordered index {i}"),
+        })
+    }
+    /// Phase 23 item 9: whether ordered index `i` is readable at the snapshot (the planner
+    /// chooses only such indexes). Default: `false`.
+    fn index_readable(&self, i: IndexId) -> bool {
+        let _ = i;
+        false
+    }
+    /// Phase 24: [`rizzdb_txn::Txn::bitmap_scan`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::bitmap_scan`.
+    fn bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        let _ = (s, columns);
+        Err(unsupported("bitmap_scan"))
+    }
+    /// Phase 24: [`Reader::bitmap_scan`] without the re-attach wait. Default: `bitmap_scan`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_bitmap_scan`.
+    fn try_bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        self.bitmap_scan(s, columns)
+    }
+    /// Phase 24: [`rizzdb_txn::Txn::bitmap_estimate`]. Default: `None` (no estimate).
+    fn bitmap_estimate(&self, s: &rizzdb_txn::BitmapScan) -> Option<rizzdb_txn::Estimate> {
+        let _ = s;
+        None
+    }
+    /// Phase 24: [`rizzdb_txn::Txn::facet_counts_filtered`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::facet_counts_filtered`.
+    fn facet_counts_filtered(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<rizzdb_txn::FacetCounts> {
+        let _ = r;
+        Err(unsupported("facet_counts_filtered"))
+    }
+    /// Phase 24: [`Reader::facet_counts_filtered`] without the re-attach wait. Default:
+    /// `facet_counts_filtered`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_facet_counts_filtered`.
+    fn try_facet_counts_filtered(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<rizzdb_txn::FacetCounts> {
+        self.facet_counts_filtered(r)
+    }
+    /// Phase 24: [`rizzdb_txn::Txn::facet_candidates`]. Default: `Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::facet_candidates`.
+    fn facet_candidates(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        let _ = (r, columns);
+        Err(unsupported("facet_candidates"))
+    }
+    /// Phase 24: [`Reader::facet_candidates`] without the re-attach wait (the automatic
+    /// `Fetch` path). Default: `facet_candidates`.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::try_facet_candidates`.
+    fn try_facet_candidates(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.facet_candidates(r, columns)
+    }
+    /// Phase 24: [`rizzdb_txn::Txn::facet_candidates_estimate`]. Default: `None`.
+    fn facet_candidates_estimate(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Option<rizzdb_txn::Estimate> {
+        let _ = r;
+        None
+    }
+    /// Phase 21: the table-columns scan (Phase 15) as a stream of batches in `RowId` order
+    /// (`Txn::table_columns`). Required since Phase 29a removed `scan_table_columns`, the
+    /// collected scan its default returned.
+    ///
+    /// # Errors
+    ///
+    /// As `Txn::table_columns`.
+    fn table_columns<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
+    ) -> Result<Batches<'r>>;
+    /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
+    /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
+    /// [`Reader::scan`] as one batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::scan`].
+    fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        let def = self.table_def(t)?;
+        let rows = self.scan(t)?;
+        Ok(Box::new(std::iter::once(Ok(rows_batch(
+            &def, &rows, columns,
+        )))))
+    }
+}
+
+/// `rows` (in `RowId` order) as a batch of `columns` of `def`, as `Row::slot` reads them.
+pub(crate) fn rows_batch(def: &TableDef, rows: &[(RowId, Row)], columns: &[ColumnId]) -> Batch {
+    let mut out: Vec<Column> = columns
+        .iter()
+        .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
+        .collect();
+    let mut row_ids = Vec::with_capacity(rows.len());
+    for (id, row) in rows {
+        row_ids.push(*id);
+        for (col, c) in out.iter_mut().zip(columns) {
+            col.push(row.slot(def, *c));
+        }
+    }
+    Batch {
+        row_ids,
+        columns: out,
+    }
+}
+
+impl Reader for Txn<'_> {
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        self.table(name)
+    }
+    fn table_def(&self, t: TableId) -> Result<TableDef> {
+        Txn::table_def(self, t)
+    }
+    fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        Txn::indexes_of(self, t)
+    }
+    fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        Txn::scan(self, t)
+    }
+    fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
+        Txn::get_by_pk(self, t, key)
+    }
+    fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        Txn::scan_range(self, t, range)
+    }
+    fn index_range_keep(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &rizzdb_txn::IndexKeep,
+    ) -> Result<Vec<(RowId, Row)>> {
+        Txn::index_range_keep(self, i, range, keep)
+    }
+    fn index_readable(&self, i: IndexId) -> bool {
+        Txn::index_readable(self, i)
+    }
+    fn table_columns<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
+    ) -> Result<Batches<'r>> {
+        Ok(Box::new(Txn::table_columns(self, t, columns, filter)?))
+    }
+    fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        Ok(Box::new(Txn::rows_columns(self, t, columns)?))
+    }
+    fn bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::bitmap_scan(self, s, columns)
+    }
+    fn try_bitmap_scan(&self, s: &rizzdb_txn::BitmapScan, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::try_bitmap_scan(self, s, columns)
+    }
+    fn bitmap_estimate(&self, s: &rizzdb_txn::BitmapScan) -> Option<rizzdb_txn::Estimate> {
+        Txn::bitmap_estimate(self, s)
+    }
+    fn facet_counts_filtered(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<rizzdb_txn::FacetCounts> {
+        Txn::facet_counts_filtered(self, r)
+    }
+    fn try_facet_counts_filtered(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Result<rizzdb_txn::FacetCounts> {
+        Txn::try_facet_counts_filtered(self, r)
+    }
+    fn facet_candidates(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        Txn::facet_candidates(self, r, columns)
+    }
+    fn try_facet_candidates(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        Txn::try_facet_candidates(self, r, columns)
+    }
+    fn facet_candidates_estimate(
+        &self,
+        r: &rizzdb_txn::FacetRequest,
+    ) -> Option<rizzdb_txn::Estimate> {
+        Txn::facet_candidates_estimate(self, r)
+    }
+}
+
+/// The error of a [`Reader`] default for a read the reader does not offer.
+fn unsupported(read: &str) -> rizzdb_core::Error {
+    rizzdb_core::Error::Unsupported {
+        message: format!("this reader has no {read}"),
+    }
+}

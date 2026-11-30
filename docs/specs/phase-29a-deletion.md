@@ -32,7 +32,7 @@ current database does. 29b then moves what is left.
    P2's criteria or the comparison table use builds and runs without `testing`.
 6. **Validated constructors:** `Bands` and `Column` cannot be built or mutated into an invalid
    state from outside their module, **with one confined exception** (contract change of
-   2026-11-26, row 95): the four column decoders of `nexdb-lsm` append through a raw accessor
+   2026-11-26, row 95): the four column decoders of `rizzdb-lsm` append through a raw accessor
    that a lint confines to them, and check the result in debug builds only.
 7. **The production line count goes down, like for like:** measured by a committed script
    whose classification of files is fixed at the phase's first commit.
@@ -42,7 +42,7 @@ current database does. 29b then moves what is left.
 In: the above. Out, with where it goes:
 
 - Crate moves, `EngineInner`, file splits, lints replaced by visibility,
-  `SyncWriter::as_any_mut` (its replacement must fit `nexdb-index`'s dependency direction):
+  `SyncWriter::as_any_mut` (its replacement must fit `rizzdb-index`'s dependency direction):
   Phase 29b.
 - Format constants of run files and index files; `ManifestV2`'s name; the `Option<FileRef>`
   in manifest entries; `REP_RETIRED_PROJECTION` (three lines that keep a `rep = 1` entry
@@ -186,37 +186,37 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
 
 - **Loom.** A crate's dev-dependency on itself makes cargo build its plain library under
   `--cfg loom` too, so `loom` becomes a `[target.'cfg(loom)'.dependencies]` entry of
-  `nexdb-txn` (as `nexdb-lsm` has it), and the loom command must pass, warning-free, after
+  `rizzdb-txn` (as `rizzdb-lsm` has it), and the loom command must pass, warning-free, after
   each of items 7 and 8 (contract clarification of 2026-11-26, from the 29b spec's review).
-- **Features:** `nexdb-log/testing`; `nexdb-lsm/testing`; `nexdb-txn/testing` (enables both);
-  `nexdb-query/testing` (enables `nexdb-txn/testing`). Items are gated with
+- **Features:** `rizzdb-log/testing`; `rizzdb-lsm/testing`; `rizzdb-txn/testing` (enables both);
+  `rizzdb-query/testing` (enables `rizzdb-txn/testing`). Items are gated with
   `#[cfg(feature = "testing")]` only, never `cfg(any(test, …))`; each crate gets the feature
   for all its own tests through a dev-dependency on itself with the feature, and other crates'
   tests through their dev-dependencies.
 - **Rule:** no public *function* signature differs by feature; struct fields may. A struct
   with a gated field is built outside its crate with `..Default::default()` (the no-feature
-  build enforces it for `nexdb-bench`).
+  build enforces it for `rizzdb-bench`).
 
 **What is a hook, and what is not:**
 
 | Stays in production builds | Behind `testing` |
 | --- | --- |
-| `SimVfs` and `CheckedVfs` (an in-memory VFS and the commit-section I/O check; measurements and the doctest use `SimVfs`) | `nexdb-log`: `mod testing` (both files), `DurableState` (`state.rs`), `recovery::FullStateTarget`, `PhaseProbe` and the field `DurableConfig.phase_probe` |
-| `TableProbe`'s read-only statistics (`key_count`, `version_count`, `changed_after`, `key_changed_after`) and the engine's `lsm_*` methods that read statistics or run maintenance by hand (`lsm_stats`, `lsm_cache_stats`, the status, run and histogram readers, `lsm_flush`, `lsm_freeze`, `lsm_drain_level0`, `lsm_compact_all` and the compaction steps they call): until Phase 30b the embedder drives maintenance with them | `nexdb-txn`: `TestHooks` and `EngineConfig.test`; `mod testing`; `AppendOnlyColumnar` (`columnar.rs`) and its branches in `open.rs` and `ddl.rs`; `RefAuthority::with_apply_checks`; every hook and probe field and its setter, on `EngineInner` (`checkpoint_hook`, `build_hook`, `create_index_hook`, `backup_hook`, `capture_probe`/`set_capture_probe`), on `LsmAuthority` (`install_hook`, `flush_hook`) and on the index (`prune_hook`); the oracle-only `latest`, `sink_calls` and `SinkCalls`; `check_bitmap_index_fresh`; `create_ordered_index_empty`, its `empty` branch in the create path and `ApplySink::sequence_allocated`; the merge-all oracle (`merge_all.rs`, `MERGE_ALL`, `with_merge_all_scan`); `INJECT` and `inject_*`; the call sites that take `testing` types (`ReadFaults::wrap` in `open.rs`, `FacetCaptureHook` in `facets.rs`) as `cfg` blocks |
-| `Txn`'s debug-build cross-check on `TableProbe` | `nexdb-lsm`: `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/`rows_materialized` |
-| `capture_scan_stats` and `FETCHED` (the production trace) | `nexdb-query`: `GROUP_KEY_VALUES`, `KERNEL_ROWS` and their readers |
+| `SimVfs` and `CheckedVfs` (an in-memory VFS and the commit-section I/O check; measurements and the doctest use `SimVfs`) | `rizzdb-log`: `mod testing` (both files), `DurableState` (`state.rs`), `recovery::FullStateTarget`, `PhaseProbe` and the field `DurableConfig.phase_probe` |
+| `TableProbe`'s read-only statistics (`key_count`, `version_count`, `changed_after`, `key_changed_after`) and the engine's `lsm_*` methods that read statistics or run maintenance by hand (`lsm_stats`, `lsm_cache_stats`, the status, run and histogram readers, `lsm_flush`, `lsm_freeze`, `lsm_drain_level0`, `lsm_compact_all` and the compaction steps they call): until Phase 30b the embedder drives maintenance with them | `rizzdb-txn`: `TestHooks` and `EngineConfig.test`; `mod testing`; `AppendOnlyColumnar` (`columnar.rs`) and its branches in `open.rs` and `ddl.rs`; `RefAuthority::with_apply_checks`; every hook and probe field and its setter, on `EngineInner` (`checkpoint_hook`, `build_hook`, `create_index_hook`, `backup_hook`, `capture_probe`/`set_capture_probe`), on `LsmAuthority` (`install_hook`, `flush_hook`) and on the index (`prune_hook`); the oracle-only `latest`, `sink_calls` and `SinkCalls`; `check_bitmap_index_fresh`; `create_ordered_index_empty`, its `empty` branch in the create path and `ApplySink::sequence_allocated`; the merge-all oracle (`merge_all.rs`, `MERGE_ALL`, `with_merge_all_scan`); `INJECT` and `inject_*`; the call sites that take `testing` types (`ReadFaults::wrap` in `open.rs`, `FacetCaptureHook` in `facets.rs`) as `cfg` blocks |
+| `Txn`'s debug-build cross-check on `TableProbe` | `rizzdb-lsm`: `FETCH_SEARCH`/`set_fetch_search`, `ROWS_MATERIALIZED`/`rows_materialized` |
+| `capture_scan_stats` and `FETCHED` (the production trace) | `rizzdb-query`: `GROUP_KEY_VALUES`, `KERNEL_ROWS` and their readers |
 
 - Any other public item or field the implementer finds that exists only for tests, and any
   item that fits neither column's description, is listed in the log and classified by the
   coordinator before it is gated.
 - **Reads of `config.test.*`** go through `pub` accessors on `EngineConfig` (it is read in
-  `open.rs` before an engine exists, and `nexdb-memory` reads the work batch) that return the
+  `open.rs` before an engine exists, and `rizzdb-memory` reads the work batch) that return the
   production default without the feature.
 - **No promotion.** No `TestHooks` field becomes public configuration: `work_batch` is ADR
   0019's work bound and `load_representations` is destructive. A measurement that set one
   uses the default without the feature (next section).
-- **Environment switches.** `NEXDB_STORAGE` and `NEXDB_LSM_TINY` are read only with the
-  feature, in `nexdb-txn` as today (`nexdb-lsm` only documents the effect). Today they are
+- **Environment switches.** `RIZZDB_STORAGE` and `RIZZDB_LSM_TINY` are read only with the
+  feature, in `rizzdb-txn` as today (`rizzdb-lsm` only documents the effect). Today they are
   read in debug builds only; after this, release builds *with the feature* (tests, the
   `verify` bench binary, the crash campaign) honour them too, and a build without it never
   does. The bench header prints the effective storage and LSM settings.
@@ -227,17 +227,17 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
   `pub mod testing` or `pub struct TestHooks` line under `crates/*/src` follows a
   `cfg(feature = "testing")`. Full tier: the documentation builds warning-free both without
   features (today's command) and with `--all-features`; intra-doc links from production docs
-  to gated items are reworded. `nexdb_txn::BUILT_WITH_TESTING: bool` exposes the fact.
+  to gated items are reworded. `rizzdb_txn::BUILT_WITH_TESTING: bool` exposes the fact.
   `AGENTS.md`, the process document and `ci.yml` change with the commands.
 
 ### Benchmarks and harnesses (criterion 5)
 
-`nexdb-bench` gets a feature `verify` (off by default; enables `nexdb-txn/testing` and
-`nexdb-query/testing`) and a dev-dependency on itself with it, so its tests always have it.
+`rizzdb-bench` gets a feature `verify` (off by default; enables `rizzdb-txn/testing` and
+`rizzdb-query/testing`) and a dev-dependency on itself with it, so its tests always have it.
 
 | Without `verify` (measurement build) | Only with `verify` |
 | --- | --- |
-| `eshop`, `eshop-analytics`, `lsm-reads`, `backup`, `facet-sel`, `facet-plan`, `column-scan`, `new-values`, `help-tail`, `manifest-install`, `nexdb-memory larger-than-memory` (clean today); `latency`, `commit-disk`, `v2`, `v3` and `nexdb-memory`'s default mode **without their shadow validator**; `recovery`'s loaded arm | `correctness`, `crash`; `scan-costs` (reports the gated kernel counters); `drop-column` (its result check reads runs through `testing`); `recovery`'s rebuilt arm and its ratio; the shadow validator of the subcommands on the left; `nexdb-memory`'s self-tests that need a hook |
+| `eshop`, `eshop-analytics`, `lsm-reads`, `backup`, `facet-sel`, `facet-plan`, `column-scan`, `new-values`, `help-tail`, `manifest-install`, `rizzdb-memory larger-than-memory` (clean today); `latency`, `commit-disk`, `v2`, `v3` and `rizzdb-memory`'s default mode **without their shadow validator**; `recovery`'s loaded arm | `correctness`, `crash`; `scan-costs` (reports the gated kernel counters); `drop-column` (its result check reads runs through `testing`); `recovery`'s rebuilt arm and its ratio; the shadow validator of the subcommands on the left; `rizzdb-memory`'s self-tests that need a hook |
 
 - **The shadow validator is not free.** `ShadowValidator::attach` subscribes inside the commit
   section, so `latency` and `commit-disk` in the plain build measure a lighter commit path
@@ -260,7 +260,7 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
   separate target directories and gets a second binary variable: the plain binary for every
   timed step, the `verify` binary for `correctness` and for `recovery`'s ratio; the `--copy`
   flag goes. No other edit (Phase 30b reworks the script).
-- `scripts/check-bench-plain.sh` builds `-p nexdb-bench` without features and runs every
+- `scripts/check-bench-plain.sh` builds `-p rizzdb-bench` without features and runs every
   left-column command that `suite_p2` uses at the smallest scale, failing unless each exits 0
   and prints `testing: off`. It joins the full tier.
 
@@ -293,7 +293,7 @@ Kept, with the reason in the log: `SyncWriter`, `SyncBuild`, `HasLower`, `Queued
   1.11–1.16) and a raw accessor with an explicit check on return (Q3 1.036 in one set, inside
   its control's spread but above the rule). **What is implemented:** private fields;
   `new` and `typed` check in every build; readers use `data()`, `validity()`, `into_parts()`;
-  the four decoders of `nexdb-lsm/src/encoding.rs` take `raw_parts_mut()` (two plain `&mut`)
+  the four decoders of `rizzdb-lsm/src/encoding.rs` take `raw_parts_mut()` (two plain `&mut`)
   and call `debug_assert_parts()` on every return path, so their release code is what it was
   and every debug build, hence every test, checks each decoded column; a lint with a fixture
   allows `raw_parts_mut` only in `batch.rs` and `encoding.rs` (1.013–1.025 in both sets).
@@ -306,8 +306,8 @@ comment-only, in three classes fixed by rules and a path list in the script: **t
 reachable only through a `mod` under `cfg(test)` or `cfg(loom)`, listed by path; inline test
 modules, detected as a column-0 `#[cfg(…test…)]` attribute followed by `mod name {` through
 the next column-0 `}`; `tests/` directories), **support** (the files this phase gates behind `testing`, listed by
-path at item 1: `nexdb-log/src/testing.rs`, `testing/full_state.rs`, `state.rs`,
-`nexdb-txn/src/testing.rs`, `columnar.rs`, `lsm/colscan/merge_all.rs`) and **production**
+path at item 1: `rizzdb-log/src/testing.rs`, `testing/full_state.rs`, `state.rs`,
+`rizzdb-txn/src/testing.rs`, `columnar.rs`, `lsm/colscan/merge_all.rs`) and **production**
 (the rest). The baseline at item 1 uses the same list, so gating a file moves nothing between
 classes. The criterion is on the production class; the log reports all three after each item.
 
@@ -343,9 +343,9 @@ lines are net (negative = removed).
 | 4 | Export vestiges; ADR 0038, 0040 amendments | Criterion 2 | −80 / −100 | — | Reviewed | `1cbb8ea` |
 | 5 | `Chunk.shadows`, `Representation`, `Reader` methods, `ApplySink` docs | Criterion 2 | −140 / −60 | — | Reviewed | `9867e73`, `c3d01f8`, `0b35803` |
 | 6 | `TableStorage`, `LsmProbe` retired; ADR 0024 amendment | Criterion 3 | −120 / 0 | — | Reviewed | `503c3b3` |
-| 7 | `testing` feature in `nexdb-log` and `nexdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Reviewed | `ed11e90` |
-| 8 | `testing` feature in `nexdb-txn` and `nexdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Reviewed | `5f13872`, `4774706` |
-| 9 | `nexdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Reviewed | `dd21a4d` |
+| 7 | `testing` feature in `rizzdb-log` and `rizzdb-lsm` | Criterion 4 for those crates | +40 / 0 | 3 | Reviewed | `ed11e90` |
+| 8 | `testing` feature in `rizzdb-txn` and `rizzdb-query`; env switches; the checks and lints | Criterion 4 | +250 / +30 | 6, 7 | Reviewed | `5f13872`, `4774706` |
+| 9 | `rizzdb-bench` `verify` feature; `gce-startup.sh`; `crash-campaign.sh` | Criterion 5 | +120 / 0 | 8 | Reviewed | `dd21a4d` |
 | 10 | `Bands::from_decoded`; `Column` private fields (about 90 access sites) | Criterion 6 | +150 / +80 | — | Reviewed | `b3699c1`, `49866aa`, `625b9cf` |
 
 Review batches: items 2–3 at `ultra` (an on-disk format trust boundary; run as `max`, row

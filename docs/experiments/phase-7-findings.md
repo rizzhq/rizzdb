@@ -49,7 +49,7 @@ hashes it. The typed kernels never see the segment's encoded columns.
   path takes 226 ms at 0 % delta; the row path, which clones `Arc`-backed rows without
   decoding, takes 152 ms. The delta fraction barely matters (0.67× at 0 %, 0.63× at 20 %), so
   the cost is in the fixed per-row work.
-- `nexdb-column` exposes only `Segment::value(column, i) -> Value`; there is no access to
+- `rizzdb-column` exposes only `Segment::value(column, i) -> Value`; there is no access to
   dictionary codes or typed blocks, so even the micro-measurement materializes a `Value` per
   cell. 75 ms is a lower bound for the current API, not for the representation.
 

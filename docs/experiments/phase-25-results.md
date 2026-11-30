@@ -65,7 +65,7 @@ precondition holds and item B1 may start.
 
 ### Analytics at 10 M lines (exit 3)
 
-`eshop-analytics --lines 10000000` with the DuckDB side in the same run. NexDB warm is the
+`eshop-analytics --lines 10000000` with the DuckDB side in the same run. RizzDB warm is the
 median of 5 warm runs; DuckDB warm is the median of its three rounds. DuckDB prints run times
 in whole milliseconds. Each ratio is taken within one run.
 
@@ -78,7 +78,7 @@ in whole milliseconds. Each ratio is taken within one run.
 - **Against A10's lines.** Q2 at 2.73 × is above the 2.6 × lever line and below the 2.8 ×
   escalation line. **Q3 at 3.02 × is above the 2.8 × escalation line and above the 3 × gate.**
   Locally, row 32(b) settled both lines after A10b: Q2 2.66 ×, Q3 2.34 × against DuckDB measured
-  the same day. So no escalation was due before `p25-post-1`. On GCP, NexDB's Q2 is 98 ms
+  the same day. So no escalation was due before `p25-post-1`. On GCP, RizzDB's Q2 is 98 ms
   (local 89 ms) and Q3 is 100 ms (local 76 ms), while DuckDB's Q2 and Q3 are 36 and 33 ms
   (local 33.4 and 32.4 ms). Q3 loses most against its local figure; its counters equal the
   local ones.
@@ -279,8 +279,8 @@ All are within 1.15 ×. `p25-post-5` is within 0.963–1.132 × (the largest is 
   14, row 30): RLE (A8) with its goldens and tests, moved to P3;
   `dict_select_evaluates_each_entry_once` (A7's per-entry DICT `select`); and A9's typed
   MIN/MAX with the Fx-map fallback.
-- **Exit 7 (correctness):** the full DoD with loom, `NEXDB_LSM_TINY` and the
-  `NEXDB_STORAGE=column` run passed at every item. The last run was at `944890d` (1 281 passed,
+- **Exit 7 (correctness):** the full DoD with loom, `RIZZDB_LSM_TINY` and the
+  `RIZZDB_STORAGE=column` run passed at every item. The last run was at `944890d` (1 281 passed,
   1 skipped). The crash campaigns (`release-checked`) were 1 200 runs after A6b (`65e85d5`), and
   300 runs at A10 (`6f1828a`), A10b (`3b86118`) and A10c (`95efd95`), plus 100 after A10b's
   review fix. None failed.
@@ -294,7 +294,7 @@ Reported only; Phase 27 gates it with three runs (decision 7).
   EMFILE under the VM's soft open-files limit of 1 024 (row 33(d)). No query ran.
 - **`p25-analytics-50m-2`** (`1840cde`, `ulimit_n` 1 048 576 in `host.txt`): ok.
 
-| Query | NexDB warm / cold | DuckDB 1 thread warm / cold | DuckDB 4 threads warm / cold | Warm ÷ DuckDB 1 / 4 threads | Cold ÷ DuckDB 1 / 4 threads |
+| Query | RizzDB warm / cold | DuckDB 1 thread warm / cold | DuckDB 4 threads warm / cold | Warm ÷ DuckDB 1 / 4 threads | Cold ÷ DuckDB 1 / 4 threads |
 | --- | --- | --- | --- | --- | --- |
 | Q1 | 299.6 / 666.3 ms | 49 / 426 ms | 25 / 303 ms | 6.11 / 11.98 × | 1.56 / 2.20 × |
 | Q2 | 499.4 / 837.6 ms | 176 / 260 ms | 82 / 107 ms | 2.84 / 6.09 × | 3.22 / 7.83 × |
@@ -316,4 +316,4 @@ Reported only; Phase 27 gates it with three runs (decision 7).
 
 Item B6's results (`p25b-post-1..3` at `3ae6c65` against `p25-post-1..3`, decision 15) are in
 [phase-25b-results.md](phase-25b-results.md). Every no-regression gate of exit 13 is met. Q3
-stays above criterion 4's 3 × DuckDB (3.14 ×; NexDB's own Q3 1.014 ×), as in Part A.
+stays above criterion 4's 3 × DuckDB (3.14 ×; RizzDB's own Q3 1.014 ×), as in Part A.

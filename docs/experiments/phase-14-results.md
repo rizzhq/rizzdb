@@ -22,7 +22,7 @@ timed runs. Release profile.
 
 ## Criterion 3: recovery loads representations
 
-`nexdb-experiment recovery --storage lsm --rows 1000000 --runs 3` (seeds 1–3): the L1 table
+`rizzdb-experiment recovery --storage lsm --rows 1000000 --runs 3` (seeds 1–3): the L1 table
 with its projection `(id, category, value)` and index on `category`, closed after
 `checkpoint_flushing()`, opened twice from the same durable state.
 
@@ -39,7 +39,7 @@ ordered-scan path in 0.88 s (≈ 9 µs per row); load 126 ms (9.21 MB); loaded 1
 
 ## Criterion 6: data 4× the memory budget with a projection and an index
 
-`nexdb-memory larger-than-memory --budget-mib 64 --seconds 300 --representations --seed S`:
+`rizzdb-memory larger-than-memory --budget-mib 64 --seconds 300 --representations --seed S`:
 1 186 000 rows (268.7 MB live encoded), the projection `big_p (k, ver)` and the index
 `big_ver (ver)` built after the load, then 300 s at 2 000 commits/s with three readers.
 
@@ -57,7 +57,7 @@ of the workload and every row of the verification matched the digest.
 
 ## Criterion 7: write amplification with persisted representations
 
-`nexdb-experiment latency --seconds 600 --storage lsm --l0-phase K` (the L1 workload, 977
+`rizzdb-experiment latency --seconds 600 --storage lsm --l0-phase K` (the L1 workload, 977
 commits/s, 10-s harness checkpoints):
 
 | K | WAL / logical | (WAL + files + manifests) / logical | Debt-inclusive | × WAL-only | Representation files, window (segment + index) | With the debt step |
@@ -72,7 +72,7 @@ the debt step, as estimated (`F_p` ≈ 7 MB, `F_i` ≈ 2 MB).
 
 ## Criterion 8: lock holds and latency
 
-`nexdb-experiment latency --seconds 60 --storage lsm`, three runs:
+`rizzdb-experiment latency --seconds 60 --storage lsm`, three runs:
 
 | Run | Single-row `commit()` p50 / p99 / p99.9 | p99.9 hold: Store / Authority / Projection / Index / Registry / Subscription / Lsm | `Commit` p99.9 |
 | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ Holds are log2 bucket upper bounds. `Commit` is excluded by the criterion (as in
 
 ## Criterion 9: correctness run
 
-`nexdb-experiment correctness --seconds 600` (1 M rows, LSM tables, thread executor, 2 000
+`rizzdb-experiment correctness --seconds 600` (1 M rows, LSM tables, thread executor, 2 000
 commits/s): setup 18.1 s, run 605 s, 769 shadow-oracle observations, **0 divergences**, no
-maintenance panic. The full definition of done and `NEXDB_LSM_TINY=1` passed at `01029be`
+maintenance panic. The full definition of done and `RIZZDB_LSM_TINY=1` passed at `01029be`
 (780/780 tests each).

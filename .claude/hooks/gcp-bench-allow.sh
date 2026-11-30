@@ -1,6 +1,6 @@
 #!/bin/bash
 # PreToolUse hook (matcher mcp__.*__gcp_run_gcloud_command: the server prefix differs between
-# sessions, e.g. a UUID instead of "Jakub"): approve gcloud MCP calls scoped to the NexDB measurement project only
+# sessions, e.g. a UUID instead of "Jakub"): approve gcloud MCP calls scoped to the RizzDB measurement project only
 # (docs/bench-gcp.md). Anything else -- another project, no --project, deletes, IAM or
 # project-level commands -- falls through to the normal permission prompt.
 # The connector's own tool permission (claude.ai/customize/connectors) is set to "always allow";
@@ -8,7 +8,7 @@
 # permission prompt ("ask").
 ask() {
   jq -n --arg r "$1" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "ask",
-    permissionDecisionReason: ("outside the NexDB bench scope: " + $r)}}'
+    permissionDecisionReason: ("outside the RizzDB bench scope: " + $r)}}'
   exit 0
 }
 input=$(cat)

@@ -289,145 +289,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "nexdb-base"
-version = "0.0.0"
-dependencies = [
- "loom",
- "nexdb-core",
- "nexdb-log",
-]
-
-[[package]]
-name = "nexdb-bench"
-version = "0.0.0"
-dependencies = [
- "nexdb-bench",
- "nexdb-core",
- "nexdb-log",
- "nexdb-lsm",
- "nexdb-model",
- "nexdb-query",
- "nexdb-txn",
- "rand 0.9.5",
- "rand_chacha",
- "serde_json",
- "stats_alloc",
-]
-
-[[package]]
-name = "nexdb-core"
-version = "0.0.0"
-dependencies = [
- "nexdb-seed",
- "proptest",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "nexdb-index"
-version = "0.0.0"
-dependencies = [
- "crc32c",
- "loom",
- "nexdb-base",
- "nexdb-core",
- "nexdb-index",
- "nexdb-log",
- "nexdb-seed",
- "proptest",
- "rand 0.9.5",
- "rand_chacha",
- "roaring",
-]
-
-[[package]]
-name = "nexdb-log"
-version = "0.0.0"
-dependencies = [
- "crc32c",
- "nexdb-core",
- "nexdb-log",
- "nexdb-model",
- "nexdb-seed",
- "proptest",
- "rand 0.9.5",
- "rand_chacha",
- "stats_alloc",
-]
-
-[[package]]
-name = "nexdb-lsm"
-version = "0.0.0"
-dependencies = [
- "crc32c",
- "loom",
- "nexdb-core",
- "nexdb-log",
- "nexdb-lsm",
- "nexdb-seed",
- "proptest",
- "rand 0.9.5",
- "rand_chacha",
- "stats_alloc",
-]
-
-[[package]]
-name = "nexdb-model"
-version = "0.0.0"
-dependencies = [
- "nexdb-core",
- "nexdb-query",
- "nexdb-seed",
- "proptest",
- "rand 0.9.5",
- "rand_chacha",
-]
-
-[[package]]
-name = "nexdb-query"
-version = "0.0.0"
-dependencies = [
- "nexdb-core",
- "nexdb-log",
- "nexdb-model",
- "nexdb-query",
- "nexdb-seed",
- "nexdb-txn",
- "proptest",
- "rand 0.9.5",
- "rand_chacha",
-]
-
-[[package]]
-name = "nexdb-seed"
-version = "0.0.0"
-dependencies = [
- "proptest",
- "rand 0.9.5",
-]
-
-[[package]]
-name = "nexdb-txn"
-version = "0.0.0"
-dependencies = [
- "crc32c",
- "loom",
- "nexdb-base",
- "nexdb-core",
- "nexdb-index",
- "nexdb-log",
- "nexdb-lsm",
- "nexdb-model",
- "nexdb-seed",
- "nexdb-txn",
- "proptest",
- "rand 0.9.5",
- "rand_chacha",
- "stats_alloc",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -601,6 +462,145 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "rizzdb-base"
+version = "0.0.0"
+dependencies = [
+ "loom",
+ "rizzdb-core",
+ "rizzdb-log",
+]
+
+[[package]]
+name = "rizzdb-bench"
+version = "0.0.0"
+dependencies = [
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-bench",
+ "rizzdb-core",
+ "rizzdb-log",
+ "rizzdb-lsm",
+ "rizzdb-model",
+ "rizzdb-query",
+ "rizzdb-txn",
+ "serde_json",
+ "stats_alloc",
+]
+
+[[package]]
+name = "rizzdb-core"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rizzdb-seed",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rizzdb-index"
+version = "0.0.0"
+dependencies = [
+ "crc32c",
+ "loom",
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-base",
+ "rizzdb-core",
+ "rizzdb-index",
+ "rizzdb-log",
+ "rizzdb-seed",
+ "roaring",
+]
+
+[[package]]
+name = "rizzdb-log"
+version = "0.0.0"
+dependencies = [
+ "crc32c",
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-core",
+ "rizzdb-log",
+ "rizzdb-model",
+ "rizzdb-seed",
+ "stats_alloc",
+]
+
+[[package]]
+name = "rizzdb-lsm"
+version = "0.0.0"
+dependencies = [
+ "crc32c",
+ "loom",
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-core",
+ "rizzdb-log",
+ "rizzdb-lsm",
+ "rizzdb-seed",
+ "stats_alloc",
+]
+
+[[package]]
+name = "rizzdb-model"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-core",
+ "rizzdb-query",
+ "rizzdb-seed",
+]
+
+[[package]]
+name = "rizzdb-query"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-core",
+ "rizzdb-log",
+ "rizzdb-model",
+ "rizzdb-query",
+ "rizzdb-seed",
+ "rizzdb-txn",
+]
+
+[[package]]
+name = "rizzdb-seed"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rand 0.9.5",
+]
+
+[[package]]
+name = "rizzdb-txn"
+version = "0.0.0"
+dependencies = [
+ "crc32c",
+ "loom",
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rizzdb-base",
+ "rizzdb-core",
+ "rizzdb-index",
+ "rizzdb-log",
+ "rizzdb-lsm",
+ "rizzdb-model",
+ "rizzdb-seed",
+ "rizzdb-txn",
+ "stats_alloc",
+]
 
 [[package]]
 name = "roaring"

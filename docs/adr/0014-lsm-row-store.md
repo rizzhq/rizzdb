@@ -18,7 +18,7 @@ B+tree, writes as fast or faster).
 
 ## Decision
 
-- The row-primary store is an **LSM tree implemented in NexDB** (no embedded library: ADR
+- The row-primary store is an **LSM tree implemented in RizzDB** (no embedded library: ADR
   0001's reason, owning and simulating recovery, holds).
 - **Memtable** = the in-memory part, applied synchronously in the commit section, readable
   without blocking (ADR 0016).

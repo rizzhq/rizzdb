@@ -70,7 +70,7 @@ jobs:
       # `loom_` selects exactly the loom tests (`scripts/check-disallowed.sh` keeps other names
       # from matching it).
       - name: loom
-        run: cargo test -p nexdb-txn -p nexdb-lsm -p nexdb-index --release --lib loom_
+        run: cargo test -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --release --lib loom_
         env:
           RUSTFLAGS: --cfg loom -D warnings
           CARGO_TARGET_DIR: target/loom
@@ -83,11 +83,11 @@ jobs:
       # Phase 29a (criterion 5): the bench's measurement build (no `verify`) runs.
       - run: scripts/check-bench-plain.sh
       # Phase 29b (M4): single-crate test builds mix feature settings no workspace build has
-      # (`nexdb-log` with `testing`, the engine above it without); a compile check, warnings
+      # (`rizzdb-log` with `testing`, the engine above it without); a compile check, warnings
       # accepted.
       - name: single-crate checks
         run: |
-          for p in nexdb-base nexdb-index nexdb-log nexdb-lsm nexdb-txn nexdb-model; do
+          for p in rizzdb-base rizzdb-index rizzdb-log rizzdb-lsm rizzdb-txn rizzdb-model; do
             cargo check -p "$p" --all-targets
           done
 
@@ -108,7 +108,7 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --workspace
         env:
-          NEXDB_LSM_TINY: "1"
+          RIZZDB_LSM_TINY: "1"
 
   # Phase 30a item 14 (P3 criterion 4): the differentials in release, where the column scan's and
   # the commit's debug-only cross-checks are compiled out and only the oracles compare
@@ -128,7 +128,7 @@ jobs:
       - run: cargo nextest run --workspace --release --profile differentials
 
   # Phase 15 exit criterion 9: the workspace suite with new tables of `EngineConfig::default()`
-  # column-primary (`NEXDB_STORAGE=column`, read by builds with the `testing` feature).
+  # column-primary (`RIZZDB_STORAGE=column`, read by builds with the `testing` feature).
   storage-column:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -143,4 +143,4 @@ jobs:
           tool: cargo-nextest
       - run: cargo nextest run --workspace
         env:
-          NEXDB_STORAGE: "column"
+          RIZZDB_STORAGE: "column"

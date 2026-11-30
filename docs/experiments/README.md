@@ -17,7 +17,7 @@ output does not (Phase 28; the process document's "Measurements").
   1 126 files were verified byte-equal (SHA-256) to the bucket's copies before the deletion.
 - **How to fetch.** `scripts/bench/fetch-run.sh <run> [DEST]` downloads a run through the
   gateway (default `docs/experiments/raw/<run>/`, which git ignores); a session needs the
-  `nexdb` environment, whose proxy carries the gateway's key.
+  `rizzdb` environment, whose proxy carries the gateway's key.
 - **`local/`** holds the files that were in `raw/` but not in the bucket, so they could not be
   deleted: `local/p22-post-4/status` (129 bytes, written in the repository when the run was
   lost, never uploaded).

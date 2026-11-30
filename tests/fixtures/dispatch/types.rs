@@ -3,21 +3,21 @@
 // expects exactly the lines that end with a VIOLATION comment to be reported. This file is
 // never compiled.
 
-use nexdb_core::Value::*; // VIOLATION: a glob import of Value
-use nexdb_core::types::DataType::*; // VIOLATION: a glob import of DataType
-use nexdb_core::TypeKind::{Date, Int64}; // VIOLATION: a braced import of a variant
-use nexdb_core::DataType::{
+use rizzdb_core::Value::*; // VIOLATION: a glob import of Value
+use rizzdb_core::types::DataType::*; // VIOLATION: a glob import of DataType
+use rizzdb_core::TypeKind::{Date, Int64}; // VIOLATION: a braced import of a variant
+use rizzdb_core::DataType::{
     Bool,
     Timestamp, // VIOLATION: a braced import over several lines
 };
-use nexdb_core::{DataType, Decimal, TimestampMicros, Value}; // the types, not variants
-use nexdb_core::DataType as T; // VIOLATION: an alias hides the enum's variants (T::Date)
-use nexdb_core::{TypeKind as K, Value}; // VIOLATION: a braced alias
+use rizzdb_core::{DataType, Decimal, TimestampMicros, Value}; // the types, not variants
+use rizzdb_core::DataType as T; // VIOLATION: an alias hides the enum's variants (T::Date)
+use rizzdb_core::{TypeKind as K, Value}; // VIOLATION: a braced alias
 
 fn storage(v: &Value, t: DataType) -> i64 {
     let a = matches!(v, Value::Decimal(_)); // VIOLATION: a Value variant
     let b = t == DataType::Date; // VIOLATION: a DataType variant
-    let c = t.kind() == nexdb_core::TypeKind::Timestamp; // VIOLATION: a TypeKind variant
+    let c = t.kind() == rizzdb_core::TypeKind::Timestamp; // VIOLATION: a TypeKind variant
     let d = DataType::Decimal { precision: 4, scale: 2 }; // VIOLATION: a struct variant
     // Value::Date in a comment is not code
     let e = DataType::decimal(12, 2); // the checked constructor: allowed
@@ -53,13 +53,13 @@ mod tests {
     use super::*;
 
     fn test_code_is_exempt() -> Value {
-        Value::Date(nexdb_core::Date::MIN)
+        Value::Date(rizzdb_core::Date::MIN)
     }
 }
 
 #[cfg(test)]
 fn a_test_helper() -> Value {
-    Value::Timestamp(nexdb_core::TimestampMicros::MIN)
+    Value::Timestamp(rizzdb_core::TimestampMicros::MIN)
 }
 
 #[cfg(all(test, loom))]
@@ -110,7 +110,7 @@ fn not_a_test_cfg() -> bool {
     matches!(DataType::Date, DataType::Int64) // VIOLATION: `testing` is not `test`
 }
 
-type Kinds = nexdb_core::TypeKind; // VIOLATION: a type alias hides the enum's variants
+type Kinds = rizzdb_core::TypeKind; // VIOLATION: a type alias hides the enum's variants
 
 // Code after a test module is checked again (the exemption ends at its closing brace).
 fn after_the_test_module(t: DataType) -> bool {

@@ -29,7 +29,7 @@ noted, so fsync and file I/O are memory copies.
 | V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | lookup 13.5×, 28.2×, 133.8× (12) | lookup **8.6×**, 13.3×, 39.4× at 0.97 / 0.50 / 0.10 %; count 46.8×, 75.1×, 184.8× | **Falsified at 0.97 %** (lookups); counts confirmed |
 | V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.069 (7c) | **1.747** | Confirmed, smaller margin |
 
-**V1.** `nexdb-experiment v1`: row path 1.34–2.23 s, column path 33–112 ms. The row path is
+**V1.** `rizzdb-experiment v1`: row path 1.34–2.23 s, column path 33–112 ms. The row path is
 the reference authority's chunked scan (P1 moved the row path behind the `Authority`
 interface); the column path is the Phase 7c/12 columnar execution on the synchronous
 projection.
@@ -42,7 +42,7 @@ fetch path; with `to_rows()` the gap is 3.9–16.7×. Counts (no row fetch) stay
 Phase 12 review already flagged the `to_rows()` reading of V3; P1 does not change V3's
 threshold.
 
-**V4.** `nexdb-memory --rows 1000000`: row store 207 B/row (P0: 747 B/row: P1 dropped the
+**V4.** `rizzdb-memory --rows 1000000`: row store 207 B/row (P0: 747 B/row: P1 dropped the
 `DurableState` mirror), projection 145 B/row (P0: 48: the Phase 11 synchronous writer's
 structures — latest-value table, persistent maps, row sets), index 9.6 B/row (P0: 3.2). The
 ratio rises because the row store shrank 3.6× while the representations grew ≈ 3×; the
@@ -51,7 +51,7 @@ narrowing).
 
 ## Latency and lock holds
 
-`nexdb-experiment latency --seconds 60` (reference) and `--storage lsm`:
+`rizzdb-experiment latency --seconds 60` (reference) and `--storage lsm`:
 
 | Storage | `commit()` p50 / p99 / p99.9 | p99.9 hold: Store / Authority / Projection / Index / Registry / Subscription / Lsm |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ narrowing).
 
 ## Write amplification
 
-`nexdb-experiment latency --seconds 600 --storage lsm` (the L1 workload with the projection and
+`rizzdb-experiment latency --seconds 600 --storage lsm` (the L1 workload with the projection and
 index, 10-s harness checkpoints), debt-inclusive against WAL-only:
 
 | Run | WAL / logical | Debt-inclusive / logical | × WAL-only | 13b |
@@ -82,13 +82,13 @@ and the key tree's share of run bytes (≈ 50 % on column tables, Phase 15).
 
 ## Recovery
 
-`nexdb-experiment recovery --storage lsm|column --rows 1000000`: the loaded open covers both
+`rizzdb-experiment recovery --storage lsm|column --rows 1000000`: the loaded open covers both
 representations at 104.6 ms (LSM) and 94.3 ms (column), loading 8.9 MB in 65 / 59 ms; a forced
 rebuild takes 2.30 s / 3.13 s: ratios **0.046** and **0.030**.
 
 ## Reads: LSM against the reference (P0) authority
 
-`nexdb-experiment lsm-reads --rows 1000000 --ops 20000` (p50; cold = first pass after a reopen,
+`rizzdb-experiment lsm-reads --rows 1000000 --ops 20000` (p50; cold = first pass after a reopen,
 warm = second pass):
 
 | Read | Reference cold / warm | LSM cold / warm | LSM / reference (warm) |
@@ -106,7 +106,7 @@ decoding (13b's eager decode of every entry) is a P2 performance item.
 
 ## Correctness
 
-`nexdb-experiment correctness --seconds 600` (1 M rows, LSM tables, thread executor, 2 000
+`rizzdb-experiment correctness --seconds 600` (1 M rows, LSM tables, thread executor, 2 000
 commits/s): setup 17.5 s, 860 shadow-oracle observations, **0 divergences**, no maintenance
 panic.
 

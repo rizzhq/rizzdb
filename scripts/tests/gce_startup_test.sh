@@ -2,10 +2,10 @@
 # Self-test of `scripts/bench/gce-startup.sh`'s failure paths with stubbed tools (Phase 30b
 # item 12, spec "Test plan": "a dry run of the startup script's failure paths with stubbed
 # tools"; the review of items 9-12, rows 2-5, 8-11). Each case sources the startup script's
-# functions (NEXDB_STARTUP_LIB=1) in a subshell, points its paths into a scratch directory,
+# functions (RIZZDB_STARTUP_LIB=1) in a subshell, points its paths into a scratch directory,
 # puts stubs of `gcloud`, `curl`, `git`, `fio`, `sync`, `time` and `sleep` (and argv-logging
 # wrappers of `jq` and `base64`) first on PATH, a fake DuckDB CLI in a zip and a fake
-# `nexdb-experiment`, runs one step, and checks the exit code, `status`, `failures.txt` and
+# `rizzdb-experiment`, runs one step, and checks the exit code, `status`, `failures.txt` and
 # that the VM delete was called. Nothing leaves the machine: the stubs refuse to run unless
 # they are the ones on PATH, and the cases that run commands need the script's paths to be
 # variables (no hard-coded /mnt or /usr/bin/time). Then every suite's dry run must exit 0.
@@ -21,8 +21,8 @@ trap 'rm -rf "$scratch"' EXIT
 stubs="$scratch/stubs"
 mkdir -p "$stubs"
 # A script without the library mode would run its VM setup (apt-get, mkfs) here when sourced.
-if ! grep -q 'NEXDB_STARTUP_LIB' "$script"; then
-  echo "gce_startup_test: $script has no NEXDB_STARTUP_LIB mode; not sourcing it" >&2
+if ! grep -q 'RIZZDB_STARTUP_LIB' "$script"; then
+  echo "gce_startup_test: $script has no RIZZDB_STARTUP_LIB mode; not sourcing it" >&2
   exit 1
 fi
 failed=0
@@ -181,9 +181,9 @@ zip_sha=$(sha256sum "$scratch/duckdb.zip" | cut -d' ' -f1)
 # analytics-no-drop) and exits with the code in analytics-exit (default 0); anything else
 # prints its arguments and exits with the code in cmd-exit (default 0).
 mkdir -p "$scratch/bin"
-cat > "$scratch/bin/nexdb-experiment" <<'EOF'
+cat > "$scratch/bin/rizzdb-experiment" <<'EOF'
 #!/usr/bin/env bash
-echo "nexdb-experiment $*" >> "$STUB_LOG"
+echo "rizzdb-experiment $*" >> "$STUB_LOG"
 if [ "$1" = eshop-analytics ]; then
   if [ -e "$STUB_DIR/analytics-no-drop" ]; then echo "    caches_dropped: false,"
   else echo "    caches_dropped: true,"; fi
@@ -192,11 +192,11 @@ fi
 echo "ran: $*"
 exit "$(cat "$STUB_DIR/cmd-exit" 2>/dev/null || echo 0)"
 EOF
-chmod +x "$scratch/bin/nexdb-experiment"
+chmod +x "$scratch/bin/rizzdb-experiment"
 
 # ---- one case ------------------------------------------------------------------------------
 
-# setup_case NAME: a fresh case directory with the analytics inputs and NexDB's results.
+# setup_case NAME: a fresh case directory with the analytics inputs and RizzDB's results.
 setup_case() {
   case_dir="$scratch/case-$1"
   rm -rf "$case_dir"
@@ -213,9 +213,9 @@ setup_case() {
     printf "COPY (SELECT %s) TO '%s/q%s.duckdb.csv' (HEADER, DELIMITER ',');\n" \
       "$q" "$case_dir/out/analytics-results" "$q" >> "$a/duckdb-results.sql"
   done
-  printf 'sum\n42\n' > "$case_dir/out/analytics-results/q1.nexdb.csv"
-  printf 'category,sum\n1,10\n2,20\n' > "$case_dir/out/analytics-results/q2.nexdb.csv"
-  printf 'category,sum\n2,5\n' > "$case_dir/out/analytics-results/q3.nexdb.csv"
+  printf 'sum\n42\n' > "$case_dir/out/analytics-results/q1.rizzdb.csv"
+  printf 'category,sum\n1,10\n2,20\n' > "$case_dir/out/analytics-results/q2.rizzdb.csv"
+  printf 'category,sum\n2,5\n' > "$case_dir/out/analytics-results/q3.rizzdb.csv"
   printf 'sum\n42\n' > "$case_dir/stub/duckdb-results/q1.duckdb.csv"
   # DuckDB's group order differs; the comparison sorts (the queries have no ORDER BY).
   printf 'category,sum\n2,20\n1,10\n' > "$case_dir/stub/duckdb-results/q2.duckdb.csv"
@@ -240,7 +240,7 @@ run_case() {
       echo "gce_startup_test: the stubs are not first on PATH" >&2; exit 99
     fi
     # shellcheck disable=SC1090,SC1091 # the script under test, sourced for its functions
-    NEXDB_STARTUP_LIB=1 source "$script"
+    RIZZDB_STARTUP_LIB=1 source "$script"
     # Assigned here, after the script's own values (shellcheck cannot see the use).
     # shellcheck disable=SC2034,SC2030
     {
@@ -424,16 +424,16 @@ expect_fatal row-missing "crosscheck: q2 differs"
 
 # Review row 6: two header-only results fail the cross-check (--min-rows 1).
 setup_case both-empty
-printf 'sum\n' > "$case_dir/out/analytics-results/q1.nexdb.csv"
+printf 'sum\n' > "$case_dir/out/analytics-results/q1.rizzdb.csv"
 printf 'sum\n' > "$case_dir/stub/duckdb-results/q1.duckdb.csv"
 run_case both-empty duckdb_side
 expect_fatal both-empty "crosscheck: q1 differs"
 check both-empty 'grep -q "too few rows: 0 and 0 (at least 1)" "$case_dir/out/crosscheck.txt"'
 
-setup_case nexdb-missing
-rm "$case_dir/out/analytics-results/q3.nexdb.csv"
-run_case nexdb-missing duckdb_side
-expect_fatal nexdb-missing "crosscheck: q3 differs from DuckDB's or is missing (exit 2"
+setup_case rizzdb-missing
+rm "$case_dir/out/analytics-results/q3.rizzdb.csv"
+run_case rizzdb-missing duckdb_side
+expect_fatal rizzdb-missing "crosscheck: q3 differs from DuckDB's or is missing (exit 2"
 
 setup_case export-fails
 touch "$case_dir/stub/duck-fails-results"
@@ -473,7 +473,7 @@ if [ -n "$hardcoded" ]; then
 else
   # Review row 11: run_cmd works in the variables' directories, records the exit code and goes on.
   setup_case cmd-ok
-  run_case cmd-ok run_cmd probe "$scratch/bin/nexdb-experiment" probe --x 1
+  run_case cmd-ok run_cmd probe "$scratch/bin/rizzdb-experiment" probe --x 1
   expect_ok cmd-ok
   check cmd-ok 'grep -qx "ran: probe --x 1" "$case_dir/out/probe.txt"'
   check cmd-ok 'grep -q "^wall_seconds: " "$case_dir/out/probe.time" && grep -q "Maximum resident" "$case_dir/out/probe.time"'
@@ -481,12 +481,12 @@ else
 
   setup_case cmd-fails
   echo 3 > "$case_dir/stub/cmd-exit"
-  run_case cmd-fails run_cmd probe "$scratch/bin/nexdb-experiment" probe
+  run_case cmd-fails run_cmd probe "$scratch/bin/rizzdb-experiment" probe
   check cmd-fails '[ "$rc" -eq 0 ] && [ ! -e "$case_dir/out/status" ]'
   check cmd-fails 'grep -qx "probe exit 3" "$case_dir/out/failures.txt"'
 
   # Review row 5: a crashed eshop-analytics is reported as such; a run without the page-cache
-  # drop fails; with both, the DuckDB side runs (and with NEXDB_DUCKDB_CURRENT, twice).
+  # drop fails; with both, the DuckDB side runs (and with RIZZDB_DUCKDB_CURRENT, twice).
   setup_case analytics-crash
   echo 101 > "$case_dir/stub/analytics-exit"
   run_case analytics-crash suite_analytics
@@ -506,7 +506,7 @@ else
   check analytics-ok 'grep -q "$case_dir/mnt/nvme/analytics$" "$case_dir/out/analytics-du.txt"'
 
   # shellcheck disable=SC2034 # read by suite_analytics
-  run_both() { local NEXDB_DUCKDB_CURRENT=1; suite_analytics; }
+  run_both() { local RIZZDB_DUCKDB_CURRENT=1; suite_analytics; }
   setup_case analytics-both
   run_case analytics-both run_both
   expect_ok analytics-both
@@ -539,13 +539,13 @@ check host 'grep -qx "image: projects/debian-cloud/global/images/debian-12-bookw
 check host 'grep -qx "commit: test-commit" "$case_dir/out/host.txt"'
 
 # Every suite's dry run exits 0 (the dry run writes nothing).
-mapfile -t suites < <(NEXDB_SUITE_DRY=1 NEXDB_STARTUP_LIB=1 bash -c "source '$script'; suite_list")
+mapfile -t suites < <(RIZZDB_SUITE_DRY=1 RIZZDB_STARTUP_LIB=1 bash -c "source '$script'; suite_list")
 if [ "${#suites[@]}" -lt 10 ]; then
   echo "gce_startup_test: FAIL suite list: ${suites[*]}" >&2; failed=1
 fi
 for s in "${suites[@]}"; do
   cases=$((cases + 1))
-  if ! NEXDB_SUITE_DRY=1 bash "$script" "$s" > "$scratch/dry-$s.txt" 2>&1; then
+  if ! RIZZDB_SUITE_DRY=1 bash "$script" "$s" > "$scratch/dry-$s.txt" 2>&1; then
     echo "gce_startup_test: FAIL dry run of suite $s" >&2; cat "$scratch/dry-$s.txt" >&2; failed=1
   fi
 done
@@ -563,10 +563,10 @@ for seed in 1 2 3; do
   done
 done
 check seeds-distinct '[ "$(cut -d: -f1 "$dry" | sort | uniq -d | wc -l)" -eq 0 ]'
-check equal-work-once 'grep -qx "wa-eq-100-s1: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1" "$dry"'
-check equal-work-once 'grep -qx "wa-eq-s1: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1" "$dry"'
+check equal-work-once 'grep -qx "wa-eq-100-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100 --seed 1" "$dry"'
+check equal-work-once 'grep -qx "wa-eq-s1: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --seed 1" "$dry"'
 check equal-work-once '[ "$(grep -c "^wa-eq" "$dry")" -eq 2 ]'
-check equal-work-p2 'grep -qx "wa-eq-100: /opt/nexdb/target/release/nexdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100" "$scratch/dry-p2-wa.txt"'
+check equal-work-p2 'grep -qx "wa-eq-100: /opt/nexdb/target/release/rizzdb-experiment latency --storage lsm --commits 600000 --checkpoint-commits 6000 --gc-commits 100 --commit-rate 100" "$scratch/dry-p2-wa.txt"'
 check duckdb-pinned-only 'grep -q "^duckdb: v1.1.3 " "$dry" && grep -q "^crosscheck: " "$dry" && ! grep -q "current" "$dry"'
 check eshop-seconds '[ "$(grep -c "^eshop.*--seconds 240" "$dry")" -eq 6 ]'
 check duckdb-p2-pinned-only '! grep -q "current" "$scratch/dry-p2.txt"'

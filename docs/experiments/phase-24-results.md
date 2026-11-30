@@ -81,7 +81,7 @@ Closed loop, 120 s:
 
 - **The facet reads what it rechecks, not what it matches.** Pre fetched every row of the
   more selective filter (7 714 a query on average) and counted in the client. Post is one
-  `nexdb_query::facets` call on the bitmap path: the counts come from container operations,
+  `rizzdb_query::facets` call on the bitmap path: the counts come from container operations,
   and only committed dirty candidates are read, 3.2 rows a query paced (cost model ≈ 0.005
   ×, measured 0.0004 ×). The paced p50 fell to 0.19 × (cost model 0.04–0.15 ×) and the p99 to
   0.069 ×.
@@ -180,7 +180,7 @@ the default fraction 0.3 (item 9 set 0.7 from the pre crossovers, spec note 11).
   the cost model's cached figure (item 0b's review, P2 decision log row 20): from 1 % every
   bitmap pass misses all 5 445 of the table's blocks. The row tables cross above 50 %.
 - The counts sweeps' pre figures are the group-by query on the planner's forced paths (the
-  pre code had no facet call); post measures `nexdb_query::facets`. The `Bitmap` counts path
+  pre code had no facet call); post measures `rizzdb_query::facets`. The `Bitmap` counts path
   reads no rows and is 100–1 000 × faster than either pre path.
 - **Measurement note, the forced lookup figures.** Post's timed lookup passes include
   turning the result into rows (`ResultSet::to_rows`), which pre's did not, so every post
@@ -249,15 +249,15 @@ log row 18 records.
 
 ## Correctness (exits 2, 3 and 6)
 
-The full definition of done, including loom and `NEXDB_LSM_TINY`, passed on `412cd30` (the
+The full definition of done, including loom and `RIZZDB_LSM_TINY`, passed on `412cd30` (the
 measured commit adds only the decision-log rows): 1 101 of 1 101 tests, and again with tiny
 LSM settings. It includes:
 
 - exit 2's filtered-count property and counter tests on three storages
-  (`crates/nexdb-txn/tests/facets.rs`), with `rows_fetched = |R − W|` exactly;
+  (`crates/rizzdb-txn/tests/facets.rs`), with `rows_fetched = |R − W|` exactly;
 - exit 3's planner property test, the rule tests, the known limits, the facet-path
   equality test against an oracle with its own three-valued evaluator, and the automatic
-  `Fetch` on a column-primary table (`crates/nexdb-query/tests/`);
+  `Fetch` on a column-primary table (`crates/rizzdb-query/tests/`);
 - exit 6's model differential with `FacetCounts` and `BitmapQuery` ops over `items(category)`,
   `lines(sku)` and `lines(day)`, and the loom same-value prune variant.
 

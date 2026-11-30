@@ -156,11 +156,11 @@ pub(crate) struct ConflictTable {
 
 ### Columnar test authority
 
-`AppendOnlyColumnar` (in `nexdb-txn`, test support, selected by
+`AppendOnlyColumnar` (in `rizzdb-txn`, test support, selected by
 `EngineConfig::columnar_tables: Vec<String>`, documented as test-only and not persisted:
 recovery must use the same configuration):
 
-- typed column chunks (`nexdb_core::Column` per table column, `Dict` for text over an
+- typed column chunks (`rizzdb_core::Column` per table column, `Dict` for text over an
   append-only dictionary), a `RowId` vector and a `commit_ts` vector, one `RwLock`;
 - a key map `key → RowId`;
 - `supports_updates` is false: `Txn::update` and `Txn::delete` on such a table fail with the
@@ -172,7 +172,7 @@ recovery must use the same configuration):
 
 ### Lock instrumentation (ADR 0019, measurement only)
 
-- `nexdb_txn::locks`: a `LockClass` enum (`Commit`, `Store`, `Authority`, `Projection`,
+- `rizzdb_txn::locks`: a `LockClass` enum (`Commit`, `Store`, `Authority`, `Projection`,
   `Index`, `Registry`, `Subscription`) and `LockStats` per class: count, total, max, and a log2
   histogram of hold times in microseconds, plus the maximum work per hold. `Projection` and
   `Index` time the per-representation state locks only; the projection and index **map**
@@ -183,7 +183,7 @@ recovery must use the same configuration):
   **hold** time on drop; the commit mutex goes through the same helper.
 - Code that does batch work under a lock reports its item count on the guard
   (`guard.work(n)`): GC rows, keep-set rows; checkpoint rows are returned by
-  `nexdb-log`'s checkpoint and reported on the commit guard.
+  `rizzdb-log`'s checkpoint and reported on the commit guard.
 - `EngineConfig::lock_stats` switches recording on; the L1 run is measured both ways and the
   overhead must stay below 3 % of commits/s, else the default is off outside benches (review
   finding 2: it is off; the bench turns it on).
@@ -238,7 +238,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 Item 1a:
 
-- The trait is public (`nexdb_txn::Authority`, module `authority`); `RefAuthority`
+- The trait is public (`rizzdb_txn::Authority`, module `authority`); `RefAuthority`
   (`reference.rs`) is crate-private, and `EngineInner::new_authority` is the only code that
   names an authority type.
 - Two transitional trait methods beyond the Phase 8 shape: `changed_after` and
@@ -332,11 +332,11 @@ Item 4:
 - The store hold of a data commit covers the authority applies, including their wait for an
   authority write lock (the spec's "inside one store read hold"), so the store's maximum hold
   equals the longest authority stall.
-- Bench: `nexdb-experiment latency [--lock-stats 0|1]`; `Latencies::locks` holds, per class,
+- Bench: `rizzdb-experiment latency [--lock-stats 0|1]`; `Latencies::locks` holds, per class,
   holds during the run, hold p50 / p99 / p99.9 (bucket upper bounds, capped at the maximum)
   and maximum, mean hold, mean and maximum wait, maximum work per hold, and the histogram.
 
-L1 latency run (`nexdb-experiment latency --seconds 60`, 1 M rows, 1 000 commits/s paced,
+L1 latency run (`rizzdb-experiment latency --seconds 60`, 1 M rows, 1 000 commits/s paced,
 2026-11-02, lock statistics on):
 
 | Lock | Holds | Hold p50 / p99 / p99.9 / max | Mean hold | Wait mean / max | Max work |
@@ -398,7 +398,7 @@ Review (agent code review of items 1a–4, `Work-Item: phase-8/review`):
   new conflict tests and the unit test `bulk_load_stays_bounded` fail with the old fixed
   budget or an unconditional key removal (checked once by hand).
 
-Overhead re-measured after the fixes (`nexdb-experiment latency --commit-rate 1000000
+Overhead re-measured after the fixes (`rizzdb-experiment latency --commit-rate 1000000
 --seconds 10`, 1 M rows, ten alternating on/off pairs, 2026-11-02, another agent building on
 the same 10-core machine):
 
@@ -409,7 +409,7 @@ the same 10-core machine):
 
 The mean gap is 9.3 % (per-pair differences −0.4 % to −25.9 %, median −8.1 %), above the 3 %
 criterion, so `EngineConfig::lock_stats` now defaults to **off**; the bench's engines
-(`background_engine_with`, `nexdb-experiment latency --lock-stats 1` by default) turn it on
+(`background_engine_with`, `rizzdb-experiment latency --lock-stats 1` by default) turn it on
 explicitly. Decided by agent judgment (delegated 2026-11-02): the cause of the remaining gap
 (the timed authority and store holds on the read path, counter cache traffic) is left for
 Phase 10, where the work bound changes the hold profile.

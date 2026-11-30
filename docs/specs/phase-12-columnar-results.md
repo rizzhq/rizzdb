@@ -24,7 +24,7 @@ Phase 7 method and threshold.
 
 Exit criteria:
 
-1. **Columnar result type.** `nexdb_core::query::ResultSet` holds output column metadata and
+1. **Columnar result type.** `rizzdb_core::query::ResultSet` holds output column metadata and
    `Vec<ResultBatch>`; a `ResultBatch` is a list of `Column`s of equal length without
    `row_ids`. There is no `Vec<Vec<Value>>` in the type. Invariants (checked by the
    constructors): every batch has one column per output column, of the output column's type;
@@ -41,7 +41,7 @@ Exit criteria:
    allocating per row; `RowView::get(c)` builds one `Value`; `ResultSet::to_rows()` builds the
    former `Vec<Vec<Value>>` shape. Every caller in the workspace (bench, tests, model) uses
    these or the batches; none reads a removed field.
-4. **Reference evaluator produces batches.** `nexdb_model::query::evaluate` returns an
+4. **Reference evaluator produces batches.** `rizzdb_model::query::evaluate` returns an
    `Expected` whose `result` is a `ResultSet` of batches of at most `REFERENCE_BATCH_ROWS` (3)
    rows with plain `Text` columns. The engine emits one batch (possibly `Dict` text), so the
    chunking exercises `ResultSet` iteration and equality across boundaries and physical forms
@@ -53,7 +53,7 @@ Exit criteria:
    boundaries. Every existing `assert_eq!` on results keeps its meaning.
 6. **No regression.** The definition-of-done commands pass; every differential, history,
    property and bench test passes in what it asserts; the ten-minute correctness run
-   (`nexdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000`,
+   (`rizzdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000`,
    `release-checked`) reports 0 divergences (P1 exit criterion 8).
 7. **V3 re-run recorded** (P1 exit criterion 7, V3 part) with the protocol in "V3 re-run":
    same command, parameters, categories, timing method and threshold as Phase 7; a baseline at
@@ -67,19 +67,19 @@ Exit criteria:
 In:
 
 - `ResultBatch`, the new `ResultSet`, the row view, `Column::gather` and `Column::data_type`
-  (`nexdb-core`).
+  (`rizzdb-core`).
 - Result construction in the executor: projection, ORDER BY, LIMIT, aggregate output
-  (`nexdb-query/src/exec.rs`, a typed comparator in `kernels.rs`).
+  (`rizzdb-query/src/exec.rs`, a typed comparator in `kernels.rs`).
 - The reference evaluator's output and `matches` (`tests/model/src/query.rs`).
-- Migration of every caller (`nexdb-bench`, `nexdb-query` tests, `nexdb-model`).
+- Migration of every caller (`rizzdb-bench`, `rizzdb-query` tests, `rizzdb-model`).
 - The V3 harness additions (reported-only figures) and the re-run; results in
   `docs/experiments/phase-7-results.md`.
 
 Out:
 
 - **Scan batches and the `Reader` trait**: unchanged. Scans keep returning `Batch` with
-  `row_ids` (ADR 0009, as amended by ADR 0021: results only). No change in `nexdb-txn` or
-  `nexdb-column`.
+  `row_ids` (ADR 0009, as amended by ADR 0021: results only). No change in `rizzdb-txn` or
+  `rizzdb-column`.
 - **Streaming results**: a `Vec`, not a stream (ADR 0021: the stream comes with the wire
   protocol).
 - **Arrow**: no dependency; the mapping stays mechanical (ADR 0009).
@@ -106,7 +106,7 @@ Out:
 
 ### Types and interfaces
 
-`nexdb-core/src/batch.rs` (beside `Batch`):
+`rizzdb-core/src/batch.rs` (beside `Batch`):
 
 ```rust
 impl Column {
@@ -147,7 +147,7 @@ impl ResultBatch {
 }
 ```
 
-`nexdb-core/src/query.rs` (replacing the current `ResultSet`):
+`rizzdb-core/src/query.rs` (replacing the current `ResultSet`):
 
 ```rust
 /// A query result: named, typed output columns and the rows in the defined output order,
@@ -209,7 +209,7 @@ impl Eq for ResultSet {}
 impl fmt::Debug for ResultSet { /* … */ }
 ```
 
-`nexdb-query/src/exec.rs`, `Trace` gains two fields (still `Copy`), a test-visible signal of
+`rizzdb-query/src/exec.rs`, `Trace` gains two fields (still `Copy`), a test-visible signal of
 the zero-copy path:
 
 ```rust
@@ -227,7 +227,7 @@ pub struct Trace {
 result and is 0 for an empty one (aggregate output columns built by the kernels count as moved
 when the group permutation is the identity, else as gathered).
 
-Exports: `nexdb_core::ResultBatch` (from `batch`), `nexdb_core::query::{ResultSet, RowView,
+Exports: `rizzdb_core::ResultBatch` (from `batch`), `rizzdb_core::query::{ResultSet, RowView,
 Rows}`. The doc comments of `ResultSet` and `execute` reference Invariant 1 (snapshot
 equivalence is stated over the logical result, which this type's equality defines).
 
@@ -249,12 +249,12 @@ logical row is not offered: callers iterate, or index a batch.
 
 | Crate | Change | Callers |
 | --- | --- | --- |
-| `nexdb-core` | `ResultSet` fields private; `rows: Vec<Vec<Value>>` replaced by batches; new `ResultBatch`, `RowView`, `Rows`, `Column::gather`, `Column::data_type` | all below |
-| `nexdb-query` | Signatures of `execute`, `execute_traced`, `run`, `explain`, `plan`, `Reader` unchanged; results are columnar (one batch per non-empty result in P1, not guaranteed) | — |
-| `nexdb-query` | `Trace` gains `moved_columns`, `gathered_columns` (struct literals in tests, if any, add them) | `nexdb-bench` V3 test |
-| `nexdb-model` | `Expected { result: ResultSet, tolerance }` keeps its shape; `result` is batched; `tolerance` stays indexed by logical row and column; the doc comment of `tolerance` (`tests/model/src/query.rs:17`, "same shape as `result.rows`") becomes "one entry per logical row of `result`, one per output column" | `history.rs` (`result_matches`, unchanged) |
-| `nexdb-bench` | `crash.rs` (aggregate check), `experiments.rs` (V3 category shares), `workload.rs` (aggregate and facet observations) read through `rows()` | — |
-| tests | `nexdb-query/tests/query.rs` (3 reads of `.rows`), `tests/model/src/query.rs` unit tests (read `to_rows()`; `result.columns` → `columns()`) | — |
+| `rizzdb-core` | `ResultSet` fields private; `rows: Vec<Vec<Value>>` replaced by batches; new `ResultBatch`, `RowView`, `Rows`, `Column::gather`, `Column::data_type` | all below |
+| `rizzdb-query` | Signatures of `execute`, `execute_traced`, `run`, `explain`, `plan`, `Reader` unchanged; results are columnar (one batch per non-empty result in P1, not guaranteed) | — |
+| `rizzdb-query` | `Trace` gains `moved_columns`, `gathered_columns` (struct literals in tests, if any, add them) | `rizzdb-bench` V3 test |
+| `rizzdb-model` | `Expected { result: ResultSet, tolerance }` keeps its shape; `result` is batched; `tolerance` stays indexed by logical row and column; the doc comment of `tolerance` (`tests/model/src/query.rs:17`, "same shape as `result.rows`") becomes "one entry per logical row of `result`, one per output column" | `history.rs` (`result_matches`, unchanged) |
+| `rizzdb-bench` | `crash.rs` (aggregate check), `experiments.rs` (V3 category shares), `workload.rs` (aggregate and facet observations) read through `rows()` | — |
+| tests | `rizzdb-query/tests/query.rs` (3 reads of `.rows`), `tests/model/src/query.rs` unit tests (read `to_rows()`; `result.columns` → `columns()`) | — |
 
 Consumers must not rely on batch boundaries: the engine emits one batch per non-empty result
 today (the scan is one batch), the reference emits batches of at most 3 rows.
@@ -325,10 +325,10 @@ last, as today.
 Code comparison relies on the `Dict` type invariant that `dict` is sorted and distinct, not on
 a recheck: `Dict` fields are private except `dict`/`codes`, every `Dict` is built through
 `Dict::new`, which `debug_assert`s the invariant, and no code assigns `dict` afterwards. The
-producers: segment dictionaries (`nexdb-column/src/segment.rs`, "the sorted dictionary of
+producers: segment dictionaries (`rizzdb-column/src/segment.rs`, "the sorted dictionary of
 column `c`", built sorted at segment build), the delta and generation paths reusing a
-segment's `dict` (`nexdb-column/src/delta.rs`), the index fetch reusing the projection's
-(`nexdb-txn/src/index.rs`), and empty dictionaries (`nexdb-txn/src/columnar.rs`,
+segment's `dict` (`rizzdb-column/src/delta.rs`), the index fetch reusing the projection's
+(`rizzdb-txn/src/index.rs`), and empty dictionaries (`rizzdb-txn/src/columnar.rs`,
 `delta.rs`). `cmp_typed` already relies on the same invariant for `=`/`<` filters. U6 runs in
 debug builds, so an unsorted producer fails there.
 
@@ -356,7 +356,7 @@ and publication rules (Phase 11, ADR 0016, ADR 0019) are untouched.
 
 ### V3 re-run
 
-**Method (unchanged from Phase 7 / 7c):** `nexdb-experiment v3` with defaults (`--rows
+**Method (unchanged from Phase 7 / 7c):** `rizzdb-experiment v3` with defaults (`--rows
 1000000 --seed 1`), `release` profile, `SimVfs`; `setup` loads the table, builds the
 projection (`id, category, value`) and the index on `category`, compacts and collects; one
 pinned read-only view at `visible_ts`; categories chosen by measured counts closest to 5 %,
@@ -424,16 +424,16 @@ amount, which would move 8.2× above 10× if the Phase 8–11 read paths kept th
 
 | # | Test | Kind | Proves |
 | --- | --- | --- | --- |
-| U1 | `Column::gather` equals pushing `get(r)` for random `rows` (repeats, empty) over every variant, with NULLs, `Dict` with extras; `Dict` result shares `dict` (`Arc::ptr_eq`) | proptest (`nexdb-core`) | EC 2 |
+| U1 | `Column::gather` equals pushing `get(r)` for random `rows` (repeats, empty) over every variant, with NULLs, `Dict` with extras; `Dict` result shares `dict` (`Arc::ptr_eq`) | proptest (`rizzdb-core`) | EC 2 |
 | U2 | `Column::data_type` for every variant; `ResultBatch::new` panics on no columns and on unequal lengths; `ResultSet::new` drops empty batches, panics on wrong column count and type | unit | EC 1 |
 | U3 | `Debug` prints logical rows, truncated after 20 with the remaining count. Logical equality: the same rows split at two random sets of boundaries are equal; one changed cell, one extra row or different column names are unequal; `Dict` vs `Text` with the same strings equal; NULL slots with different payloads equal; both the fast and the lockstep path are hit | proptest | EC 5 |
 | U4 | Row view: `rows()` yields `row_count()` views with `ExactSizeIterator` length; `to_rows()` of `from_rows(c, r)` is `r`; `RowView::get` across batch boundaries | proptest | EC 3 |
 | U5 | `project` zero-copy path: for an identity selection without ORDER BY/LIMIT, the output `Int64` column's buffer is the scan column's (`as_ptr` equal); with a filter, ORDER BY or LIMIT the output equals the gather of the expected permutation | unit (`exec.rs`) | EC 2 |
 | U6 | `cmp_slots` equals `Value::cmp` of `get` for random columns of every orderable variant (NaN, ±0.0, ±inf, NULL, `Dict` codes and extras), including NULL slots whose code is out of range (`u32::MAX`) and a `Dict` over an empty dictionary (extras only) | proptest (`kernels.rs`) | EC 2 |
-| D1 | Existing `nexdb-query/tests/query.rs` (`check_all_paths`: every path vs the reference) and `differential.rs` (forced and automatic paths vs the row path, every path vs the reference, with maintenance, swaps, rebuilds, GC) — unchanged assertions, now comparing single-batch engine results with 3-row reference batches | differential | EC 4, 5, Invariant 1 |
+| D1 | Existing `rizzdb-query/tests/query.rs` (`check_all_paths`: every path vs the reference) and `differential.rs` (forced and automatic paths vs the row path, every path vs the reference, with maintenance, swaps, rebuilds, GC) — unchanged assertions, now comparing single-batch engine results with 3-row reference batches | differential | EC 4, 5, Invariant 1 |
 | D2 | New `reference_batches_cross_boundaries` (`tests/model/src/query.rs`): a 7-row result has batches of 3, 3, 1 rows and `matches` an engine-shaped single batch of the same rows; it fails on one changed cell in the last batch. `matches` counts the rows it iterates on both sides and asserts both iterators end together (defensive: the constructors make a mismatch with `row_count()` impossible, and U4 proves the `Rows` length) | unit | EC 4 |
-| D3 | History runs with `Op::Query` (`nexdb-query/tests/differential.rs`, through the `nexdb-txn` test harness's query hook) via `result_matches`, unchanged | differential | EC 4, 6 |
-| B1 | `nexdb-bench` tests (`experiments.rs` V3 at 3 000 rows, `correctness.rs`, `crash_loop.rs`) unchanged in what they assert; the V3 test additionally asserts, for every category, that both forced lookup traces have `moved_columns == 3` and `gathered_columns == 0` (the zero-copy path under the pushdown-exactness assumption) | integration | EC 3, 6 |
+| D3 | History runs with `Op::Query` (`rizzdb-query/tests/differential.rs`, through the `rizzdb-txn` test harness's query hook) via `result_matches`, unchanged | differential | EC 4, 6 |
+| B1 | `rizzdb-bench` tests (`experiments.rs` V3 at 3 000 rows, `correctness.rs`, `crash_loop.rs`) unchanged in what they assert; the V3 test additionally asserts, for every category, that both forced lookup traces have `moved_columns == 3` and `gathered_columns == 0` (the zero-copy path under the pushdown-exactness assumption) | integration | EC 3, 6 |
 | R1 | Ten-minute correctness run, `release-checked`, 0 divergences | long run | EC 6 |
 | M1 | V3 re-run protocol | measurement | EC 7 |
 
@@ -467,9 +467,9 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
     stays): aggregate results are per group, not per row, and V1/V3 do not depend on them; a
     typed group-key path is later work if a measurement asks for it.
 11. **The reference keeps evaluating row at a time** and only packs its output into batches,
-    using `Column::push` from `nexdb-core` (a shared but trivial dependency; the shared
+    using `Column::push` from `rizzdb-core` (a shared but trivial dependency; the shared
     `Column` equality is covered by U3 and the existing `batch.rs` tests).
-12. **Scans, the `Reader` trait, `nexdb-txn` and `nexdb-column` unchanged**: the measured cost
+12. **Scans, the `Reader` trait, `rizzdb-txn` and `rizzdb-column` unchanged**: the measured cost
     is in result building, and keeping the phase out of the read paths keeps it size S.
 13. **Result `Dict` columns share the segment dictionary** (retention of one dictionary per
     held result is accepted; see Data formats).
@@ -504,7 +504,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 3 | Reference evaluator packs output into 3-row batches (`REFERENCE_BATCH_ROWS`); test D2 | EC 4 | 1 | Reviewed | 834a149, 28b03ee |
 | 4 | V3 harness: per-path lookup `Trace`s and result row counts in `V3Point`, `to_rows()` medians on both paths for every category at ≤ 1 %, the B1 trace assertions; then the measurement from a separate commit: before/after worktrees (cherry-picked branch if needed), three alternating runs, count-median noise control; ten-minute correctness run (R1); "Phase 12 re-run" section and V3 verdict column in `docs/experiments/phase-7-results.md`; F2 update in `phase-7-findings.md`; ADR 0009 amendment note pointing to ADR 0021 (accepted with this spec) | EC 6, 7; B1 | 2, 3 | Reviewed | a8ea3e4 (harness), 428d1f5 (results), item 4 review commit (after 428d1f5) |
 
-**Order:** 2 and 3 are file-disjoint (`nexdb-query/src` vs `tests/model/src/query.rs`), but
+**Order:** 2 and 3 are file-disjoint (`rizzdb-query/src` vs `tests/model/src/query.rs`), but
 both commit to `main`; they run sequentially in one working tree, or in parallel only in
 separate worktrees. The review gate reviews them in table order. Item 4's harness commit is
 the "after" build of the V3 re-run; its results commit comes after the measurement.
@@ -525,7 +525,7 @@ this table or these notes; the review commit does (review log, finding 1).
   `Debug`.
 - `ResultSet::from_rows` also asserts that each row has one value per output column (a silent
   `zip` truncation would hide a shape bug).
-- Random test columns live in a shared `#[cfg(test)]` module, `nexdb_core::batch::testing`,
+- Random test columns live in a shared `#[cfg(test)]` module, `rizzdb_core::batch::testing`,
   used by the batch and the result tests.
 
 **Item 2** (decided by agent judgment (delegated 2026-11-02)):
@@ -537,11 +537,11 @@ this table or these notes; the review commit does (review log, finding 1).
   (`order.len() == batch.len()`), so a prefix is not moved.
 - `cmp_slots` also orders `Json` like `Value` (unreachable through `bind`), so the comparator
   is total over every variant.
-- `proptest` (already a workspace dependency) is a dev-dependency of `nexdb-query`, for U6.
+- `proptest` (already a workspace dependency) is a dev-dependency of `rizzdb-query`, for U6.
 
 **Item 3** (decided by agent judgment (delegated 2026-11-02)):
 
-- `REFERENCE_BATCH_ROWS` is a public constant of `nexdb_model::query` so tests and docs can
+- `REFERENCE_BATCH_ROWS` is a public constant of `rizzdb_model::query` so tests and docs can
   name it; the chunking helper stays private.
 
 **Item 4, harness** (decided by agent judgment (delegated 2026-11-02)):
@@ -595,9 +595,9 @@ the work item becomes `Reviewed`.
 | spec | agent review 1 | 10 API table missed the `tolerance` doc comment (`tests/model/src/query.rs:17`) | Added to the API table and item 1 |
 | spec | agent review 1 | 11 `Column::gather` clones `Dict` extras whole | Documented as a known O(distinct extras) cost (Types) |
 | 1–3 | agent code review | 1 (note) Spec bookkeeping: the implementation commits left items 1–3 `Pending` without commits and did not copy their agent-judgment decisions into Implementation notes; items 2–3 were implemented before item 1 was reviewed | Fixed in 28b03ee: statuses and commits recorded, decisions copied to Implementation notes, the batched review recorded there |
-| 2 | agent code review | 2 (low) U5 had no aggregate whose input is all NULL: NULL SUM/AVG output under ORDER BY untested (`crates/nexdb-query/src/exec.rs`, `aggregate_output_moves_or_gathers`) | Fixed in 28b03ee: `f` is NULL in the only `zz` row; GROUP BY cat ORDER BY `sum(f)` and `avg(f)`, asc (NULL first) and desc (NULL last) |
+| 2 | agent code review | 2 (low) U5 had no aggregate whose input is all NULL: NULL SUM/AVG output under ORDER BY untested (`crates/rizzdb-query/src/exec.rs`, `aggregate_output_moves_or_gathers`) | Fixed in 28b03ee: `f` is NULL in the only `zz` row; GROUP BY cat ORDER BY `sum(f)` and `avg(f)`, asc (NULL first) and desc (NULL last) |
 | 3 | agent code review | 3 (low) `batched` zipped each row with the columns, so a too-short or too-long reference row was silently truncated or padded short (`tests/model/src/query.rs:246`) | Fixed in 28b03ee: asserts each row's width equals the column count |
-| 1 | agent code review | 4 (low) U3's changed cell turned a text value into NULL only, never into another string, so equality's string comparison was not tested (`crates/nexdb-core/src/query.rs:1066-1078`) | Fixed in 28b03ee: `Int64` and `Text` cells change `k` to `k ^ 1` (always another value); floats keep `Some → None` (−0.0 and 0.0 are equal) |
+| 1 | agent code review | 4 (low) U3's changed cell turned a text value into NULL only, never into another string, so equality's string comparison was not tested (`crates/rizzdb-core/src/query.rs:1066-1078`) | Fixed in 28b03ee: `Int64` and `Text` cells change `k` to `k ^ 1` (always another value); floats keep `Some → None` (−0.0 and 0.0 are equal) |
 | 4 | agent code review | 1 (medium) The attribution of 8.2× → 5.4× and of the dirty-variant drop 4× → 1.1× to Phases 8–11 / the delta-log projection fetch was unmeasured (`phase-7-results.md`, Phase 12 re-run; F2 update; retro) | Fixed in the item 4 review commit: session 2 ran 846e95f (7c) against 514d209, three alternating runs: 8.1× vs 5.7× at 0.97 %, dirty 4.4× vs 1.1×; the slowdown is Phase 8–11 code, not the machine; the causing change is stated as not bisected, the delta-log fetch as a hypothesis; Phase 17 item |
 | 4 | agent code review | 2 (low) "The same absolute amount, as expected" holds only at 0.97 %; the 0.87 ms saved is about 2× the measured `to_rows()` | Fixed in the item 4 review commit: savings per category on both paths; the 2× gap flagged as unexplained with one hypothesis (warm `to_rows()` on a pre-built result) |
 | 4 | agent code review | 3 (low) The "Lookup with `to_rows()`" cell is median + median while the speedup uses per-run sums | Fixed in the item 4 review commit: column relabelled "median + median", speedup labelled "per-run sums" |

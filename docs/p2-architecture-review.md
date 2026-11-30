@@ -56,7 +56,7 @@ prototype-grade and will not carry the goal. The P1 documents understate this in
   checkpoint protocol and test probes; bypassed by `lsm_tables` / `admit_lsm_write`; reads are
   row-at-a-time `Arc<[Value]>` or whole `Vec`s (no multi-get, iterator or projection);
   `Store::apply_commit` calls `apply` on every table for every commit (O(tables)).
-- **P4 — two column stacks:** `nexdb-column` (segments, delta log, generations: resident
+- **P4 — two column stacks:** `rizzdb-column` (segments, delta log, generations: resident
   projections and the LSM memtable) and `colblock.rs` (on-disk PAX blocks): two encodings, two
   zone-map implementations, two scan paths. Projections are resident, 145 B/row, rewritten
   whole at checkpoints (the cause of the 58× write amplification at 100 commits/s).
@@ -104,17 +104,17 @@ prototype-grade and will not carry the goal. The P1 documents understate this in
 | Subsystem | Verdict | Size |
 | --- | --- | --- |
 | Model, differentials, `SimVfs`, crash loops | Keep, extend per feature | S per feature |
-| `nexdb-core` types and schema | Refactor (composite keys, one type dispatch, key encoding; `Query` out) | M |
-| `nexdb-log` WAL and recovery | Keep; batched sync; delete format 1 and upgrades | M |
-| `nexdb-log` manifest and checkpointer | Refactor (edit log, no listing per install, change-driven cadence) | M |
-| `nexdb-lsm` runs and compaction | Keep; lazy decode, column block v2, compression | M–L |
-| `nexdb-txn` commit path | Rebuild in place (group commit, three watermarks) | L |
-| `nexdb-txn` `lib.rs` | Split | M |
+| `rizzdb-core` types and schema | Refactor (composite keys, one type dispatch, key encoding; `Query` out) | M |
+| `rizzdb-log` WAL and recovery | Keep; batched sync; delete format 1 and upgrades | M |
+| `rizzdb-log` manifest and checkpointer | Refactor (edit log, no listing per install, change-driven cadence) | M |
+| `rizzdb-lsm` runs and compaction | Keep; lazy decode, column block v2, compression | M–L |
+| `rizzdb-txn` commit path | Rebuild in place (group commit, three watermarks) | L |
+| `rizzdb-txn` `lib.rs` | Split | M |
 | `Authority` and `lsm.rs` | Refactor (narrow traits, streaming and batched reads, key tree as secondary index) | L |
 | Bitmap index | Refactor (intersection, filtered counts, dirty only on change) | L |
-| Projections and `nexdb-column` | Retire as resident structures; keep the memtable delta log; merge codecs into `colblock` | L (mostly deletion) |
-| `nexdb-query` | Rebuild (logical plan, operator tree, joins, streaming); evaluate DataFusion/Arrow first | XL |
-| `nexdb-bench` | Keep; add the e-shop workload | M |
+| Projections and `rizzdb-column` | Retire as resident structures; keep the memtable delta log; merge codecs into `colblock` | L (mostly deletion) |
+| `rizzdb-query` | Rebuild (logical plan, operator tree, joins, streaming); evaluate DataFusion/Arrow first | XL |
+| `rizzdb-bench` | Keep; add the e-shop workload | M |
 
 ## 5. Sequence proposed
 

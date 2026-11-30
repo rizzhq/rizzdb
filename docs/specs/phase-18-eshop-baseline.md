@@ -18,7 +18,7 @@ measurements run against a workload shaped like the P2 goal, an e-shop.
 2. **fsync gate on `fio`.** The `commit-disk` validity gate decides from the device's raw
    fdatasync p50 (`fio`). The smoke run showed that the old gate (comparing 4 KiB and 16 KiB
    rows) rejects an honest network disk.
-3. **`nexdb-experiment eshop`.** The e-shop data set and the mix below, closed-loop and paced.
+3. **`rizzdb-experiment eshop`.** The e-shop data set and the mix below, closed-loop and paced.
    - **Reported per operation:** latency p50 / p99 / p99.9 / max, count, retries, aborts and
      skips.
    - **Reported for the whole run:** operations and commits per second; bytes written per
@@ -105,7 +105,7 @@ it back to back and it is reported separately.
 | Facet query | Category (Zipf), plus a brand (Zipf) in half of the queries. Counts per value of `color`, `size`, `material` and `price_band` among the matching products | No filtered facet counts or index intersection: `Txn::index_scan` on the more selective filter (decided from per-value counts known from loading), fetching only the 6 needed columns; the other filter and the counts are computed in the client |
 | Global facet | Unfiltered `facet_counts` of the `color` index | — |
 | Order history | A customer's (Zipf 0.8) last 20 orders | `index_lookup` on `orders.customer`, then a client-side sort by `created` (no ordered index) |
-| Analytics | Revenue per category for days ≥ today − 6 (7 days) | `nexdb_query::execute`: filter, group by `category`, `SUM(amount)` (no expressions in aggregates) |
+| Analytics | Revenue per category for days ≥ today − 6 (7 days) | `rizzdb_query::execute`: filter, group by `category`, `SUM(amount)` (no expressions in aggregates) |
 
 **Throughput** counts every completed operation, including skips and aborts. Commits per second
 counts committed write transactions only.
@@ -152,10 +152,10 @@ counts committed write transactions only.
   `.timer on`.
 - **Warm run:** a second process runs each query 3 times.
 - **Threads:** both runs are done twice, with `SET threads = 4` and with `SET threads = 1`.
-- **Cross-check:** the runner compares DuckDB's values with NexDB's and records `MISMATCH` if
+- **Cross-check:** the runner compares DuckDB's values with RizzDB's and records `MISMATCH` if
   they differ.
 
-NexDB is single-threaded. **P2 exit criterion 4's factor is against DuckDB with one thread.** The
+RizzDB is single-threaded. **P2 exit criterion 4's factor is against DuckDB with one thread.** The
 4-thread figure is reported for context.
 
 **Scale.** The run uses 10 M lines. `scan_table_columns` materializes one batch, so 50 M lines
@@ -195,7 +195,7 @@ Each command is logged with its wall time, and run 1's times recalibrate the est
   and, on failure, a line in `failures.txt`. It then uploads the run directory.
 - **Status:** the final `status` is `ok`, `partial` (some command failed) or `failed` (the
   setup failed). The gateway passes the status through; `bench-gcp.md` documents `partial`.
-- **Dry run:** `NEXDB_SUITE_DRY=1 bash gce-startup.sh <suite>` prints a suite's commands
+- **Dry run:** `RIZZDB_SUITE_DRY=1 bash gce-startup.sh <suite>` prints a suite's commands
   without the VM setup (the suite lists are functions).
 
 ### Targets
@@ -235,7 +235,7 @@ None.
 | --- | --- | --- | --- | --- | --- |
 | 1 | fio gate | Exit 2; unit test | — | Implemented | |
 | 2 | `eshop` data set, workload and driver | Exit 3; smoke test and stock invariant | — | Implemented | |
-| 3 | `eshop-analytics` with CSV and DuckDB SQL | Exit 4 (NexDB side); equality test | 2 | Implemented | |
+| 3 | `eshop-analytics` with CSV and DuckDB SQL | Exit 4 (RizzDB side); equality test | 2 | Implemented | |
 | 4 | Runner suites `baseline` and `analytics` with DuckDB | Exit 1, 4 | 1–3 | Implemented | gateway runs `p18-*`; crosscheck parse fix |
 | 5 | Three baseline runs, the analytics run, results, targets | Exit 5–7 | 4 | Implemented | [results](../experiments/phase-18-results.md), `p2-plan.md` targets |
 

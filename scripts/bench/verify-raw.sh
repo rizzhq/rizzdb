@@ -9,7 +9,7 @@
 #
 # Usage: scripts/bench/verify-raw.sh [LIST]
 #   LIST, if given, receives one line per compared file: `status<TAB>path<TAB>bytes`.
-#   NEXDB_BENCH_GW overrides the gateway URL (read by fetch-run.sh).
+#   RIZZDB_BENCH_GW overrides the gateway URL (read by fetch-run.sh).
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"

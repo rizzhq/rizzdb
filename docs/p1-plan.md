@@ -102,7 +102,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - Outcome (2026-11-03): group commit **not decided**. The real-disk measurement ran in the
   agent's VM (overlay root, write-back virtio cache): fsync share 92 %, about 7 100 commits/s
   saturated, paced `commit()` p99 5.28 ms; the rule would say "adopt", but the device is not
-  decision-grade. Group commit stays off; `nexdb-experiment commit-disk --dir <local SSD>` is
+  decision-grade. Group commit stays off; `rizzdb-experiment commit-disk --dir <local SSD>` is
   run on the user's host in the P1 joint review, and an "adopt" there adds the ADR, spec
   amendment and work item before Phase 11's commit-path work. It does not block Phase 11.
   The same runs show writer starvation on the unfair commit mutex under saturation (W = 16:

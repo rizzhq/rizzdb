@@ -48,7 +48,7 @@ no regression, and the effect of retirement. Part A's results are in
 
 Every gate on no regression is met. **One clause is missed:** "criterion 4 still met". Q3 is at
 3.14 × DuckDB's one-thread warm time, against 3.02 × in `p25-post`. Q3 already missed criterion 4
-in Phase 25a, and decision log row 34(a) left that miss open for Phase 27. NexDB's own Q3 moved
+in Phase 25a, and decision log row 34(a) left that miss open for Phase 27. RizzDB's own Q3 moved
 1.014 ×. The rest of the ratio's rise is DuckDB printing 32 ms instead of 33 ms in two of the
 three runs (see [Analytics](#analytics-at-10-m-lines)). The miss is recorded, and decision log
 row 40 asks the coordinator to confirm it.
@@ -153,7 +153,7 @@ swept.
 
 ## Analytics at 10 M lines
 
-`eshop-analytics --lines 10000000` with the DuckDB side in the same run (DuckDB v1.1.3). NexDB
+`eshop-analytics --lines 10000000` with the DuckDB side in the same run (DuckDB v1.1.3). RizzDB
 warm is the median of 5 warm runs; DuckDB warm is the median of its three rounds, in whole
 milliseconds.
 
@@ -163,11 +163,11 @@ milliseconds.
 | Q2 | 98.4 / 162.6 ms | 99.9 / 170.2 ms | **1.015** | 36, 36, 36 ms | 2.76, 2.77, 2.78 | **2.77 ×** | ≤ 1.1 ×: met; ≤ 3 ×: met |
 | Q3 | 99.7 / 173.4 ms | 101.1 / 181.0 ms | **1.014** | 32, 32, 33 ms | 3.16, 3.14, 3.06 | **3.14 ×** | ≤ 1.1 ×: met; ≤ 3 ×: **missed** |
 
-- **Q3 against DuckDB.** NexDB's Q3 is 100.6–101.1 ms in the post runs and 99.4–100.3 ms in
+- **Q3 against DuckDB.** RizzDB's Q3 is 100.6–101.1 ms in the post runs and 99.4–100.3 ms in
   pre. DuckDB's Q3 printed 33 ms in every pre run and in `p25-post-5`, but 32, 32 and 33 ms in
   the post runs. At DuckDB's 1 ms resolution, 101.1 ms is 3.02–3.11 × anything printed as 33 ms,
   and 3.11–3.21 × anything printed as 32 ms. So of the ratio's rise from 3.02 × to 3.14 ×, about
-  0.04 is NexDB (1.014 ×) and the rest is the rounding of DuckDB's timer. Either way, Q3 is above
+  0.04 is RizzDB (1.014 ×) and the rest is the rounding of DuckDB's timer. Either way, Q3 is above
   3 × in every post run, as it was in every Phase 25a run. Phase 25b does not touch the scan or
   the executor.
 - Results equal DuckDB's in every post run: 803158012856, 46731430514017 and 894962292227.

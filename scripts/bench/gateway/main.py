@@ -1,4 +1,4 @@
-"""NexDB bench gateway: a narrow HTTP front for measurement VMs (docs/bench-gcp.md).
+"""RizzDB bench gateway: a narrow HTTP front for measurement VMs (docs/bench-gcp.md).
 
 The only way agent sessions reach GCP. A shared key (header X-Bench-Key, injected by the
 session environment's proxy) authorizes; the gateway itself limits what can happen:
@@ -31,7 +31,7 @@ MACHINES = os.environ.get("BENCH_MACHINES", "c3-standard-4-lssd").split(",")
 MAX_ACTIVE = int(os.environ.get("BENCH_MAX_ACTIVE", "1"))
 MAX_PER_DAY = int(os.environ.get("BENCH_MAX_PER_DAY", "12"))
 MAX_HOURS = int(os.environ.get("BENCH_MAX_HOURS", "4"))
-REPO = os.environ.get("BENCH_REPO", "jsedlacek/nexdb")
+REPO = os.environ.get("BENCH_REPO", "rizzhq/rizzdb")
 
 COMPUTE = f"https://compute.googleapis.com/compute/v1/projects/{PROJECT}/zones/{ZONE}"
 STORAGE = f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o"

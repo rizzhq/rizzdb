@@ -7,11 +7,11 @@ Open-source databases we study when designing a phase. They are shallow clones i
 ./scripts/fetch-refs.sh
 ```
 
-**Study, don't copy.** NexDB has no license yet. Read these for ideas and for failure modes we
+**Study, don't copy.** RizzDB has no license yet. Read these for ideas and for failure modes we
 need to handle. Do not paste their code. If a design is adapted closely, cite the source file in
 the spec or ADR.
 
-## What to read, by NexDB topic
+## What to read, by RizzDB topic
 
 | Topic (ADR / phase) | Where to look |
 | --- | --- |
@@ -52,7 +52,7 @@ the spec or ADR.
 | tigerbeetle | github.com/tigerbeetle/tigerbeetle | Zig | Apache-2.0 | Deterministic simulation (VOPR), storage fault model |
 | roaring-rs | github.com/RoaringBitmap/roaring-rs | Rust | MIT / Apache-2.0 | The bitmap library planned for ADR 0008 |
 | tikv | github.com/tikv/tikv | Rust | Apache-2.0 | Distributed transactional KV under TiDB: Percolator transactions, Raft, GC safe point (M8) |
-| tiflash | github.com/pingcap/tiflash | C++ | Apache-2.0 | TiDB's columnar replica: delta merge over a row store's change stream, learner reads; the closest analogue to NexDB's hybrid bet |
+| tiflash | github.com/pingcap/tiflash | C++ | Apache-2.0 | TiDB's columnar replica: delta merge over a row store's change stream, learner reads; the closest analogue to RizzDB's hybrid bet |
 
 | rocksdb | github.com/facebook/rocksdb | C++ | Apache-2.0 / GPL-2.0 | The reference LSM: table cache and open-file bound, write stalls and slowdown, compaction picking, block format |
 | arrow-rs | github.com/apache/arrow-rs | Rust | Apache-2.0 | Arrow arrays, validity bitmaps and compute kernels (ADR 0009, P4 batches) |

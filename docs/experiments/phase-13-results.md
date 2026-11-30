@@ -48,7 +48,7 @@ use the code of `2798e1d` (before item 2b) and of `07587dd` (item 2b) with `a483
 measurement change cherry-picked in scratch worktrees (no other change), release builds, run
 one at a time, 2026-11-03 20:52–21:05 UTC, load average 2.5–3.6 before each run (the runs'
 own threads; a read-only review agent was idle):
-`nexdb-experiment latency --seconds 60 --storage reference [--segment-size 1048576]`, the
+`rizzdb-experiment latency --seconds 60 --storage reference [--segment-size 1048576]`, the
 Phase 10/11 configuration (`SimVfs`, 1 M rows, two writers paced at 1 000 commits/s,
 checkpoint and projection compaction every 10 s, GC every 100 ms), standard mode, 4 MiB
 segments (the bench's size) and 1 MiB segments, three runs each, interleaved. (The first
@@ -151,7 +151,7 @@ run, oversized reopen), `82769b9` (help tail, saturated runs; their code is unch
 
 ### Latency run with LSM tables (exit criterion 8)
 
-`nexdb-experiment latency --seconds 60 --storage lsm|reference`, three runs each, interleaved;
+`rizzdb-experiment latency --seconds 60 --storage lsm|reference`, three runs each, interleaved;
 the L1 workload as in Phases 10 and 11 (standard mode, `SimVfs`, 1 M rows, projection and
 index attached). With LSM tables the run first settles the storage (no flush or compaction due)
 so the load's work is not in the window; it made no difference here (identical counters).
@@ -230,7 +230,7 @@ below the reference's 57×, and without forced checkpoints near the target.
 
 ### Reads: LSM against the reference authority (exit criterion 9)
 
-`nexdb-experiment lsm-reads --rows 1000000 --ops 20000 --seed 1|2|3`: the experiment table
+`rizzdb-experiment lsm-reads --rows 1000000 --ops 20000 --seed 1|2|3`: the experiment table
 loaded through commits of 1 000 rows, every tenth key deleted (absent keys inside the runs'
 key ranges), checkpointed and settled (row tree: L1 3, L2 5–6 runs; key tree: L1 4, L2 0–1);
 for each kind the engine is reopened (cold: empty cache, 128 MiB), the kind's operations run
@@ -275,14 +275,14 @@ differ more).
 
 ### Saturated commits
 
-`nexdb-experiment latency --commit-rate 1000000 --seconds 10 --storage lsm|reference` (two
+`rizzdb-experiment latency --commit-rate 1000000 --seconds 10 --storage lsm|reference` (two
 writers, each commit a point read plus one write; readers running), two runs each: LSM 18 330 /
 18 388 commits/s, reference 40 764 / 42 345. The writers' point read dominates (40 µs p50 with
 LSM against 3 µs, above). No stall in either LSM run. A Phase 17 item with the read cost above.
 
 ### Help path without an executor (amendment 12)
 
-`nexdb-experiment help-tail --commits 3000000 --seed 1|2|3`: single-row inserts into a fresh
+`rizzdb-experiment help-tail --commits 3000000 --seed 1|2|3`: single-row inserts into a fresh
 LSM table, no executor, so stalled committers flush and (at `l0_stop` uninstalled runs)
 checkpoint themselves.
 
@@ -301,7 +301,7 @@ did not occur and is not measured here (open, Phase 17).
 
 ### The 4× run (exit criterion 5)
 
-`nexdb-memory larger-than-memory --dir <empty dir> --budget-mib 64 --seconds 300 --seed
+`rizzdb-memory larger-than-memory --dir <empty dir> --budget-mib 64 --seconds 300 --seed
 1|2|3` (`StdVfs` on the overlay root file system, thread executor): table `big(k, ver, pad)`
 with 150–249-byte pads, 1 186 000 rows loaded in commits of 1 000 rows (12–13 s), then 300 s
 of two writers paced at 2 000 commits/s in total (67 % updates, 19 % inserts, 14 % deletes;
@@ -347,7 +347,7 @@ names: compaction inputs are retired when their last root drops but deleted only
 checkpoint's cleanup (the checkpoint task runs every 64 MiB of WAL). Not a criterion; recorded
 for Phase 17 (cleanup after compaction installs).
 
-**Oversized segments** (`nexdb-memory oversized-reopen --dir <dir> --written-budget-mib 1024
+**Oversized segments** (`rizzdb-memory oversized-reopen --dir <dir> --written-budget-mib 1024
 --budget-mib 64 --wal-mib 128`): an LSM database written under a 1 GiB budget (segment cap
 64 MiB), 827 000 rows, no checkpoint after the table's creation; reopened with a 64 MiB budget
 (cap 4 MiB for new segments): 134 MB of WAL replayed in 483 ms, **replay heap peak 160.6 MB**,
@@ -369,7 +369,7 @@ level-0 push-down while the table has write traffic unless it is a trivial move 
 Decided by agent judgment (delegated 2026-11-02).
 
 **Runs** (2026-11-03, 19:20–20:27 UTC, same machine and conditions as item 8, sequential, from
-copies of the release binaries): `nexdb-experiment latency --seconds 600|60 --storage lsm`
+copies of the release binaries): `rizzdb-experiment latency --seconds 600|60 --storage lsm`
 (`LsmConfig::standard()`, every run printed the same `lsm config` as item 8; the L1 workload,
 `SimVfs`, 1 M rows, about 980 commits/s, 4 MiB segments, the harness's checkpoint every 10 s).
 After binary `4d4da8b`; before binary `7879348` (item 8's code). The **debt-inclusive** figure
@@ -449,7 +449,7 @@ debt-inclusive) stay open for Phase 17.
   helped, p50 145 ms, max 154 ms (133 / 159 ms); one helper checkpoint, 305 ms (269 ms); 100.6 s
   (97.1 s). Within about 10 % of item 8; the helper checkpoint of an entry-less table still
   freezes and flushes (rule A's first case).
-- **Crash loop** (`nexdb-experiment crash --storage lsm --iterations 20 --seed 1..10`, release
+- **Crash loop** (`rizzdb-experiment crash --storage lsm --iterations 20 --seed 1..10`, release
   `4d4da8b`): 20/20 recoveries in every seed, every content check equal; 630–1 237 commits,
   1–5 checkpoints and 15–20 re-persists per seed, 478–919 installs and 493–937 LSM components
   checked, 504–965 flushes and 85–171 compactions; all recoveries at `A` (as in item 7: the

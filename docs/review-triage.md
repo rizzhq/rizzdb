@@ -72,19 +72,19 @@ Phase 30b: 14; P4: 35; P5: 2; done: 9; not planned: 6.
 | Dead projection code that still runs on every `DeltaWriter::push` (`Chunk.shadows`) | Ag | P3 / 29 |
 | `AnyManifest`, `SyncWriter::as_any_mut`, overlapping `ApplySink` methods, unused `Reader` methods, `DurableState` | Ag, C, F | P3 / 29 (the `ApplySink` pairs are two states, documented, not merged: row 85) |
 | Single-implementor traits (`TableStorage`, `LsmProbe`) | F, Ag | P3 / 29 |
-| `nexdb-column` holds only a memtable; fold it into `nexdb-lsm` | all | P3 / 29 |
-| The column scan has no transaction dependency; move it to `nexdb-lsm` | Ag | P3 / 29 |
-| Indexes and facets inside `nexdb-txn`; extract `nexdb-index` | Ag, F, As | P3 / 29 |
-| `nexdb_core::query` belongs in `nexdb-query` | C, Ag | P3 / 29 |
+| `rizzdb-column` holds only a memtable; fold it into `rizzdb-lsm` | all | P3 / 29 |
+| The column scan has no transaction dependency; move it to `rizzdb-lsm` | Ag | P3 / 29 |
+| Indexes and facets inside `rizzdb-txn`; extract `rizzdb-index` | Ag, F, As | P3 / 29 |
+| `rizzdb_core::query` belongs in `rizzdb-query` | C, Ag | P3 / 29 |
 | `EngineInner` has 48 fields across 15 `impl` blocks | all | P3 / 29 |
 | `index.rs`, `lsm.rs`, `run.rs`, `manifest.rs` are monoliths; split by ownership | C, Ag, As | P3 / 29 |
 | Test hooks, `testing` modules, the merge-all oracle and hot-path counters are in production builds | F, Ag, As, C | P3 / 29 |
 | `Bands::decoded` and `Column`'s fields are public without validation | Ag2 | P3 / 29 |
 | The awk lints are textual; the slot rule has no fixture | F, Ag, As | P3 / 28 (fixture); P3 / 29 (replace by visibility where a boundary moves) |
-| `nexdb-bench`: 19 hand-parsed subcommands mixing verification harnesses and benchmarks | Ag | P3 / 29 (split harnesses from benchmarks only) |
+| `rizzdb-bench`: 19 hand-parsed subcommands mixing verification harnesses and benchmarks | Ag | P3 / 29 (split harnesses from benchmarks only) |
 | `tests/model/src/history.rs`: 17 flags, 38 table-specific operations | Ag | P4 / 33, before joins |
 | No facade crate; `Engine: Deref<Target = EngineInner>`; storage chosen in `EngineConfig`, not the table definition; positional rows | Ag | P4 / 37 (P2 row 71) |
-| `Reader` mirrors `Txn` with concrete `nexdb-txn` types | Ag | P4 / 33 |
+| `Reader` mirrors `Txn` with concrete `rizzdb-txn` types | Ag | P4 / 33 |
 | No `DROP TABLE`, truncate or rename | F, Ag | P4 / 36 |
 | Sync, thread-local engine against an async server; `BatchStream` borrows the transaction | Ag | P4 / 37 |
 | Dense timestamps, one commit section, no partition id, no replication position in the log | Ag | P5 |

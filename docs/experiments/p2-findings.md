@@ -27,7 +27,7 @@ decision 2).
 | 2 | Group commit: "at least 4× from W = 1 to W = 16 on that host's device, with no single `commit()` above a bound under saturation" | **Met** | Preallocated (the default since row 12) W16/W1: NVMe **4.47 ×** (4.47, 4.35, 4.62), pd **6.79 ×** (7.52, 6.50, 6.79); `over_100ms` 0 and max commit 38.6 / 36.0 / 38.6 ms. Phase 18: 0.94 × / 0.90 ×, max 206 ms; Phase 20 (`p20-commit-2..4`): 4.74 × / 7.53 × |
 | 3 | Facets under filters: "counts for N facet indexes under a conjunction of filters are within the target at the catalog size. A stock or price update does not dirty unrelated facets" | **Met** | Facet p99 **14.643 ms** (14.643, 14.572, 14.770; target ≤ 338 ms; Phase 18: 1 015 ms), every facet op on the bitmap path (0 `NotCovered`); dirty inserts of brand, category, color, size and material 0 in every run (`[0,0,0,0,0,2640,339]`, `[…,2570,331]`, `[…,2616,337]`). Builds on Phases 24 and 24b |
 | 4 | Analytics: "a column scan with aggregate on 10–50 M order lines is within a factor (target) of DuckDB on the same host" | **Met at 10 M and at 50 M** | 10 M: Q2 **2.77 ×**, Q3 **2.37 ×**; 50 M: Q2 **2.84 ×**, Q3 **2.43 ×** DuckDB 1.1.3 on one thread (target ≤ 3 ×; Phase 18: Q2 53 ×, Q3 60 ×); results equal DuckDB's in all six crosschecks. Two verdicts below |
-| 5 | "Composite PK, unique and range secondary indexes, decimal/date/timestamp: covered by the model and the differentials. The crash loop covers them and DDL" | **Met** | Definition of done at the measured `crates/` tree (1 330 tests in the nextest run, plus the `NEXDB_LSM_TINY=1` and `NEXDB_STORAGE=column` runs); a 300-run `release-checked` crash campaign, fresh seeds 1900–1949 × three storages × 0 / 50 % async, backup stream on: **300 of 300** (spec note 5). Builds on Phases 22 and 23 |
+| 5 | "Composite PK, unique and range secondary indexes, decimal/date/timestamp: covered by the model and the differentials. The crash loop covers them and DDL" | **Met** | Definition of done at the measured `crates/` tree (1 330 tests in the nextest run, plus the `RIZZDB_LSM_TINY=1` and `RIZZDB_STORAGE=column` runs); a 300-run `release-checked` crash campaign, fresh seeds 1900–1949 × three storages × 0 / 50 % async, backup stream on: **300 of 300** (spec note 5). Builds on Phases 22 and 23 |
 | 6 | "Write amplification follows change at every rate in the benchmark, including low rates. This closes P1's open item" | **Met** (the user's equal-work protocol, row 38; joint review, row 48) | Median `r` of `wa-eq-100` **4.159** (4.444, 4.159, 4.159; target ≤ 10; P1: 58.4 ×; `p26-pre-1`: 40.68); `wa-eq-100` ÷ `wa-eq` 0.9995 (gate [0.833, 1.2]); equal work in every run. Read from `p26-post-1..3` (decision 17). P1's 600-s protocol (`wa-lsm-100`) is reported only, at 15.47 × with debt |
 | 7 | "No regression: P1 criteria 1, 3, 4, 6 and 8 still hold. Criterion 2 (larger than memory) holds for order tables with secondary indexes" | **Met, with a proxy** (P1 2, decision 16) **and a restatement** (P1 3, row 37(a)) | Table [below](#p1-criteria-under-criterion-7) |
 
@@ -59,7 +59,7 @@ The preallocated `commit-disk` is gated against fio's overwrite job (decision 8)
 
 ## Criterion 4 — 10 M and 50 M separately
 
-NexDB warm is the bench's median of 5 warm runs; DuckDB warm is the median of its three gated
+RizzDB warm is the bench's median of 5 warm runs; DuckDB warm is the median of its three gated
 rounds (decision 6).
 
 | Size | Q2 ÷ DuckDB (runs → median) | Q3 ÷ DuckDB (runs → median) | Results | Verdict |

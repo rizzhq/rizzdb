@@ -2,8 +2,8 @@
 // projections. The script expects exactly the lines that end with a VIOLATION comment to be
 // reported. This file is never compiled.
 
-use nexdb_core::ProjectionDef; // VIOLATION: a type
-use nexdb_core::{ProjectionId, TableId}; // VIOLATION: a braced import
+use rizzdb_core::ProjectionDef; // VIOLATION: a type
+use rizzdb_core::{ProjectionId, TableId}; // VIOLATION: a braced import
 
 fn engine(e: &Engine, t: TableId) -> usize {
     e.create_projection("p", t, vec![]); // VIOLATION: a call

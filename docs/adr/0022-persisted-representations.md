@@ -85,24 +85,24 @@ The body above is unchanged. What it says that is no longer true:
 
 ## Amendments (Phase 29c, 2026-11-29)
 
-### 2026-11-29, Phase 29c I2: the index file and the checkpoint decisions are in `nexdb-index`
+### 2026-11-29, Phase 29c I2: the index file and the checkpoint decisions are in `rizzdb-index`
 
 Follows `5c2536f` (Phase 29c item 6, I2; review of item 6, F2: this amendment was due in that
 commit). The index component's file format, its reader with the decode rules X1–X11 and its
 writers (`read_index_file`, `write_index_file_buffered`; formerly
-`crates/nexdb-txn/src/index_file.rs`) are the module `nexdb_index::file`, and the rewrite rule
+`crates/rizzdb-txn/src/index_file.rs`) are the module `rizzdb_index::file`, and the rewrite rule
 with the checkpoint's decisions (`decide`, `decide_capture`, `write_rep_file`; formerly
-`crates/nexdb-txn/src/persist.rs`) the module `nexdb_index::persist`, both unchanged. The
+`crates/rizzdb-txn/src/persist.rs`) the module `rizzdb_index::persist`, both unchanged. The
 engine's checkpoint capture (which pins the snapshot and takes the commit section) calls
 them. The load, the exact replay and the settle at open move with the index writer (I3).
 
-### 2026-11-29, Phase 29c I3: load, exact replay and settle are in `nexdb-index`
+### 2026-11-29, Phase 29c I3: load, exact replay and settle are in `rizzdb-index`
 
 In the commit that moves them (Phase 29c item 7, I3). The loading of persisted
 representations at recovery (`load`, `apply`, `end_replay`, `finish_report`; formerly
-`crates/nexdb-txn/src/loaded.rs`) is the module `nexdb_index::recovery`, and the loaded
+`crates/rizzdb-txn/src/loaded.rs`) is the module `rizzdb_index::recovery`, and the loaded
 writer's inversion, exact replay and end-of-replay settle (`LoadedIndexWriter`) are in
-`nexdb_index::writer`, unchanged; they read the recovered tables through `RowSource` (ADR
+`rizzdb_index::writer`, unchanged; they read the recovered tables through `RowSource` (ADR
 0024's amendment of 2026-11-28). The engine's recovery builds their options from its
 configuration (`LoadOptions`), calls them at the same points of replay and attaches the
-survivors. The decode tests of the index file run in `nexdb-index` (`file_tests`).
+survivors. The decode tests of the index file run in `rizzdb-index` (`file_tests`).

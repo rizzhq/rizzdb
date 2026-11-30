@@ -93,7 +93,7 @@ its pre is met.
 
 ## Correctness (exit 9)
 
-The full definition of done, including loom and `NEXDB_LSM_TINY`, passed on the measured
+The full definition of done, including loom and `RIZZDB_LSM_TINY`, passed on the measured
 commit: 1 038 of 1 038 tests, and again with tiny LSM settings. The model differential covers
 unique, non-unique, composite, nullable and `Float64` indexes and index DDL on all three
 storages; spec note 14 lists two stated gaps. The crash loop with build crash points ran a

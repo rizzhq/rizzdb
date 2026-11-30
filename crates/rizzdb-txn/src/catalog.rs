@@ -1,0 +1,931 @@
+//! The catalog history and the table registry as one immutable snapshot (Phase 2 spec,
+//! "Catalog history"; Phase 8 spec, "Catalog and tables"; Phase 21 spec, "Catalog snapshot",
+//! P2 decision log row 8).
+//!
+//! The engine publishes the current [`CatalogSnapshot`] through a root cell
+//! (`LockClass::Catalog`, rank `ROOT`, O(1) holds). Only DDL (in a drained commit section) and
+//! engine construction replace it, as a whole: DDL clones the catalog vectors and shares every
+//! existing `Arc<Table>`. The orders are the protocol:
+//!
+//! - DDL writer (drained commit section): the section's copy and the cell take the next
+//!   snapshot → `schema_changed`, the commit stream and the history → `visible_ts` (Release);
+//! - reader (`Txn::begin`): `visible_ts` (Acquire) → the snapshot, kept for the transaction's
+//!   life. A reader that saw `visible_ts ≥ T` loads a snapshot with every DDL at or below `T`;
+//!   a newer snapshot is harmless (entries carry `commit_ts` and the catalog version, and
+//!   lookups go by version).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use rizzdb_core::{
+    CatalogVersion, Error, IndexDef, IndexId, Result, Row, TableDef, TableId, Timestamp,
+};
+use rizzdb_log::CommitRecord;
+#[cfg(all(test, loom))]
+use rizzdb_log::RowMutation;
+use rizzdb_log::recovery::OwnedPrev;
+
+use crate::authority::{Applied, Prev};
+use crate::table::Table;
+use rizzdb_base::cell::RootCell;
+use rizzdb_base::locks::LockStats;
+use rizzdb_base::sync::{AtomicU64, Ordering};
+
+/// One DDL step.
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub def: TableDef,
+}
+
+/// One `create_index` step.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub def: IndexDef,
+}
+
+/// Phase 23 (ADR 0030): a change to an existing index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    /// An ordered index became readable.
+    IndexReady(IndexId),
+    /// An index (either kind) was dropped.
+    DropIndex(IndexId),
+}
+
+/// One `IndexReady` or `DropIndex` step.
+#[derive(Clone, Debug)]
+pub(crate) struct LifecycleEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub change: Lifecycle,
+}
+
+/// Results of one GC pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcStats {
+    /// The horizon used.
+    pub horizon: Timestamp,
+    /// Versions removed.
+    pub versions_removed: usize,
+    /// Rows removed entirely.
+    pub rows_removed: usize,
+}
+
+/// One GC step of an authority (Phase 10 spec, "Authority trait changes").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneStep {
+    /// What the step reclaimed.
+    pub stats: GcStats,
+    /// Change-list entries at or below the horizon remain (step again).
+    pub more: bool,
+}
+
+/// The catalog history: every DDL step with its commit timestamp and catalog version
+/// (Phase 2 spec, "Catalog history"), unchanged from P0.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Catalog {
+    /// Table DDL, ascending catalog version (versions are shared with `indexes` and
+    /// `lifecycle`).
+    pub tables: Vec<CatalogEntry>,
+    /// Index DDL, ascending catalog version.
+    pub indexes: Vec<IndexEntry>,
+    /// Phase 23: readiness and drops, ascending catalog version.
+    pub lifecycle: Vec<LifecycleEntry>,
+}
+
+/// The catalog and every table (Phase 21 spec, "Catalog snapshot"): immutable once
+/// published, replaced as a whole by DDL. Tables are never dropped, so a table's `Arc<Table>`
+/// is the same in every snapshot that has it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CatalogSnapshot {
+    pub catalog: Catalog,
+    pub tables: BTreeMap<TableId, Arc<Table>>,
+}
+
+impl Catalog {
+    pub fn catalog_version_at(&self, ts: Timestamp) -> CatalogVersion {
+        let tables = self
+            .tables
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
+        let indexes = self
+            .indexes
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
+        let lifecycle = self
+            .lifecycle
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
+        tables
+            .chain(indexes)
+            .chain(lifecycle)
+            .max()
+            .unwrap_or(CatalogVersion::ZERO)
+    }
+
+    pub fn latest_catalog_version(&self) -> CatalogVersion {
+        let t = self.tables.last().map(|e| e.version);
+        let i = self.indexes.last().map(|e| e.version);
+        let l = self.lifecycle.last().map(|e| e.version);
+        t.max(i).max(l).unwrap_or(CatalogVersion::ZERO)
+    }
+
+    /// Phase 23: records a readiness or a drop.
+    pub fn add_lifecycle(&mut self, entry: LifecycleEntry) {
+        self.lifecycle.push(entry);
+    }
+
+    /// Whether `change` happened at or below `version`.
+    fn happened(&self, version: CatalogVersion, change: Lifecycle) -> Option<&LifecycleEntry> {
+        self.lifecycle
+            .iter()
+            .take_while(|e| e.version <= version)
+            .find(|e| e.change == change)
+    }
+
+    /// Phase 23: table `table`'s ordered indexes at `version` that are not dropped there, in id
+    /// order.
+    pub fn ordered_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<&IndexDef> {
+        self.indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.def.table == table && e.def.is_ordered())
+            .filter(|e| !self.index_dropped(version, e.def.id))
+            .map(|e| &e.def)
+            .collect()
+    }
+
+    /// Phase 23 (ADR 0029 decision 5): the catalog version of table `table`'s last
+    /// `CreateIndex` or `DropIndex` of an ordered index at or below `version` (`ZERO` if none).
+    /// A write whose snapshot's value is below the latest one is refused (`SchemaChanged`).
+    pub fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
+        let ordered_of_table = |i: IndexId| {
+            self.indexes
+                .iter()
+                .any(|e| e.def.id == i && e.def.table == table && e.def.is_ordered())
+        };
+        let created = self
+            .indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.def.table == table && e.def.is_ordered())
+            .map(|e| e.version);
+        let dropped = self
+            .lifecycle
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| matches!(e.change, Lifecycle::DropIndex(i) if ordered_of_table(i)))
+            .map(|e| e.version);
+        created.chain(dropped).max().unwrap_or(CatalogVersion::ZERO)
+    }
+
+    /// Phase 23: whether index `index` is dropped at or below `version`.
+    pub fn index_dropped(&self, version: CatalogVersion, index: IndexId) -> bool {
+        self.happened(version, Lifecycle::DropIndex(index))
+            .is_some()
+    }
+
+    /// Phase 23: the commit timestamp at which ordered index `index` became readable, if it
+    /// did at or below `version`.
+    #[allow(dead_code)] // Phase 23 item 5: index reads check readiness.
+    pub fn index_ready(&self, version: CatalogVersion, index: IndexId) -> Option<Timestamp> {
+        self.happened(version, Lifecycle::IndexReady(index))
+            .map(|e| e.commit_ts)
+    }
+
+    pub fn index_def(&self, version: CatalogVersion, index: IndexId) -> Result<&IndexDef> {
+        self.indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .map(|e| &e.def)
+            .find(|d| d.id == index)
+            .ok_or(Error::UnknownIndex { index })
+    }
+
+    pub fn index_by_name(&self, version: CatalogVersion, name: &str) -> Option<IndexId> {
+        self.indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .find(|e| e.def.name == name)
+            .map(|e| e.def.id)
+    }
+
+    /// Adds an index definition created at `commit_ts`.
+    pub fn add_index(&mut self, entry: IndexEntry) {
+        self.indexes.push(entry);
+    }
+
+    /// Table `table`'s newest definition at or below `version` (Phase 16: a table has one
+    /// entry per definition).
+    pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
+        let n = self.tables.partition_point(|e| e.version <= version);
+        self.tables[..n]
+            .iter()
+            .rev()
+            .map(|e| &e.def)
+            .find(|d| d.id == table)
+            .ok_or(Error::UnknownTable { table })
+    }
+
+    /// The table named `name` at `version` (table names never change).
+    pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
+        self.tables
+            .iter()
+            .take_while(|e| e.version <= version)
+            .find(|e| e.def.name == name)
+            .map(|e| e.def.id)
+            .ok_or_else(|| Error::UnknownTableName {
+                name: name.to_owned(),
+            })
+    }
+
+    /// The number of tables (Phase 16: entries are per definition, ids are dense).
+    pub fn table_count(&self) -> usize {
+        self.tables
+            .iter()
+            .map(|e| e.def.id.get() as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Table `table`'s newest definition.
+    #[cfg(all(test, loom))]
+    pub fn latest_table_def(&self, table: TableId) -> Result<&TableDef> {
+        self.table_def(CatalogVersion::new(u64::MAX), table)
+    }
+
+    /// Adds a table definition created at `entry.commit_ts`.
+    ///
+    /// `ColumnId` is an index into an append-only slot list (ADR 0020): a later definition of
+    /// the same table only appends slots, never removes or reorders one (asserted in debug
+    /// builds).
+    pub fn add_table(&mut self, entry: CatalogEntry) {
+        if let Some(previous) = self.tables.iter().rev().find(|e| e.def.id == entry.def.id) {
+            debug_assert!(
+                columns_extend(&previous.def, &entry.def),
+                "table {}: a catalog append removed or reordered a column slot",
+                entry.def.id
+            );
+        }
+        self.tables.push(entry);
+    }
+}
+
+/// Whether `next` keeps every column slot of `previous` in place (same type and nullability;
+/// names may change) and the same primary key (ADR 0020).
+pub(crate) fn columns_extend(previous: &TableDef, next: &TableDef) -> bool {
+    next.columns.len() >= previous.columns.len()
+        && previous
+            .columns
+            .iter()
+            .zip(&next.columns)
+            .all(|(a, b)| a.data_type == b.data_type && a.nullable == b.nullable)
+        && previous.primary_key == next.primary_key
+}
+
+impl CatalogSnapshot {
+    /// A table that exists in the catalog.
+    ///
+    /// # Panics
+    ///
+    /// If the table has no storage (callers resolve it in the catalog first).
+    pub fn table(&self, table: TableId) -> &Arc<Table> {
+        self.tables
+            .get(&table)
+            .unwrap_or_else(|| panic!("table {table} has no storage"))
+    }
+
+    /// Adds a table and its storage (building the next snapshot, before publication).
+    pub fn add_table(&mut self, entry: CatalogEntry, table: Arc<Table>) {
+        debug_assert_eq!(table.id, entry.def.id, "the table's own entry");
+        self.tables.insert(entry.def.id, table);
+        self.catalog.add_table(entry);
+    }
+
+    /// The timestamp of the last commit that mutated `table` (0 if none since the engine
+    /// started, or none replayed by its recovery).
+    pub fn last_mutation(&self, table: TableId) -> Timestamp {
+        self.tables
+            .get(&table)
+            .map_or(Timestamp::ZERO, |t| t.last_mutation())
+    }
+
+    /// **Tests:** [`apply_commit`] to the record's tables, with each mutation's `prev` read from
+    /// its table at `applied_through` (what `Txn::prepare` computes from the transaction's
+    /// reads).
+    #[cfg(all(test, loom))]
+    pub fn apply_test_commit(&self, record: &CommitRecord) {
+        let prevs: Vec<Option<OwnedPrev>> = record
+            .mutations
+            .iter()
+            .map(|m| {
+                let table = &self.tables[&m.table];
+                let row = table
+                    .reader
+                    .get(table.sink.applied_through(), m.row_id)
+                    .expect("the reference authority never fails a read")?;
+                let def = self
+                    .catalog
+                    .latest_table_def(m.table)
+                    .expect("table in the catalog");
+                Some(OwnedPrev {
+                    len: u32::try_from(rizzdb_log::codec::row_len(&row)).expect("row fits"),
+                    key: def.key_of(&row),
+                    ts: Timestamp::ZERO,
+                    row: None,
+                })
+            })
+            .collect();
+        let mut ids: Vec<TableId> = record.mutations.iter().map(|m| m.table).collect();
+        ids.dedup();
+        let tables: Vec<Arc<Table>> = ids.iter().map(|t| self.tables[t].clone()).collect();
+        apply_commit(
+            &tables,
+            record,
+            &prevs,
+            &vec![None; prevs.len()],
+            &vec![Vec::new(); prevs.len()],
+        );
+    }
+}
+
+/// Commit step 5, touched-only (Phase 21 spec, "Apply algorithm"; ADR 0024 decision 3): the
+/// record's mutations, in write-set order (sorted by `(TableId, RowId)`), are applied run by
+/// run to `tables` (the tables the commit touches, in `TableId` order): exactly one
+/// `ApplySink::apply` per table, none for any other table. Each touched table's
+/// last-mutation timestamp is raised. `prevs[i]` is the version mutation `i` supersedes and
+/// `images[i]` its after-image if it is a patch (Phase 22: resolved in `prepare` or replay). A
+/// run whose table differs from the next handle is an engine bug (an unwind, which poisons).
+pub(crate) fn apply_commit(
+    tables: &[Arc<Table>],
+    record: &CommitRecord,
+    prevs: &[Option<OwnedPrev>],
+    images: &[Option<Row>],
+    deltas: &[Vec<crate::authority::IndexDelta>],
+) {
+    debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
+    debug_assert_eq!(
+        record.mutations.len(),
+        deltas.len(),
+        "one delta list per mutation"
+    );
+    debug_assert_eq!(
+        record.mutations.len(),
+        images.len(),
+        "one image per mutation"
+    );
+    debug_assert!(
+        record
+            .mutations
+            .windows(2)
+            .all(|w| (w[0].table, w[0].row_id) < (w[1].table, w[1].row_id)),
+        "mutations in write-set order"
+    );
+    let mut handles = tables.iter();
+    let mut applied: Vec<Applied<'_>> = Vec::new();
+    let mut at = 0;
+    for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
+        let table = handles.next();
+        assert!(
+            table.is_some_and(|t| t.id == run[0].table),
+            "engine bug: the commit's mutations of table {} have no table handle",
+            run[0].table
+        );
+        let Some(table) = table else { unreachable!() };
+        applied.clear();
+        applied.extend(
+            run.iter()
+                .zip(&prevs[at..at + run.len()])
+                .zip(&images[at..at + run.len()])
+                .zip(&deltas[at..at + run.len()])
+                .map(|(((m, p), image), index)| {
+                    let prev = p.as_ref().map(|p| Prev {
+                        len: p.len,
+                        key: &p.key,
+                    });
+                    Applied::new(m, image.as_ref(), prev).with_index(index)
+                }),
+        );
+        at += run.len();
+        table.sink.apply(record.commit_ts, &applied);
+        table.note_mutation(record.commit_ts);
+    }
+    assert!(
+        handles.next().is_none(),
+        "engine bug: a table handle without mutations"
+    );
+}
+
+/// Commit steps 5–6 (the publish step, ADR 0023 decision 2.4): `apply` the commit to the
+/// tables of the section's snapshot (they synchronize internally), run `before_publish` (the
+/// synchronous representations and the commit-stream push), then publish `visible_ts`.
+/// Readers only see versions with `commit_ts <= visible_ts`, so they never observe part of a
+/// transaction, on one table or across tables, and any snapshot that can observe the commit
+/// finds its record already queued.
+pub(crate) fn publish(
+    visible: &AtomicU64,
+    commit_ts: Timestamp,
+    apply: impl FnOnce(),
+    before_publish: impl FnOnce(),
+) {
+    apply();
+    before_publish();
+    visible.store(commit_ts.get(), Ordering::Release);
+}
+
+/// The first step of a DDL publish, in a drained commit section (Phase 21 spec, "Catalog
+/// snapshot"): the section's copy and the cell take `next`. DDL applies no table (ADR 0024
+/// decision 3). The caller then runs `schema_changed`,
+/// the commit stream and the history, and publishes `visible_ts` last. A reader that loads
+/// the cell before the swap gets the old snapshot, which does not have the DDL; one that loads
+/// it after resolves the new entries only at a snapshot at or above `commit_ts` (they carry
+/// it). Returns the previous snapshot, which the caller drops after the section is released.
+#[must_use]
+pub(crate) fn swap_for_ddl(
+    locks: &LockStats,
+    cell: &RootCell<CatalogSnapshot>,
+    section_catalog: &mut rizzdb_base::sync::Arc<CatalogSnapshot>,
+    next: CatalogSnapshot,
+) -> rizzdb_base::sync::Arc<CatalogSnapshot> {
+    let next = rizzdb_base::sync::Arc::new(next);
+    *section_catalog = next.clone();
+    cell.swap(locks, next)
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use rizzdb_core::{ColumnDef, ColumnId, DataType};
+
+    fn def(columns: &[(&str, DataType)]) -> TableDef {
+        TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: columns
+                .iter()
+                .map(|(name, data_type)| ColumnDef {
+                    name: (*name).to_owned(),
+                    data_type: *data_type,
+                    nullable: false,
+                })
+                .collect(),
+            primary_key: vec![ColumnId::ZERO],
+            storage: Default::default(),
+            evolution: Default::default(),
+        }
+    }
+
+    fn entry(ts: u64, def: TableDef) -> CatalogEntry {
+        CatalogEntry {
+            commit_ts: Timestamp::new(ts),
+            version: CatalogVersion::new(ts),
+            def,
+        }
+    }
+
+    /// Phase 23: lifecycle entries count in the catalog versions and answer "ready / dropped at
+    /// `version`".
+    #[test]
+    fn lifecycle_entries_are_versioned() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(
+            1,
+            def(&[("k", DataType::Int64), ("v", DataType::Int64)]),
+        ));
+        catalog.add_index(IndexEntry {
+            commit_ts: Timestamp::new(2),
+            version: CatalogVersion::new(2),
+            def: IndexDef::bitmap(IndexId::ZERO, "i", TableId::ZERO, ColumnId::new(1)),
+        });
+        let at = |ts: u64, v: u64, change| LifecycleEntry {
+            commit_ts: Timestamp::new(ts),
+            version: CatalogVersion::new(v),
+            change,
+        };
+        catalog.add_lifecycle(at(4, 3, Lifecycle::IndexReady(IndexId::ZERO)));
+        catalog.add_lifecycle(at(6, 4, Lifecycle::DropIndex(IndexId::ZERO)));
+        assert_eq!(catalog.latest_catalog_version(), CatalogVersion::new(4));
+        assert_eq!(
+            catalog.catalog_version_at(Timestamp::new(5)),
+            CatalogVersion::new(3)
+        );
+        let v = CatalogVersion::new;
+        assert_eq!(catalog.index_ready(v(2), IndexId::ZERO), None);
+        assert_eq!(
+            catalog.index_ready(v(3), IndexId::ZERO),
+            Some(Timestamp::new(4))
+        );
+        assert!(!catalog.index_dropped(v(3), IndexId::ZERO));
+        assert!(catalog.index_dropped(v(4), IndexId::ZERO));
+        // The definition stays (ids are never reused).
+        assert!(catalog.index_def(v(4), IndexId::ZERO).is_ok());
+    }
+
+    /// ADR 0020: appending slots (and renaming) keeps every `ColumnId`.
+    #[test]
+    fn column_slots_may_be_appended_and_renamed() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(1, def(&[("k", DataType::Int64)])));
+        catalog.add_table(entry(
+            2,
+            def(&[("key", DataType::Int64), ("v", DataType::Text)]),
+        ));
+        assert_eq!(catalog.tables.len(), 2);
+    }
+
+    /// ADR 0020: no catalog append may reorder column slots.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "removed or reordered a column slot")]
+    fn reordering_column_slots_panics_in_debug_builds() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(
+            1,
+            def(&[("k", DataType::Int64), ("v", DataType::Text)]),
+        ));
+        catalog.add_table(entry(
+            2,
+            def(&[
+                ("k", DataType::Int64),
+                ("w", DataType::Bool),
+                ("v", DataType::Text),
+            ]),
+        ));
+    }
+
+    /// ADR 0020: no catalog append may remove a column slot.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "removed or reordered a column slot")]
+    fn removing_column_slots_panics_in_debug_builds() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(
+            1,
+            def(&[("k", DataType::Int64), ("v", DataType::Text)]),
+        ));
+        catalog.add_table(entry(2, def(&[("k", DataType::Int64)])));
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::reference::RefAuthority;
+    use rizzdb_base::locks::LockClass;
+    use rizzdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, TxnId, Value};
+    use rizzdb_log::{MutationOp, Record};
+
+    fn one_column(t: u32) -> TableDef {
+        TableDef {
+            id: TableId::new(t),
+            name: format!("t{t}"),
+            columns: vec![ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: vec![ColumnId::ZERO],
+            storage: Default::default(),
+            evolution: Default::default(),
+        }
+    }
+
+    /// A reference table created at `created_at`.
+    fn table(def: &TableDef, created_at: u64) -> Arc<Table> {
+        Arc::new(Table::new(
+            def.id,
+            Arc::new(RefAuthority::new(
+                def.clone(),
+                Timestamp::new(created_at),
+                0,
+                Arc::default(),
+            )),
+            None,
+        ))
+    }
+
+    /// A snapshot with `n` one-column tables created at 1.
+    fn snapshot_with_tables(n: u32) -> CatalogSnapshot {
+        let mut snapshot = CatalogSnapshot::default();
+        for t in 0..n {
+            let def = one_column(t);
+            let table = table(&def, 1);
+            snapshot.add_table(
+                CatalogEntry {
+                    commit_ts: Timestamp::new(1),
+                    version: CatalogVersion::new(u64::from(t) + 1),
+                    def,
+                },
+                table,
+            );
+        }
+        snapshot
+    }
+
+    /// A snapshot with `n` one-column tables created at 0; each of `with_row` holds row
+    /// `100`, committed at 1 (`visible_ts = 1`).
+    fn snapshot_with_rows(n: u32, with_row: &[u32]) -> CatalogSnapshot {
+        let mut snapshot = CatalogSnapshot::default();
+        for t in 0..n {
+            let def = one_column(t);
+            let table = table(&def, 0);
+            snapshot.add_table(
+                CatalogEntry {
+                    commit_ts: Timestamp::ZERO,
+                    version: CatalogVersion::new(u64::from(t) + 1),
+                    def,
+                },
+                table,
+            );
+        }
+        snapshot.apply_test_commit(&CommitRecord {
+            commit_ts: Timestamp::new(1),
+            txn_id: TxnId::new(0),
+            catalog_version: CatalogVersion::new(u64::from(n)),
+            mutations: with_row
+                .iter()
+                .map(|t| RowMutation {
+                    table: TableId::new(*t),
+                    row_id: RowId::new(100),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(100)])),
+                })
+                .collect(),
+        });
+        snapshot
+    }
+
+    /// The engine's catalog cell holding `snapshot`.
+    fn cell(snapshot: CatalogSnapshot) -> rizzdb_base::sync::Arc<RootCell<CatalogSnapshot>> {
+        rizzdb_base::sync::Arc::new(RootCell::new(
+            LockClass::Catalog,
+            rizzdb_base::sync::Arc::new(snapshot),
+        ))
+    }
+
+    /// A commit at 2 putting rows `0..rows` into each of `tables`.
+    fn commit_2(tables: &[u32], rows: u64) -> CommitRecord {
+        CommitRecord {
+            commit_ts: Timestamp::new(2),
+            txn_id: TxnId::new(1),
+            catalog_version: CatalogVersion::new(1),
+            mutations: tables
+                .iter()
+                .flat_map(|t| {
+                    (0..rows).map(move |i| RowMutation {
+                        table: TableId::new(*t),
+                        row_id: RowId::new(i),
+                        op: MutationOp::Put(Row::new(vec![Value::Int64(i as i64)])),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// The reader side of the engine (Phase 21): one snapshot load resolves the table; row work
+    /// runs on the loaded snapshot, holding no catalog lock.
+    fn rows_at(snapshot: &CatalogSnapshot, table: u32, ts: Timestamp) -> usize {
+        let table = snapshot.table(TableId::new(table)).clone();
+        crate::table::read_all(&*table.reader, ts, rizzdb_base::locks::WORK_BOUND)
+            .expect("the reference authority never fails a read")
+            .len()
+    }
+
+    /// The writer side: the publish step on the section's snapshot.
+    fn publish_2(
+        cell: &RootCell<CatalogSnapshot>,
+        visible: &AtomicU64,
+        record: &CommitRecord,
+        before_publish: impl FnOnce(),
+    ) {
+        let section = cell.load(&LockStats::default());
+        publish(
+            visible,
+            record.commit_ts,
+            || section.apply_test_commit(record),
+            before_publish,
+        );
+    }
+
+    /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
+    /// `commit_ts > T`, using the engine's own publish code.
+    #[test]
+    fn loom_reader_never_sees_unpublished_versions() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let cell = cell(snapshot_with_tables(1));
+            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let (c1, v1) = (cell.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                publish_2(&c1, &v1, &commit_2(&[0], 2), || ());
+            });
+            let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
+            let rows = rows_at(&cell.load(&LockStats::default()), 0, read_ts);
+            let expected = if read_ts == Timestamp::new(2) { 2 } else { 0 };
+            assert_eq!(
+                rows, expected,
+                "snapshot {read_ts} must see exactly the commits <= it"
+            );
+            writer.join().unwrap();
+        });
+    }
+
+    /// Atomic multi-table visibility (Phase 8 spec; Phase 21 P2): a reader never sees one
+    /// table's part of a commit without the other's, although each table applies it under its
+    /// own lock; a third table the commit does not touch is read concurrently, is never applied
+    /// and is exact at every snapshot.
+    #[test]
+    fn loom_two_table_commit_is_atomic_for_readers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            // Every table holds a row committed at 1: the untouched table's row is read at every
+            // snapshot.
+            let cell = cell(snapshot_with_rows(3, &[0, 1, 2]));
+            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let (c1, v1) = (cell.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                publish_2(&c1, &v1, &commit_2(&[0, 1], 1), || ());
+            });
+            let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
+            let snapshot = cell.load(&LockStats::default());
+            let first = rows_at(&snapshot, 0, read_ts);
+            let untouched = rows_at(&snapshot, 2, read_ts);
+            let second = rows_at(&snapshot, 1, read_ts);
+            let expected = 1 + usize::from(read_ts == Timestamp::new(2));
+            assert_eq!(
+                (first, second, untouched),
+                (expected, expected, 1),
+                "snapshot {read_ts} sees both tables' parts of commit 2 or neither"
+            );
+            writer.join().unwrap();
+            assert_eq!(
+                snapshot.table(TableId::new(1)).sink.applied_through(),
+                Timestamp::new(2),
+                "both touched tables applied the commit"
+            );
+            assert_eq!(
+                snapshot.table(TableId::new(2)).sink.applied_through(),
+                Timestamp::new(1),
+                "the untouched table was not applied"
+            );
+        });
+    }
+
+    /// DDL on the catalog root cell (Phase 21 exit 4): the section's copy and the cell take
+    /// the next snapshot before `visible_ts` is published. A reader that loads `visible_ts`,
+    /// then the snapshot, resolves the new table iff its snapshot is at or above the DDL, and
+    /// reads every table it reaches at its snapshot (no table is applied by the DDL).
+    #[test]
+    fn loom_ddl_is_atomic_for_readers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            // Table 0 holds a row committed at 1, read at every snapshot.
+            let cell = cell(snapshot_with_rows(1, &[0]));
+            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let (c1, v1) = (cell.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                let locks = LockStats::default();
+                let mut section = c1.load(&locks);
+                let def = one_column(1);
+                let mut next = (*section).clone();
+                next.add_table(
+                    CatalogEntry {
+                        commit_ts: Timestamp::new(2),
+                        version: CatalogVersion::new(2),
+                        def: def.clone(),
+                    },
+                    table(&def, 2),
+                );
+                let previous = swap_for_ddl(&locks, &c1, &mut section, next);
+                v1.store(2, Ordering::Release);
+                drop(previous);
+            });
+            let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
+            let snapshot = cell.load(&LockStats::default());
+            let version = snapshot.catalog.catalog_version_at(read_ts);
+            let found = snapshot.catalog.table_by_name(version, "t1").ok();
+            assert_eq!(
+                found.is_some(),
+                read_ts == Timestamp::new(2),
+                "snapshot {read_ts} resolves the new table iff it sees the DDL"
+            );
+            assert_eq!(
+                rows_at(&snapshot, 0, read_ts),
+                1,
+                "the old table reads its row at snapshot {read_ts}"
+            );
+            if let Some(t) = found {
+                assert_eq!(
+                    rows_at(&snapshot, t.get(), read_ts),
+                    0,
+                    "the new table is empty"
+                );
+            }
+            writer.join().unwrap();
+            assert_eq!(
+                cell.load(&LockStats::default())
+                    .table(TableId::ZERO)
+                    .sink
+                    .applied_through(),
+                Timestamp::new(1),
+                "DDL applies no table (ADR 0024 decision 3; the row's commit is 1)"
+            );
+        });
+    }
+
+    /// Chunked reads are a snapshot (Phase 10 spec): a scan at pinned `T = 2` in chunks of one
+    /// row, against the publish of `T + 1` (updating and deleting the rows) and a GC step at
+    /// `T`, returns exactly the rows of `T`.
+    #[test]
+    fn loom_chunked_scan_is_a_snapshot() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let snapshot = snapshot_with_tables(1);
+            snapshot.apply_test_commit(&commit_2(&[0], 2));
+            let cell = cell(snapshot);
+            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(2));
+            let table = cell
+                .load(&LockStats::default())
+                .table(TableId::ZERO)
+                .clone();
+            let (c1, v1) = (cell.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                let record = CommitRecord {
+                    commit_ts: Timestamp::new(3),
+                    txn_id: TxnId::new(2),
+                    catalog_version: CatalogVersion::new(1),
+                    mutations: vec![
+                        RowMutation {
+                            table: TableId::ZERO,
+                            row_id: RowId::new(0),
+                            op: MutationOp::Put(Row::new(vec![Value::Int64(9)])),
+                        },
+                        RowMutation {
+                            table: TableId::ZERO,
+                            row_id: RowId::new(1),
+                            op: MutationOp::Delete,
+                        },
+                    ],
+                };
+                publish_2(&c1, &v1, &record, || ());
+            });
+            let gc_table = table.clone();
+            let gc = loom::thread::spawn(move || {
+                gc_table.gc.prune(Timestamp::new(2), usize::MAX);
+            });
+            let rows = crate::table::read_all(&*table.reader, Timestamp::new(2), 1)
+                .expect("the reference authority never fails a read");
+            let expected: Vec<(RowId, Row)> = (0..2)
+                .map(|i| (RowId::new(i), Row::new(vec![Value::Int64(i as i64)])))
+                .collect();
+            assert_eq!(rows, expected, "the chunked scan is the snapshot at 2");
+            writer.join().unwrap();
+            gc.join().unwrap();
+        });
+    }
+
+    /// A reader that observes `visible_ts = k` finds record `k` already queued on every
+    /// subscription (Phase 4: push inside the commit section, before publication).
+    #[test]
+    fn loom_published_commits_are_already_queued() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let visible = rizzdb_base::sync::Arc::new(AtomicU64::new(1));
+            let sub = std::sync::Arc::new(rizzdb_base::stream::Subscription::new(4));
+            let (v1, sub1) = (visible.clone(), sub.clone());
+            let writer = loom::thread::spawn(move || {
+                let record = Record::Commit(CommitRecord {
+                    commit_ts: Timestamp::new(2),
+                    txn_id: TxnId::new(1),
+                    catalog_version: CatalogVersion::new(0),
+                    mutations: Vec::new(),
+                });
+                publish(
+                    &v1,
+                    Timestamp::new(2),
+                    || (),
+                    || {
+                        sub1.push(std::sync::Arc::new(
+                            rizzdb_base::stream::Published::without_patches(record),
+                        ));
+                    },
+                );
+            });
+            if visible.load(Ordering::Acquire) == 2 {
+                assert_eq!(sub.len(), 1, "record 2 is queued before visible_ts = 2");
+            }
+            writer.join().unwrap();
+        });
+    }
+}

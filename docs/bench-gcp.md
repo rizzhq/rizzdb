@@ -6,6 +6,9 @@ and deletes itself.
 
 ## Project
 
+The GCP resources below were created before the project was renamed and keep the name
+`nexdb` (project, bucket, service, secret, labels, metadata keys, VM paths).
+
 - **Project:** `jsedlacek-nexdb-bench`, separate from the user's other projects. Its billing
   account is linked by the user.
 - **APIs:** Compute, Storage, Logging, Secret Manager.
@@ -20,7 +23,7 @@ and deletes itself.
 - **Service account:** the project's default Compute Engine account, which has Editor on this
   project only. The VM gets the `cloud-platform` scope, which lets it delete itself.
 - **Secret `github-nexdb-read`:** a fine-grained GitHub token, read-only for `Contents` on
-  `jsedlacek/nexdb` only, created by the user. The default account has `secretAccessor` on this
+  `rizzhq/rizzdb` only, created by the user. The default account has `secretAccessor` on this
   secret alone.
 - **Tooling:** the agent drives the project through the gcloud MCP tool. That tool cannot create
   service accounts, change IAM, link billing or create keys, so those steps are the user's.
@@ -46,8 +49,8 @@ nothing has to be approved.
   `cloudbuild.yaml.tmpl`.
 - **Key:** each request carries the header `X-Bench-Key`. The key is held in two places: the
   secret `bench-gw-key`, which the gateway reads, and the network secret of the Claude
-  environment **`nexdb`**, which its proxy injects into every request to the host. Sessions
-  never see the key. Run sessions on the `nexdb` environment; the Default environment has no
+  environment **`rizzdb`**, which its proxy injects into every request to the host. Sessions
+  never see the key. Run sessions on the `rizzdb` environment; the Default environment has no
   key.
 - **Limits enforced by the gateway:**
   - machines from `BENCH_MACHINES` only (`c3-standard-4-lssd`);
@@ -154,7 +157,7 @@ error line, or unless its output holds exactly one `Run Time` line per timed que
   `--float-columns`, compares with a relative tolerance of 1e-9. `--min-rows N` fails on fewer
   rows. The script's docstring has the details.
 - **Two DuckDB versions:** `suite_analytics` runs P2's pinned v1.1.3 (`DUCKDB_VERSION`, files
-  without a tag, paths as P2's). With `NEXDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
+  without a tag, paths as P2's). With `RIZZDB_DUCKDB_CURRENT` set (the `p3-close` suite) it also
   runs the current release (`DUCKDB_CURRENT_VERSION`, v1.5.6, pinned by SHA-256). The current
   release has its own zip and directory (`/opt/duckdb-current.zip`, `/opt/duckdb-current.d/`),
   its own database (`duck-current.db`), its own result files (`qN.duckdb-current.csv`) and its

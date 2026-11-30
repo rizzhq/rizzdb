@@ -44,7 +44,7 @@ reported but not interpreted: `SimVfs` makes `fsync` a memory copy.
     `appended_bytes(prefix)` and `resident_bytes()` counters.
   - Engine accessors: projection delta length, last build and compaction durations, index bitmap
     copy-on-write clone count.
-- A crate `nexdb-bench` (library + binary `nexdb-experiment`): Zipf generator, loader, workload
+- A crate `rizzdb-bench` (library + binary `rizzdb-experiment`): Zipf generator, loader, workload
   driver, shadow oracle, measurements, the runs below; short variants as CI tests.
 - The two documents.
 
@@ -133,14 +133,14 @@ the surviving history.
 
 | # | Method | Verdict rule |
 | --- | --- | --- |
-| V1 | `SUM(value) GROUP BY category`, quiescent, at a pinned snapshot; delta fraction 0 %, 1 %, 5 %, 20 % = distinct rows updated (updates only, 1 000-row commits) after a compaction, pumped, then `gc`; achieved fraction verified by the delta-length accessor; 2 warm-up runs, then 9 interleaved row/column pairs, `nexdb_query::execute` timed end to end; medians | **Confirmed** if column ≥ 5× faster than row at 0 %, 1 % and 5 %; 20 % reported only. A reported-only micro-measurement times segment decode + aggregate on the `nexdb-column` API directly, to separate representation from materialization cost. |
+| V1 | `SUM(value) GROUP BY category`, quiescent, at a pinned snapshot; delta fraction 0 %, 1 %, 5 %, 20 % = distinct rows updated (updates only, 1 000-row commits) after a compaction, pumped, then `gc`; achieved fraction verified by the delta-length accessor; 2 warm-up runs, then 9 interleaved row/column pairs, `rizzdb_query::execute` timed end to end; medians | **Confirmed** if column ≥ 5× faster than row at 0 %, 1 % and 5 %; 20 % reported only. A reported-only micro-measurement times segment decode + aggregate on the `rizzdb-column` API directly, to separate representation from materialization cost. |
 | V2 | as defined above, 10 000 updated rows/s (100 rows per commit, 100 commits/s) for 30 s, pump-only | **Confirmed** if p99 lag ≤ 100 ms for projection and index at a sustained 10 000 rows/s; otherwise also report the highest sustained rate |
 | V3 | `category = c` selecting `id`, `category`, `value` (projection columns) plus `COUNT(*)`, quiescent, pinned; categories at about 0.1 %, 0.5 %, 1 %, 5 %; same timing method as V1, index vs column | **Confirmed** if index ≥ 10× faster than column at every category ≤ 1 % |
 | V4 | allocated bytes with projection + index vs row store only, as above | **Confirmed** if ≤ 2× |
 
 ### ADR 0011 amendment
 
-The experiment binary (`nexdb-experiment`) may spawn threads and read process information; it is
+The experiment binary (`rizzdb-experiment`) may spawn threads and read process information; it is
 not engine code. A crate-level `allow` names this amendment.
 
 ## Test plan
@@ -148,9 +148,9 @@ not engine code. A crate-level `allow` names this amendment.
 | Exit criterion | Tests / runs |
 | --- | --- |
 | 0 | `SimVfs` unit tests: freed files, incremental sync equivalent to full sync under faults, counters |
-| 1, 2 | `nexdb-experiment correctness` (1M rows, 1 h); CI test: 20 000 rows, 3 s, shadow oracle |
+| 1, 2 | `rizzdb-experiment correctness` (1M rows, 1 h); CI test: 20 000 rows, 3 s, shadow oracle |
 | 3 | Crash-loop test (20 iterations at 20 000 rows; CI variant 5 at 5 000); `recovery-1m` run |
-| 4, 5 | `nexdb-experiment v1|v2|v3|v4|latency|recovery`; results and findings documents |
+| 4, 5 | `rizzdb-experiment v1|v2|v3|v4|latency|recovery`; results and findings documents |
 
 ## Open questions
 
@@ -164,7 +164,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Reviewed | |
-| 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Reviewed | |
+| 1 | `rizzdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Reviewed | |
 | 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Reviewed | |
 | 3 | V1–V4 and measurement runs; results and findings | Exit criteria 1, 4, 5 | 2 | Reviewed | |
 
@@ -190,7 +190,7 @@ Clarifications made during implementation (added by implementation commits).
   commits/s) ran 3 602 s: 6 774 552 commits, 25 199 444 rows written, 17 719 observations (3 520
   historical) checked by the shadow oracle, 0 divergences; 58 index rebuilds, 550 compactions,
   111 checkpoints, no maintenance panics. RSS grew from 2.7 GB to 8.9 GB peak. A 10-minute
-  diagnostic with the counting allocator (`nexdb-memory --workload 600`) showed live heap flat
+  diagnostic with the counting allocator (`rizzdb-memory --workload 600`) showed live heap flat
   at 1.2–1.8 GB (oscillating with the compaction cycle) and `SimVfs` flat at about 155 MiB, so
   the RSS growth is allocator retention (glibc arenas under many threads), not an engine leak.
 - Item 3, code review fixes and method decisions (2026-11-01):
@@ -211,7 +211,7 @@ Clarifications made during implementation (added by implementation commits).
   - V4 subtracts the `SimVfs` buffers' heap capacity (growth slack included), not their length;
     the V4 run checkpoints after the load so the loaded WAL is not counted. `recovery-1m`
     reports durable bytes.
-  - The V1 micro-measurement still materializes a `Value` per cell: `nexdb-column` exposes
+  - The V1 micro-measurement still materializes a `Value` per cell: `rizzdb-column` exposes
     values only (no dictionary codes or typed blocks), so it is a lower bound for the current
     API, not for the representation.
 - Item 2: the crash loop's "model" is the key → content map the shadow oracle uses (the full
@@ -235,7 +235,7 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | 9 reduced-scale oracle gaps; recorder not reusable | Replaced by the shadow oracle at 1M (multi-container bitmaps covered) |
 | spec | agent review 1 | 10 crash-loop model state with concurrency | Deterministic single driver; `A`/`A + 1`; key-content comparison |
 | spec | agent review 1 | 11 index copy-on-write clones under readers | Clone counter; no index readers in the V2 run |
-| spec | agent review 1 | 12 V1 measures materialization | Reported-only micro-measurement on `nexdb-column` |
+| spec | agent review 1 | 12 V1 measures materialization | Reported-only micro-measurement on `rizzdb-column` |
 | spec | agent review 1 | 13 WA and compaction need instrumentation | `appended_bytes`, build durations in item 0 |
 | spec | agent review 1 | 14 latency coordinated omission; ambiguous "scan" | Intended-start timing; per operation and path; pins from the latency run |
 | spec | agent review 1 | 15 release drops debug assertions | Checked profile for the correctness run |

@@ -1,36 +1,36 @@
 Fixture of `scripts/check-disallowed.sh` (Phase 29c, ADR 0041 decision 2): direct dependency
 edges of workspace members, as the script prints them from `cargo metadata` (`FROM -> TO
-(KIND)`). Only `nexdb-txn` depends on `nexdb-index`, and only `nexdb-index` and `nexdb-txn` on
-`nexdb-base`; a crate's dev edge to itself is excepted; the two crates' own edges are
+(KIND)`). Only `rizzdb-txn` depends on `rizzdb-index`, and only `rizzdb-index` and `rizzdb-txn` on
+`rizzdb-base`; a crate's dev edge to itself is excepted; the two crates' own edges are
 allow-listed (review of items 4-5, finding 4). The script expects exactly the lines that end
 with a VIOLATION comment to be reported.
-nexdb-txn -> nexdb-base (normal)
-nexdb-txn -> nexdb-index (normal)
-nexdb-txn -> nexdb-txn (dev)
-nexdb-index -> nexdb-base (normal)
-nexdb-index -> nexdb-index (dev)
-nexdb-base -> nexdb-core (normal)
-nexdb-base -> nexdb-log (normal)
-nexdb-query -> nexdb-txn (normal)
-nexdb-query -> nexdb-base (normal) // VIOLATION: a crate above the engine
-nexdb-bench -> nexdb-index (dev) // VIOLATION: a dev edge counts
-nexdb-lsm -> nexdb-base (build) // VIOLATION: a build edge counts
-nexdb-base -> nexdb-index (normal) // VIOLATION: the foundation names the index crate
-nexdb-base -> nexdb-base (normal) // VIOLATION: a normal edge to itself is not the excepted dev edge
-nexdb-model -> nexdb-index (dev) // VIOLATION: the model
-nexdb-index -> nexdb-txn (normal) // VIOLATION: the index crate depends on no engine crate
-nexdb-base -> loom (normal)
-nexdb-index -> nexdb-core (normal)
-nexdb-index -> nexdb-log (normal)
-nexdb-index -> roaring (normal)
-nexdb-index -> crc32c (normal)
-nexdb-index -> loom (normal)
-nexdb-index -> proptest (dev)
-nexdb-index -> nexdb-seed (dev)
-nexdb-index -> rand_chacha (dev)
-nexdb-index -> nexdb-lsm (normal) // VIOLATION: the index crate must not depend on the LSM
-nexdb-index -> nexdb-lsm (dev) // VIOLATION: nor in its tests
-nexdb-index -> proptest (normal) // VIOLATION: a test crate as a normal dependency
-nexdb-index -> serde_json (normal) // VIOLATION: a crate not on the list
-nexdb-base -> roaring (normal) // VIOLATION: the foundation's list is shorter
-nexdb-base -> proptest (dev) // VIOLATION: the foundation has no dev list
+rizzdb-txn -> rizzdb-base (normal)
+rizzdb-txn -> rizzdb-index (normal)
+rizzdb-txn -> rizzdb-txn (dev)
+rizzdb-index -> rizzdb-base (normal)
+rizzdb-index -> rizzdb-index (dev)
+rizzdb-base -> rizzdb-core (normal)
+rizzdb-base -> rizzdb-log (normal)
+rizzdb-query -> rizzdb-txn (normal)
+rizzdb-query -> rizzdb-base (normal) // VIOLATION: a crate above the engine
+rizzdb-bench -> rizzdb-index (dev) // VIOLATION: a dev edge counts
+rizzdb-lsm -> rizzdb-base (build) // VIOLATION: a build edge counts
+rizzdb-base -> rizzdb-index (normal) // VIOLATION: the foundation names the index crate
+rizzdb-base -> rizzdb-base (normal) // VIOLATION: a normal edge to itself is not the excepted dev edge
+rizzdb-model -> rizzdb-index (dev) // VIOLATION: the model
+rizzdb-index -> rizzdb-txn (normal) // VIOLATION: the index crate depends on no engine crate
+rizzdb-base -> loom (normal)
+rizzdb-index -> rizzdb-core (normal)
+rizzdb-index -> rizzdb-log (normal)
+rizzdb-index -> roaring (normal)
+rizzdb-index -> crc32c (normal)
+rizzdb-index -> loom (normal)
+rizzdb-index -> proptest (dev)
+rizzdb-index -> rizzdb-seed (dev)
+rizzdb-index -> rand_chacha (dev)
+rizzdb-index -> rizzdb-lsm (normal) // VIOLATION: the index crate must not depend on the LSM
+rizzdb-index -> rizzdb-lsm (dev) // VIOLATION: nor in its tests
+rizzdb-index -> proptest (normal) // VIOLATION: a test crate as a normal dependency
+rizzdb-index -> serde_json (normal) // VIOLATION: a crate not on the list
+rizzdb-base -> roaring (normal) // VIOLATION: the foundation's list is shorter
+rizzdb-base -> proptest (dev) // VIOLATION: the foundation has no dev list
