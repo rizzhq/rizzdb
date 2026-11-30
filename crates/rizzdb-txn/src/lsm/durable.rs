@@ -148,6 +148,12 @@ impl LsmAuthority {
             flush_marks: std::sync::Mutex::default(),
             task_dead: AtomicBool::new(false),
             storage_news: AtomicBool::new(false),
+            row_cache: super::RowCache::new(if config.block_cache_enabled() {
+                config.row_cache_bytes
+            } else {
+                0
+            }),
+            write_gen: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

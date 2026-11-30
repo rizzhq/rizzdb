@@ -733,7 +733,11 @@ fn a_long_history_compacts_and_stays_equal() {
 /// key-tree entry without its row at or above the horizon is `StorageCorrupted`.
 #[test]
 fn get_by_key_reports_an_excluded_reader_and_corruption() {
-    let f = Fixture::new(roomy());
+    // Crafted delete below supplies a mismatched `prev.key` to exercise LSM missing-row
+    // corruption detection directly (bypassing the PK row cache).
+    let mut cfg = roomy();
+    cfg.row_cache_bytes = 0;
+    let f = Fixture::new(cfg);
     let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
     let s = reference.allocate_sequence();
     f.lsm.allocate_sequence();
