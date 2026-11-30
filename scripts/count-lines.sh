@@ -54,6 +54,8 @@ test_files=(
   crates/rizzdb-txn/src/checkpoint_capture_tests.rs
   crates/rizzdb-txn/src/close_loom.rs
   crates/rizzdb-txn/src/close_tests.rs
+  crates/rizzdb-txn/src/executor/pool_loom.rs
+  crates/rizzdb-txn/src/executor/pool_tests.rs
   crates/rizzdb-txn/src/index/loom_tests.rs
   crates/rizzdb-txn/src/index/tests.rs
   crates/rizzdb-txn/src/index_file_engine_tests.rs
