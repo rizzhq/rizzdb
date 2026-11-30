@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 29c, review of item 7, F3): in
+// Fixture of `cargo xtask check-disallowed` (Phase 29c, review of item 7, F3): in
 // `crates/rizzdb-index/src`, an item whose doc starts with `**Test support**` or `**Test only**`
 // is gated on `feature = "testing"`, on itself or on an enclosing block. The script expects
 // exactly the lines that end with a VIOLATION comment to be reported. Never compiled.

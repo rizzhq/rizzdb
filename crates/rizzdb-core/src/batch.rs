@@ -151,7 +151,7 @@ impl Dict {
 /// Invariant (Phase 29a, criterion 6): `data` and `validity` have one length, and `data`'s
 /// variant stores [`Column::data_type`]. The fields are private, so every constructor checks
 /// it ([`Column::typed`], [`Column::new`]); the only in-place access outside this module is
-/// [`Column::raw_parts_mut`], confined by `scripts/check-disallowed.sh` to the column
+/// [`Column::raw_parts_mut`], confined by `cargo xtask check-disallowed` to the column
 /// decoders, which call [`Column::debug_assert_parts`] before returning: debug builds check
 /// each decoded column, release builds trust the decoders.
 #[derive(Clone, Debug)]
@@ -278,7 +278,7 @@ impl Column {
     /// [`Column::assert_parts`]) before it returns. In release builds the decoders are trusted
     /// as before Phase 29a; this accessor is confined to them by the lint.
     /// Named only in `rizzdb-core/src/batch.rs` and `rizzdb-lsm/src/encoding.rs` (test code
-    /// exempt), by a rule of `scripts/check-disallowed.sh` (Phase 29a).
+    /// exempt), by a rule of `cargo xtask check-disallowed` (Phase 29a).
     #[doc(hidden)]
     #[inline]
     pub fn raw_parts_mut(&mut self) -> (&mut ColumnVec, &mut Vec<bool>) {

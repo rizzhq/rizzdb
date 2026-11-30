@@ -5,7 +5,7 @@
 //! types (`Decimal`, `Date`, `Timestamp`). Every other module dispatches on [`PhysicalType`]
 //! (or [`Physical`]) or calls these functions; outside this file and `value.rs` (the `Value`
 //! definition) no non-test code names a `Decimal`, `Date` or `Timestamp` variant (ADR 0026
-//! decision 3, `scripts/check-disallowed.sh`).
+//! decision 3, `cargo xtask check-disallowed`).
 
 use std::fmt;
 

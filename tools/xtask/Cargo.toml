@@ -1,0 +1,16 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Repository checks that read Rust sources (`cargo xtask`): the source lints and the line count"
+
+[dependencies]
+# The Rust lexer, with line numbers for tokens read from a file.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

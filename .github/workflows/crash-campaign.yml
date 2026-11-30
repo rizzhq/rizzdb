@@ -29,7 +29,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Campaign
-        run: scripts/crash-campaign.sh "$FIRST_SEED" target/crash-campaign
+        run: scripts/crash-campaign.py "$FIRST_SEED" target/crash-campaign
         env:
           FIRST_SEED: ${{ inputs.first_seed }}
           CRASH_CAMPAIGN_TIMEOUT: "600"

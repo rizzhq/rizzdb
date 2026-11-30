@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """check_mir.py: MIR equality before and after a commit (Phase 29b spec, "Move discipline",
-"MIR equality"). Run through `scripts/check-mir.sh`.
+"MIR equality"). Run as `scripts/check_mir.py`.
 
 Usage:
-    scripts/check-mir.sh REV [--configs dev,test,release,testing] [--crates a,b]
+    scripts/check_mir.py REV [--configs dev,test,release,testing] [--crates a,b]
                              [--work DIR] [--keep] [--no-mir-inline [--inlined-release-report]]
                              [--self-test]
 
@@ -111,7 +111,7 @@ in another crate is now local, or the reverse): on the column-scan move `252808e
 of 14 moved methods differ in `release` only, by inlined scopes, and are equal with
 `--no-mir-inline` (adds `-Zinline-mir=no`). The flag is printed in the `rustc:` line. A move
 between crates is checked that way (decision log row 100) and run as
-`scripts/check-mir.sh REV --no-mir-inline --inlined-release-report`: after the verdict a second
+`scripts/check_mir.py REV --no-mir-inline --inlined-release-report`: after the verdict a second
 run builds `release` with inlining (fresh worktrees under `WORK/inlined`) and prints each of
 its differences as "to be explained", ending with `check-mir: release with MIR inlining: N
 differences to be explained (the verdict above stands)`. That part never changes the exit
@@ -171,7 +171,7 @@ workspace crate's name as a later segment) and one with a non-closure segment af
 `{closure#N}` stay as printed. The moved and split cases
 carry `file!()`, `line!()` and `module_path!()` strings in assertions. It also checks the command line: `--configs ,` and a
 `--work` inside the checkout are refused (the caller's `target/` stays), a relative `--work`
-from a subdirectory works and leaves no worktree. About 25 s; `scripts/check-scripts.sh` runs
+from a subdirectory works and leaves no worktree. About 25 s; `scripts/check-scripts.py` runs
 it.
 """
 

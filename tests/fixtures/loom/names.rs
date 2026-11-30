@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 28, "Check commands"): the loom command's
+// Fixture of `cargo xtask check-disallowed` (Phase 28, "Check commands"): the loom command's
 // filter `loom_` selects every test whose path contains it, so no `fn` or `mod` name may
 // contain `loom_` after an identifier character, and a `fn` or `mod` whose name starts with
 // `loom_` must be cfg(loom)-gated (a loom file, or an allowed loom module with a `cfg` naming

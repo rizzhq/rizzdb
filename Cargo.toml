@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "tests/model", "tests/seed"]
+members = ["crates/*", "tests/model", "tests/seed", "tools/xtask"]
 
 [workspace.package]
 edition = "2024"
@@ -30,7 +30,7 @@ roaring = "0.10"
 
 [workspace.lints.rust]
 # ADR 0028: `deny`, so that `rizzdb-bench`'s `peak` module alone can allow it
-# (`scripts/check-disallowed.sh` checks that no other file uses `unsafe`).
+# (`cargo xtask check-disallowed` checks that no other file uses `unsafe`).
 unsafe_code = "deny"
 missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }

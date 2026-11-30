@@ -37,7 +37,7 @@ stats_alloc = "0.1"
 
 # Phase 29b (M4, step Q3): the integration tests' reference model, outside the loom build. The
 # model depends on `rizzdb-query` (from step Q5), which depends on this crate; under `--cfg loom`
-# neither is built. No unit test names the model (`scripts/check-disallowed.sh`).
+# neither is built. No unit test names the model (`cargo xtask check-disallowed`).
 [target.'cfg(not(loom))'.dev-dependencies]
 rizzdb-model.workspace = true
 

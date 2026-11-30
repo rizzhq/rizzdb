@@ -1,4 +1,4 @@
-Fixture of `scripts/check-disallowed.sh` (Phase 29c, ADR 0041 decision 2): direct dependency
+Fixture of `cargo xtask check-disallowed` (Phase 29c, ADR 0041 decision 2): direct dependency
 edges of workspace members, as the script prints them from `cargo metadata` (`FROM -> TO
 (KIND)`). Only `rizzdb-txn` depends on `rizzdb-index`, and only `rizzdb-index` and `rizzdb-txn` on
 `rizzdb-base`; a crate's dev edge to itself is excepted; the two crates' own edges are

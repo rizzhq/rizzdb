@@ -3,7 +3,7 @@
 
 Each case builds a scratch git repository in a temporary directory: a base commit, then the
 commit under test, and runs the script on it. The spec's thirteen cases come first, then the
-cases added while implementing the script. Run by `scripts/check-scripts.sh`; alone:
+cases added while implementing the script. Run by `scripts/check-scripts.py`; alone:
 `python3 scripts/tests/check_move_test.py [-v] [-k NAME]`.
 """
 

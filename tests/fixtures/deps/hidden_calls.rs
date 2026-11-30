@@ -1,4 +1,4 @@
-// Fixture of `scripts/check-disallowed.sh` (Phase 29c, ADR 0041 decision 7; review of items
+// Fixture of `cargo xtask check-disallowed` (Phase 29c, ADR 0041 decision 7; review of items
 // 4-5, finding 1): `rizzdb-query` and `rizzdb-bench` name none of the foundation types that
 // `rizzdb-txn` re-exports with `#[doc(hidden)]` methods (`Subscription`, `Published`,
 // `LockStats`, `WaitHistogram`, `Timed`), nor `subscribe_at_current`, and call none of the

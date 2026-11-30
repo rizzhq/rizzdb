@@ -4,7 +4,7 @@ float within and beyond tolerance, missing row, extra row; the review of items 9
 and 7: plain literals exact, `--float-columns`, `--min-rows`, overflow and the other paths).
 
 Each case writes two CSV files to a temporary directory and runs the script on them as the
-startup script does. Run by `scripts/check-scripts.sh`; alone:
+startup script does. Run by `scripts/check-scripts.py`; alone:
 `python3 scripts/tests/compare_results_test.py [-v] [-k NAME]`.
 """
 
