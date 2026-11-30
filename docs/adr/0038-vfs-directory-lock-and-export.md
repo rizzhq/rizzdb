@@ -18,7 +18,7 @@
 ## Context
 
 The `Vfs` is one flat directory with create, open, list, rename, remove and syncs
-(`crates/nexdb-log/src/vfs.rs:17-62`).
+(`crates/rizzdb-log/src/vfs.rs:17-62`).
 - **Nothing stops two engines from opening one directory.** Both would write manifests, delete
   each other's files and interleave WAL segments.
 - **There is no way to place a file in another directory** without reading and rewriting it, and
@@ -89,7 +89,7 @@ checkpoint links immutable files and copies the rest, falling back to copies whe
 - `flock` on network file systems (NFS, some FUSE) may not exclude other hosts. This is a known
   limit. The process-wide set covers only the same process.
 - Rust opens files with `O_CLOEXEC`, so the lock does not pass through `exec`. A `fork` without
-  `exec` shares the open file description, and with it the lock; NexDB never forks.
+  `exec` shares the open file description, and with it the lock; RizzDB never forks.
 
 ## Amendments (ADR audit, 2026-11-26)
 

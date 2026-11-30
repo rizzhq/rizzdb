@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Phase 28 (spec, "Crash campaign"): the 300-run crash campaign of Phase 26 note 63, as one
 # script. 50 seeds from FIRST_SEED × storage {reference, lsm, column} × {0 %, 50 %} `Async`
-# commits, each `nexdb-experiment crash --rows 300 --iterations 2` with the backup stream on (the
+# commits, each `rizzdb-experiment crash --rows 300 --iterations 2` with the backup stream on (the
 # binary's default), built with `--profile release-checked` (debug assertions on) and
 # `--features verify` (Phase 29a: `crash` needs the test machinery). Runs are
 # sequential, each under `timeout` (a run still going after the limit is stopped and counts as
@@ -49,7 +49,7 @@ target="${CARGO_TARGET_DIR:-$root/target}"
 if [[ "$target" != /* ]]; then
   target="$root/$target"
 fi
-bin="$target/release-checked/nexdb-experiment"
+bin="$target/release-checked/rizzdb-experiment"
 
 mkdir -p "$out" || exit 2
 # Only what an earlier campaign wrote is removed.
@@ -70,7 +70,7 @@ failures=()
 summary() {
   {
     echo "crash campaign: seeds $first-$last x storage {${storages[*]}} x async {${asyncs[*]}} %, ${args[*]}, backups on, per-run limit $limit s"
-    echo "binary: nexdb-experiment, profile release-checked, commit $commit$dirty"
+    echo "binary: rizzdb-experiment, profile release-checked, commit $commit$dirty"
     echo "status: $1"
     echo "runs: $((passed + failed)), passed: $passed, failed: $failed, elapsed: $(($(date +%s) - start)) s"
     for f in "${failures[@]}"; do
@@ -79,16 +79,16 @@ summary() {
   } >"$out/summary.txt"
 }
 
-echo "crash-campaign: building nexdb-experiment (release-checked) into ${target#"$root"/}"
-cargo build --quiet --profile release-checked --target-dir "$target" -p nexdb-bench \
-  --bin nexdb-experiment --features verify
+echo "crash-campaign: building rizzdb-experiment (release-checked) into ${target#"$root"/}"
+cargo build --quiet --profile release-checked --target-dir "$target" -p rizzdb-bench \
+  --bin rizzdb-experiment --features verify
 build=$?
 if [ "$build" -ne 0 ] || [ ! -x "$bin" ]; then
   why="exit $build"
   if [ "$build" -eq 0 ]; then
     why="exit 0, but no binary at $bin"
   fi
-  failures+=("BUILD FAILED: cargo build --profile release-checked --target-dir $target -p nexdb-bench --bin nexdb-experiment --features verify ($why)")
+  failures+=("BUILD FAILED: cargo build --profile release-checked --target-dir $target -p rizzdb-bench --bin rizzdb-experiment --features verify ($why)")
   summary "build failed, no run started"
   echo "crash-campaign: build failed" >&2
   cat "$out/summary.txt"
@@ -113,7 +113,7 @@ for ((seed = first; seed <= last; seed++)); do
       else
         why="exit $status"
       fi
-      failures+=("FAILED seed $seed: nexdb-experiment ${cmd[*]} ($why; output $name)")
+      failures+=("FAILED seed $seed: rizzdb-experiment ${cmd[*]} ($why; output $name)")
       echo "crash-campaign: FAILED seed $seed, $storage, async $pct % ($why)" >&2
     done
   done

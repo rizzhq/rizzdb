@@ -47,7 +47,7 @@ review). Phase 25 retires projections, so it needs a way to remove them.
    memory bound, spills them as temporary run files, and merges them into the runs of the
    tree's **last level**. While the index is `Building`, compactions of its tree do not write
    the last level and **drop no tombstone** (review round 1, finding 2). With the last level
-   reserved and empty, `at_base` (`crates/nexdb-lsm/src/compact.rs:132`) would otherwise call
+   reserved and empty, `at_base` (`crates/rizzdb-lsm/src/compact.rs:132`) would otherwise call
    an upper run base and elide a tombstone at `c > S` of a tuple the scan saw at `S`, leaving
    the backfilled entry visible after the install. Shadowed versions are still dropped; a
    tombstone is never elided before the install. The compaction picker skips the level above
@@ -138,6 +138,6 @@ The body above is unchanged. What it says that is no longer true:
 ### 2026-11-29, Phase 29c I4
 
 The online build of an ordered index and the replay of its deltas stay in the engine
-(`crates/nexdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
-the deltas (`IndexDelta`, `replay_deltas`) are `nexdb_index::ordered` since Phase 29c's I4,
+(`crates/rizzdb-txn/src/build.rs`, `recovery.rs`); the entry encoding they use (`OrderedIx`) and
+the deltas (`IndexDelta`, `replay_deltas`) are `rizzdb_index::ordered` since Phase 29c's I4,
 unchanged (ADR 0041 decisions 3 and 4).

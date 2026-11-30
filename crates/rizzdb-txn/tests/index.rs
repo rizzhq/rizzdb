@@ -1,0 +1,747 @@
+//! Bitmap index tests (Phase 5 spec, work items 1–2).
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use rizzdb_core::{
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexId, Row, TableDefInput, TableId,
+    Timestamp, Value,
+};
+use rizzdb_log::SimVfs;
+use rizzdb_txn::{Engine, EngineConfig};
+
+const T: TableId = TableId::ZERO;
+const I: IndexId = IndexId::ZERO;
+const CAT: ColumnId = ColumnId::new(1);
+
+fn table() -> TableDefInput {
+    TableDefInput {
+        name: "t".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "cat".to_owned(),
+                data_type: DataType::Text,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Float64,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+fn row(id: i64, cat: &str) -> Row {
+    Row::new(vec![Value::Int64(id), Value::text(cat), Value::Null])
+}
+
+fn insert(e: &Engine, rows: &[(i64, &str)]) -> Timestamp {
+    let mut tx = e.begin();
+    for (id, cat) in rows {
+        tx.insert(T, row(*id, cat)).unwrap();
+    }
+    tx.commit().unwrap().unwrap()
+}
+
+#[test]
+fn index_ddl_is_validated() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        e.create_index("i", T, CAT),
+        Err(Error::UnknownTable { .. })
+    ));
+    e.create_table(table()).unwrap();
+    for (name, column, needle) in [
+        ("", CAT, "empty"),
+        ("i", ColumnId::new(2), "NOT NULL"),
+        ("i", ColumnId::new(9), "out of range"),
+    ] {
+        match e.create_index(name, T, column) {
+            Err(Error::InvalidSchema { message }) => assert!(message.contains(needle), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let (id, _) = e.create_index("i", T, CAT).unwrap();
+    assert_eq!(id, I);
+    assert!(matches!(
+        e.create_index("i", T, ColumnId::ZERO),
+        Err(Error::TableExists { .. })
+    ));
+    assert_eq!(
+        e.create_index("j", T, ColumnId::ZERO).unwrap().0,
+        IndexId::new(1)
+    );
+}
+
+/// Phase 24b item 5 (replaces item 1's refusal test): a bitmap index of several positions or
+/// with a banded position is logged (the WAL grows, `visible_ts` moves) and survives a crash
+/// reopen; an invalid definition is still `InvalidSchema` with nothing appended; `DROP COLUMN`
+/// of any position's column is `ColumnInUse`.
+#[test]
+fn multi_column_and_banded_bitmap_indexes_are_logged() {
+    use rizzdb_core::{Bands, BitmapColumn};
+    let vfs = SimVfs::new(3);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    e.create_table(table()).unwrap();
+    insert(&e, &[(1, "a")]);
+    let banded = BitmapColumn {
+        column: ColumnId::ZERO,
+        bands: Some(Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap()),
+    };
+    // The definition's checks: a repeated column, a banded Text column, no column.
+    let (wal, visible) = (e.wal_appended_bytes(), e.visible_ts());
+    let repeated = [BitmapColumn::plain(CAT), BitmapColumn::plain(CAT)];
+    let text = [BitmapColumn {
+        column: CAT,
+        bands: Some(Bands::new(DataType::Int64, vec![Value::Int64(1)]).unwrap()),
+    }];
+    for columns in [&repeated[..], &text[..], &[]] {
+        assert!(
+            matches!(
+                e.create_bitmap_index("m", T, columns),
+                Err(Error::InvalidSchema { .. })
+            ),
+            "{columns:?}"
+        );
+        assert_eq!((e.wal_appended_bytes(), e.visible_ts()), (wal, visible));
+    }
+    let created = [
+        (
+            "two",
+            vec![
+                BitmapColumn::plain(ColumnId::ZERO),
+                BitmapColumn::plain(CAT),
+            ],
+        ),
+        ("banded", vec![banded.clone()]),
+        ("both", vec![BitmapColumn::plain(CAT), banded]),
+    ];
+    let mut ids = Vec::new();
+    for (name, columns) in &created {
+        let wal = e.wal_appended_bytes();
+        let (i, ts) = e.create_bitmap_index(name, T, columns).unwrap();
+        assert!(e.wal_appended_bytes() > wal, "{name}: logged");
+        assert_eq!(e.visible_ts(), ts);
+        ids.push(i);
+    }
+    // Any position's column is in use, the second one included.
+    assert!(matches!(
+        e.drop_column(T, CAT),
+        Err(Error::ColumnInUse { .. })
+    ));
+    drop(e);
+    let e = Engine::open(
+        Arc::new(vfs.crash(1)),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let tx = e.begin();
+    for ((name, _), i) in created.iter().zip(&ids) {
+        assert_eq!(tx.index(name), Some(*i), "{name}");
+    }
+}
+
+#[test]
+fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
+    let vfs = SimVfs::new(2);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    e.create_table(table()).unwrap();
+    let before = e.begin();
+    insert(&e, &[(1, "a")]);
+    e.create_index("i", T, CAT).unwrap();
+    // Phase 25b: a second table's DDL in place of the projection's.
+    e.create_table(TableDefInput {
+        name: "u".to_owned(),
+        ..table()
+    })
+    .unwrap();
+    let tx = e.begin();
+    assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(3));
+    assert_eq!(tx.index("i"), Some(I));
+    assert_eq!(before.index("i"), None);
+    drop((before, tx));
+    // A write after the DDL carries the new catalog version; the durable layer validates it.
+    insert(&e, &[(2, "b")]);
+    e.checkpoint().unwrap();
+    e.create_index("j", T, ColumnId::ZERO).unwrap();
+    insert(&e, &[(3, "c")]);
+    drop(e);
+    let e = Engine::open(
+        Arc::new(vfs.crash(1)),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let tx = e.begin();
+    assert_eq!(tx.snapshot().catalog_version, CatalogVersion::new(4));
+    assert_eq!(tx.index("i"), Some(I));
+    assert_eq!(tx.index("j"), Some(IndexId::new(1)));
+    drop(tx);
+    insert(&e, &[(4, "d")]);
+    assert_eq!(e.create_index("k", T, CAT).unwrap().0, IndexId::new(2));
+}
+
+fn engine(capacity: usize) -> Engine {
+    let config = EngineConfig {
+        stream_capacity: capacity,
+        maintenance: rizzdb_txn::Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
+    e.create_table(table()).unwrap();
+    e.create_index("i", T, CAT).unwrap();
+    e
+}
+
+fn set_cat(e: &Engine, id: i64, cat: &str) -> Timestamp {
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
+    tx.update(T, rid, row(id, cat)).unwrap();
+    tx.commit().unwrap().unwrap()
+}
+
+fn delete(e: &Engine, id: i64) -> Timestamp {
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
+    tx.delete(T, rid).unwrap();
+    tx.commit().unwrap().unwrap()
+}
+
+/// Index path equals scan path at this snapshot, for every category and the facets.
+fn assert_same(e: &Engine, ts: Timestamp) {
+    let view = e.read_at(ts).unwrap();
+    for cat in ["a", "b", "c", "x"] {
+        let v = Value::text(cat);
+        assert_eq!(
+            view.index_lookup(I, &v).unwrap(),
+            view.lookup_by_scan(I, &v).unwrap(),
+            "{cat} at {ts}"
+        );
+        assert_eq!(
+            view.index_scan(I, &v, &COLUMNS).unwrap().rows(),
+            projected(view.lookup_by_scan(I, &v).unwrap()),
+            "index_scan {cat} at {ts}"
+        );
+    }
+    assert_eq!(
+        view.facet_counts(I).unwrap(),
+        view.facets_by_scan(I).unwrap()
+    );
+}
+
+fn stat(
+    e: &Engine,
+    f: impl Fn(&rizzdb_txn::IndexStats) -> &std::sync::atomic::AtomicUsize,
+) -> usize {
+    f(e.index_stats()).load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The columns `index_scan` is asked for (out of table order, one twice).
+const COLUMNS: [ColumnId; 4] = [ColumnId::new(2), ColumnId::ZERO, CAT, ColumnId::ZERO];
+
+fn projected(rows: Vec<(rizzdb_core::RowId, Row)>) -> Vec<(rizzdb_core::RowId, Vec<Value>)> {
+    rows.into_iter()
+        .map(|(id, r)| {
+            (
+                id,
+                COLUMNS
+                    .iter()
+                    .map(|c| r.values()[c.index()].clone())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// `index_scan` (Phase 7c spec): exact rows from the index, values from the table's store
+/// (Phase 25b: no projection fetch source), own writes merged by `RowId`.
+#[test]
+fn index_scan_fetches_from_the_store() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "c")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let check = |tx: &rizzdb_txn::Txn<'_>| {
+        for cat in ["a", "b", "c", "x"] {
+            let v = Value::text(cat);
+            assert_eq!(
+                tx.index_scan(I, &v, &COLUMNS).unwrap().rows(),
+                projected(tx.lookup_by_scan(I, &v).unwrap()),
+                "{cat}"
+            );
+            let ids = tx.index_scan(I, &v, &[]).unwrap();
+            assert!(ids.columns.is_empty());
+            assert_eq!(ids.len(), tx.lookup_by_scan(I, &v).unwrap().len());
+        }
+    };
+    check(&e.begin());
+    assert!(stat(&e, |s| &s.store_fetches) > 0, "from the store");
+    set_cat(&e, 1, "b"); // dirty
+    insert(&e, &[(6, "a")]);
+    delete(&e, 4);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let mut tx = e.begin();
+    check(&tx);
+    assert!(stat(&e, |s| &s.rechecked) > 0, "dirty rows were rechecked");
+    let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
+    tx.update(T, r2, row(2, "c")).unwrap();
+    tx.insert(T, row(7, "a")).unwrap();
+    let (r6, _) = tx.get_by_pk(T, &[Value::Int64(6)]).unwrap().unwrap();
+    tx.delete(T, r6).unwrap();
+    check(&tx);
+}
+
+#[test]
+fn lookup_and_facets_with_recheck_and_overlay() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "c")]);
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(rizzdb_txn::SyncLifecycle::Registered)
+    );
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    set_cat(&e, 1, "b"); // stale bit 1 under "a"
+    delete(&e, 4); // stale bit 4 under "c"
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let ts = e.visible_ts();
+    assert_same(&e, ts);
+    let tx = e.begin();
+    assert_eq!(
+        tx.facet_counts(I).unwrap(),
+        vec![(Value::text("a"), 1), (Value::text("b"), 2)],
+        "zeros dropped; counts after recheck"
+    );
+    assert!(stat(&e, |s| &s.false_positives) >= 2);
+    drop(tx);
+
+    let mut tx = e.begin();
+    let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
+    tx.update(T, r2, row(2, "b")).unwrap(); // own update a → b
+    tx.insert(T, row(5, "x")).unwrap(); // own insert, value no committed row has
+    let (r3, _) = tx.get_by_pk(T, &[Value::Int64(3)]).unwrap().unwrap();
+    tx.delete(T, r3).unwrap(); // own delete
+    assert_eq!(tx.facet_counts(I).unwrap(), tx.facets_by_scan(I).unwrap());
+    assert_eq!(
+        tx.facet_counts(I).unwrap(),
+        vec![(Value::text("b"), 2), (Value::text("x"), 1)]
+    );
+    for cat in ["a", "b", "x"] {
+        let v = Value::text(cat);
+        assert_eq!(
+            tx.index_lookup(I, &v).unwrap(),
+            tx.lookup_by_scan(I, &v).unwrap()
+        );
+    }
+    // Error order: unknown index, then type (Null is a mismatch), then coverage.
+    assert_eq!(
+        tx.index_lookup(IndexId::new(9), &Value::Null),
+        Err(Error::UnknownIndex {
+            index: IndexId::new(9)
+        })
+    );
+    for v in [Value::Null, Value::Int64(1)] {
+        assert_eq!(
+            tx.index_lookup(I, &v),
+            Err(Error::TypeMismatch { column: CAT })
+        );
+        assert_eq!(
+            tx.lookup_by_scan(I, &v),
+            Err(Error::TypeMismatch { column: CAT })
+        );
+    }
+}
+
+/// Before its first attach an index answers `NotCovered` at once (coverage `None`) and the scan
+/// path answers; once attached it is synchronous: every fresh snapshot is covered without
+/// waiting (Phase 11 exit criterion 1).
+#[test]
+fn an_unattached_index_is_not_covered_and_an_attached_one_covers_fresh_snapshots() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a")]);
+    let tx = e.begin();
+    assert!(matches!(
+        tx.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered { coverage: None, .. })
+    ));
+    assert_eq!(tx.lookup_by_scan(I, &Value::text("a")).unwrap().len(), 1);
+    drop(tx);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(rizzdb_txn::SyncLifecycle::Attached)
+    );
+    for k in 2..20 {
+        let ts = insert(&e, &[(k, if k % 2 == 0 { "a" } else { "b" })]);
+        assert_eq!(
+            e.index_coverage(I).unwrap().upper,
+            ts,
+            "no maintenance step"
+        );
+        assert_same(&e, ts);
+    }
+}
+
+/// A rebuild request retires the writer: the index is `Registered` with an empty root until
+/// its task rebuilds it through the handover (whose subscription ends at the attach).
+#[test]
+fn rebuild_retires_the_writer_and_rebuilds() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "b")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(e.subscription_count(), 0, "attached: no subscription");
+    let old = e.read_at(e.visible_ts()).unwrap();
+    e.rebuild_index(I);
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(rizzdb_txn::SyncLifecycle::Registered)
+    );
+    assert!(matches!(
+        old.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered { coverage: None, .. })
+    ));
+    insert(&e, &[(3, "a")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(e.subscription_count(), 0);
+    assert!(
+        !e.wait_for_index(I, old.snapshot().read_ts, WAIT),
+        "below the rebuilt Tb: permanent"
+    );
+    assert!(matches!(
+        old.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered { .. })
+    ));
+    assert_same(&e, e.visible_ts());
+    assert_eq!(stat(&e, |s| &s.rebuilds), 1);
+    assert_eq!(stat(&e, |s| &s.resets), 1);
+    assert_eq!(stat(&e, |s| &s.builds), 2);
+}
+
+/// An attached index is applied in the commit section: a full commit-stream queue (capacity 2)
+/// no longer disconnects it (Phase 11).
+#[test]
+fn a_full_stream_does_not_disconnect_an_attached_index() {
+    let e = engine(2);
+    insert(&e, &[(1, "a")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    for k in 2..6 {
+        insert(&e, &[(k, "b")]);
+    }
+    e.maintain();
+    assert_eq!(stat(&e, |s| &s.resets), 0);
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(rizzdb_txn::SyncLifecycle::Attached)
+    );
+    assert_same(&e, e.visible_ts());
+}
+
+#[test]
+fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a"), (3, "b")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let pin = e.read_at(e.visible_ts()).unwrap();
+    set_cat(&e, 1, "b");
+    delete(&e, 3);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    e.gc();
+    assert_eq!(
+        stat(&e, |s| &s.bits_pruned),
+        0,
+        "the pin still sees 1 = a and 3 = b"
+    );
+    // Rows 1 and 3 changed after the horizon: the per-row prune leaves them for a later pass
+    // (Phase 10), so nothing is counted as kept for an older version yet.
+    assert_eq!(stat(&e, |s| &s.bits_kept_for_older), 0);
+    assert_same(&e, pin.snapshot().read_ts);
+    drop(pin);
+    e.gc();
+    assert_eq!(stat(&e, |s| &s.bits_pruned), 2, "1 under a, 3 under b");
+    assert_same(&e, e.visible_ts());
+    assert_eq!(e.index_coverage(I).unwrap().lower, e.horizon());
+}
+
+/// Sets a prune hook that, the first time it runs, updates row `key` to `cat` (between the
+/// batch selection and the keep-set capture); returns whether it fired.
+fn change_in_first_prune_step(
+    e: &Engine,
+    key: i64,
+    cat: &'static str,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_index_prune_hook(
+        I,
+        Some(Box::new(move |e, _| {
+            if !f.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut tx = e.begin();
+                let (rid, _) = tx.get_by_pk(T, &[Value::Int64(key)]).unwrap().unwrap();
+                tx.update(T, rid, row(key, cat)).unwrap();
+                tx.commit().unwrap();
+            }
+        })),
+    );
+    fired
+}
+
+/// Review of items 6b–10, finding 7, under synchronous apply: a dirty row selected for a prune
+/// batch (last touched at or below the horizon) that a commit changes before its keep-set is
+/// captured keeps its bit for the version visible at the horizon although that value is not
+/// its latest ("kept for an older retained version"); its newer bits stay and it stays dirty.
+#[test]
+fn a_row_changed_after_its_batch_keeps_the_bit_of_the_version_at_the_horizon() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT)); // built: exact bits
+    set_cat(&e, 1, "c"); // row 1 dirty: a and c
+    let pin = e.read_at(e.visible_ts()).unwrap(); // the horizon: 1 = c
+    let fired = change_in_first_prune_step(&e, 1, "b"); // after the horizon
+    e.gc();
+    assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        stat(&e, |s| &s.bits_pruned),
+        1,
+        "1 under a: no retained version has it"
+    );
+    assert_eq!(
+        stat(&e, |s| &s.bits_kept_for_older),
+        1,
+        "1 under c: the version visible at the horizon"
+    );
+    assert_eq!(stat(&e, |s| &s.prune_rounds_kept_for_older), 1);
+    assert_same(&e, pin.snapshot().read_ts);
+    assert_same(&e, e.visible_ts());
+    drop(pin);
+    e.set_index_prune_hook(I, None);
+    e.gc();
+    assert_eq!(stat(&e, |s| &s.bits_pruned), 2, "then 1 under c");
+    assert_same(&e, e.visible_ts());
+}
+
+/// Phase 11 spec review 2, finding 2: a row whose versions `a`, `b` are at or below `H1` and
+/// `c` above it is pruned at `H1` (bits `x` and `a` removed; `b` and `c` kept, and their codes
+/// stay in the row's value set), then GC at `H2 ≥ ts(c)` removes `b` and settles the row;
+/// superset and exactness after each pass. `c` is committed between the batch selection and
+/// the keep-set capture of the first pass, so the row is in the `H1` batch. Fails if the
+/// first install drops the kept codes (`b` would stay set on a clean row).
+#[test]
+fn a_row_unsettled_across_two_passes_is_settled_by_the_second() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "x"), (2, "x")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    set_cat(&e, 1, "a");
+    set_cat(&e, 1, "b");
+    let h1 = e.read_at(e.visible_ts()).unwrap(); // 1 = b at H1
+    let fired = change_in_first_prune_step(&e, 1, "c");
+    e.gc();
+    assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
+    e.set_index_prune_hook(I, None);
+    assert_eq!(
+        stat(&e, |s| &s.bits_pruned),
+        2,
+        "x and a: no retained version at H1 has them"
+    );
+    assert_same(&e, h1.snapshot().read_ts);
+    assert_same(&e, e.visible_ts());
+    drop(h1);
+    e.gc(); // H2 = visible: b goes, the row settles
+    assert_eq!(stat(&e, |s| &s.bits_pruned), 3, "then b");
+    let before = stat(&e, |s| &s.rechecked);
+    assert_eq!(
+        e.begin().facet_counts(I).unwrap(),
+        vec![(Value::text("c"), 1), (Value::text("x"), 1)]
+    );
+    assert_eq!(
+        stat(&e, |s| &s.rechecked),
+        before,
+        "the row left D: its count needs no recheck"
+    );
+    assert_same(&e, e.visible_ts());
+}
+
+#[test]
+fn indexes_survive_recovery_as_definitions() {
+    let vfs = SimVfs::new(3);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    e.create_table(table()).unwrap();
+    e.create_index("i", T, CAT).unwrap();
+    insert(&e, &[(1, "a"), (2, "b")]);
+    drop(e);
+    let e = Engine::open(
+        Arc::new(vfs.crash(1)),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(rizzdb_txn::SyncLifecycle::Registered)
+    );
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_same(&e, e.visible_ts());
+}
+
+/// Phase 22 item 5a (ADR 0026 decision 6): bitmap indexes on a `Date` and a `Decimal` column.
+/// Lookups and facets equal the scan path after inserts, updates moving rows between values
+/// and a delete, and again after a checkpoint (persisted index files carry the data type,
+/// a decimal's precision and scale included) and a reopen; a nullable new-type column is
+/// refused as for any type.
+#[test]
+fn indexes_on_date_and_decimal_columns() {
+    let price = DataType::decimal(9, 2).unwrap();
+    let def = TableDefInput {
+        name: "t".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "day".to_owned(),
+                data_type: DataType::Date,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "price".to_owned(),
+                data_type: price,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "at".to_owned(),
+                data_type: DataType::Timestamp,
+                nullable: true,
+            },
+        ],
+        primary_key: vec![ColumnId::ZERO],
+    };
+    let day = |d: i32| Value::date_days(d).unwrap();
+    let cents = |c: i64| Value::decimal(c, 2).unwrap();
+    let row =
+        |id: i64, d: i32, c: i64| Row::new(vec![Value::Int64(id), day(d), cents(c), Value::Null]);
+    let vfs = SimVfs::new(9);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    e.create_table(def).unwrap();
+    match e.create_index("at", T, ColumnId::new(3)) {
+        Err(Error::InvalidSchema { message }) => assert!(message.contains("NOT NULL"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    let (by_day, _) = e.create_index("day", T, ColumnId::new(1)).unwrap();
+    let (by_price, _) = e.create_index("price", T, ColumnId::new(2)).unwrap();
+    let mut tx = e.begin();
+    for id in 0..40 {
+        tx.insert(
+            T,
+            row(id, i32::try_from(id % 4).unwrap() - 2, (id % 3) * 1_250),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut tx = e.begin();
+    for id in [3, 7] {
+        let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
+        tx.update(T, rid, row(id, 40_000, -99_999)).unwrap();
+    }
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(4)]).unwrap().unwrap();
+    tx.delete(T, rid).unwrap();
+    tx.commit().unwrap();
+    let same = |e: &Engine| {
+        for i in [by_day, by_price] {
+            assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
+        }
+        let view = e.begin_read_only();
+        for (i, values) in [
+            (
+                by_day,
+                vec![day(-2), day(-1), day(0), day(1), day(40_000), day(7)],
+            ),
+            (
+                by_price,
+                vec![
+                    cents(0),
+                    cents(1_250),
+                    cents(2_500),
+                    cents(-99_999),
+                    cents(1),
+                ],
+            ),
+        ] {
+            for v in &values {
+                assert_eq!(
+                    view.index_lookup(i, v).unwrap(),
+                    view.lookup_by_scan(i, v).unwrap(),
+                    "{v:?}"
+                );
+            }
+            assert_eq!(
+                view.facet_counts(i).unwrap(),
+                view.facets_by_scan(i).unwrap()
+            );
+        }
+        assert_eq!(view.index_lookup(by_day, &day(40_000)).unwrap().len(), 2);
+    };
+    same(&e);
+    e.checkpoint().unwrap();
+    same(&e);
+    drop(e);
+    let e = Engine::open(
+        Arc::new(vfs),
+        EngineConfig {
+            maintenance: rizzdb_txn::Maintenance::Manual,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    same(&e);
+}

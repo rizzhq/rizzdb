@@ -5,8 +5,8 @@
   holds is listed in [Amendments (ADR audit, 2026-11-26)](#amendments-adr-audit-2026-11-26).
 - **Amended:** 2026-11-26, Phase 29a: databases that could hold a projection are refused with
   `Error::UnsupportedFormat { file, kind, found, expected }` ([Amendments](#2026-11-26-phase-29a)).
-- **Amended:** 2026-11-26, Phase 29b: decision 3's crate `nexdb-column` is folded into `nexdb-lsm`
-  as `nexdb_lsm::memtable`; the oracle is behind `nexdb-lsm`'s `testing` feature
+- **Amended:** 2026-11-26, Phase 29b: decision 3's crate `rizzdb-column` is folded into `rizzdb-lsm`
+  as `rizzdb_lsm::memtable`; the oracle is behind `rizzdb-lsm`'s `testing` feature
   ([Amendments](#2026-11-26-phase-29b)).
 - **Date:** 2026-11-19
 - **Phase / spec:** [phase-25-column-format-v2-and-projections-retired](../specs/phase-25-column-format-v2-and-projections-retired.md) (Part B, Phase 25b)
@@ -56,7 +56,7 @@ The LSM memtable is the delta log over an empty segment (ADR 0014 amendment 2). 
    ordered or selective access gets ordered (ADR 0029) or bitmap (ADR 0031–0033) indexes. Choosing
    a table's storage at creation stays the only way to get a column layout. Converting a table's
    storage is not provided (ADR 0014 amendment 10 deferred it; it stays deferred).
-3. **What stays in `nexdb-column`:** the chunked delta log and its writer, roots, runs, arenas and
+3. **What stays in `rizzdb-column`:** the chunked delta log and its writer, roots, runs, arenas and
    `RowSet` (the memtable of every LSM table), the `SetOnce` cell, and the P0 delta store as the
    delta log's test oracle. The segment shrinks to the schema the log needs (column types). Segment
    blocks, their encodings and zone maps, `SegmentBuilder`, the merge-on-read with segment rows,
@@ -126,12 +126,12 @@ ADR 0036 and 0018).
 
 ### 2026-11-26, Phase 29b
 
-Decision 3's "What stays in `nexdb-column`" now reads "what stays in `nexdb_lsm::memtable`": the
-crate `nexdb-column` is folded into `nexdb-lsm` as the module `memtable`
-(`crates/nexdb-lsm/src/memtable/`), unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md),
+Decision 3's "What stays in `rizzdb-column`" now reads "what stays in `rizzdb_lsm::memtable`": the
+crate `rizzdb-column` is folded into `rizzdb-lsm` as the module `memtable`
+(`crates/rizzdb-lsm/src/memtable/`), unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md),
 M1). The delta log, its writer, roots, runs, arenas, `RowSet` and `SetOnce` are there; the P0 delta
 store, the delta log's test oracle (`memtable::oracle`, the gated `mod delta`), is compiled only
-with `nexdb-lsm`'s `testing` feature, which `nexdb-txn`'s `testing` enables.
+with `rizzdb-lsm`'s `testing` feature, which `rizzdb-txn`'s `testing` enables.
 
 ### 2026-11-28, Phase 29c
 
@@ -141,11 +141,11 @@ representation type, now names the bitmap index writer in one place: a provided,
 downcast `as_any_mut`, for the prune install step and the engine's gated test support ([Phase
 29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041 decision 3). Bitmap indexes stay
 the framework's only synchronous representation; the framework and the index writer move
-together to `nexdb-index` (ADR 0041), so the trait naming the writer creates no dependency
+together to `rizzdb-index` (ADR 0041), so the trait naming the writer creates no dependency
 between crates.
 
 ### 2026-11-29, Phase 29c I3
 
 In the commit that moves it (Phase 29c item 7, I3): decision 4's framework and the bitmap
-index writer it names (`SyncWriter::index_writer`) are both in `nexdb-index`
-(`nexdb_index::sync_rep`, `nexdb_index::writer`), as the amendment of 2026-11-28 expected.
+index writer it names (`SyncWriter::index_writer`) are both in `rizzdb-index`
+(`rizzdb_index::sync_rep`, `rizzdb_index::writer`), as the amendment of 2026-11-28 expected.

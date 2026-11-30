@@ -1,0 +1,338 @@
+//! The recent-change table (ADR 0017; Phase 8 spec, "Recent-change table", single horizon):
+//! the last commit timestamp per row and per primary key, written and read inside the commit
+//! section only, so commit validation does not depend on any authority.
+
+use std::collections::{HashMap, VecDeque};
+
+use rizzdb_core::{IndexId, Key, RowId, TableId, Timestamp};
+
+/// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
+/// twice what it records ([`ConflictTable::prune_budget`]).
+pub(crate) const PRUNE_BATCH: usize = 1_024;
+
+/// Which keys of a table a recorded key belongs to (Phase 23: the primary key, or the tuples
+/// of a unique ordered index, ADR 0029 decision 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum KeySpace {
+    /// The encoded primary key.
+    Primary,
+    /// A unique ordered index's tuple prefixes.
+    Index(IndexId),
+}
+
+/// One recorded change, kept in `by_ts` for pruning.
+#[derive(Debug)]
+enum Entry {
+    Row(TableId, RowId),
+    Key((TableId, KeySpace), Key),
+}
+
+/// Last commit timestamp per row and per key since the conflict horizon. Owned by the commit
+/// section (inside the commit mutex), so it has no lock of its own.
+#[derive(Debug, Default)]
+pub(crate) struct ConflictTable {
+    /// Last `commit_ts` per row.
+    rows: HashMap<(TableId, RowId), Timestamp>,
+    /// Last `commit_ts` per encoded primary key (and, Phase 23, per unique-index tuple), per
+    /// table and key space (looked up by reference; a recorded key shares the commit's
+    /// allocation, ADR 0025).
+    keys: HashMap<(TableId, KeySpace), HashMap<Key, Timestamp>>,
+    /// Recorded entries in commit order, for pruning.
+    by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
+    /// Entries recorded and not yet pruned (Phase 30a item 9): `record` adds what it pushed,
+    /// `prune` subtracts what it removed.
+    owed: usize,
+    /// **Test only:** prunes that stopped at their budget with prunable entries left.
+    #[cfg(feature = "testing")]
+    stopped: u64,
+}
+
+impl ConflictTable {
+    /// Records one commit: for each write, the row and the key it held (for a put the new
+    /// row's key, for a delete the key of the row deleted), and (Phase 23) every unique-index
+    /// tuple a write took or freed. Commits are recorded in order.
+    pub fn record(
+        &mut self,
+        commit_ts: Timestamp,
+        writes: impl IntoIterator<Item = (TableId, RowId, Key)>,
+        tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
+    ) {
+        debug_assert!(
+            self.by_ts.back().is_none_or(|(ts, _)| *ts < commit_ts),
+            "commits are recorded in order"
+        );
+        let mut entries = Vec::new();
+        for (table, row, key) in writes {
+            self.rows.insert((table, row), commit_ts);
+            let space = (table, KeySpace::Primary);
+            self.keys
+                .entry(space)
+                .or_default()
+                .insert(key.clone(), commit_ts);
+            entries.push(Entry::Row(table, row));
+            entries.push(Entry::Key(space, key));
+        }
+        for (table, index, key) in tuples {
+            let space = (table, KeySpace::Index(index));
+            self.keys
+                .entry(space)
+                .or_default()
+                .insert(key.clone(), commit_ts);
+            entries.push(Entry::Key(space, key));
+        }
+        if !entries.is_empty() {
+            self.owed += entries.len();
+            self.by_ts.push_back((commit_ts, entries));
+        }
+    }
+
+    /// The entries [`ConflictTable::record`] pushes for a commit of `writes` writes that takes
+    /// or frees `tuples` unique-index tuples: a row and a key per write, one per tuple.
+    pub fn entries_of(writes: usize, tuples: usize) -> usize {
+        writes.saturating_mul(2).saturating_add(tuples)
+    }
+
+    /// The prune budget of a commit that records `recorded` entries
+    /// ([`ConflictTable::entries_of`]): `max(batch, 2 × recorded)` (Phase 30a item 9, decision
+    /// row 110). Twice what a commit records keeps the table bounded behind the horizon at any
+    /// commit size (bulk loads and unique-index tuples included) and drains a backlog over the
+    /// following commits, while a commit's prune stays proportional to its own size.
+    pub fn prune_budget(batch: usize, recorded: usize) -> usize {
+        batch.max(recorded.saturating_mul(2))
+    }
+
+    /// Whether row `row` changed after `read_ts` (an update or delete of it conflicts). A
+    /// missing entry means no change after the horizon, and every transaction that can still
+    /// commit has `read_ts` at or above it.
+    pub fn row_changed_after(&self, table: TableId, row: RowId, read_ts: Timestamp) -> bool {
+        self.rows.get(&(table, row)).is_some_and(|ts| *ts > read_ts)
+    }
+
+    /// Whether any row holding `key` changed after `read_ts` (an insert of it conflicts).
+    pub fn key_changed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
+        self.space_changed_after((table, KeySpace::Primary), key, read_ts)
+    }
+
+    /// Phase 23: whether any row holding tuple `key` (an encoded prefix) of unique index
+    /// `index` took or freed it after `read_ts` (a write taking it conflicts).
+    pub fn index_changed_after(
+        &self,
+        table: TableId,
+        index: IndexId,
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
+        self.space_changed_after((table, KeySpace::Index(index)), key, read_ts)
+    }
+
+    fn space_changed_after(
+        &self,
+        space: (TableId, KeySpace),
+        key: &Key,
+        read_ts: Timestamp,
+    ) -> bool {
+        self.keys
+            .get(&space)
+            .and_then(|keys| keys.get(key))
+            .is_some_and(|ts| *ts > read_ts)
+    }
+
+    /// Removes at most `max` entries recorded at or below `horizon`, oldest first; a row or key
+    /// entry is removed only if it still holds that timestamp (a newer write stays). Returns the
+    /// number of entries popped.
+    ///
+    /// Only the commit section prunes (ADR 0017 amendment 6; asserted in debug builds).
+    pub fn prune(&mut self, horizon: Timestamp, max: usize) -> usize {
+        debug_assert!(
+            rizzdb_base::locks::in_commit_section(),
+            "the recent-change table is pruned only inside the commit section"
+        );
+        let mut popped = 0;
+        while popped < max {
+            let Some((ts, entries)) = self.by_ts.front_mut() else {
+                break;
+            };
+            let ts = *ts;
+            if ts > horizon {
+                break;
+            }
+            while popped < max {
+                let Some(entry) = entries.pop() else {
+                    break;
+                };
+                popped += 1;
+                match entry {
+                    Entry::Row(t, r) => {
+                        if self.rows.get(&(t, r)) == Some(&ts) {
+                            self.rows.remove(&(t, r));
+                        }
+                    }
+                    Entry::Key(space, k) => {
+                        if let Some(keys) = self.keys.get_mut(&space)
+                            && keys.get(&k) == Some(&ts)
+                        {
+                            keys.remove(&k);
+                            if keys.is_empty() {
+                                self.keys.remove(&space);
+                            }
+                        }
+                    }
+                }
+            }
+            if entries.is_empty() {
+                self.by_ts.pop_front();
+            }
+        }
+        self.owed -= popped;
+        #[cfg(feature = "testing")]
+        if popped >= max && self.by_ts.front().is_some_and(|(ts, _)| *ts <= horizon) {
+            self.stopped += 1;
+        }
+        popped
+    }
+
+    /// Number of rows and keys recorded (tests).
+    #[cfg(feature = "testing")]
+    pub fn len(&self) -> (usize, usize) {
+        (self.rows.len(), self.keys.values().map(HashMap::len).sum())
+    }
+
+    /// Prunes that stopped at their budget with prunable entries left (tests).
+    #[cfg(feature = "testing")]
+    pub fn stopped_prunes(&self) -> u64 {
+        self.stopped
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use rizzdb_core::{DataType, Value};
+
+    const T: TableId = TableId::ZERO;
+
+    fn key(n: i64) -> Key {
+        Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)]).expect("an Int64 key")
+    }
+
+    fn r(i: u64) -> RowId {
+        RowId::new(i)
+    }
+
+    fn ts(t: u64) -> Timestamp {
+        Timestamp::new(t)
+    }
+
+    #[test]
+    fn rows_and_keys_conflict_only_after_read_ts() {
+        let mut c = ConflictTable::default();
+        let k = key(7);
+        c.record(ts(3), [(T, r(0), k.clone())], []);
+        assert!(c.row_changed_after(T, r(0), ts(2)));
+        assert!(!c.row_changed_after(T, r(0), ts(3)));
+        assert!(c.key_changed_after(T, &k, ts(2)));
+        assert!(!c.key_changed_after(T, &k, ts(3)));
+        assert!(!c.key_changed_after(TableId::new(1), &k, ts(0)));
+        assert!(!c.row_changed_after(T, r(1), ts(0)));
+    }
+
+    /// Phase 23: unique-index tuples are their own key space (not the primary key's, not
+    /// another index's) and prune like keys.
+    #[test]
+    fn index_tuples_are_a_key_space_of_their_own() {
+        let _section = rizzdb_base::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let (i, j) = (IndexId::new(1), IndexId::new(2));
+        let k = key(7);
+        c.record(ts(3), [], [(T, i, k.clone())]);
+        assert!(c.index_changed_after(T, i, &k, ts(2)));
+        assert!(!c.index_changed_after(T, i, &k, ts(3)));
+        assert!(!c.index_changed_after(T, j, &k, ts(0)));
+        assert!(!c.index_changed_after(TableId::new(1), i, &k, ts(0)));
+        assert!(!c.key_changed_after(T, &k, ts(0)), "not a primary key");
+        assert_eq!(c.len(), (0, 1));
+        assert_eq!(c.prune(ts(3), PRUNE_BATCH), 1);
+        assert_eq!(c.len(), (0, 0));
+    }
+
+    /// Pruning removes an entry only if no newer write replaced it (spec review B2).
+    #[test]
+    fn prune_keeps_newer_writes() {
+        let _section = rizzdb_base::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let k = key(1);
+        c.record(ts(2), [(T, r(0), k.clone())], []);
+        c.record(ts(4), [(T, r(0), k.clone())], []);
+        assert_eq!(c.prune(ts(3), PRUNE_BATCH), 2);
+        assert!(c.row_changed_after(T, r(0), ts(3)), "the write at 4 stays");
+        assert!(c.key_changed_after(T, &k, ts(3)));
+        assert_eq!(c.prune(ts(4), PRUNE_BATCH), 2);
+        assert_eq!(c.len(), (0, 0));
+    }
+
+    /// At most `max` entries per call, resuming inside a commit's entries.
+    #[test]
+    fn prune_is_bounded() {
+        let _section = rizzdb_base::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let keys: Vec<Key> = (0..5).map(key).collect();
+        c.record(
+            ts(2),
+            (0..5).map(|i| (T, r(i), keys[i as usize].clone())),
+            [],
+        );
+        assert_eq!(c.prune(ts(2), 3), 3);
+        assert_eq!(c.prune(ts(2), 3), 3);
+        assert_eq!(c.prune(ts(2), 100), 4);
+        assert_eq!(c.len(), (0, 0));
+        assert_eq!(c.prune(ts(9), 100), 0);
+    }
+
+    /// A bulk load (commits far above `PRUNE_BATCH / 2` writes) with the horizon trailing one
+    /// commit behind keeps the table at about two commits' entries (review finding 1); a
+    /// backlog left behind drains a batch per call.
+    #[test]
+    fn bulk_load_stays_bounded() {
+        let _section = rizzdb_base::locks::enter_commit_section();
+        let mut c = ConflictTable::default();
+        let per_commit: u64 = 5_000;
+        let recorded = ConflictTable::entries_of(5_000, 0);
+        for i in 0..20u64 {
+            c.prune(ts(i), ConflictTable::prune_budget(PRUNE_BATCH, recorded));
+            c.record(
+                ts(i + 1),
+                (0..per_commit).map(|j| {
+                    let n = i * per_commit + j;
+                    (T, r(n), key(n.cast_signed()))
+                }),
+                [],
+            );
+            let (rows, keys) = c.len();
+            assert!(rows <= 10_000 && keys <= 10_000, "{rows} {keys}");
+        }
+        assert_eq!(
+            c.prune(ts(20), ConflictTable::prune_budget(PRUNE_BATCH, 0)),
+            PRUNE_BATCH
+        );
+        while c.prune(ts(20), PRUNE_BATCH) > 0 {}
+        assert_eq!(c.len(), (0, 0));
+        assert_eq!(c.owed, 0);
+    }
+
+    /// Phase 30a item 9: `entries_of` counts what `record` pushes (a row and a key per write,
+    /// one entry per taken or freed tuple), so the budget follows every entry a commit adds.
+    #[test]
+    fn entries_of_counts_what_record_pushes() {
+        let mut c = ConflictTable::default();
+        let i = IndexId::new(1);
+        c.record(
+            ts(2),
+            (0..3).map(|n| (T, r(n), key(n.cast_signed()))),
+            (0..5).map(|n| (T, i, key(n))),
+        );
+        assert_eq!(c.owed, ConflictTable::entries_of(3, 5));
+        assert_eq!(ConflictTable::entries_of(3, 5), 11);
+        assert_eq!(ConflictTable::prune_budget(4, 11), 22);
+        assert_eq!(ConflictTable::prune_budget(PRUNE_BATCH, 11), PRUNE_BATCH);
+    }
+}

@@ -1,0 +1,500 @@
+//! The manifest's entry model and its invariants: the entry types, the `check_*` rules and
+//! [`ManifestV2::validate`].
+
+use rizzdb_core::{IndexId, TableId, Timestamp};
+
+use super::{LsmTreeKind, MAX_LSM_LEVELS, ManifestV2, REP_RETIRED_PROJECTION};
+use crate::files::{FileKind, FileRef};
+
+/// The system component's entry: the catalog history and `next_txn_id` as of `replay_from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemEntry {
+    /// Equals the manifest's `checkpoint_ts`.
+    pub replay_from: Timestamp,
+    /// The `.sys` file; a decoded or encoded entry always has one. An `Option` since the
+    /// removed format 1 upgrade synthesized entries without files (Phase 19 keeps the type).
+    pub file: Option<FileRef>,
+}
+
+/// A full-state table component (the reference and columnar test authorities): one `.tbl`
+/// file holding the table's live rows at `written_at ≤ replay_from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FullStateEntry {
+    /// The table.
+    pub table: TableId,
+    /// WAL records with `commit_ts > replay_from` are replayed into the component.
+    pub replay_from: Timestamp,
+    /// The table's next row sequence at `replay_from`.
+    pub next_sequence: u64,
+    /// A decoded or encoded entry always has one. An `Option` since the removed format 1
+    /// upgrade synthesized entries without files (review 13a-2.1; Phase 19 keeps the type).
+    pub file: Option<FileRef>,
+}
+
+/// One run of an LSM tree as the manifest records it (Phase 13b, "Run file"): its file and a
+/// copy of the run's properties, so a manifest can be checked and compactions planned without
+/// opening files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRef {
+    /// The `.run` file.
+    pub file: FileRef,
+    /// Entries in the run.
+    pub entries: u64,
+    /// Sum of the encoded values.
+    pub data_bytes: u64,
+    /// Smallest entry timestamp.
+    pub min_ts: Timestamp,
+    /// Largest entry timestamp (`≤` the entry's `replay_from`).
+    pub max_ts: Timestamp,
+    /// Smallest key.
+    pub min_key: Box<[u8]>,
+    /// Largest key (`≥ min_key`).
+    pub max_key: Box<[u8]>,
+}
+
+/// The levels of one LSM tree. Level 0 lists runs newest first (non-increasing `max_ts`);
+/// levels ≥ 1 hold non-overlapping runs sorted by key. Between 1 and [`MAX_LSM_LEVELS`]
+/// levels; the default is one empty level 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LsmTree {
+    /// Levels, level 0 first.
+    pub levels: Vec<Vec<RunRef>>,
+}
+
+impl Default for LsmTree {
+    fn default() -> Self {
+        Self {
+            levels: vec![Vec::new()],
+        }
+    }
+}
+
+impl LsmTree {
+    /// Every run, level by level.
+    pub fn runs(&self) -> impl Iterator<Item = &RunRef> + '_ {
+        self.levels.iter().flatten()
+    }
+}
+
+/// An LSM table component (Phase 13b, "The table's manifest entry").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LsmEntry {
+    /// The table.
+    pub table: TableId,
+    /// The `freeze_ts` of the newest flushed memtable, or a checkpoint's `C`.
+    pub replay_from: Timestamp,
+    /// The table's next row sequence at `replay_from`.
+    pub next_sequence: u64,
+    /// The authority's live bytes at `replay_from`.
+    pub live_bytes: u64,
+    /// The row tree.
+    pub rows: LsmTree,
+    /// The key tree.
+    pub keys: LsmTree,
+    /// Phase 23 (ADR 0029 decision 1): the trees of the table's ordered indexes, by id. The
+    /// entry lists exactly the ordered indexes of the table that are not dropped; one created
+    /// above `replay_from` may be missing (replay adds it).
+    pub indexes: Vec<IndexTreeEntry>,
+}
+
+/// Phase 23: the tree of one ordered index in an LSM entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexTreeEntry {
+    /// The index.
+    pub index: IndexId,
+    /// Its build state (ADR 0030).
+    pub state: IndexTreeState,
+    /// Its levels.
+    pub tree: LsmTree,
+}
+
+/// Phase 23 (ADR 0030): the build state of an index tree in the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexTreeState {
+    /// The backfill is not installed (tag 1).
+    Building,
+    /// The backfill is installed as the tree's last level (tag 2).
+    Backfilled,
+}
+
+impl IndexTreeState {
+    /// The persisted tag.
+    pub const fn tag(self) -> u8 {
+        match self {
+            IndexTreeState::Building => 1,
+            IndexTreeState::Backfilled => 2,
+        }
+    }
+
+    /// The state of a persisted tag.
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(IndexTreeState::Building),
+            2 => Some(IndexTreeState::Backfilled),
+            _ => None,
+        }
+    }
+}
+
+impl LsmEntry {
+    /// The table's trees in list order: the row tree, the key tree, then the index trees by
+    /// id (Phase 23).
+    pub fn trees(&self) -> impl Iterator<Item = (LsmTreeKind, &LsmTree)> {
+        [
+            (LsmTreeKind::Rows, &self.rows),
+            (LsmTreeKind::Keys, &self.keys),
+        ]
+        .into_iter()
+        .chain(
+            self.indexes
+                .iter()
+                .map(|i| (LsmTreeKind::Index(i.index), &i.tree)),
+        )
+    }
+
+    /// The tree `kind`, if the entry has it.
+    pub fn tree(&self, kind: LsmTreeKind) -> Option<&LsmTree> {
+        match kind {
+            LsmTreeKind::Rows => Some(&self.rows),
+            LsmTreeKind::Keys => Some(&self.keys),
+            LsmTreeKind::Index(id) => self.indexes.iter().find(|i| i.index == id).map(|i| &i.tree),
+        }
+    }
+
+    /// The state of index `id`'s tree, if the entry has it.
+    pub fn index_state(&self, id: IndexId) -> Option<IndexTreeState> {
+        self.indexes.iter().find(|i| i.index == id).map(|i| i.state)
+    }
+
+    /// Sets the entry's index trees to `indexes` (by id): a listed tree the entry lacks is
+    /// added empty, an unlisted one is removed (Phase 23 item 8: a dropped index; its runs
+    /// leave the manifest), and a listed `Backfilled` state is set (states only advance).
+    pub fn merge_indexes(&mut self, indexes: &[(IndexId, IndexTreeState)]) {
+        self.indexes
+            .retain(|i| indexes.iter().any(|(id, _)| *id == i.index));
+        for (id, state) in indexes {
+            match self.indexes.iter_mut().find(|i| i.index == *id) {
+                // States only advance (an edit made before an install may list `Building`).
+                Some(i) => {
+                    if *state == IndexTreeState::Backfilled {
+                        i.state = *state;
+                    }
+                }
+                None => self.indexes.push(IndexTreeEntry {
+                    index: *id,
+                    state: *state,
+                    tree: LsmTree::default(),
+                }),
+            }
+        }
+        self.indexes.sort_by_key(|i| i.index);
+    }
+
+    /// The index trees and their states, by id.
+    pub fn index_states(&self) -> Vec<(IndexId, IndexTreeState)> {
+        self.indexes.iter().map(|i| (i.index, i.state)).collect()
+    }
+
+    /// An entry without runs: every tree empty.
+    pub fn empty(
+        table: TableId,
+        replay_from: Timestamp,
+        next_sequence: u64,
+        live_bytes: u64,
+    ) -> Self {
+        let tree = || LsmTree {
+            levels: vec![Vec::new()],
+        };
+        Self {
+            table,
+            replay_from,
+            next_sequence,
+            live_bytes,
+            rows: tree(),
+            keys: tree(),
+            indexes: Vec::new(),
+        }
+    }
+
+    /// The tree `kind` for an edit, if the entry has it.
+    pub fn tree_mut(&mut self, kind: LsmTreeKind) -> Option<&mut LsmTree> {
+        match kind {
+            LsmTreeKind::Rows => Some(&mut self.rows),
+            LsmTreeKind::Keys => Some(&mut self.keys),
+            LsmTreeKind::Index(id) => self
+                .indexes
+                .iter_mut()
+                .find(|i| i.index == id)
+                .map(|i| &mut i.tree),
+        }
+    }
+
+    /// Every run of every tree.
+    pub fn runs(&self) -> impl Iterator<Item = &RunRef> {
+        self.trees().flat_map(|(_, t)| t.runs())
+    }
+}
+
+/// A table's component.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableComponent {
+    /// Kind 2: one full-state file.
+    FullState(FullStateEntry),
+    /// Kind 3: LSM runs (Phase 13b).
+    Lsm(LsmEntry),
+}
+
+impl TableComponent {
+    /// The table.
+    pub fn table(&self) -> TableId {
+        match self {
+            TableComponent::FullState(e) => e.table,
+            TableComponent::Lsm(e) => e.table,
+        }
+    }
+
+    /// The component's replay point.
+    pub fn replay_from(&self) -> Timestamp {
+        match self {
+            TableComponent::FullState(e) => e.replay_from,
+            TableComponent::Lsm(e) => e.replay_from,
+        }
+    }
+
+    /// The table's next row sequence at `replay_from`.
+    pub fn next_sequence(&self) -> u64 {
+        match self {
+            TableComponent::FullState(e) => e.next_sequence,
+            TableComponent::Lsm(e) => e.next_sequence,
+        }
+    }
+
+    /// Every file the component references, with its kind (`Table` or `Run`).
+    pub fn files(&self) -> Box<dyn Iterator<Item = (FileKind, FileRef)> + '_> {
+        match self {
+            TableComponent::FullState(e) => {
+                Box::new(e.file.into_iter().map(|f| (FileKind::Table, f)))
+            }
+            TableComponent::Lsm(e) => Box::new(e.runs().map(|r| (FileKind::Run, r.file))),
+        }
+    }
+}
+
+/// A derived representation (Phase 13: rebuilt after recovery, Phase 14: persisted or
+/// rebuilt): a bitmap index. Phase 25b (ADR 0035 decision 5): `rep = 1`, a column projection,
+/// is invalid; an enum, so that a later kind adds a variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RepKey {
+    /// `rep = 2`.
+    Index(IndexId),
+}
+
+impl RepKey {
+    pub(super) fn encode(self) -> (u8, u32) {
+        match self {
+            RepKey::Index(id) => (2, id.get()),
+        }
+    }
+
+    pub(super) fn decode(rep: u8, id: u32) -> std::result::Result<Self, String> {
+        match rep {
+            REP_RETIRED_PROJECTION => {
+                Err("derived entry: rep 1 (a column projection, before Phase 25b)".to_owned())
+            }
+            2 => Ok(RepKey::Index(IndexId::new(id))),
+            _ => Err(format!("derived entry: unknown rep {rep}")),
+        }
+    }
+
+    /// The kind of the representation's persisted file: an index file (Phase 14).
+    pub const fn file_kind(self) -> FileKind {
+        match self {
+            RepKey::Index(_) => FileKind::Index,
+        }
+    }
+}
+
+/// A persisted derived component (kind 5, Phase 14): its file is a valid state of the
+/// representation at `replay_from` (Phase 14 invariant P1), and the WAL after `replay_from`
+/// is retained for it (P2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedEntry {
+    /// WAL records with `commit_ts > replay_from` are replayed into the representation; at
+    /// most the manifest's `checkpoint_ts`.
+    pub replay_from: Timestamp,
+    /// The `.idx` (index) file.
+    pub file: FileRef,
+}
+
+/// The durable state of a derived representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedState {
+    /// Kind 4: no persisted state; rebuilt through the Phase 11 handover after recovery
+    /// (`state = 1`). Such entries never hold the WAL (Phase 14 invariant P2).
+    RebuildRequired,
+    /// Kind 5 (Phase 14): a persisted file and its replay point; holds the WAL (P2).
+    Persisted(DerivedEntry),
+}
+
+impl DerivedState {
+    /// The persisted entry, if any.
+    pub const fn persisted(&self) -> Option<&DerivedEntry> {
+        match self {
+            DerivedState::RebuildRequired => None,
+            DerivedState::Persisted(e) => Some(e),
+        }
+    }
+
+    /// The persisted entry's `replay_from`; `None` for `rebuild-required`.
+    pub fn replay_from(&self) -> Option<Timestamp> {
+        self.persisted().map(|e| e.replay_from)
+    }
+}
+
+/// Checks the rules of one LSM tree of an entry at `replay_from`.
+fn check_tree(tree: &LsmTree, replay_from: Timestamp) -> std::result::Result<(), String> {
+    if !(1..=MAX_LSM_LEVELS).contains(&tree.levels.len()) {
+        return Err(format!("level_count {} outside 1..=7", tree.levels.len()));
+    }
+    for (l, level) in tree.levels.iter().enumerate() {
+        for run in level {
+            if run.min_key > run.max_key {
+                return Err(format!(
+                    "level {l}: run {} min_key above max_key",
+                    run.file.id.0
+                ));
+            }
+            if run.min_ts > run.max_ts {
+                return Err(format!(
+                    "level {l}: run {} min_ts above max_ts",
+                    run.file.id.0
+                ));
+            }
+            if run.max_ts > replay_from {
+                return Err(format!(
+                    "level {l}: run {} max_ts above replay_from",
+                    run.file.id.0
+                ));
+            }
+        }
+        for pair in level.windows(2) {
+            if l == 0 {
+                if pair[1].max_ts > pair[0].max_ts {
+                    return Err("level 0: max_ts increases (not newest first)".to_owned());
+                }
+            } else if pair[0].max_key >= pair[1].min_key {
+                return Err(format!(
+                    "level {l}: runs not sorted by key or overlapping (max_key ≥ next min_key)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the rules local to one table component.
+pub(super) fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
+    match c {
+        TableComponent::FullState(e) => {
+            if e.file.is_none() {
+                return Err(format!(
+                    "full-state entry of table {} without a file",
+                    e.table
+                ));
+            }
+            Ok(())
+        }
+        TableComponent::Lsm(e) => {
+            for (kind, tree) in e.trees() {
+                check_tree(tree, e.replay_from)
+                    .map_err(|r| format!("LSM table {} {kind} tree: {r}", e.table))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+impl ManifestV2 {
+    /// The rules an in-memory manifest can break (every rule but the byte-level ones).
+    pub(super) fn validate(&self) -> std::result::Result<(), String> {
+        if self.system.replay_from != self.checkpoint_ts {
+            return Err(format!(
+                "system replay_from {} differs from checkpoint_ts {}",
+                self.system.replay_from, self.checkpoint_ts
+            ));
+        }
+        if self.system.file.is_none() {
+            return Err("system entry without a file".to_owned());
+        }
+        for (&t, c) in &self.tables {
+            if c.table() != t {
+                return Err(format!("table entry {} keyed as table {t}", c.table()));
+            }
+            check_component(c)?;
+        }
+        // Phase 14 invariant P3: a derived point never exceeds the system's, so no truncation
+        // can drop a record a derived file needs.
+        for (key, state) in &self.derived {
+            if let Some(r) = state.replay_from()
+                && r > self.checkpoint_ts
+            {
+                return Err(format!(
+                    "derived entry {key:?}: replay_from {r} above checkpoint_ts {}",
+                    self.checkpoint_ts
+                ));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (_, f) in self.files() {
+            if f.id.0 == 0 {
+                return Err("file id 0".to_owned());
+            }
+            if f.id >= self.next_file_id {
+                return Err(format!(
+                    "file id {} not below next_file_id {}",
+                    f.id.0, self.next_file_id.0
+                ));
+            }
+            if !seen.insert(f.id) {
+                return Err(format!("file id {} referenced twice", f.id.0));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The shape rules `rizzdb_lsm::Levels` enforces when a version is built (Phase 13b item 4,
+/// note 2), checked before an edit is installed (review of 13b item 5): an install the
+/// in-memory build or a later recovery would reject is refused instead. Level 0 is strictly
+/// ordered by timestamps (each run's `min_ts` above the next, older, run's `max_ts`); levels
+/// ≥ 1 do not overlap (checked by [`check_tree`]); no run is named twice.
+pub(super) fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for (kind, tree) in e.trees() {
+        let name = kind.to_string();
+        if let Some(l0) = tree.levels.first() {
+            for pair in l0.windows(2) {
+                if pair[0].min_ts <= pair[1].max_ts {
+                    return Err(format!(
+                        "LSM table {} {name} tree: level 0 run {} (min_ts {}) not above run {} \
+                         (max_ts {})",
+                        e.table,
+                        pair[0].file.id.0,
+                        pair[0].min_ts,
+                        pair[1].file.id.0,
+                        pair[1].max_ts
+                    ));
+                }
+            }
+        }
+        for run in tree.runs() {
+            if !seen.insert(run.file.id) {
+                return Err(format!(
+                    "LSM table {}: run {} named twice",
+                    e.table, run.file.id.0
+                ));
+            }
+        }
+    }
+    Ok(())
+}

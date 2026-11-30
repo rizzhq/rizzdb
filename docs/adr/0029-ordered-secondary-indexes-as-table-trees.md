@@ -19,9 +19,9 @@ The e-shop needs the orders of one customer in time order (Phase 18 emulation li
 index on (customer, created)"), and P2 exit criterion 5 asks for unique and range secondary
 indexes. The engine has two index-like structures:
 
-- the **key tree** of an LSM table (`Tree::Keys`, `crates/nexdb-lsm/src/run.rs:63`): encoded
+- the **key tree** of an LSM table (`Tree::Keys`, `crates/rizzdb-lsm/src/run.rs:63`): encoded
   primary key → owner `RowId.sequence`, versioned per entry by commit timestamp, with its own
-  memtable (`KeyLogWriter`, `crates/nexdb-lsm/src/keylog.rs`), runs, Bloom filters, flushes and
+  memtable (`KeyLogWriter`, `crates/rizzdb-lsm/src/keylog.rs`), runs, Bloom filters, flushes and
   compactions, applied synchronously in the commit's apply step (`lsm.rs:2617`) and read at
   the reader's snapshot together with the row tree from one root (`lsm.rs:2285`);
 - **bitmap indexes** (ADR 0008): asynchronous, derived representations of one NOT NULL column,
@@ -168,16 +168,16 @@ is unchanged.
 
 ### 2026-11-26, Phase 29b
 
-- `run.rs` is split by ownership: `Tree` (the Context's `crates/nexdb-lsm/src/run.rs:63`) is in `crates/nexdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
-- `nexdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/nexdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/nexdb-txn/src/lsm/read.rs`, both unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `run.rs` is split by ownership: `Tree` (the Context's `crates/rizzdb-lsm/src/run.rs:63`) is in `crates/rizzdb-lsm/src/run/format.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `rizzdb-txn`'s `lsm.rs` is split by ownership: the commit's apply step (the Context's `lsm.rs:2617`) is `impl ApplySink`'s `apply` in `crates/rizzdb-txn/src/lsm/apply.rs`, the read from one root (`lsm.rs:2285`) is `impl TableReader` in `crates/rizzdb-txn/src/lsm/read.rs`, both unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
 
-### 2026-11-29, Phase 29c I4: the ordered core is in `nexdb-index`
+### 2026-11-29, Phase 29c I4: the ordered core is in `rizzdb-index`
 
 In the commit that moves it (Phase 29c item 7, I4). The write path's ordered-index core
 (decisions 4 and 5: `OrderedIx`, the entry and prefix keys, the transaction's bookkeeping
 `TxnIndexes` with its old entries, own tuples and probes, `IndexWrite`, `Taken`,
 `WriteIndexes`, the commit's `IndexDelta`s, `old_entries`, `replay_deltas` and `IndexKeep`;
-formerly in `crates/nexdb-txn/src/ordered.rs`) is the module `nexdb_index::ordered`,
+formerly in `crates/rizzdb-txn/src/ordered.rs`) is the module `rizzdb_index::ordered`,
 unchanged. The engine keeps what names the catalog and the LSM index trees
 (`ordered_of_table`, the transaction's ordered reads, the commit path's writes, recovery's
 replay of the deltas), in `ordered.rs`, `txn.rs` and `recovery.rs` (ADR 0041 decision 4).

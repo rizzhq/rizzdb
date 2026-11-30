@@ -1,4 +1,4 @@
-//! Reference MVCC model for NexDB.
+//! Reference MVCC model for RizzDB.
 //!
 //! The model is the oracle that later phases compare the engine against. It is single-threaded
 //! and naive on purpose: it keeps every version forever, and the row version chains are its only
@@ -11,11 +11,11 @@ pub mod history;
 mod model;
 pub mod query;
 
-pub use nexdb_seed as seed;
+pub use rizzdb_seed as seed;
 
 pub use model::{Model, ModelTxn};
-pub use nexdb_core::TableDefInput;
-pub use nexdb_query::{
+pub use rizzdb_core::TableDefInput;
+pub use rizzdb_query::{
     Agg, AggFunc, BoundAgg, BoundExpr, BoundQuery, CmpOp, Expr, Order, Query, avg, col, count,
     count_star, lit, max, min, sum,
 };

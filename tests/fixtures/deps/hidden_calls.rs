@@ -1,15 +1,15 @@
 // Fixture of `scripts/check-disallowed.sh` (Phase 29c, ADR 0041 decision 7; review of items
-// 4-5, finding 1): `nexdb-query` and `nexdb-bench` name none of the foundation types that
-// `nexdb-txn` re-exports with `#[doc(hidden)]` methods (`Subscription`, `Published`,
+// 4-5, finding 1): `rizzdb-query` and `rizzdb-bench` name none of the foundation types that
+// `rizzdb-txn` re-exports with `#[doc(hidden)]` methods (`Subscription`, `Published`,
 // `LockStats`, `WaitHistogram`, `Timed`), nor `subscribe_at_current`, and call none of the
 // distinctive hidden methods on any receiver. Comments and string and char literals are not
 // code. The script expects exactly the lines that end with a VIOLATION comment to be reported.
 // This file is never compiled.
 
-use nexdb_txn::Subscription as S; // VIOLATION: an alias names the type
-type P = nexdb_txn::Published; // VIOLATION: a type alias names the type
+use rizzdb_txn::Subscription as S; // VIOLATION: an alias names the type
+type P = rizzdb_txn::Published; // VIOLATION: a type alias names the type
 
-fn f(sub: &S, stats: &nexdb_txn::locks::LockStats, record: Record) { // VIOLATION: a parameter type
+fn f(sub: &S, stats: &rizzdb_txn::locks::LockStats, record: Record) { // VIOLATION: a parameter type
     sub.push(r); // a generic name on a value: reachable only through a named type (above)
     let (_, _, s) = engine.subscribe_at_current().unwrap(); // VIOLATION: the one source of a subscription
     sub.cancel(); // VIOLATION: a distinctive method name, on any receiver

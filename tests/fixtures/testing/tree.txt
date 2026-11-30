@@ -1,11 +1,11 @@
 Fixture of `scripts/check-disallowed.sh` (Phase 29a, criterion 4): `cargo tree -e
 features,no-dev --workspace` output naming no `testing` or `verify` feature. The script expects
 exactly the lines that end with a VIOLATION comment to be reported.
-nexdb-bench v0.0.0 (/w/crates/nexdb-bench)
-├── nexdb-txn feature "default"
-│   └── nexdb-txn v0.0.0 (/w/crates/nexdb-txn)
-├── nexdb-txn feature "testing" // VIOLATION: a member enables it through a normal dependency
-│   ├── nexdb-log feature "testing" // VIOLATION: enabled by it
-├── nexdb-bench feature "verify" // VIOLATION: the bench's feature
-├── nexdb-core feature "testing-tools" (a longer name: not this rule's)
+rizzdb-bench v0.0.0 (/w/crates/rizzdb-bench)
+├── rizzdb-txn feature "default"
+│   └── rizzdb-txn v0.0.0 (/w/crates/rizzdb-txn)
+├── rizzdb-txn feature "testing" // VIOLATION: a member enables it through a normal dependency
+│   ├── rizzdb-log feature "testing" // VIOLATION: enabled by it
+├── rizzdb-bench feature "verify" // VIOLATION: the bench's feature
+├── rizzdb-core feature "testing-tools" (a longer name: not this rule's)
 └── serde_json feature "std"

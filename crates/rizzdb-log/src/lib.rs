@@ -1,0 +1,258 @@
+//! Durability for RizzDB (ADR 0002, 0011, 0012, 0018): the `Vfs` I/O seam, a simulated file
+//! system, the logical WAL, component files, manifests (format 2), the checkpointer and recovery
+//! v2. A manifest, WAL segment or record payload of another format is refused, never read
+//! (Phase 29a: `Error::UnsupportedFormat`, one check per kind).
+
+pub mod checkpoint;
+pub mod codec;
+pub mod components;
+pub mod files;
+pub mod history;
+pub mod manifest;
+pub mod meta;
+pub mod probe;
+pub mod record;
+pub mod recovery;
+pub mod sim;
+#[cfg(feature = "testing")]
+pub mod state;
+#[cfg(feature = "testing")]
+pub mod testing;
+pub mod vfs;
+pub mod wal;
+
+pub use checkpoint::{CheckpointSource, Checkpointer};
+pub use history::CatalogHistory;
+pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
+#[cfg(feature = "testing")]
+pub use probe::{Phase, PhaseProbe};
+pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
+pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
+pub use sim::{SimHold, SimHolds, SimVfs};
+#[cfg(feature = "testing")]
+pub use state::{DurableState, TableState};
+#[cfg(unix)]
+pub use vfs::StdVfs;
+pub use vfs::{LOCK_FILE, SyncHandle, Vfs, VfsFile, VfsLock, VfsReadFile, copy_export};
+
+use std::sync::Arc;
+
+use rizzdb_core::{Error, Result, Timestamp};
+
+use crate::checkpoint::bootstrap;
+use crate::wal::WalWriter;
+
+/// Configuration of a [`Durable`] database.
+#[derive(Clone, Debug)]
+pub struct DurableConfig {
+    /// WAL segment size in bytes.
+    pub segment_size: u64,
+    /// Test instrumentation; `None` in production (only with the `testing` feature: build a
+    /// `DurableConfig` with `..Default::default()`).
+    #[cfg(feature = "testing")]
+    pub phase_probe: Option<PhaseProbe>,
+    /// What recovery does with a WAL record that fails validation (default `Fail`; see
+    /// [`InvalidRecordPolicy::StopBefore`] for the operator option, which loses commits).
+    pub invalid_record: InvalidRecordPolicy,
+    /// Phase 20 exit 6 (measured, default off): every new WAL segment is first written
+    /// zero-filled to `segment_size` and synced, so a commit's `sync_data` does not record a
+    /// size change ([`wal::WalWriter::create_with`]).
+    pub preallocate: bool,
+}
+
+impl Default for DurableConfig {
+    fn default() -> Self {
+        Self {
+            segment_size: 64 * 1024 * 1024,
+            #[cfg(feature = "testing")]
+            phase_probe: None,
+            invalid_record: InvalidRecordPolicy::Fail,
+            preallocate: false,
+        }
+    }
+}
+
+/// The WAL writer of a durable database and its row-free meta state (Phase 10 spec,
+/// "Checkpoints from a pinned snapshot"). Checkpoints are written by a separate
+/// [`Checkpointer`], which the caller locks on its own: the two touch disjoint files except
+/// for cleanup, which deletes only rolled-over segments the writer never reopens.
+///
+/// [`Durable::commit`] checks only the meta rules ([`DurableMeta::validate`]); the row-level
+/// rules are the caller's (ADR 0017 amendment 8) and are checked again by recovery, which fails
+/// hard on a violating record.
+pub struct Durable {
+    meta: DurableMeta,
+    wal: WalWriter,
+    report: RecoveryReport,
+}
+
+impl Durable {
+    /// Creates a database in an empty directory (or one holding only leftovers of an
+    /// interrupted `create`; any other file fails it with `DirectoryNotEmpty`, Phase 30a item
+    /// 2): `<1>.sys` and `MANIFEST-1` in format 2 (Phase 13a exit criterion 1) and the first
+    /// WAL segment.
+    pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
+        #[cfg(feature = "testing")]
+        probe::mark(config.phase_probe.as_ref(), Phase::Create);
+        let mut checkpointer = bootstrap(vfs.clone())?;
+        let wal = WalWriter::create_with(
+            vfs,
+            Timestamp::new(1),
+            config.segment_size,
+            config.preallocate,
+        )?;
+        #[cfg(feature = "testing")]
+        checkpointer.set_probe(config.phase_probe.clone());
+        #[cfg(feature = "testing")]
+        let wal = wal.with_probe(config.phase_probe);
+        checkpointer.set_segments(wal.segment_list());
+        let durable = Self {
+            meta: DurableMeta::default(),
+            wal,
+            report: RecoveryReport::default(),
+        };
+        Ok((durable, checkpointer))
+    }
+
+    /// The durable layer of a recovered database: its meta state at the recovered
+    /// `visible_ts`, the WAL writer on the fresh segment ([`recovery::finish`]) and the report.
+    /// Recovery itself is driven by the caller (Phase 13a spec, "Recovery v2": the engine opens
+    /// its authorities from the components; the test support's `MirroredDurable` uses a
+    /// `recovery::FullStateTarget`).
+    pub fn from_recovered(meta: DurableMeta, wal: WalWriter, report: RecoveryReport) -> Self {
+        Self { meta, wal, report }
+    }
+
+    /// The meta state at the last committed record; also the header of a checkpoint at its
+    /// `visible_ts`.
+    pub fn meta(&self) -> &DurableMeta {
+        &self.meta
+    }
+
+    /// Validates a record against the meta state, appends it durably, then applies it to the
+    /// meta state (DDL and tests; ADR 0023: every other commit appends with
+    /// [`Durable::append`]). The caller assigns `commit_ts = meta().visible_ts + 1`.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier I/O failure, `InvalidRecord` naming the violated meta rule,
+    /// `TransactionTooLarge`, or `CommitOutcomeUnknown` if the write or its sync failed.
+    pub fn commit(&mut self, record: &Record) -> Result<()> {
+        self.append(record)?;
+        self.wal.sync_point()?.sync()?;
+        Ok(())
+    }
+
+    /// Validates a record (the meta rules and the size limit), appends it **without syncing**
+    /// and applies it to the meta state, whose `visible_ts` then means *appended through*
+    /// (ADR 0023 decision 1). The caller assigns `commit_ts = meta().visible_ts + 1` and makes
+    /// it durable through [`Durable::sync_point`].
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier I/O failure (nothing written), `InvalidRecord` naming the
+    /// violated meta rule, `TransactionTooLarge` (nothing changed in both cases), or
+    /// `CommitOutcomeUnknown` if the write failed (the WAL is then permanently failed).
+    pub fn append(&mut self, record: &Record) -> Result<()> {
+        if self.wal.poisoned() {
+            return Err(Error::Poisoned);
+        }
+        self.meta
+            .validate(record)
+            .map_err(|reason| Error::InvalidRecord { reason })?;
+        self.append_validated(record)
+    }
+
+    /// Appends a record that passed validation (unsynced) and applies it to the meta state.
+    pub(crate) fn append_validated(&mut self, record: &Record) -> Result<()> {
+        self.wal.append_unsynced(record)?;
+        self.meta.apply(record);
+        Ok(())
+    }
+
+    /// The WAL's current sync point: every record appended so far and a handle that makes them
+    /// durable with no lock held (ADR 0023 decision 2.3).
+    ///
+    /// # Errors
+    ///
+    /// `CommitOutcomeUnknown` after a WAL failure.
+    pub fn sync_point(&self) -> Result<wal::SyncPoint> {
+        self.wal.sync_point()
+    }
+
+    /// Syncs the WAL and starts a new empty segment if the current one holds frames
+    /// ([`wal::WalWriter::seal`]; a clean close).
+    ///
+    /// # Errors
+    ///
+    /// As [`wal::WalWriter::seal`].
+    pub fn seal_wal(&mut self) -> Result<()> {
+        self.wal.seal()
+    }
+
+    /// [`Durable::seal_wal`], returning the WAL's `appended_through` (Phase 26, ADR 0040: a
+    /// backup's `T`). Every frame at or below it lies in a sealed segment; the current segment
+    /// starts above it.
+    ///
+    /// # Errors
+    ///
+    /// As [`wal::WalWriter::seal`].
+    pub fn seal_wal_through(&mut self) -> Result<Timestamp> {
+        self.wal.seal()?;
+        Ok(self.wal.appended_through())
+    }
+
+    /// The maker of preallocated spare segments (`None` without preallocation; Phase 20
+    /// item 4).
+    pub fn wal_spare_maker(&self) -> Option<wal::SpareMaker> {
+        self.wal.spare_maker()
+    }
+
+    /// The WAL's segment list (Phase 30b: the retained segments, measurement).
+    pub fn wal_segment_list(&self) -> wal::SegmentList {
+        self.wal.segment_list()
+    }
+
+    /// Rollovers that used a prepared spare segment (measurement).
+    pub fn wal_spares_used(&self) -> u64 {
+        self.wal.spares_used()
+    }
+
+    /// Every record at or below it is durable in the WAL (monotonic, frozen after a failure).
+    pub fn synced_through(&self) -> Timestamp {
+        self.wal.synced_through()
+    }
+
+    /// Whether an earlier WAL failure poisoned the database (restart required).
+    pub fn poisoned(&self) -> bool {
+        self.wal.poisoned()
+    }
+
+    /// What the last recovery found (default after `create`).
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.report
+    }
+
+    /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
+    /// "Group commit decision").
+    pub fn wal_sync_stats(&self) -> wal::SyncStats {
+        self.wal.sync_stats()
+    }
+
+    /// The last WAL append's sync duration and rollover (measurement; Phase 13b item 2a).
+    pub fn wal_last_write(&self) -> wal::LastWrite {
+        self.wal.last_write()
+    }
+
+    /// Encoded WAL frame bytes appended since open (Phase 13b: ADR 0018's "checkpoint
+    /// frequency follows WAL volume").
+    pub fn appended_bytes(&self) -> u64 {
+        self.wal.appended_bytes()
+    }
+
+    /// The shared counter behind [`Durable::appended_bytes`], readable without the commit
+    /// section.
+    pub fn appended_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.wal.appended_counter()
+    }
+}

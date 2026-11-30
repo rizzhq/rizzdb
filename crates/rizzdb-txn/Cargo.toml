@@ -1,0 +1,45 @@
+[package]
+name = "rizzdb-txn"
+version = "0.0.0"
+description = "Transactions for RizzDB: MVCC version store, commit sequencer, snapshot registry and GC."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rizzdb-base.workspace = true
+rizzdb-core.workspace = true
+rizzdb-index.workspace = true
+rizzdb-log.workspace = true
+rizzdb-lsm.workspace = true
+
+# Phase 29a (criterion 4): the loom models drive the loom switch (`rizzdb_base::sync`), and the
+# dev-dependency on itself below builds the plain library under `--cfg loom` too.
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
+# Phase 29a (criterion 4): test hooks, probes, oracles and test authorities (`mod testing`,
+# `TestHooks`, `AppendOnlyColumnar`, ...) are compiled only with this feature. This crate's
+# tests get it through the dev-dependency on itself, other crates' tests through theirs.
+[features]
+testing = ["rizzdb-index/testing", "rizzdb-log/testing", "rizzdb-lsm/testing"]
+
+[dev-dependencies]
+rizzdb-txn = { path = ".", features = ["testing"] }
+crc32c.workspace = true
+rizzdb-seed.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+stats_alloc = "0.1"
+
+# Phase 29b (M4, step Q3): the integration tests' reference model, outside the loom build. The
+# model depends on `rizzdb-query` (from step Q5), which depends on this crate; under `--cfg loom`
+# neither is built. No unit test names the model (`scripts/check-disallowed.sh`).
+[target.'cfg(not(loom))'.dev-dependencies]
+rizzdb-model.workspace = true
+
+[lints]
+workspace = true

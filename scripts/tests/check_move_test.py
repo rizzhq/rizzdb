@@ -810,8 +810,8 @@ REVIEW_CASES = [
 ]
 CASES += REVIEW_CASES
 
-# Phase 29b item 7 (M4, step Q1): a module becomes a crate of its own (`nexdb_model::seed` →
-# `nexdb-seed`), its file the new crate's root, and the old crate keeps the public path with an
+# Phase 29b item 7 (M4, step Q1): a module becomes a crate of its own (`rizzdb_model::seed` →
+# `rizzdb-seed`), its file the new crate's root, and the old crate keeps the public path with an
 # aliased re-export.
 KAPPA_BASE = {
     "Cargo.toml": WS,

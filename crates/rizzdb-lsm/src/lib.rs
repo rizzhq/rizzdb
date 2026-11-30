@@ -1,0 +1,45 @@
+//! The LSM row store of RizzDB (ADR 0014; Phase 13b spec): key encodings, an in-house XXH64
+//! and Bloom filter, the run file format with its writer and reader, the block cache and the
+//! key log (the key tree's memtable), levels and versions, read and merge iterators, flushes and
+//! leveled compaction. The crate knows no transactions, locks or pins: it reads
+//! immutable files and memtable roots and writes files; the authority in `rizzdb-txn` owns
+//! publication and horizons.
+//!
+//! [`memtable`] is the delta log (ADR 0016), the row tree's memtable of every LSM table; until
+//! Phase 29b it was the crate `rizzdb-column`. [`colscan`] is the table-columns scan of an LSM
+//! table (until Phase 29b in `rizzdb-txn`).
+
+pub mod bloom;
+pub mod cache;
+pub mod colblock;
+pub mod colscan;
+pub mod compact;
+pub mod encoding;
+pub mod flush;
+pub mod group;
+pub mod hash;
+pub mod iter;
+pub mod key;
+pub mod keylog;
+pub mod memtable;
+pub mod run;
+pub mod scan_stats;
+pub mod version;
+
+pub use bloom::{BloomFilter, key_hash};
+pub use cache::{BlockCache, CacheStats};
+pub use compact::{
+    Compaction, CompactionConfig, CompactionKind, CompactionOutput, CompactionPlan, Level0Rule,
+    Picker, TreeActivity,
+};
+pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
+pub use iter::{
+    ColumnFetch, KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, multi_point_read,
+    multi_point_read_columns, multi_point_read_projected, point_read, point_read_value, versions,
+};
+pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
+pub use run::{
+    Block, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps, RunValue,
+    RunWriter, Seek, Tree,
+};
+pub use version::{LEVELS, LevelEdit, Levels, Version, deep_fingerprint};

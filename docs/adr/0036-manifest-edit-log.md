@@ -15,12 +15,12 @@
 
 Every install today (a flush, a compaction, a trivial move, a GC rewrite, a backfill, a lease
 extension, a checkpoint) writes a new `MANIFEST-<n+1>` holding the whole database
-(`crates/nexdb-log/src/checkpoint.rs:503-567`, `:635-669`):
+(`crates/rizzdb-log/src/checkpoint.rs:503-567`, `:635-669`):
 - it lists the directory (`:504`), and that one listing numbers the file (`:621-629`) and checks
   that each new file exists (`:551-554`);
 - it encodes every table entry and every run reference (`:639`);
 - it creates the file, then `sync` and `sync_dir` (`:641-645`);
-- its callers clone the whole manifest to build `next` (`crates/nexdb-txn/src/lsm.rs:2208`,
+- its callers clone the whole manifest to build `next` (`crates/rizzdb-txn/src/lsm.rs:2208`,
   `checkpoint_capture.rs:478`).
 
 Each cleanup lists the directory again (`:693`, `:748`). All of it runs under the one manifest
@@ -169,5 +169,5 @@ What no longer holds:
 
 ### 2026-11-26, Phase 29b
 
-- `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/nexdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
-- `nexdb-txn`'s `lsm.rs` is split by ownership: the install that built `next` (the Context's `crates/nexdb-txn/src/lsm.rs:2208`) is `LsmAuthority::install_edit` in `crates/nexdb-txn/src/lsm/durable.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `manifest.rs` is split by ownership: `ComponentEdit` (the Context's `manifest.rs:1229` and decision 1's `manifest.rs:1229-1295`) is in `crates/rizzdb-log/src/manifest/component_edit.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).
+- `rizzdb-txn`'s `lsm.rs` is split by ownership: the install that built `next` (the Context's `crates/rizzdb-txn/src/lsm.rs:2208`) is `LsmAuthority::install_edit` in `crates/rizzdb-txn/src/lsm/durable.rs`, unchanged ([Phase 29b spec](../specs/phase-29b-crate-boundaries.md), M6).

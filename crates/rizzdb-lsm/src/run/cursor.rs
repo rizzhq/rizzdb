@@ -1,0 +1,220 @@
+//! One reader's iteration state: [`RunCursor`] and the entries it yields.
+
+use std::sync::Arc;
+
+#[cfg(debug_assertions)]
+use rizzdb_core::Error;
+use rizzdb_core::{Result, Timestamp};
+
+use super::{Block, RunHandle, RunValue, Seek};
+
+/// An entry a cursor is on.
+#[derive(Clone, Copy, Debug)]
+pub struct EntryRef<'a> {
+    /// The key.
+    pub key: &'a [u8],
+    /// The commit timestamp.
+    pub ts: Timestamp,
+    value: EntryValue<'a>,
+}
+
+/// Where an entry's value is.
+#[derive(Clone, Copy, Debug)]
+enum EntryValue<'a> {
+    Tombstone,
+    Value(&'a RunValue),
+    /// Entry `i` of a decoded row group (Phase 25a, finding M1): values by index into its
+    /// columns; the row is built only if asked for.
+    Group(&'a Block, usize),
+    /// Entry `i` of a block of cached chunks (a row-read cursor's): the row is built on the
+    /// first call into the cursor's cell for its current entry.
+    Built(&'a std::cell::OnceCell<Option<RunValue>>, &'a Block, usize),
+}
+
+impl<'a> EntryRef<'a> {
+    /// An entry with `value` (`None`: a tombstone).
+    pub fn new(key: &'a [u8], ts: Timestamp, value: Option<&'a RunValue>) -> Self {
+        Self {
+            key,
+            ts,
+            value: value.map_or(EntryValue::Tombstone, EntryValue::Value),
+        }
+    }
+
+    /// Whether the entry is a put.
+    pub fn is_put(&self) -> bool {
+        match self.value {
+            EntryValue::Tombstone => false,
+            EntryValue::Value(_) => true,
+            EntryValue::Group(b, i) | EntryValue::Built(_, b, i) => b.is_put(i),
+        }
+    }
+
+    /// The value (`None`: a tombstone). A row group's entry builds its row on the first call
+    /// (kept by the cursor's group), as a lazy block does.
+    pub fn value(&self) -> Option<&'a RunValue> {
+        match self.value {
+            EntryValue::Tombstone => None,
+            EntryValue::Value(v) => Some(v),
+            // A decoded group was checked whole (`CheckedGroup::check`): materializing it is
+            // infallible.
+            EntryValue::Group(b, i) => b.value(i).expect("a checked group materializes every row"),
+            // Cached chunks are fully checked at insert (G6–G12, G16): every value reads.
+            EntryValue::Built(cell, b, i) => cell
+                .get_or_init(|| {
+                    b.build_row(i)
+                        .expect("a fully checked chunk hands out every value")
+                })
+                .as_ref(),
+        }
+    }
+
+    /// Phase 25a (finding M1): a put of a decoded row group as its group's columns and its
+    /// index into them (`None` for a tombstone and for entries of other runs). A compaction
+    /// copies these with `Column::push_from`, building no `Row`.
+    pub fn columns(&self) -> Option<(&'a [rizzdb_core::Column], usize)> {
+        match self.value {
+            EntryValue::Group(b, i) => {
+                let g = b.column_block()?;
+                g.is_put(i).then(|| (&g.columns[..], g.put_of[i] as usize))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A cursor over a run's entries in entry order, one block in memory at a time.
+#[derive(Debug)]
+pub struct RunCursor {
+    run: Arc<RunHandle>,
+    /// Phase 25a: a compaction's or GC rewrite's input, which reads without the cache.
+    isolated: bool,
+    /// The block the cursor is in (`block_count` at the end).
+    block_index: usize,
+    block: Option<Arc<Block>>,
+    pos: usize,
+    /// Phase 25a: a row-read cursor's current row over cached chunks, built on first use
+    /// and dropped at the next move.
+    row: std::cell::OnceCell<Option<RunValue>>,
+    /// Entries passed since `Seek::First` (debug builds: checked against `props.entries` at
+    /// the end; `None` for other seeks).
+    #[cfg(debug_assertions)]
+    scanned: Option<u64>,
+}
+
+impl RunCursor {
+    /// A cursor at the first entry that `to` selects (at the end if there is none).
+    pub fn seek(run: Arc<RunHandle>, to: Seek<'_>) -> Result<Self> {
+        Self::seek_as(run, to, false)
+    }
+
+    /// [`RunCursor::seek`] for a compaction's or a GC rewrite's input (Phase 25a item A5): a
+    /// format-2 group is read from the file and checked whole, outside the cache, and its
+    /// entries expose their columns ([`EntryRef::columns`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunCursor::seek`].
+    pub fn seek_isolated(run: Arc<RunHandle>, to: Seek<'_>) -> Result<Self> {
+        Self::seek_as(run, to, true)
+    }
+
+    pub(crate) fn seek_as(run: Arc<RunHandle>, to: Seek<'_>, isolated: bool) -> Result<Self> {
+        let before = to.before();
+        let mut c = Self {
+            isolated,
+            block_index: run.index.count,
+            run,
+            block: None,
+            pos: 0,
+            row: std::cell::OnceCell::new(),
+            #[cfg(debug_assertions)]
+            scanned: matches!(to, Seek::First).then_some(0),
+        };
+        if let Some(b) = c.run.index.search(&before) {
+            let block = c.run.block_for_cursor(b, isolated)?;
+            c.pos = block.search(&before);
+            debug_assert!(c.pos < block.len(), "the block's last entry is not before");
+            c.block_index = b;
+            c.block = Some(block);
+        }
+        c.check_value()?;
+        Ok(c)
+    }
+
+    /// The current entry, `None` at the end. Its value was decoded when the cursor moved
+    /// onto it ([`RunCursor::seek`], [`RunCursor::advance`] fail on a corrupt value); after
+    /// such a failed move it is `None` as well.
+    pub fn entry(&self) -> Option<EntryRef<'_>> {
+        let block = self.block.as_ref()?;
+        let (key, ts) = (block.key(self.pos), block.ts(self.pos));
+        if self.run.grouped() {
+            let value = if self.isolated {
+                EntryValue::Group(block, self.pos)
+            } else {
+                EntryValue::Built(&self.row, block, self.pos)
+            };
+            return Some(EntryRef { key, ts, value });
+        }
+        // A value that failed to decode: the move onto it returned the error, and the
+        // cursor shows no entry there (never a panic).
+        Some(EntryRef::new(key, ts, block.value(self.pos).ok()?))
+    }
+
+    /// Decodes the current entry's value (lazy blocks), mapping a failure to
+    /// `StorageCorrupted` naming the run and the block.
+    fn check_value(&self) -> Result<()> {
+        if let Some(block) = &self.block
+            && !self.run.grouped()
+        {
+            block
+                .value(self.pos)
+                .map_err(|r| self.run.corrupt_block(self.block_index, r))?;
+        }
+        Ok(())
+    }
+
+    /// Moves to the next entry (reading the next block when the current one ends). At the end
+    /// it stays at the end.
+    pub fn advance(&mut self) -> Result<()> {
+        let Some(block) = &self.block else {
+            return Ok(());
+        };
+        self.pos += 1;
+        self.row = std::cell::OnceCell::new();
+        #[cfg(debug_assertions)]
+        if let Some(n) = &mut self.scanned {
+            *n += 1;
+        }
+        if self.pos < block.len() {
+            return self.check_value();
+        }
+        self.block = None;
+        self.pos = 0;
+        self.block_index += 1;
+        if self.block_index < self.run.index.count {
+            self.block = Some(self.run.block_for_cursor(self.block_index, self.isolated)?);
+            self.check_value()?;
+        }
+        #[cfg(debug_assertions)]
+        if self.block.is_none()
+            && let Some(n) = self.scanned
+            && n != self.run.props.entries
+        {
+            return Err(Error::StorageCorrupted {
+                file: self.run.name.clone(),
+                offset: 0,
+                reason: format!(
+                    "{n} entries in the blocks, properties {}",
+                    self.run.props.entries
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// The run.
+    pub fn run(&self) -> &Arc<RunHandle> {
+        &self.run
+    }
+}

@@ -6,8 +6,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use nexdb_core::{Column, DataType, Error, ResultBatch, Row, RowId, Value};
-use nexdb_query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
+use rizzdb_core::{Column, DataType, Error, ResultBatch, Row, RowId, Value};
+use rizzdb_query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
 
 /// A reference result: the result set and, per cell, the allowed absolute error (`0` = exact,
 /// infinite = unchecked).
@@ -328,8 +328,8 @@ pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::{ColumnDef, ColumnId, TableDef, TableId};
-    use nexdb_query::{Query, avg, col, count, count_star, lit, max, min, sum};
+    use rizzdb_core::{ColumnDef, ColumnId, TableDef, TableId};
+    use rizzdb_query::{Query, avg, col, count, count_star, lit, max, min, sum};
 
     fn table() -> TableDef {
         let c = |name: &str, data_type, nullable| ColumnDef {
@@ -598,13 +598,13 @@ mod tests {
         assert!(e.result.batches().iter().all(|b| {
             b.columns()
                 .iter()
-                .all(|c| !matches!(c.data(), nexdb_core::ColumnVec::Dict(_)))
+                .all(|c| !matches!(c.data(), rizzdb_core::ColumnVec::Dict(_)))
         }));
         let engine = |last_id: i64| {
             let dict: std::sync::Arc<[std::sync::Arc<str>]> =
                 ["a", "b"].into_iter().map(std::sync::Arc::from).collect();
             let mut cat = Column::new(
-                nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(dict)),
+                rizzdb_core::ColumnVec::Dict(rizzdb_core::Dict::new(dict)),
                 Vec::new(),
             );
             let (mut id, mut f) = (

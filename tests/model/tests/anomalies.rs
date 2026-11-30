@@ -7,10 +7,10 @@
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
 
-use nexdb_core::{
+use rizzdb_core::{
     ColumnDef, ColumnId, ConflictTarget, DataType, Error, Row, RowId, TableId, Value,
 };
-use nexdb_model::{Model, ModelTxn, TableDefInput};
+use rizzdb_model::{Model, ModelTxn, TableDefInput};
 
 fn kv(name: &str) -> TableDefInput {
     TableDefInput {
@@ -73,7 +73,7 @@ fn key_conflict(t: TableId, k: i64) -> Error {
     Error::WriteConflict {
         table: t,
         target: ConflictTarget::Key(
-            nexdb_core::Key::encode_typed(&[nexdb_core::DataType::Int64], &[Value::Int64(k)])
+            rizzdb_core::Key::encode_typed(&[rizzdb_core::DataType::Int64], &[Value::Int64(k)])
                 .unwrap(),
         ),
     }
@@ -286,7 +286,7 @@ fn multi_row_commit_is_atomic() {
     let ts = m.commit(tx).unwrap().unwrap();
     assert!(before.scan(&m, t).unwrap().is_empty());
     assert!(
-        m.scan_at(t, nexdb_core::Timestamp::new(ts.get() - 1))
+        m.scan_at(t, rizzdb_core::Timestamp::new(ts.get() - 1))
             .unwrap()
             .is_empty()
     );

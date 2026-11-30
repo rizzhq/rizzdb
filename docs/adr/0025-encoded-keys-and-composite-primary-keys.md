@@ -19,7 +19,7 @@ A table has one primary-key column of type `Int64`, `Text` or `Bool` (`TableDef:
 ColumnId`). Keys travel through the engine as `Value`s: `KeyRange` bounds, `TableReader::key_owner`
 and `get_by_key`, the recent-change table (`HashMap<Value, Timestamp>`), `WriteOp::Delete`,
 `Applied::prev.key`, the reference authority's `BTreeMap<Value, BTreeSet<RowId>>`, and the
-recovery lookups. Only the LSM key tree encodes them, in `nexdb_lsm::key::encode_pk`, as bytes
+recovery lookups. Only the LSM key tree encodes them, in `rizzdb_lsm::key::encode_pk`, as bytes
 whose order equals `Value` order for one key type; a text key is its raw UTF-8 bytes.
 
 The e-shop needs composite keys. Order lines are keyed by `(order, line)`; Phase 18 emulates it
@@ -35,14 +35,14 @@ public API in about 140 places (architecture review P7).
 
 ## Decision
 
-1. **One key type.** `nexdb_core::Key` is an immutable byte string (`Arc<[u8]>`) holding the
+1. **One key type.** `rizzdb_core::Key` is an immutable byte string (`Arc<[u8]>`) holding the
    **order-preserving (memcomparable) encoding** of one value per key column, in key order. Byte
    comparison of two keys of one table equals the lexicographic comparison of their value
    tuples under `Value`'s order. Every engine path that today holds a key as a `Value` holds a
    `Key`: the recent-change table, `WriteOp::Delete`, `Prev::key`, `TableReader::get_by_key` /
    `key_owner`, `KeyRange`, the reference and columnar key maps, the LSM key tree, and the
-   recovery lookups. `nexdb_lsm::key::encode_pk` / `decode_pk` are deleted; the encoding lives
-   only in `nexdb-core` (`key.rs`).
+   recovery lookups. `rizzdb_lsm::key::encode_pk` / `decode_pk` are deleted; the encoding lives
+   only in `rizzdb-core` (`key.rs`).
 2. **Encoding of a component** (one per key column; no type tag, since the table's definition
    fixes each column's type; the column is NOT NULL):
    - `Int64`, and every type stored as a 64-bit integer (ADR 0026: `Decimal`, `Date`,
@@ -72,10 +72,10 @@ public API in about 140 places (architecture review P7).
    extensions, `Excluded(p)` as an upper bound excludes them, and the other two sides use the
    prefix's successor). When the prefix's encoding is all `0xFF` it has no successor: as an
    `Included` upper bound that is `Unbounded`, and as an `Excluded` lower bound the range is
-   empty. `KeyRange` stays in `nexdb-core/src/range.rs`; `Key` is in `key.rs`. A prefix range (`KeyRange::prefix`) is "all keys starting with these
+   empty. `KeyRange` stays in `rizzdb-core/src/range.rs`; `Key` is in `key.rs`. A prefix range (`KeyRange::prefix`) is "all keys starting with these
    values", which is how order lines of one order are read.
 5. **`RowId` loses its partition.** `RowId { sequence: u64 }`, constructed with
-   `RowId::new(sequence)`, encoded as 8 bytes. `PartitionId` is deleted from `nexdb-core`. When
+   `RowId::new(sequence)`, encoded as 8 bytes. `PartitionId` is deleted from `rizzdb-core`. When
    partitions exist (P3 or later), they get their own identity in a new ADR; nothing persisted
    now depends on their absence except the row-id encoding, which that ADR will version.
 6. **No compatibility** (P2 decision D2): the key-tree key bytes (text keys now escaped and

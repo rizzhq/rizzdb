@@ -1,0 +1,30 @@
+[package]
+name = "rizzdb-query"
+version = "0.0.0"
+description = "Query core for RizzDB: the logical query AST and binder, access-path selection, batch operators and plans (Phase 6)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rizzdb-core.workspace = true
+rizzdb-txn.workspace = true
+
+# Phase 29a (criterion 4): the kernel counters (`GROUP_KEY_VALUES`, `KERNEL_ROWS`) are compiled
+# only with this feature; this crate's tests get it through the dev-dependency on itself.
+[features]
+testing = ["rizzdb-txn/testing"]
+
+[dev-dependencies]
+rizzdb-query = { path = ".", features = ["testing"] }
+rizzdb-log.workspace = true
+rizzdb-model.workspace = true
+rizzdb-seed.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true

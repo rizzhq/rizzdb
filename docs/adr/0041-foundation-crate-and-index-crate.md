@@ -20,9 +20,9 @@
 
 ## Context
 
-`nexdb-txn` holds the engine and, inside it, everything about secondary indexes: about 6 400
+`rizzdb-txn` holds the engine and, inside it, everything about secondary indexes: about 6 400
 of its production lines. Three of the five post-P2 reviews asked for indexes and facets to
-leave it as `nexdb-index`, and the user decided on a **full** extraction: everything about
+leave it as `rizzdb-index`, and the user decided on a **full** extraction: everything about
 indexes and facets except engine glue (row 87).
 
 The index code cannot simply move. Its writer, its published roots and the synchronous-apply
@@ -39,8 +39,8 @@ index code reads rows through a generic parameter.
 
 ## Decision
 
-1. **A foundation crate, `nexdb-base`,** below the engine and the indexes. It depends on
-   `nexdb-core` and `nexdb-log` (a published commit carries a `Record`), and on `loom` under
+1. **A foundation crate, `rizzdb-base`,** below the engine and the indexes. It depends on
+   `rizzdb-core` and `rizzdb-log` (a published commit carries a `Record`), and on `loom` under
    `cfg(loom)`. It holds, and nothing else:
    - `sync`: the loom switch;
    - `locks`: `LockClass`, `LockStats`, the rank checks, `WORK_BOUND`, the wait histogram, the
@@ -50,21 +50,21 @@ index code reads rows through a generic parameter.
    - `clock`: `Clock`, `MonoTime`, `SystemClock`, `SimClock`;
    - `cell`: `RootCell`;
    - `stream`: `Subscription`, `Published`, `publish_to`.
-2. **Dependency direction:** `nexdb-core ← nexdb-log ← nexdb-base ← nexdb-index ← nexdb-txn`,
-   with `nexdb-lsm` beside them under `nexdb-txn`. `nexdb-index` names no engine type and does
-   not depend on `nexdb-lsm`; it depends directly on `nexdb-core`, `nexdb-log` (the recovery
-   plan, the manifest's derived entries, the `Vfs`, the codec), `nexdb-base`, `roaring`,
-   `crc32c`, and `loom` under `cfg(loom)`. **Enforced by a lint:** only `nexdb-txn` depends on
-   `nexdb-index`, and only `nexdb-index` and `nexdb-txn` depend on `nexdb-base`
+2. **Dependency direction:** `rizzdb-core ← rizzdb-log ← rizzdb-base ← rizzdb-index ← rizzdb-txn`,
+   with `rizzdb-lsm` beside them under `rizzdb-txn`. `rizzdb-index` names no engine type and does
+   not depend on `rizzdb-lsm`; it depends directly on `rizzdb-core`, `rizzdb-log` (the recovery
+   plan, the manifest's derived entries, the `Vfs`, the codec), `rizzdb-base`, `roaring`,
+   `crc32c`, and `loom` under `cfg(loom)`. **Enforced by a lint:** only `rizzdb-txn` depends on
+   `rizzdb-index`, and only `rizzdb-index` and `rizzdb-txn` depend on `rizzdb-base`
    (`cargo tree`, in `check-disallowed.sh`).
-3. **`nexdb-index` holds everything about indexes that is not engine glue:** the persistent
+3. **`rizzdb-index` holds everything about indexes that is not engine glue:** the persistent
    structures (`PMap`, `PBitmap`); the representation contract (`RepId`, `Root`, `LiveRoot`,
    `Lifecycle`, `RepControl`, `RepShared`); the synchronous-apply machinery (`SyncWriter`,
    `SyncReps`, `try_attach`, `catch_up`); the bitmap index (roots, value codes, the writer and
    its prune install, keep sets); the index file format and its persistence decisions; the
    loading of representations at recovery; the facet request types and their set algebra; the
    ordered-index key encoding and deltas.
-4. **Engine glue stays in `nexdb-txn`, and is a closed list,** not "whatever sits in an
+4. **Engine glue stays in `rizzdb-txn`, and is a closed list,** not "whatever sits in an
    engine `impl`": the prune *pass* (`maintain_index`, `prune_indexes`, `prune_index`,
    `prune_position`'s loop: root load, batch selection, the hook, the retained-values read,
    taking the maintenance section); the handover state machine (`handover_step`,
@@ -83,8 +83,8 @@ index code reads rows through a generic parameter.
    and becomes a function of the index crate that the engine's pass and the loom models both
    call. The phase spec caps the residue (in production lines, by block) and the log reports
    it.
-5. **Rows are read through a generic `RowSource`** defined in `nexdb-index` and implemented in
-   `nexdb-txn` for the table reader. It is a type parameter with an associated cursor type, so
+5. **Rows are read through a generic `RowSource`** defined in `rizzdb-index` and implemented in
+   `rizzdb-txn` for the table reader. It is a type parameter with an associated cursor type, so
    no call gains dynamic dispatch or an allocation, and every read happens at the same point
    and under the same locks as before.
 6. **The section guard's reset of the rollover state keeps its order.** The state moves down
@@ -97,32 +97,32 @@ index code reads rows through a generic parameter.
    (`SyncReps`' mutators, `RootCell::swap`, `RepShared`'s attach, disconnect and reset, the
    prune install) were `pub(crate)` in one crate; they are now `pub` between three. Decision
    2's lint (direct normal, dev and build edges from `cargo metadata`, a crate's dev edge to
-   itself excepted) keeps every caller that names these crates inside `nexdb-index` and
-   `nexdb-txn`. **A residual remains:** types that `nexdb-txn` re-exports (`Subscription`,
+   itself excepted) keeps every caller that names these crates inside `rizzdb-index` and
+   `rizzdb-txn`. **A residual remains:** types that `rizzdb-txn` re-exports (`Subscription`,
    `Published`, `LockStats`, `SyncStats`, `Lifecycle`) carry their now-public methods to the
    crates above. Those methods are `#[doc(hidden)]`, and a second lint rule forbids
-   `nexdb-query` and `nexdb-bench` to call them.
-8. **`nexdb-txn`'s public API does not change.** It re-exports the index and foundation types
-   that `nexdb-query` and `nexdb-bench` name through it; its `locks` module re-exports an
+   `rizzdb-query` and `rizzdb-bench` to call them.
+8. **`rizzdb-txn`'s public API does not change.** It re-exports the index and foundation types
+   that `rizzdb-query` and `rizzdb-bench` name through it; its `locks` module re-exports an
    explicit list, so the commit-section functions that become `pub` in the foundation are not
    reachable through the engine's API. They are `#[doc(hidden)]`: any crate that depends on
    the foundation can mark a thread as inside the commit section, which is acceptable while
    the workspace is unpublished and is revisited with P4's facade crate.
-9. **Tests.** Tests that need an engine stay in `nexdb-txn` and reach index internals
-   through a `nexdb-index/testing` feature. Tests and loom models that need only index or
+9. **Tests.** Tests that need an engine stay in `rizzdb-txn` and reach index internals
+   through a `rizzdb-index/testing` feature. Tests and loom models that need only index or
    foundation types move with their code; the index file's decode-rule tests are first made
    independent of an engine so that they move with the reader.
 
 ## Alternatives considered
 
-- **Foundation items inside `nexdb-index`:** the wrong owner. Every engine lock, the catalog
+- **Foundation items inside `rizzdb-index`:** the wrong owner. Every engine lock, the catalog
   cell and the LSM publication would import their primitives from the index crate.
-- **Foundation in `nexdb-core`:** core is the data model, used by the query crate and the
+- **Foundation in `rizzdb-core`:** core is the data model, used by the query crate and the
   reference model; it would gain a loom `cfg` and an enumeration of engine lock classes.
-- **Foundation in `nexdb-log` or `nexdb-lsm`:** the first is the durability crate and has no
+- **Foundation in `rizzdb-log` or `rizzdb-lsm`:** the first is the durability crate and has no
   loom build; the second would make the index crate depend on the LSM for nothing else, and
   the LSM deliberately takes a function pointer instead of naming engine locks.
-- **A generic `Subscription<T>` in a foundation that does not depend on `nexdb-log`:** the
+- **A generic `Subscription<T>` in a foundation that does not depend on `rizzdb-log`:** the
   stream type needs `Record` only for one helper, so this is possible; but then `Published`,
   the commit stream's record that the checkpoint capture and the shadow validator also
   consume, has to live in the index crate (the wrong owner) or be defined twice. One
@@ -161,7 +161,7 @@ index code reads rows through a generic parameter.
 - Several preparatory changes are not pure moves (the facet algebra's separation from the
   transaction, the prune hook's storage, keep sets computed from a batch); each is pinned by
   named tests in the phase spec before any file moves.
-- The engine's two-crate loom switch (`nexdb-base` and the LSM's own) select the same `loom`
+- The engine's two-crate loom switch (`rizzdb-base` and the LSM's own) select the same `loom`
   types; unifying them is left for later.
 - Revisit decision 4 when a second index kind or P4's server needs the prune or handover
   loops outside the engine, and decision 8's `#[doc(hidden)]` with the facade crate.
@@ -176,16 +176,16 @@ The body is unchanged; what it says differently from the lint as built:
 - **Decision 2 says `cargo tree`;** the lint reads the direct edges of every workspace member
   from `cargo metadata --no-deps` (normal, dev and build, every target; path, registry and
   git dependencies alike, by name), as the phase spec says. It also allow-lists the outgoing
-  edges of the two crates (`nexdb-base`: `nexdb-core`, `nexdb-log`, `loom`; `nexdb-index`:
-  those, `nexdb-base`, `roaring`, `crc32c`, and in dev `nexdb-seed`, `proptest`, `rand`,
-  `rand_chacha`), so "does not depend on `nexdb-lsm`" is checked, and fails if a manifest
+  edges of the two crates (`rizzdb-base`: `rizzdb-core`, `rizzdb-log`, `loom`; `rizzdb-index`:
+  those, `rizzdb-base`, `roaring`, `crc32c`, and in dev `rizzdb-seed`, `proptest`, `rand`,
+  `rand_chacha`), so "does not depend on `rizzdb-lsm`" is checked, and fails if a manifest
   outside the workspace's members names either crate.
-- **Decision 7's second rule** forbids more than calls: `nexdb-query` and `nexdb-bench` name
+- **Decision 7's second rule** forbids more than calls: `rizzdb-query` and `rizzdb-bench` name
   none of the re-exported types with hidden methods (`Subscription`, `Published`,
   `LockStats`, `WaitHistogram`, `Timed`) nor `subscribe_at_current`, and call none of the
   distinctive hidden methods on any receiver (`WaitHistogram`'s recorder is `record_wait` for
   this); comments and literals are not code. A call by a generic name (`push`, `lock`) needs
   a value of such a type, which those crates cannot obtain without naming one.
-- **Decision 8's explicit list** of `nexdb_txn::locks` is checked: that module re-exports
-  exactly its six items, and no other file of `nexdb-txn` re-exports from
-  `nexdb_base::locks` but the crate root's `WaitHistogram`.
+- **Decision 8's explicit list** of `rizzdb_txn::locks` is checked: that module re-exports
+  exactly its six items, and no other file of `rizzdb-txn` re-exports from
+  `rizzdb_base::locks` but the crate root's `WaitHistogram`.

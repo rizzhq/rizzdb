@@ -61,9 +61,9 @@ fixture_verify() {
   fixture_hits=$hits
 }
 
-# Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn, nexdb-query,
-# nexdb-lsm (all of `nexdb-lsm/src` since Phase 29b, which moved the column scan there) and
-# nexdb-index (since Phase 29c's I2, which moved index code there; review of item 6, F1) go
+# Phase 16 (spec, "Reading paths"): positional slot reads of rows in rizzdb-txn, rizzdb-query,
+# rizzdb-lsm (all of `rizzdb-lsm/src` since Phase 29b, which moved the column scan there) and
+# rizzdb-index (since Phase 29c's I2, which moved index code there; review of item 6, F1) go
 # through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
 # `.values()[` is allowed only on a line marked `// slot: <why the row has the slot>` (or the
 # line after such a marker). Test code (test files and an inline `#[cfg(test)]` /
@@ -87,8 +87,8 @@ slot_fixture="$root/tests/fixtures/slot/reads.rs"
 fixture_expected=$(fixture_count slot "$slot_fixture") || exit 1
 fixture_report=$(slot_reads "$slot_fixture")
 fixture_verify slot "$fixture_expected" "$fixture_report" || exit 1
-slot_dirs=("$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" "$root/crates/nexdb-lsm/src"
-  "$root/crates/nexdb-index/src")
+slot_dirs=("$root/crates/rizzdb-txn/src" "$root/crates/rizzdb-query/src" "$root/crates/rizzdb-lsm/src"
+  "$root/crates/rizzdb-index/src")
 for d in "${slot_dirs[@]}"; do
   if [ ! -d "$d" ]; then
     echo "check-disallowed: the slot check's directory ${d#"$root"/} does not exist (moved? update its scope)" >&2
@@ -151,10 +151,10 @@ test_items='
     /^[ \t]*#\[cfg\((all\()?test[),]/ { item(substr($0, index($0, ")]") + 2)); next }
 '
 # Phase 22 (exit 4, ADR 0026 decision 3): one type-dispatch point. Outside
-# `nexdb-core/src/types.rs` and `nexdb-core/src/value.rs` (the definitions) and the codec's
+# `rizzdb-core/src/types.rs` and `rizzdb-core/src/value.rs` (the definitions) and the codec's
 # value and data-type tag functions (`put_value`, `get_value`, `skip_value`, `value_len`,
-# `put_data_type`, `get_data_type` in `nexdb-log/src/codec.rs`), no code under `crates/*/src`
-# (`crates/nexdb-bench` excepted: its workloads define schemas and literals as data) names a
+# `put_data_type`, `get_data_type` in `rizzdb-log/src/codec.rs`), no code under `crates/*/src`
+# (`crates/rizzdb-bench` excepted: its workloads define schemas and literals as data) names a
 # `Decimal`, `Date` or `Timestamp` variant of `Value`, `DataType` or `TypeKind`: in
 # `Type::Variant` or `Self::Variant` form, through a glob import of those enums or a braced
 # import naming the variant; an import renaming one of the enums (`DataType as T`) or a type
@@ -195,8 +195,8 @@ fixture_report=$(dispatch_uses "$codec_fns" "$dispatch_fixture")
 fixture_verify dispatch "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' dispatch_files < <(
   find "$root"/crates/*/src -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' \
-    ! -path "$root/crates/nexdb-bench/*" ! -path "$root/crates/nexdb-core/src/types.rs" \
-    ! -path "$root/crates/nexdb-core/src/value.rs" ! -path "$root/crates/nexdb-log/src/codec.rs" \
+    ! -path "$root/crates/rizzdb-bench/*" ! -path "$root/crates/rizzdb-core/src/types.rs" \
+    ! -path "$root/crates/rizzdb-core/src/value.rs" ! -path "$root/crates/rizzdb-log/src/codec.rs" \
     -print0
 )
 if [ "${#dispatch_files[@]}" -eq 0 ]; then
@@ -205,7 +205,7 @@ if [ "${#dispatch_files[@]}" -eq 0 ]; then
 fi
 dispatch_violations=$(
   dispatch_uses "" "${dispatch_files[@]}"
-  dispatch_uses "$codec_fns" "$root/crates/nexdb-log/src/codec.rs"
+  dispatch_uses "$codec_fns" "$root/crates/rizzdb-log/src/codec.rs"
 )
 if [ -n "$dispatch_violations" ]; then
   echo "check-disallowed: Decimal, Date or Timestamp variants named outside the dispatch point (ADR 0026):" >&2
@@ -214,10 +214,10 @@ if [ -n "$dispatch_violations" ]; then
 fi
 echo "check-disallowed: type dispatch ok (fixture: $fixture_hits/$fixture_expected flagged)"
 
-# ADR 0028: the only `unsafe` code is the counting allocator of `nexdb-memory`
-# (`crates/nexdb-bench/src/peak.rs`); the workspace lint is `deny`, so this check keeps any
+# ADR 0028: the only `unsafe` code is the counting allocator of `rizzdb-memory`
+# (`crates/rizzdb-bench/src/peak.rs`); the workspace lint is `deny`, so this check keeps any
 # other file from allowing it.
-peak="$root/crates/nexdb-bench/src/peak.rs"
+peak="$root/crates/rizzdb-bench/src/peak.rs"
 if ! grep -q 'allow(unsafe_code)' "$peak"; then
   echo "check-disallowed: $peak no longer allows unsafe code; update this check and ADR 0028" >&2
   exit 1
@@ -227,7 +227,7 @@ unsafe_violations=$(
     grep -v "^$peak:" || true
 )
 if [ -n "$unsafe_violations" ]; then
-  echo "check-disallowed: unsafe code outside crates/nexdb-bench/src/peak.rs (ADR 0028):" >&2
+  echo "check-disallowed: unsafe code outside crates/rizzdb-bench/src/peak.rs (ADR 0028):" >&2
   echo "$unsafe_violations" >&2
   exit 1
 fi
@@ -343,7 +343,7 @@ fi
 echo "check-disallowed: loom names ok (${#loom_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
 # Phase 29a (criterion 6): `Column::raw_parts_mut` hands out a column's parts unchecked; it is
-# named only in `nexdb-core/src/batch.rs` (its definition) and in `nexdb-lsm/src/encoding.rs`
+# named only in `rizzdb-core/src/batch.rs` (its definition) and in `rizzdb-lsm/src/encoding.rs`
 # (the column decoders, which call `debug_assert_parts` before returning: a check in debug
 # builds only, empty in release builds). A use is the word
 # `raw_parts_mut` in code (comments are not code). Test code is exempt as in the dispatch
@@ -365,8 +365,8 @@ fixture_verify raw-parts "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' raw_parts_files < <(
   find "$root"/crates/*/src "$root/tests/model/src" "$root/tests/seed/src" -name '*.rs' \
     ! -name '*tests.rs' \
-    ! -name '*_loom.rs' ! -path "$root/crates/nexdb-core/src/batch.rs" \
-    ! -path "$root/crates/nexdb-lsm/src/encoding.rs" -print0
+    ! -name '*_loom.rs' ! -path "$root/crates/rizzdb-core/src/batch.rs" \
+    ! -path "$root/crates/rizzdb-lsm/src/encoding.rs" -print0
 )
 if [ "${#raw_parts_files[@]}" -eq 0 ]; then
   echo "check-disallowed: no source files found for the raw-parts check" >&2
@@ -449,7 +449,7 @@ fixture_report=$(tree_features "$tree_fixture")
 fixture_verify tree-feature "$fixture_expected" "$fixture_report" || exit 1
 tree_hits=$fixture_hits
 if ! tree=$(cd "$root" && cargo tree --quiet -e features,no-dev --workspace --target all 2>&1) ||
-  ! grep -q '^nexdb-txn v' <<<"$tree"; then
+  ! grep -q '^rizzdb-txn v' <<<"$tree"; then
   echo "check-disallowed: cargo tree -e features,no-dev --workspace --target all failed:" >&2
   echo "$tree" >&2
   exit 1
@@ -489,8 +489,8 @@ fi
 echo "check-disallowed: testing feature ok (cargo tree no-dev, all targets: none; fixture: $tree_hits flagged; testing gates: ${#gate_files[@]} files, fixture: $gate_hits/$gate_expected flagged; test-and-feature cfgs: fixture: $fixture_hits/$fixture_expected flagged)"
 
 # Phase 29c (review of item 7, F3): the index crate's test hooks are `pub` items of a library, so
-# an ungated one is not caught by `dead_code` as it was in `nexdb-txn`. In
-# `crates/nexdb-index/src`, an item whose doc comment starts with `**Test support**` or
+# an ungated one is not caught by `dead_code` as it was in `rizzdb-txn`. In
+# `crates/rizzdb-index/src`, an item whose doc comment starts with `**Test support**` or
 # `**Test only**` must have a `cfg` requiring `feature = "testing"` on itself or on an enclosing
 # block (`scripts/check_index_gates.py`; `src/testing.rs` and `src/testing/`, gated in `lib.rs`,
 # are skipped). The fixture must report exactly its lines marked `// VIOLATION:`.
@@ -498,23 +498,23 @@ index_gates_fixture="$root/tests/fixtures/index_gates/gates.rs"
 fixture_expected=$(fixture_count index-gate "$index_gates_fixture") || exit 1
 fixture_report=$(python3 "$root/scripts/check_index_gates.py" "$index_gates_fixture")
 fixture_verify index-gate "$fixture_expected" "$fixture_report" || exit 1
-mapfile -d '' index_gate_files < <(find "$root/crates/nexdb-index/src" -name '*.rs' -print0)
+mapfile -d '' index_gate_files < <(find "$root/crates/rizzdb-index/src" -name '*.rs' -print0)
 if [ "${#index_gate_files[@]}" -eq 0 ]; then
   echo "check-disallowed: no source files found for the index-gate check" >&2
   exit 1
 fi
 if ! index_gate_violations=$(python3 "$root/scripts/check_index_gates.py" "${index_gate_files[@]}"); then
-  echo "check-disallowed: a test-support item of nexdb-index without a 'feature = \"testing\"' gate:" >&2
+  echo "check-disallowed: a test-support item of rizzdb-index without a 'feature = \"testing\"' gate:" >&2
   echo "$index_gate_violations" >&2
   exit 1
 fi
 echo "check-disallowed: index test gates ok (${#index_gate_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
-# Phase 29b (M4, step Q3): `nexdb_model` is not named under `crates/*/src` outside
-# `nexdb-bench`, test code included. The model depends on `nexdb-query` (from Q5), so a unit test
-# that used the model's query types would see two instances of `nexdb-query` (the model's and
-# the test build's own); unit tests take their seeds from `nexdb-seed`. Integration tests
-# (`crates/*/tests`) link one instance and may use the model. A use is the word `nexdb_model` in
+# Phase 29b (M4, step Q3): `rizzdb_model` is not named under `crates/*/src` outside
+# `rizzdb-bench`, test code included. The model depends on `rizzdb-query` (from Q5), so a unit test
+# that used the model's query types would see two instances of `rizzdb-query` (the model's and
+# the test build's own); unit tests take their seeds from `rizzdb-seed`. Integration tests
+# (`crates/*/tests`) link one instance and may use the model. A use is the word `rizzdb_model` in
 # code (comments and string literals are not code). The fixture proves that the check fires: it
 # must report exactly its lines marked `// VIOLATION:`.
 model_uses() {
@@ -523,7 +523,7 @@ model_uses() {
       code = $0
       gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
       sub(/\/\/.*/, "", code)
-      if (code ~ /(^|[^A-Za-z0-9_])nexdb_model([^A-Za-z0-9_]|$)/) print FILENAME ":" FNR ": " $0
+      if (code ~ /(^|[^A-Za-z0-9_])rizzdb_model([^A-Za-z0-9_]|$)/) print FILENAME ":" FNR ": " $0
     }
   ' "$@"
 }
@@ -532,7 +532,7 @@ fixture_expected=$(fixture_count model-use "$model_fixture") || exit 1
 fixture_report=$(model_uses "$model_fixture")
 fixture_verify model-use "$fixture_expected" "$fixture_report" || exit 1
 mapfile -d '' model_files < <(
-  find "$root"/crates/*/src -name '*.rs' ! -path "$root/crates/nexdb-bench/src/*" -print0
+  find "$root"/crates/*/src -name '*.rs' ! -path "$root/crates/rizzdb-bench/src/*" -print0
 )
 if [ "${#model_files[@]}" -eq 0 ]; then
   echo "check-disallowed: no source files found for the model-use check" >&2
@@ -540,39 +540,39 @@ if [ "${#model_files[@]}" -eq 0 ]; then
 fi
 model_violations=$(model_uses "${model_files[@]}")
 if [ -n "$model_violations" ]; then
-  echo "check-disallowed: nexdb_model named under crates/*/src outside nexdb-bench (unit tests use nexdb_seed):" >&2
+  echo "check-disallowed: rizzdb_model named under crates/*/src outside rizzdb-bench (unit tests use rizzdb_seed):" >&2
   echo "$model_violations" >&2
   exit 1
 fi
 echo "check-disallowed: model uses ok (${#model_files[@]} files; fixture: $fixture_hits/$fixture_expected flagged)"
 
 # Phase 29c (ADR 0041 decisions 2 and 7): invariants that crate privacy enforced while the
-# foundation and the index code were modules of `nexdb-txn` (the single-writer rule of the
+# foundation and the index code were modules of `rizzdb-txn` (the single-writer rule of the
 # synchronous set, the commit-section flag, the publication protocol's entry points) are kept
 # by these rules (review of items 4-5, findings 1, 3, 4 and 5).
 # (a) Dependency direction: in the direct edges of every workspace member from `cargo
 #     metadata --no-deps` (normal, dev and build, every target; path, registry and git
-#     dependencies alike, matched by name), only `nexdb-txn` depends on `nexdb-index`, and only
-#     `nexdb-index` and `nexdb-txn` depend on `nexdb-base`; a crate's dev edge to itself (29a's
-#     `testing` pattern) is excepted. The two crates' own edges are allow-listed: `nexdb-base`
-#     depends only on `nexdb-core`, `nexdb-log` and `loom`; `nexdb-index` only on those, on
-#     `nexdb-base`, `roaring` and `crc32c`, and in dev on `nexdb-seed`, `proptest`, `rand` and
-#     `rand_chacha` (so not on `nexdb-lsm`, criterion 2 of the phase). The edges are printed as
+#     dependencies alike, matched by name), only `rizzdb-txn` depends on `rizzdb-index`, and only
+#     `rizzdb-index` and `rizzdb-txn` depend on `rizzdb-base`; a crate's dev edge to itself (29a's
+#     `testing` pattern) is excepted. The two crates' own edges are allow-listed: `rizzdb-base`
+#     depends only on `rizzdb-core`, `rizzdb-log` and `loom`; `rizzdb-index` only on those, on
+#     `rizzdb-base`, `roaring` and `crc32c`, and in dev on `rizzdb-seed`, `proptest`, `rand` and
+#     `rand_chacha` (so not on `rizzdb-lsm`, criterion 2 of the phase). The edges are printed as
 #     `FROM -> TO (KIND)`, the form of the fixture. No `Cargo.toml` under the root outside the
 #     workspace's members (a nested workspace, an excluded package; `target/`, `.git/` and
-#     `refs/` are not looked at) names `nexdb-base` or `nexdb-index`, so no crate escapes (a)
+#     `refs/` are not looked at) names `rizzdb-base` or `rizzdb-index`, so no crate escapes (a)
 #     by not being a member; the root's `[workspace.dependencies]` declares them.
 # (b) Re-exported foundation types carry `#[doc(hidden)]` methods to the crates above (ADR
-#     0041 decision 7's residual): no code of `nexdb-query` or `nexdb-bench` (every `.rs` file,
+#     0041 decision 7's residual): no code of `rizzdb-query` or `rizzdb-bench` (every `.rs` file,
 #     tests included) names `Subscription`, `Published`, `LockStats`, `WaitHistogram`, `Timed`
 #     or `subscribe_at_current`, or calls a distinctive hidden method (`cancel`, `with_locks`,
 #     `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`, `record_wait`,
 #     `BitmapScan::as_request`) on any receiver (`scripts/check_foundation_names.py hidden`:
 #     comments and literals are not code, paths may span lines). Neither crate names those types today; a value of them cannot be
 #     obtained from the engine's API without naming one of them or that function.
-# (c) `nexdb_txn::locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
-#     `LockStatsSnapshot`, `WORK_BOUND` and `rank`, and no other file of `nexdb-txn` re-exports
-#     from `nexdb_base::locks` but the crate root's `WaitHistogram`
+# (c) `rizzdb_txn::locks` re-exports exactly `BUCKETS`, `LockClass`, `LockStats`,
+#     `LockStatsSnapshot`, `WORK_BOUND` and `rank`, and no other file of `rizzdb-txn` re-exports
+#     from `rizzdb_base::locks` but the crate root's `WaitHistogram`
 #     (`scripts/check_foundation_names.py reexports`; ADR 0041 decision 8).
 # The fixtures prove that rules (a) and (b) fire: each must report exactly its lines marked
 # `// VIOLATION:`.
@@ -587,9 +587,9 @@ for pkg in json.load(sys.stdin)["packages"]:
 dep_violations() {
   awk '
     BEGIN {
-      split("nexdb-core nexdb-log loom", a, " "); for (k in a) base_out[a[k]] = 1
-      split("nexdb-core nexdb-log nexdb-base roaring crc32c loom", a, " "); for (k in a) index_out[a[k]] = 1
-      split("nexdb-seed proptest rand rand_chacha", a, " "); for (k in a) index_dev[a[k]] = 1
+      split("rizzdb-core rizzdb-log loom", a, " "); for (k in a) base_out[a[k]] = 1
+      split("rizzdb-core rizzdb-log rizzdb-base roaring crc32c loom", a, " "); for (k in a) index_out[a[k]] = 1
+      split("rizzdb-seed proptest rand rand_chacha", a, " "); for (k in a) index_dev[a[k]] = 1
     }
     {
       line = $0
@@ -598,10 +598,10 @@ dep_violations() {
       if (n != 4 || f[2] != "->") next
       from = f[1]; to = f[3]; kind = f[4]
       if (from == to && kind == "(dev)") next
-      if (to == "nexdb-index" && from != "nexdb-txn") print $0
-      else if (to == "nexdb-base" && from != "nexdb-txn" && from != "nexdb-index") print $0
-      else if (from == "nexdb-base" && !(to in base_out)) print $0
-      else if (from == "nexdb-index" && !(to in index_out) && !(kind == "(dev)" && to in index_dev)) print $0
+      if (to == "rizzdb-index" && from != "rizzdb-txn") print $0
+      else if (to == "rizzdb-base" && from != "rizzdb-txn" && from != "rizzdb-index") print $0
+      else if (from == "rizzdb-base" && !(to in base_out)) print $0
+      else if (from == "rizzdb-index" && !(to in index_out) && !(kind == "(dev)" && to in index_dev)) print $0
     }
   ' "$@"
 }
@@ -615,14 +615,14 @@ fixture_verify dependency-edge "$fixture_expected" "$fixture_report" || exit 1
 edge_hits=$fixture_hits edge_expected=$fixture_expected
 if ! metadata=$(cd "$root" && cargo metadata --quiet --format-version 1 --no-deps 2>&1) ||
   ! edges=$(dep_edges <<<"$metadata") ||
-  ! grep -qx 'nexdb-txn -> nexdb-base (normal)' <<<"$edges"; then
-  echo "check-disallowed: cargo metadata failed or lists no edge nexdb-txn -> nexdb-base:" >&2
+  ! grep -qx 'rizzdb-txn -> rizzdb-base (normal)' <<<"$edges"; then
+  echo "check-disallowed: cargo metadata failed or lists no edge rizzdb-txn -> rizzdb-base:" >&2
   echo "${edges:-${metadata:0:2000}}" >&2
   exit 1
 fi
 edge_violations=$(dep_violations <<<"$edges")
 if [ -n "$edge_violations" ]; then
-  echo "check-disallowed: dependency edges against ADR 0041 decision 2 (only nexdb-txn depends on nexdb-index; only nexdb-index and nexdb-txn on nexdb-base; the two crates' own edges allow-listed):" >&2
+  echo "check-disallowed: dependency edges against ADR 0041 decision 2 (only rizzdb-txn depends on rizzdb-index; only rizzdb-index and rizzdb-txn on rizzdb-base; the two crates' own edges allow-listed):" >&2
   echo "$edge_violations" >&2
   exit 1
 fi
@@ -640,12 +640,12 @@ mapfile -d '' manifests < <(
 outside=()
 for m in "${manifests[@]}"; do
   if [ "$m" != "$root/Cargo.toml" ] && ! grep -qxF "$m" <<<"$members" &&
-    grep -Eq '(^|[^A-Za-z0-9_-])nexdb-(base|index)([^A-Za-z0-9_-]|$)' "$m"; then
+    grep -Eq '(^|[^A-Za-z0-9_-])rizzdb-(base|index)([^A-Za-z0-9_-]|$)' "$m"; then
     outside+=("${m#"$root"/}")
   fi
 done
 if [ "${#outside[@]}" -ne 0 ]; then
-  echo "check-disallowed: a manifest outside the workspace's members names nexdb-base or nexdb-index:" >&2
+  echo "check-disallowed: a manifest outside the workspace's members names rizzdb-base or rizzdb-index:" >&2
   printf '  %s\n' "${outside[@]}" >&2
   exit 1
 fi
@@ -653,7 +653,7 @@ hidden_fixture="$root/tests/fixtures/deps/hidden_calls.rs"
 fixture_expected=$(fixture_count hidden-call "$hidden_fixture") || exit 1
 fixture_report=$(hidden_calls "$hidden_fixture")
 fixture_verify hidden-call "$fixture_expected" "$fixture_report" || exit 1
-hidden_dirs=("$root/crates/nexdb-query" "$root/crates/nexdb-bench")
+hidden_dirs=("$root/crates/rizzdb-query" "$root/crates/rizzdb-bench")
 for d in "${hidden_dirs[@]}"; do
   if [ ! -d "$d" ]; then
     echo "check-disallowed: the hidden-call check's directory ${d#"$root"/} does not exist" >&2
@@ -667,13 +667,13 @@ if [ "${#hidden_files[@]}" -eq 0 ]; then
 fi
 hidden_violations=$(hidden_calls "${hidden_files[@]}")
 if [ -n "$hidden_violations" ]; then
-  echo "check-disallowed: nexdb-query or nexdb-bench names a re-exported foundation type or calls a #[doc(hidden)] method (ADR 0041 decision 7):" >&2
+  echo "check-disallowed: rizzdb-query or rizzdb-bench names a re-exported foundation type or calls a #[doc(hidden)] method (ADR 0041 decision 7):" >&2
   echo "$hidden_violations" >&2
   exit 1
 fi
-mapfile -d '' txn_files < <(find "$root/crates/nexdb-txn/src" -name '*.rs' -print0)
+mapfile -d '' txn_files < <(find "$root/crates/rizzdb-txn/src" -name '*.rs' -print0)
 if ! reexport_violations=$(python3 "$root/scripts/check_foundation_names.py" reexports "${txn_files[@]}"); then
-  echo "check-disallowed: nexdb_txn::locks must re-export exactly BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND and rank, and nothing else of nexdb-txn but the root's WaitHistogram (ADR 0041 decision 8):" >&2
+  echo "check-disallowed: rizzdb_txn::locks must re-export exactly BUCKETS, LockClass, LockStats, LockStatsSnapshot, WORK_BOUND and rank, and nothing else of rizzdb-txn but the root's WaitHistogram (ADR 0041 decision 8):" >&2
   echo "$reexport_violations" >&2
   exit 1
 fi

@@ -1,10 +1,12 @@
 [package]
-name = "nexdb-seed"
+name = "rizzdb-seed"
 version = "0.0.0"
-description = "Seeds for NexDB's randomized tests (ADR 0011): NEXDB_SEED and the proptest configuration."
+description = "Seeds for RizzDB's randomized tests (ADR 0011): RIZZDB_SEED and the proptest configuration."
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 proptest.workspace = true

@@ -15,7 +15,7 @@ their own memory model, and P0 needs only a handful of operators.
 
 ## Decision
 
-- `nexdb-core` defines `Batch { row_ids: Vec<RowId>, columns: Vec<ColumnVec> }`, where
+- `rizzdb-core` defines `Batch { row_ids: Vec<RowId>, columns: Vec<ColumnVec> }`, where
   `ColumnVec` is an enum of typed vectors (`Int64(Vec<i64>)`, `Float64`, `Bool`, `Text`,
   `Json`) with a separate validity bitmap.
 - Every batch carries `row_ids` so that recheck (ADR 0008) and delta merge (ADR 0007) work on

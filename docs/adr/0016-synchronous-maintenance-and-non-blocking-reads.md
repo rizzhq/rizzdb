@@ -139,7 +139,7 @@ The body above is unchanged. What it says that is no longer true:
 
 The prune install of amendment 1 ("background work installs through commit-section steps of at
 most N items") is one function, `install_step`, beside the index writer's prune code; it moves
-with it to `nexdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041
+with it to `rizzdb-index` ([Phase 29c spec](../specs/phase-29c-index-crate.md), cut B8; ADR 0041
 decision 4). The engine's prune pass (root load, batch, hook, retained values, keep-sets, the
 maintenance section) calls it under the section, and the four index loom models and the
 index read-guard model call the same function on a synchronous set (`SyncReps`) behind a loom
@@ -156,29 +156,29 @@ concrete writer it serves through a provided, `#[doc(hidden)]` method `SyncWrite
 used by the install step and by the engine's gated test support. The apply, publish, attach
 and disconnect paths stay generic over the trait.
 
-### 2026-11-29, Phase 29c I2: the publication protocol is in `nexdb-index`
+### 2026-11-29, Phase 29c I2: the publication protocol is in `rizzdb-index`
 
 Follows `5c2536f` (Phase 29c item 6, I2; review of item 6, F2: this amendment was due in that
 commit). The representation contract this ADR's publication rules describe, the root cell
 holder and coverage (`RepShared`, `RepControl`, `Root`, `LiveRoot`, `HasLower`, `Lifecycle`,
-`RepId`), is the module `nexdb_index::rep` (formerly `crates/nexdb-txn/src/root.rs`), unchanged:
+`RepId`), is the module `rizzdb_index::rep` (formerly `crates/rizzdb-txn/src/root.rs`), unchanged:
 the order of a publication (root swap, then `Attached`, then `applied`), of a disconnect
 (`Disconnected`, then `Root::Empty`, then `epoch += 1`) and of a reset, and `covered`'s
 reading of the lower bound, are those of the amendments above. `RootCell` and the commit
-stream are in `nexdb-base` (ADR 0041 decision 1). The entry points that were `pub(crate)` in
+stream are in `rizzdb-base` (ADR 0041 decision 1). The entry points that were `pub(crate)` in
 one crate (`RepShared`'s attach, disconnect and reset) are `pub` between the crates and kept
-inside `nexdb-index` and `nexdb-txn` by the dependency lint (ADR 0041 decision 7).
+inside `rizzdb-index` and `rizzdb-txn` by the dependency lint (ADR 0041 decision 7).
 
-### 2026-11-29, Phase 29c I3: the framework is in `nexdb-index`
+### 2026-11-29, Phase 29c I3: the framework is in `rizzdb-index`
 
 In the commit that moves it (Phase 29c item 7, I3). The synchronous framework this ADR decides
 (`SyncWriter`, `SyncReps` with its apply under `catch_unwind`, `Retired`, `SyncStats`,
-`Episode`, the injection hook) is the module `nexdb_index::sync_rep` (formerly
-`crates/nexdb-txn/src/synchronous.rs`), and the handover's catch-up and attach under the
-commit section (`catch_up`, `try_attach`, `Attach`) the module `nexdb_index::attach`; both
+`Episode`, the injection hook) is the module `rizzdb_index::sync_rep` (formerly
+`crates/rizzdb-txn/src/synchronous.rs`), and the handover's catch-up and attach under the
+commit section (`catch_up`, `try_attach`, `Attach`) the module `rizzdb_index::attach`; both
 unchanged, with their four loom models (the fresh snapshot's coverage, the disconnect, the
 attach that misses no commit, the re-attach that never mixes roots), which run in the loom
-command with `-p nexdb-index`. The handover's state machine (its retries, restarts and
+command with `-p rizzdb-index`. The handover's state machine (its retries, restarts and
 backoff, `SyncBuild`), the prune pass and the commit path that calls `SyncReps::apply` stay
-in the engine (ADR 0041 decision 4); the test writer (`LogWriter`) is `nexdb_index::testing`,
+in the engine (ADR 0041 decision 4); the test writer (`LogWriter`) is `rizzdb_index::testing`,
 behind the `testing` feature.

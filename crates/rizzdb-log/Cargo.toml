@@ -1,0 +1,31 @@
+[package]
+name = "rizzdb-log"
+version = "0.0.0"
+description = "Durability for RizzDB: Vfs, simulated file system, WAL, checkpoints and recovery."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rizzdb-core.workspace = true
+crc32c.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+# Phase 29a (criterion 4): test machinery (`mod testing`, `DurableState`, `FullStateTarget`,
+# `PhaseProbe`) is compiled only with this feature. This crate's own tests get it through the
+# dev-dependency on itself below, other crates' tests through their dev-dependencies.
+[features]
+testing = []
+
+[dev-dependencies]
+rizzdb-log = { path = ".", features = ["testing"] }
+rizzdb-model.workspace = true
+rizzdb-seed.workspace = true
+proptest.workspace = true
+stats_alloc = "0.1"
+
+[lints]
+workspace = true
