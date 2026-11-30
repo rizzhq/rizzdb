@@ -1,0 +1,847 @@
+//! Recursive-descent SQL parser (Phase 34) with an explicit expression recursion depth cap.
+
+use rizzdb_core::{ColumnDef, DataType, Error, Json, Result, Value};
+
+use crate::logical::JoinKind;
+use crate::sql::lexer::{Token, tokenize};
+use crate::{AggFunc, CmpOp, Order};
+
+/// Maximum expression nesting depth accepted by the parser.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
+/// A parsed SQL statement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    /// `SELECT …`
+    Select(SelectStmt),
+    /// `EXPLAIN [LOGICAL] <select>`
+    Explain {
+        /// `true` for `EXPLAIN LOGICAL`, `false` for physical `EXPLAIN`.
+        logical: bool,
+        /// The explained query.
+        query: SelectStmt,
+    },
+    /// `INSERT INTO table [(cols)] VALUES (...), ...`
+    Insert {
+        /// Target table name.
+        table: String,
+        /// Optional explicit column list.
+        columns: Option<Vec<String>>,
+        /// Rows of literal values.
+        rows: Vec<Vec<Value>>,
+    },
+    /// `UPDATE table SET col = val, ... [WHERE expr]`
+    Update {
+        /// Target table name.
+        table: String,
+        /// `(column_name, value)` assignments.
+        assignments: Vec<(String, Value)>,
+        /// Optional `WHERE` filter.
+        filter: Option<SqlExpr>,
+    },
+    /// `DELETE FROM table [WHERE expr]`
+    Delete {
+        /// Target table name.
+        table: String,
+        /// Optional `WHERE` filter.
+        filter: Option<SqlExpr>,
+    },
+    /// `CREATE TABLE name (col type [NOT NULL], ..., PRIMARY KEY (cols))`
+    CreateTable {
+        /// Table name.
+        name: String,
+        /// Column definitions.
+        columns: Vec<ColumnDef>,
+        /// Primary-key column names.
+        primary_key: Vec<String>,
+    },
+    /// `CREATE [UNIQUE] INDEX name ON table [USING BITMAP|ORDERED] (cols)`
+    CreateIndex {
+        /// Index name.
+        name: String,
+        /// Target table name.
+        table: String,
+        /// Indexed column names.
+        columns: Vec<String>,
+        /// `UNIQUE` ordered index.
+        unique: bool,
+        /// `true` for bitmap index, `false` for ordered index.
+        bitmap: bool,
+    },
+    /// `DROP INDEX name`
+    DropIndex {
+        /// Index name.
+        name: String,
+    },
+}
+
+/// A parsed `SELECT` statement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectStmt {
+    /// Projection / aggregate items.
+    pub items: Vec<SelectItem>,
+    /// Base table in `FROM`.
+    pub from: TableRef,
+    /// Zero or more `JOIN` clauses.
+    pub joins: Vec<JoinClause>,
+    /// Optional `WHERE` expression.
+    pub filter: Option<SqlExpr>,
+    /// `GROUP BY` column references.
+    pub group_by: Vec<ColRef>,
+    /// `ORDER BY` items.
+    pub order_by: Vec<OrderItem>,
+    /// Optional `LIMIT`.
+    pub limit: Option<usize>,
+}
+
+/// A table reference `table [AS alias]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableRef {
+    /// Table name.
+    pub name: String,
+    /// Optional alias.
+    pub alias: Option<String>,
+}
+
+/// A `JOIN` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinClause {
+    /// Join kind.
+    pub kind: JoinKind,
+    /// Right table reference.
+    pub table: TableRef,
+    /// Join predicate (`ON expr`).
+    pub on: Option<SqlExpr>,
+}
+
+/// A qualified or unqualified column reference (`[table.]column`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColRef {
+    /// Optional table name or alias.
+    pub table: Option<String>,
+    /// Column name.
+    pub column: String,
+}
+
+/// One item in a `SELECT` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectItem {
+    /// `*` (all columns from all tables in `FROM`/`JOIN`).
+    Wildcard,
+    /// `[table.]col [AS alias]`
+    Column {
+        /// Column reference.
+        col: ColRef,
+        /// Optional output alias.
+        alias: Option<String>,
+    },
+    /// `FUNC(* | [table.]col) [AS alias]`
+    Agg {
+        /// Aggregate function.
+        func: AggFunc,
+        /// Input column (`None` for `COUNT(*)`).
+        col: Option<ColRef>,
+        /// Optional output alias.
+        alias: Option<String>,
+    },
+}
+
+/// One `ORDER BY` key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderItem {
+    /// Column name / alias (or `table.col`).
+    pub target: ColRef,
+    /// Direction (`Asc` by default).
+    pub order: Order,
+}
+
+/// A parsed SQL expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlExpr {
+    /// Column reference.
+    Column(ColRef),
+    /// Constant literal.
+    Literal(Value),
+    /// Comparison.
+    Cmp(CmpOp, Box<SqlExpr>, Box<SqlExpr>),
+    /// Conjunction.
+    And(Box<SqlExpr>, Box<SqlExpr>),
+    /// Disjunction.
+    Or(Box<SqlExpr>, Box<SqlExpr>),
+    /// Negation.
+    Not(Box<SqlExpr>),
+    /// `IS NULL`.
+    IsNull(Box<SqlExpr>),
+}
+
+/// Parses a single SQL statement (trailing `;` optional).
+pub fn parse_sql(sql: &str) -> Result<Statement> {
+    let tokens = tokenize(sql)?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
+    let stmt = p.parse_statement()?;
+    p.consume_if(&Token::Semicolon);
+    if !p.is_eof() {
+        return Err(p.err(format!("unexpected trailing token {:?}", p.peek())));
+    }
+    Ok(stmt)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    depth: usize,
+}
+
+impl Parser {
+    fn is_eof(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_next(&self) -> Option<&Token> {
+        self.tokens.get(self.pos + 1)
+    }
+
+    fn bump(&mut self) -> Option<Token> {
+        if self.pos < self.tokens.len() {
+            let tok = self.tokens[self.pos].clone();
+            self.pos += 1;
+            Some(tok)
+        } else {
+            None
+        }
+    }
+
+    fn err(&self, msg: impl Into<String>) -> Error {
+        Error::InvalidQuery {
+            message: msg.into(),
+        }
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(kw))
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.is_kw(kw) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected keyword {kw}, found {:?}", self.peek())))
+        }
+    }
+
+    fn consume_if(&mut self, tok: &Token) -> bool {
+        if self.peek() == Some(tok) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, tok: &Token) -> Result<()> {
+        if self.consume_if(tok) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected {tok:?}, found {:?}", self.peek())))
+        }
+    }
+
+    fn parse_ident(&mut self) -> Result<String> {
+        match self.bump() {
+            Some(Token::Ident(s) | Token::QuotedIdent(s)) => Ok(s),
+            other => Err(self.err(format!("expected identifier, found {other:?}"))),
+        }
+    }
+
+    fn parse_col_ref(&mut self) -> Result<ColRef> {
+        let first = self.parse_ident()?;
+        if self.consume_if(&Token::Dot) {
+            let col = self.parse_ident()?;
+            Ok(ColRef {
+                table: Some(first),
+                column: col,
+            })
+        } else {
+            Ok(ColRef {
+                table: None,
+                column: first,
+            })
+        }
+    }
+
+    fn parse_statement(&mut self) -> Result<Statement> {
+        if self.is_kw("SELECT") {
+            Ok(Statement::Select(self.parse_select()?))
+        } else if self.eat_kw("EXPLAIN") {
+            let logical = self.eat_kw("LOGICAL");
+            let query = self.parse_select()?;
+            Ok(Statement::Explain { logical, query })
+        } else if self.eat_kw("INSERT") {
+            self.parse_insert()
+        } else if self.eat_kw("UPDATE") {
+            self.parse_update()
+        } else if self.eat_kw("DELETE") {
+            self.parse_delete()
+        } else if self.eat_kw("CREATE") {
+            self.parse_create()
+        } else if self.eat_kw("DROP") {
+            self.parse_drop()
+        } else {
+            Err(self.err(format!("unexpected start of statement: {:?}", self.peek())))
+        }
+    }
+
+    fn parse_select(&mut self) -> Result<SelectStmt> {
+        self.expect_kw("SELECT")?;
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect_kw("FROM")?;
+        let from = self.parse_table_ref()?;
+        let mut joins = Vec::new();
+        loop {
+            let kind = if self.eat_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Inner)
+            } else if self.eat_kw("JOIN") {
+                Some(JoinKind::Inner)
+            } else if self.eat_kw("LEFT") {
+                if self.eat_kw("SEMI") {
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Semi)
+                } else if self.eat_kw("ANTI") {
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Anti)
+                } else {
+                    let _ = self.eat_kw("OUTER");
+                    self.expect_kw("JOIN")?;
+                    Some(JoinKind::Left)
+                }
+            } else if self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                Some(JoinKind::Inner)
+            } else {
+                None
+            };
+            let Some(kind) = kind else {
+                break;
+            };
+            let table = self.parse_table_ref()?;
+            let on = if self.eat_kw("ON") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            joins.push(JoinClause { kind, table, on });
+        }
+
+        let filter = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+
+        let mut group_by = Vec::new();
+        if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            loop {
+                group_by.push(self.parse_col_ref()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let mut order_by = Vec::new();
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let target = self.parse_col_ref()?;
+                let order = if self.eat_kw("DESC") {
+                    Order::Desc
+                } else {
+                    let _ = self.eat_kw("ASC");
+                    Order::Asc
+                };
+                order_by.push(OrderItem { target, order });
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+
+        let limit = if self.eat_kw("LIMIT") {
+            match self.bump() {
+                Some(Token::Int(n)) if n >= 0 => {
+                    Some(usize::try_from(n).map_err(|_| self.err("LIMIT out of range"))?)
+                }
+                other => {
+                    return Err(self.err(format!(
+                        "expected non-negative integer after LIMIT, found {other:?}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(SelectStmt {
+            items,
+            from,
+            joins,
+            filter,
+            group_by,
+            order_by,
+            limit,
+        })
+    }
+
+    fn parse_select_item(&mut self) -> Result<SelectItem> {
+        if self.consume_if(&Token::Star) {
+            return Ok(SelectItem::Wildcard);
+        }
+        // Check aggregate function: `COUNT(...)`, `SUM(...)`, `AVG(...)`, `MIN(...)`, `MAX(...)`.
+        if let Some(Token::Ident(name)) = self.peek()
+            && self.peek_next() == Some(&Token::LParen)
+        {
+            let func = match name.to_ascii_uppercase().as_str() {
+                "COUNT" => Some(AggFunc::Count),
+                "SUM" => Some(AggFunc::Sum),
+                "AVG" => Some(AggFunc::Avg),
+                "MIN" => Some(AggFunc::Min),
+                "MAX" => Some(AggFunc::Max),
+                _ => None,
+            };
+            if let Some(func) = func {
+                self.pos += 2; // ident + '('
+                let col = if self.consume_if(&Token::Star) {
+                    None
+                } else {
+                    Some(self.parse_col_ref()?)
+                };
+                self.expect(&Token::RParen)?;
+                let alias = self.parse_optional_alias()?;
+                return Ok(SelectItem::Agg { func, col, alias });
+            }
+        }
+        let col = self.parse_col_ref()?;
+        let alias = self.parse_optional_alias()?;
+        Ok(SelectItem::Column { col, alias })
+    }
+
+    fn parse_optional_alias(&mut self) -> Result<Option<String>> {
+        if self.eat_kw("AS") {
+            return Ok(Some(self.parse_ident()?));
+        }
+        if let Some(Token::Ident(s)) = self.peek()
+            && !is_clause_keyword(s)
+        {
+            return Ok(Some(self.parse_ident()?));
+        }
+        Ok(None)
+    }
+
+    fn parse_table_ref(&mut self) -> Result<TableRef> {
+        let name = self.parse_ident()?;
+        let alias = self.parse_optional_alias()?;
+        Ok(TableRef { name, alias })
+    }
+
+    fn parse_insert(&mut self) -> Result<Statement> {
+        self.expect_kw("INTO")?;
+        let table = self.parse_ident()?;
+        let columns = if self.consume_if(&Token::LParen) {
+            let mut cols = Vec::new();
+            loop {
+                cols.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            Some(cols)
+        } else {
+            None
+        };
+        self.expect_kw("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect(&Token::LParen)?;
+            let mut vals = Vec::new();
+            loop {
+                vals.push(self.parse_literal()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            rows.push(vals);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    fn parse_update(&mut self) -> Result<Statement> {
+        let table = self.parse_ident()?;
+        self.expect_kw("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.parse_ident()?;
+            self.expect(&Token::Eq)?;
+            let val = self.parse_literal()?;
+            assignments.push((col, val));
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        let filter = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Update {
+            table,
+            assignments,
+            filter,
+        })
+    }
+
+    fn parse_delete(&mut self) -> Result<Statement> {
+        self.expect_kw("FROM")?;
+        let table = self.parse_ident()?;
+        let filter = if self.eat_kw("WHERE") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        Ok(Statement::Delete { table, filter })
+    }
+
+    fn parse_create(&mut self) -> Result<Statement> {
+        if self.eat_kw("TABLE") {
+            let name = self.parse_ident()?;
+            self.expect(&Token::LParen)?;
+            let mut columns = Vec::new();
+            let mut primary_key = Vec::new();
+            loop {
+                if self.eat_kw("PRIMARY") {
+                    self.expect_kw("KEY")?;
+                    self.expect(&Token::LParen)?;
+                    loop {
+                        primary_key.push(self.parse_ident()?);
+                        if !self.consume_if(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                } else {
+                    let col_name = self.parse_ident()?;
+                    let data_type = self.parse_data_type()?;
+                    let mut nullable = true;
+                    loop {
+                        if self.eat_kw("NOT") {
+                            self.expect_kw("NULL")?;
+                            nullable = false;
+                        } else if self.eat_kw("NULL") {
+                            nullable = true;
+                        } else if self.eat_kw("PRIMARY") {
+                            self.expect_kw("KEY")?;
+                            nullable = false;
+                            primary_key.push(col_name.clone());
+                        } else {
+                            break;
+                        }
+                    }
+                    columns.push(ColumnDef {
+                        name: col_name,
+                        data_type,
+                        nullable,
+                    });
+                }
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            if primary_key.is_empty() {
+                return Err(self.err("CREATE TABLE requires a PRIMARY KEY"));
+            }
+            return Ok(Statement::CreateTable {
+                name,
+                columns,
+                primary_key,
+            });
+        }
+        let unique = self.eat_kw("UNIQUE");
+        if self.eat_kw("INDEX") {
+            let name = self.parse_ident()?;
+            self.expect_kw("ON")?;
+            let table = self.parse_ident()?;
+            let mut bitmap = false;
+            if self.eat_kw("USING") {
+                if self.eat_kw("BITMAP") {
+                    bitmap = true;
+                } else if self.eat_kw("ORDERED") {
+                    bitmap = false;
+                } else {
+                    return Err(self.err("expected BITMAP or ORDERED after USING"));
+                }
+            }
+            self.expect(&Token::LParen)?;
+            let mut columns = Vec::new();
+            loop {
+                columns.push(self.parse_ident()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+            if bitmap && unique {
+                return Err(self.err("BITMAP index cannot be UNIQUE"));
+            }
+            return Ok(Statement::CreateIndex {
+                name,
+                table,
+                columns,
+                unique,
+                bitmap,
+            });
+        }
+        Err(self.err(format!("unexpected token after CREATE: {:?}", self.peek())))
+    }
+
+    fn parse_drop(&mut self) -> Result<Statement> {
+        if self.eat_kw("INDEX") {
+            let name = self.parse_ident()?;
+            return Ok(Statement::DropIndex { name });
+        }
+        Err(Error::Unsupported {
+            message: format!("DROP {:?} is not supported yet", self.peek()),
+        })
+    }
+
+    fn parse_data_type(&mut self) -> Result<DataType> {
+        let name = self.parse_ident()?;
+        if let Some(dt) = DataType::from_sql_name(&name) {
+            return Ok(dt);
+        }
+        if name.eq_ignore_ascii_case("DECIMAL") || name.eq_ignore_ascii_case("NUMERIC") {
+            self.expect(&Token::LParen)?;
+            let precision = match self.bump() {
+                Some(Token::Int(p)) => {
+                    u8::try_from(p).map_err(|_| self.err("DECIMAL precision out of range"))?
+                }
+                other => {
+                    return Err(self.err(format!("expected precision, found {other:?}")));
+                }
+            };
+            self.expect(&Token::Comma)?;
+            let scale = match self.bump() {
+                Some(Token::Int(s)) => {
+                    u8::try_from(s).map_err(|_| self.err("DECIMAL scale out of range"))?
+                }
+                other => return Err(self.err(format!("expected scale, found {other:?}"))),
+            };
+            self.expect(&Token::RParen)?;
+            return DataType::decimal(precision, scale);
+        }
+        Err(self.err(format!("unknown data type {name:?}")))
+    }
+
+    fn parse_expr(&mut self) -> Result<SqlExpr> {
+        self.enter_depth()?;
+        let res = self.parse_or();
+        self.depth -= 1;
+        res
+    }
+
+    fn enter_depth(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            return Err(self.err(format!(
+                "expression nesting exceeds maximum depth of {MAX_EXPR_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_or(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_and()?;
+        while self.eat_kw("OR") {
+            let rhs = self.parse_and()?;
+            lhs = SqlExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<SqlExpr> {
+        let mut lhs = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let rhs = self.parse_not()?;
+            lhs = SqlExpr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_not(&mut self) -> Result<SqlExpr> {
+        if self.eat_kw("NOT") {
+            self.enter_depth()?;
+            let inner = self.parse_not();
+            self.depth -= 1;
+            Ok(SqlExpr::Not(Box::new(inner?)))
+        } else {
+            self.parse_cmp()
+        }
+    }
+
+    fn parse_cmp(&mut self) -> Result<SqlExpr> {
+        let lhs = self.parse_primary()?;
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            self.expect_kw("NULL")?;
+            let is_null = SqlExpr::IsNull(Box::new(lhs));
+            return Ok(if negated {
+                SqlExpr::Not(Box::new(is_null))
+            } else {
+                is_null
+            });
+        }
+        let op = match self.peek() {
+            Some(Token::Eq) => Some(CmpOp::Eq),
+            Some(Token::Ne) => Some(CmpOp::Ne),
+            Some(Token::Lt) => Some(CmpOp::Lt),
+            Some(Token::Le) => Some(CmpOp::Le),
+            Some(Token::Gt) => Some(CmpOp::Gt),
+            Some(Token::Ge) => Some(CmpOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.pos += 1;
+            let rhs = self.parse_primary()?;
+            Ok(SqlExpr::Cmp(op, Box::new(lhs), Box::new(rhs)))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<SqlExpr> {
+        if self.consume_if(&Token::LParen) {
+            let inner = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            return Ok(inner);
+        }
+        if self.is_literal_start() {
+            return Ok(SqlExpr::Literal(self.parse_literal()?));
+        }
+        Ok(SqlExpr::Column(self.parse_col_ref()?))
+    }
+
+    fn is_literal_start(&self) -> bool {
+        match self.peek() {
+            Some(Token::Int(_) | Token::Float(_) | Token::Str(_) | Token::Minus) => true,
+            Some(Token::Ident(s)) => {
+                s.eq_ignore_ascii_case("NULL")
+                    || s.eq_ignore_ascii_case("TRUE")
+                    || s.eq_ignore_ascii_case("FALSE")
+                    || ((s.eq_ignore_ascii_case("DECIMAL")
+                        || s.eq_ignore_ascii_case("DATE")
+                        || s.eq_ignore_ascii_case("TIMESTAMP")
+                        || s.eq_ignore_ascii_case("JSON"))
+                        && matches!(self.peek_next(), Some(Token::Str(_))))
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_literal(&mut self) -> Result<Value> {
+        if self.consume_if(&Token::Minus) {
+            return match self.bump() {
+                Some(Token::Int(n)) => Ok(Value::Int64(
+                    n.checked_neg()
+                        .ok_or_else(|| self.err("integer overflow"))?,
+                )),
+                Some(Token::Float(f)) => Ok(Value::float(-f)),
+                other => Err(self.err(format!("expected number after '-', found {other:?}"))),
+            };
+        }
+        if self.eat_kw("NULL") {
+            return Ok(Value::Null);
+        }
+        if self.eat_kw("TRUE") {
+            return Ok(Value::Bool(true));
+        }
+        if self.eat_kw("FALSE") {
+            return Ok(Value::Bool(false));
+        }
+        if self.is_kw("DECIMAL") && matches!(self.peek_next(), Some(Token::Str(_))) {
+            self.pos += 1;
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            let scale = s.split_once('.').map_or(0, |(_, frac)| frac.len());
+            let scale = u8::try_from(scale).map_err(|_| self.err("decimal scale out of range"))?;
+            return DataType::decimal(18, scale)?.parse_value(&s);
+        }
+        if (self.is_kw("DATE") || self.is_kw("TIMESTAMP"))
+            && matches!(self.peek_next(), Some(Token::Str(_)))
+        {
+            let Some(Token::Ident(kw)) = self.bump() else {
+                unreachable!()
+            };
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            let dt = DataType::from_sql_name(&kw).expect("DATE or TIMESTAMP");
+            return dt.parse_value(&s);
+        }
+        if self.is_kw("JSON") && matches!(self.peek_next(), Some(Token::Str(_))) {
+            self.pos += 1;
+            let Some(Token::Str(s)) = self.bump() else {
+                unreachable!()
+            };
+            return Ok(Value::Json(Json::parse(&s)?));
+        }
+        match self.bump() {
+            Some(Token::Int(n)) => Ok(Value::Int64(n)),
+            Some(Token::Float(f)) => Ok(Value::float(f)),
+            Some(Token::Str(s)) => Ok(Value::text(&s)),
+            other => Err(self.err(format!("expected literal, found {other:?}"))),
+        }
+    }
+}
+
+fn is_clause_keyword(s: &str) -> bool {
+    [
+        "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "JOIN", "INNER", "LEFT", "RIGHT", "FULL",
+        "OUTER", "CROSS", "SEMI", "ANTI", "ON", "AND", "OR", "ASC", "DESC", "AS", "SET", "VALUES",
+    ]
+    .iter()
+    .any(|kw| s.eq_ignore_ascii_case(kw))
+}
