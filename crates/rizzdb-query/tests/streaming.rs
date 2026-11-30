@@ -237,3 +237,243 @@ fn group_key_values_counts_one_key_per_group() {
     assert_eq!(rizzdb_query::group_key_values() - before, 10);
     assert_eq!(rizzdb_query::kernel_rows() - rows, 100_000);
 }
+
+#[test]
+fn top_k_and_un_ordered_projection_hold_one_batch_at_a_time() {
+    // Phase 32: streaming TopKOp holds at most one input batch at a time over 100 000 rows.
+    let r = Synthetic::new(100_000, 1_000);
+    let q = Query::table("t")
+        .select(["cat", "v"])
+        .order_by("cat", rizzdb_query::Order::Asc)
+        .order_by("v", rizzdb_query::Order::Desc)
+        .limit(15)
+        .force_access_path(AccessPath::TableColumns);
+    let (result, trace) = execute_traced(&r, &q).unwrap();
+    assert_eq!(r.pulled.get(), 100);
+    assert_eq!(trace.batches, 100);
+    assert_eq!(
+        r.held_at_pull.get(),
+        0,
+        "TopKOp must not retain earlier batches"
+    );
+    let rows = result.to_rows();
+    assert_eq!(rows.len(), 15);
+    // Category 0 has v = 0, 10, ..., 99_990: top 15 descending are 99_990, 99_980, ..., 99_850.
+    for (i, row) in rows.iter().enumerate() {
+        let expected_v = 99_990 - 10 * i64::try_from(i).unwrap();
+        assert_eq!(row, &vec![Value::Int64(0), Value::Int64(expected_v)]);
+    }
+
+    // Phase 32: non-ordered FilterProjectOp streams batches without concatenating them.
+    let r = Synthetic::new(100_000, 1_000);
+    let q = Query::table("t")
+        .select(["v"])
+        .filter(col("cat").eq(lit(0)))
+        .force_access_path(AccessPath::TableColumns);
+    let (result, trace) = execute_traced(&r, &q).unwrap();
+    assert_eq!(r.pulled.get(), 100);
+    assert_eq!(trace.batches, 100);
+    assert_eq!(
+        r.held_at_pull.get(),
+        0,
+        "FilterProjectOp must hold at most one input batch at a time"
+    );
+    assert_eq!(result.row_count(), 10_000);
+}
+
+#[test]
+fn typed_min_max_matches_reference_model_across_all_orderable_types() {
+    use rizzdb_core::{ColumnDef, DataType, Row, TableDefInput};
+    use rizzdb_log::SimVfs;
+    use rizzdb_query::{Order, execute, max, min};
+    use rizzdb_txn::{Engine, EngineConfig};
+    use std::sync::Arc;
+
+    let vfs = Arc::new(SimVfs::new(32));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    let c = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    let (t, _) = engine
+        .create_table(TableDefInput {
+            name: "typed_ext".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64, false),
+                c("grp", DataType::Text, true),
+                c("i", DataType::Int64, true),
+                c(
+                    "d",
+                    DataType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    true,
+                ),
+                c("dt", DataType::Date, true),
+                c("ts", DataType::Timestamp, true),
+                c("f", DataType::Float64, true),
+                c("b", DataType::Bool, true),
+                c("s", DataType::Text, true),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+
+    let mut tx = engine.begin();
+    let rows = vec![
+        vec![
+            Value::Int64(1),
+            Value::text("g1"),
+            Value::Int64(-50),
+            Value::decimal(-100, 2).unwrap(),
+            Value::date_days(100).unwrap(),
+            Value::timestamp_micros(500).unwrap(),
+            Value::float(-2.5),
+            Value::Bool(true),
+            Value::text("zebra"),
+        ],
+        vec![
+            Value::Int64(2),
+            Value::text("g1"),
+            Value::Int64(42),
+            Value::decimal(999, 2).unwrap(),
+            Value::date_days(50).unwrap(),
+            Value::timestamp_micros(1000).unwrap(),
+            Value::float(3.25),
+            Value::Bool(false),
+            Value::text("alpha"),
+        ],
+        vec![
+            Value::Int64(3),
+            Value::text("g2"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ],
+        vec![
+            Value::Int64(4),
+            Value::Null,
+            Value::Int64(7),
+            Value::decimal(0, 2).unwrap(),
+            Value::date_days(200).unwrap(),
+            Value::timestamp_micros(0).unwrap(),
+            Value::float(0.0),
+            Value::Bool(false),
+            Value::text("mid"),
+        ],
+    ];
+    for r in rows {
+        tx.insert(t, Row::new(r)).unwrap();
+    }
+    tx.commit().unwrap();
+
+    let ro = engine.begin_read_only();
+    let def = ro.table_def(t).unwrap();
+    let snapshot = ro.scan(t).unwrap();
+
+    for q in [
+        Query::table("typed_ext")
+            .group_by(["grp"])
+            .agg(min("i"))
+            .agg(max("i"))
+            .agg(min("d"))
+            .agg(max("d"))
+            .agg(min("dt"))
+            .agg(max("dt"))
+            .agg(min("ts"))
+            .agg(max("ts"))
+            .agg(min("f"))
+            .agg(max("f"))
+            .agg(min("b"))
+            .agg(max("b"))
+            .agg(min("s"))
+            .agg(max("s"))
+            .order_by("grp", Order::Asc),
+        Query::table("typed_ext")
+            .agg(min("i"))
+            .agg(max("f"))
+            .agg(min("b"))
+            .agg(max("s")),
+    ] {
+        let got = execute(&ro, &q).unwrap();
+        let bound = q.bind(&def).unwrap();
+        let expected = rizzdb_model::query::evaluate(&bound, snapshot.clone()).unwrap();
+        rizzdb_model::query::matches(&expected, &got).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn ordered_index_strips_answered_prefix_and_range_residuals() {
+    use rizzdb_core::{ColumnDef, DataType, Row, TableDefInput};
+    use rizzdb_log::SimVfs;
+    use rizzdb_query::{Order, execute, explain};
+    use rizzdb_txn::{Engine, EngineConfig};
+    use std::sync::Arc;
+
+    let vfs = Arc::new(SimVfs::new(33));
+    let engine = Engine::create(vfs, EngineConfig::default()).unwrap();
+    let c = |name: &str, data_type| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    let (t, _) = engine
+        .create_table(TableDefInput {
+            name: "orders".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64),
+                c("customer", DataType::Int64),
+                c("created", DataType::Int64),
+                c("amount", DataType::Int64),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let _ = engine
+        .create_ordered_index(
+            "orders_cust_created",
+            t,
+            vec![ColumnId::new(1), ColumnId::new(2)],
+            false,
+        )
+        .unwrap();
+    assert!(engine.settle(std::time::Duration::from_secs(30)).unwrap());
+    let mut tx = engine.begin();
+    for i in 0..20_i64 {
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(i),
+                Value::Int64(i % 3),
+                Value::Int64(100 + i),
+                Value::Int64(i * 10),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+
+    let ro = engine.begin_read_only();
+    // Both `customer = 1` (prefix) and `created >= 105` (range on next col) are stripped!
+    let q = Query::table("orders")
+        .filter(col("customer").eq(lit(1)).and(col("created").ge(lit(105))))
+        .select(["id", "created"])
+        .order_by("created", Order::Desc)
+        .limit(5);
+    let plan = explain(&ro, &q).unwrap();
+    assert!(
+        plan.residual.is_none(),
+        "expected stripped residual, got:\n{plan}"
+    );
+    let got = execute(&ro, &q).unwrap().to_rows();
+    let expected = execute(&ro, &q.force_access_path(AccessPath::Row))
+        .unwrap()
+        .to_rows();
+    assert_eq!(got, expected);
+}

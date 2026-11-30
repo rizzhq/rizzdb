@@ -691,14 +691,13 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
         && bound.limit != Some(0)
         && let Some(key) = fast_pk_point(&def, bound.filter.as_ref())
     {
-        let residual = bound.filter.clone();
-        let needed = bound.needed_columns_with_filter(residual.as_ref());
+        let needed = bound.needed_columns_with_filter(None);
         return Ok(Plan {
             table,
             def,
             query: bound,
             needed,
-            residual,
+            residual: None,
             scan: Scan::RowPoint { key },
             forced: false,
         });
@@ -939,19 +938,67 @@ fn residual_for_bitmap(
     combine_conjuncts(kept)
 }
 
-/// The filter left after `scan`: a bitmap scan returns exactly the rows meeting each of its
-/// conditions (Phase 7c, ADR 0032), so a conjunct that is one of them is dropped where
-/// `Value` equality is SQL equality (`Int64`, `Text`, `Bool`, and Phase 24 `Decimal`, `Date`,
-/// `Timestamp`, ADR 0026). For `Float64` it is as well (ADR 0010: `F64` stores one NaN and no
-/// −0.0); its conjuncts stay because no bitmap condition is on a `Float64` column (a bitmap
-/// index holds index types only, the key types). A conjunct whose condition the scan does not
-/// hold stays.
+/// The filter left after `scan`:
+/// - `Scan::Bitmap`: drops conjuncts answered exactly by the bitmap conditions (Phase 7c, ADR 0032).
+/// - `Scan::RowPoint`: drops `pk = key` (Phase 32).
+/// - `Scan::OrderedIndex`: drops exact equality-prefix conjuncts and exact range conjuncts on
+///   the next column for non-`Float64` key types (Phase 32).
 fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
     let filter = filter?;
-    let Scan::Bitmap { conds, .. } = scan else {
-        return Some(filter.clone());
-    };
-    residual_for_bitmap(def, Some(filter), conds)
+    match scan {
+        Scan::Bitmap { conds, .. } => residual_for_bitmap(def, Some(filter), conds),
+        Scan::RowPoint { key } => {
+            let [pk] = def.primary_key[..] else {
+                return Some(filter.clone());
+            };
+            let mut kept = Vec::new();
+            filter.for_each_conjunct(&mut |e| {
+                let answered = matches!(
+                    e.as_column_cmp(),
+                    Some((c, CmpOp::Eq, v)) if c == pk && v == key
+                );
+                if !answered {
+                    kept.push(e.clone());
+                }
+            });
+            combine_conjuncts(kept)
+        }
+        Scan::OrderedIndex {
+            index,
+            eq,
+            lower,
+            upper,
+            ..
+        } => {
+            let cols = index.ordered_columns();
+            let m = eq.len();
+            let ranged = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+            let exact = |c: ColumnId| {
+                let dt = def.columns[c.index()].data_type;
+                dt.is_key_type() && dt != DataType::Float64
+            };
+            let mut kept = Vec::new();
+            filter.for_each_conjunct(&mut |e| {
+                let answered = e.as_column_cmp().is_some_and(|(c, op, v)| {
+                    if !exact(c) || !def.columns[c.index()].data_type.admits(v) {
+                        return false;
+                    }
+                    match cols.iter().position(|x| *x == c) {
+                        Some(p) if p < m => op == CmpOp::Eq && v == &eq[p],
+                        Some(p) if p == m && ranged => {
+                            matches!(op, CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le)
+                        }
+                        _ => false,
+                    }
+                });
+                if !answered {
+                    kept.push(e.clone());
+                }
+            });
+            combine_conjuncts(kept)
+        }
+        _ => Some(filter.clone()),
+    }
 }
 
 impl Plan {

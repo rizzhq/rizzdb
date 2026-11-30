@@ -12,8 +12,9 @@ use rizzdb_core::{
 };
 
 use crate::kernels::{
-    Kernel, Layout, SlotTotals, Step, Sums, accumulate, cmp_slots, group, select,
+    Extremes, Kernel, Layout, SlotTotals, Step, Sums, accumulate, cmp_slots, group, select,
 };
+use crate::operators::{FilterProjectOp, Operator, SortOp, TOP_K_MAX_LIMIT, TopKOp};
 use crate::plan::{Plan, Scan, plan};
 use crate::reader::{Batches, Reader};
 
@@ -38,9 +39,9 @@ pub struct Trace {
 /// How the output columns were built: `moved + gathered` is the number of output columns for
 /// a non-empty result and 0 for an empty one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Moves {
-    moved: u32,
-    gathered: u32,
+pub(crate) struct Moves {
+    pub moved: u32,
+    pub gathered: u32,
 }
 
 fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
@@ -63,15 +64,15 @@ fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
 
 /// What a scan yields (Phase 21): one batch, or a stream of batches in `RowId` order
 /// (`Scan::TableColumns`, `Scan::RowFull`).
-enum Input<'r> {
-    One(Batch),
+pub(crate) enum Input<'r> {
+    One(Option<Batch>),
     Stream(Batches<'r>),
 }
 
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
 fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
-    Ok(Input::One(match &plan.scan {
+    Ok(Input::One(Some(match &plan.scan {
         Scan::RowPoint { key } => rows_to_batch(
             plan,
             reader
@@ -108,7 +109,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
                 pushdown.as_ref(),
             )?));
         }
-    }))
+    })))
 }
 
 /// `sel` stably sorted by the sort keys (output position → `outputs[position]`) with the typed
@@ -139,7 +140,7 @@ fn order_rows(outputs: &[&Column], order_by: &[(usize, Order)], mut sel: Vec<usi
 /// The output batch: `columns[positions[k]]` for every output position `k`, at the rows of
 /// `order`. When `order` is the identity over all `len` rows the columns are moved (no copy),
 /// otherwise each is gathered once; no batch if `order` is empty.
-fn emit(
+pub(crate) fn emit(
     mut columns: Vec<Column>,
     len: usize,
     positions: &[usize],
@@ -180,7 +181,7 @@ fn emit(
 
 /// A non-aggregate query's output: the selected rows `sel` of the scan batch, ordered, limited,
 /// then moved or gathered per output column. No `Value` and no `Vec` per output row.
-fn project(
+pub(crate) fn project(
     batch: Batch,
     layout: &Layout<'_>,
     q: &BoundQuery,
@@ -221,8 +222,8 @@ struct Aggregator<'q> {
     counts: Vec<usize>,
     /// Per aggregate, per group (`COUNT(col)`, `SUM`, `AVG`).
     sums: Vec<Vec<Sums>>,
-    /// Per aggregate, per group (`MIN`, `MAX`; `Null`: no non-NULL input yet).
-    extremes: Vec<Vec<Value>>,
+    /// Per aggregate, per group (`MIN`, `MAX`, typed per input column).
+    extremes: Vec<Extremes>,
     /// Phase 25a item A9: the typed kernel, when the query's shape allows it (no key or one
     /// `I64` key; only `COUNT`, and `SUM`/`AVG` of `I64` inputs), merged at `finish`.
     kernel: Option<Kernel>,
@@ -242,7 +243,7 @@ impl<'q> Aggregator<'q> {
             keys: Vec::new(),
             counts: Vec::new(),
             sums: vec![Vec::new(); q.aggs.len()],
-            extremes: vec![Vec::new(); q.aggs.len()],
+            extremes: q.aggs.iter().map(|agg| Extremes::new(agg.input)).collect(),
             kernel: None,
             summed: Vec::new(),
             summed_columns: Vec::new(),
@@ -252,7 +253,7 @@ impl<'q> Aggregator<'q> {
             a.group_index(Vec::new());
         }
         // The kernel's shape: no key or one `I64` key; `COUNT` of anything, `SUM` and `AVG`
-        // of `I64` inputs (`F64` sums keep today's row order; MIN/MAX keep the `Value` path).
+        // of `I64` inputs (`F64` sums keep today's row order; MIN/MAX use typed `Extremes`).
         let key_ok = match q.group_by.as_slice() {
             [] => true,
             [_] => q.output[0].1.physical() == PhysicalType::I64,
@@ -293,7 +294,7 @@ impl<'q> Aggregator<'q> {
             s.push(Sums::default());
         }
         for e in &mut self.extremes {
-            e.push(Value::Null);
+            e.push_group();
         }
         g
     }
@@ -388,23 +389,7 @@ impl<'q> Aggregator<'q> {
             let src = layout.column(batch, c);
             match agg.func {
                 AggFunc::Min | AggFunc::Max => {
-                    let extremes = &mut self.extremes[a];
-                    for (&r, &g) in rows.iter().zip(&group_of) {
-                        let v = src.get(r);
-                        if v == Value::Null {
-                            continue;
-                        }
-                        let cur = &mut extremes[g as usize];
-                        let take = *cur == Value::Null
-                            || if agg.func == AggFunc::Min {
-                                v < *cur
-                            } else {
-                                v >= *cur
-                            };
-                        if take {
-                            *cur = v;
-                        }
-                    }
+                    self.extremes[a].accumulate(src, rows, &group_of, agg.func == AggFunc::Min);
                 }
                 _ => accumulate(src, rows, &group_of, &mut self.sums[a]),
             }
@@ -458,7 +443,7 @@ impl<'q> Aggregator<'q> {
             }
             columns.push(col);
         }
-        for (a, agg) in q.aggs.iter().enumerate() {
+        for (a, (agg, ext)) in q.aggs.iter().zip(self.extremes).enumerate() {
             let out_type = q.output[q.group_by.len() + a].1;
             let col = match (agg.func, agg.column) {
                 (AggFunc::Count, None) => int_column(
@@ -468,13 +453,7 @@ impl<'q> Aggregator<'q> {
                         .collect(),
                     vec![true; n],
                 ),
-                (AggFunc::Min | AggFunc::Max, Some(_)) => {
-                    let mut col = Column::with_capacity(out_type, n);
-                    for v in &self.extremes[a] {
-                        col.push(v);
-                    }
-                    col
-                }
+                (AggFunc::Min | AggFunc::Max, Some(_)) => ext.into_column(out_type),
                 (func, Some(_)) => {
                     let sums = &self.sums[a];
                     // NULL when no input was non-NULL (SUM/AVG); COUNT is never NULL.
@@ -547,7 +526,7 @@ fn aggregate(
 }
 
 /// Appends the rows `sel` of `batch` to `out`.
-fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
+pub(crate) fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
     for &r in sel {
         out.row_ids.push(batch.row_ids[r]);
         for (col, src) in out.columns.iter_mut().zip(&batch.columns) {
@@ -556,82 +535,13 @@ fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
     }
 }
 
-/// A non-aggregate stream's rows so far: none, the first batch with its selection (a
-/// one-batch stream takes the one-batch path), or the selected rows of several.
-enum Acc {
-    Empty,
-    One(Batch, Vec<usize>),
-    Many(Batch),
-}
-
-/// A streamed scan's output (Phase 21 spec, "Executor"): an aggregate folds each batch and
-/// holds only the group state; a non-aggregate appends each batch's selected rows and, with a
-/// `LIMIT` and no `ORDER BY`, stops pulling once it has enough. A stream of one batch takes
-/// the one-batch path. Returns the output and the batches consumed.
-fn run_stream(
-    plan: &Plan,
-    layout: &Layout<'_>,
-    stream: Batches<'_>,
-) -> Result<(Option<ResultBatch>, Moves, usize)> {
-    let q = &plan.query;
-    let mut batches = 0;
-    if q.is_aggregate() {
-        let mut a = Aggregator::new(q);
-        for batch in stream {
-            let batch = batch?;
-            batches += 1;
-            // No residual: every row, without a selection vector (item A9).
-            if plan.residual.is_some() {
-                let sel = select(plan.residual.as_ref(), &batch, layout);
-                a.fold(layout, &batch, &sel);
-            } else {
-                a.fold_all(layout, &batch);
-            }
-        }
-        let (out, moves) = a.finish()?;
-        return Ok((out, moves, batches.max(1)));
+/// Drains a pull-based [`Operator`] into its emitted [`ResultBatch`]es, moves and batch count.
+fn drain_operator(op: &mut impl Operator) -> Result<(Vec<ResultBatch>, Moves, usize)> {
+    let mut out = Vec::new();
+    while let Some(batch) = op.next_batch()? {
+        out.push(batch);
     }
-    let enough = q.limit.filter(|_| q.order_by.is_empty());
-    let mut acc = Acc::Empty;
-    let mut selected = 0;
-    for batch in stream {
-        let batch = batch?;
-        batches += 1;
-        let sel = select(plan.residual.as_ref(), &batch, layout);
-        selected += sel.len();
-        acc = match std::mem::replace(&mut acc, Acc::Empty) {
-            Acc::Empty => Acc::One(batch, sel),
-            Acc::One(first, first_sel) => {
-                let mut out = Batch {
-                    row_ids: Vec::new(),
-                    columns: first
-                        .columns
-                        .iter()
-                        .map(|c| Column::empty(c.data_type()))
-                        .collect(),
-                };
-                append_selected(&mut out, &first, &first_sel);
-                append_selected(&mut out, &batch, &sel);
-                Acc::Many(out)
-            }
-            Acc::Many(mut out) => {
-                append_selected(&mut out, &batch, &sel);
-                Acc::Many(out)
-            }
-        };
-        if enough.is_some_and(|n| selected >= n) {
-            break;
-        }
-    }
-    let (out, moves) = match acc {
-        Acc::Empty => (None, Moves::default()),
-        Acc::One(batch, sel) => project(batch, layout, q, sel),
-        Acc::Many(out) => {
-            let sel = (0..out.row_ids.len()).collect();
-            project(out, layout, q, sel)
-        }
-    };
-    Ok((out, moves, batches.max(1)))
+    Ok((out, op.moves(), op.batches_consumed()))
 }
 
 thread_local! {
@@ -646,20 +556,52 @@ fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, u
     FETCHED.with(|f| f.set(0));
     let layout = Layout(&plan.needed);
     let q = &plan.query;
-    let (out, moves, batches) = match scan(reader, plan)? {
-        Input::One(batch) => {
-            let sel = select(plan.residual.as_ref(), &batch, &layout);
-            let (out, moves) = if q.is_aggregate() {
-                aggregate(q, &layout, &batch, &sel)?
-            } else {
-                project(batch, &layout, q, sel)
-            };
-            (out, moves, 1)
+    let input = scan(reader, plan)?;
+    let (out_batches, moves, batches) = if q.is_aggregate() {
+        match input {
+            Input::One(Some(batch)) => {
+                let (out, moves) = if plan.residual.is_some() {
+                    let sel = select(plan.residual.as_ref(), &batch, &layout);
+                    aggregate(q, &layout, &batch, &sel)?
+                } else {
+                    let mut a = Aggregator::new(q);
+                    a.fold_all(&layout, &batch);
+                    a.finish()?
+                };
+                (out.into_iter().collect(), moves, 1)
+            }
+            Input::One(None) => (Vec::new(), Moves::default(), 1),
+            Input::Stream(stream) => {
+                let mut a = Aggregator::new(q);
+                let mut batches = 0;
+                for batch in stream {
+                    let batch = batch?;
+                    batches += 1;
+                    if plan.residual.is_some() {
+                        let sel = select(plan.residual.as_ref(), &batch, &layout);
+                        a.fold(&layout, &batch, &sel);
+                    } else {
+                        a.fold_all(&layout, &batch);
+                    }
+                }
+                let (out, moves) = a.finish()?;
+                (out.into_iter().collect(), moves, batches.max(1))
+            }
         }
-        Input::Stream(stream) => run_stream(plan, &layout, stream)?,
+    } else if q.order_by.is_empty() {
+        let mut op = FilterProjectOp::new(input, plan);
+        drain_operator(&mut op)?
+    } else if let Some(k) = q.limit.filter(|&k| k > 0 && k <= TOP_K_MAX_LIMIT)
+        && matches!(input, Input::Stream(_))
+    {
+        let mut op = TopKOp::new(input, plan, k);
+        drain_operator(&mut op)?
+    } else {
+        let mut op = SortOp::new(input, plan);
+        drain_operator(&mut op)?
     };
     Ok((
-        ResultSet::new(q.output.clone(), out.into_iter().collect()),
+        ResultSet::new(q.output.clone(), out_batches),
         moves,
         batches,
     ))
