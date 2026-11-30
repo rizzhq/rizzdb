@@ -57,6 +57,7 @@ mod ast;
 pub mod cost;
 mod exec;
 mod facets;
+mod join;
 mod kernels;
 mod logical;
 mod operators;
@@ -67,6 +68,9 @@ mod rewrite;
 pub use ast::*;
 pub use exec::{Trace, execute, execute_traced, run};
 pub use facets::{FacetBy, FacetPath, FacetQuery, explain_facets, facets};
+pub use join::{
+    DEFAULT_JOIN_MEMORY_BUDGET, ExecConfig, execute_logical, execute_logical_with_config,
+};
 #[doc(hidden)]
 #[cfg(feature = "testing")]
 pub use kernels::{group_key_values, kernel_rows};
