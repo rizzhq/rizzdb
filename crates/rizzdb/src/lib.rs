@@ -52,6 +52,9 @@ pub struct DatabaseConfig {
     pub workers: usize,
     /// Approximate memory budget in bytes (`None` uses engine default).
     pub memory_budget: Option<u64>,
+    /// WAL segment size in bytes (`None` uses engine default; smaller values keep small embedded
+    /// databases compact on disk).
+    pub wal_segment_size: Option<u64>,
 }
 
 impl Default for DatabaseConfig {
@@ -60,11 +63,23 @@ impl Default for DatabaseConfig {
             storage: StorageKind::Row,
             workers: 2,
             memory_budget: None,
+            wal_segment_size: None,
         }
     }
 }
 
 impl DatabaseConfig {
+    /// Compact preset for embedded single-process workloads: row-primary storage, 1 background
+    /// maintenance worker, and 1 MiB WAL segments.
+    pub fn embedded() -> Self {
+        Self {
+            storage: StorageKind::Row,
+            workers: 1,
+            memory_budget: None,
+            wal_segment_size: Some(1024 * 1024),
+        }
+    }
+
     fn to_engine_config(&self) -> EngineConfig {
         let mut cfg = EngineConfig {
             row_storage: match self.storage {
@@ -82,6 +97,9 @@ impl DatabaseConfig {
         };
         if let Some(budget) = self.memory_budget {
             cfg.lsm.memory_budget = budget;
+        }
+        if let Some(seg) = self.wal_segment_size {
+            cfg.durable.segment_size = seg;
         }
         cfg
     }

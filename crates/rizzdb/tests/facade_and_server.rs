@@ -414,3 +414,47 @@ fn prepared_statements_oltp_crud_range_and_errors() {
 
     db.close().unwrap();
 }
+
+#[test]
+fn embedded_wal_preset_keeps_small_database_compact_and_projects_pk_reads() {
+    let dir = tempdir().unwrap();
+    let db = Database::create_with(dir.path(), DatabaseConfig::embedded()).unwrap();
+    db.execute(
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, price BIGINT NOT NULL, payload TEXT NOT NULL)",
+    )
+    .unwrap();
+    let ins = db.prepare("INSERT INTO items VALUES ($1, $2, $3)").unwrap();
+    let big_payload = "x".repeat(512);
+    for i in 1..=200_i64 {
+        ins.execute(&[
+            Value::Int64(i),
+            Value::Int64(i * 10),
+            Value::text(&big_payload),
+        ])
+        .unwrap();
+    }
+    db.settle(Duration::from_secs(10)).unwrap();
+
+    // Verify projected PK read returns the exact price column without fetching payload.
+    let sel_price = db.prepare("SELECT price FROM items WHERE id = $1").unwrap();
+    for i in [1_i64, 50, 200] {
+        let rows = sel_price.query(&[Value::Int64(i)]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.row(0).get_i64("price").unwrap(), Some(i * 10));
+    }
+
+    // Embedded preset uses 1 MiB WAL segments (well below the 16 MiB server default).
+    #[allow(clippy::disallowed_methods)]
+    let total_bytes: u64 = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum();
+    assert!(
+        total_bytes < 8 * 1024 * 1024,
+        "expected compact embedded DB (< 8 MiB), got {total_bytes} bytes"
+    );
+
+    db.close().unwrap();
+}

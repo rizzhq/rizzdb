@@ -567,6 +567,70 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.get_by_pk_unguarded(t, key))
     }
 
+    /// Like [`Txn::get_by_pk`], returning only the requested `columns` in order and decoding
+    /// only those slots from storage when the transaction has no buffered writes (Phase 37).
+    ///
+    /// # Errors
+    ///
+    /// As [`Txn::get_by_pk`], plus `UnknownColumnName` if any column ID is out of range.
+    pub fn get_by_pk_projected(
+        &self,
+        t: TableId,
+        key: &[Value],
+        columns: &[ColumnId],
+    ) -> Result<Option<(RowId, Vec<Value>)>> {
+        self.guarded(Some(t), || {
+            let ((encoded, def), authority) =
+                self.resolve(t, |def| Ok((Key::encode(def, key)?, def.clone())))?;
+            for c in columns {
+                if c.index() >= def.columns.len() {
+                    return Err(Error::UnknownColumnName {
+                        name: format!("column {}", c.index()),
+                    });
+                }
+            }
+            if self.writes.is_empty() {
+                let stored: Vec<usize> = columns
+                    .iter()
+                    .filter(|c| !def.is_dropped(**c))
+                    .map(|c| c.index())
+                    .collect();
+                let Some((id, row)) = authority.reader.get_by_key_projected(
+                    self.snapshot.read_ts,
+                    &encoded,
+                    &stored,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let mut out = Vec::with_capacity(columns.len());
+                for &c in columns {
+                    if def.is_dropped(c) {
+                        out.push(Value::Null);
+                    } else {
+                        out.push(row.slot(&def, c).clone());
+                    }
+                }
+                return Ok(Some((id, out)));
+            }
+            let Some((id, row)) = self.overlaid_by_key(&*authority.reader, t, key, &encoded)?
+            else {
+                return Ok(None);
+            };
+            let out = columns
+                .iter()
+                .map(|&c| {
+                    if def.is_dropped(c) {
+                        Value::Null
+                    } else {
+                        row.slot(&def, c).clone()
+                    }
+                })
+                .collect();
+            Ok(Some((id, out)))
+        })
+    }
+
     /// The overlaid view of a table, in `RowId` order.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.

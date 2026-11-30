@@ -216,6 +216,31 @@ impl LsmAuthority {
         })
     }
 
+    fn row_in_projected(
+        root: &LsmRoot,
+        seq: u64,
+        ts: Timestamp,
+        slots: &[usize],
+    ) -> Result<Option<Row>> {
+        let rk = row_key(seq);
+        let found = if root.frozen.is_empty() {
+            let mem = [rizzdb_lsm::Mem::Rows(&root.mem.rows)];
+            rizzdb_lsm::point_read_value_projected(&mem, root.version.rows(), &rk, ts, slots)?
+        } else {
+            rizzdb_lsm::point_read_value_projected(
+                &root.row_mems(),
+                root.version.rows(),
+                &rk,
+                ts,
+                slots,
+            )?
+        };
+        Ok(match found {
+            Some(Some(RunValue::Row(row))) => Some(row),
+            _ => None,
+        })
+    }
+
     /// The visible rows at `ts` among `ids` (`RowId` order) in `root`, by one batched point
     /// read of the row tree (Phase 21 item 7); with `slots`, run values are decoded projected.
     fn rows_in(
@@ -423,6 +448,23 @@ impl TableReader for LsmAuthority {
             return Ok(None);
         };
         match Self::row_in(&root, seq, ts)? {
+            Some(row) => Ok(Some((row_id(seq), row))),
+            None => Err(self.missing_row(ts, key, seq)),
+        }
+    }
+
+    fn get_by_key_projected(
+        &self,
+        ts: Timestamp,
+        key: &Key,
+        slots: &[usize],
+    ) -> Result<Option<(RowId, Row)>> {
+        assert_outside_commit_section();
+        let root = self.load();
+        let Some(seq) = Self::owner_in(&root, key.as_bytes(), ts)? else {
+            return Ok(None);
+        };
+        match Self::row_in_projected(&root, seq, ts, slots)? {
             Some(row) => Ok(Some((row_id(seq), row))),
             None => Err(self.missing_row(ts, key, seq)),
         }

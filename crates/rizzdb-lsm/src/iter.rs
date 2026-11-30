@@ -562,6 +562,28 @@ pub fn point_read_value(
     levels.get_value(key, key_hash(key), at)
 }
 
+/// Like [`point_read_value`], decoding only the requested column `slots` from runs (Phase 37;
+/// memtable hits return the whole row).
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+pub fn point_read_value_projected(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    key: &[u8],
+    at: Timestamp,
+    slots: &[usize],
+) -> Result<Option<Option<RunValue>>> {
+    for m in mems {
+        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        if let Some((_, v)) = m.newest_at(key, at) {
+            return Ok(Some(v));
+        }
+    }
+    levels.get_value_projected(key, key_hash(key), at, slots)
+}
+
 /// The batched point read at `at` of `keys` (strictly ascending) over `mems` (newest first)
 /// and `levels` (Phase 21 spec, "LSM read path" 2): `out` gets one entry per key, as
 /// [`point_read`] of that key would return it. One pass over the sources, newest first;

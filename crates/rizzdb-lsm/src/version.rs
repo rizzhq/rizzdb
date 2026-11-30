@@ -381,6 +381,33 @@ impl Levels {
         Ok(None)
     }
 
+    /// Like [`Levels::get_value`], decoding only the requested column `slots` (Phase 37).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn get_value_projected(
+        &self,
+        key: &[u8],
+        hash: u64,
+        at: Timestamp,
+        slots: &[usize],
+    ) -> Result<Option<Option<RunValue>>> {
+        for run in &self.levels[0] {
+            if let Some(found) = run.get_value_projected(key, hash, at, slots)? {
+                return Ok(Some(found));
+            }
+        }
+        for l in 1..LEVELS {
+            if let Some(i) = self.covering(l, key)
+                && let Some(found) = self.levels[l][i].get_value_projected(key, hash, at, slots)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     /// The batched point read over the runs (Phase 21 item 7): `out[k]` is set for each key
     /// still `None` from the first run holding an entry of it at or below `at`, level 0 newest
     /// first, then each deeper level (its keys grouped by the one run covering them). Each run
