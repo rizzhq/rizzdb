@@ -698,6 +698,20 @@ impl DataType {
             DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
         })
     }
+
+    /// Resolves a non-parameterized SQL type name (ASCII case-insensitive) to its [`DataType`].
+    pub fn from_sql_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "INT" | "INTEGER" | "BIGINT" | "INT64" => Some(Self::Int64),
+            "FLOAT" | "DOUBLE" | "FLOAT64" | "REAL" => Some(Self::Float64),
+            "BOOL" | "BOOLEAN" => Some(Self::Bool),
+            "TEXT" | "VARCHAR" | "STRING" => Some(Self::Text),
+            "JSON" => Some(Self::Json),
+            "DATE" => Some(Self::Date),
+            "TIMESTAMP" => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
 }
 
 impl Value {

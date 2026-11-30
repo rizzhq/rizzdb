@@ -58,22 +58,17 @@ struct JoinKey(Vec<Value>);
 
 impl Hash for JoinKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        use rizzdb_core::Physical;
         self.0.len().hash(state);
         for v in &self.0 {
             std::mem::discriminant(v).hash(state);
-            match v {
-                Value::Null => {}
-                Value::Int64(x) => x.hash(state),
-                Value::Float64(x) => x.get().to_bits().hash(state),
-                Value::Bool(b) => b.hash(state),
-                Value::Text(s) => s.as_ref().hash(state),
-                Value::Json(j) => j.as_str().hash(state),
-                Value::Decimal(d) => {
-                    d.units().hash(state);
-                    d.scale().hash(state);
-                }
-                Value::Date(d) => d.days().hash(state),
-                Value::Timestamp(t) => t.micros().hash(state),
+            match v.physical() {
+                Physical::Null => {}
+                Physical::I64(x) => x.hash(state),
+                Physical::F64(x) => x.get().to_bits().hash(state),
+                Physical::Bool(b) => b.hash(state),
+                Physical::Text(s) => s.hash(state),
+                Physical::Json(j) => j.hash(state),
             }
         }
     }
